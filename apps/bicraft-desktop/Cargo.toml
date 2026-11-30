@@ -40,7 +40,7 @@ arboard = { version = "3.6", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 # `--register` / `--unregister`: per-user (HKCU) entries (MIT OR Apache-2.0, safe API).
-windows-registry = "0.6"
+windows-registry = "0.100"
 
 [dev-dependencies]
 egui_kittest = "0.37"
