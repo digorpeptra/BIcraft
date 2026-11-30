@@ -13,7 +13,7 @@ tiny-skia = { version = "0.12", default-features = false, features = ["std", "si
 # Glyph outlines and font tables (skrifa) and shaping (harfrust): the versions egui already
 # pulls in (epaint), so the tree carries one font stack.
 skrifa = { version = "0.44", default-features = false, features = ["std"] }
-harfrust = { version = "0.12", default-features = false, features = ["std"] }
+harfrust = { version = "0.16", default-features = false, features = ["std"] }
 resvg = { version = "0.48", default-features = false }
 zune-jpeg = { version = "0.5.15", default-features = false, features = ["std"] }
 gif = { version = "0.14", default-features = false, features = ["std"] }
