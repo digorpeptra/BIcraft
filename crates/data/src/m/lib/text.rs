@@ -217,7 +217,7 @@ fn at(_: &mut Interp, a: &[Value]) -> Res<Value> {
 }
 
 fn ignore_case(v: &Value) -> bool {
-    matches!(v, Value::Function(f) if matches!(&**f, Func::Native(Native::Comparer { ignore_case: true })))
+    matches!(v, Value::Function(f) if matches!(&**f, Func::Native(Native::Comparer { ignore_case: true, .. })))
 }
 
 fn fold(s: &str, ci: bool) -> String {

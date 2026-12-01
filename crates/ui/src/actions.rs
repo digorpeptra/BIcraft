@@ -100,11 +100,14 @@ pub fn report_render(page: &str, out: &str) -> Call {
 }
 
 /// `report.export_pdf`: `pages` as the command takes it ("all", "current", a range, a list);
-/// `archive` asks for a PDF/A-2b file.
-pub fn report_export_pdf(out: &str, pages: Value, hidden: bool, archive: bool) -> Call {
+/// `archive` asks for a PDF/A-2b file, `high_contrast` for the high-contrast palette.
+pub fn report_export_pdf(out: &str, pages: Value, hidden: bool, archive: bool, high_contrast: bool) -> Call {
     let mut p = json!({"out": out, "pages": pages, "hidden": hidden});
     if archive {
         p["pdf_a"] = json!(true);
+    }
+    if high_contrast {
+        p["high_contrast"] = json!(true);
     }
     call("report.export_pdf", p)
 }
@@ -254,7 +257,7 @@ mod tests {
             file_diff("a", "b"),
             project_new("d", "n"),
             report_render("p", "o.png"),
-            report_export_pdf("o.pdf", json!("all"), false, false),
+            report_export_pdf("o.pdf", json!("all"), false, false, false),
             report_print(json!("current"), false, None),
             visual_export_data("p", "v", "summarized", "o.csv"),
             report_export_setting("None"),

@@ -14,8 +14,9 @@
 //!   Import, offering to set the DirectQuery dimension tables it reaches (one side only) to Dual
 //!   (`dual_related`).
 //!
-//! BIcraft evaluates imported data only: a DirectQuery table shows "not evaluated: DirectQuery"
-//! in visuals (`preview.rs`), and a table with an incremental refresh policy keeps its partitions.
+//! A DirectQuery table is read from its source live only when the session allows its connector
+//! (`view.set_direct_query`, `direct_query.rs`); otherwise it shows "not evaluated: DirectQuery"
+//! in visuals (`preview.rs`). A table with an incremental refresh policy keeps its partitions.
 
 use std::collections::HashSet;
 
@@ -73,11 +74,12 @@ pub(crate) fn is_direct_query(m: &SemanticModel, t: &Table) -> bool {
     !t.partitions.is_empty() && table_mode(m, t) == "directQuery"
 }
 
-/// The reason a visual gives for a DirectQuery table.
-pub(crate) fn direct_query_reason(table: &str) -> String {
+/// The reason a visual gives for a DirectQuery table the session cannot query (`why`, from
+/// `crate::direct_query::runnable`).
+pub(crate) fn direct_query_reason(table: &str, why: &str) -> String {
     format!(
-        "not evaluated: DirectQuery (table '{table}' is queried from its source live; BIcraft \
-         evaluates imported data only)"
+        "not evaluated: DirectQuery (table '{table}' is queried from its source live, which this \
+         session does not do: {why})"
     )
 }
 

@@ -42,7 +42,7 @@ fn type_expr(t: &TypeExpr) -> Declared {
             TypeExpr::Prim(m) => return Some(prim(m.kind)),
             TypeExpr::Nullable(x) => t = x,
             TypeExpr::Expr(e) => return type_value(e),
-            TypeExpr::List(_) | TypeExpr::Record(_) | TypeExpr::Table(_) => return Some(None),
+            TypeExpr::List(_) | TypeExpr::Record(..) | TypeExpr::Table(_) => return Some(None),
         }
     }
     None
@@ -135,9 +135,9 @@ fn call(name: &str, args: &[Expr], out: &mut Columns) {
         "#table" => {
             if let Some(Expr::Type(t)) = args.first()
                 && let TypeExpr::Table(row) = &**t
-                && let TypeExpr::Record(fields) = &**row
+                && let TypeExpr::Record(fields, _) = &**row
             {
-                for (n, t) in fields {
+                for (n, t, _) in fields {
                     if let Some(k) = type_expr(t) {
                         out.declare(n, k);
                     }

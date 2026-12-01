@@ -234,9 +234,20 @@ fn main() -> ExitCode {
     bicraft_engine::set_local_clock(bicraft_engine::LocalClock::Zone(std::sync::Arc::new(
         bicraft_locale::calendar::machine_offset_minutes,
     )));
-    // Windows high contrast: the window starts in the high-contrast theme until a theme is chosen
+    // the system's high contrast: the window starts in the high-contrast theme until a theme is
+    // chosen, and follows the setting while it runs (a repaint once the window is there)
+    let window: Arc<OnceLock<egui::Context>> = Arc::new(OnceLock::new());
     let mut shell = bicraft_desktop::shell(bicraft_desktop::prefs::default_path());
     shell.system_high_contrast = bicraft_desktop::contrast::system_high_contrast();
+    let w = Arc::clone(&window);
+    shell.system_contrast = Some(bicraft_desktop::contrast::watch(
+        shell.system_high_contrast,
+        Arc::new(move || {
+            if let Some(ctx) = w.get() {
+                ctx.request_repaint();
+            }
+        }),
+    ));
     let mut app = bicraft_desktop::App::new(&lang, shell);
     if let Some(f) = file {
         app.open_path(&f);
@@ -266,7 +277,6 @@ fn main() -> ExitCode {
     };
     graphics(&mut options);
     // the control channel listens before the window opens; requests wait for its first frame
-    let window: Arc<OnceLock<egui::Context>> = Arc::new(OnceLock::new());
     let _control = match control {
         None => None,
         Some(p) => match start_control(&mut app, p, control_file.as_deref(), &window) {

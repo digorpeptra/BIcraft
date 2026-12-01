@@ -34,6 +34,8 @@ bicraft-env.workspace = true
 bicraft-engine.workspace = true
 # Builds the tests' own tiny `.pbiviz` packages (custom_visuals_ui_tests.rs).
 bicraft-opc.workspace = true
+# The local OAuth 2.0 provider of the sign-in tests (signin_ui_tests.rs).
+bicraft-auth = { workspace = true, features = ["fake-provider"] }
 # The scripted fake TDS server of the SQL Server source tests (get_data_ui_tests.rs).
 bicraft-sqlserver = { workspace = true, features = ["fake-server"] }
 # The test HTTP server of the Web and OData source tests (get_data_ui_tests.rs).

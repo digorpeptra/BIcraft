@@ -8,7 +8,7 @@
 <h1 align="center">BIcraft</h1>
 
 <p align="center">
-  <b>Power BI files, from the command line and from AI agents; an open-source file toolkit built in pure Rust.</b>
+  <b>Open-source Rust toolkit, parser and writer for Power BI files: PBIX, PBIT, PBIP, PBIR, TMDL and TMSL. Create, read, edit, validate and convert reports and semantic models, generate reports from AI agents (MCP server), DAX validation, CLI, desktop and browser app. Power BI Desktop is not needed.</b>
 </p>
 
 <p align="center">
@@ -69,10 +69,16 @@
   [docs/formats/bicraft-visuals.md](docs/formats/bicraft-visuals.md)).
 - **An engine built for large volumes.** A columnar storage engine over the VertiPaq segments
   answers the 22 queries of its star-schema bench at every size from 10 k to 100 M fact rows;
-  measured on the maintainers' laptop, a 100 M-row model opens in 1.8 s and most repeated queries come
-  back from its caches in under a millisecond, and models larger than memory are read by windows
+  measured on the maintainers' laptop, a 100 M-row model opens in under half a second (0.48 s
+  for the 1.05 GB file BIcraft built itself on 2026-12-01, one run) and most repeated queries come
+  back from its caches in under a millisecond. Aggregations derived from the report, distinct
+  counts included, are kept between sessions, and models larger than memory are read by windows
   ([docs/benchmarks.md](docs/benchmarks.md), [docs/storage-engine.md](docs/storage-engine.md),
   [docs/beyond-ram.md](docs/beyond-ram.md)).
+- **Its own Power Query engine.** Refresh, previews and the Power Query editor run on an M
+  evaluator written in Rust, with folding to SQL Server, Snowflake and Databricks and the
+  privacy firewall, so a model can be refreshed on a Linux server with no Power BI installed
+  ([docs/formats/data-sources.md](docs/formats/data-sources.md)).
 - **Made for AI agents and pipelines.** Every operation is a command that the CLI, the MCP
   server and the UI share, so an agent can do anything a person can; `bicraft-cli test` gates a
   project in CI.
@@ -96,12 +102,27 @@ BIcraft is pre-1.0 and under active development (see the [roadmap](ROADMAP.md)).
   circular-reference detection. Its verdicts are calibrated against the Analysis Services engine.
 - **Write full PBIX files**: edits of an existing PBIX (metadata, structure and data), and new
   PBIX files built from a model, a PBIT or a PBIP project, with data encoded by a pure-Rust
-  VertiPaq encoder and compressed with XPress9.
+  VertiPaq encoder and compressed with XPress9. Tables go up to the format's 1,999,999,997 rows;
+  a 20 M-row table BIcraft built opens in Power BI Desktop with the same answers.
+- **Load and refresh data with its own Power Query engine**: an M evaluator in Rust refreshes a
+  model from CSV, Excel, JSON, XML and folders, and, when the caller allows it, from SQL Server,
+  Snowflake, Databricks, Web, OData and SharePoint, with query folding, sign-in with a Microsoft
+  Entra ID account or Windows authentication, privacy levels and the privacy firewall. The
+  Power Query editor, the Navigator and `.pbids` files lead to the same queries; DirectQuery
+  tables can be read live from allowed sources ([docs/formats/data-sources.md](docs/formats/data-sources.md),
+  [docs/sign-in.md](docs/sign-in.md)).
 - **Convert**: PBIX → PBIP/PBIT, PBIT ↔ PBIP, TMSL ↔ TMDL, PBIP/PBIT/new model → PBIX. Every
   conversion goes through one in-memory model.
 - **Query and preview**: run DAX queries over a file's data, render report pages to PNG, and watch
   a project in a live web viewer while an agent builds it. `bicraft` reads the same reports
-  natively (Windows and Linux, no web engine), from a file or a BIcraft server.
+  natively (Windows and Linux, no web engine), from a file or a BIcraft server. Readers can
+  cross-filter, drill, follow drillthrough (also to another report), see report-page tooltips
+  and the records behind a value, and export a page to PDF (tagged for accessibility) or a
+  visual's data, from the app and from `bicraft-cli view`'s HTML viewer, in light, dark or high
+  contrast.
+- **Redact a file before sharing it**: `file.redact` replaces server and database names, URLs,
+  paths, connection strings and credentials in the model, the report and the Power Query text,
+  and with `data` the stored text values too ([docs/formats/import-sources.md](docs/formats/import-sources.md#fileredact)).
 - **Find what is used and what is not**: `bicraft-cli usage` lists every place a table, column or
   measure is used (DAX, row-level security, relationships, visuals, filters, bookmarks), and
   `bicraft-cli unused` lists, or removes, what nothing uses.
@@ -112,10 +133,16 @@ BIcraft is pre-1.0 and under active development (see the [roadmap](ROADMAP.md)).
 ### What is not finished or not tested
 
 - **Not a full Analysis Services engine.** BIcraft's DAX evaluator serves previews, calculated
-  data and refresh; DirectQuery is not executed, and a few DAX forms are left (G30).
-- **Data sources.** Tables fed by database or web connectors cannot be computed when a new PBIX
-  is built without a data cache. The SQL Server, Web, OData and SharePoint connectors are tested
-  only against test servers; no OAuth or Windows sign-in to sources, no privacy firewall.
+  data and refresh, and a few DAX forms are left (G30). DirectQuery tables are read live only
+  from sources the session allows; only visuals of simple aggregates are grouped at the source,
+  the rest read rows (capped), and none of it has been compared with Desktop (G10).
+- **Data sources: connectors tested against fake and test servers only.** SQL Server (with
+  Entra ID and Windows NTLM logins), Web, OData and SharePoint are tested only against local
+  test servers and a local sign-in provider, never a real tenant, Azure SQL, SharePoint Online
+  or a domain server; no Kerberos. Databricks has not been tried against a real workspace, and
+  Snowflake against one trial account only. The privacy firewall has not been compared with
+  Desktop's. Other connectors are reported, not run, and a connector runs only when the caller
+  allows it: building a new PBIX without a data cache does not compute those tables.
 - **Server and Kubernetes are a preview.** OIDC is tested only against a local test provider,
   never a real identity provider; the Helm charts and the controller only in a local kind
   cluster, never on a managed cluster or under load; one controller replica.
@@ -123,16 +150,21 @@ BIcraft is pre-1.0 and under active development (see the [roadmap](ROADMAP.md)).
 - **Power BI.** Files and visuals are checked in Power BI Desktop; the Power BI service and
   Report Server are not tested. BIcraft's visuals are not certified, so they cannot be exported
   to PowerPoint or PDF from the service.
-- **No release yet.** Nothing is published as a binary, and the release workflow has never run;
-  the checks run on the maintainers' machines (Windows and WSL Ubuntu), not yet on public CI.
+- **Large tables.** A 20 M-row table BIcraft built opens in Desktop; a refresh of more than
+  16.7 M rows has not been opened in Desktop, sources other than CSV are loaded whole in memory,
+  and the 100 M-row bench file BIcraft builds itself was measured once, not checked against
+  reference results (G31, G50).
+- **Unsigned binaries.** The release archives are not code-signed (Windows SmartScreen may warn on
+  first run), and the Linux desktop app has not been run in a full desktop session.
 
 Every known shortfall is listed in [docs/gaps.md](docs/gaps.md); the plan is in
 [ROADMAP.md](ROADMAP.md).
 
 ## Getting started
 
-Download a release archive ([Downloads](#downloads)), or build from source with Rust 1.95 or
-newer:
+Download a release archive ([Downloads](#downloads)), install the CLI from crates.io with
+`cargo install bicraft-cli` once 0.2.0 is published there, or build from source with Rust 1.95
+or newer:
 
 ```sh
 git clone <this repository> bicraft
@@ -256,15 +288,15 @@ egui UI and BIcraft's fourteen Power BI visuals. [ROADMAP.md](ROADMAP.md) says w
 
 ## Downloads
 
-The first release is **v0.1.0**. Its archives are on the
-[releases page](https://github.com/digorpeptra/BIcraft/releases), with `SHA256SUMS`, one
+The current release is **v0.2.0** (the first, v0.1.0, came out on 2026-11-28). Its archives are
+on the [releases page](https://github.com/digorpeptra/BIcraft/releases), with `SHA256SUMS`, one
 checksum per archive. Each archive holds both programs: `bicraft`, the desktop app, and
 `bicraft-cli`, the command-line tool and MCP server.
 
 | Platform | Archive | Holds |
 |---|---|---|
-| Windows x64 (Windows 10 or later) | `bicraft-0.1.0-windows-x64.zip` | `bicraft.exe`, `bicraft-cli.exe` and `install.ps1` at the top; the README, `docs/mcp.md`, the visuals, the licences and the notices |
-| Linux x64 (glibc) | `bicraft-0.1.0-linux-x64.tar.gz` | `bin/bicraft`, `bin/bicraft-cli` and `install.sh`; under `share/`, the menu entry, icons, file types (.pbix, .pbit, .pbip) and AppStream metadata of the app, the README, the MCP reference, the licences and the notices (`share/doc/bicraft/`) and the visuals (`share/bicraft/visuals/`) |
+| Windows x64 (Windows 10 or later) | `bicraft-0.2.0-windows-x64.zip` | `bicraft.exe`, `bicraft-cli.exe` and `install.ps1` at the top; the README, `docs/mcp.md`, the visuals, the licences and the notices |
+| Linux x64 (glibc) | `bicraft-0.2.0-linux-x64.tar.gz` | `bin/bicraft`, `bin/bicraft-cli` and `install.sh`; under `share/`, the menu entry, icons, file types (.pbix, .pbit, .pbip) and AppStream metadata of the app, the README, the MCP reference, the licences and the notices (`share/doc/bicraft/`) and the visuals (`share/bicraft/visuals/`) |
 
 Both run from the extracted folder. `install.ps1` copies the two programs to
 `%LOCALAPPDATA%\bicraft\bin`; `install.sh` copies `bin/` and `share/` under `~/.local` (or a
@@ -280,6 +312,18 @@ render of a project, `bicraft FILE --render`), but not yet run in a full Linux d
 The archives are built by `cargo xtask dist`, locally or by the GitHub workflow
 `.github/workflows/release.yml` for a `v*` tag; [docs/releasing.md](docs/releasing.md) describes
 both. You can also build from source, as in [Getting started](#getting-started).
+
+**From crates.io.** Once 0.2.0 is published there, the command-line tool and MCP server will also
+install with Cargo (Rust 1.95 or newer):
+
+```sh
+cargo install bicraft-cli
+```
+
+Only `bicraft-cli` and the library crates it uses are published; the desktop app is not. A
+`bicraft-cli` built from crates.io has no browser app (its `/app/` page says so) and usually no
+commit in `--version`; use a release archive for the desktop app and the browser app
+([docs/releasing.md](docs/releasing.md#cratesio)).
 
 ## Interoperability
 

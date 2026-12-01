@@ -14,6 +14,11 @@
 //! - `GET /api/events`: Server-Sent Events. Each publish sends `event: snapshot` whose data is
 //!   `{"revision","seq","snapshot"}`; `snapshot` is omitted when the JSON exceeds 1 MiB (the page
 //!   then fetches `/api/state`). Comment keepalives are sent every 15 s.
+//! - `GET /api/contrast/<page>`: page `<page>` (0-based) of the latest snapshot drawn in high
+//!   contrast by the renderer, with its hit map, for the page's high-contrast option
+//!   (`contrast.rs`); its image is served at `/api/asset/<id>`.
+//! - `GET /api/drawn/<page>`: the same in the page's own colours, for page.html's report-page
+//!   tooltips (the tooltip page under the hovered point).
 //! - `POST /api/open-in-desktop`: opens the session's saved file with the OS default application
 //!   (Power BI Desktop), when the server was started with an opener ([`start_with`]). Only the
 //!   path the front end set with [`ViewHandle::set_open_target`] is opened, never one from the
@@ -25,6 +30,10 @@
 //!   which owns the session ([`ViewHandle::next_interaction`]); its answer is the response, and the
 //!   new state reaches the page as the next snapshot. Same protections as the open-in-Desktop
 //!   route: the per-run token, `Origin` and `Sec-Fetch-Site`.
+//! - `GET /api/download/<id>`: a file the front end made for the page (an export of a visual's
+//!   data, a PDF of the report), offered with [`ViewHandle::offer_download`] in answer to an
+//!   interaction. Same token and origin checks as the POST routes (the page fetches it with its
+//!   token and saves it); `id` is random, each file is served for 10 minutes, at most 8 are kept.
 //! - `GET /api/asset/<id>`: an image the snapshot references (report wallpaper, backgrounds, image
 //!   visuals), published with [`ViewHandle::publish_with_assets`]. `id` is a content hash
 //!   (16-64 lowercase hex digits), so responses are cached as immutable. Only PNG, JPEG, GIF, WebP
@@ -61,6 +70,7 @@ use bicraft_http::{
 };
 use serde_json::{Value, json};
 
+mod contrast;
 pub mod control;
 pub mod webui;
 
@@ -218,6 +228,24 @@ pub const MAX_ASSET_BYTES: usize = 16 << 20;
 pub const MAX_ASSETS_TOTAL_BYTES: usize = 128 << 20;
 /// Most assets kept for one snapshot.
 pub const MAX_ASSETS: usize = 1024;
+/// The download route's prefix ([`ViewHandle::offer_download`]).
+pub const DOWNLOAD_ROUTE: &str = "/api/download/";
+/// Largest file offered for download.
+pub const MAX_DOWNLOAD_BYTES: usize = 64 << 20;
+/// Files offered for download at most (the oldest goes first).
+const MAX_DOWNLOADS: usize = 8;
+/// How long a file stays offered.
+const DOWNLOAD_TTL: Duration = Duration::from_secs(600);
+
+/// A file offered at `/api/download/<id>`.
+struct Download {
+    id: String,
+    /// The name the browser saves it under (ASCII letters, digits, space, `.`, `_`, `-`).
+    name: String,
+    mime: &'static str,
+    bytes: Arc<[u8]>,
+    at: Instant,
+}
 
 /// The latest published snapshot, serialized once.
 struct Latest {
@@ -253,6 +281,9 @@ struct Shared {
     control: Option<control::Relay>,
     latest: Mutex<Latest>,
     assets: Mutex<Assets>,
+    downloads: Mutex<Vec<Download>>,
+    /// The high-contrast pages drawn lately (`GET /api/contrast/<page>`).
+    contrast: Mutex<Vec<contrast::Drawn>>,
     changed: Condvar,
     stop: AtomicBool,
     connections: Arc<Connections>,
@@ -372,6 +403,37 @@ impl ViewHandle {
         self.shared.interact.is_some()
     }
 
+    /// Offers `bytes` to the page as file `name` (a `.pdf`, `.csv` or `.xlsx`), and returns the
+    /// URL the page fetches it from (`api/download/<id>`, relative to the page). `None` when
+    /// interactions are disabled, the type is not one of those, or the file is larger than
+    /// [`MAX_DOWNLOAD_BYTES`].
+    pub fn offer_download(&self, name: &str, bytes: Vec<u8>) -> Option<String> {
+        self.shared.interact.as_ref()?;
+        let ext = Path::new(name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)?;
+        let mime = download_mime(&ext)?;
+        if bytes.len() > MAX_DOWNLOAD_BYTES {
+            return None;
+        }
+        let id = random_token();
+        let mut list = self.shared.downloads.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        list.retain(|d| now.saturating_duration_since(d.at) < DOWNLOAD_TTL);
+        while list.len() >= MAX_DOWNLOADS {
+            list.remove(0);
+        }
+        list.push(Download {
+            id: id.clone(),
+            name: download_name(name, &ext),
+            mime,
+            bytes: Arc::from(bytes),
+            at: now,
+        });
+        Some(format!("{}{id}", DOWNLOAD_ROUTE.trim_start_matches('/')))
+    }
+
     /// Replaces the served assets (the previous set is dropped); see
     /// [`ViewHandle::publish_with_assets`].
     pub fn publish_assets(&self, assets: impl IntoIterator<Item = Asset>) -> usize {
@@ -404,6 +466,86 @@ impl ViewHandle {
         drop(old);
         accepted
     }
+}
+
+/// The `Content-Type` of a file offered for download, by its extension.
+fn download_mime(ext: &str) -> Option<&'static str> {
+    match ext {
+        "pdf" => Some("application/pdf"),
+        "csv" => Some("text/csv; charset=utf-8"),
+        "xlsx" => Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+        _ => None,
+    }
+}
+
+/// A file name safe in a `Content-Disposition` header: ASCII letters, digits, space, `.`, `_`
+/// and `-` kept, anything else `_`, at most 100 characters, ending in `.ext`.
+fn download_name(name: &str, ext: &str) -> String {
+    let stem = Path::new(name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("export");
+    let mut s: String = stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, ' ' | '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(100)
+        .collect();
+    let t = s.trim_matches(|c: char| c == ' ' || c == '.').to_string();
+    s = if t.is_empty() { "export".into() } else { t };
+    format!("{s}.{ext}")
+}
+
+/// `GET /api/download/<id>`: a file offered with [`ViewHandle::offer_download`]. Checks, in
+/// order: interactions are enabled (404), the request comes from this server's page (403), the id
+/// is well formed (400) and offered (404).
+fn serve_download(stream: &mut TcpStream, shared: &Shared, request: &Request) {
+    let (Some(_), Some(token)) = (&shared.interact, &shared.token) else {
+        respond_status(stream, Status::NotFound, &[]);
+        return;
+    };
+    if same_origin(request, token).is_err() {
+        respond_status(stream, Status::Forbidden, &[]);
+        return;
+    }
+    let id = request.path.strip_prefix(DOWNLOAD_ROUTE).unwrap_or_default();
+    if id.len() != 32
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        respond_status(stream, Status::BadRequest, &[]);
+        return;
+    }
+    let found = {
+        let list = shared.downloads.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        list.iter()
+            .find(|d| same_token(&d.id, id) && now.saturating_duration_since(d.at) < DOWNLOAD_TTL)
+            .map(|d| (d.name.clone(), d.mime, Arc::clone(&d.bytes)))
+    };
+    let Some((name, mime, bytes)) = found else {
+        respond_status(stream, Status::NotFound, &[("Cache-Control", "no-store")]);
+        return;
+    };
+    let disposition = format!("attachment; filename=\"{name}\"");
+    let _ = write_response(
+        stream,
+        Status::Ok,
+        mime,
+        &[
+            ("Cache-Control", "no-store"),
+            ("Content-Disposition", disposition.as_str()),
+            ("Content-Security-Policy", "default-src 'none'; sandbox"),
+            ("Cross-Origin-Resource-Policy", "same-origin"),
+        ],
+        &bytes,
+    );
 }
 
 /// Asset ids are content hashes: 16 to 64 lowercase hex digits, nothing else.
@@ -522,6 +664,8 @@ pub fn start_with(addr: SocketAddr, options: ViewOptions) -> io::Result<ViewHand
             seq: 0,
         }),
         assets: Mutex::new(Arc::new(HashMap::new())),
+        downloads: Mutex::new(Vec::new()),
+        contrast: Mutex::new(Vec::new()),
         changed: Condvar::new(),
         stop: AtomicBool::new(false),
         connections: Connections::new(MAX_CONNECTIONS, None),
@@ -658,6 +802,23 @@ fn handle_connection(mut stream: TcpStream, shared: &Shared) {
         path if path.starts_with("/api/asset/") => {
             serve_asset(&mut stream, shared, path, request.if_none_match.as_deref());
         }
+        path if path.starts_with(DOWNLOAD_ROUTE) => serve_download(&mut stream, shared, &request),
+        path if path.starts_with(contrast::ROUTE) => {
+            contrast::serve(
+                &mut stream,
+                shared,
+                path.trim_start_matches(contrast::ROUTE),
+                true,
+            );
+        }
+        path if path.starts_with(contrast::DRAWN_ROUTE) => {
+            contrast::serve(
+                &mut stream,
+                shared,
+                path.trim_start_matches(contrast::DRAWN_ROUTE),
+                false,
+            );
+        }
         "/api/events" => {
             serve_events(&mut stream, shared);
             // The stream is open-ended; no lingering drain.
@@ -684,7 +845,13 @@ fn serve_asset(stream: &mut TcpStream, shared: &Shared, path: &str, if_none_matc
         return;
     }
     let assets = shared.assets();
-    let Some((mime, bytes)) = assets.get(id) else {
+    // a high-contrast page drawn for `GET /api/contrast/<page>`, else an asset of the snapshot
+    let drawn = contrast::png(shared, id);
+    let Some((mime, bytes)) = drawn
+        .as_ref()
+        .map(|png| ("image/png", png))
+        .or_else(|| assets.get(id).map(|(m, b)| (*m, b)))
+    else {
         respond_status(stream, Status::NotFound, &[("Cache-Control", "no-store")]);
         return;
     };

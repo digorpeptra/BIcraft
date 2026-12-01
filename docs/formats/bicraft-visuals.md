@@ -361,4 +361,4 @@ dumbbells drew as `bicraft-cli render` draws them. On those dumbbells the close 
 more height than the plot has, so both drawers push the top ones above the plot, over the legend
 and past the visual's top edge (clipped by Desktop's frame) ([chart-pack.md](chart-pack.md)
 "Seen in Desktop"). Fixed in 1.3.2.0 ("Dumbbell and slope chart"), checked by the golden cases,
-not yet opened in Desktop.
+seen in Desktop 2.160.1151.0 on 2026-12-01 as `bicraft-cli render` draws it ([chart-pack.md](chart-pack.md) "The 2026-11-25 changes in Desktop").

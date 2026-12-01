@@ -1,0 +1,25 @@
+[package]
+name = "bicraft-snowflake"
+description = "Snowflake connector of BIcraft's Power Query evaluator (SQL API v2 over HTTPS), run only when explicitly allowed"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
+
+[dependencies]
+bicraft-locale.workspace = true
+bicraft-env.workspace = true
+bicraft-data.workspace = true
+serde_json.workspace = true
+# Result partitions may come gzip-compressed (`Content-Encoding: gzip`); the workspace's flate2
+# (pure-Rust backend) decodes them.
+flate2.workspace = true
+# The same blocking HTTPS client as crates/databricks (rustls with ring, webpki-roots): no async
+# runtime, no OpenSSL. Licences in THIRD_PARTY_NOTICES.md.
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+
+[lints]
+workspace = true

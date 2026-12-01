@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use bicraft_render::hits::{Hit, HitAction, HitShape};
+use bicraft_render::hits::Hit;
 use bicraft_render::{FontBook, RenderOptions};
 use serde_json::{Value, json};
 
@@ -35,34 +35,6 @@ fn is_own(v: &Value) -> bool {
         .and_then(Value::as_str)
         .and_then(crate::builtin_visuals::find)
         .is_some()
-}
-
-fn shape_json(s: &HitShape) -> Value {
-    match s {
-        HitShape::Rect { x, y, w, h } => json!({"rect": [x, y, w, h]}),
-        HitShape::Circle { cx, cy, r } => json!({"circle": [cx, cy, r]}),
-        HitShape::Polygon { rings } => {
-            json!({"poly": rings.first().map(|r| r.iter().map(|(x, y)| json!([x, y])).collect::<Vec<_>>()).unwrap_or_default()})
-        }
-        HitShape::Sector { .. } => {
-            let (x, y, w, h) = s.bounds();
-            json!({"rect": [x, y, w, h]})
-        }
-    }
-}
-
-fn hit_json(h: &Hit) -> Option<Value> {
-    let (action, ctrl) = match &h.action {
-        HitAction::Send { action, ctrl } => (action.clone(), *ctrl),
-        HitAction::None if !h.tip.is_empty() => (Value::Null, false),
-        _ => return None,
-    };
-    Some(json!({
-        "shape": shape_json(&h.shape),
-        "action": action,
-        "ctrl": ctrl,
-        "tip": h.tip.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(),
-    }))
 }
 
 /// The snapshot `base` (the session's, without pages) with page `page` holding visual `v` alone,
@@ -148,7 +120,7 @@ pub fn add_drawings(snap: &mut Value, assets: &HashMap<String, Arc<[u8]>>) -> Ve
         let hits: Vec<Value> = img
             .hits
             .iter()
-            .filter_map(hit_json)
+            .filter_map(Hit::to_json)
             .take(MAX_VISUAL_HITS)
             .collect();
         let drawing = json!({
@@ -173,35 +145,4 @@ pub fn add_drawings(snap: &mut Value, assets: &HashMap<String, Arc<[u8]>>) -> Ve
         }
     }
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn hits_become_json_shapes() {
-        let h = Hit {
-            visual: "v".into(),
-            shape: HitShape::Polygon {
-                rings: vec![vec![(0.0, 0.0), (4.0, 0.0), (4.0, 3.0)]],
-            },
-            action: HitAction::Send {
-                action: json!({"action": "select", "point": [{"c": 0, "v": "a"}]}),
-                ctrl: true,
-            },
-            tip: vec![("K".into(), "a".into())],
-            item: None,
-        };
-        let j = hit_json(&h).unwrap();
-        assert_eq!(j["shape"]["poly"], json!([[0.0, 0.0], [4.0, 0.0], [4.0, 3.0]]));
-        assert_eq!(j["ctrl"], true);
-        assert_eq!(j["tip"], json!([["K", "a"]]));
-        let none = Hit {
-            action: HitAction::None,
-            tip: Vec::new(),
-            ..h
-        };
-        assert!(hit_json(&none).is_none());
-    }
 }

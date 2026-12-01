@@ -284,6 +284,7 @@ image-webp (MIT OR Apache-2.0), all pure Rust, through Cargo.
 unmodified: egui, eframe, egui-wgpu, egui-winit, epaint, emath, ecolor and wgpu (MIT OR
 Apache-2.0), winit and its platform crates (Apache-2.0 and MIT), accesskit (MIT OR Apache-2.0),
 rfd (MIT), sys-locale (MIT OR Apache-2.0), windows-registry (MIT OR Apache-2.0, Windows only),
+zbus (MIT, Linux only: the desktop portal's contrast setting; already linked through accesskit),
 the same HTTPS client as the Databricks connector (below), and at build time resvg, tiny-skia and
 winresource (MIT) for its icon. egui embeds its default fonts (`epaint_default_fonts`): Ubuntu
 Light (Ubuntu Font Licence 1.0), Hack (MIT and Bitstream Vera licence), Noto Emoji (OFL-1.1) and
@@ -335,6 +336,19 @@ reads OData `$metadata` with `roxmltree` (MIT OR Apache-2.0), already linked for
 | `subtle` | BSD-3-Clause |
 | `webpki-roots` (Mozilla's root certificates) | CDLA-Permissive-2.0 |
 | `rpassword`, `rtoolbox` (CLI masked prompt) | Apache-2.0 |
+
+## Connector sign-in: Windows authentication and the credential store
+
+`crates/sqlserver` (Windows authentication, NTLM through SSPI or in Rust) and `crates/auth`
+(remembered sign-ins in the Windows Credential Manager), and so the `bicraft-cli` binary and the
+desktop app, link these crates from crates.io, under their own permissive licences (no source was
+copied; [docs/sign-in.md](docs/sign-in.md)):
+
+| Crate | Licence |
+|---|---|
+| `winauth`, `md5`, `base64` 0.10, `rand` 0.7, `rand_core`, `rand_chacha`, `rand_hc`, `ppv-lite86`, `getrandom` 0.1, `winapi` and its `winapi-*-pc-windows-gnu` crates | MIT OR Apache-2.0 |
+| `byteorder` | Unlicense OR MIT |
+| `keyring-core`, `windows-native-keyring-store` (Windows only) | MIT OR Apache-2.0 |
 
 ## TypeScript compiler of custom visual projects (swc)
 

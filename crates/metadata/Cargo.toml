@@ -1,9 +1,15 @@
 [package]
 name = "bicraft-metadata"
-description = "L3: Analysis Services metadata.sqlitedb (TMSCHEMA tables) <-> semantic model"
+description = "Reader and writer of the Analysis Services metadata.sqlitedb (TMSCHEMA tables) inside PBIX files; part of BIcraft"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
+keywords = ["power-bi", "pbix", "tabular", "sqlite"]
+categories = ["parser-implementations"]
 
 [dependencies]
 bicraft-locale.workspace = true

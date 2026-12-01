@@ -298,14 +298,14 @@ it no longer matches the checklist.
 <!-- HEADLINE -->
 | Number | Value | Kind |
 |---|---|---|
-| **Authoring features done** | **127 of 145 (88%)**; 14 partial, 4 missing | **measured**: `cargo xtask parity` over [parity-checklist.md](parity-checklist.md) (each row's status is a judgement against the evidence below) |
-| Authoring, weighted by priority | **95%** (P0 99%, P1 96%, P2 84%) | **measured**: `cargo xtask parity` over [parity-checklist.md](parity-checklist.md) (each row's status is a judgement against the evidence below) |
-| Authoring items with a button in the app | **141 of 141** BIcraft has | **measured**: `cargo xtask parity` over [parity-checklist.md](parity-checklist.md) (each row's status is a judgement against the evidence below) |
+| **Authoring features done** | **128 of 145 (88%)**; 15 partial, 2 missing | **measured**: `cargo xtask parity` over [parity-checklist.md](parity-checklist.md) (each row's status is a judgement against the evidence below) |
+| Authoring, weighted by priority | **96%** (P0 99%, P1 97%, P2 86%) | **measured**: `cargo xtask parity` over [parity-checklist.md](parity-checklist.md) (each row's status is a judgement against the evidence below) |
+| Authoring items with a button in the app | **143 of 143** BIcraft has | **measured**: `cargo xtask parity` over [parity-checklist.md](parity-checklist.md) (each row's status is a judgement against the evidence below) |
 | **Viewer: `bicraft-cli render` (PNG)** | **25 of 33 (76%)** done, weighted 89% | **measured**: `cargo xtask parity` over [parity-checklist.md](parity-checklist.md) (each row's status is a judgement against the evidence below) |
 | **Viewer: Web viewer (`bicraft-cli view`, page.html)** | **28 of 56 (50%)** done, weighted 64% | **measured**: `cargo xtask parity` over [parity-checklist.md](parity-checklist.md) (each row's status is a judgement against the evidence below) |
 | **Viewer: BIcraft app (egui, desktop and browser)** | **47 of 56 (84%)** done, weighted 92% | **measured**: `cargo xtask parity` over [parity-checklist.md](parity-checklist.md) (each row's status is a judgement against the evidence below) |
-| **Desktop UI controls covered** | **71%** of 510 in-scope controls (223 done, 283 partial, 4 missing; 93 groups, 538 controls read, 28 out of scope) | **measured**: `cargo xtask parity` over the inventory of [parity-checklist.md](parity-checklist.md) (controls counted in Desktop as a black box; each group's status a judgement) |
-| Engine commands | **306** | **measured**: `cargo xtask parity` counts the `COMMANDS` table of `crates/engine/src/commands.rs` |
+| **Desktop UI controls covered** | **73%** of 510 in-scope controls (239 done, 267 partial, 4 missing; 93 groups, 538 controls read, 28 out of scope) | **measured**: `cargo xtask parity` over the inventory of [parity-checklist.md](parity-checklist.md) (controls counted in Desktop as a black box; each group's status a judgement) |
+| Engine commands | **317** | **measured**: `cargo xtask parity` counts the `COMMANDS` table of `crates/engine/src/commands.rs` |
 <!-- /HEADLINE -->
 
 | Number | Value | Kind |

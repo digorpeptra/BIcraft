@@ -602,7 +602,8 @@ fn add_entity_without_query(
 // .pbids
 // ---------------------------------------------------------------------------------------------
 
-fn read_pbids(name: &str, bytes: &[u8]) -> Result<Imported, String> {
+/// The connections of a `.pbids` file (each `{details: {protocol, address, query?}, mode?}`).
+fn pbids_connections(bytes: &[u8]) -> Result<Vec<Value>, String> {
     let v = parse_json(bytes, "the .pbids file")?;
     let conns = v
         .get("connections")
@@ -614,13 +615,18 @@ fn read_pbids(name: &str, bytes: &[u8]) -> Result<Imported, String> {
     if conns.len() > MAX_OBJECTS {
         return Err(format!("the .pbids file has more than {MAX_OBJECTS} connections"));
     }
-    let mut out = Imported {
-        kind: Kind::Pbids,
-        model: new_model(name, None),
-        statistics: None,
-        notes: Vec::new(),
-    };
-    for (i, c) in conns.iter().enumerate() {
+    Ok(conns.clone())
+}
+
+/// A connection's protocol, its address and its native query.
+struct PbidsConn<'a> {
+    protocol: &'a str,
+    addr: &'a Value,
+    query: Option<&'a str>,
+}
+
+impl<'a> PbidsConn<'a> {
+    fn of(c: &'a Value, i: usize) -> Result<Self, String> {
         let d = c
             .get("details")
             .ok_or(format!("connection {}: no `details`", i + 1))?;
@@ -628,17 +634,113 @@ fn read_pbids(name: &str, bytes: &[u8]) -> Result<Imported, String> {
             .get("protocol")
             .and_then(Value::as_str)
             .ok_or(format!("connection {}: no `details.protocol`", i + 1))?;
-        let addr = d.get("address").cloned().unwrap_or(Value::Null);
-        let a = |k: &str| addr.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
-        let query = d
-            .get("query")
-            .and_then(Value::as_str)
-            .filter(|q| !q.trim().is_empty());
-        let need = |k: &str| a(k).ok_or(format!("connection {} ({protocol}): no `address.{k}`", i + 1));
+        Ok(PbidsConn {
+            protocol,
+            addr: d.get("address").unwrap_or(&Value::Null),
+            query: d
+                .get("query")
+                .and_then(Value::as_str)
+                .filter(|q| !q.trim().is_empty()),
+        })
+    }
+
+    fn a(&self, k: &str) -> Option<&'a str> {
+        self.addr.get(k).and_then(Value::as_str).filter(|s| !s.is_empty())
+    }
+
+    fn need(&self, k: &str, i: usize) -> Result<&'a str, String> {
+        self.a(k).ok_or(format!(
+            "connection {} ({}): no `address.{k}`",
+            i + 1,
+            self.protocol
+        ))
+    }
+}
+
+/// What `source.navigate` takes to list connection `i` of a `.pbids` file (its Navigator), and
+/// whether that reaches over the network (a database or a URL: the caller connects, with its
+/// credentials, by running `source.navigate` with these parameters). `Err`: why the connection
+/// has no Navigator in BIcraft.
+pub(crate) fn pbids_navigate(c: &Value, i: usize) -> Result<(Value, bool), String> {
+    let k = PbidsConn::of(c, i)?;
+    match k.protocol.to_ascii_lowercase().as_str() {
+        "tds" => {
+            let server = k.need("server", i)?;
+            let db = k.a("database").ok_or(format!(
+                "connection {} names a server without a database: the Navigator lists one database's tables",
+                i + 1
+            ))?;
+            let mut p = json!({"kind": "sqlserver", "server": server, "database": db});
+            if let (Some(q), Some(o)) = (k.query, p.as_object_mut()) {
+                o.insert("query".into(), json!(q));
+            }
+            Ok((p, true))
+        }
+        "folder" => Ok((json!({"kind": "folder", "path": k.need("path", i)?}), false)),
+        "file" => {
+            let path = k.need("path", i)?;
+            let ext = path
+                .rsplit_once('.')
+                .map(|(_, e)| e.to_ascii_lowercase())
+                .unwrap_or_default();
+            let kind = match ext.as_str() {
+                "csv" | "txt" | "tsv" => "csv",
+                "xlsx" | "xlsm" => "excel",
+                "json" => "json",
+                _ => {
+                    return Err(format!(
+                        "connection {}: the Navigator lists Excel workbooks, text and JSON files, not a .{ext} file",
+                        i + 1
+                    ));
+                }
+            };
+            Ok((json!({"kind": kind, "path": path}), false))
+        }
+        "odata" => Ok((json!({"kind": "odata", "url": k.need("url", i)?}), true)),
+        "http" => Ok((json!({"kind": "web", "url": k.need("url", i)?}), true)),
+        "sharepoint-list" => Ok((json!({"kind": "sharepoint_list", "url": k.need("url", i)?}), true)),
+        other => Err(format!(
+            "connection {} ({other}): BIcraft has no Navigator for this protocol",
+            i + 1
+        )),
+    }
+}
+
+/// Every connection of a `.pbids` file with its Navigator's parameters (`navigate`, `network`)
+/// or the reason it has none (`reason`).
+pub(crate) fn pbids_navigation(bytes: &[u8]) -> Result<Vec<Value>, String> {
+    let conns = pbids_connections(bytes)?;
+    Ok(conns
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let protocol = PbidsConn::of(c, i).map(|k| k.protocol.to_string()).ok();
+            match pbids_navigate(c, i) {
+                Ok((p, network)) => {
+                    json!({"connection": i + 1, "protocol": protocol, "navigate": p, "network": network})
+                }
+                Err(e) => json!({"connection": i + 1, "protocol": protocol, "reason": e}),
+            }
+        })
+        .collect())
+}
+
+fn read_pbids(name: &str, bytes: &[u8]) -> Result<Imported, String> {
+    let conns = pbids_connections(bytes)?;
+    let mut out = Imported {
+        kind: Kind::Pbids,
+        model: new_model(name, None),
+        statistics: None,
+        notes: Vec::new(),
+    };
+    for (i, c) in conns.iter().enumerate() {
+        let k = PbidsConn::of(c, i)?;
+        let protocol = k.protocol;
+        let need = |key: &str| k.need(key, i);
         let expr = match protocol.to_ascii_lowercase().as_str() {
             "tds" => {
                 let server = need("server")?;
-                match (a("database"), query) {
+                match (k.a("database"), k.query) {
                     (Some(db), Some(q)) => {
                         format!("Sql.Database({}, {}, [Query = {}])", lit(server), lit(db), lit(q))
                     }
@@ -648,7 +750,7 @@ fn read_pbids(name: &str, bytes: &[u8]) -> Result<Imported, String> {
             }
             "analysis-services" => {
                 let server = need("server")?;
-                match a("database") {
+                match k.a("database") {
                     Some(db) => format!("AnalysisServices.Database({}, {})", lit(server), lit(db)),
                     None => format!("AnalysisServices.Databases({})", lit(server)),
                 }
@@ -673,6 +775,14 @@ fn read_pbids(name: &str, bytes: &[u8]) -> Result<Imported, String> {
         out.notes.push(format!(
             "table `{table}` reads the {protocol} source; its columns come from the query (load them with table.import and replace: true, or refresh in Power BI Desktop)"
         ));
+    }
+    if let Ok(nav) = pbids_navigation(bytes)
+        && nav.iter().any(|c| c.get("navigate").is_some())
+    {
+        out.notes.push(
+            "source.navigate {path} on the .pbids lists its source's items, as Get data's Navigator does"
+                .into(),
+        );
     }
     Ok(out)
 }
@@ -886,6 +996,8 @@ fn dax_model(name: &str, doc: &Value, notes: &mut Vec<String>) -> Result<Semanti
 /// The storage statistics of `DaxModel.json`: per table and column, and per relationship.
 fn vpax_statistics(doc: &Value) -> (Vec<Value>, Vec<Value>) {
     let mut tables = Vec::new();
+    // column objects by `$id`, for the relationships' references
+    let mut by_id: HashMap<String, String> = HashMap::new();
     for t in items(doc.get("Tables")).iter().take(MAX_OBJECTS) {
         let Some(name) = text(t.get("TableName")) else {
             continue;
@@ -893,6 +1005,10 @@ fn vpax_statistics(doc: &Value) -> (Vec<Value>, Vec<Value>) {
         let mut cols = Vec::new();
         let mut total = 0u64;
         for c in items(t.get("Columns")).iter().take(MAX_OBJECTS) {
+            if let (Some(id), Some(cname)) = (c.get("$id").and_then(Value::as_str), text(c.get("ColumnName")))
+            {
+                by_id.insert(id.to_string(), format!("{name}[{cname}]"));
+            }
             let size = num(c.get("TotalSize"));
             total = total.saturating_add(size);
             cols.push(json!({
@@ -920,12 +1036,19 @@ fn vpax_statistics(doc: &Value) -> (Vec<Value>, Vec<Value>) {
             "columns": cols,
         }));
     }
+    let col = |v: Option<&Value>| -> Option<String> {
+        let o = v?.as_object()?;
+        let id = o.get("$ref").or_else(|| o.get("$id"))?.as_str()?;
+        by_id.get(id).cloned()
+    };
     let rels = items(doc.get("Relationships"))
         .iter()
         .take(MAX_OBJECTS)
         .map(|r| {
             json!({
                 "name": text(r.get("Name")),
+                "from": col(r.get("FromColumn")),
+                "to": col(r.get("ToColumn")),
                 "used_size_from": num(r.get("UsedSizeFrom")),
                 "used_size_to": num(r.get("UsedSizeTo")),
                 "missing_keys": num(r.get("MissingKeys")),
@@ -934,6 +1057,122 @@ fn vpax_statistics(doc: &Value) -> (Vec<Value>, Vec<Value>) {
         })
         .collect();
     (tables, rels)
+}
+
+/// `model.storage_stats` of a new model read from a `.vpax` file: the file's statistics
+/// ([`vpax_statistics`]) in the command's shape, `source` `"vpax"`. The file has no segments,
+/// partitions or refresh times: those fields are left out, and `segments: true` is refused.
+pub(crate) fn vpax_storage_stats(stats: &Value, params: &Value) -> Result<Value, String> {
+    crate::params::allow(params, &["table", "columns", "segments", "row_number"])?;
+    let only = crate::params::opt_str(params, "table")?;
+    let with_columns = crate::params::opt_bool(params, "columns")?.unwrap_or(true);
+    let with_row_number = crate::params::opt_bool(params, "row_number")?.unwrap_or(false);
+    if crate::params::opt_bool(params, "segments")? == Some(true) {
+        return Err("a .vpax file's statistics have no segments: segments need stored data".into());
+    }
+    let tables = stats
+        .get("tables")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let name_of = |t: &Value| {
+        t.get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    if let Some(n) = only
+        && !tables.iter().any(|t| name_of(t).eq_ignore_ascii_case(n))
+    {
+        return Err(format!("the .vpax file has no table named '{n}'"));
+    }
+    let u = |v: &Value, k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let total: u64 = tables
+        .iter()
+        .map(|t| u(t, "total_size"))
+        .fold(0, u64::saturating_add);
+    let sum = |cols: &[Value], k: &str| cols.iter().map(|c| u(c, k)).fold(0u64, u64::saturating_add);
+    let out_tables: Vec<Value> = tables
+        .iter()
+        .filter(|t| only.is_none_or(|n| name_of(t).eq_ignore_ascii_case(n)))
+        .map(|t| {
+            let cols = t.get("columns").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+            let size = u(t, "total_size");
+            let mut v = json!({
+                "name": name_of(t),
+                "rows": u(t, "rows"),
+                "total_size": size,
+                "percent_of_model": if total == 0 { 0.0 } else { size as f64 * 100.0 / total as f64 },
+                "columns_size": u(t, "columns_size"),
+                "dictionary_size": sum(cols, "dictionary_size"),
+                "data_size": sum(cols, "data_size"),
+                "hierarchy_size": sum(cols, "hierarchies_size"),
+                "user_hierarchies_size": u(t, "user_hierarchies_size"),
+                "referential_integrity_violations": u(t, "referential_integrity_violations"),
+            });
+            if with_columns && let Some(o) = v.as_object_mut() {
+                let rows = u(t, "rows");
+                let list: Vec<Value> = cols
+                    .iter()
+                    .filter(|c| with_row_number || c.get("row_number").and_then(Value::as_bool) != Some(true))
+                    .map(|c| {
+                        let card = u(c, "cardinality");
+                        json!({
+                            "name": c.get("name"),
+                            "encoding": c.get("encoding").and_then(Value::as_str).map(str::to_ascii_lowercase),
+                            "cardinality": card,
+                            "selectivity": if rows == 0 { 0.0 } else { card as f64 / rows as f64 },
+                            "is_row_number": c.get("row_number").and_then(Value::as_bool).unwrap_or(false),
+                            "dictionary_size": u(c, "dictionary_size"),
+                            "data_size": u(c, "data_size"),
+                            "hierarchy_size": u(c, "hierarchies_size"),
+                            "total_size": u(c, "total_size"),
+                        })
+                    })
+                    .collect();
+                o.insert("columns".into(), Value::Array(list));
+            }
+            v
+        })
+        .collect();
+    let relationships: Vec<Value> = stats
+        .get("relationships")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .filter(|r| {
+            only.is_none_or(|n| {
+                ["from", "to"].iter().any(|k| {
+                    r.get(*k)
+                        .and_then(Value::as_str)
+                        .and_then(|c| c.split_once('['))
+                        .is_some_and(|(t, _)| t.eq_ignore_ascii_case(n))
+                })
+            })
+        })
+        .map(|r| {
+            let (from, to) = (u(r, "used_size_from"), u(r, "used_size_to"));
+            json!({
+                "name": r.get("name"),
+                "from": r.get("from"),
+                "to": r.get("to"),
+                "size_from": from,
+                "size_to": to,
+                "size": from.saturating_add(to),
+                "missing_keys": u(r, "missing_keys"),
+            })
+        })
+        .collect();
+    Ok(json!({
+        "source": "vpax",
+        "streamed": false,
+        "total_size": total,
+        "table_count": tables.len(),
+        "tables": out_tables,
+        "relationships": relationships,
+        "extractor": stats.get("extractor"),
+        "extraction_date": stats.get("extraction_date"),
+        "note": "the statistics the .vpax file records, as its extractor measured them; BIcraft did not read the data",
+    }))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -960,6 +1199,7 @@ pub(crate) fn open(
     s.report_dirty = false;
     s.diagram_layout = None;
     s.data_root = data_root;
+    s.vpax_statistics = imp.statistics.clone();
     let mut out = json!({
         "path": path.display().to_string(),
         "format": imp.kind.name(),
@@ -970,6 +1210,14 @@ pub(crate) fn open(
     });
     if let (Some(st), Some(o)) = (imp.statistics, out.as_object_mut()) {
         o.insert("statistics".into(), st);
+    }
+    // a .pbids: each connection's Navigator (source.navigate on the file lists it)
+    if imp.kind == Kind::Pbids
+        && let Ok(bytes) = read_capped(path, MAX_TEXT_BYTES)
+        && let Ok(nav) = pbids_navigation(&bytes)
+        && let Some(o) = out.as_object_mut()
+    {
+        o.insert("connections".into(), Value::Array(nav));
     }
     Ok(out)
 }

@@ -15,11 +15,11 @@ BIcraft's (no visual's code, text or image was read or copied).
 | display name | BIcraft Waterfall+ | BIcraft Gauge / KPI+ |
 | guid (visual type) | `bicraftWaterfallPlus3C5E7A9B1D2F4A6C8E0B` | `bicraftGaugeKpi9E1A3C5B7D2F4E6A8C0B1D3F` |
 | name (`visual.add`, `bicraft-cli visual export`) | `bicraftWaterfallPlus` | `bicraftGaugeKpi` |
-| version | 1.0.4.0 (1.0.3.0 until 2026-11-27, 1.0.2.0, 1.0.1.0 and 1.0.0.0 until 2026-11-25; 1.0.3.0 only the runtime it bundles, G119; 1.0.4.0 the whole format string in its labels, below) | 1.0.4.0 (1.0.3.0 until 2026-11-27, 1.0.2.0 until 2026-11-26, 1.0.1.0 and 1.0.0.0 until 2026-11-25; 1.0.2.0 only the runtime it bundles, G119; 1.0.3.0 the whole format string, the arc's variance and the KPI card's sparkline, "Gauge / KPI+"; 1.0.4.0 only the runtime it bundles, which now reads the scaling commas itself) |
+| version | 1.0.4.0 (1.0.3.0 until 2026-11-27, 1.0.2.0, 1.0.1.0 and 1.0.0.0 until 2026-11-25; 1.0.3.0 only the runtime it bundles, G119; 1.0.4.0 the whole format string in its labels, below) | 1.0.5.0 (1.0.4.0 until 2026-12-01, 1.0.3.0 until 2026-11-27, 1.0.2.0 until 2026-11-26, 1.0.1.0 and 1.0.0.0 until 2026-11-25; 1.0.2.0 only the runtime it bundles, G119; 1.0.3.0 the whole format string, the arc's variance and the KPI card's sparkline, "Gauge / KPI+"; 1.0.4.0 only the runtime it bundles, which now reads the scaling commas itself; 1.0.5.0 the arc's threshold ticks and needle and the sparkline's axis, each off by default, G118) |
 | data roles | `category`, `group`, `subtotal` (Grouping), `target` (Measure), `values` (Measure, required, up to 8 fields) | `trend` (Grouping), `value` (Measure, required), `target`, `min`, `max`, `threshold1`–`threshold3`, `previous` (Measure) |
 | data view | categorical: categories `category`, `group`, `subtotal` (top 1,000), values `values`, `target` | categorical: category `trend` (top 1,000), values the eight measures |
-| format objects | `waterfall`: `orientation` (`vertical`, `horizontal`), `showTotal`, `subtotalEvery`, `connectors`; `colors`: `colorBy` (`sign`, `category`, `rule`), `increase`, `decrease`, `total`, `ruleValue`, `ruleAbove`, `ruleBelow`; `labels`: `mode` (`value`, `percent`, `both`, `none`), `fontSize`; `target`: `fill`; `style` | `gauge`: `style` (`arc`, `bullet`, `kpi`), `compareTo` (`target`, `previous`), `lowerIsBetter`, `showTrend`; `range`: `min`, `max`, `target`, `threshold1`–`threshold3`; `colors`: `value`, `valueByBand`, `band1`–`band4`, `target`; `style` |
-| layout options | `orientation`, `showTotal`, `subtotalEvery`, `showConnectors`, `colorBy`, `increaseFill`, `decreaseFill`, `totalFill`, `ruleValue`, `ruleAbove`, `ruleBelow`, `labelMode`, `fontSize`, `targetFill` | `gaugeStyle`, `compareTo`, `lowerIsBetter`, `showTrend`, `min`, `max`, `target`, `threshold1`–`threshold3`, `valueFill`, `valueByBand`, `band1`–`band4`, `targetFill` |
+| format objects | `waterfall`: `orientation` (`vertical`, `horizontal`), `showTotal`, `subtotalEvery`, `connectors`; `colors`: `colorBy` (`sign`, `category`, `rule`), `increase`, `decrease`, `total`, `ruleValue`, `ruleAbove`, `ruleBelow`; `labels`: `mode` (`value`, `percent`, `both`, `none`), `fontSize`; `target`: `fill`; `style` | `gauge`: `style` (`arc`, `bullet`, `kpi`), `compareTo` (`target`, `previous`), `lowerIsBetter`, `showTrend`, `ticks`, `needle`, `trendAxis` (since 1.0.5.0); `range`: `min`, `max`, `target`, `threshold1`–`threshold3`; `colors`: `value`, `valueByBand`, `band1`–`band4`, `target`; `style` |
+| layout options | `orientation`, `showTotal`, `subtotalEvery`, `showConnectors`, `colorBy`, `increaseFill`, `decreaseFill`, `totalFill`, `ruleValue`, `ruleAbove`, `ruleBelow`, `labelMode`, `fontSize`, `targetFill` | `gaugeStyle`, `compareTo`, `lowerIsBetter`, `showTrend`, `thresholdTicks`, `needle`, `trendAxis`, `min`, `max`, `target`, `threshold1`–`threshold3`, `valueFill`, `valueByBand`, `band1`–`band4`, `targetFill` |
 
 Both declare `supportsHighlight`, their role and option names have a `displayNameKey` with
 English and French `stringResources`, and their package icons are drawings of BIcraft's
@@ -128,6 +128,22 @@ alike in both languages, so both drawers agree to the hundredth.
   room between the minimum and maximum when it reaches their line), at the name size, else the
   tick size; none fitting, none is drawn. 1.0.2.0 cut it with an ellipsis (`-0.5% (-1.3%) vs ta…`
   in a 300×136 arc).
+- **Threshold ticks** (`gauge.ticks`, layout key `thresholdTicks`, off by default, since 1.0.5.0;
+  Threshold ticks, Graduations des seuils): each threshold inside the range (the bands' inner
+  edges) gets a 1.5 px tick in the text colour across its band, from the band's inner edge to 4 px
+  past the ring, and its value (the value's format, the tick size) outside the ring: the text's
+  box touches the point 6 px past the ring on the threshold's ray, on the side away from the
+  centre. The values take room around the ring (the widest value plus 6 px on each side, the
+  tick size plus 6 px on top), granted only while the ring keeps a radius of 16 px; otherwise
+  the ticks are drawn without their values. A value whose box meets one placed before is left
+  out.
+- **Needle** (`gauge.needle`, off by default, since 1.0.5.0; Needle, Aiguille): a tapering
+  triangle in the label ink along the value's ray, its base `clamp(3.5 % of the radius, 2, 6)`
+  px each side, its tip 1 px inside the ring's outer edge, and a round hub of the same radius at
+  the base. The base is at the centre when no text is in the way; else it starts past the value
+  and variance texts (where the ray leaves their boxes, plus the hub's radius and 2 px), so the
+  needle never runs over them; under 6 px long it is left out. It is a data point like the value
+  ring, dimmed when the visual is highlighted and its row is not. The value ring stays.
 - **Bullet** (`bullet`): the value top left (bold) and the variance top right; the bands as one
   rounded bar (at most 40 px tall), the value a bar 42 % as tall from the minimum, the target a
   vertical tick, the minimum and maximum under the ends.
@@ -140,7 +156,12 @@ alike in both languages, so both drawers agree to the hundredth.
 - **Trend.** With two points or more and `showTrend` (default on), a sparkline along the foot
   (its own vertical scale): a line in the value's colour through every point and a dot on each
   (the latest larger), only the latest past 60 points. The arc and the bullet keep it for a
-  visual 120 px tall or more, the KPI card for 80 px.
+  visual 120 px tall or more, the KPI card for 80 px. Its axis (`gauge.trendAxis`, off by
+  default, since 1.0.5.0; Trend axis, Axe de la tendance): the highest value at the top and the
+  lowest at the foot (the value's format, the tick size less 1, right-aligned), a 1 px vertical
+  line in the axis colour 3 px right of them, and the line and dots from 4 px past it; one value
+  in the middle when every point is equal. Drawn when the sparkline is two text lines tall and
+  the values take at most a third of its width.
 - **Highlights.** The value mark is drawn at 40 % with its highlighted part over it (from the
   minimum); a sparkline dot whose row is not highlighted is dimmed; the KPI card dims its value
   when its row is not highlighted.
@@ -157,9 +178,17 @@ alike in both languages, so both drawers agree to the hundredth.
   decimals, quoted text, French), the arc's variance whole and clear of the other texts at five
   sizes down to 240×110, the KPI card's texts clear of each other and of the sparkline from 80 to
   240 px tall (`the_value_takes_its_whole_format_string`, `the_arc_variance_fits_a_short_arc`,
-  `the_kpi_sparkline_stays_clear_of_the_text`, all three seen failing on 1.0.2.0). `crates/render/src/chart_pack_tests.rs`'s hostile test
+  `the_kpi_sparkline_stays_clear_of_the_text`, all three seen failing on 1.0.2.0); since 1.0.5.0
+  the threshold ticks with their values whole, inside and clear of the other texts at four sizes
+  (ticks alone in an 80×70 arc), the needle on the value's ray never over the value or variance
+  text and a data point, the sparkline's axis in each style with its dots right of the line, each
+  absent without its option (`the_arc_marks_its_thresholds`,
+  `the_needle_points_at_the_value_clear_of_the_texts`, `the_trend_axis_writes_the_sparkline_range`,
+  all three seen failing on 1.0.4.0). `crates/render/src/chart_pack_tests.rs`'s hostile test
   covers both kinds (odd JSON, extreme numbers and sizes, 20,000 rows).
-- `crates/engine/tests/report/waterfall_gauge_tests.rs`: 41 golden layouts
+- `crates/engine/tests/report/waterfall_gauge_tests.rs`: 47 golden layouts (6 added for 1.0.5.0:
+  ticks, needle and trend axis together, the needle near the minimum in French Bold, ticks in a
+  tiny arc, a highlighted needle, the axis on a French KPI card and on a bullet)
   (`waterfall_gauge_golden.json`, every option, both orientations, French, Bold, Minimal, a dark
   theme, highlights, hostile and empty inputs), the TypeScript layouts equal to the Rust under
   Node, every text inside the visual, the running totals, the French axis grouped as the labels
@@ -200,3 +229,14 @@ Seen in both drawers alike: the value axis wrote `1,000` with English grouping i
 tooltip writes `1 080`), and in the horizontal layout a small fall's label (`-5`) sat against its
 category name. Fixed in 1.0.1.0 in both drawers ("Value axis" and "Labels" above), checked by
 the golden cases, not yet opened in Desktop. High contrast was not checked.
+
+The Gauge / KPI+ 1.0.5.0 (threshold ticks, needle, trend axis) in Power BI Desktop 2.160.1151.0 (Store edition, French UI, 2026-12-01), from a PBIX `bicraft` wrote (synthetic `#table` data, a page per kind), each page captured with `tools/render-oracle/capture.ps1` and compared with `bicraft-cli render --lang fr-FR` of the same file by eye and with `cargo xtask render-compare` (similarity 0.99 or more for each visual): an arc
+with three thresholds, `gauge.ticks`, `gauge.needle` and `gauge.trendAxis` on and a range of 0
+to 100; a KPI card against the previous value with the trend axis; a lower-is-better arc with the
+needle. Each drew the same shapes and texts in Desktop as in `bicraft-cli render`: the ticks
+across the bands with `45,0`, `60,0`, `68,0` outside the ring, the needle starting past the value
+and variance, the sparkline's `70,0` and `39,0` beside its axis line, `+4,0 (+6,1 %) vs
+précédent`. One difference, in the title: Desktop names every measure field ("Total, Target, T1,
+T2 et T3 par Day", six fields with Prev), BIcraft named the first three; fixed in the engine's
+auto title for BIcraft's visuals (`bicraft_visuals_take_desktop_auto_titles`, seen failing
+first), no package change. High contrast was not checked in Desktop.

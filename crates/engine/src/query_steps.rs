@@ -93,8 +93,9 @@ pub(crate) fn query_list(s: &Session, p: &Value) -> Result<Value, String> {
             "partition": part.name,
             "partitions": t.partitions.len(),
             "hidden": t.is_hidden,
-            "group": Value::Null,
+            "group": crate::query_groups::table_group(t),
             "parameter": false,
+            "load": true,
         }));
     }
     for e in &model.expressions {
@@ -111,10 +112,12 @@ pub(crate) fn query_list(s: &Session, p: &Value) -> Result<Value, String> {
             "group": e.extra.get("queryGroup").cloned().unwrap_or(Value::Null),
             "parameter": e.expression.contains("IsParameterQuery=true")
                 || e.expression.contains("IsParameterQuery = true"),
+            "load": false,
         }));
     }
     Ok(json!({
         "queries": out,
+        "groups": crate::query_groups::groups(model),
         "data_root": s.data_root.as_ref().map(|r| r.display().to_string()),
     }))
 }
@@ -835,7 +838,11 @@ pub(crate) fn query_apply(s: &mut Session, p: &Value) -> Result<Value, String> {
 #[derive(PartialEq, Eq)]
 enum Target {
     Query,
-    Table { partitions: usize },
+    /// `loaded`: every partition is M, so the table is reloaded.
+    Table {
+        partitions: usize,
+        loaded: bool,
+    },
     New,
 }
 
@@ -858,6 +865,7 @@ fn target(s: &Session, name: &str) -> Result<(Target, String), String> {
         return Ok((
             Target::Table {
                 partitions: t.partitions.len(),
+                loaded: ms == t.partitions.len(),
             },
             t.name.clone(),
         ));
@@ -912,7 +920,7 @@ fn apply_all(s: &mut Session, p: &Value, edited: &[Edited], refresh: bool) -> Re
         let (kind, actual) = target(s, &e.name)?;
         match kind {
             Target::Query => {}
-            Target::Table { partitions } => {
+            Target::Table { partitions, loaded } => {
                 let current = s
                     .model
                     .as_ref()
@@ -922,7 +930,7 @@ fn apply_all(s: &mut Session, p: &Value, edited: &[Edited], refresh: bool) -> Re
                 if current.as_deref() == Some(e.m.as_str()) {
                     continue;
                 }
-                if refresh && partitions == 1 {
+                if refresh && loaded {
                     reload.push(actual.clone());
                     results.push(json!({"name": actual, "source": "table", "changed": true}));
                     // the text is written by the reload
@@ -940,7 +948,7 @@ fn apply_all(s: &mut Session, p: &Value, edited: &[Edited], refresh: bool) -> Re
                     crate::partition::partition_set(s, &call)?;
                     if refresh {
                         warnings.push(format!(
-                            "table `{actual}` has {partitions} partitions: its query is written, its rows are not reloaded"
+                            "table `{actual}` has {partitions} partitions, not all of them Power Query (M): its first M partition's query is written, its rows are not reloaded"
                         ));
                     }
                     results
@@ -964,7 +972,7 @@ fn apply_all(s: &mut Session, p: &Value, edited: &[Edited], refresh: bool) -> Re
             && let Some(m) = s.model.as_ref()
         {
             for t in &m.tables {
-                if reload.iter().any(|r| r == &t.name) || t.partitions.len() != 1 {
+                if reload.iter().any(|r| r == &t.name) || !t.partitions.iter().all(|x| is_m(&x.source_type)) {
                     continue;
                 }
                 let uses = t.partitions.iter().any(|x| {
@@ -1021,30 +1029,66 @@ fn set_partition_text(s: &mut Session, name: &str, m: &str) -> Result<(), String
     Ok(())
 }
 
-/// Reloads table `name` from its (only) M partition: its columns follow the query's, its
-/// partition keeps its name, mode and properties.
+/// Reloads table `name` from its M partitions: its columns follow the query's, its partitions
+/// keep their names, modes and properties. A table of several partitions runs each one's query
+/// (the first last, so its columns' order and types win); they must give the same columns, and
+/// `rows` is their sum.
 fn reload_table(s: &mut Session, p: &Value, name: &str) -> Result<Value, String> {
     let old = s
         .model
         .as_ref()
         .and_then(|x| x.tables.iter().find(|t| t.name == name))
-        .and_then(|t| t.partitions.first().cloned())
+        .map(|t| t.partitions.clone())
+        .filter(|parts| !parts.is_empty())
         .ok_or_else(|| format!("no table named `{name}`"))?;
-    let m = old
-        .expression
-        .clone()
-        .ok_or_else(|| format!("table `{name}` has no query"))?;
-    let mut call = json!({"name": name, "m": m});
-    if let Some(r) = p.get("data_root") {
-        call["data_root"] = r.clone();
+    let mut rows: u64 = 0;
+    let mut first_columns: Option<(String, Vec<String>)> = None;
+    let mut last = Value::Null;
+    for part in old.iter().rev() {
+        let m = part
+            .expression
+            .clone()
+            .ok_or_else(|| format!("partition `{}` of table `{name}` has no query", part.name))?;
+        let mut call = json!({"name": name, "m": m});
+        if let Some(r) = p.get("data_root") {
+            call["data_root"] = r.clone();
+        }
+        let v = crate::pbix_struct::import(s, &call, true, true).map_err(|e| {
+            if old.len() > 1 {
+                format!("partition `{}`: {e}", part.name)
+            } else {
+                e
+            }
+        })?;
+        rows = rows.saturating_add(v["rows"].as_u64().unwrap_or(0));
+        let mut cols: Vec<String> = v["columns"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c["name"].as_str())
+            .map(str::to_lowercase)
+            .collect();
+        cols.sort();
+        if let Some((other, seen)) = &first_columns {
+            if *seen != cols {
+                return Err(format!(
+                    "partitions `{}` and `{other}` give different columns: every partition of a \
+                     table gives the same columns",
+                    part.name
+                ));
+            }
+        } else {
+            first_columns = Some((part.name.clone(), cols));
+        }
+        last = v;
     }
-    let v = crate::pbix_struct::import(s, &call, true, true)?;
     if let Some(t) = s
         .model
         .as_mut()
         .and_then(|x| x.tables.iter_mut().find(|t| t.name == name))
     {
-        t.partitions = vec![old];
+        t.partitions = old;
     }
-    Ok(v)
+    last["rows"] = json!(rows);
+    Ok(last)
 }

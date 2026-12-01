@@ -746,3 +746,117 @@ fn a_lens_sits_on_its_own_line_above_its_measure() {
     let row = h.ctx.fonts_mut(|f| f.row_height(&crate::formula::mono()));
     assert!(over.min.y - add.max.y > row, "{add:?} {over:?}");
 }
+
+/// Shop with a role, a culture, a perspective, a relationship and a calculation group.
+fn shop_with_objects() -> bicraft_engine::Session {
+    let mut s = shop_with_groups();
+    for (id, p) in [
+        ("role.add", serde_json::json!({"name": "Readers"})),
+        ("culture.add", serde_json::json!({"name": "fr-FR"})),
+        ("perspective.add", serde_json::json!({"name": "Sales view"})),
+        (
+            "relationship.add",
+            serde_json::json!({"from": "Sales[ProductKey]", "to": "Product[ProductKey]"}),
+        ),
+    ] {
+        s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+    }
+    s.dirty = false;
+    s
+}
+
+/// A click on the right-most widget labelled `label` (the Data pane is the right-most pane).
+fn click_right(h: &mut Harness<'static, App>, label: &str) {
+    let at = h
+        .get_all_by_label(label)
+        .map(|n| n.rect())
+        .max_by(|a, b| a.min.x.total_cmp(&b.min.x))
+        .unwrap_or_else(|| panic!("no widget `{label}`"));
+    super::canvas_ui_tests::click_with(h, at.center(), Modifiers::NONE);
+    steps(h, 4);
+}
+
+#[test]
+fn the_data_panes_model_tab_lists_the_models_objects_by_kind() {
+    let mut h = super::model_sec_ui_tests::app_with("en-US", shop_with_objects);
+    h.state_mut().show_tab(View::Query);
+    steps(&mut h, 4);
+    type_query(&mut h, "EVALUATE ROW(\"x\", )");
+    press(&mut h, Key::ArrowLeft, Modifiers::NONE);
+    click_right(&mut h, "Model");
+    // the model's objects, grouped by kind with their counts
+    for kind in [
+        "Calculation groups (1)",
+        "Cultures (1)",
+        "Measures (1)",
+        "Perspectives (1)",
+        "Relationships (1)",
+        "Roles (1)",
+        "Tables (4)",
+    ] {
+        h.get_by_label(kind);
+    }
+    assert!(h.query_by_label("Readers").is_none(), "Roles starts rolled up");
+    // the keyboard: Right unrolls a focused branch, Left rolls it up
+    h.get_by_label("Roles (1)").focus();
+    steps(&mut h, 2);
+    press(&mut h, Key::ArrowRight, Modifiers::NONE);
+    h.get_by_label("Readers");
+    h.get_by_label("Roles (1)").focus();
+    steps(&mut h, 2);
+    press(&mut h, Key::ArrowLeft, Modifiers::NONE);
+    assert!(h.query_by_label("Readers").is_none(), "Left rolls Roles up");
+    // a measure inserts its reference at the editor's cursor
+    click(&mut h, "Measures (1)");
+    click_right(&mut h, "Total");
+    assert_eq!(text(&h), "EVALUATE ROW(\"x\", [Total])");
+    // a menu item runs its engine command
+    click(&mut h, "Roles (1)");
+    let r = h.get_by_label("Readers").rect();
+    right_click(&mut h, r.center());
+    click(&mut h, "Delete role");
+    steps(&mut h, 4);
+    assert_eq!(
+        last_sent(&h, "role.remove"),
+        Some(serde_json::json!({"name": "Readers"}))
+    );
+    // the Data tab is back with its tables
+    click_right(&mut h, "Data");
+    h.get_by_label("Search the fields");
+}
+
+#[test]
+fn the_model_tab_in_french() {
+    let mut h = super::model_sec_ui_tests::app_with("fr-FR", shop_with_objects);
+    h.state_mut().show_tab(View::Query);
+    steps(&mut h, 4);
+    click_right(&mut h, "Modèle");
+    h.get_by_label("Rôles (1)");
+    h.get_by_label("Relations (1)");
+    h.get_by_label("Rechercher dans le modèle");
+}
+
+#[test]
+fn uncomment_removes_only_and_the_clipboard_buttons_are_there() {
+    let mut h = view("en-US");
+    type_query(&mut h, "EVALUATE\n    ROW(\"a\", 1)");
+    press(&mut h, Key::A, Modifiers::COMMAND);
+    click(&mut h, "Comment");
+    click(&mut h, "Comment");
+    // Comment comments again, Uncomment takes one comment off each line
+    assert_eq!(text(&h), "// // EVALUATE\n// //     ROW(\"a\", 1)");
+    click(&mut h, "Uncomment");
+    assert_eq!(text(&h), "// EVALUATE\n//     ROW(\"a\", 1)");
+    click(&mut h, "Uncomment");
+    assert_eq!(text(&h), "EVALUATE\n    ROW(\"a\", 1)");
+    click(&mut h, "Uncomment");
+    assert_eq!(text(&h), "EVALUATE\n    ROW(\"a\", 1)", "nothing left to remove");
+    for label in [
+        "Cut the selected text (Ctrl+X)",
+        "Copy the selected text (Ctrl+C)",
+        "Paste the clipboard's text at the cursor (Ctrl+V)",
+        "Command palette: every command, searched by name (Ctrl+Shift+P)",
+    ] {
+        h.get_by_label(label);
+    }
+}

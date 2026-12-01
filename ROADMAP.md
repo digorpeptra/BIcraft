@@ -4,21 +4,32 @@ Goal: an open-source, pure-Rust tool, with a CLI and an MCP server, that reads, 
 
 Status legend: ✅ done · 🔄 in progress · ⏳ next · ⬜ later. Commits use the milestone id (`M1.2: …`).
 
-## What is left (2026-11-25)
+## What is left (2026-12-01)
 
 Every item of M0–M12 is ✅, and every milestone is marked done (2026-11-25). What is
-left is tracked as open gaps in [docs/gaps.md](docs/gaps.md) (79 on 2026-11-25: no P0, 10 P1, 40 P2,
-29 P3), above all:
+left is tracked as open gaps in [docs/gaps.md](docs/gaps.md) (75 on 2026-12-01: no P0, 8 P1, 39 P2,
+28 P3; 79 on 2026-11-25), above all:
 
-- **Refresh** (G50, P1 since 2026-11-25): Desktop opens refreshed and new PBIX files up to
-  10 M rows a table; the RLS and Excel checks are left, and rows are held in memory per table.
-- **Connectors** (G68, G69, G46): SQL Server, Web, OData and SharePoint tested only against test
-  servers; no OAuth sign-in, no privacy firewall; the Power Query editor's remaining tools (G67).
-- **Engine** (G10, G30, G31, G32): DirectQuery not executed, a few DAX forms, speed at 100 M rows
-  and beyond RAM, aggregation leftovers.
-- **Reader** (G51): drill icons in the HTML viewer, cross-report drillthrough, the Desktop oracle.
-- **Distribution** (G8): the first release, v0.1.0, is prepared (`cargo xtask dist`, run by the
-  release workflow per OS); nothing published yet, and the release workflow has never run.
+- **Refresh and large tables** (G50, P1): tables up to the format's 1,999,999,997 rows are
+  written (2026-12-01); Desktop opens a 20 M-row table BIcraft built with the same answers, and
+  the RLS, View as and Excel-source checks passed; a refresh of more than 16.7 M rows has not
+  been opened in Desktop, and sources other than CSV are loaded whole.
+- **Connectors** (G68, G69, G21, G46): SQL Server, Web, OData and SharePoint tested only against
+  test servers (Entra ID sign-in and Windows NTLM logins too, since 2026-12-01; no real tenant or
+  domain, no Kerberos); Snowflake (2026-11-30) against one trial account, Databricks against no
+  real workspace; the privacy firewall enforced (2026-12-01) but not compared with Desktop; the
+  Power Query editor's remaining tools (G67).
+- **Engine** (G10, G30, G31, G32): DirectQuery read live from allowed sources (filters and, for
+  visuals of simple aggregates, grouping sent to the source; not compared with Desktop); a few
+  DAX forms; the 100 M tier rebuilt by BIcraft and measured once, not against reference results;
+  data beyond RAM; aggregation leftovers.
+- **Reader** (G51): drill, drillthrough, tooltip pages and View as agree with Desktop 2.160 on a
+  synthetic report; drill mode, header icons, matrix expansion and saved drill state not observed
+  in Desktop; cross-report drillthrough is BIcraft's own reading.
+- **Distribution**: v0.1.0 published (2026-11-28) on github.com/digorpeptra/BIcraft with Windows
+  and Linux archives built by `release.yml`; v0.2.0 prepared (2026-12-01), with `bicraft-cli`
+  and its 40 library crates packaged for crates.io (not yet published); the binaries are not
+  code-signed.
 - **Server and sign-in**: `bicraft-cli serve`'s OIDC is tested only against a local test provider
   with generated keys, never against a real identity provider (the Entra ID, Google, Keycloak and
   Okta setups in docs/auth.md are documentation, not tested); no token introspection, no logout,
@@ -30,11 +41,14 @@ left is tracked as open gaps in [docs/gaps.md](docs/gaps.md) (79 on 2026-11-25: 
 - **Platforms**: Windows and Linux (x86-64) only. macOS is neither built nor tested; no arm64
   build locally.
 - **Checks**: the gate (`cargo xtask ci`) runs on the maintainers' Windows machine and in WSL
-  Ubuntu; GitHub Actions are off, so no public CI result exists yet.
+  Ubuntu; the public repository's pull requests run the CI workflow on GitHub (Windows, Ubuntu,
+  MSRV).
 - **Power BI service**: BIcraft's files and visuals are checked in Power BI Desktop only;
   publishing to the Power BI service and Report Server is not tested.
-- **BIcraft visuals** (G105, G109–G118): each still to be seen in Desktop for its latest features,
-  high contrast, and the drawing leftovers listed per visual.
+- **BIcraft visuals** (G105, G109–G119): the latest versions of the chart pack, Waterfall+ and
+  Gauge / KPI+ seen in Desktop 2.160 (2026-12-01); high contrast not checked in Desktop, the Spec
+  visual's French names and landing page not seen there, text format cards on the Spec visual
+  only (G119), and the drawing leftovers listed per visual.
 
 The progress log is in [docs/history/roadmap-log.md](docs/history/roadmap-log.md); the item tables
 of the finished milestones M0–M10 and the storage engine plan are in
@@ -75,7 +89,7 @@ The Crafting Apps' method ([docs/method.md](docs/method.md)): every engine comma
 | M11.15 | Edit interactions as in Desktop: the Visual tab's toggle, the selected visual as the source, Filter / Highlight / None icons on every other visual (only the modes the pair can take, the effective one marked, the default lighter), one `page.interactions` rule per click, Esc, live preview, readers kept out; the report's interaction defaults | ✅ 2026-11-06 on `feat/ui-edit-interactions`: `crates/ui/src/interactions.rs`; new command `report.settings` (163 commands); snapshots carry each visual's `interactivity`, each page's `interactions`, `report.settings`; the viewer follows `defaultFilterActionIsDataFilter`; icons `highlight`, `no-interaction` |
 | M11.19 | Reader drill, drillthrough and report-page tooltips (gap review items 5 and 8): drill down / up, go to the next level, expand all down one level and drill mode (`view.interact`), the visual header's icons on hover and the right-click entries; a matrix's +/- and Expand / Collapse > Selection, Entire level, All; drillthrough from the context menu and Drillthrough buttons with Keep all filters and Back; report-page tooltips drawn under the pointer; the state applied with Desktop's saved fields, `view.keep_drill` to write it | ✅ 2026-11-06 on `feat/viewer-drill` (documented, not measured in Desktop; G51) |
 | M11.16 | Canvas editing as in Desktop: select several visuals (Ctrl+click, rubber band, Ctrl+A), drag to move, eight resize handles, snapping with smart guides and a grid, arrow nudges, align and distribute, layer order, group and ungroup, copy, paste and duplicate across pages and documents (OS and browser clipboards, in-app fallback); one engine command per gesture, the same in both shells | ✅ 2026-11-06 on `feat/ui-canvas-editing`: `crates/ui/src/canvas.rs`, `crates/engine/src/canvas_edit.rs`; new commands `visual.copy`, `visual.paste`, `visual.duplicate`, `visual.move`, `visual.align`, `visual.group`, `visual.ungroup` (172 commands); `visual.remove {visuals}`, `visual.order {visuals, to}`; G48 |
-| M11.18 | Refresh an open PBIX as Desktop does (G50, gap review lot 4): `model.refresh` runs its import partitions' M in BIcraft's evaluator (same connector and `data_root` rules as a PBIP) and writes the new rows into its `DataModel`; `tables` refreshes those and what reads them, the other tables byte for byte; a verified temporary file replaced atomically, errors leave the file untouched; `force`, roles, server policy and the per-file check; memory reserved against the limit; Home › Refresh, F5 and a table's "Refresh data" in both shells, results in the answer window | ✅ 2026-11-06 on `feat/pbix-refresh`: `crates/engine/src/refresh_pbix.rs` over the structural writer (`DataModelEditor::write_refreshed`, `changes_refreshing`), plan from the DAX dependencies (calculated tables again, calculated columns over stored rows), partitions Ready with the refresh time; `Need::Refreshable`; MCP `file_conflict` for refreshes; CLI `bicraft-cli refresh X.pbix [--backup]`; fixed on the way: a replaced table with calculated columns and a new row count failed to save; left: Desktop open check (maintainers' checklist, `docs/formats/datamodel-fresh.md`), rows held per table in memory (16.7 M rows a table) |
+| M11.18 | Refresh an open PBIX as Desktop does (G50, gap review lot 4): `model.refresh` runs its import partitions' M in BIcraft's evaluator (same connector and `data_root` rules as a PBIP) and writes the new rows into its `DataModel`; `tables` refreshes those and what reads them, the other tables byte for byte; a verified temporary file replaced atomically, errors leave the file untouched; `force`, roles, server policy and the per-file check; memory reserved against the limit; Home › Refresh, F5 and a table's "Refresh data" in both shells, results in the answer window | ✅ 2026-11-06 on `feat/pbix-refresh`: `crates/engine/src/refresh_pbix.rs` over the structural writer (`DataModelEditor::write_refreshed`, `changes_refreshing`), plan from the DAX dependencies (calculated tables again, calculated columns over stored rows), partitions Ready with the refresh time; `Need::Refreshable`; MCP `file_conflict` for refreshes; CLI `bicraft-cli refresh X.pbix [--backup]`; fixed on the way: a replaced table with calculated columns and a new row count failed to save; left: a refresh of a table over 16.7 M rows not opened in Desktop (a 20 M-row build opens there with the same answers, 2026-12-01; since 2026-12-01 written up to the format's 1,999,999,997 rows, CSV sources streamed into coded columns, G50) |
 | M11.21 | Export as in Desktop: File › Export › Export to PDF (all pages, the current one, a range; hidden pages on request; one PDF page per report page, vector shapes, real text with embedded font subsets, a raster fallback per visual) and a visual's Export data (summarized or underlying, CSV and XLSX, Power BI's row limits, the report's export setting honoured and editable); the browser downloads the file | ✅ 2026-11-06 on `feat/export-pdf-data`: `report.export_pdf`, `bicraft-cli export-pdf`, `visual.export_data`, `report.settings {export_data}`; our own PDF writer, TrueType subsetter and PDF reader in `bicraft-render` ([render.md](docs/render.md) "PDF"), the XLSX writer over `bicraft-opc`; the Backstage task, the visual header's More options and the Export data dialog, `Shell::download` in the browser; what is left in [gaps.md](docs/gaps.md) G53 |
 | M11.22 | Format visual pane in the sidebar, as in Power BI Desktop (gap review item 9): the Build pane's Build visual and Format visual sub-tabs; Visual and General cards for the selected visual (title, subtitle, effects, header icons, tooltips, properties; the type's axes, legend, data labels, data colours, card, table, slicer and image cards), search, header switches, Reset to default; one engine command per committed edit; formatting out of the Visual ribbon tab (a Format button opens the tab); the title's text a free text field | ✅ 2026-11-09 on `feat/format-pane`: `crates/ui/src/format_pane.rs` over `visual.set_title`, `visual.format`, `visual.axis`, `visual.tooltip_page`, `image.set`, values from `visual.props`; `visual.set_title` takes its properties flat (the form: free text + one field each) and `font_family` / `underline` (subtitle too); `ui.set {buildTab}`; what is left in [gaps.md](docs/gaps.md) G54 |
 | M11.23 | Selection pane as in Desktop: the page's visuals front to back, groups nested and foldable, the eye that shows and hides (`visual.set_hidden`, a hidden group hides its members in the renderer and the canvas), a click that selects (Ctrl+click adds), a group renamed in place (`visual.rename_group`, the group's display name: PBIR gives a visual no name), the layer moves, Group and Ungroup, and the tab-order mode with its numbers and moves (`visual.tab_order`, 0, 1000, 2000…); one engine command per gesture | ✅ 2026-11-17 on `main` (unmerged): `crates/ui/src/selection_pane.rs` over `visual.set_hidden`, `visual.rename_group`, `visual.tab_order`, `visual.order`, `visual.group`, `visual.ungroup`; the rightmost pane, closed until asked for (`prefs.panes.selection`); renderer and canvas skip a hidden group's members |
@@ -131,7 +145,7 @@ recreated, and no listing text, image or code is copied (AGENTS.md §1, §2). Re
 | Item | Status |
 |---|---|
 | `docs/mcp.md`: MCP tools reference and client configuration | ✅ |
-| Release packaging (Windows and Linux binaries) | ✅ `cargo xtask dist`: the desktop app `bicraft` and the CLI `bicraft-cli` (names as in DeckCraft) in a Windows x64 zip (static CRT) and a Linux x64 tar.gz (glibc, built in WSL; `bin/`, menu entry, hicolor icons, MIME types, AppStream metadata) with install scripts, licenses, generated crate notices and `SHA256SUMS`, smoke-tested from the extracted archives ([release.md](docs/releasing.md)); local only, nothing uploaded |
+| Release packaging (Windows and Linux binaries) | ✅ `cargo xtask dist`: the desktop app `bicraft` and the CLI `bicraft-cli` (names as in DeckCraft) in a Windows x64 zip (static CRT) and a Linux x64 tar.gz (glibc, built in WSL; `bin/`, menu entry, hicolor icons, MIME types, AppStream metadata) with install scripts, licenses, generated crate notices and `SHA256SUMS`, smoke-tested from the extracted archives ([releasing.md](docs/releasing.md)), locally or by `release.yml` on a `v*` tag (v0.1.0 published 2026-11-28); `bicraft-cli` and its 40 library crates packaged for crates.io at 0.2.0, not yet published |
 | `docs/gaps.md`: ranked list of known shortfalls | ✅ |
 | MAX_PATH guard: Power BI Desktop cannot read files whose full path is ≥ 260 chars (PBIR visual paths are deep). `report.validate`, `file.save`, `project.new` must warn (error with `strict`) when a written path would exceed it, on every OS (output is opened on Windows) | ✅ |
 | Format version watch: every written `$schema`/file version in one table (`bicraft-versions`), `cargo xtask schema-watch` compares it with Microsoft's published schemas (`docs/schema-watch.md`; run by hand, not in CI) | ✅ |

@@ -1,5 +1,5 @@
 // BIcraft Venn (docs/formats/chart-pack.md "Venn diagram"): the `IVisual` class. The roles item
-// and set give the membership table; ./venn lays out the three largest sets. A circle selects
+// and set give the membership table; ./venn lays out the four largest sets. A circle selects
 // its set (and cross-filters the page); a region's count shows which sets it holds.
 "use strict";
 
@@ -51,6 +51,7 @@ export class Visual extends PackVisual implements IVisual {
                 color1: objectValue(dv, "sets", "color1", ""),
                 color2: objectValue(dv, "sets", "color2", ""),
                 color3: objectValue(dv, "sets", "color3", ""),
+                color4: objectValue(dv, "sets", "color4", ""),
                 proportional: objectValue(dv, "sets", "proportional", false),
                 showCounts: objectValue(dv, "labels", "show", true),
                 // unset: the look's text size, as report.render draws it
@@ -108,6 +109,7 @@ export class Visual extends PackVisual implements IVisual {
                 color("sets", "color1", fr ? "Premier ensemble" : "First set", objectValue(dv, "sets", "color1", colorOf(k, 0))),
                 color("sets", "color2", fr ? "Deuxième ensemble" : "Second set", objectValue(dv, "sets", "color2", colorOf(k, 1))),
                 color("sets", "color3", fr ? "Troisième ensemble" : "Third set", objectValue(dv, "sets", "color3", colorOf(k, 2))),
+                color("sets", "color4", fr ? "Quatrième ensemble" : "Fourth set", objectValue(dv, "sets", "color4", colorOf(k, 3))),
                 toggle("sets", "proportional", fr ? "Surfaces selon les nombres (deux ensembles)" : "Areas as the counts (two sets)", objectValue(dv, "sets", "proportional", false)),
             ]),
         ]);

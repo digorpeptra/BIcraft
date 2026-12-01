@@ -1,9 +1,15 @@
 [package]
 name = "bicraft-diff"
-description = "L3: semantic diff of two models and reports (identity matching, renames, moves, DAX/M normalisation) with JSON, text and Markdown output"
+description = "Semantic diff of two Power BI models and reports (identity matching, renames, moves, DAX and M normalisation) as JSON, text or Markdown; part of BIcraft"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
+keywords = ["power-bi", "diff", "semantic-model", "dax"]
+categories = ["development-tools"]
 
 [dependencies]
 bicraft-dax.workspace = true

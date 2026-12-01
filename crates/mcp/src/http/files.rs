@@ -25,9 +25,14 @@
 //!   reading); an archive's extraction under [`ZipLimits`](super::ZipLimits) (413 past a cap).
 //! - **Sessions**: the final step (checks and renames) runs under one server-wide lock and the
 //!   workspace's session lock, so it never interleaves with a tool call. When it would replace
-//!   or remove a file the session has open: 409 if the session holds unsaved changes (save or
-//!   reopen first); otherwise the session is closed (`session_closed: true` in the answer) and
-//!   the next tool call reopens the file, now the new one (a deleted file is not reopened).
+//!   or remove a file the session has open (the workspace's or a document view's): when the
+//!   session is clean, it is closed (`session_closed: true` in the answer) and the next tool call
+//!   reopens the file, now the new one (a deleted file is not reopened). When it holds unsaved
+//!   changes, an upload **merges**: the new file becomes the session's base and the edits replay
+//!   on top from the recovery journal, stopping at the first that fails (`merged` in the answer;
+//!   edits that did not apply stay offered for recovery). 409 when it cannot merge (no journal:
+//!   no `--recovery-dir`; a journal holding a recovery copy), on `X-Bicraft-Merge: F`, and for a
+//!   deletion.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -37,7 +42,7 @@ use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bicraft_auth::Access;
-use bicraft_engine::{Refusal, ServerConfig};
+use bicraft_engine::{PendingEdits, Refusal, ServerConfig, Session};
 use bicraft_http::{CopyError, Head, Status};
 use serde_json::{Value, json};
 
@@ -498,20 +503,138 @@ fn receive(
 struct Committed {
     replaced: usize,
     session_closed: bool,
+    /// The sessions whose unsaved edits were replayed onto the new file, one report each.
+    merged: Vec<Value>,
+}
+
+/// Whether the request lets an upload merge into a session holding unsaved edits to the file
+/// it replaces (`X-Bicraft-Merge`, `T` by default; `F` refuses with 409 as before).
+fn merge_allowed(head: &Head) -> Result<bool, Reject> {
+    match head.header("x-bicraft-merge").map(str::trim) {
+        None => Ok(true),
+        Some(v) if v.eq_ignore_ascii_case("t") => Ok(true),
+        Some(v) if v.eq_ignore_ascii_case("f") => Ok(false),
+        Some(_) => Err(err(Status::BadRequest, "X-Bicraft-Merge must be T or F")),
+    }
+}
+
+/// The first step for one session (the workspace's or a document view's) whose open file
+/// `targets` replace or remove: a clean session is closed now (and reopens the new file on its
+/// next call when `keep_reopen`); one with unsaved edits is refused (409, `refused`) unless
+/// `merge`, when its edits come back for a replay onto the new file once it is in place
+/// ([`merge_into`]). Returns whether the session was closed.
+#[allow(clippy::too_many_arguments)]
+fn before_act(
+    state: &State,
+    w: &super::Workspace,
+    session: &mut Session,
+    ws: &Path,
+    targets: &[PathBuf],
+    keep_reopen: bool,
+    merge: bool,
+    refused: &str,
+) -> Result<(bool, Option<PendingEdits>), Reject> {
+    let open = open_paths(session);
+    if !targets.iter().any(|t| touches_open(&open, t)) {
+        return Ok((false, None));
+    }
+    if session.dirty || session.report_dirty {
+        if !merge {
+            return Err(err(Status::Conflict, refused));
+        }
+        let pending = match Reopen::of(session) {
+            Some(_) => session.recovery_pending(),
+            None => Err("the open file is not a workspace file".into()),
+        };
+        return match pending {
+            Ok(p) => Ok((false, Some(p))),
+            Err(why) => Err(err(
+                Status::Conflict,
+                format!("{refused} (the unsaved edits cannot be merged into the new file: {why})"),
+            )),
+        };
+    }
+    let reopen = if keep_reopen { Reopen::of(session) } else { None };
+    // the old session goes now (its file handles close before the rename)
+    let revision = session.revision;
+    let journal = session.recovery_config().cloned();
+    *session = new_session(ws, state.config.allow_network).map_err(|e| err(Status::InternalError, e))?;
+    session.set_recovery(journal);
+    // revisions keep going up: an `expected_revision` of the old session never matches
+    session.revision = revision.saturating_add(1);
+    *w.reopen.lock().unwrap_or_else(|e| e.into_inner()) = reopen;
+    Ok((true, None))
+}
+
+/// The second step for a session [`before_act`] kept for a merge, once the new file is in
+/// place: a new session opens it, the old session's unsaved edits replay on top through the
+/// command journal (as auto-recovery replays them, stopping at the first that fails), and the
+/// new session takes the old one's place. The report says how far the replay got; the edits
+/// that did not apply stay offered for recovery (`kept`). When the new file cannot be opened,
+/// the session stays as it was, with its edits, and the report says why.
+fn merge_into(
+    state: &State,
+    w: &super::Workspace,
+    session: &mut Session,
+    ws: &Path,
+    pending: &PendingEdits,
+    views: Option<&super::readview::Views>,
+    kind: &str,
+) -> Value {
+    let fail = |e: String| {
+        json!({
+            "session": kind,
+            "complete": false,
+            "applied": 0,
+            "total": pending.len(),
+            "error": format!(
+                "the new file cannot be opened ({e}): the session keeps its unsaved edits on the file as it was"
+            ),
+        })
+    };
+    let Some(reopen) = Reopen::of(session) else {
+        return fail("the open file is not a workspace file".into());
+    };
+    let mut fresh = match new_session(ws, state.config.allow_network) {
+        Ok(s) => s,
+        Err(e) => return fail(e),
+    };
+    fresh.set_recovery(session.recovery_config().cloned());
+    fresh.revision = session.revision.saturating_add(1);
+    if let Err(e) = reopen.apply_result(&mut fresh) {
+        return fail(e);
+    }
+    let mut out = fresh.recovery_rebase(session, pending);
+    std::mem::swap(session, &mut fresh);
+    drop(fresh);
+    *w.reopen.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    if let Some(v) = views {
+        v.note(&w.file_seen, session, true);
+    }
+    if let Some(o) = out.as_object_mut() {
+        o.insert("session".into(), json!(kind));
+        o.insert("revision".into(), json!(session.revision));
+    }
+    out
 }
 
 /// The final step of an upload or a deletion, under the server-wide commit lock and the
 /// workspace's session lock (module docs): `check` validates the targets, then `act` writes.
 /// `targets` are the resolved paths the step writes or removes; `keep_reopen` says whether a
-/// closed session should reopen its file on the next call (not after a deletion).
+/// closed session should reopen its file on the next call (not after a deletion); `merge`
+/// whether a session with unsaved edits to a replaced file gets them replayed onto the new
+/// file instead of a 409 (an upload's choice; never a deletion's).
+#[allow(clippy::too_many_arguments)]
 fn commit(
     state: &State,
     id: &str,
     ws: &Path,
     targets: &[PathBuf],
     keep_reopen: bool,
+    merge: bool,
     act: impl FnOnce() -> Result<usize, Reject>,
 ) -> Result<Committed, Reject> {
+    let merge = merge && keep_reopen;
     let _commit = state.commit.lock().unwrap_or_else(|e| e.into_inner());
     let mut session_closed = false;
     let workspace = state.checkout_open(id);
@@ -531,28 +654,21 @@ fn commit(
         ),
         None => None,
     };
+    let mut own_merge = None;
     if let (Some(w), Some(session)) = (&workspace, guard.as_mut()) {
-        let open = open_paths(session);
-        if targets.iter().any(|t| touches_open(&open, t)) {
-            if session.dirty || session.report_dirty {
-                return Err(err(
-                    Status::Conflict,
-                    "the workspace's open session has unsaved changes to this file: save it (or reopen \
-                     the file to discard them) first",
-                ));
-            }
-            let reopen = if keep_reopen { Reopen::of(session) } else { None };
-            // the old session goes now (its file handles close before the rename)
-            let revision = session.revision;
-            let journal = session.recovery_config().cloned();
-            **session =
-                new_session(ws, state.config.allow_network).map_err(|e| err(Status::InternalError, e))?;
-            session.set_recovery(journal);
-            // revisions keep going up: an `expected_revision` of the old session never matches
-            session.revision = revision.saturating_add(1);
-            *w.reopen.lock().unwrap_or_else(|e| e.into_inner()) = reopen;
-            session_closed = true;
-        }
+        let (closed, pending) = before_act(
+            state,
+            w,
+            session,
+            ws,
+            targets,
+            keep_reopen,
+            merge,
+            "the workspace's open session has unsaved changes to this file: save it (or reopen \
+             the file to discard them) first",
+        )?;
+        session_closed |= closed;
+        own_merge = pending;
     }
     // the document views' own sessions (docs/mcp.md, "Document views"), the same way
     let docs: Vec<std::sync::Arc<super::Workspace>> = state
@@ -572,25 +688,18 @@ fn commit(
                 r.extra.push(("Retry-After", "5".into()));
                 r
             })?;
-        let open = open_paths(&g);
-        if targets.iter().any(|t| touches_open(&open, t)) {
-            if g.dirty || g.report_dirty {
-                return Err(err(
-                    Status::Conflict,
-                    "a document view (a browser tab) has unsaved changes to this file: save or close \
-                     it first",
-                ));
-            }
-            let reopen = if keep_reopen { Reopen::of(&g) } else { None };
-            let revision = g.revision;
-            let journal = g.recovery_config().cloned();
-            *g = new_session(ws, state.config.allow_network).map_err(|e| err(Status::InternalError, e))?;
-            g.set_recovery(journal);
-            g.revision = revision.saturating_add(1);
-            *w.reopen.lock().unwrap_or_else(|e| e.into_inner()) = reopen;
-            session_closed = true;
-        }
-        doc_guards.push(g);
+        let (closed, pending) = before_act(
+            state,
+            w,
+            &mut g,
+            ws,
+            targets,
+            keep_reopen,
+            merge,
+            "a document view (a browser tab) has unsaved changes to this file: save or close it first",
+        )?;
+        session_closed |= closed;
+        doc_guards.push((w, g, pending));
     }
     if !keep_reopen {
         // an idle-closed workspace must not try to reopen a file that is going away
@@ -615,6 +724,24 @@ fn commit(
         })?;
     }
     let replaced = act()?;
+    // the new file is in place: the unsaved edits replay onto it (docs/recovery.md)
+    let mut merged = Vec::new();
+    if let (Some(w), Some(session), Some(pending)) = (&workspace, guard.as_mut(), own_merge.as_ref()) {
+        merged.push(merge_into(
+            state,
+            w,
+            session,
+            ws,
+            pending,
+            views.as_deref(),
+            "workspace",
+        ));
+    }
+    for (w, g, pending) in &mut doc_guards {
+        if let Some(p) = pending.as_ref() {
+            merged.push(merge_into(state, w, g, ws, p, views.as_deref(), "view"));
+        }
+    }
     if let Some(v) = &views {
         v.disk_changed();
     }
@@ -623,6 +750,7 @@ fn commit(
     Ok(Committed {
         replaced,
         session_closed,
+        merged,
     })
 }
 
@@ -666,12 +794,13 @@ fn put(
     rel: &str,
 ) -> Result<Done, Reject> {
     let overwrite = overwrite(head)?;
+    let merge = merge_allowed(head)?;
     let length = upload_length(head, state)?;
     // fail fast, before reading the body; checked again under the commit lock
     let target = entry_path(cfg, rel)?;
     check_targets(std::slice::from_ref(&target), overwrite)?;
     let temp = receive(stream, state, rest, length, ws)?;
-    let done = commit(state, id, ws, std::slice::from_ref(&target), true, || {
+    let done = commit(state, id, ws, std::slice::from_ref(&target), true, merge, || {
         // resolved again: the folders on the way may have changed while the body arrived
         let target = entry_path(cfg, rel)?;
         let replaced = check_targets(std::slice::from_ref(&target), overwrite)?;
@@ -691,6 +820,7 @@ fn put(
             "size": length,
             "replaced": done.replaced > 0,
             "session_closed": done.session_closed,
+            "merged": done.merged,
         }),
         &[],
     );
@@ -731,6 +861,7 @@ fn extract(
         ));
     }
     let overwrite = overwrite(head)?;
+    let merge = merge_allowed(head)?;
     let length = upload_length(head, state)?;
     if !dest.is_empty() {
         let d = cfg.resolve(dest).map_err(|r| refusal(&r))?;
@@ -798,7 +929,7 @@ fn extract(
     {
         dir_targets.push(cfg.resolve(rel).map_err(|r| refusal(&r))?);
     }
-    let done = commit(state, id, ws, &targets, true, || {
+    let done = commit(state, id, ws, &targets, true, merge, || {
         for d in &dir_targets {
             if d.exists() && !d.is_dir() {
                 return Err(err(Status::Conflict, "a file is in the way of a folder"));
@@ -829,6 +960,7 @@ fn extract(
             "bytes": stats.bytes,
             "replaced": done.replaced,
             "session_closed": done.session_closed,
+            "merged": done.merged,
         }),
         &[],
     );
@@ -857,7 +989,7 @@ fn delete(
         Some(_) => return Err(err(Status::BadRequest, "Depth must be 0 or infinity")),
     };
     let target = entry_path(cfg, rel)?;
-    commit(state, id, ws, std::slice::from_ref(&target), false, || {
+    commit(state, id, ws, std::slice::from_ref(&target), false, false, || {
         let meta = std::fs::symlink_metadata(&target).map_err(|_| err(Status::NotFound, "no such file"))?;
         let result = if meta.is_dir() {
             if recursive {

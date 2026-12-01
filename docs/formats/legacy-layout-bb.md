@@ -53,7 +53,7 @@ Numbers are written with a fraction (`10.0`) for positions and sizes; enumeratio
 | `config.objects` | `objects`, keeping only what the schema allows (`outspacePane`: `expanded`, `visible`; `section`: `verticalAlignment`); an entry whose properties all go keeps `{"properties": {}}` | SCH, LO-pages |
 | `config.settings` | `settings`, numeric codes spelled (§3); keys outside the schema dropped (`useNewFilterPaneExperience`); `hideVisualContainerHeader: false`, `filterPaneHiddenInEditMode: false` dropped (`true` kept), codes without a PBIR value dropped | SCH, LO-report, LX-x1 |
 | `config.defaultDrillFilterOtherVisuals` | `settings.defaultDrillFilterOtherVisuals` | LO-report |
-| `config.slowDataSourceSettings` (the query reduction options) | `slowDataSourceSettings`, the schema's five booleans; anything else unmapped | *inferred* (the PBIR name, SCH) |
+| `config.slowDataSourceSettings` (the query reduction options) | `slowDataSourceSettings`, the schema's five booleans; anything else unmapped | *inferred* (the PBIR name, SCH); not observable in Desktop 2.160.1151.0, which saves a legacy PBIX as PBIR parts (2026-12-01) |
 | a `settings` object without `useEnhancedTooltips` | `settings.useEnhancedTooltips: false` added, whatever the theme version | LO-groups, LX-x1, LX-x3 |
 | root `filters` | `filterConfig.filters` (filter mapping below) | LO-filters |
 | `config.filterSortOrder` | `filterConfig.filterSortOrder` | LO-filters |

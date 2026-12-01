@@ -162,7 +162,7 @@ reach all of them.
 | `save` | `file.save` | Save the open file: a PBIP project (the report too when it was edited, as PBIR), a PBIX/PBIT (the edited model and/or report, written back in place), or `model.bim` |
 | `save_as` | `file.save_as` | Save, or convert, to a new PBIP project (`out/Name.pbip`, with the report), a `.pbit`, a `.pbix` (from an open PBIX, or a PBIP with `.pbi/cache.abf`), or `model.bim` (model only); the target becomes the open file. See "Conversions" |
 | `convert` | `file.convert` | Convert a file without opening it (`{from, to, format?, report_format?, cache?, overwrite?, strict?}`); the open file is not touched |
-| (`run_command`) | `file.redact` | `{path, out, data?, overwrite?}`: a copy of a PBIX, PBIT or PBIP for a bug report, its connection strings, credentials, server and database names, file paths and URLs (with `data`, the stored text values) replaced by stable placeholders; every written byte checked, a survivor deletes the copy; returns counts and placeholders, never the original values; also `bicraft-cli redact IN OUT [--data]` ([formats/import-sources.md](formats/import-sources.md)) |
+| (`run_command`) | `file.redact` | `{path, out, data?, overwrite?}`: a copy of a PBIX, PBIT or PBIP for a bug report, its connection strings, credentials, server and database names, navigated schemas and items, file paths and URLs (with `data`, the stored text values and the queries' literal data) replaced by stable placeholders, a project copy with its cache rebuilt; every written byte checked, a survivor deletes the copy; returns counts and placeholders, never the original values; also `bicraft-cli redact IN OUT [--data]` ([formats/import-sources.md](formats/import-sources.md)) |
 | `diff_files` | `file.diff` | Semantic diff of two files of any format (`{a, b, scope?, ignore_formatting?, ignore_positions?, ignore_whitespace?, format?: "json", "text" or "markdown"}`): model and report objects added, removed, changed, renamed or moved, DAX compared after normalisation; metadata only; read-only ([diff.md](diff.md)) |
 | `import_objects` | `objects.import` | Copy measures, tables, calculated columns, calculation groups, functions, M expressions, roles, pages, visuals, bookmarks or the theme from another file into the open one, with what they use; `on_conflict`: fail, skip, replace or rename; one undoable edit; `dry_run` previews (see "Importing objects from another file") |
 | (`run_command`) | `file.textconv` | `{file}`: the canonical text form of one file (sorted objects, one property per line), as `bicraft-cli diff --textconv` gives git ([diff.md](diff.md)) |
@@ -191,8 +191,8 @@ Other editing commands, through `run_command` or `batch`:
 | `table.set_data` | `{name, csv?\|m?\|dax?, culture?, delimiter?, types?, data_root?}`: new data for an existing table (its relationships are rebuilt on a PBIX save) |
 | `table.remove` | `{name, force?}`: also removes the table's relationships and row filters; refused while other DAX uses the table (see *Editing rules*) |
 | `table.rename` | `{name, new_name, update_dax?}`: relationships, roles and every DAX reference follow |
-| `table.set` | `{name, description?, hidden?, data_category?, key_column?}`: `data_category: "Time"` with `key_column` marks a date table (the column gets `isKey`); refused unless the column is a date/time column whose values are unique, not blank, one per day without gaps and at one time of day (checked when the session has the data, `data_checked`); leaving `Time` clears the key |
-| `table.set_storage_mode` | `{table, mode: import\|directQuery\|dual, dual_related?}`: writes every partition's `mode`. Refused for a calculated table, a table with a refresh policy, a non-M partition, a query with no connector, and an Import table a PBIX stores; warns about limited relationships (Import with DirectQuery) and Dual on the many side; `dual_related` (with `import`) sets the DirectQuery tables on the one side of its relationships to Dual. Returns `previous_mode`, `set_to_dual`, `dual_candidates`, `limited_relationships`. DirectQuery tables are not evaluated (visuals: "not evaluated: DirectQuery") |
+| `table.set` | `{name, description?, hidden?, data_category?, key_column?, row_label?}`: `data_category: "Time"` with `key_column` marks a date table (the column gets `isKey`); refused unless the column is a date/time column whose values are unique, not blank, one per day without gaps and at one time of day (checked when the session has the data, `data_checked`); leaving `Time` clears the key. In another table `key_column` moves `isKey` to that column (refused when its values repeat or are blank, checked when the session has the data) and `null` clears it; `row_label` moves `isDefaultLabel` to that column, `null` clears it (the Properties pane's Key column and Row label, [formats/model-objects.md](formats/model-objects.md#key-column-and-row-label)) |
+| `table.set_storage_mode` | `{table, mode: import\|directQuery\|dual, dual_related?}`: writes every partition's `mode`. Refused for a calculated table, a table with a refresh policy, a non-M partition, a query with no connector, and an Import table a PBIX stores; warns about limited relationships (Import with DirectQuery) and Dual on the many side; `dual_related` (with `import`) sets the DirectQuery tables on the one side of its relationships to Dual. Returns `previous_mode`, `set_to_dual`, `dual_candidates`, `limited_relationships`. DirectQuery tables are evaluated only once `view.set_direct_query` allows their connector (else visuals: "not evaluated: DirectQuery") |
 | `table.set_refresh_policy` | `{table, store: {n, unit}, refresh: {n, unit}, detect_changes?, only_complete_periods?, realtime?}` (units `day\|month\|quarter\|year`): writes the table's `refreshPolicy` (archive and refresh periods, `incrementalPeriodsOffset -1`, `mode: hybrid` for real time, a polling expression on the change detection column, the query as `sourceExpression`). Needs the `RangeStart` and `RangeEnd` Date/Time parameters, an Import table and a filter step on both; the error lists what is missing. Raises the compatibility level to 1550 (1565 for real time). The policy applies in the service; the partition is kept |
 | `table.remove_refresh_policy` | `{table}`: removes the table's `refreshPolicy` |
 | `column.set` | `{table, name, new_name?, data_type?, source_column?, expression?, format_string?, display_folder?, summarize_by?, hidden?, description?, force?, update_dax?}` |
@@ -249,9 +249,9 @@ Other editing commands, through `run_command` or `batch`:
 | `visual.fix_query_refs` | `{page, visual}`: each projection whose `queryRef` names another field (`REPORT_STALE_QUERYREF`) takes the field's own (`Sales.Total`, `Sum(Sales.Amount)`), unless another projection of the visual already has it; selectors, expansion states, the visual's state in bookmarks and its phone layout follow. Refused when there is none to rename. Returns `{renamed: [{role, field, from, to}], kept, references_updated}` |
 | `report.extract` | `{page?}`: read-only; the report as a spec that `report.apply` accepts with no change |
 | `report.render` | `{page?, out?, scale?, format?: "png", font_dirs?, system_fonts?, badges?, ui_language?, culture?, format_culture?, as_of?, text_dump?, lcd_text?, high_contrast?, fail_on_empty?, key_influencers?}`: read-only; pages to PNG without Power BI Desktop (every page without `page`; `out` a `.png` for one page, a folder or `name.png` → `name-<n>.png` for several; without `out` the PNGs come back as base64, which the MCP tools turn into image blocks). Fonts: the system's (Segoe UI…), `font_dirs`, `BICRAFT_FONT_DIRS`, then the bundled Selawik. `ui_language` (e.g. `fr-FR`) sets the language of the generated text for this call only (see `view.set_language`); `format_culture` the culture of numbers and dates (default the model's); `culture` only the model translation whose captions name fields (a culture without translations, or the model's own, draws the stored names and adds `warnings`; only a malformed name is refused); `as_of` the date `TODAY()`/`NOW()` return. `text_dump: true` also lists every drawn text run (string, font, px size, weight, colour, box in report pixels; with `out`, a `.json` beside each PNG) for the render oracle's text check. `lcd_text: true` draws upright text with subpixel (ClearType-like) antialiasing, as the app draws its pages on screens under 175 % (default grayscale; [render.md](render.md) "Subpixel text"). `high_contrast: true` draws the pages with the app's high-contrast palette (View › High-contrast colours: black page, white text, bright series colours; [render.md](render.md) "High contrast"); the file does not change. Result: `pages[]` with `visuals[]` = `{name, type, status, note, data, rows?, value_cells?, blank_cells?}` (`status` = what was drawn; `data` = what the evaluated dataset holds: `ok`, `no_rows`, `blank_values`, `partial_blank`, `not_bound`, `not_evaluated`; counts only with a dataset) and `visuals_without_data` (visuals whose `data` is `no_rows`, `blank_values` or `not_evaluated`); `fail_on_empty: true` returns an error naming them instead (see [render.md](render.md) "Data states"). `key_influencers: "estimate"` draws key influencers visuals from BIcraft's own estimate, badged, instead of the placeholder ([key-influencers.md](key-influencers.md)). Also `bicraft-cli render FILE [--page P] [--out F] [--lang TAG] [--culture NAME] [--format-culture NAME] [--as-of DATE] [--text-json] [--lcd-text] [--high-contrast] [--fail-on-empty] [--key-influencers estimate]` (exit 1 when a visual has no data, after writing). See [render.md](render.md) |
-| `report.export_pdf` | `{out, pages?: "all"\|"current"\|"2-4"\|name\|index\|[…], hidden?, title?, scale?, font_dirs?, system_fonts?, ui_language?, format_culture?, as_of?, pdf_ua?, pdf_a?}`: report pages to one PDF file, as Desktop's Export to PDF: one PDF page per report page at its size (0.75 pt per report pixel), drawn as `report.render` draws it, shapes as vector paths, text as real text with embedded font subsets and a ToUnicode map (selectable, searchable), a bookmark per page and a tagged structure (a section per page and visual in reading order, paragraphs, a figure with the visual's alt text or a chart's title, table visuals as tables of header and data cells); `pdf_ua` (default true) identifies the file as PDF/UA-1 in its XMP metadata, `pdf_a` (default false) as PDF/A-2b with an sRGB output intent; a CFF face (`.otf`) is embedded whole; a face whose licence (`fsType`) forbids embedding is drawn as outlines with invisible searchable text. Every page not hidden by default; `hidden: true` adds hidden ones to `"all"` and ranges; pages named one by one are exported even when hidden. `out` is required and never empty (server mode: a workspace path). Result: `{path, bytes, title, pages: [{index, page, display_name, width_pt, height_pt, visuals, raster_parts}], fonts: [{name, embedded, glyphs}], conformance: {pdf_ua, pdf_a: "2b"\|null}, skipped_hidden, warnings?}`. Writes a file only: no revision, no undo step. Also `bicraft-cli export-pdf FILE [--out F.pdf] [--pages P] [--hidden]`. See [render.md](render.md) "PDF" |
+| `report.export_pdf` | `{out, pages?: "all"\|"current"\|"2-4"\|name\|index\|[…], hidden?, title?, scale?, font_dirs?, system_fonts?, ui_language?, format_culture?, as_of?, pdf_ua?, pdf_a?, high_contrast?}`: report pages to one PDF file, as Desktop's Export to PDF: one PDF page per report page at its size (0.75 pt per report pixel), drawn as `report.render` draws it, shapes as vector paths, text as real text with embedded font subsets and a ToUnicode map (selectable, searchable), a bookmark per page and a tagged structure (a section per page and visual in reading order, paragraphs, a figure with the visual's alt text or a chart's title, table visuals as tables of header and data cells); `pdf_ua` (default true) identifies the file as PDF/UA-1 in its XMP metadata, `pdf_a` (default false) as PDF/A-2b with an sRGB output intent; a CFF face (`.otf`) is embedded whole; a face whose licence (`fsType`) forbids embedding is drawn as outlines with invisible searchable text. Every page not hidden by default; `hidden: true` adds hidden ones to `"all"` and ranges; pages named one by one are exported even when hidden. `out` is required and never empty (server mode: a workspace path). Result: `{path, bytes, title, pages: [{index, page, display_name, width_pt, height_pt, visuals, raster_parts}], fonts: [{name, embedded, glyphs}], conformance: {pdf_ua, pdf_a: "2b"\|null}, skipped_hidden, warnings?}`. Writes a file only: no revision, no undo step. Also `bicraft-cli export-pdf FILE [--out F.pdf] [--pages P] [--hidden]`, and the viewer page's Export to PDF ([view-snapshot.md](view-snapshot.md) "Exports"). A matrix is tagged as a table with spanning column headers and row headers per level. See [render.md](render.md) "PDF" `high_contrast: true` draws the pages with the high-contrast palette, as `report.render {high_contrast}` (black page, white text, bright series colours; the file does not change; `bicraft-cli export-pdf --high-contrast`). |
 | `report.print` | `{pages?, hidden?, title?, out?, dry_run?, ui_language?}`: the pages as `report.export_pdf` writes them, to `out` (default `bicraft-print/<title>.pdf` in the temporary folder; required in server mode), then handed to the OS's default application for `.pdf` files to print (`explorer.exe`, `open` or `xdg-open`, no shell); nothing is opened in server mode or with `dry_run: true`. Result: `report.export_pdf`'s and `{opened}`. See [render.md](render.md) "Print" |
-| `visual.export_data` | `{visual, page?, out, format?: "csv"\|"xlsx", kind?: "summarized"\|"underlying"\|"current_layout"}`: a visual's data to a file, as its More options › Export data. Summarized (default): the visual's fields in their order, aggregated as the visual aggregates them, every hierarchy level, under its filters, slicers and cross-filters. Underlying: aggregated columns grouped instead (a row per distinct combination), measures on each row; only when the report allows it. Current layout (XLSX only): the summarized data in the visual's shape, a matrix with column fields as a cross table (a header row per column field, each label merged over its values, then the row fields' and values' names, a row per row key), other visuals as the summarized table; at most 150,000 cells of values, no subtotals. At most 30,000 rows to CSV and 150,000 to XLSX (Power BI's limits; past them the first rows, `truncated: true` and a warning). CSV: UTF-8 with a BOM, CRLF, RFC 4180 quoting, a `'` before text starting with `=`, `+`, `-`, `@`. XLSX: one sheet `Data`, numbers as numbers, dates as dates. Refused when the report's `exportDataMode` forbids it. Result: `{path, bytes, format, kind, page, visual, columns, rows, total_rows, limit, truncated, export_data_mode, warnings?}` |
+| `visual.export_data` | `{visual, page?, out, format?: "csv"\|"xlsx", kind?: "summarized"\|"underlying"\|"current_layout"}`: a visual's data to a file, as its More options › Export data. Summarized (default): the visual's fields in their order, aggregated as the visual aggregates them, every hierarchy level, under its filters, slicers and cross-filters. Underlying: aggregated columns grouped instead, then flattened as Microsoft Learn describes the underlying export (BIcraft's reading): the other visible columns of each table that holds an aggregated column or a measure of the visual, and the visible measures of each table that holds one of its measures, a row per distinct combination, measures on each row; only when the report allows it. Current layout (XLSX only): the summarized data in the visual's shape, a matrix with column fields as a cross table (a header row per column field, each label merged over its values, then the row fields' and values' names, a row per row key), other visuals as the summarized table; at most 150,000 cells of values, no subtotals. At most 30,000 rows to CSV and 150,000 to XLSX (Power BI's limits; past them the first rows, `truncated: true` and a warning). CSV: UTF-8 with a BOM, CRLF, RFC 4180 quoting, a `'` before text starting with `=`, `+`, `-`, `@`. XLSX: one sheet `Data`, numbers as numbers, dates as dates, and a first row `Applied filters: …` naming the filters, slicers and selection that apply to the visual, in BIcraft's words (none when nothing applies; CSV files have no such row). Refused when the report's `exportDataMode` forbids it. Result: `{path, bytes, format, kind, page, visual, columns, rows, total_rows, limit, truncated, export_data_mode, applied_filters, warnings?}`. The viewer page of `bicraft-cli view` runs it from a visual's More options (⋯) ([view-snapshot.md](view-snapshot.md) "Exports") |
 | `report.custom_visuals` | `{}`: read-only; embedded custom visuals (`CustomVisuals/<guid>/` files with their `report.json` package: name, version, API version, data roles, files, issues), AppSource (`publicCustomVisuals`) and organization visuals, each with the visuals that use it; `bicraft`: BIcraft's own visuals (name, guid, version, `embedded`, `embedded_version`, `current`, roles, `used_by`), which `visual.add` and `visual.set_type` take by name and embed on first use, and whose unused packages a save drops (docs/community-visuals.md "Built in by default") |
 | `visual.import_custom` | `{path \| data}`: imports a `.pbiviz` (at most 32 MB, read as hostile input: capped sizes and entries, ZIP-bomb guard, plain names only) into `CustomVisuals/<guid>/` with its `CustomVisual` resource package; the same guid replaces it; PBIR reports only. Its JavaScript is never run: the visual is drawn as a placeholder with its icon and name (docs/formats/pbiviz.md) |
 | `visual.remove_custom` | `{name, force?}`: removes a custom visual's package, files and AppSource reference; refused while visuals use it unless `force` (they stay as placeholders) |
@@ -290,12 +290,12 @@ Other editing commands, through `run_command` or `batch`:
 | `visual.tooltip_page` | `{page, visual, tooltip_page: page \| "default" \| "none"}` |
 | `page.set_type` | `{page, type: "report"\|"tooltip"\|"drillthrough", fields?, keep_all_filters?, cross_report?, back_button?, width?, height?, hidden?}` |
 | `page.interactions` | `{page, rules: [{source, target, type: "filter"\|"highlight"\|"none"\|"default"}], clear?}` |
-| `report.settings` | `{default_interaction?: "highlight"\|"filter", drill_filters_other_visuals?, export_data?: "AllowSummarized"\|"AllowSummarizedAndUnderlying"\|"None", persistent_filters?, personalize_visuals?, cross_report_drillthrough?, filter_pane_visible?, allow_change_filter_types?}`: Desktop's Report settings of the current file (`docs/formats/pbir.md` "Report settings"): the report's interaction defaults, persistent filters, personalize visuals, cross-report drillthrough, the Filters pane's visibility to readers, whether readers may change filter types, and its Export data setting (`settings.exportDataMode`: what readers may export; a report without one allows summarized data, as Desktop's new reports; `visual.export_data` honours it, the snapshot shows it as `report.export_data_mode` and `report.settings.export_data_mode`); no parameters reads them |
+| `report.settings` | `{default_interaction?: "highlight"\|"filter", drill_filters_other_visuals?, export_data?: "AllowSummarized"\|"AllowSummarizedAndUnderlying"\|"None", persistent_filters?, personalize_visuals?, cross_report_drillthrough?, filter_pane_visible?, allow_change_filter_types?}`: Desktop's Report settings of the current file (`docs/formats/pbir.md` "Report settings"): the report's interaction defaults, persistent filters, personalize visuals, cross-report drillthrough, the Filters pane's visibility to readers, whether readers may change filter types, and its Export data setting (`settings.exportDataMode`: what readers may export; a report without one allows summarized data, as Desktop's new reports; `visual.export_data` honours it, the snapshot shows it as `report.export_data_mode` and `report.settings.export_data_mode`); also `hide_visual_header` (a reader's window then has no visual header), `filter_pane_search` (false: the Filters pane has no search box), `comments`, `modern_visual_header`, `enhanced_tooltips`, `scaled_tooltips`, `filter_pane_hidden_in_edit_mode`, `pages_position`, `automated_insights`, `default_aggregate_names`, `developer_mode`, `query_limit`, `custom_memory_limit`, `custom_timeout_limit`, `default_perspective`, `locale`, `display_units_none`, `field_parameter_skip_levels` for the other `ExplorationSettings` keys (G63); no parameters reads them |
 | `report.pause_visuals` | `{paused?: bool (default true)}`: Optimize › Pause visuals (`settings.pauseQueries`, saved): paused visuals keep their last data, marked `pending`, until `report.refresh_visuals` or a resume |
 | `report.refresh_visuals` | `{}`: Optimize › Refresh visuals: the next view evaluates every visual once; read-only |
 | `visual.refresh` | `{page, visual}`: a paused visual's own Refresh: the next view evaluates that visual once, the others staying paused; read-only |
 | `report.query_reduction` | `{preset?: "query_reduction"\|"interactivity", disable_cross_highlighting?, slicers?: "instantly"\|"apply_button", filters?: "instantly"\|"apply_buttons"\|"single_button"}`: Optimize › Optimization presets (`slowDataSourceSettings`); the viewer honours the default interactions being off |
-| `visual.drill_filter` | `{page, visual, apply_to: "page"\|"visual"\|"default"}`: Desktop's "Apply drill down filters to" (`drillFilterOtherVisuals`); `default` follows `report.settings` |
+| `visual.drill_filter` | `{page, visual, apply_to: "page"\|"visual"\|"default"}`: Desktop's "Apply drill down filters to" (`drillFilterOtherVisuals`); `default` removes it, and the drill then stays in the visual (Desktop 2.160.1151.0 does not read the report's setting for it) |
 | `view.keep_drill` | `{page?, visual?}`: writes the reader's drill and matrix expansion into the report as Desktop saves them (`active` flags, `howCreated: Drill` filters, `expansionStates`) |
 | `visual.expand` | `{page, visual, role?, path? \| level? \| all? \| step?, collapse?}`: expands or collapses an authored matrix (Selection, Entire level, All, or the header steps `expand_all`, `next`, `up`) and writes its `active` flags and `expansionStates` as Desktop saves them; undoable |
 | `visual.order` | `{page, visuals: [front to back]}` or `{page, visual, to: "front"\|"back"\|"forward"\|"backward"}` |
@@ -396,6 +396,11 @@ way for both; where the rows go differs (*On a PBIX* below):
   server's, the CLI's); the CLI asks for it, masked, when the variable is unset on an interactive
   console. No parameter or option takes a token. It is read when the first request is made and
   never written, logged or returned.
+- **Snowflake.** `allow_connectors: ["snowflake"]` runs `Snowflake.Databases(server, warehouse
+  [, [Role = …]])` through Snowflake's SQL API on `https://<account>.snowflakecomputing.com` only,
+  with a programmatic access token from `BICRAFT_SNOWFLAKE_TOKEN` or the file
+  `BICRAFT_SNOWFLAKE_TOKEN_FILE` names (the CLI also asks, masked), handled like the Databricks
+  token ([formats/data-sources.md](formats/data-sources.md), *Snowflake*).
 - Calculated tables and columns are then evaluated by BIcraft's DAX evaluator (PBIP:
   `not_computed` lists the ones it cannot evaluate; PBIX: nothing is written then).
 - **Where the rows go (PBIP).** `<Name>.SemanticModel/.pbi/bicraft-data.bin`, BIcraft's own format,
@@ -446,8 +451,10 @@ so Desktop (and every other reader) opens the file with the new data:
 - **Memory.** The `DataModel` part, its decompressed backup and each refreshed table's rows (as
   they load) are reserved against the process' memory limit (`BICRAFT_MEMORY_LIMIT`,
   [beyond-ram.md](beyond-ram.md)): what does not fit is refused before anything is written. The
-  other tables' data is never decoded. A table is held in memory column by column while it is
-  encoded (not streamed to disk), at most 16,777,216 rows per table.
+  other tables' data is never decoded. A CSV source is read region by region and each column
+  kept coded (its distinct values and a 4-byte code a row) until it is encoded, not as one value
+  per cell; at most 1,999,999,997 rows per table (the format's limit, one distinct row number a
+  row).
 - **Result.** `{path, format: "pbix", refreshed_at, tables: [{table, origin: "m"|"dax"|"stored",
   rows, columns, partitions, ms}], kept, skipped: [{table, reason}], stale: [{table, column,
   reason}], connectors, statements, bytes, previous_bytes, backup, verified, phases_ms: {load,
@@ -543,6 +550,10 @@ the compatibility level is raised to 1702.
   unknown `ref` table, an object it cannot apply or DAX that does not validate (unless `force`)
   changes nothing, and the error says `line L, column C: …` in the script. Returns `{applied:
   [{kind, name, table?, action: added|replaced}], warnings, diagnostics}`.
+- **`tmdl.format {script}`** (read-only): the script laid out anew by BIcraft's TMDL writer, as
+  `tmdl.script` writes objects (a `database` or `model` entry: the whole model); the result must
+  read back to the same objects and definitions, else an error. A script that does not parse is
+  an error with `line L, column C`. Returns `{script, changed}`.
 
 ## Data view reads (ROADMAP M11.17)
 
@@ -577,24 +588,35 @@ is skipped by auto-recovery (`replay: Skip`); readers may run them, except `quer
   rows, else refused with the reason) and keeps it. Measured by `table_rows_bench`
   ([benchmarks.md](benchmarks.md), "Data view paging").
 - **`query.preview {name | expression, partition?, limit?, data_root?, allow_connectors?,
-  timeout_ms?}`**: the first rows (default 1,000, at most 10,000) of a Power Query query, as the
+  timeout_ms?, scalar?, sort?}`**: the first rows (default 1,000, at most 10,000) of a Power Query query, as the
   Power Query editor previews it, without loading anything: a shared expression (`name`), a
   table's M partition (`name` of the table, `partition` to pick one), or M text. Evaluated by
   BIcraft's M evaluator as `Table.FirstN(query, limit + 1)` (a source that folds a row limit reads
-  no more), with the model's other queries, parameters and culture; files only under `data_root`
+  no more; local steps run on the first rows only where they allow it, docs/formats/data-sources.md
+  "First rows only"), with the model's other queries, parameters and culture; files only under `data_root`
   (else the session's). External connectors run only when named in `allow_connectors`, as for
   `model.refresh`: such a run counts as writing for the server's roles (a reader is refused) and
   runs exclusively, and a server refuses it unless it allows network access
   (`BICRAFT_SERVER_NETWORK`). Returns `{name, source: query|table|expression, columns: [{name,
-  data_type}], rows, row_count, truncated, connectors, elapsed_ms}`; a query that is not a table
-  (a parameter) is an error saying so.
-- **`visual.records {page, visual, point?, points?, limit?}`**: See records of a data point (the visual's
+  data_type}], rows, row_count, truncated, scalar, connectors, elapsed_ms}`; a query that is not a
+  table (a parameter, a Statistics step) is an error saying so, unless `scalar: true` asks for it
+  as one cell (column `Value`; a record, list or function shows as `[Record]`, `[List]`,
+  `[Function]`), with `scalar: true` in the answer. `sort: {column, descending?}` sorts the whole
+  query on that column before the row limit (`Table.FirstN(Table.Sort(query, {{column,
+  Order.Descending}}), limit + 1)`, so a source that folds a sort sorts it), named in the
+  answer's `sort`; a column the query does not have is an error. The Data view's header menu
+  sends it when the preview holds fewer rows than the query (`truncated`), and sorts the rows it
+  holds otherwise.
+- **`visual.records {page, visual, point?, points?, measure?, limit?, sort?}`**: See records of a data point (the visual's
   right-click menu in the app). `point` is what the renderer's hit map gives a click, as
   `view.interact` `select` takes it (`[{c, v}]`); a mark that stands for several points (a
   histogram bin, a Venn set of BIcraft's visuals) also gives `points` (at most 1,000), and the rows are
   then those of every point (`EVALUATE UNION(CALCULATETABLE(…), …)`, one per point; the answer's
-  `points` counts them); the rows are those of the table the visual
-  summarizes (the table its first measure's expression reads, the one `RELATED` reaches the
+  `points` counts them); `measure` is the clicked mark's value (its data column `c`, which a
+  column, bar, line, area or combo chart's mark and a table's value cell give in their hit as
+  `measure`, or a measure's name; default the visual's
+  first measure, named in the answer's `measure`); the rows are those of the table the visual
+  summarizes (the table that measure's expression reads, the one `RELATED` reaches the
   others from when it reads several, following the measures it calls when it reads none; else
   its home table; else its first aggregated or grouping column's table) under the point's
   values, through the model's relationships, computed by the DAX evaluator
@@ -621,13 +643,25 @@ is skipped by auto-recovery (`replay: Skip`); readers may run them, except `quer
   of active relationships from it. When another visual's selection cross-highlights the visual,
   the rows are those of the highlighted part (the selection is added as a filter, as the
   highlight is computed) and `cross_highlight` names the source; a cross-filter applies as a
-  filter. What cannot be applied (a measure condition that also reads a column the visual does
-  not group by, a condition over several tables `RELATED` cannot reach) is named in
-  `not_applied`. Returns `{page, visual, table, detail_rows, point, query, columns, rows,
-  row_count, truncated, filters_applied, filters, not_applied, cross_highlight}`.
+  filter. A conjunction that cannot be applied whole (a measure condition `&&` a condition on a
+  column the visual does not group by, a condition over a table `RELATED` cannot reach `&&`
+  others) is applied as its conjuncts, each on its own. A measure condition that also reads
+  columns the visual does not group by, under `||` or `NOT`, is tested per underlying row:
+  `FILTER(SUMMARIZE('Sales', 'Product'[Category], 'Product'[Color]), CALCULATE([Total],
+  REMOVEFILTERS('Product'[Color])) > 75 || 'Product'[Color] = "Blue")`, the columns read from
+  the row and the measure being its point's (the row's values of those columns removed, the
+  filters on them put back), when the records' table reaches those columns. What cannot be
+  applied (a condition over a table `RELATED` cannot reach under `||` or `NOT`, a measure
+  condition reading a column the records' table cannot reach) is named in `not_applied`, each
+  reason followed by the condition written out (`…: 'Product'[Category] = "Toys" ||
+  'Region'[Name] = "North"`). `sort: {column, descending?}` sorts all the records on that
+  column of the answer before the row limit (the query again with `ORDER BY`), as the Data
+  view's header menu sends it when the records hold fewer rows than the source. Returns `{page,
+  visual, table, detail_rows, measure, point, query, columns, rows, row_count, truncated,
+  filters_applied, filters, not_applied, cross_highlight, sort}`.
   Following the highlight is BIcraft's choice, not yet compared with Desktop's See records on a
   cross-highlighted visual.
-- **`visual.analyze {page, visual, point, kind?, fields?, top?}`**: Analyze a data point (the
+- **`visual.analyze {page, visual, point, kind?, fields?, measure?, pairs?, bins?, top?}`**: Analyze a data point (the
   visual's right-click menu in the app, *Analyze this point*): BIcraft's own ranking of the model's
   columns, not Power BI's result ([analyze-point.md](analyze-point.md)). `kind: "change"` (the
   default on a date or number axis) compares the point with the previous point of its axis and
@@ -638,6 +672,14 @@ is skipped by auto-recovery (`replay: Skip`); readers may run them, except `quer
   measure, point, change | value, candidates: [{field, score, member, …}], skipped: [{field,
   reason}], estimate}`; a point that cannot be analyzed (the first point of a change, a change on
   a categorical axis, no measure) is an error.
+  `measure` picks the measure analyzed; `fields` may name measures, which are also candidates by
+  default when the visual shows them; `pairs: true` scores pairs of the best columns; decimal
+  columns are cut into `bins` ranges (default 5, `0` for none). Each candidate has a `kind`
+  (`column`, `binned`, `pair`, `measure`).
+- **`visual.add_analysis {page, visual, point, …, rank?, x?, y?, width?, height?}`** (the
+  right-click menu's *Add the explanation as a visual*): adds the explanation of that rank
+  (default the best one a visual can show) to the page as a new visual, in one edit; BIcraft's
+  own choice of chart ([analyze-point.md](analyze-point.md#add-the-explanation-as-a-visual)).
 - **`visual.explain_anomaly {page, visual, point?, compare?, fields?, top?}`**: Explain an
   anomaly that a line chart's Find anomalies flags (an anomaly's right-click menu in the app,
   *Explain the anomaly*): BIcraft's own explanation of its own anomaly estimate, not Power BI's
@@ -745,7 +787,8 @@ shape (`bicraft-cli describe model.get` lists every key):
   `replace` rewrites a group column (Edit groups), whose definition the snapshot gives as the
   column's `group`. One undo step. `visual.group_points {page, visual, points?, point?, name?,
   group?, other?}` (Group data, the menu of a data point) groups the category values of the points
-  selected in the visual (Ctrl+click), else of the point right-clicked, through `column.group`.
+  selected in the visual (Ctrl+click), else of the point right-clicked, through `column.group`,
+  and puts the group column in the grouped column's place in the visual, in the same undo step.
   Shapes: `docs/formats/groups.md`.
 - **Quick measures.** Home › Quick measure and the Data pane's New quick measure (on a table, or
   on a field, which starts as the base value), as Desktop's Quick measures.
@@ -807,8 +850,9 @@ Linguistic metadata (the Q&A schema) is kept as it is.
 
 `model.storage_stats {table?, columns? (true), segments? (false), row_number? (false)}` reads the
 VertiPaq storage of the open file's stored data (a PBIX `DataModel` or a PBIP `.pbi/cache.abf`;
-a PBIT, a `model.bim` or a new model has none and is refused). Only `metadata.sqlitedb` and the
-`.idfmeta` segment maps are read, never the column data; a backup too large to decompress in
+a PBIT, a `model.bim` or a new model has none and is refused). A new model read from a `.vpax`
+file and not saved yet shows the statistics the file records instead (`source: "vpax"`).
+Only `metadata.sqlitedb` and the `.idfmeta` segment maps are read, never the column data; a backup too large to decompress in
 memory is streamed (`streamed: true`). Per table: `rows`, `total_size` and `percent_of_model`,
 `dictionary_size`, `data_size`, `hierarchy_size` (attribute hierarchies, `H$`),
 `user_hierarchies_size` (`U$`), `relationships_size` (`R$` kept with the table), partitions
@@ -1238,25 +1282,64 @@ What Home › Get data and Home › Enter data do in the app, as commands (`run_
   its `SharePoint.Tables(url, [Implementation = "2.0", ViewMode = "All"])` query; the answer's
   `allow_connectors` is `["sharepoint"]`. Needs a bearer token for the site
   (`source.credentials`) and network access. [formats/sharepoint.md](formats/sharepoint.md).
+- **`source.navigate {path: "….pbids", connection?}`** (read): the Navigator of a Power BI data
+  source file's connection (1-based, default 1), as Desktop opens one: a local file or folder is
+  listed as above (with `pbids: {path, connection, connections, protocol}`); a database or a URL
+  is not contacted, the answer is `{kind: "pbids", navigate, items: [], connect}` where `navigate`
+  holds the `source.navigate` parameters to run once credentials are set. A protocol without a
+  Navigator is an error ([formats/import-sources.md](formats/import-sources.md#pbids-power-bi-data-source-file)).
 - **`source.credentials {server, user, password?, authentication?, clear?}`**: a SQL Server
   login for the session, kept in memory only (never in a file, the recovery journal, an answer
   or a log), else `BICRAFT_SQLSERVER_USER` / `BICRAFT_SQLSERVER_PASSWORD`. `clear: true` forgets
-  it; `authentication: "windows"` is refused. Denied in server mode.
+  it. `authentication: "windows"` logs in with Windows authentication (NTLM through SSPI): as the
+  signed-in Windows user without `user` (Windows only), or as `user` (`DOMAIN\user` or
+  `user@domain`) with `password`; the answer gives `authentication`. Denied in server mode.
+  [sign-in.md](sign-in.md).
 - **`source.credentials {kind?: "web", url, authentication, user?, password?, key?, header?,
   token?, clear?}`**: a credential for the http(s) sources under `url` (Web, OData feed,
   SharePoint; the longest stored prefix wins; `kind` defaults to `web` when `url`, `key`,
   `header` or `token` is given), in session memory only. `authentication`: `anonymous`,
   `basic` (`user`, `password`), `key` (Web API: the query parameter named by `ApiKeyName`, or
   the header `header`), `bearer` or `organizational` (`token`, an access token obtained
-  elsewhere); `windows` is refused. Never followed to another origin on a redirect.
-- **`source.privacy {kind, source, level?, clear?}`**: records a data source's privacy level
-  (`none`, `public`, `organizational`, `private`) for the session; `clear: true` forgets it. The
-  levels are shown, not enforced (no privacy firewall).
+  elsewhere, or see `source.sign_in`); `windows` is refused. Never followed to another origin
+  on a redirect.
+- **`source.sign_in {kind?, server | url, flow?, client_id?, tenant?, authority?, scope?,
+  remember?, wait?}`**: signs in to a SQL Server (`FEDAUTH` access token) or the http(s) sources
+  under `url` (bearer token) with an organizational account of Microsoft Entra ID, OAuth 2.0 for
+  a public client: `flow: "browser"` (default; authorization code with PKCE and a loopback
+  redirect, the answer's `authorize_url` is the page to open) or `"device"` (the answer's
+  `user_code` and `verification_uri`). `client_id` (else `BICRAFT_SIGNIN_CLIENT_ID`) is the
+  application the organization registered; `tenant` (else `BICRAFT_SIGNIN_TENANT`, default
+  `organizations`), `authority` (else `BICRAFT_SIGNIN_AUTHORITY`, default
+  `https://login.microsoftonline.com`), `scope` (default: the source's `.default`). The flow runs
+  in the background (`source.settings` shows its state); `wait` (seconds, at most 600) blocks
+  until it ends. Answer: `{kind, key, flow, state, authorize_url?, user_code?,
+  verification_uri?, account?, error?}`, never a token. Access tokens stay in memory and are
+  renewed with the refresh token; with `remember` (default true) the refresh token is kept in
+  the Windows Credential Manager (an owner-only file elsewhere). Clears the source's
+  `source.credentials`. Denied in server mode, refused to readers, not journaled.
+  [sign-in.md](sign-in.md).
+- **`source.sign_out {kind?, server | url}`**: forgets the source's sign-in in the session and
+  the store: `{signed_out, forgotten}`. Denied in server mode.
+- **`source.privacy {kind, source, level?, clear?}`**: sets a data source's privacy level (`none`,
+  `public`, `organizational`, `private`), saved with the model (one undo step); a URL's or a
+  folder's level covers what is below it; `clear: true` forgets it. Every M evaluation of the
+  model then runs the privacy firewall: a request that may carry an organizational source's data
+  to a public source or one without a level, or a private source's data to any other source, is
+  not sent, and the evaluation fails with a `Formula.Firewall` error naming the query and the
+  step.
+- **`source.firewall {ignore_privacy_levels}`**: the per-file option (File › Options and
+  settings › Privacy), saved as the model's `dataAccessOptions.fastCombine`; `true` combines
+  sources without the firewall. One undo step.
 - **`source.settings {}`** (read): the model's data sources (literal URL, server and path
-  arguments of its connector calls) and the stored ones:
-  `{sources: [{kind, source, key, functions, credential, privacy}], firewall: false}`;
-  `credential` is the kind stored (`basic`, `key`, `bearer`, …), never the secret.
-  [formats/sharepoint.md](formats/sharepoint.md) *Privacy levels*.
+  arguments of its connector calls) and the stored ones: `{sources: [{kind, source, key,
+  functions, credential, privacy, applies, applies_from, sign_in?}], firewall,
+  ignore_privacy_levels}`; `credential` is the kind stored (`basic`, `key`, `bearer`, `database`,
+  `windows`, `organizational` when signed in, …), never the secret; `privacy` the source's own
+  level, `applies` the one the firewall uses (from `applies_from` when a parent URL or folder sets
+  it); `sign_in` is `{flow, state, account?, user_code?, verification_uri?, error?, …}` for a
+  source signed in or signing in; `firewall` whether it runs (levels set and not ignored).
+  [formats/data-sources.md](formats/data-sources.md) *Privacy levels and the firewall*.
 - **`source.load {tables: [{name, m}], data_root?, allow_connectors?}`**: imports 1 to 100 items
   as import tables in one undo step; if one fails, none is kept and the error names it. With
   `allow_connectors`, a connector's table gets its columns from the source (no rows: run
@@ -1324,9 +1407,16 @@ the model, as the editor's steps stay in the editor until Close & Apply.
   (`Table.TransformColumns`) or as a new column (`add: true`, `Table.AddColumn` from the first
   column), with the `Text.*`, `Number.*`, `Date.*`, `Time.*` and `Duration.*` functions of the
   M reference (`age`: `Date.From(DateTime.LocalNow()) - _`, which needs the refresh clock).
-  Start and End of day or hour are typed `datetime` whatever the column's type; the Statistics
-  menus (a column's sum, average…) and the Add column menus over several columns are not
-  written. A value is text, a number,
+  Start and End of day or hour are typed `datetime` whatever the column's type; the Standard
+  menu over several columns of Add column is not written. Parse › JSON is `column_op
+  {op: parse_json}` (`Json.Document`, typed `any`); Parse › XML `{op: parse_xml}` (`Xml.Tables`,
+  typed `table`, G108). `statistics {op, columns, add?, name?}`: the
+  Statistics menus, `op` one of `sum`, `min`, `max`, `median`, `average`, `standard_deviation`,
+  `count` (`List.NonNullCount`), `count_distinct` (`List.NonNullCount(List.Distinct(…))`); in place
+  it reads one column and the query's value becomes that statistic (`List.Sum(Step[Column])`, not a
+  table: preview it with `scalar: true`), with `add: true` a new column `name` (default the
+  statistic's name) of each row's statistic over `columns` (`each List.Max({[A], [B]})`). A value
+  is text, a number,
   true/false, null, `{"date": "YYYY-MM-DD"}` or `{"datetime": "YYYY-MM-DDTHH:MM:SS"}`. The
   step that read `after` next (or the result) reads the new step.
 - **`query.edit_step {…, step, formula?, settings?, new_name?}`**: the formula bar (a leading
@@ -1346,6 +1436,28 @@ the model, as the editor's steps stay in the editor until Close & Apply.
   `partition.set` and `expression.set` do. `renamed: [{name, new_name}]` renames model queries
   or tables first (the M of the other queries follows); `removed: [name]` deletes them last,
   refused while another M query still reads one.
+  A table of several partitions, all M, gets the text in its first M partition and every
+  partition is run (the first last, so its columns' order and types win): they must give the
+  same columns, and `rows` is their sum; a table with a partition that is not M (an
+  incremental-refresh range) gets the text, not reloaded (a warning).
+- **`query.list {}`** also gives each query's `group` (a table's: its first M partition's
+  `queryGroup`) and `load` (true for a table, false for a shared query), and `groups: [{folder,
+  description}]`, the model's query groups (those it lists, then any a query names).
+- **`query_group.add {folder, description?}`**, **`query_group.rename {folder, new_folder}`**,
+  **`query_group.remove {folder}`**, **`query.set_group {name, group}`**: the model's query
+  groups (TMSL `queryGroups[]`, TMDL `queryGroup`, a PBIX's `QueryGroup` rows), one undo step
+  each, applied at once (not at Close & Apply). A nested group's folder is its path,
+  `Parent\Child`; names compare without case. A rename moves its queries and subgroups; a
+  removal moves them to the parent group (out of every group at the top level), no query is
+  deleted. `query.set_group` sets a shared expression's `queryGroup`, or the `queryGroup` of each
+  M partition of a table (refused on a PBIX with data, whose partitions are not edited in place),
+  listing a new group and its parents.
+- **`query.set_load {name, load, data_root?}`** (Enable load): `load: false` turns a table of one
+  M partition into a shared M query of the same name, text and group (the table goes; refused
+  while it has measures, calculated columns, hierarchies or relationships, or DAX or the report
+  reads it); `load: true` loads a shared M query (not a parameter) into a new import table, its
+  rows run by BIcraft's M evaluator, refused with nothing changed when it gives no table. Not on
+  a PBIX with data. One undo step, applied at once.
 - **`query.new {kind?: blank|duplicate|reference, of?, expression?, names?}`** (read): a new
   query for the editor's drafts, named as the editor names it (`Query1`; `Sales (2)` for a
   duplicate or a reference of `Sales`), its M `let Source = "" in Source` (blank), the draft
@@ -1515,8 +1627,10 @@ A host that turns auto-recovery on (the desktop app, `bicraft-cli serve --recove
 every edit since the last save in a per-user folder, never next to the file
 ([recovery.md](recovery.md)). `recovery.list {all?}` shows this session's journal and the edits
 other sessions left for the open file (`offers`: id, edits, date, `base` same, changed or
-missing, `recoverable`, `why`); `recovery.apply {id?}` replays one through the normal commands
-(stopping at the first failure, `{applied, total, failed}`); `recovery.discard {id?, all?,
+missing, `recoverable`, `why`, the data sources `data_root` and `cache_abf` and those gone in
+`data_missing`) and the journals running sessions hold (`held`: the instance's process id and
+start); `recovery.apply {id?}` replays one through the normal commands (stopping at the first
+failure, `{applied, total, failed}`) and puts back its data sources (`data`); `recovery.discard {id?, all?,
 current?}` drops them. Each command's `replay` (exact, copy, skip, base) says how it is journaled;
 commands with outside inputs write a full recovery copy instead of a line. `bicraft-cli mcp` and the
 CLI keep no journal.
@@ -2012,8 +2126,9 @@ Page and layout commands:
   interaction from cross highlighting to cross filtering"; `"highlight"` removes it), and
   `drill_filters_other_visuals` sets `defaultDrillFilterOtherVisuals`. The viewer follows the
   first (a selection filters the visuals that could highlight, unless their rule says
-  `highlight`); the second is the default of the reader's drill (a visual's own `drillFilterOtherVisuals`, set by
-  `visual.drill_filter`, wins). Returns `{changed,
+  `highlight`); the second is stored only: the reader's drill follows the visual's own `drillFilterOtherVisuals`
+  (`visual.drill_filter`), a visual without it keeping its drill to itself, as Desktop 2.160.1151.0 does
+  ([formats/drill-desktop.md](formats/drill-desktop.md)). Returns `{changed,
   default_interaction, drill_filters_other_visuals}`; one undo step.
 - **`visual.order`** reorders siblings (the page's top level, or one group's members): the listed
   visuals come first (front), unlisted siblings keep their order behind them. The siblings' own
@@ -2142,7 +2257,17 @@ they write: [formats/pbir.md](formats/pbir.md), "Text boxes, images, buttons and
   the slicer buttons; a web URL is returned as `url` for the front end to open; `destination` (the
   value the snapshot evaluated, `interaction.button.destination`) is taken for a conditional action
   only; Q&A actions are refused. `view.interact {action: "bookmark_deselect"}` is a bookmark
-  navigator's Allow deselection (no bookmark selected). Button, shape and navigator states are
+  navigator's Allow deselection (no bookmark selected). `view.interact {action: "drillthrough",
+  report}` drills through to a page of another report (the snapshot's
+  `interaction.drillthrough[].report`; needs `report.settings {cross_report_drillthrough: true}`)
+  and answers a `cross_report` handoff without changing the session; open that file and send
+  `{action: "drillthrough_apply", target, values, point, context, source}` from it there; the
+  target's Back answers `cross_back {report, page}` (docs/view-snapshot.md "Cross-report
+  drillthrough"). `view.interact {action: "drill_down"}` without `point` drills the one point
+  selected in the visual (the header's drill down on the selection, drill mode off; refused with
+  none or several); `{action: "records", page, visual, point}` answers See records of the point
+  under the view's state in `records`, as `visual.records` does, the state unchanged (page.html's
+  menu). Button, shape and navigator states are
   formatted with `visual.format {objects: [{object, property, value, state: "hover"}]}`
   (`default`, `hover`, `press`, `selected`, `disabled`) and drawn by the readers.
 - `page.format`: `background_color`, `background_transparency` (0–100), `background_image`
@@ -2267,11 +2392,13 @@ A read-only web page that shows what is being built while an agent works: pages 
 size with each visual at its position (type, title, bound fields, validation issues), the model
 (tables, measures, relationships) and the validation results. The common visuals (cards,
 charts, tables and matrices, slicers) are drawn with the report theme and with data from the
-file's VertiPaq storage or BIcraft's DAX evaluator. Editing stays in MCP and the CLI;
-the page only reads. The server listens on `127.0.0.1` only.
+file's VertiPaq storage or BIcraft's DAX evaluator. Editing stays in MCP and the CLI; the page
+is a report reader (slicers, cross-filtering and highlighting, drill, navigation: `view.interact`,
+[view-snapshot.md](view-snapshot.md) "Interactions"), which never changes the model, the report or
+the files; `--read-only` turns it off. The server listens on `127.0.0.1` only.
 
 ```sh
-bicraft-cli mcp --view [--view-port N] [--open] [--lang TAG] [--no-open-button]   # MCP server + viewer of the MCP session
+bicraft-cli mcp --view [--view-port N] [--open] [--lang TAG] [--no-open-button] [--read-only]   # MCP server + viewer of the MCP session
 bicraft-cli view Sales.pbip [--port N] [--open] [--data-root DIR] [--lang TAG] [--no-open-button]   # viewer of a file or project on disk
 ```
 
@@ -2281,14 +2408,26 @@ bicraft-cli view Sales.pbip [--port N] [--open] [--data-root DIR] [--lang TAG] [
   own thread, so a tool call is handled as soon as the snapshot in progress ends; `bicraft_mcp::
   serve_with_idle`, `Server::with_idle`). The URL is printed on **stderr**, because stdout is the MCP
   channel. Without a port, the OS picks a free one. `--open` launches the default browser.
-  `--view-port`, `--open`, `--lang` and `--no-open-button` imply `--view`. `--lang fr-FR` writes the generated visual
+  `--view-port`, `--open`, `--lang`, `--no-open-button` and `--read-only` imply `--view`. `--lang fr-FR` writes the generated visual
   text (auto titles, "(Blank)", "Total"…) in that UI language, like `view.set_language`.
+  The page's clicks (`POST /api/interact`, the checks of view-snapshot.md "Route") are answered
+  between tool calls: the idle hook stays armed while the reader is on and runs each click as
+  `view.interact` on the MCP session, one at a time with the tool calls (a click waits at most one
+  poll, about 150 ms, or for the tool call in progress). The reader state is the session's, as in
+  the app: the agent's `view.interactions`, Export data, See records and bookmark capture see it,
+  `view.interact {action: "reset"}` drops it (since 2026-12-01, G29).
 - `view PATH` opens a PBIX, PBIT, PBIP project or `model.bim` and re-reads it when it changes on
   disk, whoever wrote it (`bicraft-cli run --save`, scripts, a Desktop save). It polls modification
   times and waits until the files have been quiet for about 300 ms. For a project it watches only
   the model and report files: `.tmdl`, `.bim`, `.json`, `.pbir`, `.pbism`, `.pbip`, `.platform`.
   It never looks in `.pbi/` and caps the number of files. If a re-read fails (for example on a
   half-written file), the page keeps the last good state and shows the error. Stop it with Ctrl+C.
+  A cross-report drillthrough from the page (its data point menu's Drill through to another
+  report's page) opens that report in the viewer's session, applies the handoff
+  (`drillthrough_apply`) and watches that file from then on; the answer carries `followed:
+  {report, page, dropped_filters}`, or `follow_error`. The target's Back returns the same way,
+  only to a report the viewer drilled through from. `mcp --view` leaves the agent's session as it
+  is: the page names the report to open (since 2026-12-01, G51).
 - The page gets its data from `GET /api/state` and `GET /api/events` (server-sent events). The JSON
   is the snapshot described in [view-snapshot.md](view-snapshot.md), and `revision` goes up by one
   for each command that changed the session. A snapshot is built after every command and stays
@@ -2340,7 +2479,10 @@ document tab ([webui.md](webui.md), "Document tabs"), and any client holding cre
   in a `batch`) by a session that read an older revision is refused with a tool error, **nothing
   written**: `{"code": "file_conflict", "file", "file_revision", "read_revision"}`. Save under
   another name (`file.save_as`) or reopen the file (`file.open`, which drops this session's unsaved
-  edits) to go on. An upload over a file a view has unsaved edits to answers 409; over a clean
+  edits) to go on. An upload over a file a view has unsaved edits to merges them: the upload is
+  the view's new base and its edits replay on top from its recovery journal, stopping at the first
+  that fails, the rest kept for recovery ([recovery.md](recovery.md), "Rebasing onto a new file");
+  409 when they cannot be merged (no `--recovery-dir`) or with `X-Bicraft-Merge: F`. Over a clean
   one, the view reopens the new file.
 - **Limits.** At most `--max-views-per-user` views per identity over the server (default 8, the
   app's tab cap) and `--max-views` per workspace (default 32), both in every snapshot
@@ -2375,6 +2517,10 @@ and the document views it opened (`?v=` of one runs the request in that file's t
 caps and the security model: [web-deployment.md](web-deployment.md), "UI control channel".
 
 ## Errors
+
+A successful tool result carries its answer twice: as `structuredContent` and as the text content,
+which holds the same JSON in compact form (indented before 2026-12-01; serialized once, a large
+`dax.evaluate` result is no longer written, sent and read again with its indentation).
 
 - **Protocol errors** are JSON-RPC errors: `-32700` parse error (also for lines over 64 MiB or not
   UTF-8), `-32600` invalid request, `-32601` unknown method, `-32602` unknown tool or arguments that

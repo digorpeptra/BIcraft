@@ -258,6 +258,14 @@ impl Interactions {
         }
     }
 
+    /// Drops page `page`'s data-point selection when it is in visual `visual` (its points name
+    /// fields the visual no longer shows).
+    pub(crate) fn clear_selection_in(&mut self, page: &str, visual: &str) {
+        if self.selections.get(page).is_some_and(|x| x.visual == visual) {
+            self.selections.remove(page);
+        }
+    }
+
     /// The visual whose data-point selection cross-filters or cross-highlights page `page`.
     pub(crate) fn selection_source(&self, page: &str) -> Option<&str> {
         self.selections.get(page).map(|s| s.visual.as_str())
@@ -390,7 +398,7 @@ impl Interactions {
                 json!({
                     "seq": self.seq,
                     "page": self.page,
-                    "can_go_back": !self.back.is_empty(),
+                    "can_go_back": !self.back.is_empty() || self.cross_back(r).is_some(),
                     "pending_pages": pending_pages,
                     "apply_pages": apply_pages,
                     "key_influencers": self.key_influencers_mode(),
@@ -588,6 +596,9 @@ fn interact_on(s: &Session, current: &mut Interactions, p: &Value) -> Result<Val
             next.go_to(report, &page.name);
         }
         "back" => {
+            if let Some(b) = next.cross_back(report) {
+                result.insert("cross_back".into(), b);
+            }
             next.go_back(report);
         }
         "slicer_toggle" | "slicer_select_all" | "slicer_set" | "slicer_clear" | "slicer_range"
@@ -724,10 +735,12 @@ fn interact_on(s: &Session, current: &mut Interactions, p: &Value) -> Result<Val
             let shown = displayed(s.model.as_ref(), &shown_full);
             match action {
                 "drill_down" => {
-                    let point = p.get("point").filter(|x| !x.is_null()).ok_or(
-                        "`point` is required (the data point drilled into); drill_mode turns drill mode on",
-                    )?;
-                    let point = resolve_point(&shown_full, point, model)?;
+                    let point = match p.get("point").filter(|x| !x.is_null()) {
+                        Some(pt) => resolve_point(&shown_full, pt, model)?,
+                        // the header's drill-down on a selected point (drill mode off): that
+                        // point only, as Desktop drills the selection
+                        None => selected_point(&next, &page.name, &v.name)?,
+                    };
                     drill::down(&mut d, &shown, &point)?;
                 }
                 "drill_up" => drill::up(&mut d)?,
@@ -755,27 +768,44 @@ fn interact_on(s: &Session, current: &mut Interactions, p: &Value) -> Result<Val
         }
         "drillthrough" => {
             let (page, v) = find_visual(report, p)?;
-            let target = find_page(report, p.get("target"))?;
-            if drill::page_kind(target) != Some("Drillthrough") {
-                return Err(format!(
-                    "page `{}` is not a drillthrough page",
-                    target.display_name
-                ));
-            }
-            if drill::cross_report(target) {
-                return Err(
-                    "cross-report drillthrough is a Power BI service feature; the viewer does not follow it"
-                        .into(),
-                );
-            }
             let point = p
                 .get("point")
                 .filter(|x| !x.is_null())
                 .ok_or("`point` is required (the data point drilled through)")?;
             let shown_full = next.shown_visual(page, v);
             let point = resolve_point(&shown_full, point, s.model.as_ref())?;
-            next.drill_through(report, page, &v.name, &point, target)?;
-            result.insert("page".into(), json!(target.name));
+            let shown = displayed(s.model.as_ref(), &shown_full);
+            if p.get("report").is_some_and(|x| !x.is_null()) {
+                // another report's page: a handoff the caller opens there (interact_cross.rs)
+                let context = || next.context_of(report, &page.name, &v.name);
+                let h = cross::handoff_for(s, page, &v.name, &shown, &point, p, context)?;
+                result.insert("cross_report".into(), h);
+            } else {
+                let target = find_page(report, p.get("target"))?;
+                if drill::page_kind(target) != Some("Drillthrough") {
+                    return Err(format!(
+                        "page `{}` is not a drillthrough page",
+                        target.display_name
+                    ));
+                }
+                if drill::cross_report(target) {
+                    return Err(format!(
+                        "page `{}` is a cross-report drillthrough page: other reports drill through to it (view.interact drillthrough {{report, target}} from a report that allows it)",
+                        target.display_name
+                    ));
+                }
+                next.drill_through(report, page, &v.name, &shown, &point, target)?;
+                result.insert("page".into(), json!(target.name));
+            }
+        }
+        "drillthrough_apply" => {
+            let (target, through, dropped) = cross::apply(s.model.as_ref(), report, p)?;
+            next.through.insert(target.clone(), through);
+            next.go_to(report, &target);
+            // the reader came from another report: Back leads there, not to this report's page
+            next.back.clear();
+            result.insert("page".into(), json!(target));
+            result.insert("dropped_filters".into(), json!(dropped));
         }
         "tooltip" => match p.get("point").filter(|x| !x.is_null()) {
             None => next.tip = None,
@@ -884,6 +914,14 @@ fn interact_on(s: &Session, current: &mut Interactions, p: &Value) -> Result<Val
                 });
             }
         },
+        "records" => {
+            // See records of a point under this view's state; the state does not change
+            let mut q = p.clone();
+            if let Some(o) = q.as_object_mut() {
+                o.remove("action");
+            }
+            result.insert("records".into(), crate::see_records::records_in(s, &next, &q)?);
+        }
         "show_table" => {
             crate::params::allow(p, &["action", "page", "visual", "on"])?;
             let on = match p.get("on") {
@@ -976,7 +1014,12 @@ fn interact_on(s: &Session, current: &mut Interactions, p: &Value) -> Result<Val
                     let target = find_page(report, Some(&json!(target)))?;
                     next.go_to(report, &target.name);
                 }
-                "Back" => next.go_back(report),
+                "Back" => {
+                    if let Some(b) = next.cross_back(report) {
+                        result.insert("cross_back".into(), b);
+                    }
+                    next.go_back(report);
+                }
                 "ApplyAllSlicers" => next.apply_slicers(&page.name),
                 "ClearAllSlicers" => next.clear_slicers(page),
                 "Drillthrough" => {
@@ -990,7 +1033,10 @@ fn interact_on(s: &Session, current: &mut Interactions, p: &Value) -> Result<Val
                         ));
                     }
                     if drill::cross_report(target) {
-                        return Err("cross-report drillthrough is a Power BI service feature; the viewer does not follow it".into());
+                        return Err(format!(
+                            "page `{}` is a cross-report drillthrough page: other reports drill through to it (view.interact drillthrough {{report, target}} from a report that allows it)",
+                            target.display_name
+                        ));
                     }
                     let sel = next
                         .selections
@@ -1001,7 +1047,13 @@ fn interact_on(s: &Session, current: &mut Interactions, p: &Value) -> Result<Val
                             "select one data point first: a drillthrough button drills through the selection",
                         )?;
                     let point = sel.points.first().cloned().unwrap_or_default();
-                    next.drill_through(report, page, &sel.visual, &point, target)?;
+                    let source = page
+                        .visuals
+                        .iter()
+                        .find(|x| x.name == sel.visual)
+                        .ok_or("the selected visual is gone")?;
+                    let shown = displayed(s.model.as_ref(), &next.shown_visual(page, source));
+                    next.drill_through(report, page, &sel.visual, &shown, &point, target)?;
                     result.insert("page".into(), json!(target.name));
                 }
                 "WebUrl" => {
@@ -1227,7 +1279,13 @@ impl Interactions {
     /// (the drillthrough pages a point of it reaches, with the data columns that feed them) and
     /// `interaction.tooltip_page` (its report-page tooltip); `interaction.tooltip` at the top
     /// says which hovered point the tooltip page shows.
-    pub(crate) fn annotate_drill(&self, model: Option<&SemanticModel>, r: &Report, snap: &mut Value) {
+    pub(crate) fn annotate_drill(
+        &self,
+        model: Option<&SemanticModel>,
+        r: &Report,
+        cross: &[cross::CrossPage],
+        snap: &mut Value,
+    ) {
         if let Some(o) = snap.get_mut("interaction").and_then(Value::as_object_mut) {
             o.insert(
                 "tooltip".into(),
@@ -1264,11 +1322,16 @@ impl Interactions {
                 };
                 let Some(o) = vj.as_object_mut() else { continue };
                 if let Some(d) = &d {
-                    o.insert("drill".into(), drill::drill_json(d, false));
+                    let mut j = drill::drill_json(d, false);
+                    let roles = drill::roles_json(model, v, self.drills.get(&key));
+                    if let (false, Some(jo)) = (roles.is_empty(), j.as_object_mut()) {
+                        jo.insert("roles".into(), Value::Array(roles));
+                    }
+                    o.insert("drill".into(), j);
                 }
                 let shown_full = self.shown_visual(page, v);
                 let shown = displayed(model, &shown_full);
-                let targets: Vec<Value> = drill::drillthrough_targets(r, &shown)
+                let mut targets: Vec<Value> = drill::drillthrough_targets(r, &shown)
                     .into_iter()
                     .filter(|(t, _)| t.name != page.name)
                     .map(|(t, cols)| {
@@ -1276,6 +1339,15 @@ impl Interactions {
                                "cross_report": drill::cross_report(t)})
                     })
                     .collect();
+                // pages of other reports (interact_cross.rs): `report` names the file to open
+                for t in cross {
+                    let cols = drill::feeding_columns(&t.fields, &shown, true);
+                    if !cols.is_empty() {
+                        targets.push(json!({"page": t.page, "label": t.label, "columns": cols,
+                                            "cross_report": true, "report": t.report,
+                                            "report_label": t.file}));
+                    }
+                }
                 let normal = model.and_then(|m| crate::preview::normalized(m, v));
                 let tip = drill::tooltip_page(r, normal.as_ref().unwrap_or(v)).map(|t| t.name.clone());
                 if targets.is_empty() && tip.is_none() {
@@ -1296,47 +1368,36 @@ impl Interactions {
         }
     }
 
-    /// Drills through from `visual` of `page` on `point` to the drillthrough page `target`: its
-    /// drillthrough filters take the point's values, "Keep all filters" carries the visual's
-    /// filters, and the reader moves there (Back returns).
+    /// The filters acting on `visual` of `page` as the reader sees them ("Keep all filters").
+    fn context_of(&self, report: &Report, page: &str, visual: &str) -> Vec<Value> {
+        match self.effective(report) {
+            Some(e) => drill::context(&e.data, page, visual),
+            None => drill::context(report, page, visual),
+        }
+    }
+
+    /// Drills through from `visual` of `page` (`shown`: at its drill level) on `point` to the
+    /// drillthrough page `target`: its drillthrough fields used as categories take the point's
+    /// values, a summarized one carries the point's grouping values, "Keep all filters" carries
+    /// the visual's filters, and the reader moves there (Back returns).
     fn drill_through(
         &mut self,
         report: &Report,
         page: &Page,
         visual: &str,
+        shown: &Visual,
         point: &[Pv],
         target: &Page,
     ) -> Result<(), String> {
-        let mut values = Vec::new();
-        for (name, table, column, agg) in drill::page_fields(target) {
-            if agg {
-                continue;
-            }
-            if let Some(x) = point
-                .iter()
-                .find(|x| x.table.eq_ignore_ascii_case(&table) && x.column.eq_ignore_ascii_case(&column))
-            {
-                let f = in_filter(
-                    &x.table,
-                    std::slice::from_ref(&x.column),
-                    &[vec![x.value.clone()]],
-                    &[x.ty],
-                    false,
-                )?;
-                values.push((name, f));
-            }
-        }
-        if values.is_empty() {
-            return Err(format!(
-                "the point holds none of the drillthrough fields of page `{}`",
-                target.display_name
-            ));
-        }
+        let (values, carried) = drill::through_filters(&drill::page_fields(target), point, shown, false)
+            .map_err(|_| {
+                format!(
+                    "the point holds none of the drillthrough fields of page `{}`",
+                    target.display_name
+                )
+            })?;
         let context = if drill::keep_all(target) {
-            match self.effective(report) {
-                Some(e) => drill::context(&e.data, &page.name, visual),
-                None => drill::context(report, &page.name, visual),
-            }
+            self.context_of(report, &page.name, visual)
         } else {
             Vec::new()
         };
@@ -1345,13 +1406,30 @@ impl Interactions {
             drill::Through {
                 source: (page.name.clone(), visual.to_string()),
                 values,
+                point: carried,
                 context,
+                from: None,
             },
         );
         // the reader is on the source page: Back returns there
         self.page = Some(page.name.clone());
         self.go_to(report, &target.name);
         Ok(())
+    }
+
+    /// Where Back leads when the reader came to this page from another report (and has not
+    /// moved since): `{report, page}` for the caller to open.
+    fn cross_back(&self, r: &Report) -> Option<Value> {
+        if !self.back.is_empty() {
+            return None;
+        }
+        let here = self
+            .page
+            .clone()
+            .or_else(|| r.active_page.clone())
+            .or_else(|| r.pages.first().map(|p| p.name.clone()))?;
+        let (report, page) = self.through.get(&here)?.from.as_ref()?;
+        Some(json!({"report": report, "page": page}))
     }
 
     fn go_to(&mut self, r: &Report, page: &str) {
@@ -1581,7 +1659,9 @@ pub(crate) fn cross_filter_default(r: &Report) -> bool {
 }
 
 /// The report setting "Drilling filters other visuals" (`settings.defaultDrillFilterOtherVisuals`;
-/// Desktop writes `true` in new reports, an absent setting reads `false`).
+/// Desktop writes `true` in new reports, an absent setting reads `false`). Shown and set by
+/// `report.settings`; the reader's drill does not read it: a visual's own
+/// `drillFilterOtherVisuals` decides (docs/formats/drill-desktop.md).
 pub(crate) fn drill_filters_default(r: &Report) -> bool {
     r.extra
         .get("settings")
@@ -2186,6 +2266,16 @@ fn props_entry<'a>(objects: &'a mut Map<String, Value>, name: &str) -> Option<&'
 // ---------------------------------------------------------------------------------------------
 // Data points
 
+/// The field of data column `c` of visual `v`, as a point's entries count them: the visual's
+/// fields at its drill level, hierarchy levels read as their columns.
+pub(crate) fn data_field(v: &Visual, c: usize, model: Option<&SemanticModel>) -> Option<FieldRef> {
+    let drilled = crate::preview::at_drill_level(v);
+    let fv = drilled.as_ref().unwrap_or(v);
+    let normal = model.and_then(|m| crate::preview::normalized(m, fv));
+    let fv = normal.as_ref().unwrap_or(fv);
+    fv.fields.get(c).map(|b| b.field.clone())
+}
+
 /// The grouping values of a clicked point: `[{c, v}]` with `c` a data column of the visual (at
 /// its displayed drill level) bound to a model column; other entries are refused.
 pub(crate) fn resolve_point(
@@ -2304,6 +2394,19 @@ fn displayed(model: Option<&SemanticModel>, v: &Visual) -> Visual {
     model.and_then(|m| crate::preview::normalized(m, &d)).unwrap_or(d)
 }
 
+/// The one point selected in `visual` (`drill_down` without a `point`: the header's drill down
+/// on the selection).
+fn selected_point(st: &Interactions, page: &str, visual: &str) -> Result<Vec<Pv>, String> {
+    match st.selections.get(page).filter(|s| s.visual == visual).map(|s| s.points.as_slice()) {
+        Some([one]) => Ok(one.clone()),
+        Some(_) => Err("several points are selected: drill down takes one point (`point`)".into()),
+        None => Err(
+            "`point` is required (the data point drilled into) when no point of the visual is selected; drill_mode turns drill mode on"
+                .into(),
+        ),
+    }
+}
+
 /// Desktop's click rules on data points (module docs).
 fn select_point(st: &mut Interactions, page: &str, visual: &str, point: Vec<Pv>, ctrl: bool) {
     let current = st.selections.get(page).filter(|s| s.visual == visual).cloned();
@@ -2374,9 +2477,9 @@ fn select_points(st: &mut Interactions, page: &str, visual: &str, group: Vec<Vec
 }
 
 /// Adds the selection as a visual filter of every visual it reaches in `mode` (`all`: the page's
-/// visuals, from which the modes are read). Columns are grouped by table (a filter condition reads
-/// one table): one `In` over the tuples of each table, exact for one point or one table, a superset
-/// of the points otherwise (documented gap).
+/// visuals, from which the modes are read). Columns are grouped by table: one `In` over the
+/// tuples of each table, and, for several points over several tables, one `In` over the points'
+/// whole tuples ([`selection_filter`]).
 fn add_selection_filters(
     page: &mut Page,
     sel: &Selection,
@@ -2451,6 +2554,36 @@ fn selection_filter(sel: &Selection) -> Option<Value> {
             })
             .collect();
         from.push(json!({"Name": alias, "Entity": t, "Type": 0}));
+        conds.push(json!({"Condition": {"In": {"Expressions": exprs, "Values": values}}}));
+    }
+    // several points over columns of several tables: each table's `In` above lets through every
+    // combination of the tables' values, so one `In` over the points' whole tuples follows, as
+    // Desktop's filter table over the columns of several tables (`TREATAS`) selects only them;
+    // the evaluator applies it on the table whose relationships reach every one of those tables
+    if tables.len() > 1 && sel.points.len() > 1 {
+        let mut exprs = Vec::new();
+        for x in first {
+            let Some(i) = tables.iter().position(|t| t.eq_ignore_ascii_case(&x.table)) else {
+                continue;
+            };
+            exprs.push(col_expr(&format!("t{i}"), &x.column));
+        }
+        let mut values: Vec<Value> = Vec::new();
+        for p in &sel.points {
+            let tuple: Option<Vec<Value>> = first
+                .iter()
+                .map(|c| {
+                    p.iter()
+                        .find(|x| x.c == c.c)
+                        .map(|x| literal(&value_literal(&x.value, c.ty)))
+                })
+                .collect();
+            if let Some(tuple) = tuple
+                && !values.iter().any(|v| v.as_array() == Some(&tuple))
+            {
+                values.push(Value::Array(tuple));
+            }
+        }
         conds.push(json!({"Condition": {"In": {"Expressions": exprs, "Values": values}}}));
     }
     Some(json!({"Version": 2, "From": from, "Where": conds}))
@@ -2721,6 +2854,8 @@ pub(crate) fn merge_highlights(
 
 #[path = "interact_bookmark.rs"]
 pub(crate) mod bookmark;
+#[path = "interact_cross.rs"]
+pub(crate) mod cross;
 #[path = "interact_drill.rs"]
 pub(crate) mod drill;
 #[path = "interact_expand.rs"]

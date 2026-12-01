@@ -48,6 +48,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("bicraft-dax", Class::Layer(2)),
     ("bicraft-data", Class::Layer(2)),
     ("bicraft-databricks", Class::Layer(3)),
+    ("bicraft-snowflake", Class::Layer(3)),
     ("bicraft-sqlserver", Class::Layer(3)),
     ("bicraft-webdata", Class::Layer(3)),
     ("bicraft-diff", Class::Layer(3)),

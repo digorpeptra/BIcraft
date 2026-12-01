@@ -1,9 +1,15 @@
 [package]
 name = "bicraft-vertipaq"
-description = "L0: VertiPaq column storage (idf, idfmeta, dictionary, hidx) reader and encoder"
+description = "Reader and encoder of VertiPaq column storage (IDF, IDFMETA, dictionaries, hash indexes) used by Power BI; part of BIcraft"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
+keywords = ["vertipaq", "power-bi", "pbix", "columnar"]
+categories = ["compression", "database"]
 
 [dependencies]
 thiserror.workspace = true

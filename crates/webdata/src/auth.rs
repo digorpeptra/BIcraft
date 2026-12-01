@@ -2,8 +2,8 @@
 //! Query's Web connector offers that a pure-Rust client can send (Microsoft Learn, *Web
 //! connector*, *Authentication with a data source*): anonymous, basic (user name and password),
 //! a Web API key (sent in the query parameter `Web.Contents`'s `ApiKeyName` names, or in a header
-//! the caller names) and a bearer token (an organizational account's access token obtained
-//! elsewhere: BIcraft does not run the sign-in itself).
+//! the caller names) and a bearer token (an organizational account's access token: obtained elsewhere,
+//! or by BIcraft's own sign-in, which the caller's [`Lookup`] turns into a fresh token).
 //!
 //! A credential is stored for a URL prefix ([`Store`]), the "level" Desktop asks for when it
 //! stores one: a request uses the credential of the longest stored prefix of its URL (whole path
@@ -50,6 +50,11 @@ pub enum Credential {
     Bearer {
         token: Secret,
     },
+    /// A credential that could not be obtained (an expired sign-in whose refresh failed): the
+    /// request is not sent, and fails with `reason` as a credentials error.
+    Unavailable {
+        reason: String,
+    },
 }
 
 impl Credential {
@@ -60,6 +65,7 @@ impl Credential {
             Credential::Basic { .. } => "basic",
             Credential::Key { .. } => "key",
             Credential::Bearer { .. } => "bearer",
+            Credential::Unavailable { .. } => "unavailable",
         }
     }
 }

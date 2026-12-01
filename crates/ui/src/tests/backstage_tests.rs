@@ -820,12 +820,62 @@ fn open_a_pbids_file_gives_a_new_model() {
         .state()
         .loaded
         .as_ref()
-        .map(|l| l.snap.to_string())
+        .map(|l| (*l.snap).clone())
         .unwrap_or_default();
-    assert!(
-        snap.contains("Warehouse"),
-        "the .pbids opened as a model with its table"
-    );
+    // the source's table, made by the .pbids reader (with its partition)
+    let table = snap
+        .pointer("/model/tables")
+        .and_then(Value::as_array)
+        .and_then(|t| t.iter().find(|t| t["name"] == "Warehouse"))
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(table["partitions"], json!(["Warehouse"]), "{snap}");
+    // G103: Get data opens on the file's source, the database filled in, not contacted
+    let d = h
+        .state()
+        .cmd
+        .get_data
+        .clone()
+        .expect("Get data opens on the .pbids source");
+    assert_eq!(d.source, crate::get_data::Source::Sql);
+    assert_eq!(d.sql.server, "sql.example");
+    assert_eq!(d.sql.database, "Stock");
+    assert!(d.nav.is_none() && !d.busy && d.problem.is_none(), "{d:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// G103: a `.pbids` file naming a local CSV file opens into Get data's Navigator, its one item
+/// listed, checked and previewed, as Desktop leads from a data source file into the Navigator.
+#[test]
+fn open_a_pbids_file_shows_the_navigator_of_its_file() {
+    let dir = std::env::temp_dir().join(format!("bicraft-ui-pbids-nav-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("sales.csv"), "Product,Amount\nBike,100\nCar,1000\n").unwrap();
+    let pbids = dir.join("Sales.pbids");
+    std::fs::write(
+        &pbids,
+        r#"{"version":"0.1","connections":[{"details":{"protocol":"file","address":{"path":"sales.csv"}}}]}"#,
+    )
+    .unwrap();
+    let mut shell = opening_shell();
+    let p2 = pbids.clone();
+    shell.pick_file = Some(Box::new(move |_| Some(p2.clone())));
+    let mut h = harness(App::new("en-US", shell), (1280.0, 800.0));
+    steps(&mut h, 2);
+    h.state_mut().pick_and_open();
+    steps(&mut h, 8);
+    let d = h
+        .state()
+        .cmd
+        .get_data
+        .clone()
+        .expect("Get data opens on the .pbids source");
+    assert_eq!(d.source, crate::get_data::Source::Csv, "{d:?}");
+    let nav = d.nav.expect("the Navigator lists the file");
+    assert_eq!(nav.items.len(), 1, "{:?}", nav.items);
+    assert!(nav.items[0].m.contains("sales.csv"), "{:?}", nav.items);
+    assert!(nav.checked.contains(&0), "a file's one item comes checked");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

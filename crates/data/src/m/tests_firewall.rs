@@ -1,0 +1,440 @@
+//! The data privacy firewall (`firewall.rs`): which combinations of sources at which levels are
+//! refused, and that a refused request never reaches its source (the fake connectors' logs).
+
+use std::sync::{Arc, Mutex};
+
+use super::*;
+use crate::connect::{
+    Arg, ConnectError, ConnectErrorKind, Connector, Connectors, NavEntry, RemoteColumn, RemoteQuery,
+    RemoteRows, RemoteType, RemoteValue, Source,
+};
+use crate::privacy::{Level, Privacy, SourceLevel, may_send, normalize};
+
+/// What the fake sources were sent.
+type Log = Arc<Mutex<Vec<String>>>;
+
+/// `Web.Contents(url)`: answers `ok` and logs the URL.
+struct FakeWeb(Log);
+
+impl Connector for FakeWeb {
+    fn name(&self) -> &'static str {
+        "web"
+    }
+    fn handles(&self, function: &str) -> bool {
+        function == "Web.Contents"
+    }
+    fn open(&self, _: &str, _: &[Arg]) -> Result<Box<dyn Source>, ConnectError> {
+        Err(ConnectError::new(ConnectErrorKind::Unsupported, "binary only"))
+    }
+    fn returns_binary(&self, _: &str) -> bool {
+        true
+    }
+    fn contents(&self, _: &str, args: &[Arg], _: usize) -> Result<Vec<u8>, ConnectError> {
+        if let Some(Arg::Text(u)) = args.first() {
+            self.0.lock().unwrap().push(u.clone());
+        }
+        Ok(b"ok".to_vec())
+    }
+}
+
+/// `Sql.Database(server, db)`: one table `dbo.t` with a text column `name`; logs every query.
+struct FakeSql(Log);
+
+impl Connector for FakeSql {
+    fn name(&self) -> &'static str {
+        "sqlserver"
+    }
+    fn handles(&self, function: &str) -> bool {
+        function == "Sql.Database"
+    }
+    fn open(&self, _: &str, _: &[Arg]) -> Result<Box<dyn Source>, ConnectError> {
+        Ok(Box::new(SqlSource(Arc::clone(&self.0))))
+    }
+}
+
+struct SqlSource(Log);
+
+fn name_column() -> Vec<RemoteColumn> {
+    vec![RemoteColumn {
+        name: "name".into(),
+        ty: RemoteType::Text,
+        comparable: true,
+        padded_text: false,
+    }]
+}
+
+impl Source for SqlSource {
+    fn lookup(
+        &mut self,
+        path: &[String],
+        name: &str,
+        _: Option<&str>,
+    ) -> Result<Option<NavEntry>, ConnectError> {
+        self.0.lock().unwrap().push(format!("lookup {path:?} {name}"));
+        Ok(Some(NavEntry {
+            name: name.into(),
+            kind: "Table".into(),
+            leaf: true,
+            fields: Vec::new(),
+        }))
+    }
+    fn list(&mut self, _: &[String]) -> Result<Vec<NavEntry>, ConnectError> {
+        Ok(Vec::new())
+    }
+    fn columns(&mut self, _: &[String]) -> Result<Vec<RemoteColumn>, ConnectError> {
+        Ok(name_column())
+    }
+    fn fetch(&mut self, q: &RemoteQuery, _: usize) -> Result<RemoteRows, ConnectError> {
+        self.0.lock().unwrap().push(format!("query {q:?}"));
+        Ok(RemoteRows {
+            columns: name_column(),
+            rows: vec![vec![RemoteValue::Text("a".into())]],
+        })
+    }
+}
+
+/// A folder holding `secret.txt` (`SECRET42`), the options with both fake connectors and the
+/// firewall on, the web log and the SQL log.
+struct Setup {
+    _tmp: crate::tempdir::TempDir,
+    folder: String,
+    opts: SourceOptions,
+    web: Log,
+    sql: Log,
+}
+
+const WEB: &str = "https://w.example/api";
+
+fn setup(file: Option<Level>, web: Option<Level>, sql: Option<Level>) -> Setup {
+    let tmp = crate::tempdir::TempDir::new("firewall");
+    let root = tmp.join("root");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("secret.txt"), "SECRET42").unwrap();
+    let folder = root.to_string_lossy().to_string();
+    let web_log: Log = Arc::default();
+    let sql_log: Log = Arc::default();
+    let mut connectors = Connectors::new();
+    connectors.push(Arc::new(FakeWeb(Arc::clone(&web_log))));
+    connectors.push(Arc::new(FakeSql(Arc::clone(&sql_log))));
+    let mut levels = Vec::new();
+    for (kind, source, level) in [
+        ("file", folder.as_str(), file),
+        ("web", WEB, web),
+        ("sqlserver", "Srv", sql),
+    ] {
+        if let Some(level) = level {
+            levels.push(SourceLevel {
+                kind: kind.into(),
+                source: normalize(kind, source),
+                level,
+            });
+        }
+    }
+    let opts = SourceOptions {
+        file_roots: vec![root.clone()],
+        connectors,
+        privacy: Privacy {
+            enforce: true,
+            levels,
+            query: "Q".into(),
+        },
+        ..SourceOptions::default()
+    };
+    Setup {
+        _tmp: tmp,
+        folder,
+        opts,
+        web: web_log,
+        sql: sql_log,
+    }
+}
+
+fn secret(s: &Setup) -> String {
+    format!(
+        "Text.FromBinary(File.Contents(\"{}\"))",
+        std::path::Path::new(&s.folder)
+            .join("secret.txt")
+            .to_string_lossy()
+    )
+}
+
+fn firewall_error(r: Result<TableData, Error>) -> String {
+    match r {
+        Err(Error::Evaluation { reason, message }) if reason == "Formula.Firewall" => message,
+        other => panic!("expected a firewall error, got {other:?}"),
+    }
+}
+
+const LEVELS: [Option<Level>; 5] = [
+    None,
+    Some(Level::None),
+    Some(Level::Public),
+    Some(Level::Organizational),
+    Some(Level::Private),
+];
+
+#[test]
+fn a_file_value_reaches_a_web_request_only_when_the_levels_allow_it() {
+    for file in LEVELS {
+        for web in LEVELS {
+            let s = setup(file, web, None);
+            // the URL is built in a step that references the step reading the file
+            let e = format!(
+                "let K = {}, R = Web.Contents(\"{WEB}?q=\" & K) in #table({{\"n\"}}, {{{{Binary.Length(R)}}}})",
+                secret(&s)
+            );
+            let r = load_m_with(&e, &s.opts);
+            let sent = s.web.lock().unwrap().clone();
+            if may_send(file, web) {
+                assert!(r.is_ok(), "{file:?} -> {web:?}: {r:?}");
+                assert_eq!(sent, vec![format!("{WEB}?q=SECRET42")], "{file:?} -> {web:?}");
+            } else {
+                let m = firewall_error(r);
+                assert!(
+                    m.contains("Query 'Q' (step 'R') references other queries or steps"),
+                    "{file:?} -> {web:?}: {m}"
+                );
+                assert!(sent.is_empty(), "{file:?} -> {web:?}: refused but sent {sent:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn sources_read_in_one_step_are_refused_with_the_combination_error() {
+    let s = setup(Some(Level::Private), Some(Level::Public), None);
+    let e = format!(
+        "let R = Web.Contents(\"{WEB}?q=\" & {}) in #table({{\"n\"}}, {{{{Binary.Length(R)}}}})",
+        secret(&s)
+    );
+    let m = firewall_error(load_m_with(&e, &s.opts));
+    assert!(
+        m.contains("Query 'Q' (step 'R') is accessing data sources that have privacy levels which cannot be used together"),
+        "{m}"
+    );
+    assert!(s.web.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_private_value_never_folds_into_a_less_private_source() {
+    let query = |s: &Setup| {
+        format!(
+            "let K = {}, S = Sql.Database(\"Srv\", \"db\"), T = S{{[Name = \"t\"]}}[Data], \
+             F = Table.SelectRows(T, each [name] = K) in F",
+            secret(s)
+        )
+    };
+    for (file, sql, allowed) in [
+        (Level::Private, Level::Public, false),
+        (Level::Private, Level::Private, false),
+        (Level::Organizational, Level::Public, false),
+        (Level::Organizational, Level::Organizational, true),
+        (Level::Public, Level::Private, true),
+    ] {
+        let s = setup(Some(file), None, Some(sql));
+        let r = load_m_with(&query(&s), &s.opts);
+        let log = s.sql.lock().unwrap().join("\n");
+        if allowed {
+            assert!(r.is_ok(), "{file:?} -> {sql:?}: {r:?}");
+            assert!(log.contains("SECRET42"), "the filter folds: {log}");
+        } else {
+            firewall_error(r);
+            assert!(!log.contains("SECRET42"), "{file:?} -> {sql:?}: {log}");
+            assert!(!log.contains("query"), "no query is sent: {log}");
+        }
+    }
+    // with the levels ignored the same query folds the value
+    let mut s = setup(Some(Level::Private), None, Some(Level::Public));
+    s.opts.privacy.enforce = false;
+    load_m_with(&query(&s), &s.opts).unwrap();
+    assert!(s.sql.lock().unwrap().join("\n").contains("SECRET42"));
+}
+
+#[test]
+fn queries_that_only_combine_what_other_queries_read_are_allowed() {
+    let mut s = setup(
+        Some(Level::Private),
+        Some(Level::Public),
+        Some(Level::Organizational),
+    );
+    s.opts.shared = vec![
+        (
+            "Secret".into(),
+            format!("#table({{\"name\"}}, {{{{{}}}}})", secret(&s)),
+        ),
+        (
+            "Remote".into(),
+            "Sql.Database(\"Srv\", \"db\"){[Name = \"t\"]}[Data]".into(),
+        ),
+    ];
+    let t = load_m_with("Table.Combine({Secret, Remote})", &s.opts).unwrap();
+    assert_eq!(t.row_count(), 2);
+    let log = s.sql.lock().unwrap().join("\n");
+    assert!(log.contains("query") && !log.contains("SECRET42"), "{log}");
+    // the same remote table filtered by the private value in the combining query is refused,
+    // named after the query that references the shared ones
+    let e = "let K = Secret{0}[name], F = Table.SelectRows(Remote, each [name] = K) in F";
+    let m = firewall_error(load_m_with(e, &s.opts));
+    assert!(m.contains("Query 'Q' (step 'F')"), "{m}");
+}
+
+#[test]
+fn a_shared_query_is_named_in_its_own_refusal() {
+    let mut s = setup(Some(Level::Private), Some(Level::Public), None);
+    s.opts.shared = vec![
+        ("Key".into(), secret(&s)),
+        (
+            "Call".into(),
+            format!("let Url = \"{WEB}?q=\" & Key, Got = Web.Contents(Url) in Got"),
+        ),
+    ];
+    let m = firewall_error(load_m_with("#table({\"n\"}, {{Binary.Length(Call)}})", &s.opts));
+    assert!(m.contains("Query 'Call' (step 'Got')"), "{m}");
+    assert!(s.web.lock().unwrap().is_empty());
+}
+
+/// `Sql.Database(server, db)` whose tables `t` and `d` both have the text column `name`, folding
+/// left joins when `joins`; a query returns one row of `"a"` per column it asks for.
+struct JoinSql {
+    log: Log,
+    joins: bool,
+}
+
+impl Connector for JoinSql {
+    fn name(&self) -> &'static str {
+        "sqlserver"
+    }
+    fn handles(&self, function: &str) -> bool {
+        function == "Sql.Database"
+    }
+    fn open(&self, _: &str, _: &[Arg]) -> Result<Box<dyn Source>, ConnectError> {
+        Ok(Box::new(JoinSource {
+            inner: SqlSource(Arc::clone(&self.log)),
+            joins: self.joins,
+        }))
+    }
+}
+
+struct JoinSource {
+    inner: SqlSource,
+    joins: bool,
+}
+
+impl Source for JoinSource {
+    fn lookup(
+        &mut self,
+        path: &[String],
+        name: &str,
+        kind: Option<&str>,
+    ) -> Result<Option<NavEntry>, ConnectError> {
+        self.inner.lookup(path, name, kind)
+    }
+    fn list(&mut self, path: &[String]) -> Result<Vec<NavEntry>, ConnectError> {
+        self.inner.list(path)
+    }
+    fn columns(&mut self, path: &[String]) -> Result<Vec<RemoteColumn>, ConnectError> {
+        self.inner.columns(path)
+    }
+    fn fetch(&mut self, q: &RemoteQuery, _: usize) -> Result<RemoteRows, ConnectError> {
+        self.inner.0.lock().unwrap().push(format!("query {q:?}"));
+        let mut columns = name_column();
+        for j in &q.joins {
+            for (_, n) in &j.columns {
+                columns.push(RemoteColumn {
+                    name: n.clone(),
+                    ..name_column().remove(0)
+                });
+            }
+        }
+        let row = columns.iter().map(|_| RemoteValue::Text("a".into())).collect();
+        Ok(RemoteRows {
+            columns,
+            rows: vec![row],
+        })
+    }
+    fn folds_join(&self) -> bool {
+        self.joins
+    }
+}
+
+#[test]
+fn a_folded_join_is_refused_exactly_when_its_two_tables_would_be() {
+    // the private value filters the right table, then the left one: either way the joined
+    // query would carry it to the source, as one of the two row queries would; a nested join
+    // not expanded runs locally over the two tables' own queries, as the row path does
+    for (left, right) in [("", " and [name] <> K"), (" and [name] <> K", "")] {
+        for expand in [true, false] {
+            let query = |s: &Setup| {
+                let tail = if expand {
+                    "E = Table.ExpandTableColumn(J, \"d\", {\"name\"}, {\"dname\"})"
+                } else {
+                    "E = #table({\"n\"}, {{Table.RowCount(J)}})"
+                };
+                format!(
+                    "let K = {}, S = Sql.Database(\"Srv\", \"db\"), \
+                     T = Table.SelectRows(S{{[Name = \"t\"]}}[Data], each [name] <> null{left}), \
+                     D = Table.SelectRows(S{{[Name = \"d\"]}}[Data], each [name] <> null{right}), \
+                     J = Table.NestedJoin(T, {{\"name\"}}, D, {{\"name\"}}, \"d\", JoinKind.LeftOuter), \
+                     {tail} in E",
+                    secret(s)
+                )
+            };
+            for (file, sql, allowed) in [
+                (Level::Private, Level::Public, false),
+                (Level::Private, Level::Private, false),
+                (Level::Organizational, Level::Organizational, true),
+                (Level::Public, Level::Private, true),
+            ] {
+                let mut refusals = Vec::new();
+                let mut logs = Vec::new();
+                for joins in [false, true] {
+                    let mut s = setup(Some(file), None, Some(sql));
+                    let log: Log = Arc::default();
+                    let mut connectors = Connectors::new();
+                    connectors.push(Arc::new(JoinSql {
+                        log: Arc::clone(&log),
+                        joins,
+                    }));
+                    s.opts.connectors = connectors;
+                    let r = load_m_with(&query(&s), &s.opts);
+                    let sent = log.lock().unwrap().join("\n");
+                    let case = format!(
+                        "{file:?} -> {sql:?}, joins {joins}, expand {expand}, left{left:?} right{right:?}"
+                    );
+                    let folded = joins && expand;
+                    if allowed {
+                        let t = r.unwrap_or_else(|e| panic!("{case}: {e:?}"));
+                        assert_eq!(t.row_count(), 1, "{case}");
+                        assert!(sent.contains("SECRET42"), "{case}: the filter folds: {sent}");
+                        // folded: one query, the join in it; else one query per table
+                        let queries = sent.lines().filter(|l| l.starts_with("query")).count();
+                        assert_eq!(queries, if folded { 1 } else { 2 }, "{case}: {sent}");
+                        assert_eq!(sent.contains("joins: [Join"), folded, "{case}: {sent}");
+                    } else {
+                        refusals.push(firewall_error(r));
+                        assert!(!sent.contains("SECRET42"), "{case}: {sent}");
+                        if folded {
+                            assert!(!sent.contains("query"), "{case}: no query is sent: {sent}");
+                        }
+                    }
+                    // the fallback names the left table's columns, the row path reads them all
+                    logs.push(sent.replace("columns: Some([\"name\"])", "columns: None"));
+                }
+                if !expand {
+                    assert_eq!(
+                        logs.first(),
+                        logs.get(1),
+                        "{file:?} -> {sql:?}: the same requests"
+                    );
+                }
+                if let [rows, folded] = refusals.as_slice() {
+                    assert!(
+                        rows.contains("references other queries or steps")
+                            && folded.contains("references other queries or steps"),
+                        "{rows} / {folded}"
+                    );
+                }
+            }
+        }
+    }
+}

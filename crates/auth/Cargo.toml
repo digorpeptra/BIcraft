@@ -1,11 +1,21 @@
 [package]
 name = "bicraft-auth"
-description = "L0: authentication of bicraft-cli serve (OIDC / OAuth 2.1 bearer JWTs, trusted identity header behind an auth proxy, hashed static API tokens) and the workspace ACL"
+description = "Authentication for BIcraft's server mode (OIDC/OAuth bearer tokens, trusted identity header, hashed API tokens, workspace ACL) and OAuth sign-in for data connectors"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
+
+[features]
+# A local OAuth 2.0 provider on 127.0.0.1 for the tests of this crate and of the engine
+# (src/fake_provider.rs).
+fake-provider = []
 
 [dependencies]
+bicraft-env.workspace = true
 serde_json.workspace = true
 # Signature checks (RSA PKCS#1 v1.5 and PSS, ECDSA P-256/P-384, Ed25519, HMAC), SHA-256 and the
 # OS random generator. Already in the build through rustls (Apache-2.0 AND ISC): no new crate.
@@ -13,6 +23,16 @@ ring = "0.17"
 # Blocking HTTPS client for OIDC discovery and JWKS, configured like crates/databricks: rustls
 # (ring) with the bundled Mozilla roots, no async runtime, no OpenSSL, static on musl.
 ureq = { version = "3", default-features = false, features = ["rustls"] }
+
+[target.'cfg(windows)'.dependencies]
+# Remembered sign-ins in the Windows Credential Manager (src/signin_store.rs): safe wrappers over
+# CredWriteW / CredReadW / CredDeleteW on windows-sys, which the tree already has. MIT OR
+# Apache-2.0; THIRD_PARTY_NOTICES.md.
+keyring-core = "1"
+windows-native-keyring-store = { version = "1.1", default-features = false }
+
+[dev-dependencies]
+bicraft-auth = { path = ".", features = ["fake-provider"] }
 
 [lints]
 workspace = true

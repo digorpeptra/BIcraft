@@ -353,7 +353,8 @@ fn two_views_edit_two_files_side_by_side() {
 
 /// The per-file save check: a save over a file another session saved since this one read it
 /// is refused and writes nothing; reopening (or Save As) resolves it. The workspace's own
-/// session is held to the same rule, and an upload over a file a view edits is refused.
+/// session is held to the same rule, and an upload over a file a view edits is refused when
+/// the edits have no journal to merge from.
 #[test]
 fn a_save_over_a_newer_file_is_a_conflict() {
     let dir = workspace("docviews-conflict");
@@ -413,7 +414,8 @@ fn a_save_over_a_newer_file_is_a_conflict() {
     add_measure(a, "", &v1, "Third");
     let r = on_view(a, "", &v1, "file.save", json!({}));
     assert_eq!(r["structuredContent"]["code"], "file_conflict", "{r}");
-    // an upload over a file a view holds unsaved edits to: refused (409); once it is clean,
+    // an upload over a file a view holds unsaved edits to, with no journal to merge them from
+    // (no `--recovery-dir`): refused (409); once it is clean,
     // the view reopens the uploaded file
     let up = |body: &[u8]| request(a, "PUT", "/w/a/files/two.bim", "Overwrite: T\r\n", body);
     let v3 = view(a, "", "two.bim");
@@ -738,4 +740,120 @@ fn a_refresh_over_a_newer_pbix_is_a_conflict() {
     add_measure(a, "", &v1, "Late");
     let r = on_view(a, "", &v1, "file.save", json!({}));
     assert_eq!(r["structuredContent"]["code"], "file_conflict", "{r}");
+}
+
+/// A server journaling unsaved edits (`--recovery-dir`), over `dir`.
+fn start_journaled(dir: &TempDir, rec: &TempDir) -> HttpServer {
+    start(
+        dir,
+        HttpConfig {
+            recovery_dir: Some(rec.path().to_path_buf()),
+            ..HttpConfig::default()
+        },
+    )
+}
+
+/// `PUT /w/a/files/<file>` over an existing file, with extra header lines.
+fn upload(addr: SocketAddr, file: &str, headers: &str, body: &str) -> Response {
+    request(
+        addr,
+        "PUT",
+        &format!("/w/a/files/{file}"),
+        &format!("Overwrite: T\r\n{headers}"),
+        body.as_bytes(),
+    )
+}
+
+/// An upload over a file a view holds unsaved edits to merges: the upload is the view's new
+/// base and its edits replay on top from the journal; a save then writes both.
+#[test]
+fn an_upload_merges_into_a_view_with_unsaved_edits() {
+    let dir = workspace("docviews-merge");
+    let rec = TempDir::new("docviews-merge-recovery");
+    let server = start_journaled(&dir, &rec);
+    let a = server.addr();
+    let v = view(a, "", "one.bim");
+    add_measure(a, "", &v, "Kept One");
+    add_measure(a, "", &v, "Kept Two");
+    let r = upload(a, "one.bim", "", &MODEL.replace("Avg Price", "Mean Price"));
+    assert_eq!(r.status, 200, "{}", r.text());
+    let m = &r.json()["merged"];
+    assert_eq!(m.as_array().map(Vec::len), Some(1), "{m}");
+    assert_eq!(m[0]["session"], "view", "{m}");
+    assert_eq!(m[0]["complete"], true, "{m}");
+    assert_eq!(
+        (m[0]["applied"].as_u64(), m[0]["total"].as_u64()),
+        (Some(2), Some(2)),
+        "{m}"
+    );
+    let s = state(a, "", &v).text();
+    assert!(
+        s.contains("Mean Price") && s.contains("Kept One") && s.contains("Kept Two"),
+        "the view lost the upload or its edits"
+    );
+    // the old journal went with the merge; the merged edits are journaled again
+    let list = ok(on_view(a, "", &v, "recovery.list", json!({})));
+    assert_eq!(list["offers"].as_array().map(Vec::len), Some(0), "{list}");
+    assert_eq!(list["edits"], 2, "{list}");
+    // the view read the upload: its save is no conflict and writes both
+    ok(on_view(a, "", &v, "file.save", json!({})));
+    let disk = on_disk(&dir, "one.bim");
+    assert!(disk.contains("Mean Price") && disk.contains("Kept Two"), "{disk}");
+}
+
+/// A replay that fails stops at that edit: the earlier ones stay applied, the answer names
+/// the ones that did not apply, and the view's edited model as it was stays offered for
+/// recovery. `X-Bicraft-Merge: F` refuses as before.
+#[test]
+fn a_merge_that_fails_part_way_keeps_the_rest_for_recovery() {
+    let dir = workspace("docviews-merge-fail");
+    let rec = TempDir::new("docviews-merge-fail-recovery");
+    let server = start_journaled(&dir, &rec);
+    let a = server.addr();
+    let v = view(a, "", "one.bim");
+    add_measure(a, "", &v, "Before");
+    ok(on_view(
+        a,
+        "",
+        &v,
+        "measure.set",
+        json!({"name": "Avg Price", "expression": "2"}),
+    ));
+    add_measure(a, "", &v, "After");
+    let upload_body = MODEL.replace("Avg Price", "Mean Price");
+    // refused on request: nothing written, the view keeps its edits
+    let r = upload(a, "one.bim", "X-Bicraft-Merge: F\r\n", &upload_body);
+    assert_eq!(r.status, 409, "{}", r.text());
+    assert!(on_disk(&dir, "one.bim").contains("Avg Price"));
+    let r = upload(a, "one.bim", "", &upload_body);
+    assert_eq!(r.status, 200, "{}", r.text());
+    let m = &r.json()["merged"][0];
+    assert_eq!(m["complete"], false, "{m}");
+    assert_eq!(
+        (m["applied"].as_u64(), m["total"].as_u64()),
+        (Some(1), Some(3)),
+        "{m}"
+    );
+    assert_eq!(m["failed"]["command"], "measure.set", "{m}");
+    let not_applied: Vec<&str> = m["not_applied"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["command"].as_str())
+        .collect();
+    assert_eq!(not_applied, ["measure.set", "measure.add"], "{m}");
+    let kept = m["kept"].as_str().unwrap_or_else(|| panic!("nothing kept: {m}"));
+    let s = state(a, "", &v).text();
+    assert!(
+        s.contains("Mean Price") && s.contains("Before") && !s.contains("\"After\""),
+        "the view is not the upload plus the edits before the failure"
+    );
+    // the edited model as it was is offered, recoverable from its copy
+    let list = ok(on_view(a, "", &v, "recovery.list", json!({})));
+    let offer = list["offers"]
+        .as_array()
+        .and_then(|o| o.iter().find(|o| o["id"] == kept))
+        .unwrap_or_else(|| panic!("{kept} not offered: {list}"));
+    assert_eq!(offer["recoverable"], true, "{offer}");
+    assert_eq!(offer["copy"], true, "{offer}");
 }

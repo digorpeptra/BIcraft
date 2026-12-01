@@ -36,7 +36,7 @@ pub(crate) const DEF: Def = Def {
     guid: "bicraftGaugeKpi9E1A3C5B7D2F4E6A8C0B1D3F",
     name: "bicraftGaugeKpi",
     display_name: "BIcraft Gauge / KPI+",
-    version: "1.0.4.0",
+    version: "1.0.5.0",
     description: "A gauge or KPI: one value against free colour bands, a target and up to three thresholds, as a radial arc, a linear bullet or a KPI card with its variance and a trend sparkline (BIcraft, docs/formats/chart-pack.md)",
     roles: &[
         Role {
@@ -92,6 +92,24 @@ pub(crate) const DEF: Def = Def {
                     display: "Show the trend",
                     kind: PropKind::Bool,
                     key: "showTrend",
+                },
+                Prop {
+                    name: "ticks",
+                    display: "Threshold ticks",
+                    kind: PropKind::Bool,
+                    key: "thresholdTicks",
+                },
+                Prop {
+                    name: "needle",
+                    display: "Needle",
+                    kind: PropKind::Bool,
+                    key: "needle",
+                },
+                Prop {
+                    name: "trendAxis",
+                    display: "Trend axis",
+                    kind: PropKind::Bool,
+                    key: "trendAxis",
                 },
             ],
         },

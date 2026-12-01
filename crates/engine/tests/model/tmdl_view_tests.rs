@@ -218,3 +218,59 @@ fn what_a_script_applies_is_saved_to_pbip_and_pbix() {
         assert_eq!(m["format_string"], "0.0", "{format}: {m}");
     }
 }
+
+#[test]
+fn format_lays_a_script_out_as_script_writes_it() {
+    let mut s = shop();
+    let scripted = run(
+        &mut s,
+        "tmdl.script",
+        json!({"objects": [{"kind": "measure", "table": "Sales", "name": "Total"},
+                           {"kind": "measure", "table": "Sales", "name": "Count"}]}),
+    )["script"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // the same objects typed by hand: spaces for indentation, no blank lines, a property moved
+    let typed = "createOrReplace\n  ref table Sales\n    measure Total = SUM(Sales[Amount])\n      formatString: 0\n    measure Count = COUNTROWS(Sales)\n";
+    let rev = s.revision;
+    let r = run(&mut s, "tmdl.format", json!({"script": typed}));
+    assert_eq!(r["changed"], true);
+    let laid = r["script"].as_str().unwrap();
+    assert_ne!(laid, typed);
+    let lines = |t: &str| {
+        let mut v: Vec<String> = t
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty() && !l.starts_with("lineageTag"))
+            .collect();
+        v.sort();
+        v
+    };
+    assert_eq!(lines(laid), lines(&scripted), "{laid}");
+    assert!(laid.contains("\n\tref table Sales\n"), "{laid}");
+    // idempotent, read-only
+    let again = run(&mut s, "tmdl.format", json!({"script": laid}));
+    assert_eq!(again["changed"], false);
+    assert_eq!(again["script"], laid);
+    assert_eq!(s.revision, rev);
+    // a whole-model script stays the same model
+    let model = run(&mut s, "tmdl.script", json!({}))["script"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r = run(
+        &mut s,
+        "tmdl.format",
+        json!({"script": model.replace('\t', "    ")}),
+    );
+    assert_eq!(r["script"], model.as_str());
+    // a script that does not parse: positioned, nothing returned
+    let e = s
+        .execute("tmdl.format", &json!({"script": "table T\n\tcolumn A\n"}))
+        .unwrap_err();
+    assert!(e.contains("line "), "{e}");
+    for bad in [json!({}), json!({"script": 3}), json!({"script": "x", "more": 1})] {
+        assert!(s.execute("tmdl.format", &bad).is_err(), "{bad}");
+    }
+}

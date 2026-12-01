@@ -134,10 +134,11 @@ fn sample_edges() {
 #[test]
 fn topnskip_skips_then_takes_without_ties() {
     let mut s = session();
-    // descending by default: 30 (3), 25 (6), 20 (2), 20 (7)…; skip one, take two, no tie added
+    // descending by default: 30 (3), 25 (6), then the tie 20 (7), 20 (2) last row first (the
+    // engine); skip one, take two, no tie added
     assert_eq!(
         ids(&mut s, "TOPNSKIP(2, 1, Sales, Sales[Amount])"),
-        some(&[2.0, 6.0])
+        some(&[6.0, 7.0])
     );
     assert_eq!(rows(&mut s, "TOPN(3, Sales, Sales[Amount])"), 4.0);
     assert_eq!(rows(&mut s, "TOPNSKIP(3, 0, Sales, Sales[Amount])"), 3.0);
@@ -259,9 +260,9 @@ fn addmissingitems_adds_the_combinations_without_data() {
         vec![json!("East"), json!("North"), json!("West")]
     );
     assert_eq!(numbers(&mut s, &q, "[T]"), vec![Some(80.0), None, Some(53.0)]);
-    // without show-all columns: the group-by columns
+    // without show-all columns nothing is added (the engine)
     let q = format!("EVALUATE ADDMISSINGITEMS({sc}, Region[Region]) ORDER BY Region[Region]");
-    assert_eq!(numbers(&mut s, &q, "[T]"), vec![Some(80.0), None, Some(53.0)]);
+    assert_eq!(numbers(&mut s, &q, "[T]"), vec![Some(80.0), Some(53.0)]);
     // a filter table limits the items added
     let q = "EVALUATE ADDMISSINGITEMS(Region[Region], SUMMARIZECOLUMNS(Region[Region], \
              TREATAS({\"East\", \"North\"}, Region[Region]), \"T\", [Total]), Region[Region], \
@@ -270,10 +271,11 @@ fn addmissingitems_adds_the_combinations_without_data() {
         column(&mut s, q, "Region[Region]"),
         vec![json!("East"), json!("North")]
     );
-    // columns of two tables: their items crossed (3 regions × 2 products)
+    // columns of two tables: the combinations the relating table holds, not the cross join of
+    // their items (the engine)
     let q = "ADDMISSINGITEMS(Region[Region], Sales[Product], SUMMARIZECOLUMNS(Region[Region], \
              Sales[Product], \"T\", [Total]), Region[Region], Sales[Product])";
-    assert_eq!(rows(&mut s, q), 6.0);
+    assert_eq!(rows(&mut s, q), 4.0);
     // nothing with data: every item, blank values
     let q = format!("ADDMISSINGITEMS(Region[Region], FILTER({sc}, FALSE()), Region[Region])");
     assert_eq!(rows(&mut s, &q), 3.0);

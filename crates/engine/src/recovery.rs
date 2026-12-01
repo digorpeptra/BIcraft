@@ -25,7 +25,12 @@
 //! crash, a dropped session or opening another file over unsaved edits leaves it: the next
 //! `file.open` of that file offers it (`recovery.list`, the snapshot's `recovery.offers`), and
 //! `recovery.apply` replays it through [`Session::execute`], stopping at the first failure.
-//! A live session holds an exclusive lock on its journal, so another session never offers it.
+//! A live session holds an exclusive lock on its journal, so another session never offers it;
+//! a holder file next to it (`<journal>.owner.json`) names that instance (process id and start),
+//! so a listing says where the edits are (`recovery.list`'s `held`).
+//!
+//! **Data sources.** The header and `data` lines keep where the session reads its tables' data
+//! from (`data_root`, a PBIP project's explicit `cache_abf`); a recovered session gets them back.
 //!
 //! **Privacy.** Parameters are the user's own DAX, M, names and values. They stay in the recovery
 //! folder on the user's machine (or the server's); BIcraft never logs or sends them elsewhere.
@@ -98,6 +103,11 @@ const MAX_DEPTH: usize = 32;
 const MAX_STEPS: usize = 1_000_000;
 const JOURNAL_EXT: &str = ".jsonl";
 const COPY_EXT: &str = ".copy.json";
+/// The holder of a live journal: `<journal>.owner.json`, written when the journal is opened and
+/// removed when its session closes it (a crash leaves it, with the journal unlocked).
+const OWNER_EXT: &str = ".owner.json";
+/// Largest holder file read.
+const MAX_OWNER_BYTES: u64 = 64 << 10;
 
 /// Where and how a session journals ([`Session::set_recovery`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -382,6 +392,27 @@ fn view_json(s: &Session) -> Value {
     })
 }
 
+/// Commands that change where the session reads its data from (journaled like view settings).
+const DATA_COMMANDS: &[&str] = &["file.set_cache_abf"];
+
+/// Where the session reads the data of its tables from, never written to the file: the folder
+/// Power Query `File.Contents` may read (`data_root`) and a PBIP project's explicit cache file
+/// (`cache_abf`). A recovered session gets them back, so its tables show their data again.
+fn data_json(s: &Session) -> Value {
+    let text = |p: &Option<PathBuf>| p.as_ref().map(|p| p.to_string_lossy().into_owned());
+    json!({
+        "data_root": text(&s.data_root),
+        "cache_abf": text(&s.cache_abf),
+    })
+}
+
+/// When this process first turned auto-recovery on (the desktop: at launch). With the process
+/// id it names the instance holding a journal.
+fn instance_started_ms() -> u64 {
+    static STARTED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *STARTED.get_or_init(now_ms)
+}
+
 /// A new session id (unique per process run and per base change).
 fn new_sid() -> String {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -431,14 +462,18 @@ struct Writer {
     unsynced: u32,
     last_sync: Instant,
     copy: bool,
+    /// The holder file ([`OWNER_EXT`]).
+    owner: PathBuf,
 }
 
 impl Drop for Writer {
-    /// A session that goes (a crash of the host aside) leaves its lines on disk.
+    /// A session that goes (a crash of the host aside) leaves its lines on disk; nobody holds
+    /// the journal any more.
     fn drop(&mut self) {
         if self.unsynced > 0 {
             let _ = self.file.sync_data();
         }
+        let _ = std::fs::remove_file(&self.owner);
     }
 }
 
@@ -469,6 +504,8 @@ pub(crate) struct Recovery {
     error: Option<String>,
     /// The view settings last written to the journal (header or line).
     view: Option<Value>,
+    /// The data sources ([`data_json`]) last written to the journal (header or line).
+    data: Option<Value>,
 }
 
 impl Recovery {
@@ -510,8 +547,9 @@ pub(crate) fn before(s: &mut Session, id: &str, params: &Value) -> Option<Pre> {
     s.recovery.cfg.as_ref()?;
     let replay = find_command(id)?.replay;
     if replay == Replay::Skip {
-        // a view setting goes into a journal that exists
-        return (VIEW_COMMANDS.contains(&id) && s.recovery.writer.is_some()).then(|| Pre {
+        // a view setting or a data source goes into a journal that exists
+        let noted = VIEW_COMMANDS.contains(&id) || DATA_COMMANDS.contains(&id);
+        return (noted && s.recovery.writer.is_some()).then(|| Pre {
             replay,
             crosses: false,
             was_dirty: dirty(s),
@@ -673,6 +711,7 @@ fn set_base(s: &mut Session) {
     s.recovery.seq = 0;
     s.recovery.floor = crate::history::entry_floor(s);
     s.recovery.view = None;
+    s.recovery.data = None;
     s.recovery.base = match &s.source {
         Some(src) => identity(src).ok().map(|identity| {
             let kp = key_path(src);
@@ -737,7 +776,9 @@ fn header(s: &Session) -> Option<Value> {
         "owner": cfg.owner,
         "created_ms": now_ms(),
         "pid": std::process::id(),
+        "started_ms": instance_started_ms(),
         "view": view_json(s),
+        "data": data_json(s),
     });
     // a new model has no file name: the listing shows the model's
     if base.untitled()
@@ -748,24 +789,35 @@ fn header(s: &Session) -> Option<Value> {
     Some(h)
 }
 
-/// A view setting changed: one line with the settings when the journal exists and they differ
-/// from the last ones written.
+/// A view setting or a data source changed: one line with the view settings (`view`) and the
+/// data sources (`data`) that differ from the last ones written, when the journal exists.
 fn note_view(s: &mut Session) {
     if s.recovery.writer.is_none() || s.recovery.tx.is_some() {
         return;
     }
     let v = view_json(s);
-    if s.recovery.view.as_ref() == Some(&v) {
+    let d = data_json(s);
+    let view_new = s.recovery.view.as_ref() != Some(&v);
+    let data_new = s.recovery.data.as_ref() != Some(&d);
+    if !view_new && !data_new {
         return;
     }
-    let line = json!({
+    let mut line = json!({
         "seq": s.recovery.seq.saturating_add(1),
         "at_ms": now_ms(),
         "rev": s.revision,
-        "view": v,
     });
+    if let Some(o) = line.as_object_mut() {
+        if view_new {
+            o.insert("view".into(), v.clone());
+        }
+        if data_new {
+            o.insert("data".into(), d.clone());
+        }
+    }
     append(s, &line, 0);
     s.recovery.view = Some(v);
+    s.recovery.data = Some(d);
 }
 
 fn line_bytes(v: &Value) -> Result<Vec<u8>, String> {
@@ -794,10 +846,15 @@ fn ensure_writer(s: &mut Session) -> Result<(), String> {
     file.try_lock()
         .map_err(|e| format!("{}: locked by another session ({e})", path.display()))?;
     file.set_len(0).map_err(|e| e.to_string())?;
-    let head = line_bytes(&header(s).ok_or("no journal base")?)?;
+    let h = header(s).ok_or("no journal base")?;
+    let head = line_bytes(&h)?;
     let mut file = file;
     file.write_all(&head).map_err(|e| e.to_string())?;
+    let owner = cfg.dir.join(format!("{name}{OWNER_EXT}"));
+    // best effort: without it, a listing cannot name the instance holding the journal
+    let _ = write_owner(&owner, &h);
     s.recovery.view = Some(view_json(s));
+    s.recovery.data = Some(data_json(s));
     s.recovery.writer = Some(Writer {
         file,
         path,
@@ -806,8 +863,28 @@ fn ensure_writer(s: &mut Session) -> Result<(), String> {
         unsynced: 1,
         last_sync: Instant::now(),
         copy: false,
+        owner,
     });
     Ok(())
+}
+
+/// Writes the holder file of a journal whose header is `h`: the instance (process id and start)
+/// and what the listing shows of the journal (its file, its label, its user).
+fn write_owner(path: &Path, h: &Value) -> Result<(), String> {
+    let mut o = json!({"bicraft_recovery_owner": JOURNAL_VERSION});
+    if let (Some(o), Some(h)) = (o.as_object_mut(), h.as_object()) {
+        for k in ["path", "key", "base", "owner", "label", "pid", "started_ms"] {
+            if let Some(v) = h.get(k) {
+                o.insert(k.into(), v.clone());
+            }
+        }
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, line_bytes(&o)?).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
+    })
 }
 
 /// Appends one line for `edits` commands (or writes a copy past the cap).
@@ -948,6 +1025,7 @@ fn write_copy(s: &mut Session) {
         w.copy = true;
         s.recovery.seq = seq;
         s.recovery.view = Some(view_json(s));
+        s.recovery.data = Some(data_json(s));
         Ok(())
     })();
     s.recovery.error = result.err();
@@ -984,6 +1062,8 @@ struct Parsed {
     last_ms: u64,
     /// The last view settings written (header or line).
     view: Option<Value>,
+    /// The last data sources written (header or line).
+    data: Option<Value>,
 }
 
 impl Parsed {
@@ -1011,6 +1091,7 @@ fn parse(text: &str) -> Result<Parsed, String> {
     let mut p = Parsed {
         last_ms: header.get("created_ms").and_then(Value::as_u64).unwrap_or(0),
         view: header.get("view").filter(|v| v.is_object()).cloned(),
+        data: header.get("data").filter(|v| v.is_object()).cloned(),
         header,
         copy: None,
         entries: Vec::new(),
@@ -1028,8 +1109,15 @@ fn parse(text: &str) -> Result<Parsed, String> {
         if let Some(t) = v.get("at_ms").and_then(Value::as_u64) {
             p.last_ms = p.last_ms.max(t);
         }
-        if let Some(view) = v.get("view").filter(|v| v.is_object()) {
-            p.view = Some(view.clone());
+        let view = v.get("view").filter(|v| v.is_object());
+        let data = v.get("data").filter(|v| v.is_object());
+        if view.is_some() || data.is_some() {
+            if let Some(view) = view {
+                p.view = Some(view.clone());
+            }
+            if let Some(data) = data {
+                p.data = Some(data.clone());
+            }
         } else if let Some(c) = v.get("copy").and_then(Value::as_str) {
             p.copy = Some(c.to_string());
             p.entries.clear();
@@ -1102,7 +1190,7 @@ fn scan(cfg: &RecoveryConfig, key: Option<&str>, skip: Option<&str>) -> Vec<Foun
         }
         if parsed.entries.is_empty() && parsed.copy.is_none() {
             // nothing to recover
-            let _ = std::fs::remove_file(&path);
+            remove_journal(cfg, id);
             continue;
         }
         out.push(Found {
@@ -1156,24 +1244,21 @@ fn offer_json(s_root: Option<&Path>, f: &Found, current: Option<&Identity>) -> V
         ),
         _ => Some("the file is gone"),
     };
-    let shown = match s_root {
-        Some(root) => Path::new(path)
-            .strip_prefix(root)
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_default(),
-        None => path.to_string(),
-    };
-    let label = match h.get("label").and_then(Value::as_str) {
-        Some(l) if untitled => l.to_string(),
-        _ => Path::new(path)
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default(),
-    };
+    let data = f.parsed.data.as_ref();
+    let recorded = |k: &str| data.and_then(|d| d.get(k)).and_then(Value::as_str);
+    let (data_root, cache_abf) = (recorded("data_root"), recorded("cache_abf"));
+    // what a recovered session cannot get back: its tables reading those files show no data
+    let mut data_missing = Vec::new();
+    if data_root.is_some_and(|p| !Path::new(p).is_dir()) {
+        data_missing.push("data_root");
+    }
+    if cache_abf.is_some_and(|p| !Path::new(p).is_file()) {
+        data_missing.push("cache_abf");
+    }
     json!({
         "id": f.id,
-        "path": shown,
-        "label": label,
+        "path": shown_path(s_root, path),
+        "label": label_of(h, untitled, path),
         "edits": edits,
         "copy": copy,
         "at_ms": f.parsed.last_ms,
@@ -1181,7 +1266,119 @@ fn offer_json(s_root: Option<&Path>, f: &Found, current: Option<&Identity>) -> V
         "base": status,
         "recoverable": recoverable,
         "why": why,
+        "data_root": data_root.map(|p| shown_path(s_root, p)),
+        "cache_abf": cache_abf.map(|p| shown_path(s_root, p)),
+        "data_missing": data_missing,
+        // the instance that wrote it, gone (a live one holds its journal locked)
+        "instance": instance_json(h, false),
     })
+}
+
+/// A path as a listing shows it: relative to a server's workspace root (nothing outside it).
+fn shown_path(s_root: Option<&Path>, path: &str) -> String {
+    match s_root {
+        Some(root) => Path::new(path)
+            .strip_prefix(root)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default(),
+        None => path.to_string(),
+    }
+}
+
+/// A listing's label: a new model's name, else the file name.
+fn label_of(h: &Value, untitled: bool, path: &str) -> String {
+    match h.get("label").and_then(Value::as_str) {
+        Some(l) if untitled => l.to_string(),
+        _ => Path::new(path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    }
+}
+
+/// `{pid, started_ms, alive, this_instance}` of the instance named by a header or holder file
+/// (`null` when it names none: a journal of an earlier version).
+fn instance_json(h: &Value, alive: bool) -> Value {
+    let Some(pid) = h.get("pid").and_then(Value::as_u64) else {
+        return Value::Null;
+    };
+    let started = h.get("started_ms").and_then(Value::as_u64);
+    let this = alive && pid == u64::from(std::process::id()) && started == Some(instance_started_ms());
+    json!({"pid": pid, "started_ms": started, "alive": alive, "this_instance": this})
+}
+
+/// Journals of the folder held by a live session (locked), of key `key` when given, of the
+/// config's owner, read from their holder files: `{id, path, label, base, edits: null, held:
+/// {pid, started_ms, alive: true, this_instance}, recoverable: false, why}`. A journal locked
+/// without a holder file (an earlier version) is not listed: its user cannot be checked.
+fn held(cfg: &RecoveryConfig, s_root: Option<&Path>, key: Option<&str>, skip: Option<&str>) -> Vec<Value> {
+    let Ok(dir) = std::fs::read_dir(&cfg.dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(u64, Value)> = Vec::new();
+    for e in dir.flatten().take(MAX_LISTED.saturating_mul(4)) {
+        if out.len() >= MAX_LISTED {
+            break;
+        }
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(id) = name.strip_suffix(OWNER_EXT) else {
+            continue;
+        };
+        if !valid_id(id) || Some(id) == skip || key.is_some_and(|k| !id.starts_with(k)) {
+            continue;
+        }
+        // held: its journal is locked by a live session (the lock goes with the process)
+        let Ok(j) = File::open(cfg.dir.join(format!("{id}{JOURNAL_EXT}"))) else {
+            continue;
+        };
+        if !matches!(j.try_lock_shared(), Err(std::fs::TryLockError::WouldBlock)) {
+            continue;
+        }
+        drop(j);
+        let Ok(mut f) = File::open(e.path()) else {
+            continue;
+        };
+        let Ok(h) = read_bounded(&mut f, MAX_OWNER_BYTES)
+            .and_then(|t| serde_json::from_str::<Value>(t.trim()).map_err(|e| e.to_string()))
+        else {
+            continue;
+        };
+        if h.get("bicraft_recovery_owner").and_then(Value::as_u64) != Some(JOURNAL_VERSION)
+            || h.get("owner").and_then(Value::as_str) != cfg.owner.as_deref()
+        {
+            continue;
+        }
+        let path = h.get("path").and_then(Value::as_str).unwrap_or("");
+        let untitled = h.pointer("/base/kind").and_then(Value::as_str) == Some(UNTITLED);
+        // a server lists the files of its workspace only
+        if let Some(root) = s_root
+            && !untitled
+            && !Path::new(path).starts_with(root)
+        {
+            continue;
+        }
+        let started = h.get("started_ms").and_then(Value::as_u64).unwrap_or(0);
+        out.push((
+            started,
+            json!({
+                "id": id,
+                "path": shown_path(s_root, path),
+                "label": label_of(&h, untitled, path),
+                "base": if untitled { UNTITLED } else { "held" },
+                "held": instance_json(&h, true),
+                "recoverable": false,
+                "why": "open in a running BIcraft session: its edits are still being made there",
+            }),
+        ));
+    }
+    out.sort_by_key(|x| std::cmp::Reverse(x.0));
+    out.into_iter().map(|(_, v)| v).collect()
+}
+
+/// Every journal of `cfg`'s folder and owner held by a running session (the desktop's start
+/// screen): the `held` rows of `recovery.list {all: true}`.
+pub fn recovery_held(cfg: &RecoveryConfig) -> Vec<Value> {
+    held(cfg, None, None, None)
 }
 
 fn server_root(s: &Session) -> Option<PathBuf> {
@@ -1259,12 +1456,21 @@ pub(crate) fn recovery_list(s: &Session, p: &Value) -> Result<Value, String> {
     allow(p, &["all"])?;
     let all = opt_bool(p, "all")?.unwrap_or(false);
     let Some(cfg) = &s.recovery.cfg else {
-        return Ok(json!({"enabled": false, "edits": 0, "offers": []}));
+        return Ok(json!({"enabled": false, "edits": 0, "offers": [], "held": []}));
     };
     let mut out = snapshot_json(s);
+    let root = server_root(s);
+    let own = s.recovery.name();
+    // journals running sessions hold: which instance, so the user knows where the edits are
+    let held = match &s.recovery.base {
+        _ if all => held(cfg, root.as_deref(), None, own.as_deref()),
+        Some(b) if !b.untitled() => held(cfg, root.as_deref(), Some(&b.key), own.as_deref()),
+        _ => Vec::new(),
+    };
+    if let Some(o) = out.as_object_mut() {
+        o.insert("held".into(), Value::Array(held));
+    }
     if all {
-        let root = server_root(s);
-        let own = s.recovery.name();
         let rows: Vec<Value> = scan(cfg, None, own.as_deref())
             .iter()
             // a server lists the files of its workspace only
@@ -1290,6 +1496,7 @@ fn remove_journal(cfg: &RecoveryConfig, id: &str) -> bool {
     let j = cfg.dir.join(format!("{id}{JOURNAL_EXT}"));
     let removed = std::fs::remove_file(&j).is_ok();
     let _ = std::fs::remove_file(cfg.dir.join(format!("{id}{COPY_EXT}")));
+    let _ = std::fs::remove_file(cfg.dir.join(format!("{id}{OWNER_EXT}")));
     removed
 }
 
@@ -1543,6 +1750,10 @@ fn replay_from(s: &mut Session, parsed: &Parsed, state: Option<CopyState>) -> Re
         .view
         .as_ref()
         .map_or_else(|| json!({"applied": 0, "errors": []}), |v| apply_view(s, v));
+    let data = parsed.data.as_ref().map_or_else(
+        || json!({"restored": [], "kept": [], "errors": []}),
+        |d| apply_data(s, d),
+    );
     Ok(json!({
         "applied": applied,
         "total": total,
@@ -1550,6 +1761,7 @@ fn replay_from(s: &mut Session, parsed: &Parsed, state: Option<CopyState>) -> Re
         "failed": failed,
         "copy": used_copy,
         "view": view,
+        "data": data,
         "dirty": s.dirty,
         "report_dirty": s.report_dirty,
     }))
@@ -1588,6 +1800,60 @@ fn apply_view(s: &mut Session, v: &Value) -> Value {
         }
     }
     json!({"applied": applied, "errors": errors})
+}
+
+/// Puts the journal's data sources back (`data_root`, `cache_abf`) where the session has none
+/// of its own: `{restored, kept, errors}` (`kept`: the session was opened with another one, which
+/// stays). A folder or file that is gone, or outside a server's workspace, is an error and is not
+/// set: the tables reading it show no data until it is given again.
+fn apply_data(s: &mut Session, d: &Value) -> Value {
+    let mut restored: Vec<&str> = Vec::new();
+    let mut kept: Vec<&str> = Vec::new();
+    let mut errors: Vec<Value> = Vec::new();
+    let server = s.server_config().cloned();
+    let inside = |p: &Path| server.as_ref().is_none_or(|c| c.contains(p));
+    if let Some(p) = d.get("cache_abf").and_then(Value::as_str).map(PathBuf::from) {
+        match &s.cache_abf {
+            Some(cur) if *cur == p => {}
+            Some(_) => kept.push("cache_abf"),
+            None if !p.is_file() => errors.push(json!({"name": "cache_abf",
+                "error": "the cache file these edits read their data from is gone"})),
+            None if !inside(&p) => errors.push(json!({"name": "cache_abf",
+                "error": "the cache file these edits read their data from is outside the workspace"})),
+            None => {
+                // through the command, with its checks (a PBIP project, a readable file)
+                let given = match &server {
+                    Some(c) => p
+                        .strip_prefix(c.root())
+                        .map(|r| r.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or_default(),
+                    None => p.to_string_lossy().into_owned(),
+                };
+                match s.execute("file.set_cache_abf", &json!({"cache_abf": given})) {
+                    Ok(_) => restored.push("cache_abf"),
+                    Err(e) => errors.push(json!({"name": "cache_abf", "error": e})),
+                }
+            }
+        }
+    }
+    if let Some(p) = d.get("data_root").and_then(Value::as_str).map(PathBuf::from) {
+        match &s.data_root {
+            Some(cur) if *cur == p => {}
+            Some(_) => kept.push("data_root"),
+            None if !p.is_dir() => errors.push(json!({"name": "data_root",
+                "error": "the data folder these edits read files from is gone"})),
+            None if !inside(&p) => errors.push(json!({"name": "data_root",
+                "error": "the data folder these edits read files from is outside the workspace"})),
+            None => {
+                s.data_root = Some(p);
+                s.preview.revised();
+                restored.push("data_root");
+            }
+        }
+    }
+    // the recovered session's own journal keeps them
+    note_view(s);
+    json!({"restored": restored, "kept": kept, "errors": errors})
 }
 
 /// Only commands journaled as lines replay (never a file, network or recovery command, even
@@ -1644,6 +1910,7 @@ impl Session {
     /// Turns auto-recovery on (or off with `None`) for this session; a file already open gets
     /// its journal base now. Off by default (the CLI, tests and private sessions never journal).
     pub fn set_recovery(&mut self, cfg: Option<RecoveryConfig>) {
+        instance_started_ms();
         drop_writer(self, !dirty(self));
         self.recovery.cfg = cfg;
         if self.recovery.cfg.is_some() {
@@ -1681,5 +1948,117 @@ impl Session {
             let _ = w.file.sync_data();
             w.unsynced = 0;
         }
+    }
+
+    /// This session's unsaved edits, read from its own journal, for a replay onto a new copy of
+    /// its file ([`Session::recovery_rebase`]; docs/recovery.md, "Rebasing onto a new file").
+    /// `Err` says why they cannot be replayed there: auto-recovery off, a model never saved, no
+    /// journal or a journal write error, or a recovery copy in the journal (an edit with outside
+    /// inputs, an undo past the save, the size cap), which holds a whole model, not edits.
+    pub fn recovery_pending(&mut self) -> Result<PendingEdits, String> {
+        if self.recovery.cfg.is_none() {
+            return Err("auto-recovery is off, so the edits have no journal to replay".into());
+        }
+        if untitled_base(self) {
+            return Err("a model never saved has no file to replay its edits onto".into());
+        }
+        if let Some(e) = &self.recovery.error {
+            return Err(format!("the journal of the edits is incomplete ({e})"));
+        }
+        let Some(w) = self.recovery.writer.as_mut() else {
+            return Err("the edits have no journal".into());
+        };
+        if w.copy {
+            return Err(
+                "the edits include a full recovery copy (an import, a refresh, an undo past the save or a long journal), which cannot be replayed onto another file"
+                    .into(),
+            );
+        }
+        w.file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+        let text = read_bounded(&mut w.file, w.bytes.min(MAX_READ_BYTES));
+        w.file.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+        let parsed = parse(&text?)?;
+        if parsed.copy.is_some() {
+            return Err(
+                "the edits include a full recovery copy, which cannot be replayed onto another file".into(),
+            );
+        }
+        if parsed.entries.is_empty() {
+            return Err("the journal holds none of the unsaved edits".into());
+        }
+        Ok(PendingEdits { parsed })
+    }
+
+    /// Replays `pending`, the unsaved edits of `old` ([`Session::recovery_pending`]), onto this
+    /// session, which has just opened the new copy of the same file: each command its own undo
+    /// step and journaled again here, stopping at the first that fails, as `recovery.apply`
+    /// does. When all applied, `old`'s journal goes; otherwise `old` keeps its journal with a
+    /// recovery copy of its model and report (`kept`: its id), which this session offers, so the
+    /// edits that did not apply are not lost. Answers `{applied, total, complete, failed,
+    /// not_applied, kept, view, dirty, report_dirty}`.
+    pub fn recovery_rebase(&mut self, old: &mut Session, pending: &PendingEdits) -> Value {
+        let mut out = replay_from(self, &pending.parsed, None)
+            .unwrap_or_else(|e| json!({"applied": 0, "complete": false, "failed": {"index": 0, "error": e}}));
+        let complete = out.get("complete").and_then(Value::as_bool) == Some(true);
+        let failed_at = out
+            .pointer("/failed/index")
+            .and_then(Value::as_u64)
+            .and_then(|i| usize::try_from(i).ok());
+        let not_applied: Vec<Value> = match failed_at {
+            Some(i) if !complete => pending
+                .parsed
+                .entries
+                .iter()
+                .skip(i)
+                .map(|e| match e {
+                    Entry::Cmd { cmd, .. } => json!({"command": cmd}),
+                    Entry::Batch { steps, .. } => json!({
+                        "command": "batch",
+                        "steps": steps.iter().map(|s| s.cmd.as_str()).collect::<Vec<_>>(),
+                    }),
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let kept = if complete {
+            old.recovery_close();
+            Ok(None)
+        } else {
+            // the edited model as it was, offered for recovery once `old` lets its journal go
+            write_copy(old);
+            let kept = match &old.recovery.error {
+                None => Ok(old.recovery.name()),
+                Some(e) => Err(e.clone()),
+            };
+            drop_writer(old, false);
+            old.recovery.base = None;
+            refresh_offers(self);
+            kept
+        };
+        if let Some(o) = out.as_object_mut() {
+            o.insert("total".into(), json!(pending.len()));
+            o.insert("not_applied".into(), Value::Array(not_applied));
+            match kept {
+                Ok(k) => o.insert("kept".into(), json!(k)),
+                Err(e) => o.insert("kept_error".into(), json!(e)),
+            };
+        }
+        out
+    }
+}
+
+/// A session's unsaved edits as journal lines ([`Session::recovery_pending`]).
+pub struct PendingEdits {
+    parsed: Parsed,
+}
+
+impl PendingEdits {
+    /// How many edits (a batch counts its steps).
+    pub fn len(&self) -> usize {
+        self.parsed.entries.iter().map(Entry::edits).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.parsed.entries.is_empty()
     }
 }

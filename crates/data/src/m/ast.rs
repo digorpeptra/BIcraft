@@ -33,6 +33,9 @@ pub(crate) enum BinOp {
 pub(crate) struct Param {
     pub name: Rc<str>,
     pub optional: bool,
+    /// The declared type (`x as nullable number`), checked when the function is called;
+    /// `None` when the parameter has no type or is `as any`.
+    pub ty: Option<super::value::MType>,
 }
 
 #[derive(Debug)]
@@ -55,7 +58,7 @@ pub(crate) enum TypeExpr {
     Nullable(Box<TypeExpr>),
     List(Box<TypeExpr>),
     /// Record type: fields (name, type, optional) and whether it is open (`...`).
-    Record(Vec<(Rc<str>, TypeExpr)>),
+    Record(Vec<(Rc<str>, TypeExpr, bool)>, bool),
     /// `table [..]` or `table <row type expression>`.
     Table(Box<TypeExpr>),
     /// A primary expression that must evaluate to a type value (`Int64.Type`, `_t`).

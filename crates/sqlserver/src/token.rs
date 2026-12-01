@@ -1,6 +1,6 @@
 //! The token stream of a server message ([MS-TDS] 2.2.7): `COLMETADATA`, `ROW`, `NBCROW`,
 //! `DONE*`, `ERROR`, `INFO`, `LOGINACK`, `ENVCHANGE` and the tokens a batch may carry and the
-//! reader skips (`ORDER`, `RETURNSTATUS`, `COLINFO`, `TABNAME`, `FEATUREEXTACK`, `SSPI`). Any
+//! reader skips (`ORDER`, `RETURNSTATUS`, `COLINFO`, `TABNAME`, `FEATUREEXTACK`), and `SSPI` during a Windows login. Any
 //! other token, a truncated stream or a length out of bounds is an error; nothing read from the
 //! wire sizes an allocation without a cap.
 
@@ -73,6 +73,8 @@ pub enum Token {
         host: String,
         port: u16,
     },
+    /// `SSPI`: the server's next Windows authentication token (NTLM `CHALLENGE`).
+    Sspi(Vec<u8>),
     /// A token without meaning here (another `ENVCHANGE`, `ORDER`, …).
     Skipped,
 }
@@ -160,7 +162,11 @@ impl<R: Read> Tokens<R> {
                 let body = self.body()?;
                 envchange(&body)?
             }
-            ORDER | COLINFO | TABNAME | SSPI => {
+            SSPI => {
+                let n = self.r.u16()?;
+                Token::Sspi(self.r.bytes(u64::from(n), usize::from(u16::MAX))?)
+            }
+            ORDER | COLINFO | TABNAME => {
                 let n = self.r.u16()?;
                 self.r.skip(u64::from(n))?;
                 Token::Skipped

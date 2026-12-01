@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use super::{
     MS_PER_DAY, Out, PAD, cell_num, est, highlighted, hl_num, is_fr, lerp_color, look_of, opt_bool,
-    opt_color, options_of, rows_of, text,
+    opt_color, opt_num, options_of, rows_of, text,
 };
 use crate::look::{Look, mix, text_w};
 use crate::spec::{Prim, civil_from_days, days_from_civil, fmt_auto, parse_iso, r2};
@@ -32,6 +32,55 @@ pub fn weekday(z: i64) -> i64 {
     (z + 3).rem_euclid(7)
 }
 
+/// The first day of year `y` whose first month is `fm` (1: the calendar year; else the fiscal
+/// year named after the calendar year it ends in, `fm` of the year before to `fm − 1` of `y`).
+pub fn year_start(y: i64, fm: i64) -> i64 {
+    if fm > 1 {
+        days_from_civil(y - 1, fm, 1)
+    } else {
+        days_from_civil(y, 1, 1)
+    }
+}
+
+/// The year (as [`year_start`] names it) day `z` falls in.
+pub fn year_of(z: i64, fm: i64) -> i64 {
+    let (y, m, _) = civil_from_days(z);
+    if fm > 1 && m >= fm { y + 1 } else { y }
+}
+
+/// The year's twelve months in order: their first and last days and their index (0: January).
+fn months_of(y: i64, fm: i64) -> Vec<(i64, i64, usize)> {
+    (0..12)
+        .map(|i| {
+            let mm = fm + i;
+            let (cy, mo) = if fm > 1 {
+                if mm > 12 { (y, mm - 12) } else { (y - 1, mm) }
+            } else {
+                (y, mm)
+            };
+            let m1 = if mo == 12 {
+                days_from_civil(cy, 12, 31)
+            } else {
+                days_from_civil(cy, mo + 1, 1) - 1
+            };
+            (
+                days_from_civil(cy, mo, 1),
+                m1,
+                usize::try_from(mo - 1).unwrap_or(0),
+            )
+        })
+        .collect()
+}
+
+/// A year's heading: the year, or `FY2026` (`Ex. 2026`) for a fiscal year.
+fn year_label(y: i64, fm: i64, fr: bool) -> String {
+    match (fm > 1, fr) {
+        (false, _) => y.to_string(),
+        (true, true) => format!("Ex. {y}"),
+        (true, false) => format!("FY{y}"),
+    }
+}
+
 fn day_of(v: Option<&Value>) -> Option<i64> {
     let ms = match v {
         Some(Value::String(s)) => parse_iso(s),
@@ -47,6 +96,8 @@ struct Grid<'a> {
     last_year: i64,
     weeks: i64,
     sunday_first: bool,
+    /// The first month of the year (1: calendar years).
+    fiscal: i64,
     show_legend: bool,
     vmin: f64,
     vmax: f64,
@@ -117,7 +168,7 @@ fn modern(
     } else {
         (MONTHS_EN, WEEKDAYS_EN)
     };
-    let mut gutter = est(&g.last_year.to_string(), lk.name) + 10.0;
+    let mut gutter = est(&year_label(g.last_year, g.fiscal, g.fr), lk.name) + 10.0;
     for s in wds {
         gutter = gutter.max(est(s, tick - 1.0) + 10.0);
     }
@@ -156,20 +207,15 @@ fn modern(
         out.prims.push(text_w(
             x0 - 8.0,
             top + hdr / 2.0,
-            y.to_string(),
+            year_label(y, g.fiscal, g.fr),
             lk.name,
             lk.label,
             "end",
             0.0,
             600,
         ));
-        for (mo, label) in (1i64..).zip(months) {
-            let m0 = days_from_civil(y, mo, 1);
-            let m1 = if mo == 12 {
-                days_from_civil(y, 12, 31)
-            } else {
-                days_from_civil(y, mo + 1, 1) - 1
-            };
+        for (m0, m1, mi) in months_of(y, g.fiscal) {
+            let label = months.get(mi).copied().unwrap_or_default();
             if m1 < z0 || m0 > z1 {
                 continue;
             }
@@ -286,6 +332,9 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let show_legend = opt_bool(o, "showLegend", true);
     let months_only = opt_bool(o, "monthsOnly", false);
     let sunday_first = opt_bool(o, "sundayFirst", false);
+    let weeks_only = opt_bool(o, "weeksOnly", false);
+    // the first month of the year (1: calendar years, else fiscal years)
+    let fiscal = opt_num(o, "fiscalStart", 1.0, 12.0, 1.0).floor() as i64;
     // the row of a day: Monday (or Sunday) 0
     let row = |z: i64| {
         if sunday_first {
@@ -314,13 +363,13 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     if days.is_empty() {
         return out;
     }
-    let last_year = civil_from_days(max_day).0;
+    let last_year = year_of(max_day, fiscal);
     let mut first_year = last_year;
     for z in days.keys() {
-        first_year = first_year.min(civil_from_days(*z).0);
+        first_year = first_year.min(year_of(*z, fiscal));
     }
     first_year = first_year.max(last_year - (MAX_YEARS - 1));
-    let from = days_from_civil(first_year, 1, 1);
+    let from = year_start(first_year, fiscal);
     let mut vmin = f64::INFINITY;
     let mut vmax = f64::NEG_INFINITY;
     let mut min_day = max_day;
@@ -331,7 +380,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             min_day = min_day.min(*z);
         }
     }
-    // the days drawn: whole years, or from the first month with data to the last
+    // the days drawn: whole years, or from the first week (month) with data to the last
     let month_end = |y: i64, m: i64| {
         if m >= 12 {
             days_from_civil(y, 12, 31)
@@ -339,23 +388,31 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             days_from_civil(y, m + 1, 1) - 1
         }
     };
-    let (first_day, last_day) = if months_only {
+    let (first_day, last_day) = if weeks_only {
+        first_year = year_of(min_day, fiscal);
+        (min_day - row(min_day), max_day - row(max_day) + 6)
+    } else if months_only {
         let a = civil_from_days(min_day);
         let b = civil_from_days(max_day);
-        first_year = a.0;
+        first_year = year_of(min_day, fiscal);
         (days_from_civil(a.0, a.1, 1), month_end(b.0, b.1))
     } else {
-        (from, days_from_civil(last_year, 12, 31))
+        (from, year_start(last_year + 1, fiscal) - 1)
     };
     let span = |y: i64| {
         (
-            days_from_civil(y, 1, 1).max(first_day),
-            days_from_civil(y, 12, 31).min(last_day),
+            year_start(y, fiscal).max(first_day),
+            (year_start(y + 1, fiscal) - 1).min(last_day),
         )
     };
     let years = (last_year - first_year + 1) as f64;
     let legend_h = if show_legend { 18.0 } else { 0.0 };
-    let gutter = 30.0;
+    // a fiscal year's longer heading widens the gutter when it needs to
+    let gutter = if fiscal > 1 {
+        30f64.max(est(&year_label(last_year, fiscal, fr), 11.0) + 4.0)
+    } else {
+        30.0
+    };
     let mut weeks = 0i64;
     for y in first_year..=last_year {
         let (z0, z1) = span(y);
@@ -369,6 +426,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             last_year,
             weeks,
             sunday_first,
+            fiscal,
             show_legend,
             vmin,
             vmax,
@@ -407,11 +465,17 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         let top = PAD + (y - first_year) as f64 * (14.0 + 7.0 * c + 8.0);
         let (z0, z1) = span(y);
         let start = z0 - row(z0);
-        out.prims
-            .push(text(PAD, top + 6.0, y.to_string(), 11.0, lk.label, "start"));
-        for (m, label) in (1i64..).zip(months) {
-            let m0 = days_from_civil(y, m, 1);
-            if c * 4.0 >= est(label, 9.0) && month_end(y, m) >= z0 && m0 <= z1 {
+        out.prims.push(text(
+            PAD,
+            top + 6.0,
+            year_label(y, fiscal, fr),
+            11.0,
+            lk.label,
+            "start",
+        ));
+        for (m0, m1, mi) in months_of(y, fiscal) {
+            let label = months.get(mi).copied().unwrap_or_default();
+            if c * 4.0 >= est(label, 9.0) && m1 >= z0 && m0 <= z1 {
                 let col = (m0.max(z0) - start).div_euclid(7);
                 out.prims.push(text(
                     x0 + col as f64 * c,

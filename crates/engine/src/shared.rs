@@ -47,6 +47,7 @@ static SHARED: &[Entry] = &[
     ("model.summary", crate::commands::model_summary, &[]),
     ("model.get", crate::model_get::model_get, &[]),
     ("tmdl.script", crate::tmdl_script::tmdl_script, &[]),
+    ("tmdl.format", crate::tmdl_script::tmdl_format, &[]),
     ("table.get", crate::model_get::table_get, &[]),
     ("column.get", crate::model_get::column_get, &[]),
     ("column.values", crate::filter_edit::column_values, &[]),

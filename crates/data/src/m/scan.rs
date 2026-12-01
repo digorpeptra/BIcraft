@@ -155,6 +155,11 @@ pub struct TextLiteral {
     pub call: Option<(String, usize)>,
     /// When the literal is the value of a record field (`[Password = "…"]`): the field name.
     pub field: Option<String>,
+    /// Byte range of the literal in the source, quotes included.
+    pub span: (usize, usize),
+    /// When the literal is a field value of the record of an item access
+    /// (`Source{[Schema = "dbo", Item = "Sales"]}`): an id the literals of that record share.
+    pub selector: Option<usize>,
 }
 
 /// An identifier passed as a whole argument of a call (`Sql.Database(ServerName, …)`).
@@ -180,8 +185,13 @@ pub fn text_literals(src: &str, limits: &Limits) -> Result<(Vec<TextLiteral>, Ve
         call: Option<String>,
         arg: usize,
         record: bool,
+        /// `{` of an item access (`x{…}`), not a list.
+        item_access: bool,
+        /// The record of an item access: its id.
+        selector: Option<usize>,
     }
     let mut stack: Vec<Frame> = Vec::new();
+    let mut selectors = 0usize;
     let mut lits = Vec::new();
     let mut idents = Vec::new();
     for (i, t) in toks.iter().enumerate() {
@@ -201,10 +211,21 @@ pub fn text_literals(src: &str, limits: &Limits) -> Result<(Vec<TextLiteral>, Ve
                     }
                     _ => None,
                 };
+                let item_access = *p == "{" && matches!(prev, Some(Tok::Ident(n)) if !is_keyword(n))
+                    || *p == "{" && matches!(prev, Some(Tok::Quoted(_) | Tok::Punct(")" | "]" | "}")));
+                let selector = (*p == "["
+                    && matches!(prev, Some(Tok::Punct("{")))
+                    && stack.last().is_some_and(|f| f.item_access))
+                .then(|| {
+                    selectors += 1;
+                    selectors
+                });
                 stack.push(Frame {
                     call,
                     arg: 0,
                     record: *p == "[",
+                    item_access,
+                    selector,
                 });
             }
             Tok::Punct(")" | "]" | "}") => {
@@ -231,10 +252,13 @@ pub fn text_literals(src: &str, limits: &Limits) -> Result<(Vec<TextLiteral>, Ve
                         }
                         _ => None,
                     };
+                    let selector = stack.last().and_then(|f| f.selector).filter(|_| field.is_some());
                     lits.push(TextLiteral {
                         value: value.clone(),
                         call: in_call,
                         field,
+                        span: (t.start, t.end),
+                        selector,
                     });
                 } else if let Some((call, position)) = in_call
                     && !is_keyword(value)
@@ -250,6 +274,132 @@ pub fn text_literals(src: &str, limits: &Limits) -> Result<(Vec<TextLiteral>, Ve
         }
     }
     Ok((lits, idents))
+}
+
+/// `src` with its literal data rewritten (`file.redact {data}`), or `None` when nothing changed:
+/// the texts of the rows of Desktop's Enter data (`Table.FromRows(Json.Document(
+/// Binary.Decompress(Binary.FromText("…", BinaryEncoding.Base64), Compression.Deflate)))`, the
+/// rows inflated, each JSON text passed to `f`, deflated and encoded again; module docs of
+/// [`super::entered`]) and the text literals of a `#table` literal's rows argument. `f` returns
+/// the new text, or `None` to keep a value. A compressed block that does not read as rows is an
+/// error, so no data is left in place unseen.
+pub fn map_literal_data(
+    src: &str,
+    limits: &Limits,
+    f: &mut dyn FnMut(&str) -> Option<String>,
+) -> Result<Option<String>, Error> {
+    if src.len() > limits.max_bytes {
+        return Err(Error::LimitExceeded(format!(
+            "the M text is {} bytes (limit {})",
+            src.len(),
+            limits.max_bytes
+        )));
+    }
+    let toks = tokenize(src, limits)?;
+    struct Frame {
+        call: Option<String>,
+        arg: usize,
+    }
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    for (i, t) in toks.iter().enumerate() {
+        let prev = i.checked_sub(1).and_then(|j| toks.get(j)).map(|t| &t.tok);
+        let next = toks.get(i + 1).map(|t| &t.tok);
+        match &t.tok {
+            Tok::Punct(p @ ("(" | "[" | "{")) => {
+                if stack.len() >= limits.max_depth {
+                    return Err(Error::LimitExceeded(format!(
+                        "M nesting deeper than {}",
+                        limits.max_depth
+                    )));
+                }
+                let call = match (p, prev) {
+                    (&"(", Some(Tok::Ident(name) | Tok::Hash(name))) if !is_keyword(name) => {
+                        Some(name.clone())
+                    }
+                    _ => None,
+                };
+                stack.push(Frame { call, arg: 0 });
+            }
+            Tok::Punct(")" | "]" | "}") => {
+                stack.pop();
+            }
+            Tok::Punct(",") => {
+                if let Some(f) = stack.last_mut() {
+                    f.arg = f.arg.saturating_add(1);
+                }
+            }
+            Tok::Text(value) => {
+                let in_rows = stack
+                    .iter()
+                    .any(|f| f.call.as_deref() == Some("#table") && f.arg == 1);
+                let packed = stack
+                    .last()
+                    .is_some_and(|f| f.call.as_deref() == Some("Binary.FromText") && f.arg == 0)
+                    && matches!(prev, Some(Tok::Punct("(")))
+                    && matches!(next, Some(Tok::Punct(")" | ",")))
+                    && stack
+                        .iter()
+                        .any(|f| f.call.as_deref() == Some("Binary.Decompress"));
+                if packed {
+                    if let Some(b64) = map_packed_rows(value, limits, f)? {
+                        edits.push((t.start, t.end, format!("\"{b64}\"")));
+                    }
+                } else if in_rows && let Some(new) = f(value) {
+                    edits.push((t.start, t.end, super::entered::m_literal(&new)));
+                }
+            }
+            _ => {}
+        }
+    }
+    if edits.is_empty() {
+        return Ok(None);
+    }
+    let mut out = String::with_capacity(src.len());
+    let mut at = 0usize;
+    for (start, end, new) in edits {
+        out.push_str(src.get(at..start).unwrap_or_default());
+        out.push_str(&new);
+        at = end;
+    }
+    out.push_str(src.get(at..).unwrap_or_default());
+    Ok(Some(out))
+}
+
+/// An Enter data block (base64 of raw DEFLATE of JSON rows) with its texts mapped by `f`;
+/// `None` when no text changed.
+fn map_packed_rows(
+    b64: &str,
+    limits: &Limits,
+    f: &mut dyn FnMut(&str) -> Option<String>,
+) -> Result<Option<String>, Error> {
+    let bad = |why: &str| Error::InvalidTable(format!("an Enter data block {why}"));
+    let packed = super::lib::misc::base64_decode(b64).ok_or_else(|| bad("is not base64"))?;
+    let raw = miniz_oxide::inflate::decompress_to_vec_with_limit(&packed, limits.max_bytes)
+        .map_err(|_| bad("does not inflate (or is too large)"))?;
+    let mut rows: serde_json::Value =
+        serde_json::from_slice(&raw).map_err(|_| bad("does not hold JSON rows"))?;
+    let mut changed = false;
+    let mut stack = vec![&mut rows];
+    while let Some(v) = stack.pop() {
+        match v {
+            serde_json::Value::String(s) => {
+                if let Some(new) = f(s) {
+                    changed |= new != *s;
+                    *s = new;
+                }
+            }
+            serde_json::Value::Array(a) => stack.extend(a.iter_mut().rev()),
+            serde_json::Value::Object(o) => stack.extend(o.values_mut()),
+            _ => {}
+        }
+    }
+    if !changed {
+        return Ok(None);
+    }
+    let json = serde_json::to_string(&rows).map_err(|_| bad("cannot be written again"))?;
+    let packed = miniz_oxide::deflate::compress_to_vec(json.as_bytes(), 9);
+    Ok(Some(super::lib::misc::base64_encode(&packed)))
 }
 
 fn is_keyword(s: &str) -> bool {

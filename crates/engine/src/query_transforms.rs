@@ -3,13 +3,13 @@
 //! (`{"date": "2024-01-31"}`, `{"datetime": "2024-01-31T10:30:00"}`).
 
 use bicraft_data::m::transform::{FilterOp, Literal};
-use bicraft_data::m::transform_more::{ColumnOp, MAX_ROWS, MAX_RULES, More, OpArgs, Rule};
+use bicraft_data::m::transform_more::{ColumnOp, MAX_ROWS, MAX_RULES, More, OpArgs, Rule, Stat};
 use serde_json::Value;
 
 use crate::params::{allow, opt_bool, opt_str, str_param};
 
 /// The kinds read here.
-pub(crate) const KINDS: [&str; 21] = [
+pub(crate) const KINDS: [&str; 22] = [
     "remove_top_rows",
     "remove_bottom_rows",
     "keep_top_rows",
@@ -31,6 +31,7 @@ pub(crate) const KINDS: [&str; 21] = [
     "merge_columns",
     "conditional_column",
     "column_op",
+    "statistics",
 ];
 
 fn digits(s: &str, at: std::ops::Range<usize>) -> Option<u32> {
@@ -147,6 +148,7 @@ fn read(v: &Value, kind: &str) -> Result<More, String> {
         "add_index" => &["kind", "name", "start", "step"],
         "merge_columns" => &["kind", "columns", "delimiter", "name", "add"],
         "conditional_column" => &["kind", "name", "rules", "otherwise"],
+        "statistics" => &["kind", "op", "columns", "add", "name"],
         _ => &[
             "kind", "op", "columns", "add", "name", "text", "end", "count", "start", "number",
         ],
@@ -228,6 +230,20 @@ fn read(v: &Value, kind: &str) -> Result<More, String> {
                 name: opt_str(v, "name")?.unwrap_or("Custom").to_string(),
                 rules: out,
                 otherwise: super::query_steps::literal(v.get("otherwise"), "otherwise")?,
+            }
+        }
+        "statistics" => {
+            let op = str_param(v, "op")?;
+            More::Statistics {
+                stat: Stat::from_name(op).ok_or_else(|| {
+                    format!(
+                        "unknown `op` `{op}` (expected {})",
+                        Stat::ALL.map(Stat::name).join(", ")
+                    )
+                })?,
+                columns: names(v, "columns")?,
+                add: opt_bool(v, "add")?.unwrap_or(false),
+                name: opt_str(v, "name")?.map(str::to_string),
             }
         }
         _ => {

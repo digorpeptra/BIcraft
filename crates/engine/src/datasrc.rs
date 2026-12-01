@@ -186,6 +186,11 @@ pub(crate) fn source_options(
         // BI service, the machine's time zone in the desktop app and the CLI (crate::clock)
         clock_utc_ms: Some(now),
         clock_local_offset_minutes: Some(crate::clock::offset_at_serial_ms(now)),
+        stored_text: false,
+        // the privacy firewall, with the levels and the per-file option saved with the model
+        privacy: model
+            .map(|m| crate::source_settings::privacy_of(m, table))
+            .unwrap_or_default(),
     }
 }
 

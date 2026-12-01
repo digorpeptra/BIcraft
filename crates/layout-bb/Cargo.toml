@@ -1,9 +1,15 @@
 [package]
 name = "bicraft-layout"
-description = "L3: legacy report layout (report.json / Report/Layout) <-> report (from public sources and black-box tests)"
+description = "Reader and writer of the legacy Power BI report layout (report.json, Report/Layout); part of BIcraft"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
+keywords = ["power-bi", "pbix", "report", "layout"]
+categories = ["parser-implementations"]
 
 [dependencies]
 bicraft-report.workspace = true

@@ -78,6 +78,7 @@ pub mod pq_deps;
 pub mod pq_editor;
 pub mod pq_tabs;
 pub mod prefs;
+pub mod privacy_options;
 pub mod props_pane;
 pub mod quick_dialog;
 pub mod recovery;

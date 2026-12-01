@@ -464,6 +464,10 @@ pub struct App {
     /// Keyboard navigation: the sections Ctrl+F6 cycles, the dialogs' focus, the focus ring
     /// ([`crate::keyboard`]).
     pub keyboard: crate::keyboard::KeyboardUi,
+    /// The theme and report contrast the system's high contrast replaced while the app runs
+    /// ([`App::system_contrast_changed`]): restored when it goes off, and what the preferences
+    /// keep meanwhile.
+    pub(crate) before_system_contrast: Option<(Brightness, bool)>,
 }
 
 impl App {
@@ -540,6 +544,7 @@ impl App {
             focus_view: crate::focus::FocusCache::default(),
             mobile: crate::mobile::MobileUi::default(),
             keyboard: crate::keyboard::KeyboardUi::default(),
+            before_system_contrast: None,
         }
     }
 
@@ -939,7 +944,21 @@ impl App {
                 // one counter for every document: the page cache never mixes two files
                 self.seq = self.seq.saturating_add(1);
                 l.seq = self.seq;
+                let first = self.loaded.is_none() && l.snap.get("model").is_some_and(Value::is_object);
                 self.loaded = Some(l);
+                // a cross-report drillthrough waiting for this report
+                crate::drill::cross_ready(self);
+                // a .pbids file opened: Get data shows its source (Desktop's Navigator)
+                if first
+                    && let Some(Origin::Local { path, .. }) = self.origin.as_ref()
+                    && path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("pbids"))
+                {
+                    let p = path.display().to_string();
+                    crate::get_data::open_pbids(self, &p);
+                }
             }
             Update::Error(e) => self.error = Some(e),
             Update::Connected { access } => {
@@ -950,6 +969,7 @@ impl App {
                 self.answers = self.answers.saturating_add(1);
                 if let Ok(v) = &r {
                     crate::rich::interacted(self, v);
+                    crate::drill::interacted(self, v);
                 }
                 if let Err(e) = r {
                     // the viewer's refused-action message: `✕ reason`
@@ -1078,8 +1098,16 @@ impl App {
     }
 
     pub(crate) fn save_prefs(&mut self) {
+        let mut kept = self.prefs.to_json();
+        // the system's high contrast, followed while the app runs, is not the user's theme
+        if let Some((theme, report)) = self.before_system_contrast
+            && let Some(o) = kept.as_object_mut()
+        {
+            o.insert("theme".into(), Value::from(theme.name()));
+            o.insert("report_contrast".into(), Value::from(report));
+        }
         if let Some(store) = &self.shell.prefs
-            && let Err(e) = store.save(&self.prefs.to_json())
+            && let Err(e) = store.save(&kept)
         {
             self.status = e;
         }
@@ -1295,8 +1323,30 @@ impl App {
         crate::keyboard::finish(self, ui.ctx());
     }
 
+    /// The system's high contrast turned on or off while the app runs ([`Shell::system_contrast`]):
+    /// on, the window goes to the high-contrast theme with the report pages in high contrast, as
+    /// at start; off, it goes back to the theme and pages it had, unless a theme was chosen
+    /// meanwhile. The preferences keep the theme the user had.
+    pub fn system_contrast_changed(&mut self, on: bool) {
+        if on {
+            if self.prefs.theme != Brightness::HighContrast {
+                self.before_system_contrast = Some((self.prefs.theme, self.prefs.report_contrast));
+                self.prefs.theme = Brightness::HighContrast;
+                self.prefs.report_contrast = true;
+            }
+        } else if let Some((theme, report)) = self.before_system_contrast.take()
+            && self.prefs.theme == Brightness::HighContrast
+        {
+            self.prefs.theme = theme;
+            self.prefs.report_contrast = report;
+        }
+    }
+
     /// The window's chrome, its view and its dialogs.
     fn window_ui(&mut self, ui: &mut egui::Ui) {
+        if let Some(on) = self.shell.system_contrast.as_mut().and_then(|next| next()) {
+            self.system_contrast_changed(on);
+        }
         if self.applied != Some(self.prefs.theme) {
             theme::apply(ui.ctx(), &Tokens::of(self.prefs.theme));
             self.applied = Some(self.prefs.theme);
@@ -1659,6 +1709,8 @@ impl App {
     /// contrast with the high-contrast theme, as Desktop draws reports when the system is in
     /// high contrast (View › High-contrast colours changes it afterwards).
     pub fn set_theme(&mut self, b: Brightness) {
+        // a theme chosen: the system's high contrast no longer decides it
+        self.before_system_contrast = None;
         if self.prefs.theme != b {
             self.prefs.theme = b;
             self.prefs.report_contrast = b == Brightness::HighContrast;
@@ -2305,8 +2357,25 @@ impl App {
                             .color(t.text_dim),
                         );
                     }
+                    // Power BI Desktop 2.160 repeats the paused banner in its status bar
+                    if crate::optimize_ui::paused(self) {
+                        ui.label(
+                            RichText::new(l.t(
+                                "Visual queries are paused",
+                                "Les requêtes des visuels sont en pause",
+                            ))
+                            .font(theme::font(12.0))
+                            .color(t.text_dim),
+                        );
+                    }
                     if let Some(s) = crate::canvas::status(self) {
                         ui.label(RichText::new(s).font(theme::font(12.0)).color(t.text));
+                    }
+                    // values read from DirectQuery sources live, not from stored data
+                    if self.tab == Tab::Report
+                        && let Some(s) = crate::storage_ui::live_note(self)
+                    {
+                        ui.label(RichText::new(s).font(theme::font(12.0)).color(t.text_dim));
                     }
                     if self.tab == Tab::Data
                         && let Some(s) = crate::data_view::status(self)
@@ -3318,8 +3387,20 @@ impl App {
             };
             crate::keyboard::pane(self, ui, pane, r);
         }
-        // a gesture's or a property's command, with all its values: sent as it is
-        if let Some((id, p)) = self.model_view.run.take()
+        let run = self.model_view.run.take();
+        self.explorer_run(run);
+        // a failed move: the card goes back
+        if self.error.is_some() {
+            self.model_view.drop_moved();
+        }
+        let (form, picked) = (self.model_view.form.take(), self.model_view.picked.take());
+        self.explorer_form(form, picked);
+    }
+
+    /// A Model explorer gesture's or a property's command, with all its values: sent as it is
+    /// (the Model view, and the DAX query view's Model tab).
+    pub(crate) fn explorer_run(&mut self, run: Option<(&'static str, Value)>) {
+        if let Some((id, p)) = run
             && let Some(c) = crate::registry::find(id)
         {
             match crate::ribbon::state(self, id) {
@@ -3336,11 +3417,16 @@ impl App {
                 }
             }
         }
-        // a failed move: the card goes back
-        if self.error.is_some() {
-            self.model_view.drop_moved();
-        }
-        if let Some((id, p)) = self.model_view.form.take() {
+    }
+
+    /// A Model explorer command's form, or a model object's menu item: its command, with the
+    /// object as parameters (the Model view, and the DAX query view's Model tab).
+    pub(crate) fn explorer_form(
+        &mut self,
+        form: Option<(&'static str, Value)>,
+        picked: Option<(&'static str, Value)>,
+    ) {
+        if let Some((id, p)) = form {
             // a double click on a relationship line opens the Edit relationship window
             if id == "relationship.set" {
                 crate::relationships_dialog::edit(self, &p);
@@ -3348,8 +3434,7 @@ impl App {
                 crate::form::open(self, id, p);
             }
         }
-        // a model object's menu item: its command, with the object as parameters
-        if let Some((id, picked)) = self.model_view.picked.take()
+        if let Some((id, picked)) = picked
             && let Some(c) = crate::registry::find(id)
         {
             let mut p = crate::ribbon::prefill(self, c, None);

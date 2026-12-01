@@ -2161,3 +2161,188 @@ fn action_buttons_draw_their_state_fill_image_and_custom_icon() {
     assert!(!(100..200).any(|x| px(None, x as f32, 120.0) == (0, 0, 230)));
     assert_eq!(px(None, 305.0, 105.0), (0, 0, 230), "the disabled state's image");
 }
+
+/// The select actions a visual's hits send, in drawing order.
+fn selects(img: &PageImage, visual: &str) -> Vec<(hits::Hit, Value)> {
+    img.hits
+        .iter()
+        .filter(|h| h.visual == visual)
+        .filter_map(|h| {
+            let a = h.action_for(false)?;
+            (a["action"] == "select" && a["point"].is_array()).then(|| (h.clone(), a))
+        })
+        .collect()
+}
+
+/// The summed RGB of the pixel at the centre of a hit (lower: more ink).
+fn lum_at(img: &PageImage, h: &hits::Hit) -> u32 {
+    let (x, y, w, hh) = h.shape.bounds();
+    let (x, y) = ((x + w / 2.0).round() as u32, (y + hh / 2.0).round() as u32);
+    let i = ((y * img.width + x) * 4) as usize;
+    img.rgba[i..i + 3].iter().map(|c| u32::from(*c)).sum()
+}
+
+#[test]
+fn small_multiple_panels_select_and_highlight_their_own_points() {
+    // G29: Region by Year panels; a panel's column is the point (Region, Year), the panel's
+    // value added to the data columns the panel drops
+    let d = data(
+        json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
+               {"name": "Year", "role": "SmallMultiples", "kind": "column", "data_type": "int64"},
+               {"name": "Total", "role": "Y", "kind": "measure"}]),
+        json!([
+            ["North", 2024, 100.0],
+            ["South", 2024, 80.0],
+            ["North", 2025, 90.0],
+            ["South", 2025, 70.0]
+        ]),
+    );
+    let mut src = vis("sm", "clusteredColumnChart", 10.0, 600.0, d.clone());
+    src["format"] = json!({"small_multiples": {"column": 1}});
+    let img = render_hits(&snap(json!([src.clone()])));
+    let points: Vec<Value> = selects(&img, "sm")
+        .into_iter()
+        .map(|(_, a)| a["point"].clone())
+        .collect();
+    assert_eq!(points.len(), 4, "{points:?}");
+    for want in [
+        json!([{"c": 0, "v": "North"}, {"c": 1, "v": 2024}]),
+        json!([{"c": 0, "v": "South"}, {"c": 1, "v": 2025}]),
+    ] {
+        assert!(points.contains(&want), "{want} not in {points:?}");
+    }
+    // the selected (North, 2024) column stays opaque, North of 2025 fades
+    src["interaction"] =
+        json!({"selected": {"points": [[{"c": 0, "v": "North"}, {"c": 1, "v": 2024}]], "rows": [0]}});
+    let img = render_hits(&snap(json!([src])));
+    let marks = selects(&img, "sm");
+    let at = |region: &str, year: i64| {
+        marks
+            .iter()
+            .find(|(_, a)| a["point"] == json!([{"c": 0, "v": region}, {"c": 1, "v": year}]))
+            .map(|(h, _)| lum_at(&img, h))
+            .unwrap()
+    };
+    assert!(at("North", 2024) < at("North", 2025));
+    // highlighted by another visual: each panel draws its own rows' highlighted part
+    let mut target = vis("hl", "clusteredColumnChart", 10.0, 600.0, d);
+    target["format"] = json!({"small_multiples": {"column": 1}});
+    target["interaction"] = json!({"filtered_by": "x", "mode": "highlight"});
+    target["data"]["highlights"] = json!([
+        [null, null, 100.0],
+        [null, null, null],
+        [null, null, null],
+        [null, null, 70.0]
+    ]);
+    let img = render_hits(&snap(json!([target])));
+    let marks = selects(&img, "hl");
+    let lum = |region: &str, year: i64| {
+        marks
+            .iter()
+            .find(|(_, a)| a["point"] == json!([{"c": 0, "v": region}, {"c": 1, "v": year}]))
+            .map(|(h, _)| lum_at(&img, h))
+            .unwrap()
+    };
+    // a fully highlighted column is drawn opaque, one with nothing highlighted only faded
+    assert!(lum("North", 2024) < lum("North", 2025));
+    assert!(lum("South", 2025) < lum("South", 2024));
+}
+
+#[test]
+fn scatter_waterfall_and_matrix_points_select_and_fade() {
+    // G29: a scatter's point is its row's details (not X and Y), a waterfall's step its category
+    // (the total is no point), a matrix value cell its row and column members
+    let scatter = data(
+        json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
+               {"name": "A", "role": "X", "kind": "measure"}, {"name": "B", "role": "Y", "kind": "measure"}]),
+        json!([["a", 1, 2], ["b", 3, 5], ["c", 4, 1]]),
+    );
+    let matrix = data(
+        json!([{"name": "Region", "role": "Rows", "kind": "column", "data_type": "string"},
+               {"name": "Year", "role": "Columns", "kind": "column", "data_type": "int64"},
+               {"name": "Total", "role": "Values", "kind": "measure"}]),
+        json!([
+            ["North", 2024, 10.0],
+            ["North", 2025, 20.0],
+            ["South", 2024, 30.0],
+            ["South", 2025, 40.0]
+        ]),
+    );
+    let page = |sel: bool| {
+        let mut sc = vis("sc", "scatterChart", 10.0, 200.0, scatter.clone());
+        let mut wf = vis("wf", "waterfallChart", 220.0, 200.0, cat_val());
+        let mut mx = vis("mx", "pivotTable", 430.0, 200.0, matrix.clone());
+        if sel {
+            sc["interaction"] = json!({"selected": {"points": [[{"c": 0, "v": "b"}]]}});
+            wf["interaction"] = json!({"selected": {"points": [[{"c": 0, "v": "North"}]]}});
+            mx["interaction"] =
+                json!({"selected": {"points": [[{"c": 0, "v": "South"}, {"c": 1, "v": 2025}]]}});
+        }
+        snap(json!([sc, wf, mx]))
+    };
+    let img = render_hits(&page(false));
+    let sc: Vec<Value> = selects(&img, "sc")
+        .into_iter()
+        .map(|(_, a)| a["point"].clone())
+        .collect();
+    assert_eq!(
+        sc,
+        vec![
+            json!([{"c": 0, "v": "a"}]),
+            json!([{"c": 0, "v": "b"}]),
+            json!([{"c": 0, "v": "c"}])
+        ]
+    );
+    let wf: Vec<Value> = selects(&img, "wf")
+        .into_iter()
+        .map(|(_, a)| a["point"].clone())
+        .collect();
+    assert_eq!(wf.len(), 4, "one point per category, none for the total: {wf:?}");
+    assert!(wf.contains(&json!([{"c": 0, "v": "West"}])));
+    let mx: Vec<Value> = selects(&img, "mx")
+        .into_iter()
+        .map(|(_, a)| a["point"].clone())
+        .collect();
+    for want in [
+        json!([{"c": 0, "v": "North"}, {"c": 1, "v": 2024}]),
+        json!([{"c": 0, "v": "South"}, {"c": 1, "v": 2025}]),
+        // the grand total column: the row's member alone
+        json!([{"c": 0, "v": "North"}]),
+    ] {
+        assert!(mx.contains(&want), "{want} not in {mx:?}");
+    }
+    // selected: the chosen point keeps its ink, the others fade
+    let img = render_hits(&page(true));
+    let lum = |visual: &str, point: Value| {
+        selects(&img, visual)
+            .into_iter()
+            .find(|(_, a)| a["point"] == point)
+            .map(|(h, _)| lum_at(&img, &h))
+            .unwrap()
+    };
+    assert!(lum("wf", json!([{"c": 0, "v": "North"}])) < lum("wf", json!([{"c": 0, "v": "South"}])));
+    assert!(lum("sc", json!([{"c": 0, "v": "b"}])) < lum("sc", json!([{"c": 0, "v": "a"}])));
+    // a matrix cell left out of the selection goes under the white veil, the selected one not
+    let plain = render_hits(&page(false));
+    let cell = |img: &PageImage, point: Value| {
+        let (h, _) = selects(img, "mx")
+            .into_iter()
+            .find(|(_, a)| a["point"] == point)
+            .unwrap();
+        let (x, y, w, hh) = h.shape.bounds();
+        let mut sum = 0u64;
+        for py in y.ceil() as u32..(y + hh).floor() as u32 {
+            for px in x.ceil() as u32..(x + w).floor() as u32 {
+                let i = ((py * img.width + px) * 4) as usize;
+                sum += img.rgba[i..i + 3].iter().map(|c| u64::from(*c)).sum::<u64>();
+            }
+        }
+        sum
+    };
+    let (out, kept) = (
+        json!([{"c": 0, "v": "North"}, {"c": 1, "v": 2024}]),
+        json!([{"c": 0, "v": "South"}, {"c": 1, "v": 2025}]),
+    );
+    assert!(cell(&img, out.clone()) > cell(&plain, out));
+    assert_eq!(cell(&img, kept.clone()), cell(&plain, kept));
+}

@@ -1,10 +1,16 @@
 [package]
 name = "bicraft-xpress9"
-description = "L0: XPress9 codec (pure-Rust port of Microsoft's MIT-licensed XPress9) and the PBIX DataModel framing"
+description = "Pure-Rust port of the XPress9 codec and the PBIX DataModel framing; part of BIcraft"
 version.workspace = true
 edition.workspace = true
 # The Microsoft-derived codec is MIT only (see THIRD_PARTY_NOTICES.md and docs/interoperability.md).
 license = "MIT"
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
+keywords = ["xpress9", "compression", "pbix", "power-bi"]
+categories = ["compression"]
 
 [dependencies]
 thiserror.workspace = true

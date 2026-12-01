@@ -5,7 +5,7 @@
 // The TypeScript twin of crates/render/src/chart_pack/calendar.rs.
 "use strict";
 
-import { MS_PER_DAY, Out, PAD, Prim, cellNum, civilFromDays, daysFromCivil, est, fmtAuto, highlighted, hlNum, langOf, lerpColor, lookOfInput, optBool, optColor, optionsOf, parseIso, r2, rowsOf, text } from "./kit";
+import { MS_PER_DAY, Out, PAD, Prim, cellNum, civilFromDays, daysFromCivil, est, fmtAuto, highlighted, hlNum, langOf, lerpColor, lookOfInput, optBool, optColor, optNum, optionsOf, parseIso, r2, rowsOf, text } from "./kit";
 import { Look, color, dim, minimal, mix, part, pushCard, textW, tile } from "./runtime/style";
 
 export const MAX_ROWS = 4000;
@@ -21,6 +21,38 @@ const WEEKDAYS: { [lang: string]: string[] } = { en: ["Mon", "Wed", "Fri"], fr: 
 /** Monday 0 … Sunday 6 of a day number (1970-01-01 was a Thursday). */
 export function weekday(z: number): number {
     return (((z + 3) % 7) + 7) % 7;
+}
+
+/**
+ * The first day of year `y` whose first month is `fm` (1: the calendar year; else the fiscal year
+ * named after the calendar year it ends in, `fm` of the year before to `fm − 1` of `y`).
+ */
+export function yearStart(y: number, fm: number): number {
+    return fm > 1 ? daysFromCivil(y - 1, fm, 1) : daysFromCivil(y, 1, 1);
+}
+
+/** The year (as yearStart names it) day `z` falls in. */
+export function yearOf(z: number, fm: number): number {
+    const c = civilFromDays(z);
+    return fm > 1 && c[1] >= fm ? c[0] + 1 : c[0];
+}
+
+/** The year's twelve months in order: their first and last days and their index (0: January). */
+function monthsOf(y: number, fm: number): number[][] {
+    const out: number[][] = [];
+    for (let i = 0; i < 12; i++) {
+        const mm = fm + i;
+        const cy = fm > 1 ? (mm > 12 ? y : y - 1) : y;
+        const mo = mm > 12 ? mm - 12 : mm;
+        const m1 = mo === 12 ? daysFromCivil(cy, 12, 31) : daysFromCivil(cy, mo + 1, 1) - 1;
+        out.push([daysFromCivil(cy, mo, 1), m1, mo - 1]);
+    }
+    return out;
+}
+
+/** A year's heading: the year, or `FY2026` (`Ex. 2026`) for a fiscal year. */
+function yearLabel(y: number, fm: number, lang: string): string {
+    return fm > 1 ? (lang === "fr" ? `Ex. ${y}` : `FY${y}`) : String(y);
 }
 
 function dayOf(v: any): number | null {
@@ -42,6 +74,8 @@ interface Grid {
     lastYear: number;
     weeks: number;
     sundayFirst: boolean;
+    /** The first month of the year (1: calendar years). */
+    fiscal: number;
     showLegend: boolean;
     vmin: number;
     vmax: number;
@@ -91,7 +125,7 @@ function modern(out: Out, lk: Look, g: Grid, days: Map<number, number[]>, row: (
     const years = g.lastYear - g.firstYear + 1;
     const tick = lk.tick;
     const wds = WEEKDAYS[lang];
-    let gutter = est(String(g.lastYear), lk.name) + 10;
+    let gutter = est(yearLabel(g.lastYear, g.fiscal, lang), lk.name) + 10;
     for (const s of wds) {
         gutter = Math.max(gutter, est(s, tick - 1) + 10);
     }
@@ -122,11 +156,11 @@ function modern(out: Out, lk: Look, g: Grid, days: Map<number, number[]>, row: (
         const ty = top + hdr;
         const [z0, z1] = span(y);
         const start = z0 - row(z0);
-        p.push(textW(x0 - 8, top + hdr / 2, String(y), lk.name, lk.label, "end", 0, 600));
-        for (let mo = 1; mo <= 12; mo++) {
-            const label = months[mo - 1];
-            const m0 = daysFromCivil(y, mo, 1);
-            const m1 = mo === 12 ? daysFromCivil(y, 12, 31) : daysFromCivil(y, mo + 1, 1) - 1;
+        p.push(textW(x0 - 8, top + hdr / 2, yearLabel(y, g.fiscal, lang), lk.name, lk.label, "end", 0, 600));
+        for (const mon of monthsOf(y, g.fiscal)) {
+            const label = months[mon[2]];
+            const m0 = mon[0];
+            const m1 = mon[1];
             if (m1 < z0 || m0 > z1) {
                 continue;
             }
@@ -194,6 +228,9 @@ export function layoutCalendar(input: any, w: number, h: number): Out {
     const showLegend = optBool(o, "showLegend", true);
     const monthsOnly = optBool(o, "monthsOnly", false);
     const sundayFirst = optBool(o, "sundayFirst", false);
+    const weeksOnly = optBool(o, "weeksOnly", false);
+    // the first month of the year (1: calendar years, else fiscal years)
+    const fiscal = Math.floor(optNum(o, "fiscalStart", 1, 12, 1));
     // the row of a day: Monday (or Sunday) 0
     const row = (z: number) => (sundayFirst ? (((z + 4) % 7) + 7) % 7 : weekday(z));
     const lang = langOf(input);
@@ -226,13 +263,13 @@ export function layoutCalendar(input: any, w: number, h: number): Out {
     if (days.size === 0) {
         return out;
     }
-    const lastYear = civilFromDays(maxDay)[0];
+    const lastYear = yearOf(maxDay, fiscal);
     let firstYear = lastYear;
     days.forEach((d, z) => {
-        firstYear = Math.min(firstYear, civilFromDays(z)[0]);
+        firstYear = Math.min(firstYear, yearOf(z, fiscal));
     });
     firstYear = Math.max(firstYear, lastYear - (MAX_YEARS - 1));
-    const from = daysFromCivil(firstYear, 1, 1);
+    const from = yearStart(firstYear, fiscal);
     let vmin = Infinity;
     let vmax = -Infinity;
     let minDay = maxDay;
@@ -243,18 +280,26 @@ export function layoutCalendar(input: any, w: number, h: number): Out {
             minDay = Math.min(minDay, z);
         }
     });
-    // the days drawn: whole years, or from the first month with data to the last
+    // the days drawn: whole years, or from the first week (month) with data to the last
     const a = civilFromDays(minDay);
     const b = civilFromDays(maxDay);
-    if (monthsOnly) {
-        firstYear = a[0];
+    if (weeksOnly || monthsOnly) {
+        firstYear = yearOf(minDay, fiscal);
     }
-    const firstDay = monthsOnly ? daysFromCivil(a[0], a[1], 1) : from;
-    const lastDay = monthsOnly ? (b[1] === 12 ? daysFromCivil(b[0], 12, 31) : daysFromCivil(b[0], b[1] + 1, 1) - 1) : daysFromCivil(lastYear, 12, 31);
-    const span = (y: number) => [Math.max(daysFromCivil(y, 1, 1), firstDay), Math.min(daysFromCivil(y, 12, 31), lastDay)];
+    let firstDay = from;
+    let lastDay = yearStart(lastYear + 1, fiscal) - 1;
+    if (weeksOnly) {
+        firstDay = minDay - row(minDay);
+        lastDay = maxDay - row(maxDay) + 6;
+    } else if (monthsOnly) {
+        firstDay = daysFromCivil(a[0], a[1], 1);
+        lastDay = b[1] === 12 ? daysFromCivil(b[0], 12, 31) : daysFromCivil(b[0], b[1] + 1, 1) - 1;
+    }
+    const span = (y: number) => [Math.max(yearStart(y, fiscal), firstDay), Math.min(yearStart(y + 1, fiscal) - 1, lastDay)];
     const years = lastYear - firstYear + 1;
     const legendH = showLegend ? 18 : 0;
-    const gutter = 30;
+    // a fiscal year's longer heading widens the gutter when it needs to
+    const gutter = fiscal > 1 ? Math.max(30, est(yearLabel(lastYear, fiscal, lang), 11) + 4) : 30;
     let weeks = 0;
     for (let y = firstYear; y <= lastYear; y++) {
         const [z0, z1] = span(y);
@@ -263,7 +308,7 @@ export function layoutCalendar(input: any, w: number, h: number): Out {
     }
     if (!minimal(lk)) {
         // Modern and Bold: the cells fill the visual (calendar.rs `modern`)
-        const g: Grid = { firstYear, lastYear, weeks, sundayFirst, showLegend, vmin, vmax, low, high, empty, parts };
+        const g: Grid = { firstYear, lastYear, weeks, sundayFirst, fiscal, showLegend, vmin, vmax, low, high, empty, parts };
         modern(out, lk, g, days, row, span, lang, w, h);
         return out;
     }
@@ -283,11 +328,11 @@ export function layoutCalendar(input: any, w: number, h: number): Out {
         const top = PAD + (y - firstYear) * (14 + 7 * c + 8);
         const [z0, z1] = span(y);
         const start = z0 - row(z0);
-        p.push(text(PAD, top + 6, String(y), 11, lk.label, "start"));
-        for (let m = 1; m <= 12; m++) {
-            const label = months[m - 1];
-            const m0 = daysFromCivil(y, m, 1);
-            const m1 = m === 12 ? daysFromCivil(y, 12, 31) : daysFromCivil(y, m + 1, 1) - 1;
+        p.push(text(PAD, top + 6, yearLabel(y, fiscal, lang), 11, lk.label, "start"));
+        for (const mon of monthsOf(y, fiscal)) {
+            const label = months[mon[2]];
+            const m0 = mon[0];
+            const m1 = mon[1];
             if (c * 4 >= est(label, 9) && m1 >= z0 && m0 <= z1) {
                 const col = Math.floor((Math.max(m0, z0) - start) / 7);
                 p.push(text(x0 + col * c, top + 6, label, 9, lk.text, "start"));

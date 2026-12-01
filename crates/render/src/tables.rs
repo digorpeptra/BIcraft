@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-use crate::canvas::{Base, Canvas, Part, Rgb, Text};
+use crate::canvas::{Base, Canvas, CellTag, Part, Rgb, Text};
 use crate::charts::{Bx, font};
 use crate::data::{
     CellStyle, Col, Ctx, Dataset, Fmt, LevelTotal, Rc, SparkStyle, clampf, cmp_raw, fin, is_num_col, key_of,
@@ -34,10 +34,13 @@ pub struct Cell {
     /// A sparkline drawn in the cell: its points' values, their places on the column's X range
     /// (0–1, when it has one) and look.
     pub spark: Option<(Vec<Option<f64>>, Option<Vec<f32>>, SparkStyle)>,
+    /// A sparkline's tooltip per point: its X and its value, as text.
+    pub spark_tips: Vec<(String, String)>,
 }
 
-/// The cell of value `x` in sparkline column `st`: the small chart, no text.
-fn spark_cell(x: &Value, st: &SparkStyle) -> Cell {
+/// The cell of value `x` in sparkline column `st`: the small chart, no text; each point's X and
+/// value written out for its tooltip.
+fn spark_cell(x: &Value, st: &SparkStyle, ctx: &Ctx<'_>) -> Cell {
     let at = st.domain.and_then(|(lo, hi)| {
         x.get("sparkline")
             .and_then(Value::as_array)?
@@ -53,9 +56,91 @@ fn spark_cell(x: &Value, st: &SparkStyle) -> Cell {
             })
             .collect::<Option<Vec<f32>>>()
     });
+    let spark_tips = x
+        .get("sparkline")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(100)
+        .map(|p| {
+            let text = |v: Option<&Value>| fmt_cell(v.unwrap_or(&Value::Null), None, &ctx.loc, false);
+            (text(p.get(0)), text(p.get(1)))
+        })
+        .collect();
     Cell {
         spark: spark_points(x).map(|p| (p, at, st.clone())),
+        spark_tips,
         ..Cell::default()
+    }
+}
+
+/// The X of point `i` of `n` in a sparkline box at `x`, `w` wide: the middle of its column, its
+/// place `xs` on the column's X range (a line over dates or numbers), else evenly spread.
+fn spark_px(x: f32, w: f32, n: usize, i: usize, xs: Option<&[f32]>, column: bool) -> f32 {
+    let n = n.max(1);
+    if column {
+        x + (i as f32 + 0.5) * w / n as f32
+    } else if let Some(t) = xs.and_then(|a| a.get(i)) {
+        x + t.clamp(0.0, 1.0) * w
+    } else if n == 1 {
+        x + w / 2.0
+    } else {
+        x + i as f32 * w / (n - 1) as f32
+    }
+}
+
+/// The box a sparkline is drawn in, in a cell at (`x`, `y`) of `w` × `h` with padding `pad`.
+fn spark_box(x: f32, y: f32, w: f32, h: f32, pad: f32) -> (f32, f32, f32, f32) {
+    let inset = (h * 0.18).max(2.0);
+    (
+        x + pad,
+        y + inset,
+        (w - pad * 2.0).max(0.0),
+        (h - inset * 2.0).max(0.0),
+    )
+}
+
+/// The tooltips of a sparkline cell's points (`c.spark_tips`) as hits over the cell at (`x`,
+/// `y`), `w` × `h`: one strip of the cell's height per point, from halfway to the point before
+/// to halfway to the next; a click on one does what `action` does (the row's selection).
+#[allow(clippy::too_many_arguments)]
+fn spark_hits(
+    cv: &mut Canvas,
+    ctx: &Ctx<'_>,
+    c: &Cell,
+    (x, y, w, h): (f32, f32, f32, f32),
+    pad: f32,
+    action: &crate::hits::HitAction,
+) {
+    let Some((ys, xs, st)) = &c.spark else { return };
+    if c.spark_tips.is_empty() || !ctx.ix.on() {
+        return;
+    }
+    let (bx, _, bw, _) = spark_box(x, y, w, h, pad);
+    let n = ys.len();
+    let at = |i: usize| spark_px(bx, bw, n, i, xs.as_deref(), st.column);
+    for (i, (xt, yt)) in c.spark_tips.iter().enumerate().take(n) {
+        if !ys.get(i).is_some_and(|v| v.is_some_and(f64::is_finite)) {
+            continue;
+        }
+        let here = at(i);
+        let left = if i == 0 { x } else { (at(i - 1) + here) / 2.0 };
+        let right = if i + 1 >= n {
+            x + w
+        } else {
+            (at(i + 1) + here) / 2.0
+        };
+        if right <= left {
+            continue;
+        }
+        let shape = crate::hits::HitShape::Rect {
+            x: left,
+            y,
+            w: right - left,
+            h,
+        };
+        let tip = vec![(st.x_name.clone(), xt.clone()), (st.y_name.clone(), yt.clone())];
+        cv.hit(ctx.ix.hit(shape, action.clone(), tip));
     }
 }
 
@@ -92,17 +177,7 @@ pub fn draw_spark(
         let t = if hi > lo { ((v - lo) / span) as f32 } else { 0.5 };
         y + h - t.clamp(0.0, 1.0) * h
     };
-    let px = |i: usize| -> f32 {
-        if st.column {
-            x + (i as f32 + 0.5) * w / n as f32
-        } else if let Some(t) = xs.and_then(|a| a.get(i)) {
-            x + t.clamp(0.0, 1.0) * w
-        } else if n == 1 {
-            x + w / 2.0
-        } else {
-            x + i as f32 * w / (n - 1) as f32
-        }
-    };
+    let px = |i: usize| spark_px(x, w, n, i, xs, st.column);
     if st.column {
         let bw = (w / n as f32 * 0.7).max(1.0);
         let zero = py(0.0);
@@ -365,10 +440,19 @@ pub struct Layout {
     /// A table's rows as data points (the viewer's `rowHit`): each row's grouping columns and
     /// its tooltip; empty: rows are not clickable.
     pub row_hits: Vec<(crate::hits::Point, Vec<(String, String)>)>,
+    /// Per grid column, the data column of the measure (or aggregated column) its cells show:
+    /// a click on such a cell selects the row and names that value, which See records follows.
+    pub value_cols: Vec<Option<usize>>,
     /// A matrix's row headers, per body row: the member path and its +/- state (`None` inside:
     /// no button); `None`: a total row. Each becomes a menu hit (and a button hit).
     pub row_menu: Vec<Option<(Vec<Value>, Option<bool>)>>,
+    /// A matrix's value cells as data points, per body row: each cell's grid column, its point
+    /// (the row members' and the column members' values) and its tooltip.
+    pub cell_hits: Vec<Vec<CellHit>>,
 }
+
+/// A matrix value cell as a data point: (grid column, point, tooltip rows).
+pub type CellHit = (usize, crate::hits::Point, Vec<(String, String)>);
 
 impl Layout {
     /// Reads `format.table`; `col_of` maps a data column to its grid column.
@@ -415,7 +499,9 @@ impl Layout {
             sort,
             rows: None,
             row_hits: Vec::new(),
+            value_cols: Vec::new(),
             row_menu: Vec::new(),
+            cell_hits: Vec::new(),
         }
     }
 }
@@ -610,13 +696,7 @@ pub fn grid_table(
             cv.rect((x + w * at).floor(), y, 1.0, h, ac, 1.0);
         }
         if let Some((ys, at, st)) = &c.spark {
-            let inset = (h * 0.18).max(2.0);
-            let b = (
-                x + pad,
-                y + inset,
-                (w - pad * 2.0).max(0.0),
-                (h - inset * 2.0).max(0.0),
-            );
+            let b = spark_box(x, y, w, h, pad);
             draw_spark(cv, b, ys, at.as_deref(), st, ctx.color(0));
             return;
         }
@@ -688,35 +768,95 @@ pub fn grid_table(
         let rule = ctx.accent;
         let mut y = 0.0f32;
         // a table visual is a table of the PDF's structure: a header row, then the rows and the
-        // total row shown (a matrix's spanning headers are read as paragraphs)
-        let tag = !row_header && top.is_empty();
-        let tag_row = |c: &Canvas, open: bool| {
-            if tag {
-                if open {
-                    c.begin_part(Part::Row);
-                } else {
-                    c.end_part();
+        // total row shown. A matrix's cells also name their headers: its column-group headers
+        // (spanning their columns), its value headers, and its row headers, each level's naming
+        // the levels above it (the stepped layout puts them all in the first column)
+        let matrix = row_header || !top.is_empty();
+        let ncols = heads.len();
+        let head_key = top.len().saturating_mul(ncols);
+        let row_key = head_key.saturating_add(ncols);
+        // the header cells over each column: the column-group cell covering it, then its header
+        let col_keys: Vec<Vec<usize>> = (0..ncols)
+            .map(|i| {
+                let mut keys = Vec::new();
+                if matrix {
+                    for (r, top_row) in top.iter().enumerate() {
+                        let mut at = 0usize;
+                        for (_, span, _) in top_row {
+                            let span = (*span).max(1);
+                            if (at..at.saturating_add(span)).contains(&i) {
+                                keys.push(r.saturating_mul(ncols).saturating_add(at));
+                                break;
+                            }
+                            at = at.saturating_add(span);
+                        }
+                    }
+                    keys.push(head_key.saturating_add(i));
                 }
-            }
+                keys
+            })
+            .collect();
+        // a row's cells: its row header (a matrix's first cell), headed by the first column's
+        // header and the row headers above its level, then its data cells
+        let row_tags = |own: usize, above: &[usize]| -> Vec<Part> {
+            (0..ncols)
+                .map(|i| {
+                    if !matrix {
+                        return Part::Cell(CellTag::default());
+                    }
+                    let mut headers = if i == 0 {
+                        vec![head_key]
+                    } else {
+                        col_keys.get(i).cloned().unwrap_or_default()
+                    };
+                    headers.extend_from_slice(above);
+                    if i == 0 {
+                        Part::HeadCell(CellTag {
+                            row_scope: true,
+                            key: Some(own),
+                            headers,
+                            ..CellTag::default()
+                        })
+                    } else {
+                        headers.push(own);
+                        Part::Cell(CellTag {
+                            headers,
+                            ..CellTag::default()
+                        })
+                    }
+                })
+                .collect()
         };
-        let tag_cell = |c: &Canvas, part: Part| {
-            if tag {
-                c.begin_part(part);
-            }
-        };
-        let untag = |c: &Canvas| {
-            if tag {
+        // the row headers open above the row being drawn: (level, key)
+        let mut above: Vec<(usize, usize)> = Vec::new();
+        let tag_row = |c: &Canvas, open: bool| {
+            if open {
+                c.begin_part(Part::Row);
+            } else {
                 c.end_part();
             }
         };
+        let tag_cell = |c: &Canvas, part: Part| c.begin_part(part);
+        let untag = |c: &Canvas| c.end_part();
         tag_cell(g, Part::Table);
         if !classic {
             g.rect(0.0, 0.0, table_w, tops + head_h, ctx.band, 1.0);
         }
-        for top_row in top {
+        for (r, top_row) in top.iter().enumerate() {
             let mut i = 0usize;
+            tag_row(g, true);
             for (t, span, bold) in top_row {
                 let span = (*span).max(1);
+                // the first cell names the column field: it heads its row of column groups
+                tag_cell(
+                    g,
+                    Part::HeadCell(CellTag {
+                        row_scope: i == 0,
+                        col_span: span,
+                        key: Some(r.saturating_mul(ncols).saturating_add(i)),
+                        headers: Vec::new(),
+                    }),
+                );
                 let x = col_x.get(i).copied().unwrap_or(0.0);
                 let w: f32 = col_w.iter().skip(i).take(span).sum();
                 let fnt = f_head.clone().weight(if *bold { 700 } else { head_weight });
@@ -729,8 +869,10 @@ pub fn grid_table(
                         y + row_h / 2.0,
                     );
                 }
+                untag(g);
                 i += span;
             }
+            tag_row(g, false);
             y += row_h;
         }
         let text_h = head_h - if arrow_room { SORT_ROOM } else { 0.0 };
@@ -738,7 +880,13 @@ pub fn grid_table(
         for (i, h) in heads.iter().enumerate() {
             // headers are left aligned (Desktop 2.158, classic and themed)
             let hw = if h.bold { 700 } else { head_weight };
-            tag_cell(g, Part::HeadCell);
+            tag_cell(
+                g,
+                Part::HeadCell(CellTag {
+                    key: matrix.then_some(head_key.saturating_add(i)),
+                    ..CellTag::default()
+                }),
+            );
             draw_cell(g, &Cell::text(h.t.clone()), i, y, text_h, &f_head, hw, fg, false);
             // the sort arrow under the header text (Desktop 2.158)
             if sorted && let Some((_, desc)) = lay.sort.iter().find(|(c, _)| *c == i) {
@@ -774,9 +922,17 @@ pub fn grid_table(
             if k % 2 == 1 {
                 target.rect(0.0, ry, table_w, row_h, ctx.band, 1.0);
             }
+            let level = r.first().map_or(0, |c| c.ind);
+            while above.last().is_some_and(|(l, _)| *l >= level) {
+                above.pop();
+            }
+            let own = row_key.saturating_add(k);
+            let parents: Vec<usize> = above.iter().map(|(_, key)| *key).collect();
+            let mut tags = row_tags(own, &parents).into_iter();
+            above.push((level, own));
             tag_row(target, true);
             for (i, h) in heads.iter().enumerate() {
-                tag_cell(target, Part::Cell);
+                tag_cell(target, tags.next().unwrap_or(Part::Cell(CellTag::default())));
                 if let Some(c) = r.get(i) {
                     draw_cell(target, c, i, ry, row_h, &f_norm, 400, fg, h.num);
                 }
@@ -792,6 +948,55 @@ pub fn grid_table(
                     x: 0.0,
                     y: ry,
                     w: table_w,
+                    h: row_h,
+                };
+                target.hit(ctx.ix.hit(shape, ctx.ix.select(pt), tip.clone()));
+                // a value cell: the row, and the value clicked (over the row's hit)
+                for (i, m) in lay.value_cols.iter().enumerate() {
+                    let (Some(m), Some(x), Some(w)) = (m, col_x.get(i), col_w.get(i)) else {
+                        continue;
+                    };
+                    if *x <= view_w && *w > 0.0 {
+                        let shape = crate::hits::HitShape::Rect {
+                            x: *x,
+                            y: ry,
+                            w: *w,
+                            h: row_h,
+                        };
+                        target.hit(ctx.ix.hit(shape, ctx.ix.select_value(pt, Some(*m)), tip.clone()));
+                    }
+                }
+            }
+            // a sparkline's points: each one's X and value, over the row's own hit
+            let action = lay
+                .row_hits
+                .get(k)
+                .map_or(crate::hits::HitAction::None, |(pt, _)| ctx.ix.select(pt));
+            for (i, c) in r.iter().enumerate() {
+                let (x, w) = (
+                    col_x.get(i).copied().unwrap_or(0.0),
+                    col_w.get(i).copied().unwrap_or(0.0),
+                );
+                if x <= view_w {
+                    spark_hits(target, ctx, c, (x, ry, w, row_h), pad, &action);
+                }
+            }
+            // a matrix's value cells: each one a point (a cell the selection leaves out fades
+            // under the white veil, as a table row does)
+            for (i, pt, tip) in lay.cell_hits.get(k).into_iter().flatten() {
+                let (Some(x), Some(w)) = (col_x.get(*i).copied(), col_w.get(*i).copied()) else {
+                    continue;
+                };
+                if x > view_w {
+                    continue;
+                }
+                if ctx.ix.selected(pt) == Some(false) {
+                    target.rect(x, ry, w, row_h, Rgb::WHITE, 1.0 - crate::hits::DIM);
+                }
+                let shape = crate::hits::HitShape::Rect {
+                    x,
+                    y: ry,
+                    w,
                     h: row_h,
                 };
                 target.hit(ctx.ix.hit(shape, ctx.ix.select(pt), tip.clone()));
@@ -842,11 +1047,19 @@ pub fn grid_table(
             if classic {
                 g.rect(0.0, y, table_w, 1.0, rule, 1.0);
             }
+            let mut tags = row_tags(row_key.saturating_add(rows.len()), &[]).into_iter();
             tag_row(g, true);
             for (i, h) in heads.iter().enumerate() {
-                tag_cell(g, Part::Cell);
+                tag_cell(g, tags.next().unwrap_or(Part::Cell(CellTag::default())));
                 if let Some(c) = total.get(i) {
                     draw_cell(g, c, i, y, row_h, &f_norm, 700, fg, h.num);
+                    let (x, w) = (
+                        col_x.get(i).copied().unwrap_or(0.0),
+                        col_w.get(i).copied().unwrap_or(0.0),
+                    );
+                    if x <= view_w {
+                        spark_hits(g, ctx, c, (x, y, w, row_h), pad, &crate::hits::HitAction::None);
+                    }
                 }
                 untag(g);
             }
@@ -951,7 +1164,7 @@ pub fn table_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) 
                 .enumerate()
                 .map(|(i, c)| {
                     if let Some(st) = &c.spark {
-                        return spark_cell(r.get(i).unwrap_or(&Value::Null), st);
+                        return spark_cell(r.get(i).unwrap_or(&Value::Null), st, ctx);
                     }
                     let t = fmt_cell(r.get(i).unwrap_or(&Value::Null), Some(&c.cf()), &ctx.loc, false);
                     Cell::styled(t, ds.styles.get(&(k, i)), f.col_styles.get(&i))
@@ -975,7 +1188,7 @@ pub fn table_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) 
                 .enumerate()
                 .map(|(i, c)| match (t.get(i).filter(|x| !x.is_null()), &c.spark) {
                     // the total row's sparkline (Desktop draws one there)
-                    (Some(x), Some(st)) => spark_cell(x, st),
+                    (Some(x), Some(st)) => spark_cell(x, st, ctx),
                     (Some(x), None) => Cell::text(fmt_cell(x, Some(&c.cf()), &ctx.loc, false)),
                     (None, _) if i == 0 => Cell::text(ctx.t("total", "Total")),
                     (None, _) => Cell::text(String::new()),
@@ -1027,6 +1240,11 @@ pub fn table_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) 
                     .collect();
                 (pt, tip)
             })
+            .collect();
+        lay.value_cols = cols
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.kind == "measure" || c.kind == "aggregation").then_some(i))
             .collect();
     }
     grid_table(cv, ctx, b, &heads, &body, total.as_deref(), &[], false, &lay);
@@ -1394,7 +1612,7 @@ pub fn matrix_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
                 let hit = cube.get(r, cp.len(), &key);
                 let x = hit.and_then(|(row, _)| vi.and_then(|i| row.get(*i)));
                 if let Some(st) = vi.and_then(|i| ds.cols.get(*i)).and_then(|c| c.spark.as_ref()) {
-                    return spark_cell(x.unwrap_or(&Value::Null), st);
+                    return spark_cell(x.unwrap_or(&Value::Null), st, ctx);
                 }
                 let t = x
                     .filter(|x| !x.is_null())
@@ -1480,11 +1698,59 @@ pub fn matrix_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
             .and_then(Value::as_str)
             .is_some_and(|r| r.eq_ignore_ascii_case("Rows"))
         && f.drill.get("can_down").and_then(Value::as_bool) == Some(true);
+    // each value cell is a data point: its row members' and column members' values (a subtotal
+    // cell holds fewer of them, the grand total's none of the rows')
+    let ix_on = !ds.fake && ctx.ix.on();
+    let field_name = |i: &usize| cols.get(*i).map(|c| c.name.clone()).unwrap_or_default();
+    let hits_of = |p: &[Value], cells: &[Cell]| -> Vec<CellHit> {
+        if !ix_on {
+            return Vec::new();
+        }
+        slots
+            .iter()
+            .enumerate()
+            .filter_map(|(g, (s, j))| {
+                let cp = match slots_c.get(*s) {
+                    Some(ColSlot::Leaf(c) | ColSlot::Sub(c)) => c.as_slice(),
+                    None => &[][..],
+                };
+                let pt: crate::hits::Point = r_i
+                    .iter()
+                    .zip(p)
+                    .chain(c_i.iter().zip(cp))
+                    .map(|(c, v)| (*c, v.clone()))
+                    .collect();
+                if pt.is_empty() {
+                    return None;
+                }
+                let mut tip: Vec<(String, String)> = r_i
+                    .iter()
+                    .zip(p)
+                    .enumerate()
+                    .map(|(d, (c, v))| (field_name(c), label(d, v)))
+                    .collect();
+                tip.extend(
+                    c_i.iter()
+                        .zip(cp)
+                        .enumerate()
+                        .map(|(d, (c, v))| (field_name(c), col_text(d, v))),
+                );
+                tip.push((
+                    value_name(*j),
+                    cells.get(g).map(|c| c.t.clone()).unwrap_or_default(),
+                ));
+                Some((g + 1, pt, tip))
+            })
+            .collect()
+    };
     let mut menu: Vec<Option<(Vec<Value>, Option<bool>)>> = Vec::new();
+    let mut cell_hits: Vec<Vec<CellHit>> = Vec::new();
     let mut body: Vec<Vec<Cell>> = Vec::new();
     if r_i.is_empty() {
+        let cells = cells_of(&[], false);
+        cell_hits.push(hits_of(&[], &cells));
         let mut row = vec![Cell::text(String::new())];
-        row.extend(cells_of(&[], false));
+        row.extend(cells);
         body.push(row);
         menu.push(None);
     }
@@ -1499,7 +1765,9 @@ pub fn matrix_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
                     ind: d,
                     ..Cell::default()
                 }];
-                row.extend(cells_of(p, true));
+                let cells = cells_of(p, true);
+                cell_hits.push(hits_of(p, &cells));
+                row.extend(cells);
                 body.push(row);
                 menu.push(None);
             }
@@ -1516,8 +1784,11 @@ pub fn matrix_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
                     ..Cell::default()
                 }];
                 if matches!(kind, RowKind::Shut) || (!opt.bottom && row_sub(d)) {
-                    row.extend(cells_of(p, bold));
+                    let cells = cells_of(p, bold);
+                    cell_hits.push(hits_of(p, &cells));
+                    row.extend(cells);
                 } else {
+                    cell_hits.push(Vec::new());
                     row.extend(blank_cells());
                 }
                 body.push(row);
@@ -1536,6 +1807,7 @@ pub fn matrix_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
     let mut lay = Layout::of(f, &|c| (Some(c) == first_row).then_some(0));
     lay.widths.clear();
     lay.row_menu = menu;
+    lay.cell_hits = cell_hits;
     grid_table(cv, ctx, b, &heads, &body, total.as_deref(), &tops, true, &lay);
 }
 

@@ -351,3 +351,43 @@ fn the_system_high_contrast_is_followed_until_a_theme_is_chosen() {
     assert_eq!(h.state().prefs.theme, Brightness::Dark);
     assert!(!h.state().prefs.report_contrast);
 }
+
+/// The system's high contrast turned on while the app runs (`Shell::system_contrast`): the
+/// window and the pages follow it, the stored theme stays the user's; turned off, the window goes
+/// back to its theme. A theme chosen meanwhile stays.
+#[test]
+fn a_contrast_change_while_running_is_followed() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let stored = Rc::new(RefCell::new(json!({"theme": "dark"})));
+    let changes: Rc<RefCell<Vec<bool>>> = Rc::default();
+    let mut shell = engine_shell(Caps::DESKTOP, session);
+    shell.prefs = Some(Box::new(super::MemStore(Rc::clone(&stored))));
+    let next = Rc::clone(&changes);
+    shell.system_contrast = Some(Box::new(move || next.borrow_mut().pop()));
+    let mut h = themed_app("en-US", shell);
+    assert_eq!(h.state().prefs.theme, Brightness::Dark);
+    changes.borrow_mut().push(true);
+    steps(&mut h, 3);
+    assert_eq!(h.state().prefs.theme, Brightness::HighContrast);
+    assert!(h.state().prefs.report_contrast);
+    assert_eq!(Tokens::get(&h.ctx), Tokens::high_contrast());
+    until(&mut h, |h| {
+        h.state().shown.as_ref().is_some_and(|(k, _)| k.high_contrast)
+    });
+    // saved meanwhile: the user's theme is kept
+    h.state_mut().save_prefs();
+    assert_eq!(stored.borrow()["theme"], "dark");
+    changes.borrow_mut().push(false);
+    steps(&mut h, 3);
+    assert_eq!(h.state().prefs.theme, Brightness::Dark);
+    assert!(!h.state().prefs.report_contrast);
+    assert_eq!(Tokens::get(&h.ctx), Tokens::dark());
+    // on again, then a theme chosen: off leaves the chosen theme
+    changes.borrow_mut().push(true);
+    steps(&mut h, 3);
+    h.state_mut().set_theme(Brightness::Light);
+    changes.borrow_mut().push(false);
+    steps(&mut h, 3);
+    assert_eq!(h.state().prefs.theme, Brightness::Light);
+}

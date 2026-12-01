@@ -1,9 +1,15 @@
 [package]
 name = "bicraft-model"
-description = "L1: the in-memory semantic model shared by every format"
+description = "In-memory Power BI semantic model (tables, columns, measures, relationships, roles) shared by every BIcraft format"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
+keywords = ["power-bi", "tabular", "semantic-model"]
+categories = ["data-structures"]
 
 [dependencies]
 serde.workspace = true

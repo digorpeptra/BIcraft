@@ -21,10 +21,10 @@ use crate::model_view::Sel;
 use crate::registry::Tab as RTab;
 use crate::shell::Caps;
 
-/// Sales(Product, Amount) with [Total], and a report of one page.
+/// Sales(Product, Amount, Day) with [Total], and a report of one page.
 fn session() -> Session {
     let mut s = Session::new();
-    let sales = r#"#table({"Product", "Amount"}, {{"Bike", 100}, {"Car", 1000}, {"Ball", 5}, {"Kite", 42}})"#;
+    let sales = r#"#table({"Product", "Amount", "Day"}, {{"Bike", 100, #date(2025, 1, 5)}, {"Car", 1000, #date(2025, 4, 1)}, {"Ball", 5, #date(2025, 8, 9)}, {"Kite", 42, #date(2026, 2, 1)}})"#;
     for (id, p) in [
         ("model.new", json!({"name": "Shop"})),
         (
@@ -38,6 +38,10 @@ fn session() -> Session {
         (
             "column.add",
             json!({"table": "Sales", "name": "Amount", "data_type": "double"}),
+        ),
+        (
+            "column.add",
+            json!({"table": "Sales", "name": "Day", "data_type": "dateTime"}),
         ),
         (
             "measure.add",
@@ -209,6 +213,39 @@ fn column_tools_and_the_model_views_table_tab_make_bins() {
     assert_eq!(p["name"], "Amount bands");
     assert!(columns(&h).contains(&"Amount bands".to_string()));
     assert!(h.state().error.is_none(), "{:?}", h.state().error);
+}
+
+/// A number of bins on a date column (G75): Desktop 2.160.1151.0 offers it and saves it with no
+/// unit, so the dialog sends `bin_count` without one and Edit groups reopens it as a count.
+#[test]
+fn a_date_column_takes_a_number_of_bins() {
+    let mut h = app("en-US");
+    crate::ribbon::invoke(
+        h.state_mut(),
+        "column.group",
+        json!({"table": "Sales", "column": "Day"}),
+    );
+    steps(&mut h, 3);
+    values_read(&mut h);
+    click(&mut h, "Number of bins");
+    type_into(&mut h, "Bin count", "3");
+    click(&mut h, "OK");
+    steps(&mut h, 6);
+    let p = last_sent(&h, "column.group").expect("column.group was not sent");
+    assert_eq!(p["bin_count"], json!(3.0), "{p}");
+    assert!(p.get("unit").is_none() && p.get("bin_size").is_none(), "{p}");
+    assert!(h.state().error.is_none(), "{:?}", h.state().error);
+    assert!(columns(&h).contains(&"Day (bins)".to_string()));
+    crate::ribbon::invoke(
+        h.state_mut(),
+        "column.group",
+        json!({"table": "Sales", "column": "Day (bins)"}),
+    );
+    steps(&mut h, 3);
+    let d = h.state().cmd.group.clone().expect("the Groups dialog is open");
+    assert!(d.edit && d.by_count, "{d:?}");
+    assert_eq!(d.bin_count, "3");
+    assert_ne!(d.unit, "number");
 }
 
 #[test]

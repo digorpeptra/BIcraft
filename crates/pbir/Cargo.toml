@@ -1,9 +1,15 @@
 [package]
 name = "bicraft-pbir"
-description = "L3: PBIR report definition folder <-> report"
+description = "Reader, writer and schema validation of Power BI enhanced report folders (PBIR); part of BIcraft"
 version.workspace = true
 edition.workspace = true
 license = "(MIT OR Apache-2.0) AND MIT"
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
+keywords = ["power-bi", "pbir", "pbip", "report"]
+categories = ["parser-implementations"]
 
 [dependencies]
 bicraft-versions.workspace = true

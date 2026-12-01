@@ -15,18 +15,18 @@ Needs: `file` an open file; `saved_report_file` a PBIX, PBIT or PBIP file; `proj
 | Insert | Visuals, Sparklines, Elements | 11 |
 | Report | Report, Visuals, Report measures, Spec, Pages, Filters | 19 |
 | Model | Properties, Relationships, Calculations, Parameters, Calculation groups, Layouts, Security, Translations | 19 |
-| Data | Stored data, Queries, Partitions, Sources, Environments | 26 |
+| Data | Stored data, Queries, Partitions, Sources, Environments | 31 |
 | Analyze | Storage, DAX, Validate, Usage, Performance, Tests | 18 |
-| View | Language, Preview, Page view, Bookmarks, Mobile layout, Themes | 17 |
+| View | Language, Preview, Page view, Bookmarks, Mobile layout, Themes | 18 |
 | Optimize | Pause visuals, Optimization presets | 3 |
 | Visual (contextual) | Type, Data, Arrange, Interactions, Filters, Format, Analytics | 27 |
 | Table (contextual) | Columns, Data, Properties, Groups, Hierarchies | 9 |
 | Measure (contextual) | Properties, Structure | 2 |
 | Menu: Page tab |  | 5 |
-| Menu: Visual |  | 16 |
+| Menu: Visual |  | 17 |
 | Menu: Model object |  | 30 |
-| Palette |  | 75 |
-| **All** | | **306** |
+| Palette |  | 79 |
+| **All** | | **317** |
 
 ## Shortcuts
 
@@ -147,6 +147,11 @@ Office and DeckCraft conventions (Ctrl on Windows, Linux and in the browser). Ea
 | Data | Queries | `query.edit_step` | Edit step | `edit` |  | model |
 | Data | Queries | `query.new` | Blank query | `plus` |  | model |
 | Data | Queries | `query.rename` | Rename draft query | `rename` |  | model |
+| Data | Queries | `query_group.add` | New query group | `folder` |  | model |
+| Data | Queries | `query_group.rename` | Rename query group | `rename` |  | model |
+| Data | Queries | `query_group.remove` | Delete query group | `delete` |  | model |
+| Data | Queries | `query.set_group` | Move query to group | `folder` |  | model |
+| Data | Queries | `query.set_load` | Enable load | `check` |  | model |
 | Data | Queries | `expression.add` | New query | `plus` |  | model |
 | Data | Queries | `expression.set` | Edit query | `edit` |  | model |
 | Data | Partitions | `partition.set` | Edit partition | `edit` |  | model |
@@ -157,7 +162,7 @@ Office and DeckCraft conventions (Ctrl on Windows, Linux and in the browser). Ea
 | Data | Environments | `env.apply` | Apply environment | `server` |  | model |
 | Data | Environments | `env.list` | Environment profiles | `list` |  | model |
 | Data | Environments | `env.check` | Check environment | `check` |  | model |
-| Analyze | Storage | `model.storage_stats` | Storage statistics | `chart` |  | data |
+| Analyze | Storage | `model.storage_stats` | Storage statistics | `chart` |  | stats |
 | Analyze | Storage | `model.export_vpax` | Export VPAX | `export` |  | data |
 | Analyze | DAX | `dax.validate` | Check DAX | `validate` |  |  |
 | Analyze | DAX | `dax.validate_query` | Check query | `validate` |  |  |
@@ -178,6 +183,7 @@ Office and DeckCraft conventions (Ctrl on Windows, Linux and in the browser). Ea
 | View | Language | `view.set_language` | Visual text language | `language` |  |  |
 | View | Language | `view.set_culture` | Show translations | `language` |  | model |
 | View | Preview | `view.set_as_of` | As-of date | `calendar` |  |  |
+| View | Preview | `view.set_direct_query` | DirectQuery sources | `server` |  |  |
 | View | Page view | `page.set_display_option` | Page view | `fit-width` |  | report |
 | View | Bookmarks | `bookmark.capture` | Add bookmark | `pin` |  | report |
 | View | Bookmarks | `bookmark.apply` | View bookmark | `play` |  | report |
@@ -248,6 +254,7 @@ Office and DeckCraft conventions (Ctrl on Windows, Linux and in the browser). Ea
 | Menu: Visual |  | `visual.set_sort` | Sort | `sort` |  | report |
 | Menu: Visual |  | `visual.records` | See records | `table` |  | model, report |
 | Menu: Visual |  | `visual.analyze` | Analyze this point | `search` |  | model, report |
+| Menu: Visual |  | `visual.add_analysis` | Add the explanation as a visual | `chart` |  | model, report |
 | Menu: Visual |  | `visual.explain_anomaly` | Explain the anomaly | `search` |  | model, report |
 | Menu: Visual |  | `visual.refresh` | Refresh visual | `reload` |  | report |
 | Menu: Visual |  | `visual.rename_group` | Rename group | `rename` |  | report |
@@ -302,12 +309,16 @@ Office and DeckCraft conventions (Ctrl on Windows, Linux and in the browser). Ea
 | Palette |  | `query.remove_step` | Delete a Power Query step | `delete` |  | model |
 | Palette |  | `query.apply` | Close & Apply (Power Query) | `check` |  | model |
 | Palette |  | `source.credentials` | Data source credentials | `lock` |  |  |
-| Palette |  | `source.privacy` | Data source privacy level | `lock` |  |  |
+| Palette |  | `source.sign_in` | Sign in to a data source | `lock` |  |  |
+| Palette |  | `source.sign_out` | Sign out of a data source | `lock` |  |  |
+| Palette |  | `source.privacy` | Data source privacy level | `lock` |  | model |
+| Palette |  | `source.firewall` | Privacy levels of this file | `lock` |  | model |
 | Palette |  | `source.load` | Load Navigator items | `import` |  | model |
 | Palette |  | `model.set_properties` | Set properties of the selection | `settings` |  | model |
 | Palette |  | `table.remove_refresh_policy` | Remove incremental refresh | `delete` |  | model |
 | Palette |  | `table.set_partition` | Edit partition (table.set_partition) | `edit` |  | model |
 | Palette |  | `tmdl.script` | Script TMDL | `file` |  | model |
+| Palette |  | `tmdl.format` | Format TMDL script | `format` |  |  |
 | Palette |  | `tmdl.apply` | Apply TMDL script | `play` |  | model |
 | Palette |  | `diagram.move` | Move table in diagram | `model` |  | model |
 | Palette |  | `role.check_filter` | Check role filter | `validate` |  | model |
@@ -365,4 +376,4 @@ Office and DeckCraft conventions (Ctrl on Windows, Linux and in the browser). Ea
 
 The icon names the commands use (kebab-case, drawn in code by the UI; docs/design.md §6). A name the UI does not draw yet falls back to a generic icon until it is added.
 
-`align` (1), `button` (1), `calculator` (5), `calendar` (4), `chart` (15), `check` (5), `chevron-right` (1), `close` (5), `column` (2), `compare` (2), `copy` (1), `cut` (1), `delete` (27), `duplicate` (1), `edit` (22), `export` (12), `eye` (2), `eye-off` (2), `file` (2), `filter` (4), `fit-small` (1), `fit-width` (1), `folder` (4), `format` (8), `grid` (4), `group` (4), `help` (1), `hierarchy` (6), `image` (3), `import` (4), `info` (8), `language` (3), `layers` (2), `link` (6), `list` (16), `lock` (5), `measure` (7), `minus` (2), `mobile` (2), `model` (3), `move` (1), `open-in-desktop` (1), `page` (4), `palette` (7), `paste` (1), `pin` (2), `play` (6), `plus` (11), `print` (1), `redo` (1), `relationship` (3), `reload` (9), `rename` (10), `save` (2), `save-as` (1), `search` (3), `server` (4), `settings` (12), `shapes` (1), `sort` (4), `table` (7), `text-box` (1), `undo` (1), `ungroup` (2), `validate` (6)
+`align` (1), `button` (1), `calculator` (5), `calendar` (4), `chart` (16), `check` (6), `chevron-right` (1), `close` (5), `column` (2), `compare` (2), `copy` (1), `cut` (1), `delete` (28), `duplicate` (1), `edit` (22), `export` (12), `eye` (2), `eye-off` (2), `file` (2), `filter` (4), `fit-small` (1), `fit-width` (1), `folder` (6), `format` (9), `grid` (4), `group` (4), `help` (1), `hierarchy` (6), `image` (3), `import` (4), `info` (8), `language` (3), `layers` (2), `link` (6), `list` (16), `lock` (8), `measure` (7), `minus` (2), `mobile` (2), `model` (3), `move` (1), `open-in-desktop` (1), `page` (4), `palette` (7), `paste` (1), `pin` (2), `play` (6), `plus` (11), `print` (1), `redo` (1), `relationship` (3), `reload` (9), `rename` (11), `save` (2), `save-as` (1), `search` (3), `server` (5), `settings` (12), `shapes` (1), `sort` (4), `table` (7), `text-box` (1), `undo` (1), `ungroup` (2), `validate` (6)

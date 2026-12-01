@@ -902,6 +902,7 @@ pub(crate) fn model_new(s: &mut Session, p: &Value) -> Result<Value, String> {
     s.source = None;
     s.cache_abf = None;
     s.model = Some(empty_model(name, culture));
+    s.vpax_statistics = None;
     s.model_error = None;
     s.dirty = true;
     s.report = None;
@@ -1114,16 +1115,28 @@ pub(crate) fn table_rename(s: &mut Session, p: &Value) -> Result<Value, String> 
 pub(crate) fn table_set(s: &mut Session, p: &Value) -> Result<Value, String> {
     allow(
         p,
-        &["name", "description", "hidden", "data_category", "key_column"],
+        &[
+            "name",
+            "description",
+            "hidden",
+            "data_category",
+            "key_column",
+            "row_label",
+        ],
     )?;
     let name = str_param(p, "name")?;
     let description = change_str(p, "description")?;
     let hidden = opt_bool(p, "hidden")?;
     let date = crate::date_table::plan(s, p, name)?;
-    if description.is_none() && hidden.is_none() && date.data_category.is_none() && date.key_column.is_none()
+    if description.is_none()
+        && hidden.is_none()
+        && date.data_category.is_none()
+        && date.key_column.is_none()
+        && date.row_label.is_none()
     {
         return Err(
-            "table.set needs at least one of `description`, `hidden`, `data_category`, `key_column`".into(),
+            "table.set needs at least one of `description`, `hidden`, `data_category`, `key_column`,              `row_label`"
+                .into(),
         );
     }
     apply(s, p, |m| {
@@ -1144,7 +1157,7 @@ pub(crate) fn table_set(s: &mut Session, p: &Value) -> Result<Value, String> {
         let mut edit = Edit::new(
             json!({"table": t.name, "description": t.description, "hidden": t.is_hidden,
             "data_category": crate::date_table::data_category(t), "key_column": key,
-            "data_checked": date.data_checked}),
+            "row_label": crate::date_table::row_label(t), "data_checked": date.data_checked}),
         );
         edit.notes = date.notes;
         Ok(edit)

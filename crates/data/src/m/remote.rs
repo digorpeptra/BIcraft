@@ -10,13 +10,32 @@
 //! - `Table.SelectColumns` and `Table.RemoveColumns` (missing-field mode `MissingField.Error`)
 //!   into the column list;
 //! - `Table.SelectRows` whose function is a conjunction of `[column] op constant` comparisons
-//!   that the source evaluates exactly as M does ([`crate::connect::Pred`]), before any limit;
+//!   and `List.Contains({constants}, [column])` lists that the source evaluates exactly as M
+//!   does ([`crate::connect::Pred`]), before any limit;
 //! - `Table.FirstN` with a count into the row limit;
 //! - `Table.Sort` by columns (names, `{name, Order.*}` pairs; no comparer, no key function),
 //!   before any limit, on columns the source compares as M does and that are not text, when the
 //!   source folds sorts ([`Source::folds_sort`]). A later sort puts its keys before the earlier
 //!   ones (M's sort is stable). Ties keep the source's order, which a SQL source does not define,
 //!   as it does not define the order of an unsorted table.
+//! - `Table.Group` (global groups, no comparer), before any sort or limit, when the source folds
+//!   groupings ([`Source::folds_group`]): keys the source compares as M does, aggregates
+//!   `{name, each F}` where `F` is `List.Sum([c])`, `List.Min([c])`, `List.Max([c])` (numbers;
+//!   dates too for the last two), `List.NonNullCount([c])` or `Table.RowCount(_)`, the library
+//!   functions themselves. Nothing folds after it. The aggregates' types are the source's (the
+//!   local evaluator gives them none). A sum of fractional numbers is the source's, whose last
+//!   digits may differ from the evaluator's own order of additions.
+//! - `Table.NestedJoin(left, keys, right, keys, name, JoinKind.LeftOuter)` of two remote tables
+//!   of the same connection (same connector function and arguments), followed by
+//!   `Table.ExpandTableColumn` of that column, into a left join ([`crate::connect::Join`]), when
+//!   the source folds joins ([`Source::folds_join`]): the right table only selected and
+//!   filtered, with a `<> null` condition on each of its keys (M matches null keys, SQL does not),
+//!   keys the source compares as M does. A nested join not expanded runs locally.
+//!
+//! With [`crate::SourceOptions::stored_text`] (DirectQuery evaluation), a text column the source
+//! compares exactly but for trailing spaces ([`crate::connect::RemoteColumn::padded_text`]: SQL
+//! Server `BIN`/`BIN2` collations) also folds as a group key and in `=` and lists: the model
+//! drops trailing spaces of the values it stores, so the difference does not reach the answer.
 //!
 //! A connector call that is a table itself (a native query, [`Source::root_is_table`]) folds
 //! nothing. Any other use fetches the rows once (the result is kept) and continues in the local
@@ -28,18 +47,21 @@ use std::rc::Rc;
 use super::ast::{BinOp, Expr, Handler, ListItem, TypeExpr};
 use super::decimal::Dec;
 use super::eval::{Env, Interp, MS_PER_DAY, whole};
+use super::firewall::Target;
 use super::folding::{Folding, Probe, SourceRequest};
 use super::value::{
     Bin, Column, Facet, Flow, Func, Kind, MError, MType, Num, Record, Res, Table, Value, err, fatal,
 };
 use crate::Error;
 use crate::connect::{
-    Arg, CmpOp, ConnectError, ConnectErrorKind, Literal, NavEntry, Pred, RemoteColumn, RemoteQuery,
-    RemoteRows, RemoteType, RemoteValue, SortKey, Source,
+    AggFn, Aggregate, Arg, CmpOp, ConnectError, ConnectErrorKind, Grouping, Join, JoinKey, Literal, NavEntry,
+    Pred, RemoteColumn, RemoteQuery, RemoteRows, RemoteType, RemoteValue, SortKey, Source,
 };
 
 /// Largest whole number a folded comparison uses (exact in a double).
 const MAX_EXACT: f64 = 9_007_199_254_740_992.0;
+/// Most values a folded `List.Contains` sends.
+const MAX_IN_VALUES: usize = 1000;
 
 /// A connector value: a navigation node or a remote table.
 pub(crate) struct Remote {
@@ -51,6 +73,20 @@ pub(crate) struct Remote {
     node: Node,
     /// The listing or the rows, once fetched.
     forced: RefCell<Option<Rc<Table>>>,
+    /// The connector call the value comes from: two tables of equal calls are of one connection.
+    origin: Rc<Origin>,
+    /// The source its requests go to, when the privacy firewall runs (`super::firewall`).
+    target: Option<Rc<Target>>,
+    /// The protected sources whose data its requests may carry (the arguments of the call,
+    /// navigation keys, folded literals, a folded join's right table).
+    carried: u64,
+}
+
+/// A connector call: its function and evaluated arguments.
+#[derive(Debug, PartialEq)]
+struct Origin {
+    function: String,
+    args: Vec<Arg>,
 }
 
 impl std::fmt::Debug for Remote {
@@ -75,12 +111,33 @@ struct Plan {
     filter: Vec<Pred>,
     sort: Vec<SortKey>,
     limit: Option<u64>,
+    /// A folded `Table.Group`: nothing folds after it.
+    group: Option<Grouping>,
+    /// Folded left outer joins (`Table.NestedJoin` then `Table.ExpandTableColumn`).
+    joins: Vec<Join>,
+    /// A `Table.NestedJoin` waiting for its `Table.ExpandTableColumn`: only that folds.
+    pending: Option<Rc<Pending>>,
     /// A native query: nothing folds.
     fixed: bool,
 }
 
+/// A folded `Table.NestedJoin`: the right table, the keys, the nested column's name and the
+/// call's arguments (to run it locally when no expansion follows).
+#[derive(Debug)]
+struct Pending {
+    right: Rc<Remote>,
+    right_plan: Plan,
+    left_keys: Vec<String>,
+    right_keys: Vec<String>,
+    name: String,
+    args: Vec<Value>,
+    /// What the left table's requests carried before the join (the fallback sends it alone).
+    left_carried: u64,
+}
+
 impl Remote {
-    fn child(&self, entry: &NavEntry) -> Value {
+    /// The child `entry`, whose requests may also carry `carried` (the key that named it).
+    fn child(&self, entry: &NavEntry, carried: u64) -> Value {
         let mut path = self.path.clone();
         path.push(entry.name.clone());
         Value::Remote(Rc::new(Remote {
@@ -93,17 +150,39 @@ impl Remote {
                 Node::Nav
             },
             forced: RefCell::new(None),
+            origin: Rc::clone(&self.origin),
+            target: self.target.clone(),
+            carried: self.carried | carried,
         }))
     }
 
-    fn with_plan(&self, plan: Plan) -> Value {
+    /// The same table with the query `plan`, built by a step holding `carried`.
+    fn with_plan(&self, plan: Plan, carried: u64) -> Value {
         Value::Remote(Rc::new(Remote {
             source: Rc::clone(&self.source),
             connector: self.connector,
             path: self.path.clone(),
             node: Node::Table(plan),
             forced: RefCell::new(None),
+            origin: Rc::clone(&self.origin),
+            target: self.target.clone(),
+            carried: self.carried | carried,
         }))
+    }
+
+    /// Whether `other` comes from an equal connector call (one connection). An equal call
+    /// reaches one source, so the firewall's target is the same too; checked anyway, so a join
+    /// only ever folds into a request to the source both tables' own requests go to.
+    fn same_connection(&self, other: &Remote) -> bool {
+        self.connector == other.connector
+            && self.target == other.target
+            && (Rc::ptr_eq(&self.source, &other.source) || *self.origin == *other.origin)
+    }
+
+    /// A request of this value to its source, checked by the privacy firewall; the step then
+    /// holds the source's data.
+    fn request(&self, interp: &mut Interp, extra: u64) -> Res<()> {
+        interp.fw_request(self.target.as_ref(), self.carried | extra)
     }
 }
 
@@ -115,6 +194,9 @@ pub(crate) fn flow(e: ConnectError) -> Flow {
             reason: "DataSource.Error".into(),
             message: e.message,
             detail: Value::Null,
+            parameters: Value::Null,
+            code: Value::Null,
+            view: false,
         })),
         ConnectErrorKind::Limit => Flow::Fatal(Error::LimitExceeded(e.message)),
         ConnectErrorKind::Unsupported => Flow::Fatal(Error::UnsupportedSource(e.message)),
@@ -158,7 +240,19 @@ pub(crate) fn open(interp: &mut Interp, name: &str, args: &[Value]) -> Res<Value
     for a in args {
         checked.push(to_arg(&a.clone().check()?)?);
     }
+    let target = interp.firewall.is_some().then(|| {
+        let first = checked.iter().find_map(|a| match a {
+            Arg::Text(t) => Some(t.as_str()),
+            _ => None,
+        });
+        let (kind, source) = super::firewall::connector_source(connector.name(), name, first);
+        interp.fw_target(&kind, &source)
+    });
+    let target = target.flatten();
+    // what the arguments may carry: the data the calling step holds
+    let carried = interp.fw_carried();
     if connector.returns_binary(name) {
+        interp.fw_request(target.as_ref(), carried)?;
         let bytes = connector
             .contents(name, &checked, interp.limits.max_bytes)
             .map_err(flow)?;
@@ -185,6 +279,12 @@ pub(crate) fn open(interp: &mut Interp, name: &str, args: &[Value]) -> Res<Value
         path: Vec::new(),
         node,
         forced: RefCell::new(None),
+        origin: Rc::new(Origin {
+            function: name.to_string(),
+            args: checked,
+        }),
+        target,
+        carried,
     })))
 }
 
@@ -228,11 +328,15 @@ pub(crate) fn force_args(interp: &mut Interp, args: &mut [Value]) -> Res<()> {
 
 /// The navigation table or the rows of `r` (fetched once).
 pub(crate) fn force(interp: &mut Interp, r: &Remote) -> Res<Rc<Table>> {
-    if let Some(t) = r.forced.borrow().as_ref() {
-        return Ok(Rc::clone(t));
+    let cached = r.forced.borrow().as_ref().map(Rc::clone);
+    if let Some(t) = cached {
+        // the step uses the source's data read before
+        interp.fw_reuse(r.target.as_ref())?;
+        return Ok(t);
     }
     let t = match &r.node {
         Node::Nav => {
+            r.request(interp, 0)?;
             let started = interp.requests.is_some().then(std::time::Instant::now);
             let entries = r.source.borrow_mut().list(&r.path).map_err(flow)?;
             if let Some(log) = interp.requests.as_mut() {
@@ -261,9 +365,15 @@ pub(crate) fn force(interp: &mut Interp, r: &Remote) -> Res<Rc<Table>> {
                         "the source listed entries with different columns".into(),
                     ));
                 }
-                rows.push(nav_row(r, e));
+                rows.push(nav_row(r, e, 0));
             }
-            Table { columns, rows }
+            Table {
+                columns,
+                rows,
+                keys: Vec::new(),
+                partition: None,
+                cube: None,
+            }
         }
         Node::Table(plan) => {
             if interp.probe {
@@ -273,6 +383,36 @@ pub(crate) fn force(interp: &mut Interp, r: &Remote) -> Res<Rc<Table>> {
                     "the rows of the source's query are needed (not read for folding indicators)".into(),
                 ));
             }
+            if let Some(p) = &plan.pending {
+                // no expansion followed: the nested join runs here over both tables' rows, each
+                // table's request checked as the row path checks it (the left one carrying what it
+                // carried before the join, the right one its own)
+                interp.fw_request(r.target.as_ref(), p.left_carried)?;
+                let left = Plan {
+                    pending: None,
+                    ..plan.clone()
+                };
+                let left = Value::Table(Rc::new(fetch(interp, r, &left)?));
+                let right = Value::Table(force(interp, &p.right)?);
+                let mut args = p.args.clone();
+                if let Some(a) = args.get_mut(0) {
+                    *a = left;
+                }
+                if let Some(a) = args.get_mut(2) {
+                    *a = right;
+                }
+                let Some(b) = interp.builtin("Table.NestedJoin") else {
+                    return fatal(Error::Connector("Table.NestedJoin is not available".into()));
+                };
+                super::lib::check_args(b, &args)?;
+                let joined = (b.f)(interp, &args)?;
+                let Value::Table(t) = joined else {
+                    return fatal(Error::Connector("Table.NestedJoin did not return a table".into()));
+                };
+                *r.forced.borrow_mut() = Some(Rc::clone(&t));
+                return Ok(t);
+            }
+            r.request(interp, 0)?;
             fetch(interp, r, plan)?
         }
     };
@@ -299,10 +439,10 @@ fn nav_columns(fields: &[(String, String)]) -> Vec<Column> {
     out
 }
 
-fn nav_row(r: &Remote, e: &NavEntry) -> Vec<Value> {
+fn nav_row(r: &Remote, e: &NavEntry, carried: u64) -> Vec<Value> {
     let mut row = Vec::with_capacity(3 + e.fields.len());
     row.push(Value::text(e.name.as_str()));
-    row.push(r.child(e));
+    row.push(r.child(e, carried));
     row.extend(e.fields.iter().map(|(_, v)| Value::text(v.as_str())));
     row.push(Value::text(e.kind.as_str()));
     row
@@ -326,16 +466,20 @@ pub(crate) fn lookup(interp: &mut Interp, r: &Remote, key: &Record) -> Res<Optio
         return Ok(None);
     };
     interp.tick(1)?;
+    // the key names the child: what the step holds may go with it
+    let carried = interp.fw_carried();
+    r.request(interp, carried)?;
     let found = r
         .source
         .borrow_mut()
         .lookup(&r.path, &name, kind.as_deref())
         .map_err(flow)?;
     Ok(found.map(|e| {
-        let row = nav_row(r, &e);
+        let row = nav_row(r, &e, carried);
         let names: Vec<Rc<str>> = nav_columns(&e.fields).into_iter().map(|c| c.name).collect();
         Value::Record(Rc::new(Record {
             names: Rc::new(names),
+            view_error: false,
             values: row,
         }))
     }))
@@ -431,6 +575,13 @@ fn m_value(interp: &Interp, connector: &'static str, v: RemoteValue) -> Res<Valu
                 ..Plan::default()
             }),
             forced: RefCell::new(None),
+            // a table of its own: never of one connection with another
+            origin: Rc::new(Origin {
+                function: String::new(),
+                args: vec![Arg::Other("rows")],
+            }),
+            target: None,
+            carried: 0,
         })),
         RemoteValue::Record(fields) => {
             interp.check_rows(fields.len())?;
@@ -442,6 +593,7 @@ fn m_value(interp: &Interp, connector: &'static str, v: RemoteValue) -> Res<Valu
             }
             Value::Record(Rc::new(Record {
                 names: Rc::new(names),
+                view_error: false,
                 values,
             }))
         }
@@ -492,6 +644,8 @@ fn query_of(r: &Remote, plan: &Plan) -> RemoteQuery {
         filter: plan.filter.clone(),
         sort: plan.sort.clone(),
         limit: plan.limit,
+        group: plan.group.clone(),
+        joins: plan.joins.clone(),
     }
 }
 
@@ -507,6 +661,10 @@ pub(crate) fn describe(r: &Remote) -> Probe {
     match &r.node {
         Node::Nav => {
             p.reason = Some("a navigation table: the source lists its items, no query is sent yet".into());
+        }
+        Node::Table(plan) if plan.pending.is_some() => {
+            p.folding = Folding::Partial;
+            p.reason = Some("a nested join without its expansion: the tables are joined here".into());
         }
         Node::Table(plan) => match r.source.borrow_mut().native(&query_of(r, plan)) {
             Ok(Some(text)) => p.native = Some(text),
@@ -538,7 +696,34 @@ fn fetch(interp: &mut Interp, r: &Remote, plan: &Plan) -> Res<Table> {
         }
     }
     interp.check_rows(got.rows.len())?;
-    if let Some(want) = &plan.columns {
+    let grouped: Option<Vec<String>> = plan.group.as_ref().map(|g| {
+        g.keys
+            .iter()
+            .cloned()
+            .chain(g.aggregates.iter().map(|a| a.name.clone()))
+            .collect()
+    });
+    // with joins: the table's columns, then each join's
+    let joined: Option<Vec<String>> = (!plan.joins.is_empty()).then(|| {
+        plan.columns
+            .iter()
+            .flatten()
+            .cloned()
+            .chain(
+                plan.joins
+                    .iter()
+                    .flat_map(|j| j.columns.iter().map(|(_, n)| n.clone())),
+            )
+            .collect()
+    });
+    if let Some(want) = grouped.as_ref().or(joined.as_ref()).or(plan.columns.as_ref()) {
+        if grouped.is_some() && got.columns.len() != want.len() {
+            return fatal(Error::Connector(format!(
+                "the source returned {} columns for a grouping of {}",
+                got.columns.len(),
+                want.len()
+            )));
+        }
         for (i, w) in want.iter().enumerate() {
             if got.columns.get(i).is_none_or(|c| c.name != *w) {
                 return err(
@@ -577,6 +762,9 @@ fn fetch(interp: &mut Interp, r: &Remote, plan: &Plan) -> Res<Table> {
             })
             .collect(),
         rows,
+        keys: Vec::new(),
+        partition: None,
+        cube: None,
     })
 }
 
@@ -589,19 +777,45 @@ pub(crate) fn fold(interp: &mut Interp, name: &str, args: &[Value]) -> Res<Optio
     let Node::Table(plan) = &r.node else {
         return Ok(None);
     };
-    if plan.fixed || r.forced.borrow().is_some() || args.iter().skip(1).any(|a| matches!(a, Value::Remote(_)))
-    {
+    // only the right table of a nested join may be another remote value
+    let others = args
+        .iter()
+        .enumerate()
+        .skip(1)
+        .any(|(i, a)| matches!(a, Value::Remote(_)) && !(name == "Table.NestedJoin" && i == 2));
+    if plan.fixed || plan.group.is_some() || r.forced.borrow().is_some() || others {
         return Ok(None);
     }
+    if let Some(p) = &plan.pending {
+        return Ok(match name {
+            "Table.ExpandTableColumn" => {
+                let carried = interp.fw_carried();
+                fold_expand(r, plan, p, args)?.map(|p| r.with_plan(p, carried))
+            }
+            _ => None,
+        });
+    }
+    let joined = !plan.joins.is_empty();
     let next = match name {
-        "Table.SelectColumns" => fold_select(plan, args),
-        "Table.RemoveColumns" => fold_remove(r, plan, args)?,
-        "Table.FirstN" => fold_first(plan, args),
+        "Table.SelectColumns" if !joined => fold_select(plan, args),
+        "Table.RemoveColumns" if !joined => fold_remove(r, plan, args)?,
+        "Table.FirstN" if !joined => fold_first(plan, args),
         "Table.SelectRows" => fold_rows(interp, r, plan, args)?,
-        "Table.Sort" => fold_sort(r, plan, args)?,
+        "Table.Sort" if !joined => fold_sort(r, plan, args)?,
+        "Table.Group" => fold_group(interp, r, plan, args)?,
+        "Table.NestedJoin" => fold_nested_join(r, plan, args)?,
         _ => None,
     };
-    Ok(next.map(|p| r.with_plan(p)))
+    // the folded arguments come from the step that folds them; a folded join's request also
+    // carries what the right table's own request would have (same source: its own data needs
+    // no check, the protected data folded into it does)
+    let mut carried = interp.fw_carried();
+    if name == "Table.NestedJoin"
+        && let Some(Value::Remote(right)) = args.get(2)
+    {
+        carried |= right.carried;
+    }
+    Ok(next.map(|p| r.with_plan(p, carried)))
 }
 
 /// A column list argument (text or list of texts), without duplicates.
@@ -652,13 +866,172 @@ fn fold_select(plan: &Plan, args: &[Value]) -> Option<Plan> {
 /// The visible columns of a remote table: its selection, else the source's columns.
 fn visible(r: &Remote, plan: &Plan) -> Res<Vec<RemoteColumn>> {
     let all = r.source.borrow_mut().columns(&r.path).map_err(flow)?;
-    Ok(match &plan.columns {
+    let mut out: Vec<RemoteColumn> = match &plan.columns {
         None => all,
         Some(names) => names
             .iter()
             .filter_map(|n| all.iter().find(|c| c.name == *n).cloned())
             .collect(),
-    })
+    };
+    // each join's columns, under their new names
+    for j in &plan.joins {
+        let right = r.source.borrow_mut().columns(&j.table).map_err(flow)?;
+        for (c, name) in &j.columns {
+            if let Some(rc) = right.iter().find(|x| x.name == *c) {
+                out.push(RemoteColumn {
+                    name: name.clone(),
+                    ..rc.clone()
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The keys of a join, as `Table.NestedJoin` takes them (a name or a list of names).
+fn join_keys(v: Option<&Value>) -> Option<Vec<String>> {
+    names_arg(v).filter(|k| !k.is_empty())
+}
+
+/// Whether the source compares the values of `a` and `b` as M does when joining: both keys of
+/// one comparable kind (numbers with numbers).
+fn joinable(a: &RemoteColumn, b: &RemoteColumn) -> bool {
+    groupable(a, false) && groupable(b, false) && (a.ty == b.ty || (numeric(a) && numeric(b)))
+}
+
+/// `Table.NestedJoin(left, keys, right, keys, name, JoinKind.LeftOuter)` of two tables of one
+/// connection, the right one's rows without null keys: kept for the expansion that follows.
+fn fold_nested_join(r: &Remote, plan: &Plan, args: &[Value]) -> Res<Option<Plan>> {
+    if plan.limit.is_some() || !plan.sort.is_empty() || !r.source.borrow().folds_join() {
+        return Ok(None);
+    }
+    let Some(Value::Remote(right)) = args.get(2) else {
+        return Ok(None);
+    };
+    let Node::Table(rp) = &right.node else {
+        return Ok(None);
+    };
+    if !r.same_connection(right)
+        || rp.fixed
+        || rp.group.is_some()
+        || rp.limit.is_some()
+        || !rp.sort.is_empty()
+        || !rp.joins.is_empty()
+        || rp.pending.is_some()
+        || right.forced.borrow().is_some()
+    {
+        return Ok(None);
+    }
+    // JoinKind.LeftOuter, no key comparers
+    let left_outer = matches!(args.get(5), Some(Value::Number(n)) if n.f() == 1.0);
+    if !left_outer || args.get(6).is_some_and(|a| !a.is_null()) {
+        return Ok(None);
+    }
+    let (Some(lk), Some(rk), Some(Value::Text(name))) =
+        (join_keys(args.get(1)), join_keys(args.get(3)), args.get(4))
+    else {
+        return Ok(None);
+    };
+    if lk.len() != rk.len() {
+        return Ok(None);
+    }
+    let lcols = visible(r, plan)?;
+    let rcols = visible(right, rp)?;
+    if lcols.iter().any(|c| *c.name == **name) {
+        return Ok(None);
+    }
+    for (l, k) in lk.iter().zip(&rk) {
+        let (Some(a), Some(b)) = (
+            lcols.iter().find(|c| c.name == *l),
+            rcols.iter().find(|c| c.name == *k),
+        ) else {
+            return Ok(None);
+        };
+        // a null right key would match a null left key in M, never in SQL
+        let not_null = rp.filter.iter().any(|p| match p {
+            Pred::NotNull(c) => c == k,
+            Pred::And(v) => v.iter().any(|p| matches!(p, Pred::NotNull(c) if c == k)),
+            _ => false,
+        });
+        if !joinable(a, b) || !not_null {
+            return Ok(None);
+        }
+    }
+    let mut next = plan.clone();
+    // the rows keep the table's columns by name from here on
+    if next.columns.is_none() && next.joins.is_empty() {
+        next.columns = Some(lcols.iter().map(|c| c.name.clone()).collect());
+    }
+    next.pending = Some(Rc::new(Pending {
+        right: Rc::clone(right),
+        right_plan: rp.clone(),
+        left_keys: lk,
+        right_keys: rk,
+        name: name.to_string(),
+        args: args.to_vec(),
+        left_carried: r.carried,
+    }));
+    Ok(Some(next))
+}
+
+/// `Table.ExpandTableColumn(…, name, columns[, new names])` of a folded nested join: a join.
+fn fold_expand(r: &Remote, plan: &Plan, p: &Pending, args: &[Value]) -> Res<Option<Plan>> {
+    let (Some(Value::Text(name)), Some(cols)) = (args.get(1), names_arg(args.get(2))) else {
+        return Ok(None);
+    };
+    if **name != *p.name || cols.is_empty() {
+        return Ok(None);
+    }
+    let names = match args.get(3) {
+        None | Some(Value::Null) => cols.clone(),
+        v => match names_arg(v) {
+            Some(n) if n.len() == cols.len() => n,
+            _ => return Ok(None),
+        },
+    };
+    let before = Plan {
+        pending: None,
+        ..plan.clone()
+    };
+    let left = visible(r, &before)?;
+    let right = visible(&p.right, &p.right_plan)?;
+    if !cols.iter().all(|c| right.iter().any(|x| x.name == *c))
+        || names.iter().any(|n| left.iter().any(|c| c.name == *n))
+    {
+        return Ok(None);
+    }
+    // a name for each right key that no column of the query has
+    let mut taken: Vec<String> = left
+        .iter()
+        .map(|c| c.name.clone())
+        .chain(names.iter().cloned())
+        .chain(
+            plan.joins
+                .iter()
+                .flat_map(|j| j.keys.iter().map(|k| k.alias.clone())),
+        )
+        .collect();
+    let mut keys = Vec::with_capacity(p.left_keys.len());
+    for (i, (l, k)) in p.left_keys.iter().zip(&p.right_keys).enumerate() {
+        let mut alias = format!("bicraft_join{}_key{i}", plan.joins.len());
+        while taken.contains(&alias) {
+            alias.push('_');
+        }
+        taken.push(alias.clone());
+        keys.push(JoinKey {
+            left: l.clone(),
+            right: k.clone(),
+            alias,
+        });
+    }
+    let mut next = before;
+    next.joins.push(Join {
+        table: p.right.path.clone(),
+        filter: p.right_plan.filter.clone(),
+        keys,
+        columns: cols.into_iter().zip(names).collect(),
+    });
+    Ok(Some(next))
 }
 
 fn fold_remove(r: &Remote, plan: &Plan, args: &[Value]) -> Res<Option<Plan>> {
@@ -746,6 +1119,137 @@ fn fold_sort(r: &Remote, plan: &Plan, args: &[Value]) -> Res<Option<Plan>> {
     Ok(Some(Plan { sort, ..plan.clone() }))
 }
 
+/// Whether the source groups and compares the values of `c` as M does (a grouping key); with
+/// `stored_text`, also text compared exactly up to trailing spaces
+/// ([`crate::SourceOptions::stored_text`]).
+fn groupable(c: &RemoteColumn, stored_text: bool) -> bool {
+    if stored_text && c.padded_text && c.ty == RemoteType::Text {
+        return true;
+    }
+    c.comparable
+        && matches!(
+            c.ty,
+            RemoteType::Text
+                | RemoteType::Logical
+                | RemoteType::Int8
+                | RemoteType::Int16
+                | RemoteType::Int32
+                | RemoteType::Int64
+                | RemoteType::Double
+                | RemoteType::Decimal
+                | RemoteType::Date
+        )
+}
+
+/// Whole numbers, doubles and decimals (a sum, a minimum).
+fn numeric(c: &RemoteColumn) -> bool {
+    matches!(
+        c.ty,
+        RemoteType::Int8
+            | RemoteType::Int16
+            | RemoteType::Int32
+            | RemoteType::Int64
+            | RemoteType::Double
+            | RemoteType::Decimal
+    )
+}
+
+fn fold_group(interp: &mut Interp, r: &Remote, plan: &Plan, args: &[Value]) -> Res<Option<Plan>> {
+    if plan.limit.is_some() || !plan.sort.is_empty() || !r.source.borrow().folds_group() {
+        return Ok(None);
+    }
+    // GroupKind.Global (the default), no comparer
+    let global = match args.get(3) {
+        None | Some(Value::Null) => true,
+        Some(Value::Number(n)) => n.f() == 1.0,
+        _ => false,
+    };
+    if !global || args.get(4).is_some_and(|a| !a.is_null()) {
+        return Ok(None);
+    }
+    let Some(keys) = names_arg(args.get(1)) else {
+        return Ok(None);
+    };
+    let Some(Value::List(specs)) = args.get(2) else {
+        return Ok(None);
+    };
+    let columns = visible(r, plan)?;
+    if !keys.iter().all(|k| {
+        columns
+            .iter()
+            .any(|c| c.name == *k && groupable(c, interp.stored_text))
+    }) {
+        return Ok(None);
+    }
+    let mut aggregates: Vec<Aggregate> = Vec::with_capacity(specs.len());
+    for spec in specs.iter() {
+        let Value::List(pair) = spec else {
+            return Ok(None);
+        };
+        let (2, Some(Value::Text(name)), Some(Value::Function(f))) = (pair.len(), pair.first(), pair.get(1))
+        else {
+            return Ok(None);
+        };
+        let name = name.to_string();
+        if keys.contains(&name) || aggregates.iter().any(|a| a.name == name) {
+            return Ok(None);
+        }
+        let Some(function) = aggregate_of(interp, f, &columns) else {
+            return Ok(None);
+        };
+        aggregates.push(Aggregate { name, function });
+    }
+    if keys.is_empty() && aggregates.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Plan {
+        group: Some(Grouping { keys, aggregates }),
+        ..plan.clone()
+    }))
+}
+
+/// The aggregate the `each …` function `f` stands for, when the source computes it as M does.
+fn aggregate_of(interp: &mut Interp, f: &Func, columns: &[RemoteColumn]) -> Option<AggFn> {
+    let Func::Closure { params, body, env } = f else {
+        return None;
+    };
+    let [param] = params.as_slice() else {
+        return None;
+    };
+    let Expr::Call(callee, call_args) = &**body else {
+        return None;
+    };
+    let [arg] = call_args.as_slice() else {
+        return None;
+    };
+    if mentions(callee, &param.name) {
+        return None;
+    }
+    // the library function itself, not a name the query rebinds
+    let Ok(Value::Function(g)) = interp.eval(callee, env) else {
+        return None;
+    };
+    let Func::Builtin(b) = &*g else {
+        return None;
+    };
+    if b.name == "Table.RowCount" {
+        return matches!(arg, Expr::Ident(p) if *p == param.name).then_some(AggFn::Rows);
+    }
+    let column = field_of(arg, &param.name)?;
+    let c = columns.iter().find(|c| c.name == column)?;
+    let name = column.to_string();
+    let ordered = c.comparable && (numeric(c) || c.ty == RemoteType::Date);
+    Some(match b.name {
+        "List.Sum" if numeric(c) => AggFn::Sum(name),
+        "List.Min" if ordered => AggFn::Min(name),
+        "List.Max" if ordered => AggFn::Max(name),
+        "List.NonNullCount" if !matches!(c.ty, RemoteType::Any | RemoteType::Record | RemoteType::Table) => {
+            AggFn::Count(name)
+        }
+        _ => return None,
+    })
+}
+
 fn fold_rows(interp: &mut Interp, r: &Remote, plan: &Plan, args: &[Value]) -> Res<Option<Plan>> {
     if plan.limit.is_some() {
         return Ok(None);
@@ -798,7 +1302,42 @@ fn predicate(
             }
             let col = columns.iter().find(|c| c.name == column)?;
             let value = interp.eval(other, env).ok()?;
-            atom(col, op, &value)
+            atom(col, op, &value, interp.stored_text)
+        }
+        // `List.Contains({…}, [column])`, the library function itself
+        Expr::Call(callee, call_args) => {
+            let [list, field] = call_args.as_slice() else {
+                return None;
+            };
+            let column = field_of(field, param)?;
+            if mentions(callee, param) || mentions(list, param) {
+                return None;
+            }
+            let Ok(Value::Function(g)) = interp.eval(callee, env) else {
+                return None;
+            };
+            if !matches!(&*g, Func::Builtin(b) if b.name == "List.Contains") {
+                return None;
+            }
+            let col = columns.iter().find(|c| c.name == column)?;
+            let Ok(Value::List(items)) = interp.eval(list, env) else {
+                return None;
+            };
+            if items.is_empty() || items.len() > MAX_IN_VALUES {
+                return None;
+            }
+            let mut values = Vec::with_capacity(items.len());
+            for v in items.iter() {
+                let v = v.clone().check().ok()?;
+                let Pred::Compare { value, .. } = atom(col, CmpOp::Eq, &v, interp.stored_text)? else {
+                    return None;
+                };
+                values.push(value);
+            }
+            Some(Pred::In {
+                column: column.to_string(),
+                values,
+            })
         }
         _ => None,
     }
@@ -837,8 +1376,9 @@ fn field_of<'e>(e: &'e Expr, param: &str) -> Option<&'e str> {
     }
 }
 
-/// One comparison, when the source evaluates it as M does.
-fn atom(col: &RemoteColumn, op: CmpOp, value: &Value) -> Option<Pred> {
+/// One comparison, when the source evaluates it as M does (with `stored_text`, also an equality
+/// of text compared exactly up to trailing spaces).
+fn atom(col: &RemoteColumn, op: CmpOp, value: &Value, stored_text: bool) -> Option<Pred> {
     let column = col.name.clone();
     let equality = matches!(op, CmpOp::Eq | CmpOp::Ne);
     if value.is_null() {
@@ -848,7 +1388,8 @@ fn atom(col: &RemoteColumn, op: CmpOp, value: &Value) -> Option<Pred> {
             _ => None,
         };
     }
-    if !col.comparable {
+    let padded = stored_text && col.padded_text && col.ty == RemoteType::Text;
+    if !col.comparable && !padded {
         return None;
     }
     let literal = match (col.ty, value) {
@@ -921,7 +1462,7 @@ fn type_mentions(t: &TypeExpr, name: &str) -> bool {
     match t {
         TypeExpr::Prim(_) => false,
         TypeExpr::Nullable(t) | TypeExpr::List(t) | TypeExpr::Table(t) => type_mentions(t, name),
-        TypeExpr::Record(fields) => fields.iter().any(|(_, t)| type_mentions(t, name)),
+        TypeExpr::Record(fields, _) => fields.iter().any(|(_, t, _)| type_mentions(t, name)),
         TypeExpr::Expr(e) => mentions(e, name),
     }
 }

@@ -133,6 +133,24 @@ pub const TIME_OPS: [Op; 6] = [
     ("end_of_hour", "End of hour", "Fin de l'heure"),
 ];
 
+/// The Statistics menu (`statistics {op}`): on the Transform tab the query's value becomes the
+/// statistic of one column; on Add column, a new column with the statistic of each row's values
+/// in the columns picked.
+pub const STAT_OPS: [Op; 8] = [
+    ("sum", "Sum", "Somme"),
+    ("min", "Minimum", "Minimum"),
+    ("max", "Maximum", "Maximum"),
+    ("median", "Median", "Médiane"),
+    ("average", "Average", "Moyenne"),
+    ("standard_deviation", "Standard deviation", "Écart type"),
+    ("count", "Count values", "Compter les valeurs"),
+    (
+        "count_distinct",
+        "Count distinct values",
+        "Compter les valeurs distinctes",
+    ),
+];
+
 pub const DURATION_OPS: [Op; 9] = [
     ("duration_days", "Days", "Jours"),
     ("duration_hours", "Hours", "Heures"),
@@ -540,6 +558,24 @@ fn text_number_date(
                 pick1,
                 |ui| op_items(ui, e, &EXTRACT_OPS, add, l, acts),
             );
+            menu(
+                ui,
+                (Icon::File, l.t("Parse", "Analyser")),
+                l.t(
+                    "Read each text as a JSON or XML document",
+                    "Lit chaque texte comme un document JSON ou XML",
+                ),
+                col_ok,
+                pick1,
+                |ui| {
+                    if item(ui, "JSON") {
+                        acts.push(op_act(e, ("parse_json", "JSON", "JSON"), add, l));
+                    }
+                    if item(ui, "XML") {
+                        acts.push(op_act(e, ("parse_xml", "XML", "XML"), add, l));
+                    }
+                },
+            );
             if widgets::small_button(
                 ui,
                 Icon::Link,
@@ -612,8 +648,39 @@ fn text_number_date(
             );
         });
     });
+    // Transform › Statistics reads one column; Add column › Statistics every column picked
+    let stats_ok = col_ok && (add || e.columns.len() == 1);
+    let pick_one = l.t(
+        "Click one column header only: the query becomes that column's statistic.",
+        "Cliquez sur un seul en-tête de colonne : la requête devient la statistique de cette colonne.",
+    );
     widgets::group(ui, |ui| {
         widgets::rows(ui, |ui| {
+            menu(
+                ui,
+                (Icon::Analytics, l.t("Statistics", "Statistiques")),
+                if add {
+                    l.t(
+                        "A new column with the sum, minimum, maximum, median, average, standard deviation or count of each row's values in the columns picked",
+                        "Une nouvelle colonne avec la somme, le minimum, le maximum, la médiane, la moyenne, l'écart type ou le nombre des valeurs de chaque ligne dans les colonnes choisies",
+                    )
+                } else {
+                    l.t(
+                        "The column's sum, minimum, maximum, median, average, standard deviation or count of values: the query's result becomes that one value",
+                        "La somme, le minimum, le maximum, la médiane, la moyenne, l'écart type ou le nombre de valeurs de la colonne : le résultat de la requête devient cette seule valeur",
+                    )
+                },
+                stats_ok,
+                if col_ok { pick_one } else { pick1 },
+                |ui| {
+                    for op in &STAT_OPS {
+                        if item(ui, l.t(op.1, op.2)) {
+                            acts.push(TabAct::Run(json!({"kind": "statistics", "op": op.0,
+                                "columns": e.columns, "add": add})));
+                        }
+                    }
+                },
+            );
             menu(
                 ui,
                 (Icon::Calculator, l.t("Rounding", "Arrondi")),

@@ -86,8 +86,41 @@ fn scaling_commas_before_a_literal_suffix() {
     assert_eq!(f(Value::Number(1_234_567.0), "#,0,K", us), "1,235K");
     assert_eq!(f(Value::Number(12_345.0), "#,0,.0 k€", fr), "12,3 k€");
     assert_eq!(f(Value::Number(-2500.0), "0,.0k;(0,.0k)", us), "(2.5k)");
-    // date, time and string characters stay refused unquoted: their meaning there is unknown
-    assert_eq!(f(Value::Number(1_234_567.0), "#,##0,, M", us), "<none>");
+    // date and time characters after a digit placeholder are literal, a sign-less E is dropped,
+    // AM/PM beside a digit placeholder is literal (the engine, Desktop 2.160)
+    assert_eq!(f(Value::Number(1_234_567.0), "#,##0,, M", us), "1 M");
+    assert_eq!(f(Value::Number(5.0), "0 hh:nn", us), "5 hh:nn");
+    assert_eq!(f(Value::Number(5.0), "0 E", us), "5 ");
+    assert_eq!(f(Value::Number(5.0), "0 AM/PM", us), "5 AM/PM");
+}
+
+/// A date or time token before the first digit placeholder of the first section makes a date
+/// format whose digits are literal and which keeps its first section; other letters there, and
+/// any letter in a number format, are literal (the engine, Desktop 2.160).
+#[test]
+fn date_token_before_the_first_digit_placeholder() {
+    use vb::{Value, format};
+    let us = Locale::get("en-US");
+    let f = |x: f64, s| format(Value::Number(x), s, us).unwrap_or_else(|| "<none>".into());
+    assert_eq!(f(5.0, "M 0"), "1 0");
+    assert_eq!(f(45_356.5, "M 0"), "3 0");
+    assert_eq!(f(5.0, "d 0"), "4 0");
+    assert_eq!(f(5.0, "yyyy #"), "1900 #");
+    assert_eq!(f(5000.0, "M #,##0"), "9 #,##0");
+    assert_eq!(f(1234.0, "MM 0,K"), "05 0,K");
+    assert_eq!(f(5.0, "x M 0"), "x 1 0");
+    assert_eq!(f(5.0, "AM/PM 0"), "AM 0");
+    assert_eq!(f(5.0, "ttttt 0"), "12:00:00 AM 0");
+    assert_eq!(f(-5.0, "M 0;(0)"), "12 0");
+    assert_eq!(f(-5.0, "M;d"), "12");
+    // number formats: the letter is literal
+    assert_eq!(f(5.0, "t 0"), "t 5");
+    assert_eq!(f(5.0, "e 0"), "e 5");
+    assert_eq!(f(5.0, "\\M 0"), "M 5");
+    assert_eq!(f(-5.0, "0;M 0"), "M 5");
+    assert_eq!(f(-5.0, "#;d 0"), "d 5");
+    assert_eq!(f(0.0, "0;0;M 2"), "M 2");
+    assert_eq!(f(5.0, "0 M 0"), "0 M 5");
 }
 
 #[test]

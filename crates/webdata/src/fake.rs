@@ -354,10 +354,196 @@ fn entity_set(r: &Request, base: &str, name: &str, all: Vec<serde_json::Value>) 
     Reply::new(200, "application/json;odata.metadata=minimal", body.to_string())
 }
 
-/// The synthetic site: `/data.json`, `/data.csv`, `/page.html`, `/missing` (404), `/private`
-/// (401), and the OData service at `/odata/`.
+/// The `$metadata` of [`shop`]'s OData v3 services (`/atom/`, `/verbose/`): the same entity
+/// sets, `Released` an `Edm.DateTime` as v3 has no date type.
+pub const SHOP_METADATA_V3: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<edmx:Edmx Version="1.0" xmlns:edmx="http://schemas.microsoft.com/ado/2007/06/edmx">
+  <edmx:DataServices m:DataServiceVersion="3.0" xmlns:m="http://schemas.microsoft.com/ado/2007/08/dataservices/metadata">
+    <Schema Namespace="Shop" xmlns="http://schemas.microsoft.com/ado/2009/11/edm">
+      <EntityType Name="Product">
+        <Key><PropertyRef Name="ID"/></Key>
+        <Property Name="ID" Type="Edm.Int32" Nullable="false"/>
+        <Property Name="Name" Type="Edm.String"/>
+        <Property Name="Price" Type="Edm.Decimal"/>
+        <Property Name="InStock" Type="Edm.Boolean"/>
+        <Property Name="Released" Type="Edm.DateTime"/>
+      </EntityType>
+      <EntityType Name="Category">
+        <Key><PropertyRef Name="ID"/></Key>
+        <Property Name="ID" Type="Edm.Int32" Nullable="false"/>
+        <Property Name="Name" Type="Edm.String"/>
+      </EntityType>
+      <EntityContainer Name="Container" m:IsDefaultEntityContainer="true">
+        <EntitySet Name="Products" EntityType="Shop.Product"/>
+        <EntitySet Name="Categories" EntityType="Shop.Category"/>
+      </EntityContainer>
+    </Schema>
+  </edmx:DataServices>
+</edmx:Edmx>"#;
+
+/// An HTML page of [`shop`] with two tables (one with a caption, header rows and spans) and
+/// an empty one.
+pub const SHOP_TABLES_PAGE: &str = "<!DOCTYPE html>\n<html><head><title>Prices</title></head><body>\n\
+<h1>Prices</h1>\n<table id=\"prices\"><caption>Price list</caption>\n\
+<thead><tr><th>Product</th><th>Price</th></tr></thead>\n\
+<tbody><tr><td>Chai</td><td>18.00</td></tr><tr><td>Chang</td><td>19.50</td></tr></tbody></table>\n\
+<p>Stock<table><tr><td>Tofu<td>4<tr><td>Konbu<td>0</table>\n\
+<table></table></body></html>";
+
+/// Days since 1970-01-01 of a `YYYY-MM-DD` date.
+fn unix_days(d: &str) -> i64 {
+    let mut it = d.split('-').map(|p| p.parse::<i64>().unwrap_or(1));
+    let (y, m, dd) = (
+        it.next().unwrap_or(1970),
+        it.next().unwrap_or(1),
+        it.next().unwrap_or(1),
+    );
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + dd - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// An entity set of [`shop`]'s v3 services, as an Atom feed (`atom`) or verbose JSON: `$filter`
+/// (whole numbers), `$top`, `$select` and paging two entities a page.
+fn legacy_set(r: &Request, base: &str, prefix: &str, name: &str, atom: bool) -> Reply {
+    let mut rows: Vec<serde_json::Value> = if name == "Products" {
+        PRODUCTS
+            .iter()
+            .map(|p| serde_json::json!({"ID": p.0, "Name": p.1, "Price": p.2, "InStock": p.3, "Released": p.4}))
+            .collect()
+    } else {
+        vec![
+            serde_json::json!({"ID": 1, "Name": "Beverages"}),
+            serde_json::json!({"ID": 2, "Name": null}),
+        ]
+    };
+    if let Some(f) = r.query("$filter") {
+        rows.retain(|e| keep(e, &f));
+    }
+    if let Some(t) = r.query("$top").and_then(|t| t.parse::<usize>().ok()) {
+        rows.truncate(t);
+    }
+    if let Some(sel) = r.query("$select") {
+        let keep: Vec<&str> = sel.split(',').collect();
+        for e in &mut rows {
+            if let Some(o) = e.as_object_mut() {
+                o.retain(|k, _| keep.contains(&k.as_str()));
+            }
+        }
+    }
+    let skip = r
+        .query("$skiptoken")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+    let page: Vec<&serde_json::Value> = rows.iter().skip(skip).take(PAGE).collect();
+    let next = (skip + PAGE < rows.len()).then(|| {
+        let mut q: Vec<String> = r
+            .target
+            .split_once('?')
+            .map(|(_, q)| {
+                q.split('&')
+                    .filter(|kv| !kv.starts_with("$skiptoken="))
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        q.push(format!("$skiptoken={}", skip + PAGE));
+        format!("{name}?{}", q.join("&"))
+    });
+    if atom {
+        let mut x = format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<feed xml:base=\"{base}{prefix}\" \
+             xmlns=\"http://www.w3.org/2005/Atom\" xmlns:d=\"http://schemas.microsoft.com/ado/2007/08/dataservices\" \
+             xmlns:m=\"http://schemas.microsoft.com/ado/2007/08/dataservices/metadata\">\n\
+             <id>{base}{prefix}{name}</id><title type=\"text\">{name}</title>\
+             <link rel=\"self\" title=\"{name}\" href=\"{name}\" />\n"
+        );
+        for e in page {
+            x.push_str("<entry><title /><content type=\"application/xml\"><m:properties>");
+            for (k, v) in e.as_object().into_iter().flatten() {
+                let ty = match k.as_str() {
+                    "ID" => " m:type=\"Edm.Int32\"",
+                    "Price" => " m:type=\"Edm.Decimal\"",
+                    "InStock" => " m:type=\"Edm.Boolean\"",
+                    "Released" => " m:type=\"Edm.DateTime\"",
+                    _ => "",
+                };
+                match v {
+                    serde_json::Value::Null => x.push_str(&format!("<d:{k} m:null=\"true\" />")),
+                    serde_json::Value::String(s) if k == "Released" => {
+                        x.push_str(&format!("<d:{k}{ty}>{s}T00:00:00</d:{k}>"));
+                    }
+                    serde_json::Value::String(s) => {
+                        x.push_str(&format!("<d:{k}{ty}>{}</d:{k}>", xml_escape(s)));
+                    }
+                    other => x.push_str(&format!("<d:{k}{ty}>{other}</d:{k}>")),
+                }
+            }
+            x.push_str("</m:properties></content></entry>\n");
+        }
+        if let Some(n) = next {
+            x.push_str(&format!("<link rel=\"next\" href=\"{}\" />\n", xml_escape(&n)));
+        }
+        x.push_str("</feed>");
+        return Reply::new(200, "application/atom+xml;type=feed;charset=utf-8", x);
+    }
+    let results: Vec<serde_json::Value> = page
+        .into_iter()
+        .map(|e| {
+            let mut e = e.clone();
+            if let Some(o) = e.as_object_mut() {
+                if let Some(serde_json::Value::String(d)) = o.get("Released") {
+                    let ms = unix_days(d) * 86_400_000;
+                    o.insert("Released".into(), serde_json::json!(format!("/Date({ms})/")));
+                }
+                o.insert(
+                    "__metadata".into(),
+                    serde_json::json!({"uri": format!("{base}{prefix}{name}"), "type": "Shop.Product"}),
+                );
+            }
+            e
+        })
+        .collect();
+    let mut d = serde_json::json!({ "results": results });
+    if let Some(n) = next {
+        d["__next"] = serde_json::json!(format!("{base}{prefix}{n}"));
+    }
+    Reply::json(serde_json::json!({ "d": d }).to_string())
+}
+
+/// The synthetic site: `/data.json`, `/data.csv`, `/page.html` (an empty table),
+/// `/tables.html` ([`SHOP_TABLES_PAGE`]), `/missing` (404), `/private` (401), the OData v4
+/// service at `/odata/`, and the same entity sets from OData v3 services that answer in Atom XML
+/// (`/atom/`) and in verbose JSON (`/verbose/`), whatever the request accepts.
 pub fn shop(r: &Request, base: &str) -> Reply {
     match r.path() {
+        "/tables.html" => Reply::new(200, "text/html; charset=utf-8", SHOP_TABLES_PAGE),
+        "/atom" | "/atom/" => Reply::new(
+            200,
+            "application/atomsvc+xml;charset=utf-8",
+            format!(
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<service xml:base=\"{base}/atom/\" \
+                 xmlns=\"http://www.w3.org/2007/app\" xmlns:atom=\"http://www.w3.org/2005/Atom\">\
+                 <workspace><atom:title>Default</atom:title>\
+                 <collection href=\"Products\"><atom:title>Products</atom:title></collection>\
+                 <collection href=\"Categories\"><atom:title>Categories</atom:title></collection>\
+                 </workspace></service>"
+            ),
+        ),
+        "/verbose" | "/verbose/" => Reply::json(r#"{"d": {"EntitySets": ["Products", "Categories"]}}"#),
+        "/atom/$metadata" | "/verbose/$metadata" => Reply::new(200, "application/xml", SHOP_METADATA_V3),
+        "/atom/Products" => legacy_set(r, base, "/atom/", "Products", true),
+        "/atom/Categories" => legacy_set(r, base, "/atom/", "Categories", true),
+        "/verbose/Products" => legacy_set(r, base, "/verbose/", "Products", false),
+        "/verbose/Categories" => legacy_set(r, base, "/verbose/", "Categories", false),
         "/data.json" => {
             Reply::json(r#"[{"id": 1, "name": "Ann", "score": 9.5}, {"id": 2, "name": "Bob", "score": 7}]"#)
         }
@@ -527,7 +713,15 @@ pub fn sharepoint(r: &Request, base: &str) -> Reply {
         };
     }
     if api == format!("{tasks}/DefaultView/ViewFields") {
-        return json(serde_json::json!({"Items": ["Title", "Done"]}));
+        return json(serde_json::json!({"Items": ["Title", "Done", "Owner"]}));
+    }
+    if api == format!("{tasks}/fields") {
+        return json(serde_json::json!({"value": [
+            {"InternalName": "Title", "TypeAsString": "Text", "LookupField": ""},
+            {"InternalName": "Done", "TypeAsString": "Boolean", "LookupField": ""},
+            {"InternalName": "Owner", "TypeAsString": "User", "LookupField": ""},
+            {"InternalName": "Tags", "TypeAsString": "LookupMulti", "LookupField": "Label"},
+        ]}));
     }
     if api == format!("{tasks}/items") {
         let all = [
@@ -536,6 +730,19 @@ pub fn sharepoint(r: &Request, base: &str) -> Reply {
             serde_json::json!({"odata.type": "SP.Data.TasksListItem", "Id": 3, "Title": "Ship", "Done": false, "Owner": null}),
         ];
         let select = r.query("$select");
+        // as SharePoint, a field of a lookup is selected only with the lookup expanded
+        let expand = r.query("$expand").unwrap_or_default();
+        if let Some(s) = &select
+            && s.split(',')
+                .filter_map(|f| f.split_once('/'))
+                .any(|(l, _)| !expand.split(',').any(|e| e == l))
+        {
+            return Reply::new(
+                400,
+                "application/json",
+                r#"{"error":{"message":{"value":"The $expand query string must contain the lookup."}}}"#,
+            );
+        }
         let skip = r
             .query("$skiptoken")
             .and_then(|s| s.parse::<usize>().ok())
@@ -546,7 +753,7 @@ pub fn sharepoint(r: &Request, base: &str) -> Reply {
             .take(2)
             .map(|v| match &select {
                 Some(s) => {
-                    let keep: Vec<&str> = s.split(',').collect();
+                    let keep: Vec<&str> = s.split(',').map(|f| f.split('/').next().unwrap_or(f)).collect();
                     let o: serde_json::Map<String, serde_json::Value> = v
                         .as_object()
                         .into_iter()
@@ -564,6 +771,9 @@ pub fn sharepoint(r: &Request, base: &str) -> Reply {
             let mut next = format!("{base}/sites/team/_api/web{tasks}/items?$skiptoken={}", skip + 2);
             if let Some(s) = &select {
                 next.push_str(&format!("&$select={s}"));
+            }
+            if !expand.is_empty() {
+                next.push_str(&format!("&$expand={expand}"));
             }
             body["odata.nextLink"] = serde_json::json!(next);
         }

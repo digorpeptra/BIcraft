@@ -15,6 +15,7 @@ use crate::app::{App, Then, clip};
 use crate::backstage::fmt_date;
 use crate::i18n::Lang;
 use crate::prefs::{AUTOSAVE_EVERY_SECS, AUTOSAVE_IDLE_SECS, AUTOSAVE_MAX_SECS, AUTOSAVE_MIN_SECS, Autosave};
+use crate::source::Origin;
 use crate::theme::{self, Tokens};
 use crate::widgets;
 
@@ -111,6 +112,56 @@ fn offer_note(l: Lang, o: &Value) -> Option<&'static str> {
     }
 }
 
+/// What a recovered session cannot get back: the data folder or cache file its edits read is
+/// gone (the offer's `data_missing`).
+fn data_note(l: Lang, o: &Value) -> Option<&'static str> {
+    let missing = o.get("data_missing").and_then(Value::as_array)?;
+    let has = |k: &str| missing.iter().any(|m| m.as_str() == Some(k));
+    match (has("data_root"), has("cache_abf")) {
+        (false, false) => None,
+        (true, false) => Some(l.t(
+            "The data folder these edits read files from is gone: tables reading it will show no data.",
+            "Le dossier de données que lisaient ces modifications n'existe plus : les tables qui le lisent n'afficheront pas de données.",
+        )),
+        (false, true) => Some(l.t(
+            "The cache file these edits read their data from is gone: the project's own data is shown instead.",
+            "Le fichier de cache d'où ces modifications lisaient leurs données n'existe plus : les données du projet lui-même sont affichées.",
+        )),
+        (true, true) => Some(l.t(
+            "The data folder and the cache file these edits read are gone: some tables will show no data.",
+            "Le dossier de données et le fichier de cache que lisaient ces modifications n'existent plus : certaines tables n'afficheront pas de données.",
+        )),
+    }
+}
+
+/// Where a journal a running session holds is open: this window (another tab) or another
+/// instance, named by its process id and start time.
+fn held_text(l: Lang, h: &Value) -> String {
+    if h.get("this_instance").and_then(Value::as_bool) == Some(true) {
+        return l
+            .t(
+                "Open in another tab of this window: its edits are still being made there.",
+                "Ouvert dans un autre onglet de cette fenêtre : ses modifications y sont encore en cours.",
+            )
+            .to_string();
+    }
+    let pid = h.get("pid").and_then(Value::as_u64).unwrap_or(0);
+    let started = h.get("started_ms").and_then(Value::as_u64).unwrap_or(0) / 1000;
+    format!(
+        "{} {pid}, {} {}{}",
+        l.t(
+            "Open in another running BIcraft (process",
+            "Ouvert dans un autre BIcraft en cours d'exécution (processus"
+        ),
+        l.t("started", "démarré le"),
+        fmt_date(started),
+        l.t(
+            "): save or close it there.",
+            ") : enregistrez-le ou fermez-le là-bas."
+        )
+    )
+}
+
 /// The recovery prompt: the open file has edits another session left unsaved.
 pub fn prompt(app: &mut App, ctx: &egui::Context) {
     if app.confirm.is_some() || app.form.is_some() || app.palette.is_some() {
@@ -158,6 +209,10 @@ pub fn prompt(app: &mut App, ctx: &egui::Context) {
                 ui.add_space(6.0);
                 let color = if recoverable { t.text_dim } else { t.err_text };
                 ui.label(RichText::new(format!("⚠ {note}")).color(color));
+            }
+            if let Some(note) = data_note(l, &offer) {
+                ui.add_space(6.0);
+                ui.label(RichText::new(format!("⚠ {note}")).color(t.text_dim));
             }
             ui.add_space(10.0);
             let w = ui.available_width();
@@ -213,17 +268,39 @@ pub fn answer(app: &mut App, what: &'static str, r: Result<Value, String>) {
     let l = app.lang;
     match (what, r) {
         ("recovery.list", Ok(v)) => {
-            app.recovery.all = Some(
-                v.get("offers")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default(),
-            );
+            // the journals other running sessions hold come after, each naming its instance
+            let rows = ["offers", "held"]
+                .iter()
+                .filter_map(|k| v.get(*k).and_then(Value::as_array))
+                .flatten()
+                .cloned()
+                .collect();
+            app.recovery.all = Some(rows);
         }
         ("recovery.list", Err(_)) => app.recovery.all = Some(Vec::new()),
         ("recovery.apply", Ok(v)) => {
             let n = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
-            if v.get("complete").and_then(Value::as_bool) == Some(true) {
+            let data_errors: Vec<&str> = v
+                .pointer("/data/errors")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|e| e.get("error").and_then(Value::as_str))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if v.get("complete").and_then(Value::as_bool) == Some(true) && !data_errors.is_empty() {
+                app.error = Some(format!(
+                    "⚠ {} {}; {}: {}",
+                    l.t("Recovered", "Récupéré :"),
+                    edits_text(l, n("applied")),
+                    l.t(
+                        "some tables will show no data",
+                        "certaines tables n'afficheront pas de données"
+                    ),
+                    clip(&data_errors.join("; "), 400)
+                ));
+            } else if v.get("complete").and_then(Value::as_bool) == Some(true) {
                 app.status = format!(
                     "{} {}",
                     l.t("Recovered", "Récupéré :"),
@@ -297,8 +374,9 @@ fn rows(app: &mut App, now: f64) -> Vec<Value> {
 
 /// The File view's Home section: files with unsaved edits left by earlier sessions (nothing
 /// when there are none). Open opens the file; the prompt then offers to recover. A model never
-/// saved has no file to open: its Recover replaces the open document's content with it (as New
-/// model does), so it needs an open document without unsaved edits.
+/// saved has no file to open: on the desktop (its own recovery folder) its Recover opens it in
+/// a new tab of its own ([`Origin::Recovered`]); elsewhere it replaces the open document's
+/// content with it (as New model does), so it needs an open document without unsaved edits.
 pub fn home_section(app: &mut App, ui: &mut Ui) {
     let now = ui.ctx().input(|i| i.time);
     let rows = rows(app, now);
@@ -326,9 +404,12 @@ pub fn home_section(app: &mut App, ui: &mut Ui) {
     );
     ui.add_space(6.0);
     let mut open: Option<String> = None;
-    let mut recover: Option<String> = None;
+    let mut recover: Option<(String, String)> = None;
     let reader = app.access.as_deref() == Some("reader");
-    let can_recover_new = app.loaded.is_some() && !reader;
+    // the desktop's own recovery folder: a never-saved model comes back in a new tab of its own;
+    // elsewhere (a server's journals) it replaces the open tab's content
+    let new_tab = app.shell.recovery_list.is_some();
+    let can_recover_new = (new_tab || app.loaded.is_some()) && !reader;
     for (i, o) in rows.iter().take(MAX_ROWS).enumerate() {
         let untitled = o.get("base").and_then(Value::as_str) == Some("untitled");
         let path = if untitled {
@@ -342,6 +423,8 @@ pub fn home_section(app: &mut App, ui: &mut Ui) {
             .filter(|s| !s.is_empty())
             .unwrap_or(path);
         let gone = o.get("base").and_then(Value::as_str) == Some("missing");
+        // held by a running session: nothing to recover here, the row says where it is open
+        let held = o.get("held").filter(|h| h.is_object());
         ui.push_id(("bicraft-recovery-row", i), |ui| {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
@@ -351,12 +434,15 @@ pub fn home_section(app: &mut App, ui: &mut Ui) {
                             .font(theme::bold(13.0))
                             .color(t.text),
                     );
-                    ui.label(
-                        RichText::new(format!("{} · {}", clip(path, 120), offer_detail(l, o)))
-                            .small()
-                            .color(t.text_dim),
-                    );
+                    let detail = match held {
+                        Some(h) => format!("{} · {}", clip(path, 120), held_text(l, h)),
+                        None => format!("{} · {}", clip(path, 120), offer_detail(l, o)),
+                    };
+                    ui.label(RichText::new(detail).small().color(t.text_dim));
                 });
+                if held.is_some() {
+                    return;
+                }
                 if untitled {
                     let ok = can_recover_new && o.get("recoverable").and_then(Value::as_bool) == Some(true);
                     let why = if reader {
@@ -372,7 +458,10 @@ pub fn home_section(app: &mut App, ui: &mut Ui) {
                         .on_disabled_hover_text(why)
                         .clicked()
                     {
-                        recover = o.get("id").and_then(Value::as_str).map(str::to_string);
+                        recover = o
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(|id| (id.to_string(), label.to_string()));
                     }
                 } else if ui
                     .add_enabled(
@@ -388,12 +477,19 @@ pub fn home_section(app: &mut App, ui: &mut Ui) {
         ui.add_space(4.0);
     }
     ui.add_space(14.0);
-    if let Some(id) = recover {
+    if let Some((id, name)) = recover {
         app.recovery.seen.insert(id.clone());
-        app.run(
-            call("recovery.apply", json!({"id": id})),
-            Then::Recovery("recovery.apply"),
-        );
+        app.recovery.all = None;
+        app.recovery.read_at = None;
+        if new_tab {
+            let lang = app.ui_tag.clone();
+            app.open_origin(Origin::Recovered { id, name, lang });
+        } else {
+            app.run(
+                call("recovery.apply", json!({"id": id})),
+                Then::Recovery("recovery.apply"),
+            );
+        }
         app.close_backstage_now = true;
     }
     if let Some(p) = open {

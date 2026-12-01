@@ -1,9 +1,16 @@
 [package]
 name = "bicraft-cli"
-description = "The bicraft command-line tool"
+description = "Command-line tool and MCP server that create, read, edit, validate and convert Power BI files (PBIX, PBIT, PBIP, PBIR, TMDL, TMSL) and check DAX against the model, in pure Rust"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
+readme = "../../README.md"
+keywords = ["power-bi", "pbix", "pbip", "dax", "mcp"]
+categories = ["command-line-utilities", "parser-implementations", "development-tools"]
 
 [[bin]]
 name = "bicraft-cli"

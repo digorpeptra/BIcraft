@@ -12,7 +12,7 @@
 //! bicraft-cli dax-query PATH (QUERY | --file PATH) [--max-rows N] [--timeout-ms N] [--no-cache-abf] [--as-of DATE] [--cache-abf F]
 //!                                                           # dax.evaluate over the file's data
 //! bicraft-cli refresh PATH [--allow-connector databricks]... [--table T]... [--external-links] [--data-root DIR]
-//!                                                           # model.refresh (token: BICRAFT_DATABRICKS_TOKEN)
+//!                                                           # model.refresh (tokens: BICRAFT_DATABRICKS_TOKEN, BICRAFT_SNOWFLAKE_TOKEN)
 //! bicraft-cli new-project DIR NAME [--format tmdl|tmsl] [--open PATH]
 //!                                                           # project.new (from PATH's model)
 //! bicraft-cli inspect PATH                                 # file.open + file.inspect
@@ -44,7 +44,7 @@
 //!                 [--format-culture NAME] [--as-of DATE]    # report.render
 //! bicraft-cli export-pdf PATH [--out F.pdf] [--pages all|current|2-4|NAMES] [--hidden]  # report.export_pdf
 //! bicraft-cli mcp                                          # MCP server on stdio
-//! bicraft-cli mcp --view [--view-port N] [--open] [--lang TAG] [--no-open-button]  # ... plus the live viewer
+//! bicraft-cli mcp --view [--view-port N] [--open] [--lang TAG] [--no-open-button] [--read-only]  # ... plus the live viewer (a reader)
 //! bicraft-cli serve --root DIR [--listen ADDR] [--allow-network] [--allow-origin O]... [--max-body-bytes N] [--queue N]
 //!               [auth flags: --auth-config F, --public-url U, --oidc-issuer U, --api-tokens F,
 //!               --trusted-proxy CIDR, --grant SUBJECT=WORKSPACES, --reader-grant ..., ... (docs/auth.md)]
@@ -131,6 +131,7 @@ const USAGE: &str = "usage: bicraft-cli commands [FILTER]
                             [--data-root DIR] [--backup]
                             (PBIX: writes the new rows into the file's DataModel; PBIP: into
                             .pbi/bicraft-data.bin; the Databricks token comes from BICRAFT_DATABRICKS_TOKEN,
+                            the Snowflake token from BICRAFT_SNOWFLAKE_TOKEN or BICRAFT_SNOWFLAKE_TOKEN_FILE,
                             else a masked prompt, never an argument)
        bicraft-cli new-project DIR NAME [--format tmdl|tmsl] [--open PATH]
        bicraft-cli inspect PATH
@@ -177,7 +178,7 @@ const USAGE: &str = "usage: bicraft-cli commands [FILTER]
        bicraft-cli env apply PATH PROFILE [--env-file FILE] [--dry-run]
        bicraft-cli env check PATH PROFILE [--env-file FILE]
                         (profiles of bicraft.env.yaml; check exits 1 when the profile leaves gaps)
-       bicraft-cli mcp [--view [--view-port N] [--open] [--lang TAG] [--no-open-button]]
+       bicraft-cli mcp [--view [--view-port N] [--open] [--lang TAG] [--no-open-button] [--read-only]]
        bicraft-cli serve --root DIR [--listen 127.0.0.1:7878] [--allow-network] [--allow-origin ORIGIN]...
                          [--max-body-bytes N] [--queue N]
                          [--auth-config FILE] [--public-url URL] [--allow-host HOST]...
@@ -237,6 +238,7 @@ const USAGE: &str = "usage: bicraft-cli commands [FILTER]
        bicraft-cli export-pdf PATH [--out FILE.pdf] [--pages all|current|2-4|NAME,NAME] [--hidden]
                            [--title TEXT] [--scale N] [--font-dir DIR]... [--no-system-fonts]
                            [--data-root DIR] [--lang TAG] [--format-culture NAME] [--as-of DATE]
+                           [--high-contrast]
        --cache-abf: a PBIP's data is read from CACHE.abf (read-only, never written) instead of its
                         own .pbi/cache.abf, e.g. from a throwaway copy of a project
        render/view languages: --lang TAG = generated text (auto titles, (Blank), Total);

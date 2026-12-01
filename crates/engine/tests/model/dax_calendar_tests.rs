@@ -253,13 +253,14 @@ fn dates_to_date_over_a_calendar() {
         value(&mut s, &format!("CALCULATE(COUNTROWS(DATESYTD(Greg)), {MAY15})")),
         json!(136.0)
     );
-    // a calendar without a Date category: positions are its months (Year, Month of Year)
+    // a calendar without a Date category: positions are its months (Year, Month of Year), and
+    // the table has a row per row of the calendar's table, January to May (the engine)
     assert_eq!(
         value(
             &mut s,
             "CALCULATE(COUNTROWS(DATESYTD(YMQ)), Cal[Year] = 2024, Cal[MonthNo] = 5)"
         ),
-        json!(5.0)
+        json!(152.0)
     );
     assert_eq!(
         value(
@@ -533,7 +534,9 @@ fn dateadd_extension_and_truncation() {
         ("", 7.0, "2023-03-25", "2023-03-31"),
         (", EXTENDING", 7.0, "2023-03-25", "2023-03-31"),
         (", PRECISE", 4.0, "2023-03-25", "2023-03-28"),
-        (", ENDALIGNED", 4.0, "2023-03-28", "2023-03-31"),
+        // the engine: each day keeps its index, the period's last day goes to the target's
+        // last day (March 25, 26, 27 and 31)
+        (", ENDALIGNED", 4.0, "2023-03-25", "2023-03-31"),
     ] {
         assert_eq!(
             span(&mut s, &format!("DATEADD(Greg, 1, MONTH{ext})"), feb),
@@ -597,16 +600,16 @@ fn sameperiodlastyear_over_a_calendar() {
 
 #[test]
 fn dateadd_by_quarter_on_a_month_grain_calendar() {
-    // the page's context-clearing example: Year and Month of Year browsed, a quarter back
+    // the page's context-clearing example: Year and Month of Year browsed, a quarter back; the
+    // engine refuses it (no Month of Quarter category), a year back works (Month of Year)
     let mut s = session();
-    let q = |m: u32| {
-        format!("CALCULATE(CALCULATE([Q], DATEADD(YMQ, -1, QUARTER)), Cal[Year] = 2024, Cal[MonthNo] = {m})")
+    let q = |m: u32, unit: &str| {
+        format!("CALCULATE(CALCULATE([Q], DATEADD(YMQ, -1, {unit})), Cal[Year] = 2024, Cal[MonthNo] = {m})")
     };
-    // April 2024 → January 2024, May → February (29 days)
-    assert_eq!(value(&mut s, &q(4)), json!(31.0));
-    assert_eq!(value(&mut s, &q(5)), json!(29.0));
-    // January 2024 → October 2023
-    assert_eq!(value(&mut s, &q(1)), json!(31.0));
+    let e = error(&mut s, &q(4, "QUARTER"));
+    assert!(e.contains("month of quarter"), "{e}");
+    // May 2024 → May 2023
+    assert_eq!(value(&mut s, &q(5, "YEAR")), json!(31.0));
 }
 
 // --- DATESINPERIOD and DATESBETWEEN --------------------------------------------------------------
@@ -653,14 +656,21 @@ fn datesinperiod_over_a_calendar() {
         ),
         json!(7.0)
     );
-    // a start the calendar does not have, or no interval: empty
-    for args in ["DATE(2030, 1, 1), -1, YEAR", "DATE(2024, 1, 10), 0, DAY"] {
-        assert_eq!(
-            value(&mut s, &format!("CALCULATE([Q], {})", dip(args))),
-            Value::Null,
-            "{args}"
-        );
-    }
+    // no interval: empty; a start the calendar does not have: every day (the engine)
+    assert_eq!(
+        value(
+            &mut s,
+            &format!("CALCULATE([Q], {})", dip("DATE(2024, 1, 10), 0, DAY"))
+        ),
+        Value::Null
+    );
+    assert_eq!(
+        value(
+            &mut s,
+            &format!("CALCULATE([Q], {})", dip("DATE(2030, 1, 1), -1, YEAR"))
+        ),
+        json!(731.0)
+    );
 }
 
 #[test]
@@ -890,17 +900,18 @@ fn rollupissubtotal_filters_apply_to_their_level() {
     );
     assert_eq!(regions(&grand), regions(&base));
     assert_eq!(grand.len(), base.len());
-    // two filters for one level are an error
-    let e = s
-        .execute(
-            "dax.evaluate",
-            &json!({"query": format!(
-                "EVALUATE ADDMISSINGITEMS(Region[Region], {sc}, ROLLUPISSUBTOTAL(Region[Region], [IsTotal], \
-                 TREATAS({{\"East\"}}, Region[Region]), TREATAS({{\"West\"}}, Region[Region])))"
-            )}),
+    // two filters of one level both apply (the engine): East and West keep no missing region,
+    // East-and-North and North-and-West keep North
+    let both = |a: &str, b: &str| {
+        format!(
+            "EVALUATE ADDMISSINGITEMS(Region[Region], {sc}, ROLLUPISSUBTOTAL(Region[Region], [IsTotal], \
+             TREATAS({{{a}}}, Region[Region]), TREATAS({{{b}}}, Region[Region])))"
         )
-        .unwrap_err();
-    assert!(e.contains("two filters"), "{e}");
+    };
+    let none = rows(&mut s, &both("\"East\"", "\"West\""));
+    assert!(!regions(&none).contains(&"North".to_string()), "{none:?}");
+    let north = rows(&mut s, &both("\"East\", \"North\"", "\"North\", \"West\""));
+    assert!(regions(&north).contains(&"North".to_string()), "{north:?}");
 }
 
 #[test]
@@ -936,12 +947,13 @@ fn two_rollupissubtotal_are_crossed() {
     names.sort();
     names.dedup();
     assert_eq!(names.len(), n, "{level:?}");
-    // the grand total level of both (IsR TRUE, IsP TRUE): one row
+    // the grand total level of both (IsR TRUE, IsP TRUE) has no row in the table and none is
+    // added (the engine)
     assert_eq!(
         all.iter()
             .filter(|r| r["[IsR]"] == json!(true) && r["[IsP]"] == json!(true))
             .count(),
-        1,
+        0,
         "{all:?}"
     );
 }

@@ -126,6 +126,19 @@ fn lit(s: &str) -> Value {
     json!({"Literal": {"Value": s}})
 }
 
+/// A Percent bound of `[Total]` as Power BI Desktop 2.160.1151.0 saved one (2026-12-01, a
+/// table's font colour rule "Percent" in its dialog, our synthetic model).
+fn range_percent(fraction: f64) -> Value {
+    let agg = |f: u64| {
+        json!({"ScopedEval": {
+            "Expression": {"Aggregation": {
+                "Expression": {"ScopedEval": {"Expression": total(), "Scope": [{"AllRolesRef": {}}]}},
+                "Function": f}},
+            "Scope": []}})
+    };
+    json!({"RangePercent": {"Min": agg(3), "Max": agg(4), "Percent": fraction}})
+}
+
 /// Runs `visual.conditional`, checks re-running it is a no-op, and returns the result.
 fn cond(s: &mut Session, v: &str, item: Value) -> Value {
     let mut params = item.clone();
@@ -978,7 +991,8 @@ fn whole_visual_targets_write_their_object_without_selector() {
 }
 
 /// Gradient Percent stops (G54): `{color, value, percent: true}` writes the stop's value as the
-/// Percent rules' bound (inferred shape), reads back as written, and takes 0 to 100 only.
+/// Percent rules' bound (Desktop 2.160.1151.0 draws a gradient stop of that shape at that
+/// percent; its dialog offers no Percent stop), reads back as written, and takes 0 to 100 only.
 #[test]
 fn gradient_stops_take_percents() {
     let mut s = session();
@@ -994,19 +1008,8 @@ fn gradient_stops_take_percents() {
     cond(&mut s, &chart, json!({"target": "data_color", "rule": rule}));
     let g = &objects(&s, &chart)["dataPoint"][0]["properties"]["fill"]["solid"]["color"]["expr"]["FillRule"]
         ["FillRule"]["linearGradient3"];
-    let agg = |f: u64| json!({"Aggregation": {"Expression": total(), "Function": f}});
     // a Percent stop's value is the Percent rules' bound of the gradient's input
-    assert_eq!(
-        g["mid"]["value"],
-        json!({"Arithmetic": {
-            "Left": agg(3),
-            "Right": {"Arithmetic": {
-                "Left": {"Arithmetic": {"Left": agg(4), "Right": agg(3), "Operator": 1}},
-                "Right": lit("0.5D"),
-                "Operator": 2}},
-            "Operator": 0}}),
-        "{g}"
-    );
+    assert_eq!(g["mid"]["value"], range_percent(0.5), "{g}");
     assert_eq!(g["max"]["value"], lit("1000D"), "{g}");
     let props = extract_props(visual(&s, &chart));
     assert_eq!(props["conditional"][0]["rule"], rule, "{props}");
@@ -1026,8 +1029,9 @@ fn gradient_stops_take_percents() {
     }
 }
 
-/// Rules' Percent bounds (G54): `percent: true` writes each bound as `Min + (Max - Min) * p`
-/// of the rule field, reads back as written, and takes 0 to 100 only.
+/// Rules' Percent bounds (G54): `percent: true` writes each bound as Desktop 2.160.1151.0 saves
+/// a Percent rule (`RangePercent`; a chart with BIcraft's older `Arithmetic` shape drew nothing
+/// in Desktop), reads back as written, reads the older shape too, and takes 0 to 100 only.
 #[test]
 fn rules_take_percent_bounds() {
     let mut s = session();
@@ -1047,16 +1051,9 @@ fn rules_take_percent_bounds() {
     );
     let c =
         &objects(&s, &chart)["dataPoint"][0]["properties"]["fill"]["solid"]["color"]["expr"]["Conditional"];
-    let agg = |f: u64| json!({"Aggregation": {"Expression": total(), "Function": f}});
     assert_eq!(
         c["Cases"][0]["Condition"]["Comparison"]["Right"],
-        json!({"Arithmetic": {
-            "Left": agg(3),
-            "Right": {"Arithmetic": {
-                "Left": {"Arithmetic": {"Left": agg(4), "Right": agg(3), "Operator": 1}},
-                "Right": lit("0.67D"),
-                "Operator": 2}},
-            "Operator": 0}}),
+        range_percent(0.67),
         "{c}"
     );
     assert_eq!(
@@ -1068,6 +1065,28 @@ fn rules_take_percent_bounds() {
     assert_eq!(
         props["conditional"][0]["rule"]["rules"]["cases"], cases,
         "{props}"
+    );
+    // BIcraft's shape before 2026-12-01 still reads as the same Percent bound
+    let mut old = visual(&s, &chart).clone();
+    let agg = |f: u64| json!({"Aggregation": {"Expression": total(), "Function": f}});
+    let r = old
+        .visual_extra
+        .get_mut("objects")
+        .and_then(|o| {
+            o.pointer_mut("/dataPoint/0/properties/fill/solid/color/expr/Conditional/Cases/0/Condition/Comparison/Right")
+        })
+        .unwrap();
+    *r = json!({"Arithmetic": {
+        "Left": agg(3),
+        "Right": {"Arithmetic": {
+            "Left": {"Arithmetic": {"Left": agg(4), "Right": agg(3), "Operator": 1}},
+            "Right": lit("0.67D"),
+            "Operator": 2}},
+        "Operator": 0}});
+    assert_eq!(
+        extract_props(&old)["conditional"][0]["rule"]["rules"]["cases"],
+        cases,
+        "{old:?}"
     );
     schema_ok(&mut s);
     let pg = page(&s);

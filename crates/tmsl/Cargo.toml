@@ -1,9 +1,15 @@
 [package]
 name = "bicraft-tmsl"
-description = "L3: TMSL JSON (model.bim, PBIT DataModelSchema) <-> semantic model"
+description = "Reader and writer of TMSL JSON (model.bim, the PBIT DataModelSchema) for Power BI semantic models; part of BIcraft"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
+keywords = ["power-bi", "tmsl", "tabular", "model-bim"]
+categories = ["parser-implementations"]
 
 [dependencies]
 bicraft-model.workspace = true

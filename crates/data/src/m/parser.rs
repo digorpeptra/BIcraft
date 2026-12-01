@@ -290,6 +290,7 @@ impl Parser<'_> {
                     Rc::new(vec![Param {
                         name: "_".into(),
                         optional: false,
+                        ty: None,
                     }]),
                     Rc::new(body),
                 ))
@@ -356,10 +357,14 @@ impl Parser<'_> {
             let optional =
                 matches!(self.peek_at(1), Tok::Ident(_) | Tok::Quoted(_)) && self.eat_kw("optional");
             let name = self.name().ok()?;
+            let mut ty = None;
             if self.eat_kw("as") {
-                self.nullable_primitive().ok()?;
+                let t = self.nullable_primitive().ok()?;
+                if t.kind != Kind::Any {
+                    ty = Some(t);
+                }
             }
-            params.push(Param { name, optional });
+            params.push(Param { name, optional, ty });
             if self.eat(")") {
                 return Some(params);
             }
@@ -705,14 +710,23 @@ impl Parser<'_> {
             }
             Tok::Ident(s) if s == "function" && matches!(self.peek_at(1), Tok::Punct("(")) => {
                 self.bump();
-                // Function types: parameters and return type are parsed and ignored.
-                if self.params().is_none() {
+                // Function types keep their parameters and return type (`Type.FunctionParameters`).
+                let Some(params) = self.params() else {
                     return Err(self.err_here("bad function type"));
-                }
-                if self.eat_kw("as") {
-                    self.nullable_primitive()?;
-                }
-                Ok(TypeExpr::Prim(MType::prim(Kind::Function)))
+                };
+                let returns = if self.eat_kw("as") {
+                    self.nullable_primitive()?
+                } else {
+                    MType::any()
+                };
+                let params = params
+                    .into_iter()
+                    .map(|p| (p.name, p.ty.unwrap_or_else(MType::any), p.optional))
+                    .collect();
+                Ok(TypeExpr::Prim(MType::function(super::value::FnSig {
+                    params,
+                    returns,
+                })))
             }
             Tok::Ident(s) if primitive(&s).is_some() => {
                 self.bump();
@@ -728,25 +742,24 @@ impl Parser<'_> {
                 self.bump();
                 let mut fields = Vec::new();
                 if self.eat("]") {
-                    return Ok(TypeExpr::Record(fields));
+                    return Ok(TypeExpr::Record(fields, false));
                 }
                 loop {
                     if self.eat("...") {
                         self.expect("]")?;
-                        return Ok(TypeExpr::Record(fields));
+                        return Ok(TypeExpr::Record(fields, true));
                     }
-                    if matches!(self.peek_at(1), Tok::Ident(_) | Tok::Quoted(_)) {
-                        self.eat_kw("optional");
-                    }
+                    let optional =
+                        matches!(self.peek_at(1), Tok::Ident(_) | Tok::Quoted(_)) && self.eat_kw("optional");
                     let name = self.field_name()?;
                     let ty = if self.eat("=") {
                         self.primary_type()?
                     } else {
                         TypeExpr::Prim(MType::any())
                     };
-                    fields.push((name, ty));
+                    fields.push((name, ty, optional));
                     if self.eat("]") {
-                        return Ok(TypeExpr::Record(fields));
+                        return Ok(TypeExpr::Record(fields, false));
                     }
                     self.expect(",")?;
                 }

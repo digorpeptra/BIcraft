@@ -1042,3 +1042,73 @@ fn the_ribbon_groups_icon_buttons_in_one_band() {
     let bottom = labels.iter().map(|l| r(l).max.y).fold(f32::MIN, f32::max);
     assert!(bottom - top <= crate::widgets::RIBBON_H, "{top} {bottom}");
 }
+
+#[test]
+fn query_groups_and_enable_load_from_the_queries_list() {
+    let mut h = opened("en-US", "Transform data");
+    preview_columns(&mut h);
+    // New group, from the list's buttons
+    click(&mut h, "New group");
+    type_into(&mut h, "New group name", "Staging");
+    click(&mut h, "OK");
+    let p = last_sent(&h, "query_group.add").expect("New group runs query_group.add");
+    assert_eq!(p["folder"], "Staging");
+    until(&mut h, "the group is listed", |a| {
+        a.cmd
+            .pq
+            .as_ref()
+            .is_some_and(|e| e.groups == ["Staging"] && !e.busy)
+    });
+    // Sales moved into it from its menu (the queries list's entry, drawn over the Data pane)
+    h.get_all_by_label("Sales")
+        .last()
+        .expect("Sales")
+        .click_secondary();
+    steps(&mut h, 3);
+    header(&mut h, "Move to group");
+    header(&mut h, "Staging");
+    let p = last_sent(&h, "query.set_group").expect("Move to group runs query.set_group");
+    assert_eq!(p, json!({"name": "Sales", "group": "Staging"}));
+    until(&mut h, "Sales is in the group", |a| {
+        a.cmd
+            .pq
+            .as_ref()
+            .is_some_and(|e| e.queries[0].group.as_deref() == Some("Staging"))
+    });
+    assert!(
+        h.query_by_label("Staging [1]").is_some(),
+        "the group's row counts it"
+    );
+    assert!(h.query_by_label("Other queries [1]").is_some());
+    // Enable load of the shared query Cities: a table now
+    h.get_by_label("Cities").click_secondary();
+    steps(&mut h, 3);
+    click(&mut h, "Enable load");
+    let p = last_sent(&h, "query.set_load").expect("Enable load runs query.set_load");
+    assert_eq!(p["name"], "Cities");
+    assert_eq!(p["load"], true);
+    until(&mut h, "Cities loads", |a| {
+        a.cmd
+            .pq
+            .as_ref()
+            .is_some_and(|e| e.queries[1].load && e.queries[1].source == "table")
+    });
+    assert_eq!(table_columns(&h, "Cities"), ["City", "Country"]);
+    // the group's menu deletes it: Sales leaves it, nothing is deleted
+    h.get_by_label("Staging [1]").click_secondary();
+    steps(&mut h, 3);
+    header(&mut h, "Delete group");
+    assert_eq!(
+        last_sent(&h, "query_group.remove").expect("Delete group runs query_group.remove"),
+        json!({"folder": "Staging"})
+    );
+    until(&mut h, "the group is gone", |a| {
+        a.cmd
+            .pq
+            .as_ref()
+            .is_some_and(|e| e.groups.is_empty() && e.queries[0].group.is_none())
+    });
+    assert_eq!(query_names(&h), ["Sales", "Cities"]);
+    // nothing waits for Close & Apply
+    assert!(!editor(&h).has_changes());
+}

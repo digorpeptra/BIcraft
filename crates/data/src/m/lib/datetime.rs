@@ -1,6 +1,6 @@
 //! `#date`, `#datetime`, `#datetimezone`, `#time`, `#duration` and the
 //! `Date.*`, `DateTime.*`, `DateTimeZone.*`, `Time.*`, `Duration.*` functions.
-//! Functions reading the clock are unsupported (non-deterministic).
+//! Functions reading the clock need the clock the caller gives (`SourceOptions::clock_utc_ms`).
 
 use super::{Builtin, arg, b, conv_err, culture_arg, int, number, opt_number, opt_text};
 use crate::m::convert::{self, CultureInfo, days_in_month, make_date, split_ms, weekday, ymd};
@@ -57,9 +57,6 @@ pub(crate) static FUNCS: &[Builtin] = &[
     b("DateTimeZone.FixedLocalNow", 0, 0, local_now_zone),
     b("DateTimeZone.UtcNow", 0, 0, utc_now),
     b("DateTimeZone.FixedUtcNow", 0, 0, utc_now),
-    b("Date.IsInCurrentYear", 1, 1, clock),
-    b("Date.IsInCurrentMonth", 1, 1, clock),
-    b("Date.IsInPreviousNDays", 2, 2, clock),
     b("DateTimeZone.From", 1, 2, dtz_from),
     b("DateTimeZone.FromText", 1, 2, dtz_from),
     b("DateTimeZone.ToText", 1, 3, to_text),
@@ -68,7 +65,6 @@ pub(crate) static FUNCS: &[Builtin] = &[
     b("DateTimeZone.ZoneMinutes", 1, 1, zone_minutes),
     b("DateTimeZone.ToUtc", 1, 1, to_utc),
     b("DateTimeZone.SwitchZone", 2, 3, switch_zone),
-    b("DateTimeZone.ToLocal", 1, 1, clock),
     b("Time.From", 1, 2, time_from),
     b("Time.FromText", 1, 2, time_from_text),
     b("Time.ToText", 1, 3, to_text),
@@ -90,7 +86,7 @@ pub(crate) static FUNCS: &[Builtin] = &[
     b("Duration.TotalSeconds", 1, 1, total_seconds),
 ];
 
-fn clock(_: &mut Interp, _: &[Value]) -> Res<Value> {
+pub(crate) fn clock(_: &mut Interp, _: &[Value]) -> Res<Value> {
     unsupported("a function that reads the current date or time (non-deterministic)")
 }
 
@@ -119,7 +115,7 @@ fn local_now_zone(interp: &mut Interp, _: &[Value]) -> Res<Value> {
     }
 }
 
-fn local_ms(interp: &Interp) -> Option<i64> {
+pub(crate) fn local_ms(interp: &Interp) -> Option<i64> {
     let off = interp.clock_local_offset_minutes?;
     interp
         .clock_utc_ms?

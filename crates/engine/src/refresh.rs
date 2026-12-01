@@ -42,12 +42,20 @@ const MAX_ROWS: usize = 50_000_000;
 /// Passes over calculated tables and columns.
 const MAX_PASSES: usize = 16;
 /// Connector families `allow_connectors` accepts.
-pub const CONNECTORS: &[&str] = &["databricks", "sqlserver", "web", "odata", "sharepoint"];
+pub const CONNECTORS: &[&str] = &[
+    "databricks",
+    "snowflake",
+    "sqlserver",
+    "web",
+    "odata",
+    "sharepoint",
+];
 
 /// The `allow_connectors` family that runs M function `function`.
 pub(crate) fn family_of(function: &str) -> Option<&'static str> {
     Some(match function {
         "DatabricksMultiCloud.Catalogs" | "Databricks.Catalogs" => "databricks",
+        "Snowflake.Databases" => "snowflake",
         "Sql.Database" | "Sql.Databases" => "sqlserver",
         "Web.Contents" => "web",
         "OData.Feed" => "odata",
@@ -77,6 +85,49 @@ pub fn token_from_env() -> Result<bicraft_databricks::Token, String> {
             bicraft_databricks::TOKEN_ENV
         )
     })
+}
+
+/// Where the Snowflake token comes from (`model.refresh` with `allow_connectors:
+/// ["snowflake"]`). `None` in the session: [`bicraft_snowflake::token_from_env`]
+/// (`BICRAFT_SNOWFLAKE_TOKEN`, else the file `BICRAFT_SNOWFLAKE_TOKEN_FILE` names). The CLI adds a
+/// masked console prompt when neither is set.
+#[derive(Clone)]
+pub struct SnowflakeTokenSource(pub bicraft_snowflake::TokenProvider);
+
+impl std::fmt::Debug for SnowflakeTokenSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SnowflakeTokenSource(..)")
+    }
+}
+
+/// The connectors whose statements a refresh reports (each table's `statements`).
+#[derive(Default)]
+pub(crate) struct StatementLogs {
+    databricks: Option<Arc<bicraft_databricks::DatabricksConnector>>,
+    snowflake: Option<Arc<bicraft_snowflake::SnowflakeConnector>>,
+}
+
+impl StatementLogs {
+    /// The statements run since the last call (and clears them).
+    pub(crate) fn take(&self) -> Vec<Value> {
+        let entry = |host: String, sql: String, rows: usize, ms: u64| json!({"host": host, "sql": sql, "rows": rows, "ms": ms});
+        let mut out: Vec<Value> = Vec::new();
+        if let Some(c) = &self.databricks {
+            out.extend(
+                c.take_log()
+                    .into_iter()
+                    .map(|e| entry(e.host, e.sql, e.rows, e.millis)),
+            );
+        }
+        if let Some(c) = &self.snowflake {
+            out.extend(
+                c.take_log()
+                    .into_iter()
+                    .map(|e| entry(e.host, e.sql, e.rows, e.millis)),
+            );
+        }
+        out
+    }
 }
 
 /// A test warehouse: requests for `host` go to the loopback `base`, with `settings`.
@@ -259,14 +310,14 @@ fn civil(z: i64) -> (i64, i64, i64) {
     bicraft_locale::calendar::civil_from_days(z)
 }
 
-/// The connectors `allow` names, and the Databricks one (for its statement log).
+/// The connectors `allow` names, and those whose statements the refresh reports.
 pub(crate) fn connectors(
     s: &Session,
     allow: &[String],
     external_links: bool,
-) -> Result<(Connectors, Option<Arc<bicraft_databricks::DatabricksConnector>>), String> {
+) -> Result<(Connectors, StatementLogs), String> {
     let mut out = Connectors::new();
-    let mut dbx = None;
+    let mut logs = StatementLogs::default();
     for name in allow {
         match name.to_ascii_lowercase().as_str() {
             "databricks" => {
@@ -295,7 +346,12 @@ pub(crate) fn connectors(
                 }
                 let c = Arc::new(c);
                 out.push(c.clone());
-                dbx = Some(c);
+                logs.databricks = Some(c);
+            }
+            "snowflake" => {
+                let c = snowflake(s)?;
+                out.push(c.clone());
+                logs.snowflake = Some(c);
             }
             "sqlserver" => out.push(crate::sqlserver::connector(s)?),
             "web" => out.push(crate::webdata::web(s)?),
@@ -309,7 +365,25 @@ pub(crate) fn connectors(
             }
         }
     }
-    Ok((out, dbx))
+    Ok((out, logs))
+}
+
+/// The Snowflake connector of the session.
+fn snowflake(s: &Session) -> Result<Arc<bicraft_snowflake::SnowflakeConnector>, String> {
+    crate::sandbox::require_network(s, "the Snowflake connector")?;
+    let provider: bicraft_snowflake::TokenProvider = match &s.snowflake_token_source {
+        Some(SnowflakeTokenSource(p)) => Arc::clone(p),
+        None => Arc::new(bicraft_snowflake::token_from_env),
+    };
+    #[cfg(test)]
+    if let Some((host, base, settings)) = &s.snowflake_test_endpoint {
+        let c = bicraft_snowflake::SnowflakeConnector::new(provider, settings.clone());
+        return Ok(Arc::new(c.with_test_endpoint(host, base)?));
+    }
+    Ok(Arc::new(bicraft_snowflake::SnowflakeConnector::new(
+        provider,
+        bicraft_snowflake::Settings::default(),
+    )))
 }
 
 pub(crate) fn string_list(p: &Value, key: &str) -> Result<Option<Vec<String>>, String> {
@@ -355,8 +429,20 @@ fn stored_column(
     })
 }
 
-/// `model.refresh`; see the module docs.
+/// `model.refresh`; see the module docs. A refresh that succeeds also makes the session read its
+/// DirectQuery tables from their sources again (`direct_query.rs`).
 pub(crate) fn model_refresh(s: &mut Session, p: &Value) -> Result<Value, String> {
+    let r = refresh_tables(s, p);
+    if r.is_ok() {
+        s.direct_query.invalidate();
+        s.preview.dq_clear();
+        // the report's aggregations are built over the new data while the session is idle
+        s.preview.refreshed();
+    }
+    r
+}
+
+fn refresh_tables(s: &mut Session, p: &Value) -> Result<Value, String> {
     allow(
         p,
         &[
@@ -387,7 +473,7 @@ pub(crate) fn model_refresh(s: &mut Session, p: &Value) -> Result<Value, String>
         let external_links = opt_bool(p, "external_links")?.unwrap_or(false);
         let given_root = crate::datasrc::data_root_param(p)?;
         let root = crate::datasrc::effective_root(&given_root, s.data_root.as_deref());
-        let (conns, dbx) = connectors(s, &allow_list, external_links)?;
+        let (conns, logs) = connectors(s, &allow_list, external_links)?;
         let (clock, refreshed_at) = now();
         let connector_names = conns.names().into_iter().map(str::to_string).collect();
         return crate::refresh_pbix::refresh(
@@ -397,7 +483,7 @@ pub(crate) fn model_refresh(s: &mut Session, p: &Value) -> Result<Value, String>
                 root,
                 connectors: conns,
                 connector_names,
-                dbx,
+                logs,
                 clock,
                 offset_minutes,
                 refreshed_at,
@@ -432,7 +518,7 @@ pub(crate) fn model_refresh(s: &mut Session, p: &Value) -> Result<Value, String>
             .as_ref()
             .is_none_or(|w| w.iter().any(|n| n.eq_ignore_ascii_case(&t.name)))
     };
-    let (conns, dbx) = connectors(s, &allow_list, external_links)?;
+    let (conns, logs) = connectors(s, &allow_list, external_links)?;
     let (clock, refreshed_at) = now();
     let started = Instant::now();
 
@@ -500,15 +586,7 @@ pub(crate) fn model_refresh(s: &mut Session, p: &Value) -> Result<Value, String>
                 }
             }
         }
-        let statements: Vec<Value> = dbx
-            .as_ref()
-            .map(|c| {
-                c.take_log()
-                    .into_iter()
-                    .map(|e| json!({"host": e.host, "sql": e.sql, "rows": e.rows, "ms": e.millis}))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let statements: Vec<Value> = logs.take();
         if let Some(e) = error {
             let hint = if e.contains("external source, not evaluated") && allow_list.is_empty() {
                 " (pass allow_connectors, e.g. [\"databricks\"], to let bicraft run it)"
@@ -756,4 +834,8 @@ pub(crate) fn model_refresh(s: &mut Session, p: &Value) -> Result<Value, String>
 
 #[cfg(test)]
 #[path = "refresh_tests.rs"]
-mod tests;
+pub(crate) mod tests;
+
+#[cfg(test)]
+#[path = "refresh_snowflake_tests.rs"]
+pub(crate) mod snowflake_tests;

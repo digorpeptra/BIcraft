@@ -1,9 +1,15 @@
 [package]
 name = "bicraft-data"
-description = "L2: typed table data from sources (CSV, a sandboxed Power Query M evaluator, DAX DATATABLE, existing VertiPaq columns)"
+description = "Typed table data for Power BI models: CSV, a sandboxed Power Query M evaluator, DAX DATATABLE and VertiPaq columns; part of BIcraft"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
+keywords = ["power-bi", "power-query", "m-language", "csv"]
+categories = ["parser-implementations"]
 
 [dependencies]
 bicraft-locale.workspace = true
@@ -20,6 +26,9 @@ serde_json.workspace = true
 # the M catalogue of the language services, checked against the evaluator (tests_library.rs)
 bicraft-mlang.workspace = true
 thiserror.workspace = true
+# `Xml.Tables` and `Xml.Document` (`m::lib::xmldoc`): no DTD, a node cap; already in the
+# dependency tree through `bicraft-engine` and `bicraft-webdata`
+roxmltree = "0.21"
 
 [lints]
 workspace = true

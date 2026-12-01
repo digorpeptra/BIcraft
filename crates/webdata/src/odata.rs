@@ -1,5 +1,6 @@
 //! `OData.Feed(serviceUri, headers, options)`: an OData service (JSON format, OData v4; the v3
-//! JSON light names are read too), anonymously.
+//! JSON light names are read too, and v2/v3 Atom XML and verbose JSON through
+//! [`crate::legacy`]), with the credential stored for its URL.
 //!
 //! - The service document lists the entity sets: the navigation table (`Name`, `Data`,
 //!   `Signature` `"table"`, `Kind` `"Table"`). A feed URL that is an entity set (its
@@ -23,7 +24,10 @@ use serde_json::Value;
 use crate::csdl::{self, Metadata, Property};
 use crate::http::{self, Client, Request, net, source, unsupported};
 
-const ACCEPT_JSON: &str = "application/json;odata.metadata=minimal;IEEE754Compatible=true";
+/// JSON light first; a v2 or v3 service without it answers in verbose JSON or Atom XML
+/// ([`crate::legacy`]).
+const ACCEPT_JSON: &str = "application/json;odata.metadata=minimal;IEEE754Compatible=true, \
+application/json;q=0.9, application/atom+xml;q=0.8, application/atomsvc+xml;q=0.8, application/xml;q=0.7";
 
 /// The checked arguments of an `OData.Feed` call.
 #[derive(Debug, Clone, PartialEq)]
@@ -132,6 +136,8 @@ pub struct Feed {
     client: Arc<Client>,
     opts: Options,
     root: Root,
+    /// A v2 or v3 service (no `@odata.context`): dates fold as `datetime'…'` literals.
+    legacy: bool,
     metadata_url: String,
     metadata: Option<Metadata>,
 }
@@ -170,8 +176,25 @@ fn next_link(v: &Value) -> Option<&str> {
         .and_then(Value::as_str)
 }
 
-/// The message of an OData error body (v4 `error.message`, v3 `odata.error.message.value`).
+/// The message of an OData error body (v4 `error.message`, v3 `odata.error.message.value`,
+/// verbose `error.message.value`, the `message` element of an XML error).
 fn error_message(body: &[u8]) -> Option<String> {
+    if crate::legacy::is_xml(body) {
+        let text = std::str::from_utf8(body).ok()?;
+        if !crate::csdl::shallow(text) {
+            return None;
+        }
+        let opts = roxmltree::ParsingOptions {
+            allow_dtd: false,
+            nodes_limit: 100_000,
+            ..roxmltree::ParsingOptions::default()
+        };
+        let doc = roxmltree::Document::parse_with_options(text.trim_start_matches('\u{feff}'), opts).ok()?;
+        let m = doc
+            .descendants()
+            .find(|n| n.is_element() && n.tag_name().name() == "message")?;
+        return m.text().map(http::clip);
+    }
     let v: Value = serde_json::from_slice(body).ok()?;
     let m = v
         .pointer("/error/message")
@@ -188,6 +211,7 @@ impl Feed {
     pub fn open(client: Arc<Client>, opts: Options) -> Result<Self, ConnectError> {
         let url = http::with_query(&opts.url, &opts.query);
         let doc = get_json(&client, &opts, &url)?;
+        let legacy = doc.get("@odata.context").is_none();
         let ctx = context(&doc).map(str::to_string);
         let metadata_url = match ctx.as_deref().map(|c| c.split('#').next().unwrap_or(c)) {
             Some(c) if c.starts_with("http://") || c.starts_with("https://") => c.to_string(),
@@ -225,6 +249,7 @@ impl Feed {
             client,
             opts,
             root,
+            legacy,
             metadata_url,
             metadata: None,
         })
@@ -309,6 +334,7 @@ fn check_status(r: &http::Response, url: &str) -> Result<(), ConnectError> {
 fn get_json(client: &Client, opts: &Options, url: &str) -> Result<Value, ConnectError> {
     let mut headers = with_header(&opts.headers, "Accept", ACCEPT_JSON);
     headers.push(("OData-MaxVersion".into(), "4.0".into()));
+    headers.push(("MaxDataServiceVersion".into(), "3.0".into()));
     let r = Request {
         url: url.to_string(),
         headers,
@@ -318,7 +344,16 @@ fn get_json(client: &Client, opts: &Options, url: &str) -> Result<Value, Connect
     };
     let resp = client.send(&r, usize::MAX, false)?;
     check_status(&resp, url)?;
-    parse_json(&resp.body)
+    parse_payload(&resp.body, url)
+}
+
+/// A response body from `url` in any format a service may answer with (JSON light, verbose
+/// JSON, Atom XML), as JSON light.
+pub fn parse_payload(body: &[u8], url: &str) -> Result<Value, ConnectError> {
+    if crate::legacy::is_xml(body) {
+        return crate::legacy::from_atom(body, url).map_err(|e| net(format!("OData.Feed: {e}")));
+    }
+    Ok(crate::legacy::from_verbose(parse_json(body)?, url))
 }
 
 /// A JSON response body.
@@ -364,12 +399,15 @@ fn entries(doc: &Value, feed: &str) -> Result<Vec<Entry>, ConnectError> {
     Ok(out)
 }
 
-/// A literal in the OData URL syntax.
-fn literal(l: &Literal) -> String {
+/// A literal in the OData URL syntax (v2 and v3 have no date type: a date is a `datetime`).
+fn literal(l: &Literal, legacy: bool) -> String {
     match l {
         Literal::Logical(b) => b.to_string(),
         Literal::Int(i) => i.to_string(),
         Literal::Text(t) => format!("'{}'", t.replace('\'', "''")),
+        Literal::Date { year, month, day } if legacy => {
+            format!("datetime'{year:04}-{month:02}-{day:02}T00:00:00'")
+        }
         Literal::Date { year, month, day } => format!("{year:04}-{month:02}-{day:02}"),
     }
 }
@@ -388,13 +426,27 @@ fn op(o: CmpOp) -> &'static str {
 /// A row filter as a `$filter` expression. OData compares with `null` as M does: `eq` and the
 /// order comparisons never match a null value, `ne` does.
 pub fn filter(p: &Pred) -> String {
+    filter_for(p, false)
+}
+
+/// [`filter`] for a v4 service, or a v2/v3 one (`legacy`).
+pub fn filter_for(p: &Pred, legacy: bool) -> String {
     match p {
-        Pred::Compare { column, op: o, value } => format!("{column} {} {}", op(*o), literal(value)),
+        Pred::Compare { column, op: o, value } => {
+            format!("{column} {} {}", op(*o), literal(value, legacy))
+        }
         Pred::IsNull(c) => format!("{c} eq null"),
         Pred::NotNull(c) => format!("{c} ne null"),
+        Pred::In { column, values } => {
+            let any: Vec<String> = values
+                .iter()
+                .map(|v| format!("{column} eq {}", literal(v, legacy)))
+                .collect();
+            format!("({})", any.join(" or "))
+        }
         Pred::And(parts) => parts
             .iter()
-            .map(|p| format!("({})", filter(p)))
+            .map(|p| format!("({})", filter_for(p, legacy)))
             .collect::<Vec<_>>()
             .join(" and "),
     }
@@ -402,12 +454,17 @@ pub fn filter(p: &Pred) -> String {
 
 /// The system query options of a folded query.
 pub fn system_options(q: &RemoteQuery) -> Vec<(String, String)> {
+    system_options_for(q, false)
+}
+
+/// [`system_options`] for a v4 service, or a v2/v3 one (`legacy`).
+pub fn system_options_for(q: &RemoteQuery, legacy: bool) -> Vec<(String, String)> {
     let mut out = Vec::new();
     if let Some(cols) = &q.columns {
         out.push(("$select".to_string(), cols.join(",")));
     }
     if !q.filter.is_empty() {
-        let parts: Vec<String> = q.filter.iter().map(filter).collect();
+        let parts: Vec<String> = q.filter.iter().map(|p| filter_for(p, legacy)).collect();
         let text = if parts.len() == 1 {
             parts.concat()
         } else {
@@ -453,6 +510,7 @@ fn column(p: &Property) -> RemoteColumn {
                 | RemoteType::Record
                 | RemoteType::Table
         ),
+        padded_text: false,
     }
 }
 
@@ -497,7 +555,7 @@ impl Source for Feed {
         Ok(Some(match url {
             Some(u) => {
                 let mut pairs = self.opts.query.clone();
-                pairs.extend(system_options(q));
+                pairs.extend(system_options_for(q, self.legacy));
                 http::with_query(&u, &pairs)
             }
             // an entity-set URL given to OData.Feed: sent as it is
@@ -527,7 +585,7 @@ impl Source for Feed {
         let (first, mut at) = match (&self.root, url) {
             (_, Some(u)) => {
                 let mut pairs = self.opts.query.clone();
-                pairs.extend(system_options(q));
+                pairs.extend(system_options_for(q, self.legacy));
                 let u = http::with_query(&u, &pairs);
                 (get_json(&self.client, &self.opts, &u)?, u)
             }
@@ -600,7 +658,7 @@ pub fn page_rows(
     body: &[u8],
     columns: &[Property],
 ) -> Result<(Vec<Vec<RemoteValue>>, Option<String>), ConnectError> {
-    let page = parse_json(body)?;
+    let page = parse_payload(body, "http://localhost/feed/Set")?;
     let values = page
         .get("value")
         .and_then(Value::as_array)
@@ -639,7 +697,14 @@ pub fn value(v: &Value, ty: RemoteType) -> Option<RemoteValue> {
     }
     Some(match ty {
         RemoteType::Text => RemoteValue::Text(v.as_str()?.to_string()),
-        RemoteType::Logical => RemoteValue::Logical(v.as_bool()?),
+        RemoteType::Logical => RemoteValue::Logical(match v {
+            Value::Bool(b) => *b,
+            // Atom and some v2 services write booleans as text
+            Value::String(s) if s == "true" => true,
+            Value::String(s) if s == "false" => false,
+            _ => return None,
+        }),
+
         RemoteType::Int8 | RemoteType::Int16 | RemoteType::Int32 | RemoteType::Int64 => {
             let i = match v {
                 Value::Number(n) => n.as_i64()?,
@@ -942,7 +1007,29 @@ mod tests {
                 },
             ],
             limit: Some(10),
+            group: None,
+            joins: Vec::new(),
         };
+        // a v2/v3 service has no date literal: a date compares as a datetime at midnight
+        let date = Pred::Compare {
+            column: "Released".into(),
+            op: CmpOp::Ge,
+            value: Literal::Date {
+                year: 2024,
+                month: 3,
+                day: 1,
+            },
+        };
+        assert_eq!(filter_for(&date, false), "Released ge 2024-03-01");
+        let any = Pred::In {
+            column: "Name".into(),
+            values: vec![Literal::Text("O'Hara".into()), Literal::Int(2)],
+        };
+        assert_eq!(filter_for(&any, false), "(Name eq 'O''Hara' or Name eq 2)");
+        assert_eq!(
+            filter_for(&date, true),
+            "Released ge datetime'2024-03-01T00:00:00'"
+        );
         let o = system_options(&q);
         assert_eq!(
             o,

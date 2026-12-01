@@ -8,7 +8,8 @@
 //!   it (`visual.mobile`), snapped to the grid, on top of the others.
 //! - On the phone canvas the gestures are the report canvas's (`crate::canvas`): click and
 //!   Ctrl+click select, a drag moves, the eight handles resize (Shift keeps the ratio), the
-//!   arrows nudge, all snapped to the 18 × 20 grid and to the other visuals' edges (Alt: free);
+//!   arrows nudge, snapped to the other visuals' edges and, with View › Snap to grid on, to the
+//!   18 × 20 grid as Desktop 2.160.1151.0 snaps its phone canvas (Alt: free);
 //!   each is one `visual.mobile`, one undo step.
 //! - Delete, the X at the selected visual's top right or its menu's Remove from mobile layout
 //!   takes it off the phone canvas (`visual.mobile {layout: null}`); the visual stays on the

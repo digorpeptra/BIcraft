@@ -1,9 +1,15 @@
 [package]
 name = "bicraft-sqlite"
-description = "L0: SQLite database file reader and writer in pure Rust"
+description = "Pure-Rust reader and writer of SQLite database files; part of BIcraft"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
+keywords = ["sqlite", "database", "pure-rust"]
+categories = ["database", "parser-implementations"]
 
 [dependencies]
 thiserror.workspace = true

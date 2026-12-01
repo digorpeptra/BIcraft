@@ -15,10 +15,12 @@
 //!   others staying paused. While paused, a measure-bound formatting value (a title or a
 //!   button's text bound to a measure) waits like the data, and report-page tooltips are off.
 //! - **Optimization presets** (`report.query_reduction`): Query reduction "turns off
-//!   cross-highlighting and cross-filtering and adds an Apply button to the filter pane", with
-//!   Apply buttons on the slicers (Learn's scenario); Interactivity is Desktop's default (all
-//!   off); Customize sets each option. Written to `report.json` `slowDataSourceSettings`
-//!   (`ExplorationSlowDataSourceSettings`).
+//!   cross-highlighting and cross-filtering and adds an Apply button to the filter pane", the
+//!   slicers' own Apply buttons left off, as Power BI Desktop 2.160.1151.0 saves the preset
+//!   (black-box observation, 2026-12-01; docs/gaps.md G60); Interactivity is Desktop's default
+//!   (all off); Customize sets each option. Written to `report.json` `slowDataSourceSettings`
+//!   (`ExplorationSlowDataSourceSettings`) with its four options, those off as `false`, as
+//!   Desktop writes them.
 
 use serde_json::{Map, Value, json};
 
@@ -80,7 +82,7 @@ pub(crate) fn query_reduction_json(r: &Report) -> Value {
         "instantly"
     };
     let preset = match (cross, slicers, filters) {
-        (true, "apply_button", "single_button") => "query_reduction",
+        (true, "instantly", "single_button") => "query_reduction",
         (false, "instantly", "instantly") => "interactivity",
         _ => "customized",
     };
@@ -149,7 +151,7 @@ pub(crate) fn query_reduction(s: &mut Session, p: &Value) -> Result<Value, Strin
     let (mut cross, mut slicers, mut filters) = match preset {
         None => (None, None, None),
         Some(x) => match x.to_ascii_lowercase().as_str() {
-            "query_reduction" => (Some(true), Some(true), Some("single_button")),
+            "query_reduction" => (Some(true), Some(false), Some("single_button")),
             "interactivity" => (Some(false), Some(false), Some("instantly")),
             _ => return Err("`preset` must be \"query_reduction\" or \"interactivity\"".into()),
         },
@@ -181,13 +183,14 @@ pub(crate) fn query_reduction(s: &mut Session, p: &Value) -> Result<Value, Strin
         Some(_) => return Err("the report's `slowDataSourceSettings` is not an object".into()),
     };
     let before = slow.clone();
-    // an option turned off leaves the file (Desktop's default)
-    let mut set = |key: &str, on: bool| {
-        if on {
-            slow.insert(key.into(), json!(true));
-        } else {
-            slow.shift_remove(key);
+    // Desktop writes the four options, those off as `false`
+    for key in [CROSS, SLICERS, FILTERS, APPLY_ALL] {
+        if !slow.get(key).is_some_and(Value::is_boolean) {
+            slow.insert(key.into(), json!(false));
         }
+    }
+    let mut set = |key: &str, on: bool| {
+        slow.insert(key.into(), json!(on));
     };
     if let Some(c) = cross {
         set(CROSS, c);
@@ -201,12 +204,8 @@ pub(crate) fn query_reduction(s: &mut Session, p: &Value) -> Result<Value, Strin
     }
     let changed = slow != before;
     if changed {
-        if slow.is_empty() {
-            r.extra.shift_remove("slowDataSourceSettings");
-        } else {
-            r.extra
-                .insert("slowDataSourceSettings".into(), Value::Object(slow));
-        }
+        r.extra
+            .insert("slowDataSourceSettings".into(), Value::Object(slow));
         s.report_dirty = true;
     }
     let r = s.report.as_ref().ok_or("the session has no report")?;

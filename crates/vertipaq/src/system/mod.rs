@@ -33,8 +33,9 @@ use crate::bitpack;
 use crate::compression::{NO_SPLIT_BASE, NONE};
 use crate::idfmeta::{ColumnMeta, DataObject, SegmentDataObject, SegmentMeta, SegmentStats};
 
-/// Cap on the rows of one system table (same default as [`crate::Limits::max_rows`]).
-pub const MAX_SYSTEM_ROWS: usize = 1 << 26;
+/// Cap on the rows of one system table built here: a table's members, so at most the rows of
+/// a table ([`crate::MAX_TABLE_ROWS`]). The values come from columns already in memory.
+pub const MAX_SYSTEM_ROWS: usize = crate::MAX_TABLE_ROWS as usize;
 
 /// Data id of the blank value.
 pub const BLANK_DATA_ID: u32 = crate::idf::NULL_DATA_ID;

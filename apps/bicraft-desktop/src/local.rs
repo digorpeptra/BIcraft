@@ -105,7 +105,19 @@ pub fn create(
 
 /// Runs a local file or project.
 pub fn run(path: &Path, lang: &str, journal: Option<RecoveryConfig>, link: &Link) {
-    serve(path.to_path_buf(), None, lang, journal, link);
+    serve(path.to_path_buf(), Start::Open, lang, journal, link);
+}
+
+/// Runs a model never saved, recovered from journal `id` of `journal`'s folder into a new,
+/// empty session (`recovery.apply {id}`; docs/recovery.md): no file until Save As.
+pub fn run_recovered(id: &str, lang: &str, journal: Option<RecoveryConfig>, link: &Link) {
+    serve(
+        PathBuf::new(),
+        Start::Recover(id.to_string()),
+        lang,
+        journal,
+        link,
+    );
 }
 
 /// Runs a new project `<dir>/<name>.pbip` (blank, or from `template`).
@@ -119,7 +131,7 @@ pub fn run_new(
 ) {
     serve(
         dir.join(format!("{name}.pbip")),
-        Some((
+        Start::New((
             dir.to_path_buf(),
             name.to_string(),
             template.map(Path::to_path_buf),
@@ -133,28 +145,53 @@ pub fn run_new(
 /// A project to create: folder, name, template.
 type NewProject = (PathBuf, String, Option<PathBuf>);
 
-fn serve(
-    mut path: PathBuf,
-    new: Option<NewProject>,
-    lang: &str,
-    journal: Option<RecoveryConfig>,
-    link: &Link,
-) {
+/// How a source's session starts.
+enum Start {
+    /// Opens the path.
+    Open,
+    /// Creates the project.
+    New(NewProject),
+    /// Recovers the never-saved model of this journal id.
+    Recover(String),
+}
+
+/// `recovery.apply {id}` in an empty session; what did not come back goes to the window.
+fn recover(session: &mut Session, id: &str, link: &Link) {
+    match session.execute("recovery.apply", &json!({"id": id})) {
+        Ok(v) if v.get("complete").and_then(serde_json::Value::as_bool) != Some(true) => {
+            let n = |k: &str| v.get(k).and_then(serde_json::Value::as_u64).unwrap_or(0);
+            let why = v
+                .pointer("/failed/error")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            link.send(Update::Error(format!(
+                "recovery.apply: {} / {} edits recovered: {why}",
+                n("applied"),
+                n("total")
+            )));
+        }
+        Ok(_) => {}
+        Err(e) => link.send(Update::Error(format!("recovery.apply: {e}"))),
+    }
+}
+
+fn serve(mut path: PathBuf, start: Start, lang: &str, journal: Option<RecoveryConfig>, link: &Link) {
     let mut session = Session::new();
     session.ui_language = UiLanguage::parse(lang).unwrap_or_default();
     // unsaved edits are journaled in the per-user recovery folder (docs/recovery.md)
     session.set_recovery(journal);
     // the window's Cancel stops a running DAX query before the queue reaches `dax.cancel`
     session.set_cancel(Some(Arc::clone(&link.cancel)));
-    match &new {
-        Some((dir, name, template)) => {
+    match &start {
+        Start::New((dir, name, template)) => {
             link.send(Update::Status(format!("{}…", path.display())));
             match create(&mut session, dir, name, template.as_deref()) {
                 Ok(p) => path = p,
                 Err(e) => link.send(Update::Error(with_path(&path.display().to_string(), &e))),
             }
         }
-        None => {
+        Start::Recover(id) => recover(&mut session, id, link),
+        Start::Open => {
             if !path.exists() {
                 link.send(Update::Error(format!(
                     "{}: no such file or folder",
@@ -200,6 +237,10 @@ fn serve(
             Ok(Request::ListFiles) => link.send(Update::Files(Err(
                 "a local file has no server workspace: use Open".into(),
             ))),
+            // a recovered model has no file to read again until it is saved
+            Ok(Request::Reload) if path.as_os_str().is_empty() => {
+                left = publish(&session, &mut seq, link);
+            }
             Ok(Request::Reload) => {
                 open(&mut session, &path, link);
                 left = publish_opened(&session, &mut seq, link);

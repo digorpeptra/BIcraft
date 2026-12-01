@@ -513,3 +513,84 @@ fn number_scientific_information_date_and_between_delimiters_items() {
     assert_eq!(cols.last().map(String::as_str), Some("Text Between Delimiters"));
     assert_eq!(rows[0].last(), Some(&json!("ik")));
 }
+
+#[test]
+fn statistics_and_parse_menus_add_their_steps() {
+    let mut h = opened("en-US");
+    preview(&mut h);
+    // Add column › Statistics: a column of each row's statistic over the columns picked
+    last(&mut h, "Add column");
+    last(&mut h, "Qty");
+    last(&mut h, "Statistics");
+    click(&mut h, "Maximum");
+    let p = last_sent(&h, "query.apply_step").unwrap();
+    assert_eq!(
+        p["step"],
+        json!({"kind": "statistics", "op": "max", "columns": ["Qty"], "add": true})
+    );
+    let (cols, rows) = preview(&mut h);
+    assert_eq!(cols.last().map(String::as_str), Some("Maximum"));
+    assert_eq!(rows[2].last().and_then(Value::as_f64), Some(9.0));
+    assert_eq!(last_step(&h), "Inserted Maximum");
+    // Parse › JSON and Parse › XML read each text
+    last(&mut h, "Transform");
+    last(&mut h, "City");
+    last(&mut h, "Parse");
+    click(&mut h, "JSON");
+    let p = last_sent(&h, "query.apply_step").unwrap();
+    assert_eq!(
+        p["step"],
+        json!({"kind": "column_op", "op": "parse_json", "columns": ["City"], "add": false})
+    );
+    last(&mut h, "Parse");
+    assert!(!h.get_by_label("XML").accesskit_node().is_disabled());
+    click(&mut h, "XML");
+    let p = last_sent(&h, "query.apply_step").unwrap();
+    assert_eq!(
+        p["step"],
+        json!({"kind": "column_op", "op": "parse_xml", "columns": ["City"], "add": false})
+    );
+    // Transform › Statistics reads one column: two picked, the menu is greyed
+    preview(&mut h);
+    last(&mut h, "Qty");
+    h.get_all_by_label("Product")
+        .last()
+        .unwrap()
+        .click_modifiers(Modifiers::COMMAND);
+    steps(&mut h, 3);
+    assert_eq!(editor(&h).columns.len(), 2);
+    assert!(
+        h.get_all_by_label("Statistics")
+            .last()
+            .unwrap()
+            .accesskit_node()
+            .is_disabled()
+    );
+    // one column: the query becomes its statistic, previewed as one value
+    last(&mut h, "Qty");
+    last(&mut h, "Statistics");
+    click(&mut h, "Sum");
+    let p = last_sent(&h, "query.apply_step").unwrap();
+    assert_eq!(
+        p["step"],
+        json!({"kind": "statistics", "op": "sum", "columns": ["Qty"], "add": false})
+    );
+    let p = last_sent(&h, "query.preview").unwrap();
+    assert_eq!(p["scalar"], true);
+    let (cols, rows) = preview(&mut h);
+    assert_eq!(cols, ["Value"]);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].first().and_then(Value::as_f64), Some(12.0));
+    assert_eq!(last_step(&h), "Calculated Sum");
+}
+
+#[test]
+fn statistics_and_parse_speak_french() {
+    let mut h = opened("fr-FR");
+    preview(&mut h);
+    last(&mut h, "Transformer");
+    last(&mut h, "Qty");
+    last(&mut h, "Statistiques");
+    h.get_by_label("Écart type");
+    h.get_by_label("Compter les valeurs distinctes");
+}

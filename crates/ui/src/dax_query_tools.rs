@@ -1,9 +1,14 @@
 //! The DAX query view's editing tools (docs/gaps.md G81), pure view state like typing: they
-//! change the tab's text, and a quick query runs through `dax.evaluate` as Run does.
+//! change the tab's text, and a quick query runs through `dax.evaluate` as Run does. The TMDL
+//! view shares the editing ones ([`Pad`], G106): Cut, Copy, Paste, Comment, Uncomment, Find and
+//! replace and the command palette button ([`edit_buttons`]).
 //!
-//! - **Comment** (the tool bar's button, Ctrl+/): the lines the selection touches get `// ` at
-//!   their common indent, or lose their line comment (`//` or `--`) when every non-blank one has
-//!   one.
+//! - **Comment** (Ctrl+/): the lines the selection touches get `// ` at their common indent, or
+//!   lose their line comment (`//` or `--`) when every non-blank one has one. The tool bar's
+//!   Comment always adds one, its Uncomment removes one from each line that has one.
+//! - **Cut, Copy, Paste**: the selected text to the clipboard (and out of the text), the
+//!   clipboard's text at the cursor through the shell's clipboard reader (the browser answers
+//!   later); Ctrl+X, Ctrl+C and Ctrl+V in the editor do the same.
 //! - **Find and replace** (the tool bar's button, Ctrl+F, Ctrl+H for the replace field): a row
 //!   above the editor with the match count, previous and next (Shift+Enter, Enter), Replace,
 //!   Replace all, Match case and Whole word; the matches are marked in the editor, the current
@@ -15,7 +20,12 @@
 //!   values, the measure's value, and through `dax.define_query` a table's measures (Define all
 //!   measures) or a measure with the measures it references (Define with references). The pane
 //!   also lists hierarchies (their levels insert their column) and calculation items; every
-//!   field row drags into the editor, inserted where it is dropped.
+//!   field row drags into the editor, inserted where it is dropped. Its **Model** tab shows the
+//!   model's objects grouped by kind (calculation groups, cultures, data sources, functions,
+//!   measures, perspectives, relationships, roles, shared expressions, tables with their
+//!   fields and hierarchies), the Model view's own tree (`model_explorer.rs`): a measure, a
+//!   column or a calculation item inserts its reference, Right / Left unroll and roll a branch,
+//!   and every menu item runs its engine command as in the Model view.
 //! - **The lenses' own line**: [`lift`] lays out the first blank of each DEFINE MEASURE line
 //!   taller, so the view draws the Update model lens above the line's text.
 
@@ -31,13 +41,15 @@ use crate::dax_text;
 use crate::formula::take_key;
 use crate::i18n::Lang;
 use crate::icons::Icon;
-use crate::theme::{self, Tokens};
+use crate::theme::Tokens;
 use crate::widgets;
 
 /// Most rows the Data pane lists.
 const MAX_ROWS: usize = 5000;
 /// Longest search text.
 const MAX_SEARCH: usize = 200;
+/// Longest clipboard text Paste inserts, in bytes.
+const MAX_PASTE: usize = 4 << 20;
 
 // --- text ------------------------------------------------------------------------------------
 
@@ -65,6 +77,23 @@ fn comment_at(line: &str) -> Option<(usize, usize)> {
 /// at the start of a line leaves that line out. Returns the new text and where `sel` lands;
 /// `None` when the lines are all blank.
 pub fn toggle_comment(text: &str, sel: Range<usize>) -> Option<(String, Range<usize>)> {
+    comment_lines(text, sel, Comments::Toggle)
+}
+
+/// What [`comment_lines`] does to the lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Comments {
+    /// Uncomment when every non-blank line is a comment, else comment them all.
+    Toggle,
+    /// `// ` before every non-blank line, commented or not (the ribbon's Comment).
+    Add,
+    /// The line comment of every line that has one removed (the ribbon's Uncomment).
+    Remove,
+}
+
+/// [`toggle_comment`], or only comment or only uncomment (`how`). `None` when the lines are
+/// all blank, or none has a comment to remove.
+pub fn comment_lines(text: &str, sel: Range<usize>, how: Comments) -> Option<(String, Range<usize>)> {
     let a = sel.start.min(sel.end).min(text.len());
     let b = sel.start.max(sel.end).min(text.len());
     let starts = line_starts(text);
@@ -87,11 +116,20 @@ pub fn toggle_comment(text: &str, sel: Range<usize>) -> Option<(String, Range<us
         return None;
     }
     // (at, removed bytes, inserted text), in text order
-    let edits: Vec<(usize, usize, &str)> = if lines.iter().all(|(_, s)| comment_at(s).is_some()) {
-        lines
+    let remove = match how {
+        Comments::Toggle => lines.iter().all(|(_, s)| comment_at(s).is_some()),
+        Comments::Add => false,
+        Comments::Remove => true,
+    };
+    let edits: Vec<(usize, usize, &str)> = if remove {
+        let e: Vec<(usize, usize, &str)> = lines
             .iter()
             .filter_map(|(s, l)| comment_at(l).map(|(at, n)| (s + at, n, "")))
-            .collect()
+            .collect();
+        if e.is_empty() {
+            return None;
+        }
+        e
     } else {
         let indent = lines
             .iter()
@@ -261,7 +299,7 @@ pub struct Find {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum Field {
+pub enum Field {
     Find,
     Replace,
 }
@@ -281,16 +319,104 @@ pub struct DataPane {
     /// The hierarchies unrolled (table, hierarchy).
     pub open_hierarchies: BTreeSet<(String, String)>,
     pub search: String,
+    /// The tab shown: Data (the tree above) or Model (the Model explorer's tree).
+    pub tab: crate::model_explorer::Tab,
+    /// The Model tab: the model's objects grouped by kind, as the Model view's Model tab.
+    pub model: crate::model_explorer::Explorer,
+}
+
+/// The code editor a tool acts on: the DAX query view's or the TMDL view's. Both have the same
+/// editing tools (comment, find and replace, cut, copy, paste); each keeps its own find row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Pad {
+    Dax,
+    Tmdl,
 }
 
 /// The find field's id (tests).
 pub fn find_id() -> Id {
-    Id::unique("bicraft-dax-query-find")
+    field_id(Pad::Dax, Field::Find)
 }
 
 /// The replace field's id (tests).
 pub fn replace_id() -> Id {
-    Id::unique("bicraft-dax-query-replace")
+    field_id(Pad::Dax, Field::Replace)
+}
+
+/// The find or replace field of `pad`'s find row.
+pub fn field_id(pad: Pad, field: Field) -> Id {
+    match (pad, field) {
+        (Pad::Dax, Field::Find) => Id::unique("bicraft-dax-query-find"),
+        (Pad::Dax, Field::Replace) => Id::unique("bicraft-dax-query-replace"),
+        (Pad::Tmdl, Field::Find) => Id::unique("bicraft-tmdl-find"),
+        (Pad::Tmdl, Field::Replace) => Id::unique("bicraft-tmdl-replace"),
+    }
+}
+
+/// What the tools read and change in one editor: the tab shown and the view's tool state.
+pub(crate) struct Parts<'a> {
+    pub tab: u64,
+    pub text: &'a mut String,
+    pub find: &'a mut Option<Find>,
+    pub sel: &'a mut Option<(u64, Range<usize>)>,
+    pub reveal: &'a mut Option<usize>,
+    pub focus: &'a mut bool,
+    pub paste: &'a mut Option<(u64, crate::canvas::ClipSlot)>,
+}
+
+/// The tab shown in `pad` (a first one made on demand) with its view's tool state.
+pub(crate) fn parts(app: &mut App, pad: Pad) -> Option<Parts<'_>> {
+    let l = app.lang;
+    match pad {
+        Pad::Dax => {
+            let v = &mut app.cmd.dax_query;
+            v.ensure(l);
+            let crate::dax_query::QueryView {
+                tabs,
+                active,
+                find,
+                sel,
+                reveal,
+                focus,
+                paste,
+                ..
+            } = v;
+            let tab = tabs.get_mut(*active)?;
+            Some(Parts {
+                tab: tab.id,
+                text: &mut tab.text,
+                find,
+                sel,
+                reveal,
+                focus,
+                paste,
+            })
+        }
+        Pad::Tmdl => {
+            let v = &mut app.cmd.tmdl;
+            v.ensure(l);
+            let crate::tmdl_view::TmdlView {
+                tabs,
+                active,
+                find,
+                sel,
+                reveal,
+                focus,
+                paste,
+                ..
+            } = v;
+            let tab = tabs.get_mut(*active)?;
+            Some(Parts {
+                tab: tab.id,
+                text: &mut tab.text,
+                find,
+                sel,
+                reveal,
+                focus,
+                paste,
+            })
+        }
+    }
 }
 
 // --- actions ---------------------------------------------------------------------------------
@@ -321,45 +447,120 @@ pub fn select(ctx: &egui::Context, id: Id, r: Range<usize>) {
     st.store(ctx, id);
 }
 
-/// Comment: comments or uncomments the shown tab's selected lines.
-pub fn comment(app: &mut App) {
+/// Comment (Ctrl+/ toggles), Comment and Uncomment: the shown tab's selected lines.
+pub fn comment(app: &mut App, pad: Pad, how: Comments) {
     let l = app.lang;
-    let v = &mut app.cmd.dax_query;
-    let saved = v.sel.clone();
-    let Some(tab) = v.current(l) else { return };
-    let id = tab.id;
-    let sel = selection(saved.as_ref(), id, &tab.text);
-    let Some((text, moved)) = toggle_comment(&tab.text, sel) else {
-        app.status = l
-            .t(
+    let Some(p) = parts(app, pad) else { return };
+    let sel = selection(p.sel.as_ref(), p.tab, p.text);
+    let Some((text, moved)) = comment_lines(p.text, sel, how) else {
+        app.status = match how {
+            Comments::Remove => l.t(
+                "The selected lines have no comment to remove.",
+                "Les lignes sélectionnées n'ont pas de commentaire à retirer.",
+            ),
+            _ => l.t(
                 "Put the cursor on the lines to comment first.",
                 "Placez d'abord le curseur sur les lignes à commenter.",
-            )
-            .to_string();
+            ),
+        }
+        .to_string();
         return;
     };
     let r = chars(&text, &moved);
-    tab.text = text;
-    v.sel = Some((id, r));
-    v.focus = true;
+    *p.text = text;
+    *p.sel = Some((p.tab, r));
+    *p.focus = true;
 }
 
-/// Inserts `text` at the editor's cursor (over its selection), the cursor after it.
-pub fn insert(app: &mut App, text: &str) {
-    let l = app.lang;
-    let v = &mut app.cmd.dax_query;
-    let saved = v.sel.clone();
-    let Some(tab) = v.current(l) else { return };
-    let id = tab.id;
-    let sel = selection(saved.as_ref(), id, &tab.text);
+/// Inserts `text` at `pad`'s cursor (over its selection), the cursor after it.
+pub fn insert_at(app: &mut App, pad: Pad, text: &str) {
+    let Some(p) = parts(app, pad) else { return };
+    let sel = selection(p.sel.as_ref(), p.tab, p.text);
     let (a, b) = (sel.start.min(sel.end), sel.start.max(sel.end));
-    if !(tab.text.is_char_boundary(a) && tab.text.is_char_boundary(b)) {
+    if !(p.text.is_char_boundary(a) && p.text.is_char_boundary(b)) {
         return;
     }
-    tab.text.replace_range(a..b, text);
-    let c = dax_text::char_of_byte(&tab.text, a + text.len());
-    v.sel = Some((id, c..c));
-    v.focus = true;
+    p.text.replace_range(a..b, text);
+    let c = dax_text::char_of_byte(p.text, a + text.len());
+    *p.sel = Some((p.tab, c..c));
+    *p.focus = true;
+}
+
+/// Inserts `text` at the DAX editor's cursor (over its selection), the cursor after it.
+pub fn insert(app: &mut App, text: &str) {
+    insert_at(app, Pad::Dax, text);
+}
+
+/// Copy (`cut`: Cut): the selected text to the clipboard, and with `cut` out of the text.
+pub fn copy(app: &mut App, pad: Pad, ctx: &egui::Context, cut: bool) {
+    let l = app.lang;
+    let Some(p) = parts(app, pad) else { return };
+    let sel = selection(p.sel.as_ref(), p.tab, p.text);
+    let (a, b) = (sel.start.min(sel.end), sel.start.max(sel.end));
+    let Some(picked) = p.text.get(a..b).filter(|s| !s.is_empty()).map(str::to_string) else {
+        app.status = l
+            .t("Select some text first.", "Sélectionnez d'abord du texte.")
+            .to_string();
+        return;
+    };
+    ctx.copy_text(picked);
+    if cut {
+        p.text.replace_range(a..b, "");
+        let c = dax_text::char_of_byte(p.text, a);
+        *p.sel = Some((p.tab, c..c));
+    }
+    *p.focus = true;
+}
+
+/// Paste: the system clipboard's text where the shell reads it (the desktop now, the browser
+/// when it answers; [`poll_paste`] inserts it at the cursor), else a word that Ctrl+V pastes.
+pub fn paste(app: &mut App, pad: Pad) {
+    let l = app.lang;
+    let slot: crate::canvas::ClipSlot = std::rc::Rc::new(std::cell::RefCell::new(None));
+    match &app.shell.read_clipboard {
+        Some(read) => read(slot.clone()),
+        None => {
+            app.status = l
+                .t(
+                    "This window cannot read the clipboard: paste with Ctrl+V in the editor.",
+                    "Cette fenêtre ne peut pas lire le presse-papiers : collez avec Ctrl+V dans l'éditeur.",
+                )
+                .to_string();
+            return;
+        }
+    }
+    if let Some(p) = parts(app, pad) {
+        *p.paste = Some((p.tab, slot));
+    }
+    poll_paste(app, pad);
+}
+
+/// Inserts a finished clipboard read of Paste at the cursor of the tab it was asked in.
+pub fn poll_paste(app: &mut App, pad: Pad) {
+    let l = app.lang;
+    let Some(p) = parts(app, pad) else { return };
+    let Some((tab, slot)) = p.paste.as_ref() else {
+        return;
+    };
+    let got = slot.borrow_mut().take();
+    let Some(r) = got else { return };
+    let same = *tab == p.tab;
+    *p.paste = None;
+    match r {
+        Ok(text) if same && !text.is_empty() && text.len() <= MAX_PASTE => insert_at(app, pad, &text),
+        Ok(text) if text.len() > MAX_PASTE => {
+            app.status = l
+                .t(
+                    "The clipboard's text is too long to paste here.",
+                    "Le texte du presse-papiers est trop long pour être collé ici.",
+                )
+                .to_string();
+        }
+        Ok(_) => {}
+        Err(e) => {
+            app.status = format!("{} {e}", l.t("Paste:", "Coller :"));
+        }
+    }
 }
 
 /// A quick query: `text` in a new tab, run.
@@ -395,20 +596,17 @@ pub fn define(app: &mut App, params: Value) {
     );
 }
 
-/// Opens the find row (`replace`: its replace field takes the keyboard), the selected text (one
-/// line of it) to find.
-pub fn open_find(app: &mut App, replace: bool) {
-    let l = app.lang;
-    let v = &mut app.cmd.dax_query;
-    let saved = v.sel.clone();
-    let picked = v.current(l).and_then(|tab| {
-        let r = selection(saved.as_ref(), tab.id, &tab.text);
-        tab.text
-            .get(r.start.min(r.end)..r.start.max(r.end))
-            .filter(|s| !s.is_empty() && !s.contains('\n'))
-            .map(str::to_string)
-    });
-    let f = v.find.get_or_insert_with(Find::default);
+/// Opens `pad`'s find row (`replace`: its replace field takes the keyboard), the selected text
+/// (one line of it) to find.
+pub fn open_find(app: &mut App, pad: Pad, replace: bool) {
+    let Some(p) = parts(app, pad) else { return };
+    let r = selection(p.sel.as_ref(), p.tab, p.text);
+    let picked = p
+        .text
+        .get(r.start.min(r.end)..r.start.max(r.end))
+        .filter(|s| !s.is_empty() && !s.contains('\n'))
+        .map(str::to_string);
+    let f = p.find.get_or_insert_with(Find::default);
     if let Some(s) = picked {
         f.needle = s;
         f.current = 0;
@@ -417,12 +615,10 @@ pub fn open_find(app: &mut App, replace: bool) {
 }
 
 /// Moves to the next (or previous) match: it becomes the editor's selection, scrolled into view.
-fn step(app: &mut App, forward: bool) {
-    let v = &mut app.cmd.dax_query;
-    let (Some(f), Some(tab)) = (v.find.as_mut(), v.tabs.get(v.active)) else {
-        return;
-    };
-    let found = f.matches(&tab.text);
+fn step(app: &mut App, pad: Pad, forward: bool) {
+    let Some(p) = parts(app, pad) else { return };
+    let Some(f) = p.find.as_mut() else { return };
+    let found = f.matches(p.text);
     let n = found.len();
     if n == 0 {
         return;
@@ -433,21 +629,19 @@ fn step(app: &mut App, forward: bool) {
         (f.current + n - 1) % n
     };
     if let Some(r) = found.get(f.current) {
-        let r = chars(&tab.text, r);
-        v.reveal = Some(r.start);
-        v.sel = Some((tab.id, r));
+        let r = chars(p.text, r);
+        *p.reveal = Some(r.start);
+        *p.sel = Some((p.tab, r));
     }
 }
 
 /// Replaces the current match (`all`: every match), as typing would.
-fn replace(app: &mut App, all: bool) {
+fn replace(app: &mut App, pad: Pad, all: bool) {
     let l = app.lang;
-    let v = &mut app.cmd.dax_query;
-    let active = v.active;
-    let (Some(f), Some(tab)) = (v.find.as_mut(), v.tabs.get_mut(active)) else {
-        return;
-    };
-    let found = f.matches(&tab.text);
+    let Some(p) = parts(app, pad) else { return };
+    let Some(f) = p.find.as_mut() else { return };
+    let text = p.text;
+    let found = f.matches(text);
     let picked: Vec<Range<usize>> = if all {
         found
     } else {
@@ -457,11 +651,11 @@ fn replace(app: &mut App, all: bool) {
         return;
     }
     for r in picked.iter().rev() {
-        if r.end <= tab.text.len() && tab.text.is_char_boundary(r.start) && tab.text.is_char_boundary(r.end) {
-            tab.text.replace_range(r.clone(), &f.replacement);
+        if r.end <= text.len() && text.is_char_boundary(r.start) && text.is_char_boundary(r.end) {
+            text.replace_range(r.clone(), &f.replacement);
         }
     }
-    let n = f.matches(&tab.text).len();
+    let n = f.matches(text).len();
     f.current = if n == 0 { 0 } else { f.current.min(n - 1) };
     let k = picked.len();
     app.status = match (l, k) {
@@ -493,23 +687,136 @@ pub(crate) fn marks(find: Option<&Find>, text: &str, t: &Tokens) -> Vec<crate::f
 
 // --- drawing ---------------------------------------------------------------------------------
 
+/// The editing buttons both editors' tool bars share: Cut, Copy and Paste (icons), Comment,
+/// Uncomment, Find and replace, and the command palette (an icon). Each acts at once on the
+/// tab's text, pure view state as typing is.
+pub fn edit_buttons(app: &mut App, ui: &mut Ui, pad: Pad) {
+    let l = app.lang;
+    let ctx = ui.ctx().clone();
+    let open = match pad {
+        Pad::Dax => app.cmd.dax_query.find.is_some(),
+        Pad::Tmdl => app.cmd.tmdl.find.is_some(),
+    };
+    let icon = |ui: &mut Ui, icon: Icon, tip: &str, on: bool| {
+        widgets::icon_toggle(ui, icon, tip, true, on).clicked()
+    };
+    let labelled = |ui: &mut Ui, icon: Icon, label: &str, tip: &str, on: bool| {
+        widgets::small_button(ui, icon, label, true, on)
+            .on_hover_text(tip)
+            .clicked()
+    };
+    if icon(
+        ui,
+        Icon::Cut,
+        l.t(
+            "Cut the selected text (Ctrl+X)",
+            "Couper le texte sélectionné (Ctrl+X)",
+        ),
+        false,
+    ) {
+        copy(app, pad, &ctx, true);
+    }
+    if icon(
+        ui,
+        Icon::Copy,
+        l.t(
+            "Copy the selected text (Ctrl+C)",
+            "Copier le texte sélectionné (Ctrl+C)",
+        ),
+        false,
+    ) {
+        copy(app, pad, &ctx, false);
+    }
+    if icon(
+        ui,
+        Icon::Paste,
+        l.t(
+            "Paste the clipboard's text at the cursor (Ctrl+V)",
+            "Coller le texte du presse-papiers au curseur (Ctrl+V)",
+        ),
+        false,
+    ) {
+        paste(app, pad);
+    }
+    if labelled(
+        ui,
+        Icon::Edit,
+        l.t("Comment", "Commenter"),
+        l.t(
+            "Comment out the selected lines (Ctrl+/ comments or uncomments them)",
+            "Mettre en commentaire les lignes sélectionnées (Ctrl+/ les commente ou les décommente)",
+        ),
+        false,
+    ) {
+        comment(app, pad, Comments::Add);
+    }
+    if labelled(
+        ui,
+        Icon::Undo,
+        l.t("Uncomment", "Décommenter"),
+        l.t(
+            "Remove the line comments of the selected lines",
+            "Retirer les commentaires de ligne des lignes sélectionnées",
+        ),
+        false,
+    ) {
+        comment(app, pad, Comments::Remove);
+    }
+    if labelled(
+        ui,
+        Icon::Search,
+        l.t("Find and replace", "Rechercher et remplacer"),
+        l.t(
+            "Find and replace in the text (Ctrl+F, Ctrl+H)",
+            "Rechercher et remplacer dans le texte (Ctrl+F, Ctrl+H)",
+        ),
+        open,
+    ) {
+        if open {
+            close_find(app, pad);
+        } else {
+            open_find(app, pad, false);
+        }
+    }
+    if icon(
+        ui,
+        Icon::List,
+        l.t(
+            "Command palette: every command, searched by name (Ctrl+Shift+P)",
+            "Palette de commandes : toutes les commandes, recherchées par leur nom (Ctrl+Maj+P)",
+        ),
+        app.palette.is_some(),
+    ) {
+        crate::palette::toggle(app);
+    }
+}
+
+/// Closes `pad`'s find row and gives the keyboard back to its editor.
+fn close_find(app: &mut App, pad: Pad) {
+    if let Some(p) = parts(app, pad) {
+        *p.find = None;
+        *p.focus = true;
+    }
+}
+
 /// The find and replace row: Find, the count, previous and next, Match case, Whole word, Replace
 /// with, Replace, Replace all, Close. Enter finds the next match, Shift+Enter the previous, Esc
 /// closes the row and gives the keyboard back to the editor.
-pub fn find_row(app: &mut App, ui: &mut Ui) {
+pub fn find_row(app: &mut App, ui: &mut Ui, pad: Pad) {
     let l = app.lang;
     let t = Tokens::of(app.prefs.theme);
     let ctx = ui.ctx().clone();
-    let in_find = ctx.memory(|m| m.has_focus(find_id()) || m.has_focus(replace_id()));
+    let (find_id, replace_id) = (field_id(pad, Field::Find), field_id(pad, Field::Replace));
+    let in_find = ctx.memory(|m| m.has_focus(find_id) || m.has_focus(replace_id));
     let (mut close, mut next, mut prev, mut one, mut all) = (false, false, false, false, false);
     if in_find {
         close |= take_key(ui, Key::Escape, |_| true);
         prev |= take_key(ui, Key::Enter, |m| m.shift);
         next |= take_key(ui, Key::Enter, |m| m.is_none());
     }
-    let v = &mut app.cmd.dax_query;
-    let text = v.active_tab().map(|q| q.text.clone()).unwrap_or_default();
-    let Some(f) = v.find.as_mut() else { return };
+    let Some(p) = parts(app, pad) else { return };
+    let text = p.text.clone();
+    let Some(f) = p.find.as_mut() else { return };
     let n = f.matches(&text).len();
     if f.current >= n {
         f.current = 0;
@@ -520,7 +827,7 @@ pub fn find_row(app: &mut App, ui: &mut Ui) {
         let r = ui
             .add(
                 egui::TextEdit::singleline(&mut f.needle)
-                    .id(find_id())
+                    .id(find_id)
                     .desired_width(150.0)
                     .font(crate::formula::mono()),
             )
@@ -571,7 +878,7 @@ pub fn find_row(app: &mut App, ui: &mut Ui) {
         let r = ui
             .add(
                 egui::TextEdit::singleline(&mut f.replacement)
-                    .id(replace_id())
+                    .id(replace_id)
                     .desired_width(130.0)
                     .font(crate::formula::mono()),
             )
@@ -597,14 +904,13 @@ pub fn find_row(app: &mut App, ui: &mut Ui) {
         .clicked();
     });
     if prev || next {
-        step(app, next && !prev);
+        step(app, pad, next && !prev);
     }
     if one || all {
-        replace(app, all);
+        replace(app, pad, all);
     }
     if close {
-        app.cmd.dax_query.find = None;
-        app.cmd.dax_query.focus = true;
+        close_find(app, pad);
     }
 }
 
@@ -680,13 +986,26 @@ pub fn data_pane(app: &mut App, ui: &mut Ui, snap: Option<&Value>) {
     let l = app.lang;
     let t = Tokens::of(app.prefs.theme);
     let mut acts = Vec::new();
+    {
+        use crate::model_explorer::Tab;
+        let pane = &mut app.cmd.dax_query.data;
+        ui.horizontal(|ui| {
+            for (tab, text) in [
+                (Tab::Data, l.t("Data", "Données")),
+                (Tab::Model, l.t("Model", "Modèle")),
+            ] {
+                if widgets::tab(ui, text, pane.tab == tab, false).clicked() {
+                    pane.tab = tab;
+                }
+            }
+        });
+        ui.add_space(4.0);
+        if pane.tab == Tab::Model {
+            model_tab(app, ui, snap);
+            return;
+        }
+    }
     let pane = &mut app.cmd.dax_query.data;
-    ui.label(
-        RichText::new(l.t("Data", "Données"))
-            .font(theme::bold(14.0))
-            .color(t.text),
-    );
-    ui.add_space(4.0);
     let name = l.t("Search the fields", "Rechercher des champs");
     ui.add(
         egui::TextEdit::singleline(&mut pane.search)
@@ -914,6 +1233,51 @@ pub fn data_pane(app: &mut App, ui: &mut Ui, snap: Option<&Value>) {
             Act::Define(p) => define(app, p),
         }
     }
+}
+
+/// The Data pane's Model tab: the Model explorer's tree over the snapshot's model. A measure, a
+/// column or a calculation item inserts its reference at the editor's cursor; a menu item runs
+/// its engine command through the app, as in the Model view.
+fn model_tab(app: &mut App, ui: &mut Ui, snap: Option<&Value>) {
+    use crate::model_view::{Item, Sel};
+    let l = app.lang;
+    let Some(model) = snap.and_then(|s| s.get("model")) else {
+        let t = Tokens::of(app.prefs.theme);
+        ui.label(RichText::new(l.t("Nothing open", "Rien d'ouvert")).color(t.text_dim));
+        return;
+    };
+    let states = crate::menus::model_states(app);
+    let editable = crate::ribbon::state(app, "diagram.move").is_ok();
+    let cx = crate::model_explorer::Cx {
+        model,
+        sel: None,
+        picked: &[],
+        states: &states,
+        editable,
+        l,
+        layout: None,
+    };
+    let mut out = crate::model_explorer::Out::default();
+    let explorer = &mut app.cmd.dax_query.data.model;
+    explorer.tab = crate::model_explorer::Tab::Model;
+    explorer.tree_ui(ui, &cx, &mut out);
+    let reference = match out.sel {
+        Some(Some(Sel::Measure { name, .. })) => Some(dax_text::bracket(&name)),
+        Some(Some(Sel::Column { table, name })) => Some(column_ref(&table, &name)),
+        Some(Some(Sel::Item(Item::CalcItem { group, name }))) => {
+            let column = named(model, "tables")
+                .find(|t| s(t, "name") == group)
+                .and_then(|t| named(t, "columns").find(|c| !hidden(c)))
+                .map(|c| s(c, "name"));
+            Some(calc_item_ref(&group, column, &name))
+        }
+        _ => None,
+    };
+    if let Some(text) = reference {
+        insert(app, &text);
+    }
+    app.explorer_run(out.run);
+    app.explorer_form(out.form, out.picked);
 }
 
 #[cfg(test)]

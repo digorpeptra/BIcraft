@@ -549,8 +549,8 @@ pub(crate) fn visual_mobile_format(s: &mut Session, p: &Value) -> Result<Value, 
 
 // ----- Auto-create, Remove all and pasted visuals (docs/gaps.md G72) -----
 
-/// The visual types an auto-created layout sets two to a row, half the phone's width each: cards
-/// and slicers.
+/// The visual types an auto-created layout sets two to a row, about half the phone's width
+/// each: cards and slicers.
 const COMPACT_TYPES: [&str; 8] = [
     "card",
     "cardVisual",
@@ -561,31 +561,38 @@ const COMPACT_TYPES: [&str; 8] = [
     "listSlicer",
     "textSlicer",
 ];
-/// The least and most height (phone points, whole grid rows) of a full-width visual in an
-/// auto-created layout.
+/// The least and most height (phone points) of a full-width visual in an auto-created layout.
 const FULL_HEIGHT: (f64, f64) = (120.0, 480.0);
 /// The least and most height of a half-width card or slicer in an auto-created layout.
 const HALF_HEIGHT: (f64, f64) = (60.0, 240.0);
+/// The space between an auto-created layout's rows and between the two visuals of a row: Power
+/// BI Desktop 2.160.1151.0's Auto-create leaves 8 points (black-box observation, 2026-12-01;
+/// docs/desktop.md "Mobile layout").
+const AUTO_GAP: f64 = 8.0;
 /// Most grid steps a pasted visual moves on the phone canvas while its copied place is taken.
 const MAX_OFFSET_STEPS: usize = 50;
 /// Deepest chain of groups looked through for a hidden one.
 const MAX_GROUP_DEPTH: usize = 32;
 
 /// The phone height of a visual `w` × `h` on the desktop page laid out `width` wide: its ratio
-/// kept, within `limits`, on the grid's rows.
+/// kept, within `limits`, in whole points.
 fn ratio_height(w: f64, h: f64, width: f64, limits: (f64, f64)) -> f64 {
     let sane = |v: f64| if v.is_finite() && v >= 1.0 { v } else { 1.0 };
-    let raw = (width * sane(h) / sane(w)).clamp(limits.0, limits.1);
-    ((raw / GRID_Y).round() * GRID_Y).max(GRID_Y)
+    (width * sane(h) / sane(w))
+        .clamp(limits.0, limits.1)
+        .round()
+        .max(1.0)
 }
 
-/// BIcraft's own Auto-create rule, not Power BI Desktop's (Desktop's is not observed;
-/// docs/desktop.md "Mobile layout"): the visuals in the desktop layout's reading order (top to
-/// bottom, then left to right), stacked from the phone canvas's top with one grid row between
-/// rows. Each takes the phone's full width with its desktop ratio kept within [`FULL_HEIGHT`];
-/// two cards or slicers next in that order share a row, half its width each, within
-/// [`HALF_HEIGHT`] (a card or slicer left alone keeps half the width). `items` are (name, type,
-/// desktop position); the answer is (name, (x, y, width, height)) in reading order.
+/// BIcraft's Auto-create rule (docs/desktop.md "Mobile layout"): the visuals in the desktop
+/// layout's reading order (top to bottom, then left to right), stacked from the phone canvas's
+/// top with [`AUTO_GAP`] between rows. Each takes the phone's full width with its desktop ratio
+/// kept within [`FULL_HEIGHT`]; two cards or slicers next in that order share a row, half its
+/// width less the gap each (158 and 158), within [`HALF_HEIGHT`]. The gap, the full width of a
+/// lone card or slicer and the two halves are what Power BI Desktop 2.160.1151.0's Auto-create
+/// gave on BIcraft's synthetic pages; its heights follow a rule of its own, not reproduced.
+/// `items` are (name, type, desktop position); the answer is (name, (x, y, width, height)) in
+/// reading order.
 fn auto_layout(items: &[(String, String, Position)]) -> Vec<(String, (f64, f64, f64, f64))> {
     let mut order: Vec<usize> = (0..items.len()).collect();
     order.sort_by(|&a, &b| {
@@ -600,7 +607,7 @@ fn auto_layout(items: &[(String, String, Position)]) -> Vec<(String, (f64, f64, 
             .get(i)
             .is_some_and(|t| COMPACT_TYPES.contains(&t.1.as_str()))
     };
-    let half = PHONE_WIDTH / 2.0;
+    let half = (PHONE_WIDTH - AUTO_GAP) / 2.0;
     let mut out = Vec::with_capacity(items.len());
     let mut y = 0.0;
     let mut k = 0;
@@ -612,35 +619,32 @@ fn auto_layout(items: &[(String, String, Position)]) -> Vec<(String, (f64, f64, 
                 let h1 = ratio_height(pos.width, pos.height, half, HALF_HEIGHT);
                 let h2 = ratio_height(opos.width, opos.height, half, HALF_HEIGHT);
                 out.push((name.clone(), (0.0, y, half, h1)));
-                out.push((other.clone(), (half, y, half, h2)));
+                out.push((other.clone(), (half + AUTO_GAP, y, half, h2)));
                 k += 2;
                 h1.max(h2)
             }
             None => {
-                let (width, limits) = if compact(i) {
-                    (half, HALF_HEIGHT)
-                } else {
-                    (PHONE_WIDTH, FULL_HEIGHT)
-                };
-                let h = ratio_height(pos.width, pos.height, width, limits);
-                out.push((name.clone(), (0.0, y, width, h)));
+                let h = ratio_height(pos.width, pos.height, PHONE_WIDTH, FULL_HEIGHT);
+                out.push((name.clone(), (0.0, y, PHONE_WIDTH, h)));
                 k += 1;
                 h
             }
         };
-        y += row_h + GRID_Y;
+        y += row_h + AUTO_GAP;
     }
     out
 }
 
-/// Writes visual `vi` of page `pi` at `rect` and layer `z` on the phone canvas: its mobile
-/// document keeps its formatting, else it starts from `base`'s (a copied visual's).
+/// Writes visual `vi` of page `pi` at `rect`, layer `z` and, when given, tab order `tab` on the
+/// phone canvas: its mobile document keeps its formatting, else it starts from `base`'s (a copied
+/// visual's).
 fn write_place(
     r: &mut Report,
     pi: usize,
     vi: usize,
     rect: (f64, f64, f64, f64),
     z: f64,
+    tab: Option<i64>,
     base: Option<&Value>,
 ) -> Result<(), String> {
     let page = r.pages.get(pi).ok_or("internal: page index out of range")?;
@@ -674,6 +678,9 @@ fn write_place(
     let (x, y, w, h) = rect;
     for (k, n) in [("x", x), ("y", y), ("z", z), ("width", w), ("height", h)] {
         pos.insert(k.into(), num_json(n));
+    }
+    if let Some(t) = tab {
+        pos.insert("tabOrder".into(), json!(t));
     }
     doc.insert("position".into(), sorted_position(pos));
     if !doc.contains_key("$schema") && !legacy {
@@ -733,10 +740,17 @@ pub(crate) fn visual_mobile_auto(s: &mut Session, p: &Value) -> Result<Value, St
     let placed = auto_layout(&items);
     let mut work = r.clone();
     let mut outs = Vec::with_capacity(placed.len());
-    for (z, (name, rect)) in placed.iter().enumerate() {
+    // the phone layers and tab order are the desktop layout's, as Desktop's Auto-create writes them
+    for (name, rect) in &placed {
         let page = work.pages.get(pi).ok_or("internal: page index out of range")?;
         let vi = visual_index(page, name)?;
-        write_place(&mut work, pi, vi, *rect, z as f64, None)?;
+        let desk = page
+            .visuals
+            .get(vi)
+            .ok_or("internal: visual index out of range")?
+            .position;
+        let z = if desk.z.is_finite() { desk.z } else { 0.0 };
+        write_place(&mut work, pi, vi, *rect, z, desk.tab_order, None)?;
         outs.push(json!({"visual": name, "mobile": mobile_position(&work, &page_name, name)}));
     }
     for name in &off {
@@ -899,7 +913,7 @@ pub(crate) fn place_pasted(
                 bicraft_render::phone::snap_rect(0.0, y, w, h)
             }
         };
-        write_place(r, pi, vi, (x, y, w, h), z, doc.as_ref())?;
+        write_place(r, pi, vi, (x, y, w, h), z, None, doc.as_ref())?;
         z += 1.0;
         taken.push((x, y, y + h));
         out.push(json!({"visual": name, "mobile": mobile_position(r, &page_name, name)}));

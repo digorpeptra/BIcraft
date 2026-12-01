@@ -539,7 +539,8 @@ pub fn fresh_sqlitedb_at(model: &SemanticModel, now: i64) -> Result<Vec<u8>, Err
     };
     let model_id = rows.add("Model", model_cells(model, now, &mut bad))?;
 
-    // Query groups: those the model lists, then any an expression names.
+    // Query groups: those the model lists, then any an expression or a partition names (the
+    // structural writer links a partition to its group by folder).
     let mut groups: Vec<(String, Option<String>)> = Vec::new();
     for g in model
         .extra
@@ -553,10 +554,18 @@ pub fn fresh_sqlitedb_at(model: &SemanticModel, now: i64) -> Result<Vec<u8>, Err
             groups.push((folder.to_string(), description));
         }
     }
-    for e in &model.expressions {
-        if let Some(f) = extra_text(&e.extra, "queryGroup")
-            && !groups.iter().any(|(g, _)| g == f)
-        {
+    let partition_groups = model
+        .tables
+        .iter()
+        .flat_map(|t| &t.partitions)
+        .filter_map(|p| extra_text(&p.extra, "queryGroup"));
+    for f in model
+        .expressions
+        .iter()
+        .filter_map(|e| extra_text(&e.extra, "queryGroup"))
+        .chain(partition_groups)
+    {
+        if !groups.iter().any(|(g, _)| g == f) {
             groups.push((f.to_string(), None));
         }
     }

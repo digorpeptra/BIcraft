@@ -167,7 +167,8 @@ fn drill_down_up_next_level_and_expand_follow_the_hierarchy() {
     assert_eq!(rows(&s, &v), top);
     assert_eq!(top, vec![json!(["Toys", 12.0]), json!(["Wheels", 1150.5])]);
 
-    // drill down on Wheels: its products only
+    // drill down on Wheels: its products only, labelled with their category as Desktop
+    // 2.160.1151.0 draws them (the level drilled into stays active)
     let r = act(
         &mut s,
         json!({"action": "drill_down", "page": main, "visual": v, "point": [{"c": 0, "v": "Wheels"}]}),
@@ -175,10 +176,13 @@ fn drill_down_up_next_level_and_expand_follow_the_hierarchy() {
     assert_eq!(r["changed"], true);
     let wheels = dax(
         &mut s,
-        "EVALUATE CALCULATETABLE(SUMMARIZECOLUMNS(Sales[Product], \"T\", [Total]), Sales[Category] = \"Wheels\")",
+        "EVALUATE CALCULATETABLE(SUMMARIZECOLUMNS(Sales[Category], Sales[Product], \"T\", [Total]), Sales[Category] = \"Wheels\")",
     );
     assert_eq!(rows(&s, &v), wheels);
-    assert_eq!(wheels, vec![json!(["Bike", 150.5]), json!(["Car", 1000.0])]);
+    assert_eq!(
+        wheels,
+        vec![json!(["Wheels", "Bike", 150.5]), json!(["Wheels", "Car", 1000.0])]
+    );
     let d = visual_json(&s.snapshot(), &v)["drill"].clone();
     assert_eq!(d["path"], json!([{"level": 0, "value": "Wheels"}]), "{d}");
     assert_eq!(
@@ -238,10 +242,13 @@ fn drill_down_up_next_level_and_expand_follow_the_hierarchy() {
         json!({"action": "select", "page": main, "visual": v, "point": [{"c": 0, "v": "Toys"}]}),
     );
     assert_eq!(r["drilled"], true, "{r}");
-    assert_eq!(rows(&s, &v), vec![json!(["Ball", 5.0]), json!(["Kite", 7.0])]);
+    assert_eq!(
+        rows(&s, &v),
+        vec![json!(["Toys", "Ball", 5.0]), json!(["Toys", "Kite", 7.0])]
+    );
     let r = act(
         &mut s,
-        json!({"action": "select", "page": main, "visual": v, "point": [{"c": 0, "v": "Ball"}]}),
+        json!({"action": "select", "page": main, "visual": v, "point": [{"c": 0, "v": "Toys"}, {"c": 1, "v": "Ball"}]}),
     );
     assert!(r.get("drilled").is_none(), "{r}");
     assert_eq!(r["state"]["selections"][0]["visual"], json!(v));
@@ -318,6 +325,13 @@ fn drilling_filters_other_visuals_only_when_turned_on() {
         "report.settings",
         json!({"drill_filters_other_visuals": true}),
     );
+    // the report's setting is not read for a visual without its own (Desktop 2.160.1151.0)
+    assert_eq!(rows(&s, &card), vec![json!([1162.5])]);
+    run(
+        &mut s,
+        "visual.drill_filter",
+        json!({"page": main, "visual": v, "apply_to": "page"}),
+    );
     assert_eq!(rows(&s, &card), vec![json!([1150.5])]);
     // a NoFilter interaction stops it
     let target = card.clone();
@@ -354,10 +368,11 @@ fn keep_drill_writes_desktops_fields_and_reads_them_back() {
         .and_then(|p| p.visuals.iter().find(|x| x.name == v))
         .cloned()
         .unwrap_or_else(|| panic!("visual"));
+    // the level drilled into stays active, as Desktop 2.160.1151.0 saves it
     let ps = &vis.visual_extra["query"]["queryState"]["Category"]["projections"];
     assert_eq!(
         (ps[0]["active"].clone(), ps[1]["active"].clone()),
-        (json!(false), json!(true))
+        (json!(true), json!(true))
     );
     let f = &vis.filter_config.as_ref().unwrap_or_else(|| panic!("filters"))["filters"][0];
     assert_eq!(f["howCreated"], "Drill");
@@ -812,12 +827,11 @@ fn a_bookmark_captures_and_restores_the_drill() {
     assert_eq!(rows(&s, &v), top);
 }
 
-/// A bookmark captures a visual's drill mode (G55): turned on, it is written as BIcraft's own
-/// formatting-object update (`singleVisual.objects.merge.bicraftDrill`, valid against the
-/// public bookmark schema), and applying the bookmark turns it back on, in the reader and with
-/// `bookmark.apply`; a bookmark taken with it off turns it off.
+/// A bookmark does not hold a visual's drill mode (G55): Power BI Desktop 2.160.1151.0 saved
+/// none in a bookmark taken with it on, and applying a bookmark left the mode as it was, on or
+/// off (2026-12-01). BIcraft writes nothing for it and keeps the mode when applying.
 #[test]
-fn a_bookmark_round_trips_the_drill_mode() {
+fn a_bookmark_leaves_the_drill_mode_as_it_was() {
     let mut s = shop();
     let (main, v) = chart(&mut s);
     let mode = |s: &Session| visual_json(&s.snapshot(), &v)["drill"]["mode"].clone();
@@ -837,27 +851,674 @@ fn a_bookmark_round_trips_the_drill_mode() {
     let report = s.report.as_ref().unwrap();
     let doc = &report.bookmarks.last().unwrap().document;
     let c = &doc["explorationState"]["sections"][&main]["visualContainers"][&v];
-    assert_eq!(
-        c.pointer("/singleVisual/objects/merge/bicraftDrill/0/properties/drillMode/expr/Literal/Value"),
-        Some(&json!("true")),
-        "{c}"
-    );
+    assert!(c.pointer("/singleVisual/objects").is_none(), "{c}");
     let issues: Vec<_> = bicraft_pbir::validate_documents(&bicraft_pbir::write_documents(report))
         .into_iter()
         .filter(|i| i.path.contains("bookmarks"))
         .collect();
     assert!(issues.is_empty(), "{issues:?}");
 
-    // off again; the bookmark turns it on, the other one off
+    // a bookmark taken with the mode off leaves it on
+    act(&mut s, json!({"action": "bookmark", "bookmark": off}));
+    assert_eq!(mode(&s), json!(true), "view.interact bookmark");
+    run(&mut s, "bookmark.apply", json!({"bookmark": off}));
+    assert_eq!(mode(&s), json!(true), "bookmark.apply");
+    // one taken with it on leaves it off
     act(
         &mut s,
         json!({"action": "drill_mode", "page": main, "visual": v, "on": false}),
     );
-    assert_eq!(mode(&s), json!(false));
     act(&mut s, json!({"action": "bookmark", "bookmark": on}));
-    assert_eq!(mode(&s), json!(true), "view.interact bookmark");
-    act(&mut s, json!({"action": "bookmark", "bookmark": off}));
-    assert_eq!(mode(&s), json!(false), "the bookmark without it");
+    assert_eq!(mode(&s), json!(false), "view.interact bookmark");
     run(&mut s, "bookmark.apply", json!({"bookmark": on}));
-    assert_eq!(mode(&s), json!(true), "bookmark.apply");
+    assert_eq!(mode(&s), json!(false), "bookmark.apply");
+}
+
+/// A chart drilled into a value as Power BI Desktop 2.160.1151.0 saves it (G55, 2026-12-01):
+/// the level drilled into stays `active` above the shown one, with a `Drill` filter on it, and
+/// a bookmark lists both levels in `activeProjections`. BIcraft writes that shape and reads it
+/// back as the drill (the products of Wheels, labelled with their category, as Desktop draws
+/// them), not as both levels expanded.
+#[test]
+fn a_drill_reads_and_writes_desktops_saved_shape() {
+    let mut s = shop();
+    let (main, v) = chart(&mut s);
+    act(
+        &mut s,
+        json!({"action": "drill_down", "page": main, "visual": v, "point": [{"c": 0, "v": "Wheels"}]}),
+    );
+    let bm = run(&mut s, "bookmark.capture", json!({"display_name": "Wheels"}));
+    assert!(bm["bookmark"].is_string(), "{bm}");
+    let doc = s
+        .report
+        .as_ref()
+        .unwrap()
+        .bookmarks
+        .last()
+        .unwrap()
+        .document
+        .clone();
+    let c = &doc["explorationState"]["sections"][&main]["visualContainers"][&v];
+    let levels: Vec<Option<Value>> = c["singleVisual"]["activeProjections"]["Category"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|f| {
+            f.pointer("/HierarchyLevel/Level")
+                .or_else(|| f.pointer("/Column/Property"))
+                .cloned()
+        })
+        .collect();
+    assert_eq!(
+        levels,
+        vec![Some(json!("Category")), Some(json!("Product"))],
+        "{c}"
+    );
+
+    run(&mut s, "view.keep_drill", json!({}));
+    let vis = s
+        .report
+        .as_ref()
+        .and_then(|r| r.pages.iter().find(|p| p.name == main))
+        .and_then(|p| p.visuals.iter().find(|x| x.name == v))
+        .cloned()
+        .unwrap_or_else(|| panic!("visual"));
+    let ps = &vis.visual_extra["query"]["queryState"]["Category"]["projections"];
+    assert_eq!(
+        (ps[0]["active"].clone(), ps[1]["active"].clone()),
+        (json!(true), json!(true))
+    );
+    let d = visual_json(&s.snapshot(), &v)["drill"].clone();
+    assert_eq!(d["path"], json!([{"level": 0, "value": "Wheels"}]), "{d}");
+    assert_eq!(
+        (d["top"].clone(), d["bottom"].clone()),
+        (json!(1), json!(1)),
+        "{d}"
+    );
+    let wheels = dax(
+        &mut s,
+        "EVALUATE CALCULATETABLE(SUMMARIZECOLUMNS(Sales[Category], Sales[Product], \"T\", [Total]), Sales[Category] = \"Wheels\")",
+    );
+    assert_eq!(rows(&s, &v), wheels);
+    act(&mut s, json!({"action": "drill_up", "page": main, "visual": v}));
+    assert_eq!(
+        rows(&s, &v),
+        vec![json!(["Toys", 12.0]), json!(["Wheels", 1150.5])]
+    );
+}
+
+#[test]
+fn a_summarized_drillthrough_field_is_offered_where_the_visual_summarizes_it() {
+    let mut s = shop();
+    let main = page_name(&s, "Main");
+    let detail = page_name(&s, "Detail");
+    // Detail drills through on Amount "summarized" (asAggregation), not used as category
+    run(
+        &mut s,
+        "page.set_type",
+        json!({"page": detail, "type": "drillthrough", "fields": ["Sum(Sales[Amount])"], "keep_all_filters": false}),
+    );
+    let card = add_visual(
+        &mut s,
+        "Detail",
+        "card",
+        json!([{"role": "Values", "field": "[Total]"}]),
+    );
+    let summed = add_visual(
+        &mut s,
+        "Main",
+        "clusteredColumnChart",
+        json!([{"role": "Category", "field": "Sales[Category]"}, {"role": "Y", "field": "Sum(Sales[Amount])"}]),
+    );
+    // a chart of the measure does not summarize Amount: no drillthrough to Detail from it
+    let (_, by_measure) = chart(&mut s);
+    let snap = s.snapshot();
+    let dt = visual_json(&snap, &summed)["interaction"]["drillthrough"].clone();
+    assert_eq!(dt[0]["page"], json!(detail), "{dt}");
+    assert_eq!(dt[0]["columns"], json!([0]), "the category carries the point");
+    assert!(
+        visual_json(&snap, &by_measure)["interaction"]
+            .get("drillthrough")
+            .is_none()
+    );
+
+    let all = rows(&s, &card);
+    act(
+        &mut s,
+        json!({"action": "drillthrough", "page": main, "visual": summed, "point": [{"c": 0, "v": "Wheels"}],
+               "target": detail}),
+    );
+    // the point's category filters the page, though no drillthrough field takes a value
+    let want = dax(
+        &mut s,
+        "EVALUATE ROW(\"t\", CALCULATE([Total], Sales[Category] = \"Wheels\"))",
+    );
+    let got = rows(&s, &card);
+    assert_eq!(got, want);
+    assert_ne!(got, all, "the drillthrough filters the page");
+    let st = run(&mut s, "view.interactions", json!({}));
+    assert_eq!(st["drillthrough"][0]["values"], json!([]), "{st}");
+    assert_eq!(st["drillthrough"][0]["point_filters"], json!(1), "{st}");
+}
+
+/// A PBIP project of the shop in `dir`: with `source`, the hierarchy chart on Main and the
+/// cross-report drillthrough setting as given; else Detail is a cross-report drillthrough page
+/// on Sales[Category] with a card of [Total] and a Back button.
+fn shop_project(dir: &std::path::Path, name: &str, source: Option<bool>) -> std::path::PathBuf {
+    let mut s = shop();
+    match source {
+        Some(allow) => {
+            chart(&mut s);
+            run(
+                &mut s,
+                "report.settings",
+                json!({"cross_report_drillthrough": allow}),
+            );
+        }
+        None => {
+            let detail = page_name(&s, "Detail");
+            run(
+                &mut s,
+                "page.set_type",
+                json!({"page": detail, "type": "drillthrough", "fields": ["Sales[Category]"],
+                       "cross_report": true, "back_button": true}),
+            );
+            add_visual(
+                &mut s,
+                "Detail",
+                "card",
+                json!([{"role": "Values", "field": "[Total]"}]),
+            );
+        }
+    }
+    let path = dir.join(format!("{name}.pbip"));
+    run(&mut s, "file.save_as", json!({"path": path}));
+    path
+}
+
+fn opened(path: &std::path::Path) -> Session {
+    let mut s = Session::new();
+    run(&mut s, "file.open", json!({"path": path}));
+    s
+}
+
+fn visual_of(s: &Session, page: &str, visual_type: &str) -> String {
+    s.report
+        .as_ref()
+        .and_then(|r| r.pages.iter().find(|p| p.display_name == page))
+        .and_then(|p| {
+            p.visuals
+                .iter()
+                .find(|v| v.visual_type.as_deref() == Some(visual_type))
+        })
+        .map(|v| v.name.clone())
+        .unwrap_or_else(|| panic!("no {visual_type} on {page}"))
+}
+
+#[test]
+fn cross_report_drillthrough_opens_the_other_reports_page_filtered() {
+    let dir = crate::tempdir::TempDir::new("cross-drillthrough");
+    let source_path = shop_project(&dir, "Source", Some(true));
+    let target_path = shop_project(&dir, "Target", None);
+
+    // the source lists the target's page, found in its folder
+    let mut s = opened(&source_path);
+    let main = page_name(&s, "Main");
+    let v = visual_of(&s, "Main", "clusteredColumnChart");
+    let snap = s.snapshot();
+    let dt = visual_json(&snap, &v)["interaction"]["drillthrough"].clone();
+    let entry = dt
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|t| t["report"].is_string())
+        .cloned()
+        .unwrap_or_else(|| panic!("no cross-report target in {dt}"));
+    assert_eq!(entry["cross_report"], true);
+    assert_eq!(entry["report_label"], "Target.pbip");
+    assert_eq!(entry["columns"], json!([0]));
+
+    // the drillthrough answers a handoff and leaves the source as it was
+    let before = s.snapshot()["report"]["active_page"].clone();
+    let r = act(
+        &mut s,
+        json!({"action": "drillthrough", "page": main, "visual": v, "point": [{"c": 0, "v": "Wheels"}],
+               "target": entry["page"], "report": entry["report"]}),
+    );
+    assert_eq!(r["changed"], false);
+    let h = r["cross_report"].clone();
+    assert_eq!(h["page"], entry["page"]);
+    assert_eq!(h["values"].as_array().map(Vec::len), Some(1), "{h}");
+    assert_eq!(s.snapshot()["report"]["active_page"], before, "the source stays");
+
+    // the target report applies it: its page shows Wheels only
+    let target = std::path::PathBuf::from(h["report"].as_str().unwrap_or_default());
+    assert_eq!(
+        std::fs::canonicalize(&target).ok(),
+        std::fs::canonicalize(&target_path).ok()
+    );
+    let mut t = opened(&target);
+    let card = visual_of(&t, "Detail", "card");
+    let all = dax(&mut t, "EVALUATE ROW(\"t\", [Total])");
+    let a = act(
+        &mut t,
+        json!({"action": "drillthrough_apply", "target": h["page"], "values": h["values"],
+               "point": h["point"], "context": h["context"], "source": h["source"]}),
+    );
+    assert_eq!(a["dropped_filters"], 0, "{a}");
+    let snap = t.snapshot();
+    assert_eq!(snap["report"]["active_page"], h["page"]);
+    assert_eq!(snap["interaction"]["can_go_back"], true);
+    let got = rows(&t, &card);
+    assert_ne!(got, all, "the page is filtered");
+    assert_eq!(
+        got,
+        dax(
+            &mut t,
+            "EVALUATE ROW(\"t\", CALCULATE([Total], Sales[Category] = \"Wheels\"))"
+        )
+    );
+    // Back leads to the source report's page
+    let b = act(&mut t, json!({"action": "back"}));
+    assert_eq!(b["cross_back"]["page"], json!(main), "{b}");
+    assert_eq!(
+        std::fs::canonicalize(b["cross_back"]["report"].as_str().unwrap_or_default()).ok(),
+        std::fs::canonicalize(&source_path).ok()
+    );
+}
+
+#[test]
+fn cross_report_drillthrough_needs_the_source_reports_setting() {
+    let dir = crate::tempdir::TempDir::new("cross-drillthrough-off");
+    let source_path = shop_project(&dir, "Source", Some(false));
+    let target_path = shop_project(&dir, "Target", None);
+    let mut s = opened(&source_path);
+    let main = page_name(&s, "Main");
+    let v = visual_of(&s, "Main", "clusteredColumnChart");
+    let snap = s.snapshot();
+    let listed = visual_json(&snap, &v)["interaction"]["drillthrough"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|t| t["report"].is_string());
+    assert!(!listed, "no other report's page without the setting");
+    let e = s
+        .execute(
+            "view.interact",
+            &json!({"action": "drillthrough", "page": main, "visual": v, "point": [{"c": 0, "v": "Wheels"}],
+                    "target": "Detail", "report": target_path}),
+        )
+        .err()
+        .unwrap_or_default();
+    assert!(e.contains("cross_report_drillthrough"), "{e}");
+}
+
+#[test]
+fn the_header_drill_down_drills_the_selected_point_only() {
+    // G51: with drill mode off, the header's drill down on a selected point drills into that
+    // point (Desktop), not every point
+    let mut s = shop();
+    let (main, v) = chart(&mut s);
+    let down = json!({"action": "drill_down", "page": main, "visual": v});
+    // nothing selected: the point is required
+    assert!(s.execute("view.interact", &down).is_err());
+    act(
+        &mut s,
+        json!({"action": "select", "page": main, "visual": v, "point": [{"c": 0, "v": "Wheels"}]}),
+    );
+    let r = act(&mut s, down.clone());
+    assert_eq!(r["changed"], true);
+    let wheels = dax(
+        &mut s,
+        "EVALUATE CALCULATETABLE(SUMMARIZECOLUMNS(Sales[Product], \"T\", [Total]), Sales[Category] = \"Wheels\")",
+    );
+    let all = dax(
+        &mut s,
+        "EVALUATE SUMMARIZECOLUMNS(Sales[Product], \"T\", [Total])",
+    );
+    // Desktop keeps the level drilled into active beside the shown one (G55): each row carries
+    // its category before the product
+    let shown = rows(&s, &v);
+    let with_category: Vec<_> = wheels
+        .iter()
+        .map(|r| {
+            let mut row = vec![json!("Wheels")];
+            row.extend(r.as_array().cloned().unwrap_or_default());
+            Value::Array(row)
+        })
+        .collect();
+    assert_eq!(shown, with_category);
+    assert!(shown.len() < all.len(), "only the selected point's products");
+    // the selection named a level no longer shown: it is gone
+    assert!(
+        r["state"]["selections"].as_array().is_some_and(Vec::is_empty),
+        "{r}"
+    );
+    // several points selected: which one is ambiguous
+    act(&mut s, json!({"action": "drill_up", "page": main, "visual": v}));
+    for c in ["Wheels", "Toys"] {
+        act(
+            &mut s,
+            json!({"action": "select", "page": main, "visual": v, "point": [{"c": 0, "v": c}], "ctrl": true}),
+        );
+    }
+    assert!(s.execute("view.interact", &down).is_err());
+}
+
+/// Sales(Category, Product, Year, Quarter, Amount) with hierarchies Products and Dates, and a
+/// matrix with Products on Rows, Dates on Columns and Total in Values: (session, page, matrix).
+fn matrix_both_axes() -> (Session, String, String) {
+    let mut s = Session::new();
+    let sales = r#"#table({"Category", "Product", "Year", "Quarter", "Amount"}, {{"Wheels", "Bike", 2025, "Q1", 100}, {"Wheels", "Car", 2025, "Q2", 1000}, {"Toys", "Ball", 2026, "Q1", 5}, {"Toys", "Kite", 2026, "Q3", 7}})"#;
+    let mut steps = vec![
+        ("model.new", json!({"name": "Shop"})),
+        (
+            "table.add",
+            json!({"name": "Sales", "partition": {"source_type": "m", "expression": sales}}),
+        ),
+    ];
+    for (c, t) in [
+        ("Category", "string"),
+        ("Product", "string"),
+        ("Year", "int64"),
+        ("Quarter", "string"),
+        ("Amount", "double"),
+    ] {
+        steps.push(("column.add", json!({"table": "Sales", "name": c, "data_type": t})));
+    }
+    steps.extend([
+        (
+            "measure.add",
+            json!({"table": "Sales", "name": "Total", "expression": "SUM(Sales[Amount])"}),
+        ),
+        (
+            "hierarchy.add",
+            json!({"table": "Sales", "name": "Products", "levels": ["Category", "Product"]}),
+        ),
+        (
+            "hierarchy.add",
+            json!({"table": "Sales", "name": "Dates", "levels": ["Year", "Quarter"]}),
+        ),
+        ("report.new", json!({})),
+        ("page.add", json!({"display_name": "Main"})),
+    ]);
+    for (id, p) in steps {
+        run(&mut s, id, p);
+    }
+    let main = page_name(&s, "Main");
+    let m = add_visual(&mut s, "Main", "pivotTable", json!([]));
+    for (role, h) in [("Rows", "Products"), ("Columns", "Dates")] {
+        run(
+            &mut s,
+            "visual.bind_hierarchy",
+            json!({"page": main, "visual": m, "role": role, "table": "Sales", "hierarchy": h}),
+        );
+    }
+    run(
+        &mut s,
+        "visual.bind",
+        json!({"page": main, "visual": m, "role": "Values", "field": "[Total]"}),
+    );
+    (s, main, m)
+}
+
+#[test]
+fn a_matrix_drills_its_columns_from_the_canvas() {
+    // G51: a matrix with hierarchies on Rows and Columns offers both ("Drill on"), each with
+    // its own icons' state; drilling the Columns leaves the Rows as they are
+    let (mut s, main, m) = matrix_both_axes();
+    let role = |s: &Session, r: &str| -> Value {
+        let d = visual_json(&s.snapshot(), &m)["drill"].clone();
+        d["roles"]
+            .as_array()
+            .and_then(|a| a.iter().find(|x| x["role"] == r).cloned())
+            .unwrap_or_else(|| panic!("no role {r} in {d}"))
+    };
+    for r in ["Rows", "Columns"] {
+        assert_eq!(role(&s, r)["can_up"], false);
+        assert_eq!(role(&s, r)["can_down"], true);
+    }
+    let before = visual_json(&s.snapshot(), &m)["data"].clone();
+    act(
+        &mut s,
+        json!({"action": "drill_next", "page": main, "visual": m, "role": "Columns"}),
+    );
+    assert_eq!(role(&s, "Columns")["can_up"], true);
+    assert_eq!(role(&s, "Columns")["can_down"], false);
+    assert_eq!(role(&s, "Rows")["can_up"], false, "the rows are not drilled");
+    let after = visual_json(&s.snapshot(), &m)["data"].clone();
+    assert_ne!(before, after, "the columns show the next level");
+    // a chart has one drill role: no choice to offer
+    let (_, c) = chart(&mut s);
+    assert!(visual_json(&s.snapshot(), &c)["drill"].get("roles").is_none());
+}
+
+#[test]
+fn see_records_as_a_reader_action_matches_the_command() {
+    // G51: page.html's right-click See records goes through view.interact; it answers what
+    // visual.records answers and leaves the reader's state as it is
+    let mut s = shop();
+    let (main, v) = chart(&mut s);
+    let point = json!([{"c": 0, "v": "Toys"}]);
+    let direct = run(
+        &mut s,
+        "visual.records",
+        json!({"page": main, "visual": v, "point": point}),
+    );
+    let r = act(
+        &mut s,
+        json!({"action": "records", "page": main, "visual": v, "point": point}),
+    );
+    assert_eq!(r["changed"], false);
+    assert_eq!(r["records"], direct);
+    let all = run(&mut s, "visual.records", json!({"page": main, "visual": v}));
+    let n = |x: &Value| x["rows"].as_array().map_or(0, Vec::len);
+    assert!(n(&direct) > 0 && n(&direct) < n(&all), "{direct}");
+}
+
+/// What Power BI Desktop 2.160.1151.0 showed on 2026-12-01 for the same model and report built
+/// by `bicraft-cli` (docs/formats/drill-desktop.md): a column chart over the Category > Product
+/// hierarchy, a card, two drillthrough pages (Category, Product) and a tooltip page.
+#[test]
+fn drill_drillthrough_tooltip_and_view_as_agree_with_desktop() {
+    let mut s = Session::new();
+    let sales = r#"#table({"Category", "Product", "Amount"}, {{"Wheels", "Bike", 100}, {"Wheels", "Bike", 50.5}, {"Wheels", "Car", 1000}, {"Toys", "Ball", 5}, {"Toys", "Kite", 7}, {"Garden", "Hose", 30}, {"Garden", "Rake", 21}, {"Garden", "Seeds", 4}})"#;
+    for (id, p) in [
+        ("model.new", json!({"name": "Shop"})),
+        (
+            "table.add",
+            json!({"name": "Sales", "partition": {"source_type": "m", "expression": sales}}),
+        ),
+        (
+            "column.add",
+            json!({"table": "Sales", "name": "Category", "data_type": "string"}),
+        ),
+        (
+            "column.add",
+            json!({"table": "Sales", "name": "Product", "data_type": "string"}),
+        ),
+        (
+            "column.add",
+            json!({"table": "Sales", "name": "Amount", "data_type": "double"}),
+        ),
+        (
+            "measure.add",
+            json!({"table": "Sales", "name": "Total", "expression": "SUM(Sales[Amount])"}),
+        ),
+        (
+            "hierarchy.add",
+            json!({"table": "Sales", "name": "Products", "levels": ["Category", "Product"]}),
+        ),
+        ("role.add", json!({"name": "ToysOnly"})),
+        (
+            "role.set_filter",
+            json!({"role": "ToysOnly", "table": "Sales", "filter_expression": "Sales[Category] = \"Toys\""}),
+        ),
+        ("report.new", json!({})),
+        ("page.add", json!({"display_name": "Main"})),
+        ("page.add", json!({"display_name": "ByProduct"})),
+        ("page.add", json!({"display_name": "ByCategory"})),
+        ("page.add", json!({"display_name": "Tip"})),
+    ] {
+        run(&mut s, id, p);
+    }
+    let (main, v) = chart(&mut s);
+    let card = add_visual(
+        &mut s,
+        "Main",
+        "card",
+        json!([{"role": "Values", "field": "[Total]"}]),
+    );
+    let (by_product, by_category, tip) = (
+        page_name(&s, "ByProduct"),
+        page_name(&s, "ByCategory"),
+        page_name(&s, "Tip"),
+    );
+    for (page, field) in [(&by_product, "Sales[Product]"), (&by_category, "Sales[Category]")] {
+        run(
+            &mut s,
+            "page.set_type",
+            json!({"page": page, "type": "drillthrough", "fields": [field],
+                   "keep_all_filters": false, "back_button": true}),
+        );
+    }
+    run(&mut s, "page.set_type", json!({"page": tip, "type": "tooltip"}));
+    let p_card = add_visual(
+        &mut s,
+        "ByProduct",
+        "card",
+        json!([{"role": "Values", "field": "[Total]"}]),
+    );
+    let c_card = add_visual(
+        &mut s,
+        "ByCategory",
+        "card",
+        json!([{"role": "Values", "field": "[Total]"}]),
+    );
+    let t_card = add_visual(
+        &mut s,
+        "Tip",
+        "card",
+        json!([{"role": "Values", "field": "[Total]"}]),
+    );
+    run(
+        &mut s,
+        "visual.tooltip_page",
+        json!({"page": main, "visual": v, "tooltip_page": tip}),
+    );
+    let offered = |s: &Session| -> Vec<Value> {
+        let mut p: Vec<Value> = visual_json(&s.snapshot(), &v)["interaction"]["drillthrough"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|d| d["page"].clone())
+            .collect();
+        p.sort_by_key(|x| x.to_string());
+        p
+    };
+    let back = |s: &mut Session, page: &str| {
+        let b = s
+            .report
+            .as_ref()
+            .and_then(|r| r.pages.iter().find(|p| p.name == page))
+            .and_then(|p| {
+                p.visuals
+                    .iter()
+                    .find(|x| x.visual_type.as_deref() == Some("actionButton"))
+            })
+            .map(|x| x.name.clone())
+            .unwrap_or_else(|| panic!("back button"));
+        act(s, json!({"action": "button", "page": page, "visual": b}));
+    };
+    let total = vec![json!([1217.5])];
+
+    // the top level: Garden 55, Toys 12, Wheels 1150.5; only the Category page is offered
+    assert_eq!(
+        rows(&s, &v),
+        vec![
+            json!(["Garden", 55.0]),
+            json!(["Toys", 12.0]),
+            json!(["Wheels", 1150.5])
+        ]
+    );
+    assert_eq!(visual_json(&s.snapshot(), &v)["auto_title"], "Total by Category");
+    assert_eq!(offered(&s), vec![json!(by_category)]);
+
+    // drill through on Wheels to the Category page (1.15K), Back returns
+    act(
+        &mut s,
+        json!({"action": "drillthrough", "page": main, "visual": v, "point": [{"c": 0, "v": "Wheels"}],
+               "target": by_category}),
+    );
+    assert_eq!(rows(&s, &c_card), vec![json!([1150.5])]);
+    back(&mut s, &by_category);
+    assert_eq!(s.snapshot()["report"]["active_page"], json!(main));
+
+    // drill down on Wheels: Bike 150.5, Car 1000; the card keeps the total; both pages offered
+    act(
+        &mut s,
+        json!({"action": "drill_down", "page": main, "visual": v, "point": [{"c": 0, "v": "Wheels"}]}),
+    );
+    assert_eq!(
+        rows(&s, &v),
+        vec![json!(["Wheels", "Bike", 150.5]), json!(["Wheels", "Car", 1000.0])]
+    );
+    assert_eq!(
+        visual_json(&s.snapshot(), &v)["auto_title"],
+        "Total by Category and Product"
+    );
+    assert_eq!(rows(&s, &card), total);
+    let mut both = vec![json!(by_category), json!(by_product)];
+    both.sort_by_key(|x| x.to_string());
+    assert_eq!(offered(&s), both);
+
+    // drill through on Car to the Product page (1.00K); Back keeps the drill
+    act(
+        &mut s,
+        json!({"action": "drillthrough", "page": main, "visual": v,
+               "point": [{"c": 0, "v": "Wheels"}, {"c": 1, "v": "Car"}], "target": by_product}),
+    );
+    assert_eq!(rows(&s, &p_card), vec![json!([1000.0])]);
+    back(&mut s, &by_product);
+    assert_eq!(
+        rows(&s, &v),
+        vec![json!(["Wheels", "Bike", 150.5]), json!(["Wheels", "Car", 1000.0])]
+    );
+
+    // drill up, then the next level: the seven products, titled by Product only
+    act(&mut s, json!({"action": "drill_up", "page": main, "visual": v}));
+    act(&mut s, json!({"action": "drill_next", "page": main, "visual": v}));
+    assert_eq!(rows(&s, &v).len(), 7);
+    assert_eq!(visual_json(&s.snapshot(), &v)["auto_title"], "Total by Product");
+    assert_eq!(rows(&s, &card), total);
+
+    // drill up, then expand: every category and product pair
+    act(&mut s, json!({"action": "drill_up", "page": main, "visual": v}));
+    act(
+        &mut s,
+        json!({"action": "drill_expand", "page": main, "visual": v}),
+    );
+    assert_eq!(rows(&s, &v).len(), 7);
+    assert_eq!(
+        visual_json(&s.snapshot(), &v)["auto_title"],
+        "Total by Category and Product"
+    );
+    act(&mut s, json!({"action": "drill_up", "page": main, "visual": v}));
+
+    // the tooltip page under Toys: 12.00
+    act(
+        &mut s,
+        json!({"action": "tooltip", "page": main, "visual": v, "point": [{"c": 0, "v": "Toys"}]}),
+    );
+    assert_eq!(rows(&s, &t_card), vec![json!([12.0])]);
+    act(
+        &mut s,
+        json!({"action": "tooltip", "page": main, "visual": v, "point": null}),
+    );
+
+    // View as ToysOnly: the chart shows Toys only and the card 12.00
+    act(&mut s, json!({"action": "view_as", "roles": ["ToysOnly"]}));
+    assert_eq!(rows(&s, &v), vec![json!(["Toys", 12.0])]);
+    assert_eq!(rows(&s, &card), vec![json!([12.0])]);
 }

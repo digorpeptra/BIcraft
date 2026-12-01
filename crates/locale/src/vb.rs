@@ -91,7 +91,9 @@ pub fn format(v: Value, f: &str, loc: &Locale) -> Option<String> {
         _ => {}
     }
     if is_date_format(f) {
-        format_date(x, f, loc)
+        // a date format keeps its first section (Desktop 2.160: "M;d" of -5 is "12")
+        let sections = split_sections(f);
+        format_date(x, sections.first().map_or(f, String::as_str), loc)
     } else {
         format_number(x, f, loc)
     }
@@ -130,31 +132,52 @@ fn named_date(x: f64, pattern: &str, loc: &Locale, genitive: bool) -> Option<Str
 }
 
 /// Whether a custom format string is a date/time one: it has date or time tokens outside
-/// quotes and escapes, and no digit placeholders.
+/// quotes and escapes and no digit placeholders, or its first section has a date or time token
+/// before any digit placeholder or decimal point.
 pub fn is_date_format(f: &str) -> bool {
-    let lower = f.to_ascii_lowercase();
-    if lower.contains("am/pm") || lower.contains("a/p") || lower.contains("ampm") {
-        return true;
-    }
+    let lower: Vec<char> = f.to_ascii_lowercase().chars().collect();
+    let starts = |i: usize, w: &str| {
+        lower
+            .get(i..)
+            .is_some_and(|r| r.len() >= w.len() && r.iter().take(w.len()).copied().eq(w.chars()))
+    };
     let mut quoted = false;
-    let mut chars = f.chars();
-    let (mut date, mut digits) = (false, false);
-    while let Some(c) = chars.next() {
+    let (mut date, mut ampm, mut digits) = (false, false, false);
+    // in the first section: a digit placeholder or decimal point seen, a date token before one
+    let (mut first, mut numeric, mut leading) = (true, false, false);
+    let mut i = 0;
+    while let Some(&c) = lower.get(i) {
         match c {
             '"' => quoted = !quoted,
             _ if quoted => {}
-            '\\' => {
-                chars.next();
+            '\\' => i += 1,
+            ';' => first = false,
+            'a' if starts(i, "am/pm") || starts(i, "a/p") || starts(i, "ampm") => {
+                ampm = true;
+                leading |= first && !numeric;
             }
-            'd' | 'D' | 'm' | 'M' | 'y' | 'Y' | 'h' | 'H' | 'n' | 'N' | 's' | 'S' | 'q' | 'Q' | 'w' | 'W'
-            | 'c' | 'C' | 't' | 'T' => {
+            'd' | 'm' | 'y' | 'h' | 'n' | 's' | 'q' | 'w' | 'c' | 't' => {
                 date = true;
+                // a lone `t` stays literal ("t 0" of 5 is "t 5"); `ttttt` is the long time
+                leading |= first && !numeric && (c != 't' || starts(i, "ttttt"));
             }
-            '0' | '#' => digits = true,
+            '0' | '#' => {
+                digits = true;
+                numeric |= first;
+            }
+            '.' => numeric |= first,
             _ => {}
         }
+        i += 1;
     }
-    date && !digits
+    if digits {
+        // Desktop 2.160: a date or time token before the first digit placeholder or decimal
+        // point makes a date format whose digits are literal ("M 0" of 5 is "1 0"); after
+        // one, the token is literal (". M 0" of 5 is "5. M 0", "0 AM/PM" is "5 AM/PM")
+        leading
+    } else {
+        date || ampm
+    }
 }
 
 /// Week of the year with weeks starting on `first` (0 = Sunday). Week 1 is the week of
@@ -569,7 +592,11 @@ fn parse_section(f: &str) -> Option<Section> {
                 let always = match sign {
                     Some('+') => true,
                     Some('-') => false,
-                    _ => return None,
+                    // without a sign the letter is dropped (Desktop 2.160: "0 E" of 5 is "5 ")
+                    _ => {
+                        i += 1;
+                        continue;
+                    }
                 };
                 let digits = chars
                     .get(i + 2..)
@@ -599,10 +626,10 @@ fn parse_section(f: &str) -> Option<Section> {
                 i += 2;
                 continue;
             }
-            // The reference's date, time and numeric characters cannot be literal; read
-            // unquoted in a number format, their meaning is not known here.
-            c if "acdehmnpqstwy".contains(c.to_ascii_lowercase()) => return None,
-            // Any other letter is literal (`0,K`, `#,0,.0 k€`).
+            // Any other letter is literal (`0,K`, `#,0,.0 k€`), the reference's date and time
+            // characters too in a number format (Desktop 2.160: "#,##0,, M" of 1234567 is
+            // "1 M", "0 hh:nn" of 5 is "5 hh:nn", "#;d 0" of -5 is "d 5"); a first section with
+            // one before any digit placeholder makes a date format (`is_date_format`).
             c => lit.push(c),
         }
         i += 1;

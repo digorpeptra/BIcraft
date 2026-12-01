@@ -10,7 +10,7 @@ on this machine:
 The names and the Linux layout follow the sibling app DeckCraft. Nothing is uploaded: `dist` has
 no release step. The GitHub workflow `.github/workflows/release.yml` runs the same `cargo xtask
 dist` for a pushed `v*` tag and attaches the archives to a draft GitHub release
-([below](#github-release-workflow)). The first release is v0.1.0.
+([below](#github-release-workflow)). The first release was v0.1.0 (2026-11-28); v0.2.0 is the second.
 
 ## Building a release
 
@@ -119,7 +119,7 @@ Archives are byte-stable for the same inputs: entries in a fixed order, timestam
 
 ```sh
 sha256sum -c --ignore-missing SHA256SUMS                                   # Linux
-Get-FileHash .\bicraft-0.1.0-windows-x64.zip -Algorithm SHA256            # Windows
+Get-FileHash .\bicraft-0.2.0-windows-x64.zip -Algorithm SHA256            # Windows
 ```
 
 ## Smoke test
@@ -158,13 +158,42 @@ wasm-bindgen CLI of Cargo.lock's version, which `dist` finds through `BICRAFT_WE
 checks that the archive carries the tag's version. The release job collects both archives,
 writes `SHA256SUMS` and creates a **draft** release for the tag; a maintainer publishes it.
 
+## crates.io
+
+`bicraft-cli` and the 40 library crates it uses are publishable to crates.io, all at the
+workspace version (the internal dependencies in the workspace `Cargo.toml` carry it next to
+their `path`; move both together). `bicraft-desktop`, `bicraft-ui`, `bicraft-web`, `xtask` and
+`fuzz/` set `publish = false`, and no published crate depends on them. Packages leave out
+`tests/` and `testdata/` (workspace `exclude`); third-party licence files sit next to the
+material they cover inside each crate, and `bicraft-engine` keeps copies of the files
+`about.licenses` embeds under `crates/engine/about/` (`cargo xtask docs` checks they match).
+
+A maintainer publishes, from a clean `main` at the release commit, after the gate:
+
+```sh
+cargo publish --workspace --dry-run --exclude bicraft-desktop --exclude bicraft-ui \
+  --exclude bicraft-web --exclude xtask     # packages and builds each crate against the others
+cargo publish --workspace --exclude bicraft-desktop --exclude bicraft-ui \
+  --exclude bicraft-web --exclude xtask     # needs a crates.io token; cargo 1.90 or later
+```
+
+Cargo publishes in dependency order: `env`, `http`, `locale`, `mem`, `mlang`, `model`,
+`report`, `tsbuild`, `versions`, `xpress8`, then `abf`, `auth`, `dax`, `layout`, `opc`,
+`pbir`, `render`, `scan`, `sqlite`, `tmdl`, `tmsl`, `vertipaq`, `visuals`, `xpress9`, then
+`bpa`, `controller`, `data`, `diff`, `metadata`, `pbip`, `pbixwriter`, `powerpivot`, `view`,
+then `databricks`, `pbix`, `snowflake`, `sqlserver`, `webdata`, then `engine`, `mcp`, `cli`
+(each `bicraft-`). A run stopped half way resumes with `-p` on the crates not yet published; a
+published version cannot be replaced, only yanked. A `bicraft-cli` built from crates.io has no
+browser app (`/app/` says so: `BICRAFT_WEBUI_DIR` is unset) and normally no commit in `--version`; the
+test-only `fake-server` feature of `bicraft-sqlserver` needs the repository's `testdata/`.
+
 ## Version and commit
 
 `apps/bicraft-cli/build.rs` reads the commit from `.git` (no `git` process; inside WSL, git
 refuses a checkout on `/mnt/c` owned by another user) and `bicraft-cli --version` prints
-`bicraft-cli 0.1.0 (commit 0123456789ab)`. `BICRAFT_GIT_COMMIT` overrides it, for a build from a
-source archive; without `.git` and the variable the line is `bicraft-cli 0.1.0`. The desktop app
-prints `bicraft 0.1.0`. The MCP `serverInfo` is `bicraft` with the plain version.
+`bicraft-cli 0.2.0 (commit 0123456789ab)`. `BICRAFT_GIT_COMMIT` overrides it, for a build from a
+source archive; without `.git` and the variable the line is `bicraft-cli 0.2.0`. The desktop app
+prints `bicraft 0.2.0`. The MCP `serverInfo` is `bicraft` with the plain version.
 
 ## Binary sizes and portability
 

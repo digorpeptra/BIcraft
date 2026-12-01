@@ -183,6 +183,8 @@ pub fn open(app: &mut App, table: &str, column: &str) {
                 "hour" => "hour",
                 "minute" => "minute",
                 "second" => "second",
+                // a number of bins on dates has no unit
+                _ if d.data_type == "dateTime" => "year",
                 _ => "number",
             };
         }
@@ -286,8 +288,11 @@ pub fn call(d: &GroupDialog, l: Lang) -> Result<Call, String> {
         }
         Kind::Bin => {
             p["kind"] = json!("bin");
-            p["unit"] = json!(d.unit);
-            if d.by_count && d.unit == "number" {
+            // a number of bins on dates takes no unit (Power BI Desktop's form)
+            if !(d.by_count && d.data_type == "dateTime") {
+                p["unit"] = json!(d.unit);
+            }
+            if d.by_count {
                 let n = number(&d.bin_count)
                     .filter(|n| *n >= 1.0 && n.fract() == 0.0)
                     .ok_or_else(|| {
@@ -608,11 +613,17 @@ const UNITS: [(&str, &str, &str); 6] = [
 ];
 
 fn bin_ui(ui: &mut Ui, d: &mut GroupDialog, l: Lang, t: &Tokens) {
-    if d.unit == "number" {
-        labelled(ui, l.t("Bin type", "Type de bin"), |ui, _| {
-            ui.radio_value(&mut d.by_count, false, l.t("Size of bins", "Taille des bins"));
-            ui.radio_value(&mut d.by_count, true, l.t("Number of bins", "Nombre de bins"));
+    labelled(ui, l.t("Bin type", "Type de bin"), |ui, _| {
+        ui.radio_value(&mut d.by_count, false, l.t("Size of bins", "Taille des bins"));
+        ui.radio_value(&mut d.by_count, true, l.t("Number of bins", "Nombre de bins"));
+    });
+    if d.unit != "number" && d.by_count {
+        // dates: the span from the first to the last date divided by the count
+        labelled(ui, l.t("Bin count", "Nombre de bins"), |ui, id| {
+            ui.add(egui::TextEdit::singleline(&mut d.bin_count).desired_width(120.0))
+                .labelled_by(id);
         });
+    } else if d.unit == "number" {
         let (lo, hi) = match range(d.values.as_deref()) {
             Some((lo, hi)) => (lo.to_string(), hi.to_string()),
             None => ("…".to_string(), "…".to_string()),

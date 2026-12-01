@@ -916,3 +916,115 @@ fn serves_the_browser_app() {
     assert_eq!(get(a, "/app/boot.js").status, 200);
     assert_eq!(get(a, "/app/nope.js").status, 404);
 }
+
+#[test]
+fn offered_downloads_need_the_token_and_are_attachments() {
+    // without interactions nothing is offered
+    assert!(start().offer_download("a.csv", b"x".to_vec()).is_none());
+    let view = with_interactions();
+    let a = view.addr();
+    let token = view.interact_token().unwrap().to_string();
+    assert!(view.offer_download("a.exe", b"MZ".to_vec()).is_none());
+    let url = view
+        .offer_download("Sales: \"by\" région.csv", b"Region,Total\r\n".to_vec())
+        .unwrap();
+    assert!(url.starts_with("api/download/"), "{url}");
+    let fetch = |path: &str, tok: Option<&str>| {
+        let t = tok
+            .map(|t| format!("X-Bicraft-Token: {t}\r\n"))
+            .unwrap_or_default();
+        send(
+            a,
+            format!("GET /{path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{t}\r\n", a.port()).as_bytes(),
+        )
+    };
+    // the token is required, the right one
+    assert_eq!(fetch(&url, None).status, 403);
+    assert_eq!(fetch(&url, Some(&"0".repeat(32))).status, 403);
+    let r = fetch(&url, Some(&token));
+    assert_eq!(r.status, 200, "{}", r.head);
+    assert_eq!(r.body, b"Region,Total\r\n");
+    assert_eq!(
+        r.header("content-type").as_deref(),
+        Some("text/csv; charset=utf-8")
+    );
+    let cd = r.header("content-disposition").unwrap();
+    assert!(cd.starts_with("attachment; filename=\""), "{cd}");
+    assert!(!cd.contains('é') && !cd[22..cd.len() - 1].contains('"'), "{cd}");
+    assert!(cd.ends_with(".csv\""), "{cd}");
+    // an unknown or malformed id
+    assert_eq!(
+        fetch(&format!("api/download/{}", "a".repeat(32)), Some(&token)).status,
+        404
+    );
+    assert_eq!(fetch("api/download/../state", Some(&token)).status, 400);
+    // the oldest of more than eight goes
+    for i in 0..8 {
+        view.offer_download(&format!("f{i}.pdf"), b"%PDF".to_vec())
+            .unwrap();
+    }
+    assert_eq!(fetch(&url, Some(&token)).status, 404);
+}
+
+/// `GET /api/contrast/<page>`: the page of the latest snapshot drawn by the renderer in high
+/// contrast (the same image as `render_page` with `high_contrast`, not the plain one), served at
+/// its asset id, with the hit map; a missing page or a bad index is refused.
+#[test]
+fn pages_are_drawn_in_high_contrast() {
+    let snap = json!({
+        "revision": 1,
+        "model": {"culture": "en-US", "tables": []},
+        "report": {"theme": null, "pages": [{"name": "p1", "display_name": "Overview", "width": 400, "height": 300,
+            "visuals": [{"name": "t1", "type": "textbox", "x": 20, "y": 20, "width": 300, "height": 40,
+                "text": {"paragraphs": [{"runs": [{"text": "Sales overview", "font_size": 18}]}]}}]}]}
+    });
+    let view = start();
+    let addr = view.addr();
+    // nothing published yet: no page to draw
+    assert_eq!(get(addr, "/api/contrast/0").status, 404);
+    view.publish(snap.clone());
+    let r = get(addr, "/api/contrast/0");
+    assert_eq!(r.status, 200, "{}", r.text());
+    let body = json_body(&r);
+    assert_eq!(
+        (body["width"].as_f64(), body["height"].as_f64()),
+        (Some(400.0), Some(300.0))
+    );
+    assert!(body["hits"].is_array());
+    let id = body["asset"].as_str().unwrap();
+    let png = get(addr, &format!("/api/asset/{id}"));
+    assert_eq!(png.status, 200);
+    assert_eq!(png.header("content-type").as_deref(), Some("image/png"));
+    let draw = |hc: bool| {
+        let opts = bicraft_render::RenderOptions {
+            scale: 2.0,
+            system_fonts: true,
+            hits: true,
+            high_contrast: hc,
+            ..bicraft_render::RenderOptions::default()
+        };
+        let fonts = bicraft_render::FontBook::with(Vec::new(), true);
+        let none = std::collections::HashMap::<String, Vec<u8>>::new();
+        bicraft_render::render_page(&snap, 0, &none, &fonts, &opts)
+            .unwrap()
+            .png
+    };
+    assert_eq!(png.body, draw(true));
+    assert_ne!(png.body, draw(false));
+    // drawn once per snapshot: the same answer again
+    assert_eq!(json_body(&get(addr, "/api/contrast/0"))["asset"], body["asset"]);
+    assert_eq!(get(addr, "/api/contrast/1").status, 404);
+    assert_eq!(get(addr, "/api/contrast/x").status, 400);
+    assert_eq!(get(addr, "/api/contrast/-1").status, 400);
+    // G51: `GET /api/drawn/<page>` draws the same page in its own colours (page.html's
+    // report-page tooltips), at an asset id of its own
+    let own = get(addr, "/api/drawn/0");
+    assert_eq!(own.status, 200, "{}", own.text());
+    let own_id = json_body(&own)["asset"].as_str().unwrap().to_string();
+    assert_ne!(own_id, id);
+    let own_png = get(addr, &format!("/api/asset/{own_id}"));
+    assert_eq!(own_png.status, 200);
+    assert_eq!(own_png.body, draw(false));
+    assert_eq!(get(addr, "/api/drawn/1").status, 404);
+    assert_eq!(get(addr, "/api/drawn/x").status, 400);
+}

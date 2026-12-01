@@ -10,7 +10,7 @@ import { layoutCalendar } from "./calendar";
 import { Hit, Out } from "./kit";
 import { objectValue } from "./runtime/data";
 import { formatValue } from "./runtime/format";
-import { card, color, group, model, toggle, withLook } from "./runtime/formatting";
+import { card, color, group, model, number, toggle, withLook } from "./runtime/formatting";
 import { color as colorOf, minimal, mix } from "./runtime/style";
 
 export class Visual extends PackVisual implements IVisual {
@@ -48,6 +48,8 @@ export class Visual extends PackVisual implements IVisual {
                 showLegend: objectValue(dv, "legend", "show", true),
                 monthsOnly: objectValue(dv, "range", "months", false),
                 sundayFirst: objectValue(dv, "range", "sundayFirst", false),
+                weeksOnly: objectValue(dv, "range", "weeks", false),
+                fiscalStart: objectValue(dv, "range", "fiscalStart", 1),
             },
         };
     }
@@ -82,6 +84,8 @@ export class Visual extends PackVisual implements IVisual {
             group("range_group", fr ? "Dates" : "Dates", [
                 toggle("range", "months", fr ? "Seulement les mois avec des données" : "Only the months with data", objectValue(dv, "range", "months", false)),
                 toggle("range", "sundayFirst", fr ? "Semaines commençant le dimanche" : "Weeks start on Sunday", objectValue(dv, "range", "sundayFirst", false)),
+                toggle("range", "weeks", fr ? "Seulement les semaines avec des données" : "Only the weeks with data", objectValue(dv, "range", "weeks", false)),
+                number("range", "fiscalStart", fr ? "Premier mois de l'année (1 à 12)" : "First month of the year (1 to 12)", objectValue(dv, "range", "fiscalStart", 1), 1, 12),
             ]),
         ]);
         return model(withLook([colors, legend, range], this.locale, k, this.paletteOption())) as any;

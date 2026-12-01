@@ -44,6 +44,12 @@ fn all_bytes(path: &Path) -> Vec<(String, Vec<u8>)> {
             continue;
         }
         let bytes = std::fs::read(&p).unwrap();
+        if p.file_name().is_some_and(|n| n == "cache.abf") {
+            let (_, abf) =
+                bicraft_pbix::read_data_model_keeping(&bytes, &bicraft_pbix::DataModelLimits::default())
+                    .unwrap();
+            out.push(("decompressed cache.abf".into(), abf.unwrap()));
+        }
         if matches!(p.extension().and_then(|e| e.to_str()), Some("pbix" | "pbit")) {
             let pkg = bicraft_opc::Package::read_bytes(&bytes).unwrap();
             for part in &pkg.parts {
@@ -54,6 +60,9 @@ fn all_bytes(path: &Path) -> Vec<(String, Vec<u8>)> {
                     )
                     .unwrap();
                     out.push(("decompressed DataModel".into(), abf.unwrap()));
+                }
+                if part.name == "DataMashup" {
+                    out.extend(mashup_parts(&part.data));
                 }
                 out.push((part.name.clone(), part.data.clone()));
             }
@@ -295,4 +304,384 @@ fn bad_parameters_are_errors() {
     ] {
         assert!(s.execute("file.redact", &p).is_err(), "{p}");
     }
+}
+
+/// G104: the names an item access navigates to (`Source{[Name = "db"]}`, `{[Schema, Item]}`)
+/// are placeholders even when no source argument holds them, and so are the paths written in a
+/// sentence.
+#[test]
+fn navigation_names_and_paths_in_sentences_are_redacted() {
+    let dir = TempDir::new("redact-nav");
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Nav"}));
+    run(
+        &mut s,
+        "table.add",
+        json!({"name": "Orders", "description": "Kept on C:\\Users\\Alice Secretname\\secret-exports\\q3.xlsx and on /home/alicesecret/drop for now",
+            "partition": {"source_type": "m",
+            "expression": "let Source = Sql.Databases(Server), Db = Source{[Name = \"NavSecretDb\"]}[Data], \
+                T = Db{[Schema = \"secretschema\", Item = \"SecretOrders\"]}[Data], \
+                O = Odbc.DataSource(\"dsn=x;uid=y\"), D2 = O{[Name = \"db\", Kind = \"Database\"]}[Data] in T"}}),
+    );
+    run(
+        &mut s,
+        "expression.add",
+        json!({"name": "Server", "expression": "\"nav-host.corp\""}),
+    );
+    run(&mut s, "report.new", json!({}));
+    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    run(
+        &mut s,
+        "textbox.add",
+        json!({"page": page, "text": "Source: \\\\filer-secret\\share\\q3.xlsx, refreshed daily"}),
+    );
+    let src = dir.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    run(&mut s, "file.save_as", json!({"path": src.join("Nav.pbip")}));
+    let red = dir.join("red");
+    std::fs::create_dir_all(&red).unwrap();
+    run(
+        &mut s,
+        "file.redact",
+        json!({"path": src.join("Nav.pbip"), "out": red.join("Nav.pbip")}),
+    );
+    for secret in ["NavSecretDb", "secretschema", "SecretOrders", "filer-secret"] {
+        assert!(assert_found(&src, secret), "the fixture holds `{secret}`");
+    }
+    assert_clean(
+        &red,
+        &[
+            "NavSecretDb",
+            "secretschema",
+            "SecretOrders",
+            "Alice Secretname",
+            "secret-exports",
+            "alicesecret",
+            "filer-secret",
+        ],
+    );
+    let mut back = Session::new();
+    run(&mut back, "file.open", json!({"path": red.join("Nav.pbip")}));
+    let m = back.model.as_ref().unwrap();
+    let q = m.table("Orders").unwrap().partitions[0]
+        .expression
+        .clone()
+        .unwrap();
+    assert!(q.contains("Source{[Name = \"database_"), "{q}");
+    assert!(
+        q.contains("Schema = \"schema_") && q.contains("Item = \"item_"),
+        "{q}"
+    );
+    assert!(!q.contains("\"db\""), "a short database name too: {q}");
+    assert!(q.contains("Kind = \"Database\""), "the kind is kept: {q}");
+    // the model's own names are not touched
+    assert!(m.table("Orders").is_some());
+}
+
+/// G104: with `data`, Enter data rows, `#table` literal rows and calculated tables (their DAX
+/// literals and stored text) hold placeholders; numbers stay.
+#[test]
+fn literal_data_and_calculated_tables_are_redacted_with_data() {
+    let dir = TempDir::new("redact-literal");
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Lit"}));
+    run(
+        &mut s,
+        "table.enter_data",
+        json!({"name": "Entered", "columns": ["Client", "Amount"],
+            "rows": [["EnteredSecretClient", 12], ["Other client", 30]]}),
+    );
+    run(
+        &mut s,
+        "table.import",
+        json!({"name": "Csv", "csv": "Who,N\nCsvSecretPerson,5\nNobody,6\n"}),
+    );
+    run(
+        &mut s,
+        "table.import",
+        json!({"name": "Calc", "dax": "DATATABLE(\"Name\", STRING, \"Rank\", INTEGER, {{\"CalcSecretName\", 1}, {\"Plain\", 2}})"}),
+    );
+    run(
+        &mut s,
+        "table.import",
+        json!({"name": "Copy", "dax": "DISTINCT(Entered[Client])"}),
+    );
+    let pbix = dir.join("Lit.pbix");
+    run(&mut s, "file.save_as", json!({"path": pbix}));
+    let secrets = ["EnteredSecretClient", "CsvSecretPerson", "CalcSecretName"];
+    for secret in secrets {
+        assert!(assert_found(&pbix, secret), "the fixture holds `{secret}`");
+    }
+    let out = dir.join("Lit (data).pbix");
+    let r = run(
+        &mut s,
+        "file.redact",
+        json!({"path": pbix, "out": out, "data": true}),
+    );
+    assert_eq!(r["verified"]["survivors"], 0, "{r}");
+    assert_clean(&out, &secrets);
+    let mut back = Session::new();
+    run(&mut back, "file.open", json!({"path": out}));
+    for (table, rows_kept) in [("Entered", 2), ("Csv", 2), ("Calc", 2), ("Copy", 2)] {
+        let page = rows(&mut back, table);
+        assert_eq!(page["total_rows"], rows_kept, "{table}: {page}");
+        assert!(page.to_string().contains("value_"), "{table}: {page}");
+    }
+    // numbers are kept, and the same text has the same placeholder in a query and in the data
+    let typed = rows(&mut back, "Entered").to_string();
+    assert!(typed.contains("12") && typed.contains("30"), "{typed}");
+    let entered = run(&mut back, "table.entered_data", json!({"name": "Entered"}));
+    let first = entered["rows"][0][0].as_str().unwrap().to_string();
+    assert!(first.starts_with("value_"), "{entered}");
+    assert!(rows(&mut back, "Copy").to_string().contains(&first));
+}
+
+/// G104: a project copy keeps a `.pbi/cache.abf`, rebuilt from the redacted model (its text
+/// values replaced with `data`).
+#[test]
+fn a_redacted_project_rebuilds_its_cache() {
+    let dir = TempDir::new("redact-cache");
+    let pbix = shop_pbix(&dir, false);
+    let mut s = Session::new();
+    run(&mut s, "file.open", json!({"path": pbix}));
+    let src = dir.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    run(&mut s, "file.save_as", json!({"path": src.join("Shop.pbip")}));
+    let cache = |root: &Path| root.join("Shop.SemanticModel").join(".pbi").join("cache.abf");
+    assert!(cache(&src).is_file());
+    for (sub, data) in [("plain", false), ("data", true)] {
+        let red = dir.join(sub);
+        std::fs::create_dir_all(&red).unwrap();
+        let r = run(
+            &mut s,
+            "file.redact",
+            json!({"path": src.join("Shop.pbip"), "out": red.join("Shop.pbip"), "data": data}),
+        );
+        assert!(cache(&red).is_file(), "{r}");
+        let extra: &[&str] = if data { &["Paris-Secret-City"] } else { &[] };
+        assert_clean(&red, &[SECRETS, extra].concat());
+        let mut back = Session::new();
+        run(&mut back, "file.open", json!({"path": red.join("Shop.pbip")}));
+        let page = rows(&mut back, "Sales");
+        assert_eq!(page["total_rows"], 3, "{page}");
+        assert_eq!(page.to_string().contains("Paris-Secret-City"), !data, "{page}");
+    }
+}
+
+/// The decompressed contents of a `DataMashup` part: its package's parts, the permissions, the
+/// metadata XML and the metadata content's parts.
+fn mashup_parts(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
+    use bicraft_pbix::mashup::{DataMashup, MashupMetadata};
+    let dm = DataMashup::read(bytes).unwrap();
+    let meta = MashupMetadata::read(&dm.metadata).unwrap();
+    let mut out = vec![
+        ("DataMashup permissions".to_string(), dm.permissions.clone()),
+        ("DataMashup metadata XML".to_string(), meta.xml.clone()),
+    ];
+    for zip in [&dm.package, &meta.content] {
+        for p in bicraft_opc::Package::read_bytes(zip).unwrap().parts {
+            out.push((format!("DataMashup {}", p.name), p.data));
+        }
+    }
+    out
+}
+
+/// A `DataMashup` part (the public [MS-QDEFF] layout) holding `section` as its
+/// `Formulas/Section1.m` (UTF-8 with a BOM), and `metadata_xml`.
+fn data_mashup(section: &str, metadata_xml: &str) -> Vec<u8> {
+    use bicraft_pbix::mashup::{DataMashup, MashupMetadata};
+    let mut pkg = bicraft_opc::Package::default();
+    pkg.put(
+        "[Content_Types].xml",
+        b"<?xml version=\"1.0\" encoding=\"utf-8\"?><Types/>".to_vec(),
+        false,
+    );
+    pkg.put(
+        "Config/Package.xml",
+        b"<?xml version=\"1.0\" encoding=\"utf-8\"?><Package><Culture>en-US</Culture></Package>".to_vec(),
+        false,
+    );
+    pkg.put(
+        "Formulas/Section1.m",
+        bicraft_opc::encode_text(section, bicraft_opc::Encoding::Utf8Bom),
+        false,
+    );
+    let mut content = bicraft_opc::Package::default();
+    content.put("[Content_Types].xml", b"<Types/>".to_vec(), false);
+    let meta = MashupMetadata {
+        xml: metadata_xml.as_bytes().to_vec(),
+        content: content.to_bytes().unwrap(),
+        tail: vec![],
+    };
+    DataMashup {
+        package: pkg.to_bytes().unwrap(),
+        permissions: b"<?xml version=\"1.0\" encoding=\"utf-8\"?><PermissionList/>".to_vec(),
+        metadata: meta.to_bytes().unwrap(),
+        bindings: vec![7; 16],
+        tail: vec![],
+    }
+    .to_bytes()
+    .unwrap()
+}
+
+fn mashup_of(pbix: &Path) -> bicraft_pbix::mashup::DataMashup {
+    let pkg = bicraft_opc::Package::open(pbix).unwrap();
+    bicraft_pbix::mashup::DataMashup::read(&pkg.get("DataMashup").unwrap().data).unwrap()
+}
+
+fn section_of(pbix: &Path) -> String {
+    let inner = bicraft_opc::Package::read_bytes(&mashup_of(pbix).package).unwrap();
+    let (text, _) = bicraft_opc::decode_text(
+        "Formulas/Section1.m",
+        &inner.get("Formulas/Section1.m").unwrap().data,
+    )
+    .unwrap();
+    text
+}
+
+/// G104: a PBIX's `DataMashup` part (an older model's Power Query document) has its queries
+/// redacted with the same placeholders as the model's, queries found only there included, and
+/// with `data` its literal data shares the stored data's placeholders.
+#[test]
+fn the_data_mashup_part_is_redacted_like_the_model() {
+    let dir = TempDir::new("redact-mashup");
+    let pbix = shop_pbix(&dir, false);
+    let mut s = Session::new();
+    run(&mut s, "file.open", json!({"path": pbix}));
+    let m = s.model.as_ref().unwrap();
+    let sales = m.table("Sales").unwrap().partitions[0]
+        .expression
+        .clone()
+        .unwrap();
+    let mut section = String::from("section Section1;\r\n\r\n");
+    for e in &m.expressions {
+        section.push_str(&format!("shared {} = {};\r\n\r\n", e.name, e.expression));
+    }
+    section.push_str(&format!("shared Sales = {sales};\r\n\r\n"));
+    section.push_str(
+        "shared Hidden = let Source = Sql.Database(\"mashup-only-host.corp\", \"MashupOnlyDb\"), \
+         T = Source{[Schema = \"mashupschema\", Item = \"MashupOnlyOrders\"]}[Data] in T;\r\n\r\n\
+         shared Cities = #table({\"City\"}, {{\"Paris-Secret-City\"}, {\"42\"}});\r\n",
+    );
+    let csv = dir.join("alice-private-share").join("sales.csv");
+    let metadata = format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?><LocalPackageMetadataFile><Items><Item><ItemLocation>\
+         <ItemType>Formula</ItemType><ItemPath>Section1/Sales</ItemPath></ItemLocation><StableEntries>\
+         <Entry Type=\"Description\" Value=\"{}\" /></StableEntries></Item></Items></LocalPackageMetadataFile>",
+        csv.display()
+    );
+    let mut pkg = bicraft_opc::Package::open(&pbix).unwrap();
+    pkg.put("DataMashup", data_mashup(&section, &metadata), false);
+    let src = dir.join("Mashup.pbix");
+    std::fs::write(&src, pkg.to_bytes().unwrap()).unwrap();
+
+    let only_here = [
+        "mashup-only-host.corp",
+        "MashupOnlyDb",
+        "mashupschema",
+        "MashupOnlyOrders",
+    ];
+    for secret in SECRETS.iter().chain(&only_here).chain(&["Paris-Secret-City"]) {
+        assert!(assert_found(&src, secret), "the fixture holds `{secret}`");
+    }
+    for (sub, data) in [("plain", false), ("data", true)] {
+        let out = dir.join(format!("{sub}.pbix"));
+        let r = run(
+            &mut s,
+            "file.redact",
+            json!({"path": src, "out": out, "data": data}),
+        );
+        assert_eq!(r["verified"]["survivors"], 0, "{r}");
+        let extra: &[&str] = if data { &["Paris-Secret-City"] } else { &[] };
+        assert_clean(&out, &[SECRETS, &only_here, extra].concat());
+        // the same placeholders as the model's queries
+        let doc = section_of(&out);
+        assert!(doc.starts_with("section Section1;"), "{doc}");
+        let mut back = Session::new();
+        run(&mut back, "file.open", json!({"path": out}));
+        let bm = back.model.as_ref().unwrap();
+        let q = bm.table("Sales").unwrap().partitions[0]
+            .expression
+            .clone()
+            .unwrap();
+        assert!(q.contains("C:\\redacted\\path_"), "{q}");
+        assert!(doc.contains(&format!("shared Sales = {q};")), "{doc}\n---\n{q}");
+        for e in &bm.expressions {
+            assert!(
+                doc.contains(&format!("shared {} = {};", e.name, e.expression)),
+                "{}: {doc}",
+                e.name
+            );
+        }
+        assert!(
+            doc.contains("Schema = \"schema_") && doc.contains("Item = \"item_"),
+            "{doc}"
+        );
+        assert!(doc.contains("{\"42\"}"), "numbers stay: {doc}");
+        if data {
+            // the literal city has the stored city's placeholder
+            let page = rows(&mut back, "Sales").to_string();
+            let ph = doc
+                .split("shared Cities = ")
+                .nth(1)
+                .and_then(|x| x.split("{{\"").nth(1))
+                .and_then(|x| x.split('"').next())
+                .unwrap();
+            assert!(ph.starts_with("value_") && page.contains(ph), "{ph}: {page}");
+        }
+        // the permission bindings are kept as they were
+        assert_eq!(mashup_of(&out).bindings, vec![7; 16]);
+    }
+}
+
+/// G104: with `data`, the text literals of measures and calculated columns get the stored
+/// data's placeholders (a filter on a value still finds its rows); `FORMAT`'s format is kept.
+#[test]
+fn measure_and_calculated_column_literals_are_redacted_with_data() {
+    let dir = TempDir::new("redact-dax");
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Dax"}));
+    run(
+        &mut s,
+        "table.import",
+        json!({"name": "Csv", "csv": "Who,N\nCsvSecretPerson,5\nNobody,6\n"}),
+    );
+    run(
+        &mut s,
+        "measure.add",
+        json!({"table": "Csv", "name": "Secret N", "expression": "CALCULATE(SUM(Csv[N]), Csv[Who] = \"CsvSecretPerson\")"}),
+    );
+    run(
+        &mut s,
+        "column.add",
+        json!({"table": "Csv", "name": "Flag", "data_type": "string",
+            "expression": "IF(Csv[Who] = \"CsvSecretPerson\", \"MeasureSecretLabel\", FORMAT(Csv[N], \"Currency\"))"}),
+    );
+    let pbix = dir.join("Dax.pbix");
+    run(&mut s, "file.save_as", json!({"path": pbix}));
+    let secrets = ["CsvSecretPerson", "MeasureSecretLabel"];
+    for secret in secrets {
+        assert!(assert_found(&pbix, secret), "the fixture holds `{secret}`");
+    }
+    let out = dir.join("red.pbix");
+    run(
+        &mut s,
+        "file.redact",
+        json!({"path": pbix, "out": out, "data": true}),
+    );
+    assert_clean(&out, &secrets);
+    let mut back = Session::new();
+    run(&mut back, "file.open", json!({"path": out}));
+    let t = back.model.as_ref().unwrap().table("Csv").unwrap().clone();
+    let measure = &t.measures[0].expression;
+    let flag = t.columns.iter().find(|c| c.name == "Flag").unwrap();
+    let flag = flag.expression.clone().unwrap();
+    assert!(flag.contains("\"Currency\""), "the format is kept: {flag}");
+    assert!(measure.contains("\"value_"), "{measure}");
+    let v = run(
+        &mut back,
+        "dax.evaluate",
+        json!({"query": "EVALUATE ROW(\"v\", [Secret N])"}),
+    );
+    assert!(v.to_string().contains('5'), "the filter still finds its row: {v}");
 }

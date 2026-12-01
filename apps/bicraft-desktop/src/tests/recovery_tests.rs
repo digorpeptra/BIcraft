@@ -74,3 +74,74 @@ fn a_crash_leaves_edits_the_next_window_recovers() {
     assert_eq!(h.state().status, "Recovered 1 edit");
     assert!(bicraft_engine::recovery_offers(&cfg).is_empty());
 }
+
+/// A model never saved, left by a crash, is recovered from the start screen with no document
+/// open: it comes back in a new tab of its own, with no file until Save As.
+#[test]
+fn a_never_saved_model_is_recovered_into_a_new_tab() {
+    let dir = Temp::new("recovery-untitled");
+    let rec = dir.path().join("recovery");
+    let cfg = bicraft_engine::RecoveryConfig::new(&rec);
+    {
+        let mut lost = bicraft_engine::Session::new();
+        lost.set_recovery(Some(cfg.clone()));
+        lost.execute("model.new", &json!({"name": "Draft"})).unwrap();
+        lost.execute(
+            "table.add",
+            &json!({"name": "T", "partition": {"source_type": "calculated", "expression": "{1}"}}),
+        )
+        .unwrap();
+    }
+    assert_eq!(bicraft_engine::recovery_offers(&cfg).len(), 1);
+    let app = crate::app_with("en-US", None, Some(rec.clone()));
+    let mut h = harness(app, (1280.0, 800.0));
+    wait(&mut h, "the start screen", |a| a.backstage.is_some());
+    assert!(!h.state().has_doc());
+    h.get_by_label("Draft");
+    h.get_by_label("Recover").click();
+    wait(&mut h, "the recovered model", |a| {
+        a.loaded
+            .as_ref()
+            .is_some_and(|l| l.snap.to_string().contains("\"T\""))
+    });
+    let s = h.state().loaded.as_ref().unwrap().snap.clone();
+    assert_eq!(s.pointer("/source/kind"), Some(&json!("none")), "{}", s["source"]);
+    assert_eq!(h.state().doc_tabs().0.len(), 1);
+    assert_eq!(h.state().doc_tabs().0[0].0, "Draft");
+    assert!(h.state().error.is_none(), "{:?}", h.state().error);
+    assert!(bicraft_engine::recovery_offers(&cfg).is_empty());
+}
+
+/// A file another running instance holds unsaved edits to is listed on the start screen with
+/// that instance (its process id), with nothing to open or recover there.
+#[test]
+fn the_start_screen_names_the_instance_holding_a_journal() {
+    let dir = Temp::new("recovery-held");
+    let (path, _) = shop(dir.path());
+    let rec = dir.path().join("recovery");
+    let cfg = bicraft_engine::RecoveryConfig::new(&rec);
+    let mut other = bicraft_engine::Session::new();
+    other.set_recovery(Some(cfg.clone()));
+    other.execute("file.open", &json!({"path": path})).unwrap();
+    let table = other.model.as_ref().unwrap().tables[0].name.clone();
+    other
+        .execute(
+            "measure.add",
+            &json!({"table": table, "name": "Held", "expression": "1"}),
+        )
+        .unwrap();
+    // its holder file as another process writes it
+    let owner = other.recovery_journal().unwrap().with_extension("owner.json");
+    let mut holder: Value = serde_json::from_str(&std::fs::read_to_string(&owner).unwrap()).unwrap();
+    holder["pid"] = json!(4242);
+    holder["started_ms"] = json!(1_780_000_000_000_u64);
+    std::fs::write(&owner, holder.to_string()).unwrap();
+    assert!(bicraft_engine::recovery_offers(&cfg).is_empty());
+    let app = crate::app_with("en-US", None, Some(rec.clone()));
+    let mut h = harness(app, (1280.0, 800.0));
+    wait(&mut h, "the start screen", |a| a.backstage.is_some());
+    h.get_by_label("shop.pbip");
+    h.get_by_label_contains("Open in another running BIcraft (process 4242");
+    assert!(h.query_by_label("Recover").is_none());
+    drop(other);
+}

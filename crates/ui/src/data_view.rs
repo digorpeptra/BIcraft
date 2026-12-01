@@ -14,7 +14,8 @@
 //! - The same grid shows a **query preview** (`query.preview`: Home › Queries, the pane's query
 //!   entries) and **See records** of a data point (`visual.records`, the visual's right-click
 //!   menu), read once, with a Close button back to the table; a header's menu sorts the rows
-//!   read (view state, no request).
+//!   read (view state, no request), or, when the source has more rows than were read, reads
+//!   the source's first rows in that order (`sort`).
 //!
 //! The row count is in the status bar. Nothing here changes the model: the Column tools run
 //! `column.set`, New column and New measure open the formula bar.
@@ -104,8 +105,10 @@ impl Col {
     }
 }
 
-/// A grid read once: a query preview or See records. Its sort is view state over the rows read
-/// (no request): `order` lists the rows in the order shown, empty when unsorted.
+/// A grid read once: a query preview or See records. When it holds every row its sort is view
+/// state over them (no request): `order` lists the rows in the order shown, empty when
+/// unsorted; when the source has more rows than were read (`truncated`), a sort reads the
+/// source's first rows in that order again (`call` with `sort`).
 #[derive(Debug, Clone, Default)]
 pub struct Static {
     pub title: String,
@@ -115,6 +118,18 @@ pub struct Static {
     pub note: String,
     pub sort: Option<(String, bool)>,
     pub order: Vec<usize>,
+    /// The command that read it.
+    pub call: Option<StaticCall>,
+}
+
+/// The command a grid read once came from: its id, its params (without `sort`), its title
+/// before the answer's table is added, and whether it is See records.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StaticCall {
+    pub id: &'static str,
+    pub params: Value,
+    pub title: String,
+    pub records: bool,
 }
 
 impl Static {
@@ -222,6 +237,8 @@ pub struct DataView {
     pub stat: Option<Static>,
     /// A query preview or See records being read (its title).
     pub stat_pending: Option<String>,
+    /// The command of the grid read once being read or shown.
+    pub stat_call: Option<StaticCall>,
     pub menu: Option<Menu>,
     /// The values of the filter menu's column: (generation, column, values or error, cut).
     pub values: Option<Values>,
@@ -588,12 +605,21 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                         (true, Some(t)) => format!("{title} · {t}"),
                         _ => title,
                     };
+                    // sorted by the source (a grid of more rows than were read)
+                    let sort = v.get("sort").and_then(|x| {
+                        Some((
+                            x.get("column")?.as_str()?.to_string(),
+                            x.get("descending").and_then(Value::as_bool).unwrap_or(false),
+                        ))
+                    });
                     dv.stat = Some(Static {
                         title,
                         columns,
                         rows,
                         truncated,
                         note,
+                        sort,
+                        call: dv.stat_call.clone(),
                         ..Static::default()
                     });
                     dv.sel = None;
@@ -644,7 +670,17 @@ fn start_static(app: &mut App, title: String, id: &'static str, params: Value, r
     dv.menu = None;
     dv.sel = None;
     dv.error = None;
-    dv.stat_pending = Some(title);
+    dv.stat_pending = Some(title.clone());
+    let mut base = params.clone();
+    if let Some(o) = base.as_object_mut() {
+        o.remove("sort");
+    }
+    dv.stat_call = Some(StaticCall {
+        id,
+        params: base,
+        title,
+        records,
+    });
     let generation = dv.generation;
     if app.tab != crate::app::Tab::Data {
         app.show_tab(crate::app::Tab::Data);
@@ -704,6 +740,9 @@ pub fn invoke(app: &mut App, id: &str, params: &Value) -> bool {
                 o.insert("point".into(), pt);
                 if let Some(pts) = app.cmd.points.clone() {
                     o.insert("points".into(), pts);
+                }
+                if let Some(m) = app.cmd.measure.clone() {
+                    o.insert("measure".into(), m);
                 }
             }
             records(app, p);
@@ -1424,11 +1463,20 @@ pub fn open_menu(app: &mut App, column: &str, at: egui::Pos2) {
     }
 }
 
-/// Sorts the view on `column` (`None`: no sort); a grid read once sorts the rows it holds.
+/// Sorts the view on `column` (`None`: no sort); a grid read once sorts the rows it holds, or,
+/// when the source has more, reads the source's first rows in that order.
 pub fn set_sort(app: &mut App, sort: Option<(String, bool)>) {
     let dv = &mut app.cmd.data;
     if let Some(s) = &mut dv.stat {
         if s.sort != sort {
+            if let (true, Some(call)) = (s.truncated, s.call.clone()) {
+                let mut params = call.params;
+                if let (Some(o), Some((column, descending))) = (params.as_object_mut(), &sort) {
+                    o.insert("sort".into(), json!({"column": column, "descending": descending}));
+                }
+                start_static(app, call.title, call.id, params, call.records);
+                return;
+            }
             s.sort_on(sort);
             dv.sel = None;
         }
@@ -1500,12 +1548,12 @@ fn menu_ui(app: &mut App, ctx: &egui::Context) {
                     sort = Some(None);
                 }
                 if stat {
-                    // a grid read once: its sort only, over the rows read
+                    // a grid read once: its sort only, over the source when it holds more rows
                     if truncated {
                         ui.label(
                             RichText::new(l.t(
-                                "Sorts the rows read, not every row",
-                                "Trie les lignes lues, pas toutes les lignes",
+                                "Sorts every row of the source, then shows the first ones",
+                                "Trie toutes les lignes de la source, puis affiche les premières",
                             ))
                             .small()
                             .color(t.text_dim),
@@ -1911,7 +1959,7 @@ pub fn column_tools(app: &mut App, ui: &mut Ui) {
 /// Where the hit map says a right click on the page landed: the data point's `select` action
 /// point and, for a mark that stands for several (a histogram bin, a Venn set), all its `points`,
 /// kept for See records.
-pub fn point_at(app: &App, pos: egui::Pos2) -> Option<(Value, Option<Value>)> {
+pub fn point_at(app: &App, pos: egui::Pos2) -> Option<(Value, Option<Value>, Option<Value>)> {
     let (_, Ok(img)) = app.shown.as_ref()? else {
         return None;
     };
@@ -1926,7 +1974,11 @@ pub fn point_at(app: &App, pos: egui::Pos2) -> Option<(Value, Option<Value>)> {
         return None;
     }
     let point = a.get("point").cloned().filter(|p| !p.is_null())?;
-    Some((point, a.get("points").cloned().filter(Value::is_array)))
+    Some((
+        point,
+        a.get("points").cloned().filter(Value::is_array),
+        a.get("measure").cloned().filter(Value::is_u64),
+    ))
 }
 
 /// `1 row`, `3,000 rows` in the chrome's language.

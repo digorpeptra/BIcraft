@@ -208,6 +208,27 @@ fn sharepoint_tables_reads_every_page_of_a_list() {
     let t = load(&store, &m("Default")).unwrap();
     assert_eq!(names(&t), ["Title", "Done"]);
     assert_eq!(t.row_count(), 3);
+    // the default view shows a person column by its display value, read with the lookup
+    // expanded (every page)
+    let t = load(
+        &store,
+        &format!(
+            "Table.SelectColumns(SharePoint.Tables({}, [Implementation = \"2.0\", ViewMode = \"Default\"])\
+             {{[Id = \"{}\"]}}[Items], {{\"Title\", \"Owner\"}})",
+            lit(&site(&srv)),
+            fake::SP_TASKS
+        ),
+    )
+    .unwrap();
+    assert_eq!(rows(&t), [["Plan", "Ann"], ["Build", "Bob"], ["Ship", "null"]]);
+    let pages: Vec<String> = srv
+        .seen()
+        .iter()
+        .map(|r| r.decoded())
+        .filter(|t| t.contains("/items?") && t.contains("Owner/Title"))
+        .collect();
+    assert!(pages.iter().any(|p| p.contains("$skiptoken=2")), "{pages:?}");
+    assert!(pages.iter().all(|p| p.contains("$expand=Owner")), "{pages:?}");
     // a lookup column is a record
     let t = load(
         &store,

@@ -6,7 +6,7 @@ use super::{Builtin, arg, b, conv_err, count, decimal_precision, func, items, li
 use crate::m::ast::BinOp;
 use crate::m::eval::{Interp, compare_values, values_equal};
 use crate::m::lib::table::hash_key;
-use crate::m::value::{Func, Native, Num, Res, Value, expr_err, unsupported};
+use crate::m::value::{Func, Native, Num, Res, Value, expr_err};
 
 pub(crate) static FUNCS: &[Builtin] = &[
     b("List.Count", 1, 1, count_fn),
@@ -333,7 +333,7 @@ fn reverse(_: &mut Interp, a: &[Value]) -> Res<Value> {
 }
 
 pub(crate) fn ignore_case(v: &Value) -> bool {
-    matches!(v, Value::Function(f) if matches!(&**f, Func::Native(Native::Comparer { ignore_case: true })))
+    matches!(v, Value::Function(f) if matches!(&**f, Func::Native(Native::Comparer { ignore_case: true, .. })))
 }
 
 pub(crate) fn eq_ci(a: &Value, b: &Value, ci: bool) -> bool {
@@ -382,9 +382,12 @@ pub(crate) fn sort_values(interp: &mut Interp, mut xs: Vec<Value>, crit: &Value)
         Value::List(l) => {
             let f = l.first().cloned();
             let desc = matches!(l.get(1), Some(Value::Number(n)) if n.f() == 1.0);
+            if let Some(f) = f.as_ref().filter(|f| Interp::arity(f) == 2) {
+                return sort_with_comparer(interp, xs, f, desc);
+            }
             (desc, f)
         }
-        Value::Function(_) => return unsupported("a two-argument comparer function in `List.Sort`"),
+        f @ Value::Function(_) => return sort_with_comparer(interp, xs, f, false),
         other => return conv_err(other, "Number"),
     };
     let keys: Vec<Value> = match &key {
@@ -405,6 +408,56 @@ pub(crate) fn sort_values(interp: &mut Interp, mut xs: Vec<Value>, crit: &Value)
     let sorted: Vec<Value> = idx.iter().filter_map(|&i| xs.get(i).cloned()).collect();
     xs = sorted;
     Ok(xs)
+}
+
+/// `xs` sorted by a two-argument comparer (negative: the first goes first, 0: equal), stably.
+fn sort_with_comparer(interp: &mut Interp, xs: Vec<Value>, f: &Value, desc: bool) -> Res<Vec<Value>> {
+    merge_sort(xs, |x, y| {
+        comparer_puts_second_first(interp, f, x.clone(), y.clone(), desc)
+    })
+}
+
+/// Whether the comparer `f` orders `y` before `x` (`desc` reverses it; 0 keeps the order).
+pub(crate) fn comparer_puts_second_first(
+    interp: &mut Interp,
+    f: &Value,
+    x: Value,
+    y: Value,
+    desc: bool,
+) -> Res<bool> {
+    let c = match interp.call(f, vec![x, y])? {
+        Value::Number(n) => n.f(),
+        other => return conv_err(&other, "Number"),
+    };
+    Ok(if desc { c < 0.0 } else { c > 0.0 })
+}
+
+/// A stable merge sort of our own, so a comparer that is not a consistent order still gives
+/// some order and never a panic; each comparison is one call of `second_first`, and its error
+/// stops the sort.
+pub(crate) fn merge_sort<T>(xs: Vec<T>, mut second_first: impl FnMut(&T, &T) -> Res<bool>) -> Res<Vec<T>> {
+    let mut runs: Vec<Vec<T>> = xs.into_iter().map(|x| vec![x]).collect();
+    while runs.len() > 1 {
+        let mut next = Vec::with_capacity(runs.len().div_ceil(2));
+        let mut it = runs.into_iter();
+        while let Some(left) = it.next() {
+            let Some(right) = it.next() else {
+                next.push(left);
+                break;
+            };
+            let mut merged = Vec::with_capacity(left.len() + right.len());
+            let (mut l, mut r) = (left.into_iter().peekable(), right.into_iter().peekable());
+            while let (Some(x), Some(y)) = (l.peek(), r.peek()) {
+                let item = if second_first(x, y)? { r.next() } else { l.next() };
+                merged.extend(item);
+            }
+            merged.extend(l);
+            merged.extend(r);
+            next.push(merged);
+        }
+        runs = next;
+    }
+    Ok(runs.into_iter().next().unwrap_or_default())
 }
 
 fn transform(interp: &mut Interp, a: &[Value]) -> Res<Value> {

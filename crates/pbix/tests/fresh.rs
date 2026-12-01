@@ -91,7 +91,7 @@ fn model() -> SemanticModel {
 fn values(name: &str, v: Vec<CellValue>) -> ColumnValues {
     ColumnValues {
         name: name.into(),
-        values: v,
+        values: bicraft_vertipaq::CodedColumn::from_values(v).unwrap(),
     }
 }
 

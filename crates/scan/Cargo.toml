@@ -1,9 +1,13 @@
 [package]
 name = "bicraft-scan"
-description = "L0: storage engine kernels: parallel filtered and grouped scans over dictionary codes"
+description = "Storage engine kernels of BIcraft: parallel filtered and grouped scans over dictionary-encoded columns"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
 
 [dependencies]
 bicraft-env.workspace = true

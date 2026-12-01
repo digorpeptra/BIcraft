@@ -118,11 +118,28 @@ main { flex: 1; min-height: 0; display: flex; }
 .ptab .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
 .ptab .ib { position: static; }
 .follow { border: 1px solid var(--accent); color: var(--accent); background: var(--accent-soft); border-radius: 999px; padding: 2px 10px; cursor: pointer; white-space: nowrap; }
+.xbtn { border: 1px solid var(--accent); color: var(--accent); background: transparent; border-radius: 999px; padding: 2px 10px; cursor: pointer; white-space: nowrap; font: inherit; }
+.vmore { position: absolute; top: 2px; right: 2px; z-index: 5; min-width: 24px; height: 20px; padding: 0 4px; border: 1px solid #8a8886; border-radius: 3px;
+  background: #ffffff; color: #252423; font: 600 12px/1 system-ui, sans-serif; cursor: pointer; opacity: 0; }
+.vis:hover > .vmore, .vis:focus-within > .vmore, .vmore:focus { opacity: 1; }
+/* a drillable visual's header row: the drill icons, then More options, side by side at the top right */
+.vh { position: absolute; top: 2px; right: 4px; z-index: 5; display: flex; gap: 2px; align-items: center; pointer-events: none; }
+.vh > .dh, .vh > .vmore { position: static; }
+.vh > .vmore { pointer-events: auto; }
+.vis:hover > .vh > .dh, .vis:focus-within > .vh > .dh { opacity: 1; pointer-events: auto; }
+.vis:hover > .vh > .vmore, .vis:focus-within > .vh > .vmore { opacity: 1; }
+#ixpop .hd { font-weight: 600; margin-bottom: 6px; }
 .pbtools { margin-left: auto; position: sticky; right: 0; display: flex; gap: 6px; align-items: center; padding: 0 0 4px 10px; background: var(--bg); flex: none; }
 .seg { display: inline-flex; border: 1px solid var(--border); border-radius: 999px; overflow: hidden; background: var(--surface); }
 .seg button { border: 0; background: none; padding: 2px 10px; cursor: pointer; color: var(--muted); font-size: 12px; white-space: nowrap; }
 .seg button + button { border-left: 1px solid var(--border); }
 .seg button.on { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+/* high contrast (the renderer's drawing of the page on black; docs/view-snapshot.md "High contrast") */
+.hcbtn { border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--text); padding: 2px 10px; cursor: pointer; font-size: 12px; white-space: nowrap; }
+.hcbtn.on { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); font-weight: 600; }
+.hcbtn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.canvas.hc .hcpage { position: absolute; inset: 0; }
+.canvas.hc .hcnote { position: absolute; left: 12px; top: 12px; color: #ffffff; font-size: 13px; }
 .stage {
   flex: 1; min-width: 0; min-height: 0; position: relative; display: flex; align-items: center; justify-content: center;
   padding: 16px 16px 34px; overflow: hidden; border-top: 1px solid var(--border);
@@ -325,6 +342,38 @@ svg.rels { position: absolute; left: 0; top: 0; z-index: 0; overflow: visible; }
 /* Interactions (bicraft-cli view): clickable data points, slicer items and buttons, tooltip, popups */
 .ix .ixh { cursor: pointer; }
 .ix .ixh:hover { filter: brightness(0.92); }
+/* a drillable visual's header icons (drill up, drill mode, next level, expand all): on hover or keyboard focus */
+.dh { position: absolute; top: 2px; right: 30px; z-index: 5; display: flex; gap: 2px; opacity: 0; pointer-events: none; }
+.vis:hover > .dh, .vis:focus-within > .dh { opacity: 1; pointer-events: auto; }
+.dhb { width: 20px; height: 20px; padding: 1px; display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
+  border: 1px solid var(--border); border-radius: 3px; background: var(--surface); color: var(--text); }
+.dhb:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+.dhb:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.dhb[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+.dhb:disabled { opacity: .45; cursor: default; }
+.dhb svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linecap: round; stroke-linejoin: round; }
+.dhr { width: auto; padding: 1px 6px; font: 11px "Segoe UI", sans-serif; }
+/* a data point's right-click menu (Shift+F10 or the context-menu key on a focused visual) */
+#ixmenu { position: fixed; z-index: 1001; background: #ffffff; color: #252423; border: 1px solid #c8c6c4; box-shadow: 0 4px 12px rgba(0,0,0,.2);
+  font: 13px "Segoe UI", sans-serif; padding: 4px 0; min-width: 200px; max-width: 360px; max-height: 420px; overflow: auto; }
+#ixmenu [role="menuitem"] { display: block; width: 100%; text-align: left; border: 0; background: none; color: inherit; font: inherit; padding: 4px 12px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#ixmenu [role="menuitem"]:hover:not([aria-disabled="true"]), #ixmenu [role="menuitem"]:focus { background: #f3f2f1; outline: 2px solid #0f6cbd; outline-offset: -2px; }
+#ixmenu [role="menuitem"][aria-disabled="true"] { color: #6e6e6e; cursor: default; }
+#ixmenu [role="separator"] { border-top: 1px solid #e1dfdd; margin: 4px 0; }
+#ixmenu .grp { padding: 4px 12px 2px; font-size: 11px; color: #605e5c; font-weight: 600; }
+/* a report-page tooltip: the tooltip page drawn under the hovered point */
+#ixtpage { position: fixed; z-index: 1000; pointer-events: none; background: #ffffff; border: 1px solid #c8c6c4; box-shadow: 0 2px 6px rgba(0,0,0,.18); display: none; }
+#ixtpage img { display: block; }
+/* See records: the rows behind a point */
+#ixrec { position: fixed; z-index: 1003; left: 50%; top: 10%; transform: translateX(-50%); width: min(900px, 92vw); max-height: 76vh; display: flex; flex-direction: column;
+  background: #ffffff; color: #252423; border: 1px solid #c8c6c4; box-shadow: 0 8px 24px rgba(0,0,0,.25); font: 13px "Segoe UI", sans-serif; }
+#ixrec .hd { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid #e1dfdd; font-weight: 600; }
+#ixrec .hd span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#ixrec .bd { overflow: auto; padding: 0 12px 8px; }
+#ixrec table { border-collapse: collapse; }
+#ixrec th, #ixrec td { text-align: left; padding: 3px 10px 3px 0; border-bottom: 1px solid #edebe9; white-space: nowrap; }
+#ixrec button { font: inherit; padding: 3px 10px; }
+#ixrec .ft { padding: 6px 12px; color: #605e5c; font-size: 12px; }
 #ixtip { position: fixed; z-index: 1000; pointer-events: none; background: #ffffff; color: #252423; border: 1px solid #c8c6c4;
   box-shadow: 0 2px 6px rgba(0,0,0,.18); font: 12px "Segoe UI", sans-serif; padding: 6px 8px; max-width: 360px; display: none; }
 #ixtip table { border-collapse: collapse; }
@@ -609,6 +658,8 @@ const UI = {
   tab: TABS.some(t => t[0] === store.get('tab', '')) ? store.get('tab', '') : 'report',
   page: null, follow: true, sel: null, expanded: new Set(), order: new Map(),
   mode: store.get('mode', 'render') === 'wire' ? 'wire' : 'render',
+  // high contrast: 'on' or 'off' when the reader chose, else 'auto' (the system's setting)
+  contrast: ['on', 'off'].includes(store.get('contrast', '')) ? store.get('contrast', '') : 'auto',
 };
 let modelEls = null;
 
@@ -902,13 +953,14 @@ function ixMsg(m) {
   clearTimeout(ixMsgTimer);
   if (m) ixMsgTimer = setTimeout(() => { el.style.display = 'none'; }, 6000);
 }
-function ixSend(action) {
+// `done`: called with the answer's result when the action succeeded.
+function ixSend(action, done) {
   if (!IX_TOKEN || !isObj(action)) return;
   let status = 0;
   fetch('api/interact' + VQ, { method: 'POST', cache: 'no-store', credentials: 'same-origin',
     headers: { 'X-Bicraft-Token': IX_TOKEN, 'Content-Type': 'application/json' }, body: JSON.stringify(action) })
     .then(r => { status = r.status; return r.json().catch(() => null); })
-    .then(b => { const o = obj(b); if (status !== 200 || o.ok !== true) ixMsg('✕ ' + clip(str(o.error) || 'HTTP ' + status, 300)); })
+    .then(b => { const o = obj(b); if (status !== 200 || o.ok !== true) ixMsg('✕ ' + clip(str(o.error) || 'HTTP ' + status, 300)); else if (done) done(obj(o.result)); })
     .catch(() => ixMsg('✕ ' + T('Viewer injoignable', 'Viewer unreachable')));
 }
 // Registers a clickable element (`act`: event → action) and its tooltip rows ([[label, value]]).
@@ -933,17 +985,27 @@ function cdPoint(cd, i, j) {
   if (cd.li >= 0 && se && !se.y2) p.push({ c: cd.li, v: se.raw === undefined ? null : se.raw });
   return p;
 }
+// In a small-multiple panel (`IXB.panel`: the split column and the panel's value) a point's columns
+// skip the split one: widened back to the visual's columns, the panel's value added.
+function ptWide(point) {
+  const p = IXB.panel;
+  if (!p) return point;
+  return point.map(e => ({ c: e.c >= p.c ? e.c + 1 : e.c, v: e.v })).concat([{ c: p.c, v: p.v }]);
+}
 function ptAct(point) {
-  if (!point || !point.length || IXB.off) return null;
-  const { pk, name } = IXB;
-  return e => ({ action: 'select', page: pk, visual: name, point, ctrl: !!(e.ctrlKey || e.metaKey) });
+  if (!point || !point.length) return null;
+  const { pk, name } = IXB, wide = ptWide(point);
+  const act = e => ({ action: 'select', page: pk, visual: name, point: wide, ctrl: !!(e.ctrlKey || e.metaKey) });
+  // the point, for its right-click menu and its report-page tooltip (ixPointAt)
+  act.ixPoint = { page: pk, visual: name, point: wide };
+  return act;
 }
 // Whether a point shows as selected in its own visual (`null`: the visual has no selection): it
 // matches a selected point when every value they share is equal.
 function ptSel(v, point) {
-  if (IXB.off) return null;
   const pts = arr(obj(obj(v.interaction).selected).points);
   if (!pts.length) return null;
+  point = ptWide(point);
   return pts.some(sp => arr(sp).every(e => { const q = point.find(x => x.c === obj(e).c); return !q || ixSame(q.v, obj(e).v); }));
 }
 // Dims a data point that is not selected (Desktop shows the rest of the source visual faded) and
@@ -989,6 +1051,8 @@ function ixTip(e) {
 // A popup next to the click (dropdown items, range inputs, relative dates, text search).
 function ixPopup(e, kids) {
   ixClose();
+  // one menu at a time: the data point menu closes when a popup opens
+  ctxClose(true);
   const el = h('div', { id: 'ixpop', role: 'dialog' }, kids);
   document.body.append(el);
   const w = el.offsetWidth, hh = el.offsetHeight;
@@ -998,6 +1062,66 @@ function ixPopup(e, kids) {
   if (first) first.focus();
 }
 function ixClose() { const el = document.getElementById('ixpop'); if (el) el.remove(); }
+// Exports (docs/view-snapshot.md, "Exports"): with interactions on `bicraft-cli view` (not in
+// server mode), a visual's More options (⋯) exports its data and the page bar exports the report
+// to PDF. The page only asks: the front end runs visual.export_data or report.export_pdf on the
+// session, which apply the report's export setting, and offers the file at api/download/<id>,
+// which the page fetches with its token and saves.
+const exportOn = () => !!IX_TOKEN && !DOWNLOAD;
+const exportMode = () => str(obj(obj(S.snap).report).export_data_mode) || 'AllowSummarized';
+// The popup under the element clicked (keyboard activation has no pointer position).
+function popAt(e, kids) {
+  const r = e.currentTarget && e.currentTarget.getBoundingClientRect ? e.currentTarget.getBoundingClientRect() : null;
+  ixPopup(r ? { clientX: r.left, clientY: r.bottom } : e, kids);
+}
+const field = (label, input) => h('label', null, h('div', null, label), input);
+function ixExport(action) {
+  ixClose();
+  ixMsg(T('Export en cours…', 'Exporting…'));
+  ixSend(action, res => {
+    const url = str(res.download), name = clip(str(res.name), 120) || 'export';
+    if (!/^api\/download\/[0-9a-f]{32}$/.test(url)) { ixMsg('✕ ' + T('Fichier indisponible', 'File not available')); return; }
+    fetch(url, { cache: 'no-store', credentials: 'same-origin', headers: { 'X-Bicraft-Token': IX_TOKEN } })
+      .then(r => r.ok ? r.blob() : Promise.reject(new Error('HTTP ' + r.status)))
+      .then(blob => {
+        const href = URL.createObjectURL(blob), a = h('a', { href, download: name, style: { display: 'none' } });
+        document.body.append(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(href), 60000);
+        const warn = arr(res.warnings).map(str).filter(Boolean);
+        ixMsg('✓ ' + T('Exporté : ', 'Exported: ') + name + (warn.length ? ' · ⚠ ' + clip(warn.join(' · '), 200) : ''));
+      })
+      .catch(e => ixMsg('✕ ' + clip(String(e && e.message || e), 200)));
+  });
+}
+// More options (⋯) › Export data: the data to export and the file type.
+function dataMenu(e, v, pk) {
+  const mode = exportMode(), title = clip(str(v.title) || typeLabel(v), 80);
+  if (mode === 'None') {
+    popAt(e, [h('div', { class: 'hd' }, T('Exporter les données', 'Export data')),
+      h('p', { role: 'status' }, T('Ce rapport n’autorise pas l’export de données.', 'This report does not allow exporting data.')),
+      h('div', { class: 'row' }, h('button', { type: 'button', onclick: ixClose }, T('Fermer', 'Close')))]);
+    return;
+  }
+  const kinds = [['summarized', T('Données résumées', 'Summarized data')]];
+  if (mode === 'AllowSummarizedAndUnderlying') kinds.push(['underlying', T('Données sous-jacentes', 'Underlying data')]);
+  kinds.push(['current_layout', T('Données avec la disposition actuelle (.xlsx)', 'Data with current layout (.xlsx)')]);
+  const kind = h('select', null, kinds.map(([k, t]) => h('option', { value: k }, t)));
+  const format = h('select', null, h('option', { value: 'csv' }, 'CSV (.csv)'), h('option', { value: 'xlsx' }, 'Excel (.xlsx)'));
+  kind.onchange = () => { if (kind.value === 'current_layout') format.value = 'xlsx'; format.disabled = kind.value === 'current_layout'; };
+  popAt(e, [h('div', { class: 'hd' }, T('Exporter les données', 'Export data') + ' · ' + title),
+    field(T('Données', 'Data'), kind), field(T('Type de fichier', 'File type'), format),
+    h('div', { class: 'row' },
+      h('button', { type: 'button', id: 'exportgo', onclick: () => ixExport({ action: 'export_data', page: pk, visual: str(v.name), kind: kind.value, format: format.value }) }, T('Exporter', 'Export')),
+      h('button', { type: 'button', onclick: ixClose }, T('Annuler', 'Cancel')))]);
+}
+// The page bar's Export to PDF: this page or every page that is not hidden.
+function pdfMenu(e, pk) {
+  const pages = h('select', null, h('option', { value: 'current' }, T('Page actuelle', 'Current page')), h('option', { value: 'all' }, T('Toutes les pages', 'All pages')));
+  popAt(e, [h('div', { class: 'hd' }, T('Exporter en PDF', 'Export to PDF')), field(T('Pages', 'Pages'), pages),
+    h('div', { class: 'row' },
+      h('button', { type: 'button', onclick: () => ixExport({ action: 'export_pdf', page: pk, pages: pages.value }) }, T('Exporter', 'Export')),
+      h('button', { type: 'button', onclick: ixClose }, T('Annuler', 'Cancel')))]);
+}
 // Slicer actions of the slicer being built.
 function slActs() {
   const { pk, name } = IXB, base = { page: pk, visual: name };
@@ -1071,6 +1195,7 @@ document.addEventListener('click', e => {
   if (pop && !pop.contains(e.target)) ixClose();
   if (!ixOn() || (pop && pop.contains(e.target))) return;
   for (let el = e.target; el && el !== document; el = el.parentNode) {
+    if (el.classList && el.classList.contains('vmore')) return;
     const act = HIT.get(el);
     if (act) {
       e.stopPropagation(); e.preventDefault();
@@ -1086,7 +1211,7 @@ document.addEventListener('click', e => {
     }
   }
 }, true);
-document.addEventListener('keydown', e => { if (e.key === 'Escape') ixClose(); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape') { ixClose(); ctxClose(); } });
 // the tooltip goes with the pointer, and with the element it describes (a new snapshot redraws it)
 const ixTipOff = () => { const el = document.getElementById('ixtip'); if (el) el.style.display = 'none'; };
 document.addEventListener('mouseleave', ixTipOff);
@@ -1149,6 +1274,8 @@ function renderReport() {
     report.truncated === true && h('span', { class: 'pill warn' }, 'truncated'),
     h('div', { class: 'pbtools' },
       !UI.follow && h('button', { class: 'follow', onclick: () => { UI.follow = true; UI.sel = null; scheduleRender(); } }, 'Follow active page'),
+      exportOn() && h('button', { type: 'button', class: 'xbtn', id: 'exportpdf', 'aria-haspopup': 'dialog', onclick: e => pdfMenu(e, pk) }, T('Exporter en PDF', 'Export to PDF')),
+      UI.mode === 'render' && contrastToggle(),
       modeToggle()));
 
   const pw = clamp(num(page.width, 1280), 1, 100000);
@@ -1158,23 +1285,26 @@ function renderReport() {
   const ordered = visuals.map((v, i) => ({ v, i })).sort((a, b) => num(a.v.z) - num(b.v.z) || a.i - b.i);
   const drawn = ordered.slice(Math.max(0, ordered.length - MAX_DRAW));
   const rendered = UI.mode === 'render';
+  // high contrast: the renderer's drawing of the whole page replaces the boxes (null: not available)
+  const hcWanted = rendered && hcOn();
+  const hcEl = hcWanted ? hcLayer(page, pi, pw, ph, pk) : null;
   const ctx = rendered ? renderCtx() : null;
-  const pageBg = rendered ? hexColor(page.background, ctx.bg) : null;
-  const pageAlpha = opacityOf(page.background_transparency);
-  if (rendered) beginRenderPass(drawn.length);
+  const pageBg = hcEl ? '#000000' : rendered ? hexColor(page.background, ctx.bg) : null;
+  const pageAlpha = hcEl ? 1 : opacityOf(page.background_transparency);
+  if (rendered && !hcEl) beginRenderPass(drawn.length);
   const canvas = h('div', {
-    class: cls('canvas', rendered && 'themed', rendered && IX_TOKEN && 'ix'), 'data-w': pw, 'data-h': ph, onclick: () => { if (UI.sel) select(null); },
+    class: cls('canvas', rendered && 'themed', rendered && IX_TOKEN && 'ix', hcEl && 'hc'), 'data-w': pw, 'data-h': ph, onclick: () => { if (UI.sel) select(null); },
     style: rendered ? Object.assign({ background: pageAlpha < 1 ? rgba(pageBg, pageAlpha) : pageBg }, themedVars(pageBg)) : null,
   });
   canvas.dataset.base = canvas.getAttribute('style') || '';
-  const pageImg = rendered ? pageImageLayer(page, pw, ph) : null;
+  const pageImg = rendered && !hcEl ? pageImageLayer(page, pw, ph) : null;
   // The boxes are attached by render(): appended to this canvas, or swapped into the live one (morph).
-  CANVAS_KIDS = { canvas, kids: (pageImg ? [pageImg] : []).concat(drawn.map(({ v }, rank) => rendered ? renderedBox(v, rank, pw, ph, pk, ctx) : visualBox(v, rank, pw, ph, pk))).concat(
+  CANVAS_KIDS = { canvas, kids: hcEl ? [hcEl] : (pageImg ? [pageImg] : []).concat(drawn.map(({ v }, rank) => rendered ? renderedBox(v, rank, pw, ph, pk, ctx) : visualBox(v, rank, pw, ph, pk))).concat(
     // Group names float above everything so their members never hide them (rendering: only the selected one).
     drawn.filter(({ v }) => isGroup(v) && (!rendered || isSelVisual(pk, str(v.name)))).slice(0, 200).map(({ v }) => groupLabel(v, pw, ph, pk))) };
-  if (rendered) { pumpJobs(30); RC.stats.syncMs = Math.round((performance.now() - RC.stats.start) * 10) / 10; }
+  if (rendered && !hcEl) { pumpJobs(30); RC.stats.syncMs = Math.round((performance.now() - RC.stats.start) * 10) / 10; }
   const theme = obj(report.theme);
-  const wp = rendered ? wallpaperOf(page) : null;
+  const wp = rendered && !hcEl ? wallpaperOf(page) : null;
   // Always present in rendering mode (empty without an image) so the morph can swap it.
   const wall = rendered && (wp && wp.img
     ? imageLayer('wimg', wp.img, wp.fit, wp.alpha, i => i.w ? 'calc(var(--k) * ' + i.w + 'px) calc(var(--k) * ' + i.h + 'px)' : 'auto', [wp.img.id, wp.fit, wp.alpha].join('|'))
@@ -1186,9 +1316,10 @@ function renderReport() {
       rendered && h('span', { title: T('Thème du rapport', 'Report theme') }, T('thème ', 'theme ') + (clip(str(theme.name), 40) || T('par défaut', 'default'))),
       page.hidden === true && h('span', null, 'hidden page'),
       visuals.length > MAX_DRAW && h('span', { class: 'note' }, 'drawing the top ' + MAX_DRAW + ' by z-order'),
-      page.truncated === true && h('span', { class: 'note' }, 'visual list truncated')));
+      page.truncated === true && h('span', { class: 'note' }, 'visual list truncated'),
+      hcWanted && !hcEl && h('span', { class: 'note', role: 'status' }, hcError())));
   stage.dataset.base = stage.getAttribute('style') || '';
-  return h('div', { class: 'col', 'data-view': 'report', 'data-pk': pk, 'data-mode': UI.mode }, pagebar, h('div', { class: 'split' }, stage, reportPanel(page, pk, visuals, pw, ph)));
+  return h('div', { class: 'col', 'data-view': 'report', 'data-pk': pk, 'data-mode': hcEl ? 'contrast' : UI.mode }, pagebar, h('div', { class: 'split' }, stage, reportPanel(page, pk, visuals, pw, ph)));
 }
 
 const isSelVisual = (pk, name) => !!(UI.sel && UI.sel.kind === 'visual' && UI.sel.page === pk && UI.sel.name === name);
@@ -1206,12 +1337,20 @@ function visualShell(v, rank, pw, ph, pk, extra) {
   const x = num(v.x), y = num(v.y), w = Math.max(0, num(v.width)), hh = Math.max(0, num(v.height));
   const delay = flashDelay('v:' + pk + '/' + name);
   const open = e => { e.stopPropagation(); select({ kind: 'visual', page: pk, name }); };
-  return h('div', {
+  const more = exportOn() && !isGroup(v) && arr(v.fields).length > 0 && h('button', {
+    type: 'button', class: 'vmore', 'aria-haspopup': 'dialog',
+    'aria-label': T('Plus d’options', 'More options') + ' : ' + clip(str(v.title) || typeLabel(v), 120),
+    title: T('Plus d’options', 'More options'),
+    onclick: e => { e.stopPropagation(); dataMenu(e, v, pk); }, onkeydown: e => e.stopPropagation(),
+  }, '⋯');
+  const box = h('div', {
     class: cls('vis', extra, isGroup(v) && 'group', v.hidden === true && 'hid', worst(v.issues), isSelVisual(pk, name) && 'sel', delay && 'changed'),
     title: visualTip(v), tabindex: '0', role: 'button', 'data-ixv': name, 'data-ixp': pk,
     style: { left: pct(x, pw), top: pct(y, ph), width: pct(w, pw), height: pct(hh, ph), zIndex: String(rank + 1), animationDelay: delay, '--fd': delay },
     onclick: open, onkeydown: e => { if (e.key === 'Enter' || e.key === ' ') open(e); },
   });
+  if (more) box.append(more);
+  return box;
 }
 // Wireframe content: type icon, title and bound fields (M8.1).
 function wireKids(v) {
@@ -1345,6 +1484,41 @@ const CLASSIC_TITLE = '#c8c8c8', CLASSIC_TITLE_PX = 12, CLASSIC_GOOD = '#3bb44a'
 const rd = x => Math.round(x * 10) / 10;
 const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 
+// High contrast (docs/view-snapshot.md, "High contrast"): the page drawn by the renderer with the
+// app's high-contrast palette (`GET api/contrast/<page>`, as report.render {high_contrast} and the PDF
+// export draw it), its hit map clickable as a BIcraft visual's drawing. It follows the system
+// (`forced-colors: active`, `prefers-contrast: more`) until the reader turns it on or off.
+const HC_MQ = window.matchMedia ? ['(forced-colors: active)', '(prefers-contrast: more)'].map(q => window.matchMedia(q)) : [];
+HC_MQ.forEach(m => { if (m.addEventListener) m.addEventListener('change', () => { if (UI.contrast === 'auto') scheduleRender(); }); });
+const hcOn = () => UI.contrast === 'on' || (UI.contrast === 'auto' && HC_MQ.some(m => m.matches));
+const HC = { snap: null, page: -1, state: '', d: null };
+function contrastToggle() {
+  const on = hcOn();
+  return h('button', {
+    class: cls('hcbtn', on && 'on'), 'aria-pressed': String(on),
+    title: T('Dessiner la page avec la palette à contraste élevé (vue seulement, le fichier ne change pas)', 'Draw the page with the high-contrast palette (view only, the file does not change)'),
+    onclick: () => { UI.contrast = on ? 'off' : 'on'; store.set('contrast', UI.contrast); scheduleRender(); },
+  }, h('span', { 'aria-hidden': 'true' }, on ? '◐ ✓ ' : '◐ '), T('Contraste élevé', 'High contrast'));
+}
+// The page in high contrast: fetched once per snapshot and page, a note while it is drawn; null when it
+// cannot be (the page is then drawn as usual and `hcError` says why).
+function hcLayer(page, pi, pw, ph, pk) {
+  if (HC.snap !== S.snap || HC.page !== pi) {
+    const want = S.snap;
+    Object.assign(HC, { snap: want, page: pi, state: 'wait', d: null });
+    const done = (state, d) => { if (HC.snap === want && HC.page === pi) { Object.assign(HC, { state, d }); scheduleRender(); } };
+    fetch('api/contrast/' + pi + VQ, { cache: 'no-store', credentials: 'same-origin' })
+      .then(r => r.json().catch(() => null).then(b => r.status === 200 && isObj(b) && IMG_ID.test(str(b.asset)) ? done('ok', b) : done('err', obj(b))))
+      .catch(() => done('err', null));
+  }
+  if (HC.state === 'err') return null;
+  const box = h('div', { class: 'hcpage' });
+  if (HC.state === 'ok') box.append(ownDrawing({ name: '', title: str(page.display_name) || pk, width: pw, height: ph, drawing: HC.d }, pk));
+  else box.append(h('div', { class: 'hcnote', role: 'status' }, T('Dessin en contraste élevé…', 'Drawing in high contrast…')));
+  return box;
+}
+const hcError = () => T('Contraste élevé indisponible : ', 'High contrast is not available: ')
+  + (clip(str(obj(HC.d).error), 200) || T('ce serveur ne dessine pas les pages', 'this server does not draw pages'));
 function modeToggle() {
   return h('div', { class: 'seg', role: 'group', 'aria-label': T('Affichage', 'Display') },
     [['render', T('Rendu', 'Render'), T('Visuels dessinés avec le thème et les données', 'Visuals drawn with the theme and data')],
@@ -3580,8 +3754,10 @@ function waterfallChart(ds, box, F, ctx, v) {
   const gw = bands.bar;
   steps.forEach((st, i) => {
     const ya = Y(st.a), yb = Y(st.b), x0 = l + bands.x(i);
-    s.append(svg('rect', { x: rd(x0), y: rd(Math.min(ya, yb)), width: rd(gw), height: rd(Math.max(Math.abs(ya - yb), 0.5)),
-      fill: st.total ? ctx.colors[0] : st.x >= 0 ? ctx.good : BAD }));
+    const bar = svg('rect', { x: rd(x0), y: rd(Math.min(ya, yb)), width: rd(gw), height: rd(Math.max(Math.abs(ya - yb), 0.5)),
+      fill: st.total ? ctx.colors[0] : st.x >= 0 ? ctx.good : BAD });
+    // a category's step is a data point (the total is not); the selection fades the others
+    s.append(st.total ? bar : ixMark(bar, v, cdPoint(cd, i, null), cdTip(cd, i, 0, ctx)));
     // connector from this bar to the next one, at this bar's end
     if (i + 1 < n) s.append(svg('line', { x1: rd(x0), x2: rd(x0 + bands.step + gw), y1: rd(yb), y2: rd(yb), stroke: '#a6a6a6', 'stroke-width': 1 }));
   });
@@ -3666,7 +3842,7 @@ function scatterChart(ds, box, F, ctx, v) {
   const xi = at('x'), yi = at('y'), si = at('size'), li = cols.findIndex(c => c.rc === 'leg');
   if (xi < 0 || yi < 0) return blankVisual(box, ctx, v, s);
   const pts = [];
-  for (const r of rows) { if (pts.length >= 3000) break; if (finite(r[xi]) && finite(r[yi])) pts.push({ x: r[xi], y: r[yi], z: si >= 0 && finite(r[si]) ? r[si] : null, l: li >= 0 ? r[li] : null }); }
+  for (const r of rows) { if (pts.length >= 3000) break; if (finite(r[xi]) && finite(r[yi])) pts.push({ x: r[xi], y: r[yi], z: si >= 0 && finite(r[si]) ? r[si] : null, l: li >= 0 ? r[li] : null, r }); }
   if (!pts.length) return blankVisual(box, ctx, v, s);
   const px = ctx.chartPx;
   const legs = li >= 0 ? [...new Map(pts.map(p => [keyOf(p.l), p.l])).values()].sort(cmpRaw).slice(0, 12) : [];
@@ -3701,7 +3877,9 @@ function scatterChart(ds, box, F, ctx, v) {
   for (const p of pts) {
     const r = p.z != null && zmax > 0 ? 3 + Math.sqrt(Math.abs(p.z) / zmax) * Math.min(18, box.h / 12) : 6.5;
     const li2 = li >= 0 ? legAt.get(keyOf(p.l)) : 0;
-    g.append(svg('circle', { cx: rd(X(p.x)), cy: rd(Y(p.y)), r: rd(r), fill: ctx.colors[(li2 || 0) % ctx.colors.length] }));
+    // a point is its row's grouping columns (details, legend; not the X, Y and size values)
+    const pt = cols.map((c, i) => c.kind === 'column' && i !== xi && i !== yi && i !== si ? { c: i, v: p.r[i] === undefined ? null : p.r[i] } : null).filter(Boolean);
+    g.append(ixMark(svg('circle', { cx: rd(X(p.x)), cy: rd(Y(p.y)), r: rd(r), fill: ctx.colors[(li2 || 0) % ctx.colors.length] }), v, pt, cols.map((c, i) => [c.name, fmtCell(p.r[i], c, ctx, false) || ''])));
   }
   s.append(g);
   // trend line: least squares of y on x over every point
@@ -4009,7 +4187,10 @@ function matrixButton(P, c, x, y, hh, px, color) {
   pRect(P, x + (s - arm) / 2, cy - lw / 2, arm, lw, color);
   if (!c.btn.open) pRect(P, x + s / 2 - lw / 2, cy - arm / 2, lw, arm, color);
   const act = { action: c.btn.open ? 'matrix_collapse' : 'matrix_expand', page: IXB.pk, visual: IXB.name, path: c.btn.path };
-  const r = ixRect(P, x - px * 0.2, y, px * 1.3, hh, () => act);
+  // its member path, for the right-click Expand / Collapse › Selection (ixPointAt)
+  const go = () => act;
+  go.ixPath = c.btn.path;
+  const r = ixRect(P, x - px * 0.2, y, px * 1.3, hh, go);
   if (r) { r.setAttribute('role', 'button'); r.setAttribute('aria-label', (c.btn.open ? T('Réduire', 'Collapse') : T('Développer', 'Expand')) + ' ' + c.btn.words); }
   return px * 1.3;
 }
@@ -4106,6 +4287,14 @@ function gridTable(box, ctx, heads, body, total, top, rowHeader, lay) {
     if (kk % 2 === 1) pRect(tgt, 0, ry, tableW, rowH, ctx.band);
     heads.forEach((hd, i) => { if (r[i]) cell(tgt, r[i], i, ry, rowH, px, 400, fg, hd.num); });
     if (lay.rowHit) lay.rowHit(tgt, kk, ry, tableW, rowH);
+    // a matrix's value cells: each one a point (a cell the selection leaves out fades under the
+    // white veil, as a table row does)
+    if (lay.cellHits && lay.v) for (const [i, pt, tip] of lay.cellHits[kk] || []) {
+      const x = colX[i], w = colW[i];
+      if (!(w > 0) || x > viewW) continue;
+      if (ptSel(lay.v, pt) === false) pRect(tgt, x, ry, w, rowH, '#ffffff', 1 - IX_DIM);
+      ixRect(tgt, x, ry, w, rowH, ptAct(pt), tip);
+    }
     ry += rowH;
   });
   y = clipP ? bodyTop + room : ry;
@@ -4323,21 +4512,37 @@ function matrixBody(ds, box, F, ctx, v) {
   // or one of the deepest level shown when the hierarchy has more levels (the drill state says so)
   const dr = obj(obj(v).drill);
   const btns = t.expand_buttons === true, moreLevels = dr.matrix === true && str(dr.role).toLowerCase() === 'rows' && dr.can_down === true;
-  const body = [];
-  if (!nr) body.push([{ t: '' }].concat(cellsOf([], false)));
+  // each value cell is a data point: its row members' and column members' values (a subtotal
+  // cell holds fewer of them, the grand total's none of the rows')
+  const ixOnM = !ds.fake && !!v;
+  const hitsOf = (p, cells) => !ixOnM ? [] : slots.map(([s, j], g) => {
+    const cp = slotsC[s].p, pt = [];
+    rI.forEach((c, d) => { if (d < p.length) pt.push({ c, v: p[d] === undefined ? null : p[d] }); });
+    cI.forEach((c, d) => { if (d < cp.length) pt.push({ c, v: cp[d] === undefined ? null : cp[d] }); });
+    if (!pt.length) return null;
+    const tip = rI.slice(0, p.length).map((c, d) => [cols[c].name, label(d, p[d])])
+      .concat(cI.slice(0, cp.length).map((c, d) => [cols[c].name, colText(d, cp[d])]), [[vName(j), str(obj(cells[g]).t)]]);
+    return [g + 1, pt, tip];
+  }).filter(Boolean);
+  const body = [], cellHits = [];
+  const push = (row, p, cells) => { body.push(row.concat(cells)); cellHits.push(p ? hitsOf(p, cells) : []); };
+  if (!nr) push([{ t: '' }], [], cellsOf([], false));
   for (const [p, kind] of items) {
     const d = p.length;
     // "Total" at the children's indent (Desktop 2.158)
-    if (kind === 'closing') { body.push([{ t: rowLabel(d), bold: true, ind: d }].concat(cellsOf(p, true))); continue; }
+    if (kind === 'closing') { push([{ t: rowLabel(d), bold: true, ind: d }], p, cellsOf(p, true)); continue; }
     const bold = d < deepest, row = [{ t: label(d - 1, p[d - 1]), bold, ind: Math.max(d - 1, 0) }];
     if (btns && (d < nr || (d === nr && moreLevels))) row[0].btn = { open: kind === 'open', path: p.slice(), words: p.map((x, k) => label(k, x)).join(' › ') };
-    body.push(row.concat(kind === 'shut' || (!opt.bottom && rowSub(d)) ? cellsOf(p, bold) : blankCells()));
+    const filled = kind === 'shut' || (!opt.bottom && rowSub(d));
+    push(row, filled ? p : null, filled ? cellsOf(p, bold) : blankCells());
   }
   const nTop = levels.length ? levels[0].length : 0;
   const total = nr && rowSub(0) && (engine || (nTop > 1 && anyAdd)) ? [{ t: rowLabel(0) }].concat(cellsOf([], true)) : null;
   // the row headers are grid column 0; value columns have no width of their own here
   const lay = gridLayout(F, c => c === rI[0] ? 0 : null);
   lay.widths.clear();
+  lay.cellHits = cellHits;
+  lay.v = v;
   return gridTable(box, ctx, heads, body, total, tops, true, lay);
 }
 // Slicers (slicers.rs `slicer_v2`, Desktop 2.158): the classic slicer in each of its modes
@@ -4808,10 +5013,12 @@ function smallMultiples(ds, box, F, ctx, v, kind) {
       const styles = new Map();
       if (ds.styles && ds.styles.size) g.at.forEach((k, r) => { for (let c = 0; c < ds.cols.length; c++) { const st = ds.styles.get(k + ':' + c); if (st && c !== ci) styles.set(r + ':' + (c > ci ? c - 1 : c), st); } });
       const pbox = { w: Math.max(4, pw), h: Math.max(4, ph - th) };
-      // a panel's columns are re-indexed without the split column: its points are not clickable
-      IXB.off = true;
+      // a panel's columns are re-indexed without the split column: its points are the visual's
+      // with the panel's value (ptWide), its highlights its own rows
+      const hl = ds.hl ? g.at.map(k => (ds.hl[k] || []).filter((_, i) => i !== ci)) : null;
+      IXB.panel = { c: ci, v: g.value };
       let body;
-      try { body = BODY[kind]({ fake: false, cols: cols2, rows: g.rows, truncated: ds.truncated, styles }, pbox, sub, ctx, v); } finally { IXB.off = false; }
+      try { body = BODY[kind]({ fake: false, cols: cols2, rows: g.rows, truncated: ds.truncated, styles, hl }, pbox, sub, ctx, v); } finally { IXB.panel = null; }
       if (body instanceof SVGElement) body = liftText(body);
       return h('div', { class: 'smp' }, h('div', { class: 'smt', style: { fontSize: rd(px) + 'px', color: ctx.fg2, height: rd(th) + 'px', lineHeight: rd(th) + 'px' } },
         fmtCell(g.value, ds.cols[ci], ctx) || BLANK()), h('div', { style: { position: 'absolute', left: 0, top: rd(th) + 'px', width: rd(pbox.w) + 'px', height: rd(pbox.h) + 'px' } }, body));
@@ -4941,6 +5148,308 @@ function ownDrawing(v, pk) {
   root.append(s);
   return root;
 }
+// A drillable visual's header icons, as the app draws them (crates/ui/src/drill.rs): drill up,
+// drill mode (a click on a point then drills into it), go to the next level, expand all down
+// one level. Each is a button (Tab, Enter or Space) named for screen readers, greyed when the
+// snapshot's drill state says it cannot be done, the drill mode pressed while on; a click sends
+// the same view.interact action as the app. Focus comes back to the button after the redraw.
+const DRILL_ICONS = [
+  ['drill_up', 'can_up', ['M8 13V3', 'M4.5 6.5L8 3l3.5 3.5']],
+  ['drill_mode', null, ['M8 4.5v7', 'M5.5 9L8 11.5 10.5 9', 'M8 1.8a6.2 6.2 0 1 1 0 12.4a6.2 6.2 0 1 1 0-12.4z']],
+  ['drill_next', 'can_down', ['M5.5 3v10', 'M3.5 11l2 2 2-2', 'M10.5 3v10', 'M8.5 11l2 2 2-2']],
+  ['drill_expand', 'can_down', ['M8 2.5v4.5', 'M8 7L4 12', 'M8 7l4 5', 'M4 9v3h3', 'M12 9v3H9']],
+];
+let DRILL_FOCUS = null;
+function drillLabel(action, on) {
+  if (action === 'drill_up') return T('Remonter', 'Drill up');
+  if (action === 'drill_mode') return on ? T("Mode d'exploration activé (cliquez un point pour y descendre)", 'Drill mode on (click a point to drill into it)') : T("Activer le mode d'exploration", 'Turn drill mode on');
+  if (action === 'drill_next') return T('Aller au niveau suivant', 'Go to the next level');
+  return T("Tout développer d'un niveau", 'Expand all down one level');
+}
+function drillHead(v, pk) {
+  const name = str(v.name), { role, dr } = drillOn(v, pk);
+  // drill mode off and one point selected: the drill-mode icon drills into that point (Desktop)
+  const sel = dr.mode !== true && dr.can_down === true && oneSelected(v) != null;
+  const bar = h('div', { class: 'dh', role: 'toolbar', 'aria-label': T('Exploration', 'Drill') + ' · ' + clip(str(v.title) || typeLabel(v), 80) });
+  // a matrix with hierarchies on Rows and Columns: the icons act on the role chosen here ("Drill on")
+  if (role) {
+    const key = pk + '/' + name + '/role', label = T('Explorer sur', 'Drill on') + ' : ' + roleWord(role);
+    const b = h('button', { type: 'button', class: 'dhb dhr', title: label, 'aria-label': label,
+      onclick: e => { e.stopPropagation(); DRILL_ROLE.set(pk + '/' + name, nextRole(v, role)); DRILL_FOCUS = key; scheduleRender(); },
+      onkeydown: e => { if (e.key === 'Enter' || e.key === ' ') e.stopPropagation(); } }, roleWord(role));
+    if (DRILL_FOCUS === key) requestAnimationFrame(() => { if (b.isConnected) { b.focus(); DRILL_FOCUS = null; } });
+    bar.append(b);
+  }
+  for (const [action, can, paths] of DRILL_ICONS) {
+    const on = action === 'drill_mode' && dr.mode === true, enabled = !can || dr[can] === true, key = pk + '/' + name + '/' + action;
+    const label = action === 'drill_mode' && sel ? T('Descendre dans le point sélectionné', 'Drill down on the selected point') : drillLabel(action, on);
+    const send = action === 'drill_mode' && sel ? 'drill_down' : action;
+    const b = h('button', { type: 'button', class: 'dhb', title: label, 'aria-label': label, 'aria-pressed': action === 'drill_mode' && !sel ? String(on) : null, disabled: enabled ? null : '',
+      onkeydown: e => { if (e.key === 'Enter' || e.key === ' ') e.stopPropagation(); } },
+    svg('svg', { viewBox: '0 0 16 16', 'aria-hidden': 'true', focusable: 'false' }, paths.map(d => svg('path', { d }))));
+    // drill_down without a point: the engine drills the visual's selected point
+    ixHit(b, () => { if (document.activeElement === b) DRILL_FOCUS = key; return Object.assign({ action: send, page: pk, visual: name }, role ? { role } : {}); }, null);
+    if (DRILL_FOCUS === key) requestAnimationFrame(() => { if (b.isConnected && !b.disabled) { b.focus(); DRILL_FOCUS = null; } });
+    bar.append(b);
+  }
+  return bar;
+}
+// The drill role chosen in a visual's header, by page/visual (view state only).
+const DRILL_ROLE = new Map();
+// The role a visual's header and menu drill (`null` with a single drill role) and its state: the
+// snapshot's `drill.roles` entry of the role chosen, else `drill` itself.
+function drillOn(v, pk) {
+  const d = obj(v.drill), roles = arr(d.roles).filter(isObj);
+  if (roles.length < 2) return { role: null, dr: d };
+  const want = DRILL_ROLE.get(pk + '/' + str(v.name)) || str(d.role);
+  const r = roles.find(x => str(x.role) === want) || roles[0];
+  return { role: str(r.role), dr: Object.assign({}, d, r) };
+}
+function nextRole(v, role) {
+  const roles = arr(obj(v.drill).roles).filter(isObj).map(x => str(x.role));
+  return roles[(roles.indexOf(role) + 1) % Math.max(roles.length, 1)] || role;
+}
+const roleWord = r => /^columns$/i.test(r) ? T('Colonnes', 'Columns') : /^rows$/i.test(r) ? T('Lignes', 'Rows') : T('Axe', 'Axis');
+// The one point selected in a visual (its interaction.selected), else null.
+function oneSelected(v) {
+  const pts = arr(obj(obj(v.interaction).selected).points);
+  return pts.length === 1 && Array.isArray(pts[0]) ? pts[0] : null;
+}
+// The data point (and a matrix member's path) under an element: what its hit registered (ptAct,
+// matrixButton).
+function ixPointAt(target) {
+  for (let el = target; el && el !== document; el = el.parentNode) {
+    const act = HIT.get(el);
+    if (act && (act.ixPoint || act.ixPath)) return { pt: act.ixPoint || null, path: act.ixPath || null };
+    if (el.dataset && el.dataset.ixv != null) return null;
+  }
+  return null;
+}
+// The data point's right-click menu (crates/ui/src/drill.rs `menu`): Drill down, Drill up, Show
+// next level, Expand to next level, a matrix's Expand and Collapse, Drill through to each page the
+// point reaches (another report's page names its file), Show as a table and See records. A
+// keyboard opens it on a focused visual with Shift+F10 or the context-menu key, for the visual's
+// selected point. Items are menuitems (arrows, Home, End, Escape); every one sends a
+// view.interact action, the rules are the engine's.
+function ctxMenu(x, y, pk, v, point, path, back) {
+  ctxClose(true);
+  ixClose();
+  const name = str(v.name), { role, dr } = drillOn(v, pk), drill = isObj(v.drill);
+  const base = { page: pk, visual: name }, withRole = a => Object.assign(a, base, role ? { role } : {});
+  const items = [];
+  const item = (label, ok, run, why) => items.push(h('button', { type: 'button', role: 'menuitem', tabindex: '-1',
+    'aria-disabled': ok ? null : 'true', title: ok ? null : why || null,
+    onclick: e => { e.stopPropagation(); if (!ok) return; ctxClose(true); run(); } }, label));
+  const sep = () => { if (items.length) items.push(h('div', { role: 'separator' })); };
+  const group = t => items.push(h('div', { class: 'grp', 'aria-hidden': 'true' }, t));
+  const pick = T('Cliquez d’abord un point', 'Select a point first');
+  if (drill) {
+    item(T('Descendre', 'Drill down'), !!point && dr.can_down === true, () => ixSend(withRole({ action: 'drill_down', point })), point ? null : pick);
+    item(T('Remonter', 'Drill up'), dr.can_up === true, () => ixSend(withRole({ action: 'drill_up' })));
+    item(T('Afficher le niveau suivant', 'Show next level'), dr.can_down === true, () => ixSend(withRole({ action: 'drill_next' })));
+    item(T('Développer au niveau suivant', 'Expand to next level'), dr.can_down === true, () => ixSend(withRole({ action: 'drill_expand' })));
+  }
+  if (drill && obj(v.drill).matrix === true) {
+    // Selection needs a member (a row header's +/-); Entire level is that member's level
+    const level = path ? Math.max(arr(path).length - 1, 0) : 0;
+    for (const [action, t] of [['matrix_expand', T('Développer', 'Expand')], ['matrix_collapse', T('Réduire', 'Collapse')]]) {
+      sep(); group(t);
+      item(t + ' › ' + T('Sélection', 'Selection'), !!path, () => ixSend(Object.assign({ action, path }, base)),
+        T('Faites un clic droit sur le bouton +/- d’un membre', 'Right-click a member’s +/- button'));
+      item(t + ' › ' + T('Niveau entier', 'Entire level'), true, () => ixSend(Object.assign({ action, level }, base)));
+      item(t + ' › ' + T('Tout', 'All'), true, () => ixSend(Object.assign({ action, all: true }, base)));
+    }
+  }
+  // drillthrough: the pages one of whose fields the point holds
+  const cs = arr(point).map(e => obj(e).c);
+  const targets = arr(obj(v.interaction).drillthrough).filter(isObj).filter(t => arr(t.columns).some(c => cs.includes(c))).slice(0, 50);
+  if (point && targets.length) {
+    sep(); group(T('Extraire', 'Drill through'));
+    for (const t of targets) {
+      const other = typeof t.report === 'string' && t.report !== '';
+      const label = clip(str(t.label) || str(t.page), 60) + (other ? ' (' + clip(str(t.report_label), 60) + ')' : '');
+      item(T('Extraire vers ', 'Drill through to ') + label, t.cross_report !== true || other,
+        () => drillThrough(Object.assign({ action: 'drillthrough', point, target: t.page }, base, other ? { report: t.report } : {}), label),
+        T('Cette page est une cible d’extraction entre rapports : d’autres rapports y mènent.', 'This page is a cross-report drillthrough target: other reports drill through to it.'));
+    }
+  }
+  sep();
+  item(T('Afficher sous forme de tableau', 'Show as a table'), true, () => ixSend(Object.assign({ action: 'show_table' }, base)));
+  item(T('Voir les enregistrements', 'See records'), !!point, () => seeRecords(Object.assign({ action: 'records', point }, base), v), pick);
+  const menu = h('div', { id: 'ixmenu', role: 'menu', 'aria-label': T('Point de données', 'Data point') + ' · ' + clip(str(v.title) || typeLabel(v), 80),
+    onkeydown: e => ctxKeys(e) }, items);
+  CTX.back = back || null;
+  document.body.append(menu);
+  const w = menu.offsetWidth, hh = menu.offsetHeight;
+  menu.style.left = Math.max(4, Math.min(x, window.innerWidth - w - 4)) + 'px';
+  menu.style.top = Math.max(4, Math.min(y, window.innerHeight - hh - 4)) + 'px';
+  const first = menu.querySelector('[role="menuitem"]:not([aria-disabled="true"])') || menu.querySelector('[role="menuitem"]');
+  if (first) first.focus();
+}
+const CTX = { back: null };
+// Closes the menu; `keep`: the focus stays where it is (an item ran, or a click elsewhere), else
+// it goes back to the visual the menu was opened on.
+function ctxClose(keep) {
+  const el = document.getElementById('ixmenu');
+  if (!el) return;
+  el.remove();
+  const back = CTX.back;
+  CTX.back = null;
+  if (!keep && back && back.isConnected) back.focus();
+}
+function ctxKeys(e) {
+  const list = [...document.querySelectorAll('#ixmenu [role="menuitem"]')];
+  const at = list.indexOf(document.activeElement);
+  const go = i => { e.preventDefault(); e.stopPropagation(); const el = list[(i + list.length) % list.length]; if (el) el.focus(); };
+  if (e.key === 'ArrowDown') go(at + 1);
+  else if (e.key === 'ArrowUp') go(at - 1);
+  else if (e.key === 'Home') go(0);
+  else if (e.key === 'End') go(list.length - 1);
+  else if (e.key === 'Escape' || e.key === 'Tab') { e.preventDefault(); e.stopPropagation(); ctxClose(); }
+  else if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); if (document.activeElement) document.activeElement.click(); }
+}
+document.addEventListener('contextmenu', e => {
+  if (!ixOn()) return;
+  let box = null;
+  for (let el = e.target; el && el !== document; el = el.parentNode) if (el.dataset && el.dataset.ixv != null) { box = el; break; }
+  if (!box) return;
+  const v = snapVisual(box.dataset.ixp, box.dataset.ixv);
+  if (!isObj(v) || !arr(v.fields).length) return;
+  e.preventDefault();
+  // a menu the keyboard just opened (some browsers also send contextmenu for Shift+F10) stays
+  const kbd = e.button !== 2;
+  if (kbd && document.getElementById('ixmenu')) return;
+  const at = kbd ? null : ixPointAt(e.target);
+  // from the keyboard: the visual's selected point, as the keydown path
+  const point = at && at.pt ? at.pt.point : kbd ? oneSelected(v) : null;
+  ctxMenu(e.clientX, e.clientY, box.dataset.ixp, v, point, at ? at.path : null, box);
+});
+document.addEventListener('keydown', e => {
+  if (!(e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) || !ixOn()) return;
+  const box = document.activeElement && document.activeElement.closest ? document.activeElement.closest('.vis[data-ixv]') : null;
+  if (!box) return;
+  const v = snapVisual(box.dataset.ixp, box.dataset.ixv);
+  if (!isObj(v) || !arr(v.fields).length) return;
+  e.preventDefault();
+  const r = box.getBoundingClientRect();
+  ctxMenu(r.left + 8, r.top + 24, box.dataset.ixp, v, oneSelected(v), null, box);
+});
+document.addEventListener('click', e => { const m = document.getElementById('ixmenu'); if (m && !m.contains(e.target)) ctxClose(true); }, true);
+// A drillthrough: to another report's page the answer is a handoff (`cross_report`). The viewer of
+// `bicraft-cli view` follows it (it opens that report and applies the handoff: `followed`); a
+// viewer that cannot says so, naming the report to open.
+function drillThrough(action, label) {
+  ixSend(action, res => {
+    const hand = obj(res.cross_report), f = obj(res.followed);
+    if (isObj(res.followed)) {
+      const dropped = arr(f.dropped_filters).length;
+      ixMsg('✓ ' + T('Ouvert : ', 'Opened: ') + label + (dropped ? ' · ' + T('filtres absents du modèle ignorés : ', 'filters the model lacks dropped: ') + dropped : ''));
+    } else if (isObj(res.cross_report)) {
+      ixMsg(T('Ce lecteur montre un seul rapport : ouvrez ', 'This viewer shows one report: open ') + clip(str(hand.report), 200)
+        + T(' dans BIcraft pour extraire vers ', ' in BIcraft to drill through to ') + clip(str(hand.label), 80) + '.'
+        + (res.follow_error ? ' (' + clip(str(res.follow_error), 200) + ')' : ''));
+    }
+  });
+}
+// See records: the rows behind the point (view.interact records), in a dialog.
+function seeRecords(action, v) {
+  ixSend(action, res => {
+    const r = obj(res.records), cols = arr(r.columns).map(c => str(obj(c).name)), rows = arr(r.rows).slice(0, 500);
+    const total = num(r.row_count, rows.length);
+    recClose();
+    const close = h('button', { type: 'button', onclick: () => recClose() }, T('Fermer', 'Close'));
+    const title = T('Enregistrements', 'Records') + ' · ' + clip(str(v.title) || typeLabel(v), 80);
+    const dlg = h('div', { id: 'ixrec', role: 'dialog', 'aria-modal': 'true', 'aria-label': title,
+      onkeydown: e => { if (e.key === 'Escape') { e.stopPropagation(); recClose(); } else if (e.key === 'Tab') { e.preventDefault(); close.focus(); } } },
+    h('div', { class: 'hd' }, h('span', null, title), close),
+    h('div', { class: 'bd' }, h('table', null,
+      h('thead', null, h('tr', null, cols.map(c => h('th', { scope: 'col' }, clip(c, 80))))),
+      h('tbody', null, rows.map(row => h('tr', null, arr(row).map(x => h('td', null, clip(x == null ? '' : String(x), 120)))))))),
+    h('div', { class: 'ft', role: 'status' }, total + ' ' + T('ligne(s)', 'row(s)')
+      + (r.truncated === true || rows.length < total ? ' · ' + T('liste tronquée', 'list cut') : '')
+      + (arr(r.not_applied).length ? ' · ' + T('filtres non appliqués : ', 'filters not applied: ') + arr(r.not_applied).length : '')));
+    REC.back = document.activeElement;
+    document.body.append(dlg);
+    close.focus();
+  });
+}
+const REC = { back: null };
+function recClose() {
+  const el = document.getElementById('ixrec');
+  if (!el) return;
+  el.remove();
+  if (REC.back && REC.back.isConnected) REC.back.focus();
+  REC.back = null;
+}
+// Report-page tooltips: while the pointer rests on a point of a visual with a tooltip page
+// (interaction.tooltip_page), the engine evaluates that page under the point (view.interact
+// tooltip) and the server draws it (api/drawn/<page>); the image shows under the pointer instead
+// of the default tooltip. Each point's drawing is kept until the reader's state or the file
+// changes (an action other than a tooltip bumps interaction.seq). A server without the drawing
+// route (a served workspace) keeps the default tooltip.
+const TIP_DWELL = 250, TIP_MAX_W = 480;
+const TT = { cache: new Map(), seq: null, rev: null, key: '', timer: 0, asked: null, off: false, x: 0, y: 0 };
+// Drops the kept drawings when the file or the reader's state changed since the last tooltip.
+function tipValid() {
+  const seq = num(obj(obj(S.snap).interaction).seq, -1), rev = num(obj(S.snap).revision, -1);
+  if (TT.rev !== rev || (TT.seq != null && seq > TT.seq)) { TT.cache.clear(); TT.rev = rev; TT.seq = null; }
+}
+function tipShow(d) {
+  let el = document.getElementById('ixtpage');
+  if (!el) { el = h('div', { id: 'ixtpage', role: 'tooltip' }); document.body.append(el); }
+  const scale = Math.min(1, TIP_MAX_W / Math.max(d.w, 1)), w = Math.round(d.w * scale), hh = Math.round(d.h * scale);
+  const text = T('Info-bulle de page : ', 'Report page tooltip: ') + d.label;
+  const img = el.firstChild;
+  if (!img || img.getAttribute('src') !== d.src) fill(el, h('img', { src: d.src, width: String(w), height: String(hh), alt: text }));
+  el.setAttribute('aria-label', text);
+  el.style.display = 'block';
+  el.style.left = Math.max(4, Math.min(TT.x + 14, window.innerWidth - w - 6)) + 'px';
+  el.style.top = Math.max(4, Math.min(TT.y + 14, window.innerHeight - hh - 6)) + 'px';
+  const def = document.getElementById('ixtip');
+  if (def) def.style.display = 'none';
+}
+function tipHide() {
+  const el = document.getElementById('ixtpage');
+  if (el) el.style.display = 'none';
+}
+function tipAsk(pk, name, point, key, tipPage) {
+  const pages = arr(obj(obj(S.snap).report).pages), index = pages.findIndex(p => str(obj(p).name) === tipPage);
+  if (index < 0) return;
+  const label = str(obj(pages[index]).display_name) || tipPage;
+  TT.asked = { page: pk };
+  ixSend({ action: 'tooltip', page: pk, visual: name, point }, res => {
+    TT.seq = num(obj(res.state).seq, null);
+    // the viewer published the snapshot under the point before answering: draw its tooltip page
+    fetch('api/drawn/' + index + VQ, { cache: 'no-store', credentials: 'same-origin' })
+      .then(r => r.json().catch(() => null).then(b => ({ ok: r.status === 200, b: obj(b) })))
+      .then(({ ok, b }) => {
+        if (!ok || !IMG_ID.test(str(b.asset))) { if (!ok) TT.off = true; return; }
+        const d = { src: 'api/asset/' + str(b.asset) + VQ, w: num(b.width, 320), h: num(b.height, 240), label };
+        TT.cache.set(key, d);
+        if (TT.key === key) tipShow(d);
+      })
+      .catch(() => { TT.off = true; });
+  });
+}
+document.addEventListener('mousemove', e => {
+  if (!ixOn() || TT.off) { tipHide(); return; }
+  TT.x = e.clientX; TT.y = e.clientY;
+  const at = ixPointAt(e.target), pt = at && at.pt;
+  const v = pt ? snapVisual(pt.page, pt.visual) : null, tipPage = v ? str(obj(v.interaction).tooltip_page) : '';
+  if (!pt || !tipPage) {
+    clearTimeout(TT.timer); TT.key = ''; tipHide();
+    // the pointer left the point: the engine's tooltip state goes too
+    if (TT.asked) { const p = TT.asked.page; TT.asked = null; ixSend({ action: 'tooltip', page: p, visual: '', point: null }, res => { TT.seq = num(obj(res.state).seq, null); }); }
+    return;
+  }
+  tipValid();
+  const key = pt.page + '/' + pt.visual + '/' + JSON.stringify(pt.point);
+  const kept = TT.cache.get(key);
+  if (kept) { TT.key = key; tipShow(kept); return; }
+  if (TT.key === key) return;
+  TT.key = key; tipHide(); clearTimeout(TT.timer);
+  TT.timer = setTimeout(() => { if (TT.key === key) tipAsk(pt.page, pt.visual, pt.point, key, tipPage); }, TIP_DWELL);
+});
 function renderedBox(v, rank, pw, ph, pk, ctx) {
   const kind = isGroup(v) ? null : renderKind(v);
   const name = str(v.name), key = pk + '/' + name, sig0 = S.sigs.get('v:' + key);
@@ -4959,6 +5468,10 @@ function renderedBox(v, rank, pw, ph, pk, ctx) {
   const drawn = !isGroup(v) && !kind && ownDrawn(v);
   const box = visualShell(v, rank, pw, ph, pk, cls('r', !isGroup(v) && !kind && !drawn && 'wf'));
   if (isGroup(v)) return box;
+  if (ixOn() && isObj(v.drill)) box.append(drillHead(v, pk));
+  // One header row when the visual has both: drill icons first, then More options (Tab follows it).
+  const dhb = box.querySelector(':scope > .dh'), more = box.querySelector(':scope > .vmore');
+  if (dhb && more) box.append(h('div', { class: 'vh' }, dhb, more));
   if (drawn) { box.append(ownDrawing(v, pk)); return box; }
   if (!kind) { add(box, wireKids(v)); return box; }
   const issues = arr(v.issues);

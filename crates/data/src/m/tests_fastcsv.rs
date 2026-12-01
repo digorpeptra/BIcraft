@@ -215,7 +215,64 @@ fn compare(case: &Case, may_fall_back: bool) -> bool {
         (Err(f), Err(s)) => assert_eq!(f, s, "{}", case.expr),
         _ => panic!("fast {fast:?}\nslow {slow:?}\n{}", case.expr),
     }
+    compare_chunked(case, &main, &fast);
     true
+}
+
+/// The same load handed to a sink region by region: the chunks, end to end, are the fast
+/// path's table (or the load fails the same way). The sink may see rows before the fast path
+/// gives up (a region that is not ASCII under a code page); then nothing else is compared.
+fn compare_chunked(case: &Case, main: &ast::Expr, fast: &Result<TableData, Error>) {
+    let mut chunks: Vec<TableData> = Vec::new();
+    let mut sink = |t: TableData| -> Result<(), Error> {
+        chunks.push(t);
+        Ok(())
+    };
+    let mut interp = eval::Interp::new(&case.opts, Vec::new());
+    let streamed = fastcsv::try_load_into(main, &mut interp, &case.opts, Some(&mut sink));
+    drop(interp);
+    let (columns, rows) = match (fast, streamed) {
+        (_, None) => {
+            assert!(
+                !chunks.is_empty(),
+                "the sink made the fast path give up\n{}",
+                case.expr
+            );
+            return;
+        }
+        (Err(f), Some(Err(s))) => {
+            assert_eq!(f, &s, "{}", case.expr);
+            return;
+        }
+        (Ok(_), Some(Ok(t))) => t,
+        (f, Some(s)) => panic!("whole {f:?}\nchunked {s:?}\n{}", case.expr),
+    };
+    let Ok(f) = fast else { return };
+    assert_eq!(rows, f.row_count(), "{}", case.expr);
+    assert_eq!(columns.row_count(), 0, "{}", case.expr);
+    for i in 0..f.columns().len() {
+        assert_eq!(columns.date_kind(i), f.date_kind(i), "{}", case.expr);
+    }
+    for (ci, col) in f.columns().iter().enumerate() {
+        assert_eq!(
+            columns.columns().get(ci).map(|c| (&c.name, c.data_type)),
+            Some((&col.name, col.data_type))
+        );
+        let joined: Vec<&CellValue> = chunks
+            .iter()
+            .flat_map(|t| t.columns().get(ci).map(|c| c.values.iter()).into_iter().flatten())
+            .collect();
+        assert_eq!(joined.len(), col.values.len(), "{}", case.expr);
+        for (x, y) in joined.iter().zip(&col.values) {
+            let nan = matches!((x, y), (CellValue::Real(p), CellValue::Real(q)) if p.is_nan() && q.is_nan());
+            assert!(
+                nan || *x == y,
+                "column {}: {x:?} != {y:?}\n{}",
+                col.name,
+                case.expr
+            );
+        }
+    }
 }
 
 fn options(dir: &TempDir, culture: &str) -> SourceOptions {
@@ -581,5 +638,42 @@ fn other_shapes_fall_back() {
             },
             true,
         );
+    }
+}
+
+#[test]
+fn chunked_loads_stream_csv_files_and_evaluate_other_queries_whole() {
+    let dir = TempDir::new("fastcsv-chunked");
+    let mut text = String::from("K,V\n");
+    for k in 0..2000 {
+        text.push_str(&format!("{k},v{}\n", k % 7));
+    }
+    let path = dir.join("t.csv");
+    std::fs::write(&path, &text).unwrap();
+    let types: Vec<(String, &str)> = vec![("K".into(), "Int64.Type"), ("V".into(), "type text")];
+    let expr = query(&path.display().to_string(), "", true, &types, None);
+    let opts = options(&dir, "en-US");
+    let mut chunks = 0usize;
+    let mut seen = 0usize;
+    let mut sink = |t: TableData| -> Result<(), Error> {
+        chunks += 1;
+        seen += t.row_count();
+        Ok(())
+    };
+    match load_m_chunked(&expr, &opts, &mut sink).unwrap() {
+        Chunked::Streamed { columns, rows } => {
+            assert_eq!((rows, columns.row_count(), columns.columns().len()), (2000, 0, 2));
+        }
+        Chunked::Whole(_) => panic!("not streamed"),
+    }
+    assert!(chunks > 1 && seen == 2000, "{chunks} chunks, {seen} rows");
+    // An error from the sink stops the load.
+    let mut refuse = |_: TableData| -> Result<(), Error> { Err(Error::LimitExceeded("no room".into())) };
+    assert!(load_m_chunked(&expr, &opts, &mut refuse).is_err());
+    // Another query: evaluated whole, the sink untouched.
+    let mut untouched = |_: TableData| -> Result<(), Error> { panic!("no chunk expected") };
+    match load_m_chunked("#table({\"a\"}, {{1}, {2}})", &opts, &mut untouched).unwrap() {
+        Chunked::Whole(t) => assert_eq!(t.row_count(), 2),
+        Chunked::Streamed { .. } => panic!("streamed"),
     }
 }

@@ -615,3 +615,231 @@ fn hover_icons_draw_the_same_frames_on_desktop_and_in_the_browser() {
     assert!(fa.0 == fb.0, "the meshes differ");
     assert!(fa.2 == fb.2, "the pages differ");
 }
+
+/// Two projects of the drill session in a folder of their own: Source allows cross-report
+/// drillthrough; in Target, Detail is a cross-report drillthrough page.
+fn cross_projects() -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("bicraft-ui-cross-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+    let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+    let mut source = drill_session();
+    run(
+        &mut source,
+        "report.settings",
+        json!({"cross_report_drillthrough": true}),
+    );
+    run(
+        &mut source,
+        "file.save_as",
+        json!({"path": dir.join("Source.pbip")}),
+    );
+    let mut target = drill_session();
+    run(
+        &mut target,
+        "page.set_type",
+        json!({"page": "Detail", "type": "drillthrough", "cross_report": true}),
+    );
+    run(
+        &mut target,
+        "file.save_as",
+        json!({"path": dir.join("Target.pbip")}),
+    );
+    dir
+}
+
+#[test]
+fn right_click_drill_through_to_another_report_opens_it_filtered() {
+    let dir = cross_projects();
+    let shell = super::backstage_tests::engine_shell_for(Caps::DESKTOP, |o| {
+        let mut s = Session::new();
+        if let crate::source::Origin::Local { path, .. } = o {
+            s.execute("file.open", &json!({"path": path}))
+                .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        }
+        s
+    });
+    let mut app = App::new("en-US", shell).with_sync_render();
+    app.prefs.panes.data = false;
+    app.prefs.panes.build = false;
+    app.prefs.panes.filters = false;
+    app.open_path(&dir.join("Source.pbip"));
+    let mut h = harness(app, (1400.0, 900.0));
+    for _ in 0..40 {
+        h.step();
+        if h.state().shown.is_some() {
+            break;
+        }
+    }
+    h.step();
+    let p = hit(&h, "chart", |a| {
+        a["action"] == "select" && a["point"][0]["v"] == "Wheels"
+    });
+    press(&mut h, p, PointerButton::Secondary);
+    let dt = h
+        .query_by(|n| n.label().is_some_and(|l| l.starts_with("Drill through")))
+        .unwrap_or_else(|| panic!("no Drill through entry"))
+        .rect();
+    h.hover_at(dt.center());
+    for _ in 0..4 {
+        h.step();
+    }
+    // the other report's page, named with its file
+    let r = h.get_by_label("Detail (Target.pbip)").rect();
+    click(&mut h, r.center());
+    for _ in 0..40 {
+        h.step();
+        if snap(&h)["source"]["path"]
+            .as_str()
+            .is_some_and(|p| p.ends_with("Target.pbip"))
+            && snap(&h)["interaction"]["can_go_back"] == true
+        {
+            break;
+        }
+    }
+    let s = snap(&h);
+    assert!(
+        s["source"]["path"]
+            .as_str()
+            .is_some_and(|p| p.ends_with("Target.pbip")),
+        "{}",
+        s["source"]
+    );
+    assert_eq!(s["report"]["active_page"], s["report"]["pages"][1]["name"]);
+    // Wheels only (150 + 1000), not every category
+    assert_eq!(
+        visual(&h, "detail_card")["data"]["rows"][0][0].as_f64(),
+        Some(1150.0)
+    );
+    assert_eq!(h.state().doc_tabs().0.len(), 2, "the target in a tab of its own");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_header_drill_down_on_a_selected_point_drills_it_only() {
+    // G51: with drill mode off, a selected point turns the drill-mode icon into "Drill down on
+    // the selected point" (Desktop drills that point only, not every point)
+    let mut h = app(Caps::DESKTOP);
+    hover_visual(&mut h, "chart");
+    assert!(h.query_by_label("Drill down on the selected point").is_none());
+    let p = hit(&h, "chart", |a| {
+        a["action"] == "select" && a["point"][0]["v"] == "Toys"
+    });
+    click(&mut h, p);
+    hover_visual(&mut h, "chart");
+    click_label(&mut h, "Drill down on the selected point");
+    assert_eq!(
+        h.state().last_action.as_ref().map(|a| a["action"].clone()),
+        Some(json!("drill_down"))
+    );
+    let d = visual(&h, "chart")["drill"].clone();
+    assert_eq!(d["path"], json!([{"level": 0, "value": "Toys"}]), "{d}");
+    let shown = visual(&h, "chart")["data"]["rows"].as_array().map_or(0, Vec::len);
+    assert!(
+        shown > 0 && shown < 4,
+        "Toys' products only, not every product: {shown}"
+    );
+    // the drill mode stays off
+    assert_eq!(visual(&h, "chart")["drill"]["mode"], false);
+}
+
+/// The drill session with a matrix `grid`: Products on Rows, a Dates(Year, Quarter) hierarchy
+/// of a table of its own on Columns.
+fn two_axes_session() -> Session {
+    let mut s = drill_session();
+    let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+    let dates = r#"#table({"Year", "Quarter"}, {{2025, "Q1"}, {2025, "Q2"}, {2026, "Q1"}})"#;
+    for (id, p) in [
+        (
+            "table.add",
+            json!({"name": "Dates", "partition": {"source_type": "m", "expression": dates}}),
+        ),
+        (
+            "column.add",
+            json!({"table": "Dates", "name": "Year", "data_type": "int64"}),
+        ),
+        (
+            "column.add",
+            json!({"table": "Dates", "name": "Quarter", "data_type": "string"}),
+        ),
+        (
+            "hierarchy.add",
+            json!({"table": "Dates", "name": "Calendar", "levels": ["Year", "Quarter"]}),
+        ),
+    ] {
+        run(&mut s, id, p);
+    }
+    let r = run(
+        &mut s,
+        "visual.add",
+        json!({"page": "Main", "visual_type": "pivotTable", "x": 620, "y": 360, "width": 400, "height": 300, "fields": []}),
+    );
+    let made = r["visual"].as_str().unwrap_or_default().to_string();
+    if let Some(v) = s
+        .report
+        .as_mut()
+        .and_then(|r| r.pages.first_mut())
+        .and_then(|p| p.visuals.iter_mut().find(|v| v.name == made))
+    {
+        v.name = "grid".into();
+    }
+    for (role, table, hierarchy) in [("Rows", "Sales", "Products"), ("Columns", "Dates", "Calendar")] {
+        run(
+            &mut s,
+            "visual.bind_hierarchy",
+            json!({"page": "Main", "visual": "grid", "role": role, "table": table, "hierarchy": hierarchy}),
+        );
+    }
+    run(
+        &mut s,
+        "visual.bind",
+        json!({"page": "Main", "visual": "grid", "role": "Values", "field": "[Total]"}),
+    );
+    s.dirty = false;
+    s.report_dirty = false;
+    s
+}
+
+#[test]
+fn a_matrix_drills_its_columns_from_its_header() {
+    // G51: a matrix with hierarchies on Rows and Columns has a "Drill on" button in its header
+    // (Desktop's choice); on Columns the icons drill the columns and leave the rows
+    let mut app = App::new("en-US", engine_shell(Caps::DESKTOP, two_axes_session)).with_sync_render();
+    app.prefs.panes.data = false;
+    app.prefs.panes.build = false;
+    app.prefs.panes.filters = false;
+    app.open_path(Path::new("drill.pbip"));
+    let mut h = harness(app, (1400.0, 900.0));
+    for _ in 0..40 {
+        h.step();
+        if h.state().shown.is_some() {
+            break;
+        }
+    }
+    let role = |h: &Harness<'_, App>, r: &str| -> Value {
+        visual(h, "grid")["drill"]["roles"]
+            .as_array()
+            .and_then(|a| a.iter().find(|x| x["role"] == r).cloned())
+            .unwrap_or(Value::Null)
+    };
+    hover_visual(&mut h, "grid");
+    assert!(h.query_by_label("Drill on: Rows").is_some(), "no Drill on button");
+    // a chart with one drill role has none
+    hover_visual(&mut h, "chart");
+    assert!(
+        h.query_by(|n| n.label().is_some_and(|l| l.starts_with("Drill on")))
+            .is_none()
+    );
+
+    hover_visual(&mut h, "grid");
+    click_label(&mut h, "Drill on: Rows");
+    hover_visual(&mut h, "grid");
+    assert!(h.query_by_label("Drill on: Columns").is_some());
+    click_label(&mut h, "Go to the next level");
+    assert_eq!(
+        h.state().last_action.as_ref().map(|a| a["role"].clone()),
+        Some(json!("Columns"))
+    );
+    assert_eq!(role(&h, "Columns")["can_up"], true);
+    assert_eq!(role(&h, "Rows")["can_up"], false, "the rows are not drilled");
+}

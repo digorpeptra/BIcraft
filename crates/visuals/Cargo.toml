@@ -1,9 +1,15 @@
 [package]
 name = "bicraft-visuals"
-description = "L1: catalog of Power BI visual types and their formatting objects/properties (types, enums, ranges, defaults)"
+description = "Catalog of Power BI visual types and their formatting objects and properties (types, enums, ranges, defaults); part of BIcraft"
 version.workspace = true
 edition.workspace = true
 license = "(MIT OR Apache-2.0) AND MIT"
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
+keywords = ["power-bi", "visuals", "report"]
+categories = ["data-structures"]
 
 [dependencies]
 bicraft-versions.workspace = true

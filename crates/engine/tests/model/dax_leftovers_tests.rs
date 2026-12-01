@@ -163,22 +163,27 @@ fn addmissingitems_keeps_and_completes_the_subtotal_rows() {
         column(&mut s, &q, "[T]"),
         vec![json!(80.0), Value::Null, json!(53.0), json!(133.0)]
     );
-    // the same with the group given as ROLLUPGROUP, and show-all columns left out
-    let q = format!(
-        "EVALUATE ADDMISSINGITEMS({sc}, ROLLUPISSUBTOTAL(ROLLUPGROUP(Region[Region]), [IsTotal])) \
-         ORDER BY [IsTotal], Region[Region]"
-    );
-    assert_eq!(column(&mut s, &q, "[T]").len(), 4);
-    // nothing with data: every detail row and the total row come back, blank
+    // the same with the group given as ROLLUPGROUP; with the show-all columns left out nothing
+    // is added (the engine)
+    let rg = |show: &str| {
+        format!(
+            "EVALUATE ADDMISSINGITEMS({show}{sc}, ROLLUPISSUBTOTAL(ROLLUPGROUP(Region[Region]), [IsTotal])) \
+             ORDER BY [IsTotal], Region[Region]"
+        )
+    };
+    assert_eq!(column(&mut s, &rg("Region[Region], "), "[T]").len(), 4);
+    assert_eq!(column(&mut s, &rg(""), "[T]").len(), 3);
+    // nothing with data: every detail row comes back, blank; the missing total row is not added
+    // (the engine)
     let q = format!(
         "EVALUATE ADDMISSINGITEMS(Region[Region], FILTER({sc}, [T] > 1000), \
          ROLLUPISSUBTOTAL(Region[Region], [IsTotal])) ORDER BY [IsTotal], Region[Region]"
     );
     assert_eq!(
         column(&mut s, &q, "[IsTotal]"),
-        vec![json!(false), json!(false), json!(false), json!(true)]
+        vec![json!(false), json!(false), json!(false)]
     );
-    assert_eq!(column(&mut s, &q, "[T]"), vec![Value::Null; 4]);
+    assert_eq!(column(&mut s, &q, "[T]"), vec![Value::Null; 3]);
     // a filter table limits the items of every level
     let q = "EVALUATE ADDMISSINGITEMS(Region[Region], \
              SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Region[Region], \"IsTotal\"), \
@@ -207,16 +212,6 @@ fn addmissingitems_subtotal_errors() {
         &format!("EVALUATE ADDMISSINGITEMS(Region[Region], {sc}, ROLLUPISSUBTOTAL(Region[Region]))"),
     );
     assert!(e.contains("ROLLUPISSUBTOTAL"), "{e}");
-    // two filters for one level (the grand total's here)
-    let e = error(
-        &mut s,
-        &format!(
-            "EVALUATE ADDMISSINGITEMS(Region[Region], {sc}, \
-             ROLLUPISSUBTOTAL(TREATAS({{\"East\"}}, Region[Region]), \
-             TREATAS({{\"West\"}}, Region[Region]), Region[Region], [IsTotal]))"
-        ),
-    );
-    assert!(e.contains("filter"), "{e}");
 }
 
 // --- TOPNSKIP ties ---------------------------------------------------------------------------------
@@ -224,32 +219,34 @@ fn addmissingitems_subtotal_errors() {
 #[test]
 fn topnskip_ties_rank_the_rows() {
     let mut s = window_session();
-    // descending amounts: 30 (3), 25 (6), 20 (2), 20 (7), 15 (5), 10 (1), 8 (8), 5 (4), blank (9);
-    // SKIP ranks 1, 2, 3, 3, 5, 6, 7, 8, 9; DENSE ranks 1, 2, 3, 3, 4, 5, 6, 7, 8
+    // descending amounts: 30 (3), 25 (6), 20 (7), 20 (2), 15 (5), 10 (1), 8 (8), 5 (4), blank
+    // (9): the engine takes rows that tie on a descending key last row first, and with column
+    // keys exactly n rows (SKIP, the default)
     assert_eq!(
         ids(&mut s, "TOPNSKIP(3, 0, Sales, Sales[Amount], DESC, SKIP)"),
-        vec![2, 3, 6, 7]
+        vec![3, 6, 7]
     );
     assert_eq!(
         ids(&mut s, "TOPNSKIP(1, 2, Sales, Sales[Amount], DESC, SKIP)"),
-        vec![2, 7]
-    );
-    // rank 4 is skipped: nothing ranks in (3, 4]
-    assert!(ids(&mut s, "TOPNSKIP(1, 3, Sales, Sales[Amount], DESC, SKIP)").is_empty());
-    assert_eq!(
-        ids(&mut s, "TOPNSKIP(2, 3, Sales, Sales[Amount], DESC, DENSE)"),
-        vec![1, 5]
+        vec![7]
     );
     assert_eq!(
-        ids(&mut s, "TOPNSKIP(1, 2, Sales, Sales[Amount], DENSE)"),
-        vec![2, 7]
+        ids(&mut s, "TOPNSKIP(1, 3, Sales, Sales[Amount], DESC, SKIP)"),
+        vec![2]
     );
-    // ascending: the blank ranks first
+    // DENSE keeps the rows tying with the last one, so skipping rows then is an error
+    let e = error(
+        &mut s,
+        "EVALUATE TOPNSKIP(2, 3, Sales, Sales[Amount], DESC, DENSE)",
+    );
+    assert!(e.contains("TOPNSKIP"), "{e}");
+    // ascending: the blank first
     assert_eq!(
         ids(&mut s, "TOPNSKIP(2, 0, Sales, Sales[Amount], ASC, DENSE)"),
         vec![4, 9]
     );
-    // text ties without regard to case; zero rows is empty
+    // an order key that is not a column keeps ties too (text without regard to case); zero rows
+    // is empty
     assert_eq!(
         ids(
             &mut s,

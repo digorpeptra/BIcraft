@@ -10,7 +10,7 @@ use super::*;
 use crate::tempdir::TempDir;
 
 #[path = "../../../testsupport/fake_databricks.rs"]
-mod fake_databricks;
+pub(crate) mod fake_databricks;
 use fake_databricks::{FakeServer, FakeTable, Warehouse};
 
 const HOST: &str = "dbc-perso.cloud.databricks.com";
@@ -356,7 +356,7 @@ fn refresh_refusals_write_nothing() {
     assert!(!snapshot_file(&s).exists());
     // Unknown connector, unknown table, not a project.
     assert!(
-        s.execute("model.refresh", &json!({"allow_connectors": ["snowflake"]}))
+        s.execute("model.refresh", &json!({"allow_connectors": ["oracle"]}))
             .unwrap_err()
             .contains("unknown connector")
     );

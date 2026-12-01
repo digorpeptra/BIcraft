@@ -75,8 +75,6 @@ pub(crate) static FUNCS: &[Builtin] = &[
     b("Table.InsertRows", 3, 3, insert_rows),
     b("Table.Buffer", 1, 2, identity),
     b("Table.StopFolding", 1, 1, identity),
-    b("Table.AddKey", 3, 3, identity),
-    b("Table.ReplaceKeys", 2, 2, identity),
     b("Table.Max", 2, 3, table_max),
     b("Table.Min", 2, 3, table_min),
     b("Table.MatchesAnyRows", 2, 2, matches_any_rows),
@@ -136,7 +134,13 @@ pub(crate) fn make(interp: &mut Interp, columns: Vec<Column>, rows: Vec<Vec<Valu
             interp.limits.max_columns
         )));
     }
-    Ok(Value::table(Table { columns, rows }))
+    Ok(Value::table(Table {
+        columns,
+        rows,
+        keys: Vec::new(),
+        partition: None,
+        cube: None,
+    }))
 }
 
 pub(crate) fn row_fn(interp: &mut Interp, t: &Table, row: &[Value], f: &Value) -> Res<Value> {
@@ -145,6 +149,7 @@ pub(crate) fn row_fn(interp: &mut Interp, t: &Table, row: &[Value], f: &Value) -
         f,
         vec![Value::Record(Rc::new(Record {
             names,
+            view_error: false,
             values: row.to_vec(),
         }))],
     )
@@ -162,6 +167,7 @@ fn map_rows(
         interp.tick(1)?;
         let rec = Value::Record(Rc::new(Record {
             names: names.clone(),
+            view_error: false,
             values: row.clone(),
         }));
         let r = interp.call(f, vec![rec]);
@@ -272,6 +278,9 @@ pub(crate) fn sub_table(t: &Table, rows: &[usize]) -> Table {
     Table {
         columns: t.columns.clone(),
         rows: rows.iter().filter_map(|&i| t.rows.get(i).cloned()).collect(),
+        keys: t.keys.clone(),
+        partition: t.partition.clone(),
+        cube: None,
     }
 }
 
@@ -485,6 +494,7 @@ fn to_records(_: &mut Interp, a: &[Value]) -> Res<Value> {
             .map(|r| {
                 Value::Record(Rc::new(Record {
                     names: names.clone(),
+                    view_error: false,
                     values: r.clone(),
                 }))
             })
@@ -960,7 +970,9 @@ pub(crate) fn criteria(t: &Table, v: &Value) -> Res<Vec<(Key, bool)>> {
             Value::Text(n) => Ok((Key::Col(index_of(t, n)?), false)),
             Value::Function(_) => {
                 if Interp::arity(x) == 2 {
-                    return unsupported("a two-argument comparer function in `Table.Sort`");
+                    return unsupported(
+                        "a two-argument comparer function among several criteria or outside `Table.Sort`",
+                    );
                 }
                 Ok((Key::Fn(x.clone()), false))
             }
@@ -992,8 +1004,36 @@ pub(crate) fn criteria(t: &Table, v: &Value) -> Res<Vec<(Key, bool)>> {
 
 fn sort(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let t = tbl(arg(a, 0))?.clone();
+    if let Some((f, desc)) = row_comparer(arg(a, 1)) {
+        // The comparer is called with two rows as records.
+        let n = t.rows.len() as u64;
+        interp.tick(n.saturating_mul(64 - n.leading_zeros() as u64))?;
+        let recs: Vec<Value> = t.rows.iter().map(|r| row_record(&t, r)).collect();
+        let rec = |i: usize| recs.get(i).cloned().unwrap_or(Value::Null);
+        let order = super::list::merge_sort((0..t.rows.len()).collect(), |&x, &y| {
+            super::list::comparer_puts_second_first(interp, &f, rec(x), rec(y), desc)
+        })?;
+        return Ok(Value::table(sub_table(&t, &order)));
+    }
     let (order, _) = sorted_rows(interp, &t, arg(a, 1))?;
     Ok(Value::table(sub_table(&t, &order)))
+}
+
+/// The criterion of `Table.Sort` when it is a two-argument comparer, alone (`f`) or with an
+/// order (`{f, Order.Descending}`): the comparer and whether the order is descending.
+fn row_comparer(v: &Value) -> Option<(Value, bool)> {
+    let is_comparer = |f: &Value| matches!(f, Value::Function(_)) && Interp::arity(f) == 2;
+    match v {
+        f if is_comparer(f) => Some((f.clone(), false)),
+        Value::List(l)
+            if l.first().is_some_and(is_comparer)
+                && (l.len() == 1 || (l.len() == 2 && matches!(l.get(1), Some(Value::Number(_))))) =>
+        {
+            let desc = matches!(l.get(1), Some(Value::Number(n)) if n.f() == 1.0);
+            l.first().map(|f| (f.clone(), desc))
+        }
+        _ => None,
+    }
 }
 
 /// The rows of `t` in the order of the comparison criteria `v` (stable), and the comparison
@@ -1017,6 +1057,7 @@ pub(crate) fn sorted_rows(
                     f,
                     vec![Value::Record(Rc::new(Record {
                         names: names.clone(),
+                        view_error: false,
                         values: r.clone(),
                     }))],
                 )?,
@@ -1048,7 +1089,13 @@ pub(crate) fn sorted_rows(
 pub(crate) fn equation(t: &Table, v: &Value) -> Res<(Vec<usize>, bool)> {
     let all = || (0..t.columns.len()).collect::<Vec<_>>();
     let is_ci = |x: &Value| match x {
-        Value::Function(f) => matches!(&**f, Func::Native(Native::Comparer { ignore_case: true })),
+        Value::Function(f) => matches!(
+            &**f,
+            Func::Native(Native::Comparer {
+                ignore_case: true,
+                ..
+            })
+        ),
         _ => false,
     };
     Ok(match v {
@@ -1419,7 +1466,7 @@ fn group(interp: &mut Interp, a: &[Value]) -> Res<Value> {
         v => pairs(v)?,
     };
     let local = opt_number(arg(a, 3))? == Some(0.0);
-    let ignore_case = matches!(arg(a, 4), Value::Function(f) if matches!(&**f, Func::Native(Native::Comparer { ignore_case: true })));
+    let ignore_case = matches!(arg(a, 4), Value::Function(f) if matches!(&**f, Func::Native(Native::Comparer { ignore_case: true, .. })));
     let keys: Vec<Vec<&Value>> = t
         .rows
         .iter()
@@ -1447,12 +1494,35 @@ fn group(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     } else {
         group_rows(interp, &keys, ignore_case)?
     };
+    let key_values: Vec<Vec<Value>> = groups
+        .iter()
+        .map(|g| {
+            let first = g.first().and_then(|&f| t.rows.get(f));
+            key_cols
+                .iter()
+                .map(|&c| first.and_then(|r| r.get(c)).cloned().unwrap_or(Value::Null))
+                .collect()
+        })
+        .collect();
+    aggregate(interp, &t, &key_cols, &aggs, &groups, key_values)
+}
+
+/// `Table.Group`'s result once the groups are known: per group, its key values (`keys`, one
+/// per key column) and one value per aggregation `{name, function, type}` of its rows.
+pub(crate) fn aggregate(
+    interp: &mut Interp,
+    t: &Table,
+    key_cols: &[usize],
+    aggs: &[Vec<Value>],
+    groups: &[Vec<usize>],
+    keys: Vec<Vec<Value>>,
+) -> Res<Value> {
     let mut cols: Vec<Column> = key_cols
         .iter()
         .filter_map(|&c| t.columns.get(c).cloned())
         .collect();
     let mut fns = Vec::with_capacity(aggs.len());
-    for p in &aggs {
+    for p in aggs {
         let name = text(p.first().unwrap_or(&Value::Null))?;
         let f = func(p.get(1).unwrap_or(&Value::Null))?.clone();
         let ty = mtype(p.get(2).unwrap_or(&Value::Null))?;
@@ -1460,19 +1530,11 @@ fn group(interp: &mut Interp, a: &[Value]) -> Res<Value> {
         fns.push(f);
     }
     let mut rows = Vec::with_capacity(groups.len());
-    for g in &groups {
-        let Some(&first) = g.first() else { continue };
-        let mut row: Vec<Value> = key_cols
-            .iter()
-            .map(|&c| {
-                t.rows
-                    .get(first)
-                    .and_then(|r| r.get(c))
-                    .cloned()
-                    .unwrap_or(Value::Null)
-            })
-            .collect();
-        let sub = Value::table(sub_table(&t, g));
+    for (g, mut row) in groups.iter().zip(keys) {
+        if g.is_empty() {
+            continue;
+        }
+        let sub = Value::table(sub_table(t, g));
         for f in &fns {
             interp.tick(1)?;
             let r = interp.call(f, vec![sub.clone()]);
@@ -1483,17 +1545,46 @@ fn group(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     make(interp, cols, rows)
 }
 
-fn join_kind(v: &Value) -> Res<u8> {
+/// The `JoinKind` number: 0 inner, 1 left outer, 2 right outer, 3 full outer, 4 left anti,
+/// 5 right anti, 6 left semi, 7 right semi.
+pub(crate) fn join_kind(v: &Value) -> Res<u8> {
     let k = opt_number(v)?.unwrap_or(1.0);
-    match k as i64 {
-        0 => Ok(0),
-        1 => Ok(1),
-        4 => Ok(4),
-        2 => unsupported("`JoinKind.RightOuter`"),
-        3 => unsupported("`JoinKind.FullOuter`"),
-        5 => unsupported("`JoinKind.RightAnti`"),
-        _ => expr_err("Unknown join kind."),
+    match u8::try_from(k as i64).ok().filter(|k| *k <= 7) {
+        Some(k) => Ok(k),
+        None => expr_err("Unknown join kind."),
     }
+}
+
+/// The right rows that some left row matched (`matched`) or that none did, in order.
+fn right_rows(right: &Table, matches: &[Vec<usize>], matched: bool) -> Vec<usize> {
+    let mut hit = vec![false; right.rows.len()];
+    for &i in matches.iter().flatten() {
+        if let Some(h) = hit.get_mut(i) {
+            *h = true;
+        }
+    }
+    hit.iter()
+        .enumerate()
+        .filter(|(_, h)| **h == matched)
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// `rows` of `right` grouped by their key, in order of first appearance.
+fn right_groups(interp: &mut Interp, right: &Table, rk: &[usize], rows: &[usize]) -> Res<Vec<Vec<usize>>> {
+    let keys: Vec<Vec<&Value>> = rows
+        .iter()
+        .map(|&i| {
+            rk.iter()
+                .map(|&c| right.rows.get(i).and_then(|r| r.get(c)).unwrap_or(&Value::Null))
+                .collect()
+        })
+        .collect();
+    let groups = group_rows(interp, &keys, false)?;
+    Ok(groups
+        .into_iter()
+        .map(|g| g.into_iter().filter_map(|j| rows.get(j).copied()).collect())
+        .collect())
 }
 
 /// For each left row, the matching right rows (key equality as in M; null matches null).
@@ -1558,22 +1649,52 @@ pub(crate) fn nested_join(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let name = text(arg(a, 4))?;
     let kind = join_kind(arg(a, 5))?;
     let matches = match_rows(interp, &left, &lk, &right, &rk)?;
+    nested_join_matched(interp, &left, &right, &rk, name, kind, &matches)
+}
+
+/// `Table.NestedJoin`'s result once each left row's matching right rows are known (`kind` a
+/// [`join_kind`]; right rows left over are grouped by their `rk` key).
+pub(crate) fn nested_join_matched(
+    interp: &mut Interp,
+    left: &Table,
+    right: &Table,
+    rk: &[usize],
+    name: &str,
+    kind: u8,
+    matches: &[Vec<usize>],
+) -> Res<Value> {
     let mut cols = left.columns.clone();
     cols.push(col(name, right.ty()));
     let mut rows = Vec::new();
     for (r, hits) in left.rows.iter().zip(matches.iter()) {
         interp.tick(1)?;
         let keep = match kind {
-            0 => !hits.is_empty(),
+            0 | 2 | 6 => !hits.is_empty(),
             4 => hits.is_empty(),
-            _ => true,
+            1 | 3 => true,
+            _ => false,
         };
         if !keep {
             continue;
         }
         let mut row = r.clone();
-        row.push(Value::table(sub_table(&right, hits)));
+        row.push(Value::table(sub_table(right, hits)));
         rows.push(row);
+    }
+    // The right rows of the right kinds, one row per key: left columns null, the rows nested.
+    let extra = match kind {
+        2 | 3 | 5 => Some(false),
+        7 => Some(true),
+        _ => None,
+    };
+    if let Some(matched) = extra {
+        let picked = right_rows(right, matches, matched);
+        for g in right_groups(interp, right, rk, &picked)? {
+            let mut row = vec![Value::Null; left.columns.len()];
+            row.push(Value::table(sub_table(right, &g)));
+            rows.push(row);
+            interp.check_rows(rows.len())?;
+        }
     }
     make(interp, cols, rows)
 }
@@ -1588,32 +1709,79 @@ fn join(interp: &mut Interp, a: &[Value]) -> Res<Value> {
         Some(_) => join_kind(arg(a, 4))?,
     };
     let matches = match_rows(interp, &left, &lk, &right, &rk)?;
-    let mut cols = left.columns.clone();
-    if kind != 4 {
-        cols.extend(right.columns.iter().cloned());
-    }
-    let mut rows = Vec::new();
-    for (r, hits) in left.rows.iter().zip(matches.iter()) {
-        interp.tick(1)?;
-        match kind {
-            4 => {
-                if hits.is_empty() {
+    join_matched(interp, &left, &right, kind, &matches, None)
+}
+
+/// A similarity column for [`join_matched`]: its name, and one score per match.
+pub(crate) type Scores<'a> = (&'a str, &'a [Vec<f64>]);
+
+/// `Table.Join`'s result once each left row's matching right rows are known (`kind` a
+/// [`join_kind`]). `scores` adds a column holding each matched pair's score (null for rows
+/// without a match); the anti and semi kinds, which keep one side, do not get it.
+pub(crate) fn join_matched(
+    interp: &mut Interp,
+    left: &Table,
+    right: &Table,
+    kind: u8,
+    matches: &[Vec<usize>],
+    scores: Option<Scores>,
+) -> Res<Value> {
+    // The anti and semi kinds keep one side's rows and columns.
+    match kind {
+        4 | 6 => {
+            let mut rows = Vec::new();
+            for (r, hits) in left.rows.iter().zip(matches.iter()) {
+                interp.tick(1)?;
+                if hits.is_empty() == (kind == 4) {
                     rows.push(r.clone());
                 }
             }
-            _ => {
-                if hits.is_empty() && kind == 1 {
-                    let mut row = r.clone();
-                    row.extend(std::iter::repeat_n(Value::Null, right.columns.len()));
-                    rows.push(row);
-                }
-                for &h in hits {
-                    let mut row = r.clone();
-                    row.extend(right.rows.get(h).cloned().unwrap_or_default());
-                    rows.push(row);
-                    interp.check_rows(rows.len())?;
-                }
+            return make(interp, left.columns.clone(), rows);
+        }
+        5 | 7 => {
+            let picked = right_rows(right, matches, kind == 7);
+            let rows = picked
+                .iter()
+                .filter_map(|&i| right.rows.get(i).cloned())
+                .collect();
+            return make(interp, right.columns.clone(), rows);
+        }
+        _ => {}
+    }
+    let mut cols = left.columns.clone();
+    cols.extend(right.columns.iter().cloned());
+    if let Some((name, _)) = scores {
+        cols.push(col(name, MType::prim(Kind::Number).nullable()));
+    }
+    let blank = usize::from(scores.is_some());
+    let mut rows = Vec::new();
+    for (li, (r, hits)) in left.rows.iter().zip(matches.iter()).enumerate() {
+        interp.tick(1)?;
+        if hits.is_empty() && (kind == 1 || kind == 3) {
+            let mut row = r.clone();
+            row.extend(std::iter::repeat_n(Value::Null, right.columns.len() + blank));
+            rows.push(row);
+        }
+        for (hi, &h) in hits.iter().enumerate() {
+            let mut row = r.clone();
+            row.extend(right.rows.get(h).cloned().unwrap_or_default());
+            if let Some((_, s)) = scores {
+                let score = s.get(li).and_then(|v| v.get(hi)).copied();
+                row.push(score.map_or(Value::Null, Value::num));
             }
+            rows.push(row);
+            interp.check_rows(rows.len())?;
+        }
+    }
+    // Right and full outer: the right rows no left row matched, left columns null.
+    if kind == 2 || kind == 3 {
+        for i in right_rows(right, matches, false) {
+            interp.tick(1)?;
+            let mut row = vec![Value::Null; left.columns.len()];
+            row.extend(right.rows.get(i).cloned().unwrap_or_default());
+            row.extend(std::iter::repeat_n(Value::Null, blank));
+            rows.push(row);
+            interp.check_rows(rows.len())?;
         }
     }
     make(interp, cols, rows)

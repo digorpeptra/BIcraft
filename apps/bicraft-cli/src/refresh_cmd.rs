@@ -2,14 +2,18 @@
 //! [--data-root DIR] [--backup]`: `model.refresh` on a PBIX file (the new rows go into its
 //! `DataModel`) or a PBIP project.
 //!
-//! The Databricks token comes from `BICRAFT_DATABRICKS_TOKEN`; when it is unset and the console
-//! is interactive, it is asked for once, masked, when the first request is made. It is never
-//! taken from the command line, printed or written.
+//! The Databricks token comes from `BICRAFT_DATABRICKS_TOKEN`, the Snowflake token from
+//! `BICRAFT_SNOWFLAKE_TOKEN` or the file `BICRAFT_SNOWFLAKE_TOKEN_FILE` names; when it is unset
+//! and the console is interactive, it is asked for once, masked, when the first request is made.
+//! A token is never taken from the command line, printed or written.
 
 use std::io::IsTerminal;
 use std::sync::Arc;
 
-use bicraft_engine::{DatabricksToken, Session, TokenSource, token_from_env};
+use bicraft_engine::{
+    DatabricksToken, Session, SnowflakeToken, SnowflakeTokenSource, TokenSource, snowflake_token_from_env,
+    token_from_env,
+};
 use serde_json::{Value, json};
 
 use super::{Failure, INVALID, OK, open_with, print_json, usage, value};
@@ -22,6 +26,20 @@ fn token() -> Result<DatabricksToken, String> {
             let text = rpassword::prompt_password("Databricks token (input hidden): ")
                 .map_err(|e| format!("{why} (the prompt failed: {e})"))?;
             DatabricksToken::new(&text).ok_or(why)
+        }
+        Err(why) => Err(why),
+    }
+}
+
+/// The Snowflake token of the environment (variable or file), else a masked prompt on an
+/// interactive console.
+fn snowflake_token() -> Result<SnowflakeToken, String> {
+    match snowflake_token_from_env() {
+        Ok(t) => Ok(t),
+        Err(why) if std::io::stdin().is_terminal() && std::io::stderr().is_terminal() => {
+            let text = rpassword::prompt_password("Snowflake programmatic access token (input hidden): ")
+                .map_err(|e| format!("{why} (the prompt failed: {e})"))?;
+            SnowflakeToken::new(&text).ok_or(why)
         }
         Err(why) => Err(why),
     }
@@ -48,8 +66,8 @@ pub(crate) fn refresh(args: &[String]) -> Result<u8, Failure> {
             }
             "--token" => {
                 return Err(usage(
-                    "the token is never passed on the command line: set BICRAFT_DATABRICKS_TOKEN \
-                     (or let bicraft ask for it)",
+                    "the token is never passed on the command line: set BICRAFT_DATABRICKS_TOKEN or \
+                     BICRAFT_SNOWFLAKE_TOKEN (or let bicraft ask for it)",
                 ));
             }
             other if other.starts_with("--") => return Err(usage(format!("unknown option `{other}`"))),
@@ -69,6 +87,7 @@ pub(crate) fn refresh(args: &[String]) -> Result<u8, Failure> {
     }
     let mut session = Session::new();
     session.token_source = Some(TokenSource(Arc::new(token)));
+    session.snowflake_token_source = Some(SnowflakeTokenSource(Arc::new(snowflake_token)));
     open_with(&mut session, path, None)?;
     let v = session
         .execute("model.refresh", &Value::Object(params))

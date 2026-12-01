@@ -10,7 +10,8 @@
 //! draws leader lines to them (G110, [`LEADERS`]); and the Spec cases over two measures whose
 //! marks read only the first, which now draw the second as its own series (G119, [`SERIES`]); and
 //! the dumbbell whose margins now hold its widest value labels and the Sankey cases whose labels
-//! now sit beside their nodes off the ribbons ([`LABELS`]).
+//! now sit beside their nodes off the ribbons ([`LABELS`]); and the Venn diagrams of five sets,
+//! which draw four of them as ellipses (G109, [`FOUR_SETS`]).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -57,6 +58,10 @@ const LABELS: &[&str] = &[
     "chart_pack/sankey_cycle_fr",
     "chart_pack/sankey_dates_fr",
 ];
+
+/// Venn diagrams of more than three sets: since 1.3.6.0 the four largest are drawn as ellipses
+/// under every preset, where the earlier drawing kept three circles (G109, 2026-12-01).
+const FOUR_SETS: &[&str] = &["chart_pack/venn_more_fr"];
 
 /// FNV-1a, 64 bits, of the layout's JSON text.
 fn fnv(s: &str) -> String {
@@ -138,7 +143,8 @@ fn minimal_draws_what_it_drew_before() {
                     || BICRAFT_COLORS.contains(&name.as_str())
                     || LEADERS.contains(&name.as_str())
                     || SERIES.contains(&name.as_str())
-                    || LABELS.contains(&name.as_str()) =>
+                    || LABELS.contains(&name.as_str())
+                    || FOUR_SETS.contains(&name.as_str()) =>
             {
                 assert_ne!(
                     w, hash,

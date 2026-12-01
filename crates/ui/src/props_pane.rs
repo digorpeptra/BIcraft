@@ -6,7 +6,8 @@
 //! Model explorer's other objects `calculation_item.set`, `hierarchy.set`, `role.rename`/
 //! `role.set`, `expression.rename`/`expression.set` (a DAX or M text in a multi-line field, sent
 //! when it loses the focus; read-only when the snapshot clipped it), cultures and data sources
-//! read-only. The command
+//! read-only. A table's Row label and Key column lists send `table.set {row_label | key_column}`
+//! (one column each, `(none)` clears it). The command
 //! goes back to the app through [`Props::run`], which sends it as is; the snapshot then shows the
 //! new value. Read-only when the session cannot edit the model.
 //!
@@ -230,8 +231,12 @@ impl Props<'_> {
                     }
                 });
             let enabled = self.editable;
-            r.response
-                .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, enabled, label));
+            // the list's state for screen readers: the value it shows
+            r.response.widget_info(|| {
+                let mut info = egui::WidgetInfo::labeled(egui::Role::ComboBox, enabled, label);
+                info.current_text_value = Some(shown.clone());
+                info
+            });
         });
         if let Some(v) = picked
             && (mixed || v.as_deref() != current)
@@ -267,6 +272,38 @@ impl Props<'_> {
                 |v| ("table.set", with(&base, json!({"description": nullable(v)}))),
             );
             p.synonyms(ui, &key("synonyms"), t, json!({ "table": name }));
+            // Row label and Key column: the column flagged `is_default_label` / `is_key`
+            let columns: Vec<&Value> = t
+                .get("columns")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|o| !s(o, "name").is_empty())
+                .take(MAX_SORT_COLUMNS)
+                .collect();
+            let mut options = vec![(None, l.t("(none)", "(aucune)").to_string())];
+            options.extend(
+                columns
+                    .iter()
+                    .map(|o| (Some(s(o, "name").to_string()), s(o, "name").to_string())),
+            );
+            let flagged = |flag: &str| columns.iter().find(|o| yes(o, flag)).map(|o| s(o, "name"));
+            p.choose(
+                ui,
+                &key("row_label"),
+                l.t("Row label", "Étiquette de ligne"),
+                flagged("is_default_label"),
+                &options,
+                |v| ("table.set", with(&base, json!({"row_label": v}))),
+            );
+            p.choose(
+                ui,
+                &key("key_column"),
+                l.t("Key column", "Colonne clé"),
+                flagged("is_key"),
+                &options,
+                |v| ("table.set", with(&base, json!({"key_column": v}))),
+            );
             p.check(ui, l.t("Is hidden", "Masquée"), yes(t, "hidden"), |v| {
                 ("table.set", with(&base, json!({"hidden": v})))
             });

@@ -316,3 +316,134 @@ fn the_view_and_the_functions_speak_french() {
     explorer_menu(&mut h, "Fonctions (1)", "Nouvelle fonction");
     assert_eq!(h.state().form.as_ref().map(|f| f.id), Some("function.add"));
 }
+
+/// Selects characters `r` of the TMDL tab shown, as a drag in its editor would.
+fn select_tmdl(h: &mut Harness<'_, App>, r: std::ops::Range<usize>) {
+    let id = h.state().cmd.tmdl.active_tab().unwrap().id;
+    h.state_mut().cmd.tmdl.focus = true;
+    steps(h, 2);
+    crate::dax_query_tools::select(&h.ctx, crate::tmdl_view::editor_id(id), r.clone());
+    steps(h, 3);
+    let v = &h.state().cmd.tmdl;
+    assert_eq!(v.sel, Some((id, r)), "the editor reports the selection");
+}
+
+fn tmdl_text(h: &Harness<'_, App>) -> String {
+    h.state().cmd.tmdl.active_tab().unwrap().text.clone()
+}
+
+#[test]
+fn the_editing_tools_comment_find_replace_cut_copy_and_paste() {
+    let mut h = view("en-US", session);
+    let script = "createOrReplace\n\tref table Sales\n\t\tmeasure Total = 1\n";
+    set_text(&mut h, script);
+    steps(&mut h, 2);
+    // Comment and Uncomment: the lines the selection touches
+    let at = script.find("measure").unwrap();
+    select_tmdl(&mut h, at..at + 3);
+    click(&mut h, "Comment");
+    assert_eq!(
+        tmdl_text(&h),
+        "createOrReplace\n\tref table Sales\n\t\t// measure Total = 1\n"
+    );
+    click(&mut h, "Uncomment");
+    assert_eq!(tmdl_text(&h), script);
+    // Ctrl+/ toggles, as in the DAX query view
+    h.state_mut().cmd.tmdl.focus = true;
+    steps(&mut h, 2);
+    h.key_press_modifiers(Modifiers::COMMAND, egui::Key::Slash);
+    steps(&mut h, 3);
+    assert!(tmdl_text(&h).contains("// measure"), "{}", tmdl_text(&h));
+    click(&mut h, "Uncomment");
+    assert_eq!(tmdl_text(&h), script);
+    // Find and replace: the count, then Replace all (nothing selected: an empty find field)
+    select_tmdl(&mut h, 0..0);
+    click(&mut h, "Find and replace");
+    assert!(h.state().cmd.tmdl.find.is_some());
+    h.event(Event::Text("Total".into()));
+    steps(&mut h, 3);
+    h.get_by_label("1 of 1");
+    h.get_by_label("Replace with").click();
+    steps(&mut h, 2);
+    h.ctx.memory_mut(|m| {
+        m.request_focus(crate::dax_query_tools::field_id(
+            crate::dax_query_tools::Pad::Tmdl,
+            crate::dax_query_tools::Field::Replace,
+        ))
+    });
+    steps(&mut h, 2);
+    h.event(Event::Text("Sum".into()));
+    steps(&mut h, 2);
+    click(&mut h, "Replace all");
+    assert!(tmdl_text(&h).contains("measure Sum = 1"), "{}", tmdl_text(&h));
+    h.get_by_label("No match");
+    click(&mut h, "Find and replace");
+    assert!(h.state().cmd.tmdl.find.is_none(), "a second click closes the row");
+    // Cut takes the selected text out; Paste puts the clipboard's text at the cursor
+    let text = tmdl_text(&h);
+    let at = text.find("Sales").unwrap();
+    select_tmdl(&mut h, at..at + 5);
+    click(&mut h, "Cut the selected text (Ctrl+X)");
+    assert_eq!(tmdl_text(&h), text.replacen("Sales", "", 1));
+    h.state_mut().shell.read_clipboard = Some(Box::new(|slot: crate::canvas::ClipSlot| {
+        *slot.borrow_mut() = Some(Ok("Orders".into()));
+    }));
+    click(&mut h, "Paste the clipboard's text at the cursor (Ctrl+V)");
+    assert_eq!(tmdl_text(&h), text.replacen("Sales", "Orders", 1));
+    // Copy keeps the text; with nothing selected it says so
+    select_tmdl(&mut h, at..at);
+    click(&mut h, "Copy the selected text (Ctrl+C)");
+    assert_eq!(h.state().status, "Select some text first.");
+    assert_eq!(tmdl_text(&h), text.replacen("Sales", "Orders", 1));
+    // the command palette
+    click(
+        &mut h,
+        "Command palette: every command, searched by name (Ctrl+Shift+P)",
+    );
+    assert!(h.state().palette.is_some());
+}
+
+#[test]
+fn format_lays_the_tab_out_and_a_bad_script_says_where() {
+    let mut h = view("en-US", session);
+    let typed = "createOrReplace\n  ref table Sales\n    measure Half = [Total] / 2\n";
+    set_text(&mut h, typed);
+    click(&mut h, "Format");
+    settle(&mut h);
+    assert_eq!(last_sent(&h, "tmdl.format"), Some(json!({"script": typed})));
+    let t = texts(&h);
+    assert!(
+        t[0].1
+            .starts_with("createOrReplace\n\n\tref table Sales\n\n\t\tmeasure Half = [Total] / 2\n"),
+        "laid out with tabs and blank lines: {:?}",
+        t[0].1
+    );
+    // the model is untouched
+    assert!(measure(&h, "Half").is_none());
+    // a script that does not parse keeps its text and says where
+    set_text(&mut h, "table T\n\tcolumn A\n");
+    click(&mut h, "Format");
+    settle(&mut h);
+    assert_eq!(texts(&h)[0].1, "table T\n\tcolumn A\n");
+    let note = h
+        .state()
+        .cmd
+        .tmdl
+        .active_tab()
+        .and_then(|t| t.note.clone())
+        .unwrap();
+    assert!(!note.ok && note.at.is_some(), "{note:?}");
+}
+
+#[test]
+fn format_speaks_french() {
+    let mut h = view("fr-FR", session);
+    set_text(
+        &mut h,
+        "createOrReplace\n  ref table Sales\n    measure Half = [Total] / 2\n",
+    );
+    click(&mut h, "Mettre en forme");
+    settle(&mut h);
+    assert!(texts(&h)[0].1.contains("\n\tref table Sales\n"));
+    assert_eq!(h.state().status, "Script mis en forme.");
+}

@@ -1,9 +1,15 @@
 [package]
 name = "bicraft-mcp"
-description = "L6: MCP server over the engine (stdio, and Streamable HTTP with authentication)"
+description = "Model Context Protocol server over BIcraft's engine (stdio, and Streamable HTTP with authentication) for AI agents editing Power BI files"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
+keywords = ["mcp", "power-bi", "pbix", "pbip", "ai"]
+categories = ["development-tools"]
 
 [dependencies]
 bicraft-engine.workspace = true

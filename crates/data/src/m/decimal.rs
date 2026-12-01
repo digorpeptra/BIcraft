@@ -237,6 +237,12 @@ impl Dec {
         u128::from(self.lo) | (u128::from(self.hi) << 64)
     }
 
+    /// A decimal from its mantissa (below 2^96), scale (at most 28) and sign, as .NET stores it.
+    pub fn from_parts(mant: u128, scale: u32, neg: bool) -> Option<Dec> {
+        let scale = u8::try_from(scale).ok().filter(|s| *s <= 28)?;
+        (mant < LIMIT).then_some(Dec::raw(mant, scale, neg && mant != 0))
+    }
+
     /// An integer, if it fits.
     pub fn from_i128(v: i128) -> Option<Dec> {
         let mant = v.unsigned_abs();

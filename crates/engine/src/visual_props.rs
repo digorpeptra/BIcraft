@@ -3426,6 +3426,21 @@ pub(crate) fn visual_filter(s: &mut Session, p: &Value) -> Result<Value, String>
     })
 }
 
+/// Adds the filter card `item` (`visual.filter`'s parameters without `page` and `visual`) to
+/// `v`, replacing its card on the same field, as `visual.filter` does; used on copies of a
+/// visual that query under one more filter (`visual.analyze`'s bins).
+pub(crate) fn add_filter(v: &mut Visual, item: Value, model: Option<&SemanticModel>) -> Result<(), String> {
+    let known = known_fields(v);
+    let text = item
+        .get("field")
+        .and_then(Value::as_str)
+        .ok_or("missing string parameter `field`")?;
+    let field = resolve(text, model, &known)?;
+    let (mut list, _) = filters_without(v.filter_config.as_ref(), model, &known, Some(&field));
+    list.push(item);
+    apply_props(v, &json!({ "filters": list }), model).map(|_| ())
+}
+
 pub(crate) fn visual_clear_filters(s: &mut Session, p: &Value) -> Result<Value, String> {
     allow(p, &["page", "visual", "field", "keep_cards"])?;
     let text = p.get("field").and_then(Value::as_str).map(str::to_string);

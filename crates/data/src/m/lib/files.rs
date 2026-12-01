@@ -99,7 +99,8 @@ pub(crate) fn file_to_stream(interp: &Interp, path: &str) -> Res<(PathBuf, u64)>
 
 fn file_contents(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let path = text(arg(a, 0))?;
-    let (_, full) = sandboxed(interp, "File.Contents", path)?;
+    let (shown, full) = sandboxed(interp, "File.Contents", path)?;
+    interp.fw_access("file", &shown.to_string_lossy())?;
     let max = interp.limits.max_bytes;
     let meta = match std::fs::metadata(&full) {
         Ok(m) => m,
@@ -192,14 +193,22 @@ fn entries(interp: &mut Interp, roots: &[PathBuf], dir: &Path, shown: &Path) -> 
     Ok(out)
 }
 
-/// A file time as an M `datetime` (UTC; bicraft reads no time zone).
-fn file_time(t: std::io::Result<std::time::SystemTime>) -> Value {
+/// A file time as an M `datetime` in local time, as Desktop shows it: the UTC time plus
+/// `offset_min`, the caller's local offset (`SourceOptions::clock_local_offset_minutes`, 0 when
+/// it gives none).
+fn file_time(t: std::io::Result<std::time::SystemTime>, offset_min: i32) -> Value {
     let Ok(t) = t else { return Value::Null };
     let ms = match t.duration_since(std::time::UNIX_EPOCH) {
         Ok(d) => i64::try_from(d.as_millis()).ok(),
         Err(e) => i64::try_from(e.duration().as_millis()).ok().map(|m| -m),
     };
-    match ms.and_then(|m| UNIX_EPOCH_DAYS.checked_mul(MS_PER_DAY)?.checked_add(m)) {
+    let local = |m: i64| {
+        UNIX_EPOCH_DAYS
+            .checked_mul(MS_PER_DAY)?
+            .checked_add(m)?
+            .checked_add(i64::from(offset_min).checked_mul(60_000)?)
+    };
+    match ms.and_then(local) {
         Some(ms) => Value::DateTime(ms),
         None => Value::Null,
     }
@@ -223,7 +232,8 @@ fn content_kind(ext: &str, is_dir: bool) -> (&'static str, &'static str) {
         return ("", "Folder");
     }
     // Desktop 2.158: `.csv`, `.txt`, `.json` and names without an extension as below; the
-    // others follow the same pattern (not checked).
+    // others follow the same pattern with their registered media types (IANA), not checked
+    // against Desktop.
     match ext {
         ".csv" => ("text/csv", "CSV File"),
         "" | ".txt" | ".log" => ("text/plain", "Text File"),
@@ -235,7 +245,19 @@ fn content_kind(ext: &str, is_dir: bool) -> (&'static str, &'static str) {
             "Excel File",
         ),
         ".xls" => ("application/vnd.ms-excel", "Excel File"),
+        ".xlsm" => ("application/vnd.ms-excel.sheet.macroEnabled.12", "Excel File"),
+        ".xlsb" => (
+            "application/vnd.ms-excel.sheet.binary.macroEnabled.12",
+            "Excel File",
+        ),
+        ".tsv" => ("text/tab-separated-values", "TSV File"),
+        ".parquet" => ("application/vnd.apache.parquet", "Parquet File"),
         ".pdf" => ("application/pdf", "PDF File"),
+        ".zip" => ("application/zip", "ZIP File"),
+        ".png" => ("image/png", "PNG File"),
+        ".jpg" | ".jpeg" => ("image/jpeg", "JPEG File"),
+        ".gif" => ("image/gif", "GIF File"),
+        ".svg" => ("image/svg+xml", "SVG File"),
         _ => ("", "File"),
     }
 }
@@ -274,7 +296,7 @@ fn flags(e: &Entry) -> [bool; 14] {
     ]
 }
 
-fn attributes(e: &Entry) -> Value {
+fn attributes(e: &Entry, offset_min: i32) -> Value {
     let ext = extension(&e.name, e.is_dir);
     let (ctype, kind) = content_kind(&ext, e.is_dir);
     let f = flags(e);
@@ -308,7 +330,7 @@ fn attributes(e: &Entry) -> Value {
         fields.push((n, Value::Logical(v)));
     }
     // As Desktop 2.158 lists them; the change time is read as the modification time.
-    fields.push(("ChangeTime", file_time(e.meta.modified())));
+    fields.push(("ChangeTime", file_time(e.meta.modified(), offset_min)));
     fields.push(("SymbolicLink", Value::Logical(e.link)));
     fields.push(("MountPoint", Value::Logical(false)));
     Value::record(fields)
@@ -344,15 +366,16 @@ fn folder_path(dir: &Path) -> String {
     s
 }
 
-fn row(e: &Entry, content: Value, parent: &Path) -> Vec<Value> {
+fn row(interp: &Interp, e: &Entry, content: Value, parent: &Path) -> Vec<Value> {
+    let off = interp.clock_local_offset_minutes.unwrap_or(0);
     vec![
         content,
         Value::text(e.name.as_str()),
         Value::text(extension(&e.name, e.is_dir)),
-        file_time(e.meta.accessed()),
-        file_time(e.meta.modified()),
-        file_time(e.meta.created()),
-        attributes(e),
+        file_time(e.meta.accessed(), off),
+        file_time(e.meta.modified(), off),
+        file_time(e.meta.created(), off),
+        attributes(e, off),
         Value::text(folder_path(parent)),
     ]
 }
@@ -365,9 +388,10 @@ fn lazy(interp: &Interp, e: &Entry) -> Value {
 }
 
 /// The folder a `Folder.*` call lists: resolved inside the roots, and a folder.
-fn folder_arg(interp: &Interp, call: &str, a: &[Value]) -> Res<(PathBuf, PathBuf, Vec<PathBuf>)> {
+fn folder_arg(interp: &mut Interp, call: &str, a: &[Value]) -> Res<(PathBuf, PathBuf, Vec<PathBuf>)> {
     let path = text(arg(a, 0))?;
     let (shown, resolved) = sandboxed(interp, call, path)?;
+    interp.fw_access("file", &shown.to_string_lossy())?;
     if !resolved.is_dir() {
         return err("DataSource.Error", format!("'{path}' is not a folder."));
     }
@@ -393,7 +417,7 @@ fn folder_files(interp: &mut Interp, a: &[Value]) -> Res<Value> {
                 continue;
             }
             let content = lazy(interp, &e);
-            rows.push(row(&e, content, &shown_dir));
+            rows.push(row(interp, &e, content, &shown_dir));
             interp.check_rows(rows.len())?;
         }
         if !subdirs.is_empty() && depth >= interp.limits.max_depth {
@@ -433,7 +457,7 @@ fn contents(interp: &mut Interp, roots: &[PathBuf], dir: &Path, shown: &Path, de
         } else {
             contents(interp, roots, &e.resolved, &e.shown, depth.saturating_add(1))?
         };
-        rows.push(row(&e, content, shown));
+        rows.push(row(interp, &e, content, shown));
     }
     make(interp, folder_columns(), rows)
 }

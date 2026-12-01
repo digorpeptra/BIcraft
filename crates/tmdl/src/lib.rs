@@ -32,7 +32,9 @@ use std::path::{Path, PathBuf};
 use bicraft_model::SemanticModel;
 
 pub use parse::{Document, Node, ValueKind, parse};
-pub use script::{CREATE_OR_REPLACE, Script, ScriptEntry, ScriptMember, Scripted, read_script, script};
+pub use script::{
+    CREATE_OR_REPLACE, Script, ScriptEntry, ScriptMember, Scripted, format_script, read_script, script,
+};
 
 /// Largest single `.tmdl` file read. Input is hostile.
 pub const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;

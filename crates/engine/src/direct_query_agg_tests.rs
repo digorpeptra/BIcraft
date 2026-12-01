@@ -1,0 +1,1313 @@
+//! Aggregations sent to DirectQuery sources (`preview_dq_agg.rs`) over the fake Snowflake
+//! account, the fake Databricks warehouse and the fake TDS server (synthetic rows): a visual of
+//! grouped sums, counts, minimums, maximums, distinct counts and averages gets the same values
+//! from a `GROUP BY` query as from the table's rows, and a visual that needs more reads the rows.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use crate::Session;
+use crate::refresh::{SnowflakeTokenSource, TestEndpoint, TokenSource};
+use crate::tempdir::TempDir;
+
+use crate::refresh::snowflake_tests::fake_snowflake::{Account, FakeServer, FakeTable};
+
+use crate::refresh::tests::fake_databricks;
+
+const HOST: &str = "agg-acct.snowflakecomputing.com";
+const TOKEN: &str = "agg-snowflake-pat-0000";
+
+fn run(s: &mut Session, id: &str, params: Value) -> Value {
+    s.execute(id, &params)
+        .unwrap_or_else(|e| panic!("{id} {params}: {e}"))
+}
+
+/// ID, QTY, REGION, AMOUNT: blanks in QTY and AMOUNT, a region whose amounts are all blank.
+const ROWS: &[(i64, Option<i64>, &str, Option<&str>)] = &[
+    (1, Some(1), "North", Some("10.00")),
+    (2, Some(5), "North", Some("20.00")),
+    (3, Some(2), "South", Some("30.00")),
+    (4, Some(7), "South", Some("40.00")),
+    (5, None, "South", None),
+    (6, Some(3), "East", None),
+    (7, Some(9), "North", Some("5.50")),
+];
+
+/// The rows `QTY >= 3` keeps.
+fn qty_at_least_3() -> Vec<usize> {
+    ROWS.iter()
+        .enumerate()
+        .filter(|(_, r)| r.1.is_some_and(|q| q >= 3))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+fn cells() -> Vec<Vec<Value>> {
+    ROWS.iter()
+        .map(|(id, qty, region, amount)| {
+            vec![
+                json!(id.to_string()),
+                qty.map_or(Value::Null, |q| json!(q.to_string())),
+                json!(region),
+                amount.map_or(Value::Null, |a| json!(a)),
+            ]
+        })
+        .collect()
+}
+
+fn account() -> Account {
+    let mut tables = HashMap::new();
+    tables.insert(
+        "SALES.PUBLIC.ORDERS".to_string(),
+        FakeTable::new(
+            &[
+                ("ID", "fixed", Some(18), Some(0)),
+                ("QTY", "fixed", Some(18), Some(0)),
+                ("REGION", "text", None, None),
+                ("AMOUNT", "fixed", Some(12), Some(2)),
+            ],
+            cells(),
+        ),
+    );
+    let mut filtered = HashMap::new();
+    filtered.insert("\"QTY\" >= ?|3".to_string(), qty_at_least_3());
+    Account {
+        token: TOKEN.into(),
+        warehouse: "COMPUTE_WH".into(),
+        tables,
+        filtered,
+        ..Account::default()
+    }
+}
+
+const SNOWFLAKE_QUERY: &str = "let\n    Source = Snowflake.Databases(\"agg-acct.snowflakecomputing.com\", \"COMPUTE_WH\", [Implementation = \"2.0\"]),\n    \
+     SALES_Database = Source{[Name = \"SALES\", Kind = \"Database\"]}[Data],\n    \
+     PUBLIC_Schema = SALES_Database{[Name = \"PUBLIC\", Kind = \"Schema\"]}[Data],\n    \
+     ORDERS_Table = PUBLIC_Schema{[Name = \"ORDERS\", Kind = \"Table\"]}[Data]\nin\n    ORDERS_Table";
+
+/// The simple measures `preview_dq_agg.rs` answers from groups, and one it does not.
+const MEASURES: &[(&str, &str)] = &[
+    ("Rows", "COUNTROWS(Orders)"),
+    ("Total", "SUM(Orders[AMOUNT])"),
+    ("Avg", "AVERAGE(Orders[AMOUNT])"),
+    ("Cnt", "COUNT(Orders[AMOUNT])"),
+    ("Lo", "MIN(Orders[QTY])"),
+    ("Hi", "MAX('Orders'[AMOUNT])"),
+    ("Qtys", "DISTINCTCOUNT(Orders[QTY])"),
+    (
+        "Share",
+        "DIVIDE(SUM(Orders[AMOUNT]), CALCULATE(SUM(Orders[AMOUNT]), ALL(Orders)))",
+    ),
+];
+
+/// A session with the DirectQuery table Orders (`query`, columns `names`: ID, QTY, REGION,
+/// AMOUNT as the source names them) and a page of `visuals` (fields, optional `QTY >= 3`).
+fn session(
+    dir: &TempDir,
+    query: &str,
+    names: [&str; 4],
+    visuals: &[(Value, bool)],
+) -> (Session, Vec<String>) {
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Agg"}));
+    run(
+        &mut s,
+        "table.add",
+        json!({"name": "Orders", "partition": {"source_type": "m", "expression": query}}),
+    );
+    for ((name, ty), src) in [
+        ("ID", "int64"),
+        ("QTY", "int64"),
+        ("REGION", "string"),
+        ("AMOUNT", "double"),
+    ]
+    .into_iter()
+    .zip(names)
+    {
+        run(
+            &mut s,
+            "column.add",
+            json!({"table": "Orders", "name": name, "data_type": ty, "source_column": src}),
+        );
+    }
+    for (name, expr) in MEASURES {
+        run(
+            &mut s,
+            "measure.add",
+            json!({"table": "Orders", "name": name, "expression": expr}),
+        );
+    }
+    run(
+        &mut s,
+        "table.set_storage_mode",
+        json!({"table": "Orders", "mode": "directQuery"}),
+    );
+    run(&mut s, "report.new", json!({}));
+    run(&mut s, "page.add", json!({"display_name": "Main"}));
+    let mut names = Vec::new();
+    for (fields, filtered) in visuals {
+        let v = run(
+            &mut s,
+            "visual.add",
+            json!({"page": "Main", "visual_type": "tableEx", "x": 0, "y": 0, "width": 300, "height": 300,
+                   "fields": fields}),
+        )["visual"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        if *filtered {
+            run(
+                &mut s,
+                "visual.filter",
+                json!({"page": "Main", "visual": v, "field": "Orders[QTY]", "op": ">=", "value": 3}),
+            );
+        }
+        names.push(v);
+    }
+    run(&mut s, "project.new", json!({"dir": dir.path(), "name": "Agg"}));
+    (s, names)
+}
+
+fn snowflake(s: &mut Session, server: &FakeServer) {
+    s.snowflake_test_endpoint = Some((
+        HOST.into(),
+        server.base.clone(),
+        bicraft_snowflake::Settings {
+            poll_initial: Duration::from_millis(5),
+            poll_max: Duration::from_millis(20),
+            retry_delay: Duration::from_millis(1),
+            ..bicraft_snowflake::Settings::default()
+        },
+    ));
+    s.snowflake_token_source = Some(SnowflakeTokenSource(Arc::new(|| {
+        bicraft_snowflake::Token::new(TOKEN).ok_or_else(|| "no token".to_string())
+    })));
+}
+
+/// The data of visual `visual` once a snapshot evaluated it.
+fn data(s: &Session, visual: &str) -> Value {
+    for _ in 0..50 {
+        let snap = s.snapshot();
+        for p in snap["report"]["pages"].as_array().cloned().unwrap_or_default() {
+            for v in p["visuals"].as_array().cloned().unwrap_or_default() {
+                if v["name"] == visual && !v["data"].is_null() {
+                    return v["data"].clone();
+                }
+            }
+        }
+    }
+    panic!("visual {visual} was not evaluated")
+}
+
+/// Whether two answers hold the same values (numbers within rounding of the last digits).
+fn same(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => {
+            let (x, y) = (x.as_f64().unwrap(), y.as_f64().unwrap());
+            (x - y).abs() <= 1e-9 * x.abs().max(y.abs()).max(1.0)
+        }
+        (Value::Array(x), Value::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(x, y)| same(x, y)),
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| same(v, w)))
+        }
+        _ => a == b,
+    }
+}
+
+/// The values of an answer: everything but the note of where they came from.
+fn values(d: &Value) -> Value {
+    let mut d = d.clone();
+    if let Some(o) = d.as_object_mut() {
+        o.remove("direct_query");
+    }
+    d
+}
+
+fn path(d: &Value) -> &str {
+    d["direct_query"]["tables"][0]["path"]
+        .as_str()
+        .unwrap_or_default()
+}
+
+/// Each visual's answer, then the same with the rows read instead (`rows_only`): equal values.
+fn compare_paths(s: &mut Session, connector: &str, visuals: &[String]) -> Vec<Value> {
+    let grouped: Vec<Value> = visuals.iter().map(|v| data(s, v)).collect();
+    s.direct_query.rows_only = true;
+    run(
+        s,
+        "view.set_direct_query",
+        json!({"allow_connectors": [connector]}),
+    );
+    for (v, g) in visuals.iter().zip(&grouped) {
+        let rows = data(s, v);
+        assert_eq!(rows["status"], "ok", "{rows}");
+        assert_eq!(path(&rows), "rows", "{rows}");
+        assert!(
+            same(&values(g), &values(&rows)),
+            "{v}:\ngrouped {g}\nrows    {rows}"
+        );
+    }
+    s.direct_query.rows_only = false;
+    grouped
+}
+
+/// The visuals answered from groups: a table with every simple measure and implicit
+/// aggregations (averages and counts too), the same under `QTY >= 3`, and totals without any key.
+fn grouped_visuals() -> Vec<(Value, bool)> {
+    let mut all = vec![
+        json!({"role": "Values", "field": "Orders[REGION]"}),
+        json!({"role": "Values", "field": "Sum(Orders[AMOUNT])"}),
+        json!({"role": "Values", "field": "Max(Orders[ID])"}),
+        json!({"role": "Values", "field": "Avg(Orders[AMOUNT])"}),
+        json!({"role": "Values", "field": "CountNonNull(Orders[QTY])"}),
+    ];
+    for (m, _) in MEASURES.iter().filter(|(m, _)| *m != "Share") {
+        all.push(json!({"role": "Values", "field": format!("[{m}]")}));
+    }
+    let totals = json!([{"role": "Values", "field": "[Rows]"}, {"role": "Values", "field": "[Avg]"},
+                        {"role": "Values", "field": "[Lo]"}]);
+    vec![(json!(all.clone()), false), (json!(all), true), (totals, false)]
+}
+
+#[test]
+fn snowflake_groups_give_the_values_of_the_rows() {
+    let dir = TempDir::new("engine-dq-agg-snowflake");
+    let server = FakeServer::start(account());
+    let (mut s, visuals) = session(
+        &dir,
+        SNOWFLAKE_QUERY,
+        ["ID", "QTY", "REGION", "AMOUNT"],
+        &grouped_visuals(),
+    );
+    snowflake(&mut s, &server);
+    run(
+        &mut s,
+        "view.set_direct_query",
+        json!({"allow_connectors": ["snowflake"]}),
+    );
+    let grouped = compare_paths(&mut s, "snowflake", &visuals);
+    for d in &grouped {
+        assert_eq!(d["status"], "ok", "{d}");
+        assert_eq!(path(d), "aggregate", "{d}");
+        assert!(
+            d["direct_query"]["note"].as_str().unwrap().contains("GROUP BY"),
+            "{d}"
+        );
+    }
+    // three regions, and East's blank sums stay blank
+    assert_eq!(grouped[0]["rows"].as_array().unwrap().len(), 3, "{}", grouped[0]);
+    let st = server.statements();
+    assert!(
+        st.iter().any(
+            |q| q.starts_with("SELECT \"REGION\", \"QTY\", SUM(\"AMOUNT\") AS \"bicraft_dq_0\"")
+                && q.contains("COUNT(*) AS ")
+                && q.ends_with(" GROUP BY \"REGION\", \"QTY\"")
+        ),
+        "{st:?}"
+    );
+    assert!(
+        st.iter().any(|q| q.contains(" WHERE \"QTY\" >= ? GROUP BY ")),
+        "{st:?}"
+    );
+    assert!(st.iter().any(|q| q.ends_with(" HAVING COUNT(*) > 0")), "{st:?}");
+    // the rows each visual would otherwise read were not fetched while grouping
+    let whole = "SELECT \"ID\", \"QTY\", \"REGION\", \"AMOUNT\" FROM \"SALES\".\"PUBLIC\".\"ORDERS\"";
+    let before_rows = st.iter().position(|q| q == whole);
+    let first_group = st.iter().position(|q| q.contains(" GROUP BY ")).unwrap();
+    assert!(before_rows.is_none_or(|i| i > first_group), "{st:?}");
+}
+
+#[test]
+fn a_visual_that_needs_more_than_groups_reads_the_rows() {
+    let dir = TempDir::new("engine-dq-agg-rows");
+    let server = FakeServer::start(account());
+    let visuals = vec![
+        // a measure that removes filters
+        (
+            json!([{"role": "Values", "field": "Orders[REGION]"}, {"role": "Values", "field": "[Share]"}]),
+            false,
+        ),
+        // a median as an implicit aggregation (not sent)
+        (
+            json!([{"role": "Values", "field": "Orders[REGION]"}, {"role": "Values", "field": "Median(Orders[AMOUNT])"}]),
+            false,
+        ),
+        // a column summed and counted distinct at once
+        (
+            json!([{"role": "Values", "field": "Sum(Orders[QTY])"}, {"role": "Values", "field": "[Qtys]"}]),
+            false,
+        ),
+    ];
+    let (mut s, names) = session(&dir, SNOWFLAKE_QUERY, ["ID", "QTY", "REGION", "AMOUNT"], &visuals);
+    snowflake(&mut s, &server);
+    run(
+        &mut s,
+        "view.set_direct_query",
+        json!({"allow_connectors": ["snowflake"]}),
+    );
+    for v in &names {
+        let d = data(&s, v);
+        assert_eq!(d["status"], "ok", "{d}");
+        assert_eq!(path(&d), "rows", "{d}");
+    }
+    let st = server.statements();
+    assert!(
+        st.iter()
+            .all(|q| !q.contains("GROUP BY") && !q.contains("HAVING")),
+        "{st:?}"
+    );
+}
+
+#[test]
+fn databricks_groups_give_the_values_of_the_rows() {
+    use fake_databricks::{FakeServer, FakeTable, Warehouse};
+    const DB_HOST: &str = "dbc-agg.cloud.databricks.com";
+    const DB_TOKEN: &str = "agg-databricks-token-0000";
+    let mut tables = HashMap::new();
+    tables.insert(
+        "main.sales.orders".to_string(),
+        FakeTable::new(
+            &[
+                ("id", "LONG", "bigint"),
+                ("qty", "LONG", "bigint"),
+                ("region", "STRING", "string"),
+                ("amount", "DECIMAL", "decimal(12,2)"),
+            ],
+            cells(),
+        ),
+    );
+    let mut filtered = HashMap::new();
+    filtered.insert("`qty` >= :p0|3".to_string(), qty_at_least_3());
+    let server = FakeServer::start(Warehouse {
+        token: DB_TOKEN.into(),
+        warehouse_id: "0123abcd".into(),
+        tables,
+        filtered,
+        ..Warehouse::default()
+    });
+    let query = format!(
+        "let\n    Source = DatabricksMultiCloud.Catalogs(\"{DB_HOST}\", \"/sql/1.0/warehouses/0123abcd\", [Catalog = null, Database = null, EnableAutomaticProxyDiscovery = null]),\n    \
+         main_Database = Source{{[Name = \"main\", Kind = \"Database\"]}}[Data],\n    \
+         sales_Schema = main_Database{{[Name = \"sales\", Kind = \"Schema\"]}}[Data],\n    \
+         orders_Table = Table.SelectRows(sales_Schema, each [Name] = \"orders\"){{0}}[Data]\nin\n    orders_Table"
+    );
+    let dir = TempDir::new("engine-dq-agg-databricks");
+    let (mut s, visuals) = session(
+        &dir,
+        &query,
+        ["id", "qty", "region", "amount"],
+        &grouped_visuals(),
+    );
+    s.test_endpoint = Some(TestEndpoint {
+        host: DB_HOST.into(),
+        base: server.base.clone(),
+        settings: bicraft_databricks::Settings {
+            poll_initial: Duration::from_millis(5),
+            poll_max: Duration::from_millis(20),
+            retry_delay: Duration::from_millis(1),
+            ..bicraft_databricks::Settings::default()
+        },
+    });
+    s.token_source = Some(TokenSource(Arc::new(|| {
+        bicraft_databricks::Token::new(DB_TOKEN).ok_or_else(|| "no token".to_string())
+    })));
+    run(
+        &mut s,
+        "view.set_direct_query",
+        json!({"allow_connectors": ["databricks"]}),
+    );
+    let grouped = compare_paths(&mut s, "databricks", &visuals);
+    for d in &grouped {
+        assert_eq!(path(d), "aggregate", "{d}");
+    }
+    let st = server.statements();
+    assert!(
+        st.iter().any(|q| q.contains(" WHERE `qty` >= :p0 GROUP BY ")),
+        "{st:?}"
+    );
+    assert!(
+        st.iter().any(|q| q.contains("SUM(`amount`) AS `bicraft_dq_")),
+        "{st:?}"
+    );
+}
+
+mod sqlserver {
+    //! The fake TDS server answers the statements BIcraft writes over one table of whole numbers
+    //! (dbo.Orders: ID, GRP, QTY), grouped ones computed from its rows.
+
+    use super::*;
+    use bicraft_sqlserver::fake::{self, Script, tok};
+    use bicraft_sqlserver::tls;
+
+    const USER: &str = "reader";
+    const PASSWORD: &str = "agg-s3cret";
+
+    /// ID, GRP, QTY.
+    type Row = (i32, Option<i32>, Option<i32>);
+    const T: &[Row] = &[
+        (1, Some(1), Some(4)),
+        (2, Some(1), None),
+        (3, Some(2), Some(7)),
+        (4, None, Some(1)),
+        (5, Some(2), Some(-2)),
+        (6, Some(3), None),
+    ];
+    const COLS: [&str; 3] = ["ID", "GRP", "QTY"];
+
+    fn cell(r: &Row, c: &str) -> Option<i32> {
+        match c {
+            "ID" => Some(r.0),
+            "GRP" => r.1,
+            _ => r.2,
+        }
+    }
+
+    fn null_or(v: Option<i64>, wide: bool) -> Vec<u8> {
+        match (v, wide) {
+            (Some(v), true) => tok::bigint(v),
+            (Some(v), false) => tok::int(i32::try_from(v).ok()),
+            (None, _) => vec![0],
+        }
+    }
+
+    /// `[name]` → name.
+    fn unquote(s: &str) -> String {
+        s.trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .replace("]]", "]")
+    }
+
+    pub(super) fn answer(q: &str) -> Option<Vec<u8>> {
+        if q == bicraft_sqlserver::sql::objects(None) {
+            let mut t = tok::columns(&[
+                ("name", tok::NVARCHAR),
+                ("name", tok::NVARCHAR),
+                ("type", tok::NVARCHAR),
+            ]);
+            t.extend_from_slice(&tok::row(&[
+                &tok::nvarchar(Some("dbo")),
+                &tok::nvarchar(Some("Orders")),
+                &tok::nvarchar(Some("U ")),
+            ]));
+            return Some(t);
+        }
+        let rest = q.strip_prefix("SELECT ")?;
+        let (items, tail) = rest.split_once(" FROM [dbo].[Orders]")?;
+        if items == "TOP (0) *" {
+            return Some(tok::columns(&COLS.map(|c| (c, tok::INT))));
+        }
+        let keys = match tail.split_once(" GROUP BY ") {
+            Some(("", k)) => k.split(", ").map(unquote).collect::<Vec<_>>(),
+            None if tail == " HAVING COUNT_BIG(*) > 0" => Vec::new(),
+            None if tail.is_empty() => {
+                // the rows themselves
+                let names: Vec<String> = items.split(", ").map(unquote).collect();
+                let cols: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), tok::INT)).collect();
+                let mut t = tok::columns(&cols);
+                for r in T {
+                    let vals: Vec<Vec<u8>> = names.iter().map(|n| tok::int(cell(r, n))).collect();
+                    let refs: Vec<&[u8]> = vals.iter().map(Vec::as_slice).collect();
+                    t.extend_from_slice(&tok::row(&refs));
+                }
+                return Some(t);
+            }
+            _ => return None,
+        };
+        let mut groups: Vec<(Vec<Option<i32>>, Vec<&Row>)> = Vec::new();
+        for r in T {
+            let k: Vec<Option<i32>> = keys.iter().map(|c| cell(r, c)).collect();
+            match groups.iter_mut().find(|(g, _)| *g == k) {
+                Some((_, m)) => m.push(r),
+                None => groups.push((k, vec![r])),
+            }
+        }
+        let mut cols: Vec<(String, &[u8])> = Vec::new();
+        let mut out: Vec<Vec<Vec<u8>>> = vec![Vec::new(); groups.len()];
+        for item in items.split(", ") {
+            let Some((call, alias)) = item.rsplit_once(" AS ") else {
+                let c = unquote(item);
+                for (row, (_, m)) in out.iter_mut().zip(&groups) {
+                    row.push(tok::int(cell(m[0], &c)));
+                }
+                cols.push((c, tok::INT));
+                continue;
+            };
+            let (f, arg) = call.split_once('(')?;
+            let arg = arg.strip_suffix(')')?;
+            let wide = f != "MIN" && f != "MAX";
+            for (row, (_, m)) in out.iter_mut().zip(&groups) {
+                let col = arg
+                    .strip_prefix("CAST(")
+                    .and_then(|a| a.strip_suffix(" AS bigint)"))
+                    .unwrap_or(arg);
+                let vals: Vec<i64> = if col == "*" {
+                    m.iter().map(|_| 1).collect()
+                } else {
+                    let c = unquote(col);
+                    m.iter().filter_map(|r| cell(r, &c)).map(i64::from).collect()
+                };
+                let v = match f {
+                    "COUNT_BIG" => Some(vals.len() as i64),
+                    "SUM" => (!vals.is_empty()).then(|| vals.iter().sum()),
+                    "MIN" => vals.iter().copied().min(),
+                    "MAX" => vals.iter().copied().max(),
+                    _ => return None,
+                };
+                row.push(null_or(v, wide));
+            }
+            cols.push((unquote(alias), if wide { tok::BIGINT } else { tok::INT }));
+        }
+        let names: Vec<(&str, &[u8])> = cols.iter().map(|(n, t)| (n.as_str(), *t)).collect();
+        let mut t = tok::columns(&names);
+        for row in &out {
+            let refs: Vec<&[u8]> = row.iter().map(Vec::as_slice).collect();
+            t.extend_from_slice(&tok::row(&refs));
+        }
+        Some(t)
+    }
+
+    #[test]
+    fn sql_server_groups_give_the_values_of_the_rows() {
+        let srv = fake::start(Script::new(USER, PASSWORD, Arc::new(answer))).unwrap();
+        let query = format!(
+            "let\n    Source = Sql.Database(\"{}\", \"Sales\"),\n    \
+             dbo_Orders = Source{{[Schema=\"dbo\",Item=\"Orders\"]}}[Data]\nin\n    dbo_Orders",
+            srv.server()
+        );
+        let dir = TempDir::new("engine-dq-agg-sqlserver");
+        let mut s = Session::new();
+        run(&mut s, "model.new", json!({"name": "Agg"}));
+        s.sql_settings = Some(crate::SqlSettings {
+            extra_roots: tls::pem_certificates(fake::CA_PEM).unwrap(),
+            ..crate::SqlSettings::default()
+        });
+        run(
+            &mut s,
+            "source.credentials",
+            json!({"server": srv.server(), "user": USER, "password": PASSWORD}),
+        );
+        run(
+            &mut s,
+            "table.add",
+            json!({"name": "Orders", "partition": {"source_type": "m", "expression": query}}),
+        );
+        for c in COLS {
+            run(
+                &mut s,
+                "column.add",
+                json!({"table": "Orders", "name": c, "data_type": "int64", "source_column": c}),
+            );
+        }
+        for (name, expr) in [
+            ("Rows", "COUNTROWS(Orders)"),
+            ("Total", "SUM(Orders[QTY])"),
+            ("Avg", "AVERAGE(Orders[QTY])"),
+            ("Cnt", "COUNT(Orders[QTY])"),
+            ("Lo", "MIN(Orders[QTY])"),
+            ("Ids", "DISTINCTCOUNT(Orders[ID])"),
+        ] {
+            run(
+                &mut s,
+                "measure.add",
+                json!({"table": "Orders", "name": name, "expression": expr}),
+            );
+        }
+        run(
+            &mut s,
+            "table.set_storage_mode",
+            json!({"table": "Orders", "mode": "directQuery"}),
+        );
+        run(&mut s, "report.new", json!({}));
+        run(&mut s, "page.add", json!({"display_name": "Main"}));
+        let mut visuals = Vec::new();
+        for fields in [
+            json!([{"role": "Values", "field": "Orders[GRP]"}, {"role": "Values", "field": "Max(Orders[QTY])"},
+                   {"role": "Values", "field": "[Rows]"}, {"role": "Values", "field": "[Total]"},
+                   {"role": "Values", "field": "[Avg]"}, {"role": "Values", "field": "[Cnt]"},
+                   {"role": "Values", "field": "[Lo]"}, {"role": "Values", "field": "[Ids]"}]),
+            json!([{"role": "Values", "field": "[Rows]"}, {"role": "Values", "field": "[Total]"}]),
+        ] {
+            visuals.push(
+                run(
+                    &mut s,
+                    "visual.add",
+                    json!({"page": "Main", "visual_type": "tableEx", "x": 0, "y": 0, "width": 300,
+                           "height": 300, "fields": fields}),
+                )["visual"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            );
+        }
+        run(&mut s, "project.new", json!({"dir": dir.path(), "name": "Agg"}));
+        run(
+            &mut s,
+            "view.set_direct_query",
+            json!({"allow_connectors": ["sqlserver"]}),
+        );
+        let grouped = compare_paths(&mut s, "sqlserver", &visuals);
+        for d in &grouped {
+            assert_eq!(path(d), "aggregate", "{d}");
+        }
+        // the null group, and four groups in all
+        assert_eq!(grouped[0]["rows"].as_array().unwrap().len(), 4, "{}", grouped[0]);
+        let batches = srv.seen().batches;
+        assert!(
+            batches
+                .iter()
+                .any(|q| q.contains("SUM(CAST([QTY] AS bigint)) AS [bicraft_dq_")
+                    && q.contains(" GROUP BY [GRP]")),
+            "{batches:?}"
+        );
+        assert!(
+            batches.iter().any(|q| q.ends_with(" HAVING COUNT_BIG(*) > 0")),
+            "{batches:?}"
+        );
+        // the password never reaches an answer or a statement
+        assert!(batches.iter().all(|q| !q.contains(PASSWORD)));
+    }
+}
+
+/// A Snowflake query of table `table` of SALES.PUBLIC (one connection for every table).
+fn snowflake_query(table: &str) -> String {
+    SNOWFLAKE_QUERY.replace("ORDERS", table)
+}
+
+/// A DirectQuery table of the fake account: name, Snowflake table, columns (name, data type).
+type SnowTable<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)]);
+
+/// A session of DirectQuery `tables` over the fake account, with `measures` (table, name,
+/// expression) and `relationships` (from, to), allowed to query Snowflake, and a page of `visuals` (fields, filters as
+/// `visual.filter` params without page and visual).
+fn snowflake_session(
+    dir: &TempDir,
+    server: &FakeServer,
+    tables: &[SnowTable<'_>],
+    measures: &[(&str, &str, &str)],
+    relationships: &[(&str, &str)],
+    visuals: &[(Value, Vec<Value>)],
+) -> (Session, Vec<String>) {
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Agg"}));
+    for (name, remote, columns) in tables {
+        run(
+            &mut s,
+            "table.add",
+            json!({"name": name, "partition": {"source_type": "m", "expression": snowflake_query(remote)}}),
+        );
+        for (c, ty) in *columns {
+            run(
+                &mut s,
+                "column.add",
+                json!({"table": name, "name": c, "data_type": ty, "source_column": c}),
+            );
+        }
+        run(
+            &mut s,
+            "table.set_storage_mode",
+            json!({"table": name, "mode": "directQuery"}),
+        );
+    }
+    for (t, name, expr) in measures {
+        run(
+            &mut s,
+            "measure.add",
+            json!({"table": t, "name": name, "expression": expr}),
+        );
+    }
+    // before the session may read the tables, so no uniqueness is checked
+    for (from, to) in relationships {
+        run(&mut s, "relationship.add", json!({"from": from, "to": to}));
+    }
+    run(&mut s, "report.new", json!({}));
+    run(&mut s, "page.add", json!({"display_name": "Main"}));
+    let mut names = Vec::new();
+    for (fields, filters) in visuals {
+        let v = run(
+            &mut s,
+            "visual.add",
+            json!({"page": "Main", "visual_type": "tableEx", "x": 0, "y": 0, "width": 300, "height": 300,
+                   "fields": fields}),
+        )["visual"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        for f in filters {
+            let mut p = f.clone();
+            p["page"] = json!("Main");
+            p["visual"] = json!(v);
+            run(&mut s, "visual.filter", p);
+        }
+        names.push(v);
+    }
+    run(&mut s, "project.new", json!({"dir": dir.path(), "name": "Agg"}));
+    snowflake(&mut s, server);
+    run(
+        &mut s,
+        "view.set_direct_query",
+        json!({"allow_connectors": ["snowflake"]}),
+    );
+    (s, names)
+}
+
+/// 2024-01-`d` as Snowflake sends a date: days since 1970-01-01.
+fn jan_2024(d: i64) -> Value {
+    json!((19722 + d).to_string())
+}
+
+/// One row of [`filter_rows`]: ID, QTY, REGION, AMOUNT, day of January 2024.
+type FilterRow = (
+    i64,
+    Option<i64>,
+    Option<&'static str>,
+    Option<&'static str>,
+    Option<i64>,
+);
+
+/// Regions equal but for case, with quotes, an injection attempt, unicode, M's escape syntax,
+/// a blank.
+const FILTER_ROWS: &[FilterRow] = &[
+    (1, Some(1), Some("North"), Some("10.00"), Some(1)),
+    (2, Some(5), Some("north"), Some("20.00"), Some(2)),
+    (3, Some(2), Some("O'Hara \"q\""), Some("30.00"), Some(2)),
+    (4, Some(7), Some("x' OR 1=1 --"), Some("40.00"), Some(3)),
+    (5, None, Some("Zürich😀"), None, Some(3)),
+    (6, Some(3), None, Some("7.00"), None),
+    (7, Some(4), Some("a#(lf)b"), Some("1.50"), Some(4)),
+    (8, Some(5), Some("North"), Some("2.00"), Some(4)),
+];
+
+fn filter_rows() -> Vec<Vec<Value>> {
+    FILTER_ROWS
+        .iter()
+        .map(|(id, qty, region, amount, day)| {
+            vec![
+                json!(id.to_string()),
+                qty.map_or(Value::Null, |q| json!(q.to_string())),
+                region.map_or(Value::Null, |r| json!(r)),
+                amount.map_or(Value::Null, |a| json!(a)),
+                day.map_or(Value::Null, jan_2024),
+            ]
+        })
+        .collect()
+}
+
+#[test]
+fn text_list_and_date_filters_go_to_the_source_bound_and_give_the_values_of_the_rows() {
+    let mut tables = HashMap::new();
+    tables.insert(
+        "SALES.PUBLIC.ORDERS".to_string(),
+        FakeTable::new(
+            &[
+                ("ID", "fixed", Some(18), Some(0)),
+                ("QTY", "fixed", Some(18), Some(0)),
+                ("REGION", "text", None, None),
+                ("AMOUNT", "fixed", Some(12), Some(2)),
+                ("DAY", "date", None, None),
+            ],
+            filter_rows(),
+        ),
+    );
+    // the conditions BIcraft sends, answered as the source would
+    let mut filtered = HashMap::new();
+    for (key, rows) in [
+        ("\"REGION\" IN (?, ?)|North|north", vec![0, 1, 7]),
+        ("\"REGION\" IN (?)|x' OR 1=1 --", vec![3]),
+        ("\"REGION\" IN (?)|O'Hara \"q\"", vec![2]),
+        ("\"REGION\" IN (?)|a#(lf)b", vec![6]),
+        ("\"QTY\" IN (?, ?)|1|5", vec![0, 1, 7]),
+        ("\"DAY\" >= TO_DATE(?, 'YYYY-MM-DD')|2024-01-03", vec![3, 4, 6, 7]),
+    ] {
+        filtered.insert(key.to_string(), rows);
+    }
+    let server = FakeServer::start(Account {
+        token: TOKEN.into(),
+        warehouse: "COMPUTE_WH".into(),
+        tables,
+        filtered,
+        ..Account::default()
+    });
+    let fields = json!([{"role": "Values", "field": "Orders[REGION]"},
+                        {"role": "Values", "field": "Sum(Orders[AMOUNT])"},
+                        {"role": "Values", "field": "Avg(Orders[QTY])"},
+                        {"role": "Values", "field": "CountNonNull(Orders[AMOUNT])"},
+                        {"role": "Values", "field": "[Rows]"}]);
+    let filters = [
+        json!({"field": "Orders[REGION]", "op": "=", "value": "NORTH"}),
+        json!({"field": "Orders[REGION]", "op": "starts_with", "value": "X'"}),
+        json!({"field": "Orders[REGION]", "in": ["O'Hara \"q\""]}),
+        json!({"field": "Orders[REGION]", "op": "=", "value": "a#(lf)b"}),
+        json!({"field": "Orders[QTY]", "in": [1, 5]}),
+        json!({"field": "Orders[DAY]", "op": ">=", "value": "2024-01-03"}),
+    ];
+    let visuals: Vec<(Value, Vec<Value>)> = filters
+        .iter()
+        .map(|f| (fields.clone(), vec![f.clone()]))
+        .collect();
+    let dir = TempDir::new("engine-dq-agg-filters");
+    let (mut s, names) = snowflake_session(
+        &dir,
+        &server,
+        &[(
+            "Orders",
+            "ORDERS",
+            &[
+                ("ID", "int64"),
+                ("QTY", "int64"),
+                ("REGION", "string"),
+                ("AMOUNT", "double"),
+                ("DAY", "dateTime"),
+            ],
+        )],
+        &[("Orders", "Rows", "COUNTROWS(Orders)")],
+        &[],
+        &visuals,
+    );
+    let grouped = compare_paths(&mut s, "snowflake", &names);
+    for d in &grouped {
+        assert_eq!(d["status"], "ok", "{d}");
+        assert_eq!(path(d), "aggregate", "{d}");
+    }
+    let counts: Vec<usize> = grouped
+        .iter()
+        .map(|d| d["rows"].as_array().map_or(0, Vec::len))
+        .collect();
+    // North in both cases is one region; four regions from 2024-01-03 on
+    assert_eq!(counts, [1, 1, 1, 1, 1, 4], "{grouped:?}");
+    let st = server.statements();
+    for clause in [
+        "\"REGION\" IN (?, ?)",
+        "\"REGION\" IN (?)",
+        "\"QTY\" IN (?, ?)",
+        "\"DAY\" >= TO_DATE(?, 'YYYY-MM-DD')",
+    ] {
+        assert!(
+            st.iter()
+                .any(|q| q.contains(&format!(" WHERE {clause} GROUP BY "))),
+            "{clause}: {st:?}"
+        );
+    }
+    // texts are bound, never written into a statement
+    assert!(
+        st.iter()
+            .all(|q| !q.contains("1=1") && !q.contains("Hara") && !q.contains("(lf)")),
+        "{st:?}"
+    );
+}
+
+/// Orders (fact) and Customers (dimension) of one account: an order of no customer, one of a
+/// customer the table does not hold, a customer row without key.
+fn join_account() -> Account {
+    let mut tables = HashMap::new();
+    let orders: [(i64, Option<i64>, &str); 7] = [
+        (1, Some(10), "5.00"),
+        (2, Some(10), "7.00"),
+        (3, Some(20), "1.00"),
+        (4, Some(30), "2.50"),
+        (5, None, "4.00"),
+        (6, Some(99), "8.00"),
+        (7, Some(20), "3.00"),
+    ];
+    tables.insert(
+        "SALES.PUBLIC.ORDERS".to_string(),
+        FakeTable::new(
+            &[
+                ("ID", "fixed", Some(18), Some(0)),
+                ("CUST", "fixed", Some(18), Some(0)),
+                ("AMOUNT", "fixed", Some(12), Some(2)),
+            ],
+            orders
+                .iter()
+                .map(|(id, c, a)| {
+                    vec![
+                        json!(id.to_string()),
+                        c.map_or(Value::Null, |c| json!(c.to_string())),
+                        json!(a),
+                    ]
+                })
+                .collect(),
+        ),
+    );
+    let customers: [(Option<i64>, &str, &str); 4] = [
+        (Some(10), "Ann", "West"),
+        (Some(20), "Bob", "East"),
+        (Some(30), "Cy", "West"),
+        (None, "Nobody", "West"),
+    ];
+    tables.insert(
+        "SALES.PUBLIC.CUSTOMERS".to_string(),
+        FakeTable::new(
+            &[
+                ("CID", "fixed", Some(18), Some(0)),
+                ("CNAME", "text", None, None),
+                ("REGION", "text", None, None),
+            ],
+            customers
+                .iter()
+                .map(|(c, n, r)| {
+                    vec![
+                        c.map_or(Value::Null, |c| json!(c.to_string())),
+                        json!(n),
+                        json!(r),
+                    ]
+                })
+                .collect(),
+        ),
+    );
+    let mut filtered = HashMap::new();
+    filtered.insert("\"REGION\" IN (?)|West".to_string(), vec![0, 2, 3]);
+    filtered.insert(
+        "(\"CID\" IS NOT NULL AND \"REGION\" IN (?))|West".to_string(),
+        vec![0, 2],
+    );
+    Account {
+        token: TOKEN.into(),
+        warehouse: "COMPUTE_WH".into(),
+        tables,
+        filtered,
+        ..Account::default()
+    }
+}
+
+/// Visuals over Orders and Customers: by region, by customer under a region filter, a total
+/// under a region filter.
+fn join_visuals() -> Vec<(Value, Vec<Value>)> {
+    let west = json!({"field": "Customers[REGION]", "in": ["West"]});
+    vec![
+        (
+            json!([{"role": "Values", "field": "Customers[REGION]"}, {"role": "Values", "field": "Sum(Orders[AMOUNT])"},
+                   {"role": "Values", "field": "[Rows]"}, {"role": "Values", "field": "Avg(Orders[AMOUNT])"}]),
+            Vec::new(),
+        ),
+        (
+            json!([{"role": "Values", "field": "Customers[CNAME]"}, {"role": "Values", "field": "[Total]"}]),
+            vec![west.clone()],
+        ),
+        (json!([{"role": "Values", "field": "[Total]"}]), vec![west]),
+    ]
+}
+
+/// Orders and Customers related many-to-one on Orders[CUST] → Customers[CID].
+fn join_session(dir: &TempDir, server: &FakeServer) -> (Session, Vec<String>) {
+    let (s, names) = snowflake_session(
+        dir,
+        server,
+        &[
+            (
+                "Orders",
+                "ORDERS",
+                &[("ID", "int64"), ("CUST", "int64"), ("AMOUNT", "double")],
+            ),
+            (
+                "Customers",
+                "CUSTOMERS",
+                &[("CID", "int64"), ("CNAME", "string"), ("REGION", "string")],
+            ),
+        ],
+        &[
+            ("Orders", "Rows", "COUNTROWS(Orders)"),
+            ("Orders", "Total", "SUM(Orders[AMOUNT])"),
+        ],
+        &[("Orders[CUST]", "Customers[CID]")],
+        &join_visuals(),
+    );
+    (s, names)
+}
+
+#[test]
+fn visuals_over_a_dimension_of_the_same_source_send_one_joined_query() {
+    let dir = TempDir::new("engine-dq-agg-join");
+    let server = FakeServer::start(join_account());
+    let (mut s, names) = join_session(&dir, &server);
+    let grouped = compare_paths(&mut s, "snowflake", &names);
+    for d in &grouped {
+        assert_eq!(d["status"], "ok", "{d}");
+        assert_eq!(path(d), "aggregate", "{d}");
+    }
+    // West, East and the blank region of the orders of no known customer
+    assert_eq!(grouped[0]["rows"].as_array().unwrap().len(), 3, "{}", grouped[0]);
+    let st = server.statements();
+    assert!(
+        st.iter().any(|q| q.contains(
+            " LEFT JOIN (SELECT \"CID\" AS \"bicraft_join0_key0\", \"CID\" AS \"bicraft_dq_d0_key\", \
+             \"REGION\" AS \"bicraft_dq_d0_0\" FROM \"SALES\".\"PUBLIC\".\"CUSTOMERS\" WHERE \"CID\" IS NOT NULL) \
+             AS \"bicraft_join0\" ON \"CUST\" = \"bicraft_join0_key0\""
+        ) && q.ends_with(" GROUP BY \"bicraft_dq_d0_key\", \"bicraft_dq_d0_0\"")),
+        "{st:?}"
+    );
+    // the dimension's key was checked unique at the source first
+    assert!(
+        st.iter().any(|q| q
+            .contains("FROM \"SALES\".\"PUBLIC\".\"CUSTOMERS\" WHERE \"CID\" IS NOT NULL GROUP BY \"CID\"")),
+        "{st:?}"
+    );
+    // the dimension's filter goes into the joined select, bound
+    assert!(
+        st.iter()
+            .any(|q| q.contains(" WHERE (\"CID\" IS NOT NULL AND \"REGION\" IN (?))) AS \"bicraft_join0\"")),
+        "{st:?}"
+    );
+}
+
+#[test]
+fn a_dimension_that_cannot_be_joined_leaves_the_visual_on_the_rows() {
+    let dir = TempDir::new("engine-dq-agg-nojoin");
+    let server = FakeServer::start(join_account());
+    let (mut s, names) = join_session(&dir, &server);
+    // a relationship filtering both ways
+    run(
+        &mut s,
+        "relationship.set",
+        json!({"from": "Orders[CUST]", "to": "Customers[CID]", "cross_filter": "both"}),
+    );
+    for v in &names {
+        let d = data(&s, v);
+        assert_eq!(d["status"], "ok", "{d}");
+        assert_eq!(path(&d), "rows", "{d}");
+    }
+    let st = server.statements();
+    assert!(st.iter().all(|q| !q.contains(" JOIN ")), "{st:?}");
+}
+
+mod sqlserver_text {
+    //! Text keys on SQL Server: the fake TDS server holds dbo.Names (ID, NAME) whose NAME is
+    //! `nvarchar` of a binary collation (BIN2: compared exactly but for trailing spaces, which it
+    //! groups the way the fake does) or of a case-insensitive one.
+
+    use super::*;
+    use bicraft_sqlserver::fake::{self, Script, tok};
+    use bicraft_sqlserver::tls;
+
+    const USER: &str = "reader";
+    const PASSWORD: &str = "text-s3cret";
+
+    /// `nvarchar(100)` of Latin1_General_100_BIN2 (LCID 0x0409, the fBinary2 flag, sort id 0).
+    const BIN2: &[u8] = &[0xE7, 200, 0, 0x09, 0x04, 0x00, 0x02, 0x00];
+
+    /// Names equal but for case or trailing spaces, and a blank.
+    const NAMES: &[(i32, Option<&str>)] = &[
+        (1, Some("Ann")),
+        (2, Some("Ann ")),
+        (3, Some("ann")),
+        (4, Some("Bob")),
+        (5, None),
+        (6, Some("Bob  ")),
+        (7, Some("O'Hara")),
+    ];
+
+    fn answer(text: &'static [u8], q: &str) -> Option<Vec<u8>> {
+        if q == bicraft_sqlserver::sql::objects(None) {
+            let mut t = tok::columns(&[
+                ("name", tok::NVARCHAR),
+                ("name", tok::NVARCHAR),
+                ("type", tok::NVARCHAR),
+            ]);
+            t.extend_from_slice(&tok::row(&[
+                &tok::nvarchar(Some("dbo")),
+                &tok::nvarchar(Some("Names")),
+                &tok::nvarchar(Some("U ")),
+            ]));
+            return Some(t);
+        }
+        let rest = q.strip_prefix("SELECT ")?;
+        let (items, tail) = rest.split_once(" FROM [dbo].[Names]")?;
+        let ty = |c: &str| if c == "[NAME]" { text } else { tok::INT };
+        let cell = |r: &(i32, Option<&str>), c: &str| match c {
+            "[NAME]" => tok::nvarchar(r.1),
+            _ => tok::int(Some(r.0)),
+        };
+        if items == "TOP (0) *" {
+            return Some(tok::columns(&[("ID", tok::INT), ("NAME", text)]));
+        }
+        if tail.is_empty() {
+            let names: Vec<&str> = items.split(", ").collect();
+            let cols: Vec<(&str, &[u8])> = names
+                .iter()
+                .map(|n| (n.trim_matches(|c| c == '[' || c == ']'), ty(n)))
+                .collect();
+            let mut t = tok::columns(&cols);
+            for r in NAMES {
+                let vals: Vec<Vec<u8>> = names.iter().map(|n| cell(r, n)).collect();
+                let refs: Vec<&[u8]> = vals.iter().map(Vec::as_slice).collect();
+                t.extend_from_slice(&tok::row(&refs));
+            }
+            return Some(t);
+        }
+        // `[NAME], COUNT_BIG(*) AS [alias] … GROUP BY [NAME]`: trailing spaces do not count
+        if tail != " GROUP BY [NAME]" {
+            return None;
+        }
+        let (key, count) = items.split_once(", ")?;
+        let alias = count.strip_prefix("COUNT_BIG(*) AS [")?.strip_suffix(']')?;
+        if key != "[NAME]" {
+            return None;
+        }
+        let mut groups: Vec<(Option<&str>, i64)> = Vec::new();
+        for r in NAMES {
+            let k = r.1.map(|s| s.trim_end_matches(' '));
+            match groups
+                .iter_mut()
+                .find(|(g, _)| g.map(|s| s.trim_end_matches(' ')) == k)
+            {
+                Some((_, n)) => *n += 1,
+                None => groups.push((r.1, 1)),
+            }
+        }
+        let mut t = tok::columns(&[("NAME", text), (alias, tok::BIGINT)]);
+        for (g, n) in groups {
+            t.extend_from_slice(&tok::row(&[&tok::nvarchar(g), &tok::bigint(n)]));
+        }
+        Some(t)
+    }
+
+    /// A session over dbo.Names whose NAME has the collation of `text`, with a visual of the
+    /// rows by name; the server's batches and the visual's answer.
+    fn names_visual(text: &'static [u8], dir: &str) -> (Vec<String>, Value, Option<Value>) {
+        let srv = fake::start(Script::new(
+            USER,
+            PASSWORD,
+            Arc::new(move |q: &str| answer(text, q)),
+        ))
+        .unwrap();
+        let query = format!(
+            "let\n    Source = Sql.Database(\"{}\", \"Sales\"),\n    \
+             dbo_Names = Source{{[Schema=\"dbo\",Item=\"Names\"]}}[Data]\nin\n    dbo_Names",
+            srv.server()
+        );
+        let dir = TempDir::new(dir);
+        let mut s = Session::new();
+        run(&mut s, "model.new", json!({"name": "Text"}));
+        s.sql_settings = Some(crate::SqlSettings {
+            extra_roots: tls::pem_certificates(fake::CA_PEM).unwrap(),
+            ..crate::SqlSettings::default()
+        });
+        run(
+            &mut s,
+            "source.credentials",
+            json!({"server": srv.server(), "user": USER, "password": PASSWORD}),
+        );
+        run(
+            &mut s,
+            "table.add",
+            json!({"name": "Names", "partition": {"source_type": "m", "expression": query}}),
+        );
+        for (c, ty) in [("ID", "int64"), ("NAME", "string")] {
+            run(
+                &mut s,
+                "column.add",
+                json!({"table": "Names", "name": c, "data_type": ty, "source_column": c}),
+            );
+        }
+        run(
+            &mut s,
+            "measure.add",
+            json!({"table": "Names", "name": "Rows", "expression": "COUNTROWS(Names)"}),
+        );
+        run(
+            &mut s,
+            "table.set_storage_mode",
+            json!({"table": "Names", "mode": "directQuery"}),
+        );
+        run(&mut s, "report.new", json!({}));
+        run(&mut s, "page.add", json!({"display_name": "Main"}));
+        let v = run(
+            &mut s,
+            "visual.add",
+            json!({"page": "Main", "visual_type": "tableEx", "x": 0, "y": 0, "width": 300, "height": 300,
+                   "fields": [{"role": "Values", "field": "Names[NAME]"}, {"role": "Values", "field": "[Rows]"}]}),
+        )["visual"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        run(&mut s, "project.new", json!({"dir": dir.path(), "name": "Text"}));
+        run(
+            &mut s,
+            "view.set_direct_query",
+            json!({"allow_connectors": ["sqlserver"]}),
+        );
+        let first = data(&s, &v);
+        let rows = (path(&first) == "aggregate").then(|| compare_paths(&mut s, "sqlserver", &[v]).remove(0));
+        (srv.seen().batches, first, rows)
+    }
+
+    #[test]
+    fn text_keys_of_a_binary_collation_are_grouped_at_the_source() {
+        let (batches, d, compared) = names_visual(BIN2, "engine-dq-agg-sql-bin2");
+        assert_eq!(d["status"], "ok", "{d}");
+        assert_eq!(path(&d), "aggregate", "{d}");
+        assert!(compared.is_some());
+        // Ann (any case, any trailing spaces), Bob, O'Hara and the blank name
+        assert_eq!(d["rows"].as_array().unwrap().len(), 4, "{d}");
+        assert!(
+            batches.iter().any(|q| q.ends_with(" GROUP BY [NAME]")),
+            "{batches:?}"
+        );
+    }
+
+    #[test]
+    fn text_keys_of_a_case_insensitive_collation_read_the_rows() {
+        let (batches, d, _) = names_visual(tok::NVARCHAR, "engine-dq-agg-sql-ci");
+        assert_eq!(d["status"], "ok", "{d}");
+        assert_eq!(path(&d), "rows", "{d}");
+        assert!(batches.iter().all(|q| !q.contains("GROUP BY")), "{batches:?}");
+    }
+}
+
+#[test]
+fn a_dual_dimension_is_joined_at_the_source_with_its_fact() {
+    let dir = TempDir::new("engine-dq-agg-dual");
+    let server = FakeServer::start(join_account());
+    let (mut s, names) = join_session(&dir, &server);
+    run(
+        &mut s,
+        "table.set_storage_mode",
+        json!({"table": "Customers", "mode": "dual"}),
+    );
+    // the rows path reads the dimension's imported rows
+    run(
+        &mut s,
+        "model.refresh",
+        json!({"allow_connectors": ["snowflake"]}),
+    );
+    run(
+        &mut s,
+        "view.set_direct_query",
+        json!({"allow_connectors": ["snowflake"]}),
+    );
+    let grouped = compare_paths(&mut s, "snowflake", &names);
+    for d in &grouped {
+        assert_eq!(path(d), "aggregate", "{d}");
+    }
+    let st = server.statements();
+    assert!(
+        st.iter()
+            .any(|q| q.contains(" LEFT JOIN (SELECT \"CID\" AS \"bicraft_join0_key0\"")),
+        "{st:?}"
+    );
+}
+
+#[test]
+fn a_dimension_with_duplicate_keys_gives_the_values_of_the_rows() {
+    let dir = TempDir::new("engine-dq-agg-dupkeys");
+    let mut acct = join_account();
+    // customer 20 twice: a join would count its orders twice
+    if let Some(t) = acct.tables.get_mut("SALES.PUBLIC.CUSTOMERS") {
+        t.rows.push(vec![json!("20"), json!("Bo2"), json!("West")]);
+    }
+    let server = FakeServer::start(acct);
+    let (mut s, names) = join_session(&dir, &server);
+    let grouped = compare_paths(&mut s, "snowflake", &names);
+    for d in &grouped {
+        assert_eq!(d["status"], "ok", "{d}");
+    }
+    let st = server.statements();
+    assert!(
+        st.iter()
+            .all(|q| !(q.contains(" LEFT JOIN ") && q.contains(" GROUP BY \"bicraft_dq_d0_key\""))),
+        "{st:?}"
+    );
+}

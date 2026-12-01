@@ -1088,6 +1088,9 @@ fn format_err(what: &str, v: &Value, c: &CultureInfo) -> super::value::Flow {
         reason: "DataFormat.Error".into(),
         message: format!("We couldn't convert to {what}. Details: {shown}"),
         detail: Value::Null,
+        parameters: Value::Null,
+        code: Value::Null,
+        view: false,
     }))
 }
 

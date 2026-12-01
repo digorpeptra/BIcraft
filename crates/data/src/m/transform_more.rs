@@ -116,11 +116,15 @@ pub enum ColumnOp {
     TotalHours,
     TotalMinutes,
     TotalSeconds,
+    /// Parse › JSON: the text read as a JSON document.
+    ParseJson,
+    /// Parse › XML: the text read as an XML document's tables (`Xml.Tables`).
+    ParseXml,
 }
 
 /// The operation names (`op` of `column_op`) and what each takes: `""` nothing, `"text"`,
 /// `"texts"` (`text` and `end`), `"count"`, `"range"` (start and count), `"number"`, `"digits"`.
-pub const COLUMN_OPS: [(&str, &str); 79] = [
+pub const COLUMN_OPS: [(&str, &str); 81] = [
     ("lower", ""),
     ("upper", ""),
     ("proper", ""),
@@ -200,6 +204,8 @@ pub const COLUMN_OPS: [(&str, &str); 79] = [
     ("total_hours", ""),
     ("total_minutes", ""),
     ("total_seconds", ""),
+    ("parse_json", ""),
+    ("parse_xml", ""),
 ];
 
 /// The arguments a [`ColumnOp`] is built from.
@@ -348,6 +354,8 @@ impl ColumnOp {
             "total_hours" => ColumnOp::TotalHours,
             "total_minutes" => ColumnOp::TotalMinutes,
             "total_seconds" => ColumnOp::TotalSeconds,
+            "parse_json" => ColumnOp::ParseJson,
+            "parse_xml" => ColumnOp::ParseXml,
             other => {
                 return Err(format!(
                     "unknown `op` `{other}` (expected {})",
@@ -438,6 +446,8 @@ impl ColumnOp {
             ColumnOp::TotalHours => "total_hours",
             ColumnOp::TotalMinutes => "total_minutes",
             ColumnOp::TotalSeconds => "total_seconds",
+            ColumnOp::ParseJson => "parse_json",
+            ColumnOp::ParseXml => "parse_xml",
         }
     }
 
@@ -526,6 +536,8 @@ impl ColumnOp {
             ColumnOp::TotalHours => call("Duration.TotalHours"),
             ColumnOp::TotalMinutes => call("Duration.TotalMinutes"),
             ColumnOp::TotalSeconds => call("Duration.TotalSeconds"),
+            ColumnOp::ParseJson => call("Json.Document"),
+            ColumnOp::ParseXml => call("Xml.Tables"),
         }
     }
 
@@ -621,6 +633,10 @@ impl ColumnOp {
                 "type datetime"
             }
             ColumnOp::TimeOnly => "type time",
+            // a record, a list or a value: the step before an Expand
+            ColumnOp::ParseJson => "type any",
+            // the tables of the document: the step before an Expand
+            ColumnOp::ParseXml => "type table",
         }
     }
 
@@ -708,6 +724,8 @@ impl ColumnOp {
             ColumnOp::TotalHours => ("Calculated Total Hours", "Total Hours"),
             ColumnOp::TotalMinutes => ("Calculated Total Minutes", "Total Minutes"),
             ColumnOp::TotalSeconds => ("Calculated Total Seconds", "Total Seconds"),
+            ColumnOp::ParseJson => ("Parsed JSON", "JSON"),
+            ColumnOp::ParseXml => ("Parsed XML", "XML"),
         }
     }
 
@@ -724,6 +742,87 @@ pub struct Rule {
     pub op: FilterOp,
     pub value: Literal,
     pub output: Literal,
+}
+
+/// A statistic of the Transform and Add column tabs' Statistics menus, with the `List.*`
+/// function of the M reference that computes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stat {
+    Sum,
+    Min,
+    Max,
+    Median,
+    Average,
+    StandardDeviation,
+    /// The values that are not null.
+    Count,
+    /// The distinct values that are not null.
+    CountDistinct,
+}
+
+impl Stat {
+    pub const ALL: [Stat; 8] = [
+        Stat::Sum,
+        Stat::Min,
+        Stat::Max,
+        Stat::Median,
+        Stat::Average,
+        Stat::StandardDeviation,
+        Stat::Count,
+        Stat::CountDistinct,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Stat::Sum => "sum",
+            Stat::Min => "min",
+            Stat::Max => "max",
+            Stat::Median => "median",
+            Stat::Average => "average",
+            Stat::StandardDeviation => "standard_deviation",
+            Stat::Count => "count",
+            Stat::CountDistinct => "count_distinct",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Stat> {
+        Stat::ALL.into_iter().find(|s| s.name() == name)
+    }
+
+    /// The M of the statistic of list `list`.
+    fn m(self, list: &str) -> String {
+        match self {
+            Stat::Sum => format!("List.Sum({list})"),
+            Stat::Min => format!("List.Min({list})"),
+            Stat::Max => format!("List.Max({list})"),
+            Stat::Median => format!("List.Median({list})"),
+            Stat::Average => format!("List.Average({list})"),
+            Stat::StandardDeviation => format!("List.StandardDeviation({list})"),
+            Stat::Count => format!("List.NonNullCount({list})"),
+            Stat::CountDistinct => format!("List.NonNullCount(List.Distinct({list}))"),
+        }
+    }
+
+    /// (the word of its step names, the new column's default name).
+    fn names(self) -> (&'static str, &'static str) {
+        match self {
+            Stat::Sum => ("Sum", "Sum"),
+            Stat::Min => ("Minimum", "Minimum"),
+            Stat::Max => ("Maximum", "Maximum"),
+            Stat::Median => ("Median", "Median"),
+            Stat::Average => ("Average", "Average"),
+            Stat::StandardDeviation => ("Standard Deviation", "Standard Deviation"),
+            Stat::Count => ("Count", "Count"),
+            Stat::CountDistinct => ("Distinct Count", "Distinct Count"),
+        }
+    }
+
+    fn ty(self) -> &'static str {
+        match self {
+            Stat::Count | Stat::CountDistinct => "Int64.Type",
+            _ => "type number",
+        }
+    }
 }
 
 /// The transforms of this module.
@@ -790,6 +889,14 @@ pub enum More {
         add: bool,
         name: Option<String>,
     },
+    /// Statistics: of one column, the query's value then (not a table), or of each row's values
+    /// in `columns` as a new column `name` (`add`).
+    Statistics {
+        stat: Stat,
+        columns: Vec<String>,
+        add: bool,
+        name: Option<String>,
+    },
 }
 
 fn columns_ok(what: &str, c: &[String], may_be_empty: bool) -> Result<(), String> {
@@ -844,6 +951,7 @@ impl More {
             More::MergeColumns { .. } => "merge_columns",
             More::ConditionalColumn { .. } => "conditional_column",
             More::ColumnOp { .. } => "column_op",
+            More::Statistics { .. } => "statistics",
         }
     }
 
@@ -875,6 +983,18 @@ impl More {
                 let n = op.names().0;
                 format!("Inserted {}", n.strip_prefix("Extracted ").unwrap_or(n))
             }
+            More::Statistics {
+                stat: Stat::Count,
+                add: false,
+                ..
+            } => "Counted Values".into(),
+            More::Statistics {
+                stat: Stat::CountDistinct,
+                add: false,
+                ..
+            } => "Counted Distinct Values".into(),
+            More::Statistics { stat, add: false, .. } => format!("Calculated {}", stat.names().0),
+            More::Statistics { stat, add: true, .. } => format!("Inserted {}", stat.names().0),
         }
     }
 
@@ -1055,6 +1175,36 @@ impl More {
                         .map(|c| format!("{{{}, {f}, {}}}", text(c), op.ty()))
                         .collect();
                     format!("Table.TransformColumns({p},{{{}}})", items.join(", "))
+                }
+            }
+            More::Statistics {
+                stat,
+                columns,
+                add,
+                name,
+            } => {
+                columns_ok("statistics", columns, false)?;
+                if *add {
+                    let n = match name.as_deref().map(str::trim) {
+                        None => stat.names().1,
+                        Some("") => return Err("statistics: the new column's name cannot be empty".into()),
+                        Some(n) => n,
+                    };
+                    let values: Vec<String> = columns.iter().map(|c| field(c)).collect();
+                    format!(
+                        "Table.AddColumn({p}, {}, each {}, {})",
+                        text(n),
+                        stat.m(&format!("{{{}}}", values.join(", "))),
+                        stat.ty()
+                    )
+                } else {
+                    let [c] = columns.as_slice() else {
+                        return Err("statistics: in place it reads one column (add: true for several)".into());
+                    };
+                    if name.is_some() {
+                        return Err("statistics: `name` goes with add: true".into());
+                    }
+                    stat.m(&format!("{p}{}", field(c)))
                 }
             }
         })

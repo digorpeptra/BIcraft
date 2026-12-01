@@ -166,10 +166,25 @@ pub(crate) enum Part {
     Table,
     /// A row of the open table.
     Row,
-    /// A header cell (a column's header) of the open row.
-    HeadCell,
+    /// A header cell of the open row.
+    HeadCell(CellTag),
     /// A data cell of the open row.
-    Cell,
+    Cell(CellTag),
+}
+
+/// How a table cell relates to the table's headers (ISO 32000-1 §14.8.5.7, the `Table`
+/// attributes). The default is a column header, or a data cell, of one column that names no
+/// header (its column's header heads it by its scope).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct CellTag {
+    /// A header cell heads its row (`Scope /Row`) rather than its column.
+    pub row_scope: bool,
+    /// The columns it spans (0 and 1: one).
+    pub col_span: usize,
+    /// Its key, unique within its table, when other cells name it as their header.
+    pub key: Option<usize>,
+    /// The keys of the header cells that head it.
+    pub headers: Vec<usize>,
 }
 
 /// What a composited canvas holds: its operations, or its raster when they are not available.
@@ -623,7 +638,13 @@ impl Canvas {
         })
     }
 
+    /// Records a fill of `color` as painted ([`Rgb::shown`]: mapped in high contrast).
     fn push_fill(&self, path: &tiny_skia::Path, tf: Transform, color: Rgb, alpha: f32) {
+        self.push_fill_shown(path, tf, color.shown(), alpha);
+    }
+
+    /// Records a fill of `color`, a colour already as painted.
+    fn push_fill_shown(&self, path: &tiny_skia::Path, tf: Transform, color: Rgb, alpha: f32) {
         if self.recording() && alpha > 0.0 {
             self.push(
                 Op::Fill {
@@ -734,7 +755,7 @@ impl Canvas {
                 Op::Stroke {
                     path: path.clone(),
                     tf,
-                    color,
+                    color: color.shown(),
                     alpha: alpha.clamp(0.0, 1.0),
                     width,
                     dash: dash.map(|(a, b)| (a.max(0.1), b.max(0.1))),
@@ -942,7 +963,8 @@ impl Canvas {
                     tf: lbase,
                     size,
                     oblique: italic > 0.0,
-                    color: t.color,
+                    // as painted (high contrast: black or white by what it lands on)
+                    color,
                     alpha: t.alpha.clamp(0.0, 1.0),
                     glyphs: vg,
                     text: t.text.to_string(),
@@ -958,7 +980,7 @@ impl Canvas {
                     (t.font.size / 14.0).max(0.6),
                 )
             {
-                self.push_fill(&PathBuilder::from_rect(r), lbase, t.color, t.alpha);
+                self.push_fill_shown(&PathBuilder::from_rect(r), lbase, color, t.alpha);
             }
         }
         let placed: Vec<(&tiny_skia::Path, Transform)> = glyphs

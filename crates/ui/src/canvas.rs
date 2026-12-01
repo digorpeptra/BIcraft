@@ -454,8 +454,10 @@ pub(crate) fn to_screen(page: Rect, zoom: f32, r: Rect) -> Rect {
 /// The handle under screen point `p` of the selection's rectangle `b` (report pixels).
 fn handle_at(page: Rect, zoom: f32, b: Rect, p: Pos2) -> Option<Handle> {
     let s = to_screen(page, zoom, b);
-    // the drill icons in a visual's top-right corner keep their clicks
-    if crate::drill::icon_rects(s).iter().any(|(_, r)| r.contains(p)) {
+    // the drill icons and the "Drill on" button in a visual's top-right corner keep their clicks
+    if crate::drill::icon_rects(s).iter().any(|(_, r)| r.contains(p))
+        || crate::drill::role_rect(s).contains(p)
+    {
         return None;
     }
     Handle::ALL
@@ -608,12 +610,13 @@ pub fn pointer(app: &mut App, ui: &Ui, resp: &Response, rect: Rect, zoom: f32) {
         }
     }
     // it goes on
-    // the phone canvas snaps to Desktop's 18 × 20 grid, always; the page to View › Snap to grid
-    let grid = if crate::mobile::drawn(app) {
-        Some(crate::mobile::GRID)
+    // View › Snap to grid: the page's grid, or on the phone canvas Desktop's 18 × 20 cells (Power
+    // BI Desktop 2.160 moves its phone visuals freely while that option is off)
+    let grid = app.prefs.snap_grid.then_some(if crate::mobile::drawn(app) {
+        crate::mobile::GRID
     } else {
-        app.prefs.snap_grid.then_some(Vec2::splat(GRID))
-    };
+        Vec2::splat(GRID)
+    });
     if let Some(g) = &mut app.canvas.gesture
         && let Some(p) = ui.input(|i| i.pointer.interact_pos())
         && resp.dragged_by(PointerButton::Primary)
@@ -667,6 +670,8 @@ pub fn update(
             };
             let b = b0.translate(d);
             let (mut dx, mut dy) = (d.x, d.y);
+            // the grid lines the box's corner went to (not a smart guide's line)
+            let (mut on_grid_x, mut on_grid_y) = (false, false);
             if !free {
                 let (sx, gx) = match snap {
                     Some(snap) => snap_axis(&[b.min.x, b.center().x, b.max.x], others, page.x, snap, true),
@@ -681,6 +686,7 @@ pub fn update(
                     None => {
                         if let Some(s) = grid {
                             dx += (b.min.x / s.x).round() * s.x - b.min.x;
+                            on_grid_x = true;
                         }
                     }
                 }
@@ -689,18 +695,29 @@ pub fn update(
                     None => {
                         if let Some(s) = grid {
                             dy += (b.min.y / s.y).round() * s.y - b.min.y;
+                            on_grid_y = true;
                         }
                     }
                 }
                 g.guides.extend(gx);
                 g.guides.extend(gy);
             }
-            // kept on the page when it fits
+            // kept on the page when it fits; a box on the grid stops at the last grid line that
+            // keeps it inside (Desktop 2.160's phone canvas, its size kept)
+            let last_line = |room: f32, step: f32| (room / step).floor() * step;
             if b0.width() <= page.x {
-                dx = clampf(dx, -b0.min.x, page.x - b0.max.x);
+                let hi = match grid.filter(|_| on_grid_x) {
+                    Some(s) if s.x > 0.0 => last_line(page.x - b0.width(), s.x) - b0.min.x,
+                    _ => page.x - b0.max.x,
+                };
+                dx = clampf(dx, -b0.min.x, hi);
             }
             if b0.height() <= page.y {
-                dy = clampf(dy, -b0.min.y, page.y - b0.max.y);
+                let hi = match grid.filter(|_| on_grid_y) {
+                    Some(s) if s.y > 0.0 => last_line(page.y - b0.height(), s.y) - b0.min.y,
+                    _ => page.y - b0.max.y,
+                };
+                dy = clampf(dy, -b0.min.y, hi);
             }
             let t = vec2(dx, dy);
             g.now = g.items.iter().map(|(n, r)| (n.clone(), r.translate(t))).collect();
@@ -721,9 +738,10 @@ pub fn update(
                 return;
             };
             let (mut x0, mut y0, mut x1, mut y1) = (b0.min.x, b0.min.y, b0.max.x, b0.max.y);
-            let edge = |v: f32, vertical: bool, guides: &mut Vec<Guide>| -> f32 {
+            // an edge on a smart guide's line within `snap` (`true` when one took it)
+            let edge = |v: f32, vertical: bool, guides: &mut Vec<Guide>| -> (f32, bool) {
                 if free {
-                    return v;
+                    return (v, false);
                 }
                 let lim = if vertical { page.x } else { page.y };
                 let snapped = match snap {
@@ -733,45 +751,50 @@ pub fn update(
                 match snapped {
                     (Some(s), gs) => {
                         guides.extend(gs);
-                        v + s
+                        (v + s, true)
                     }
-                    (None, _) => match grid {
-                        Some(s) => {
-                            let step = if vertical { s.x } else { s.y };
-                            (v / step).round() * step
-                        }
-                        None => v,
-                    },
+                    (None, _) => (v, false),
                 }
             };
             let mut guides = Vec::new();
+            let (mut guided_x, mut guided_y) = (false, false);
             if h.moves_left() {
-                x0 = clampf(
-                    edge(x0 + d.x, true, &mut guides),
-                    0.0_f32.min(b0.min.x),
-                    x1 - MIN_SIZE,
-                );
+                let (v, g) = edge(x0 + d.x, true, &mut guides);
+                guided_x |= g;
+                x0 = clampf(v, 0.0_f32.min(b0.min.x), x1 - MIN_SIZE);
             }
             if h.moves_right() {
-                x1 = clampf(
-                    edge(x1 + d.x, true, &mut guides),
-                    x0 + MIN_SIZE,
-                    page.x.max(b0.max.x).max(x0 + MIN_SIZE),
-                );
+                let (v, g) = edge(x1 + d.x, true, &mut guides);
+                guided_x |= g;
+                x1 = clampf(v, x0 + MIN_SIZE, page.x.max(b0.max.x).max(x0 + MIN_SIZE));
             }
             if h.moves_top() {
-                y0 = clampf(
-                    edge(y0 + d.y, false, &mut guides),
-                    0.0_f32.min(b0.min.y),
-                    y1 - MIN_SIZE,
-                );
+                let (v, g) = edge(y0 + d.y, false, &mut guides);
+                guided_y |= g;
+                y0 = clampf(v, 0.0_f32.min(b0.min.y), y1 - MIN_SIZE);
             }
             if h.moves_bottom() {
-                y1 = clampf(
-                    edge(y1 + d.y, false, &mut guides),
-                    y0 + MIN_SIZE,
-                    page.y.max(b0.max.y).max(y0 + MIN_SIZE),
-                );
+                let (v, g) = edge(y1 + d.y, false, &mut guides);
+                guided_y |= g;
+                y1 = clampf(v, y0 + MIN_SIZE, page.y.max(b0.max.y).max(y0 + MIN_SIZE));
+            }
+            // on the grid, the box's corner and its size go to the grid (as Desktop 2.160's
+            // phone canvas resizes), at least one cell, inside the page
+            if let Some(s) = grid.filter(|_| !free) {
+                let fit = |a: f32, b: f32, step: f32, lim: f32| -> (f32, f32) {
+                    if step <= 0.0 {
+                        return (a, b);
+                    }
+                    let a2 = (a / step).round() * step;
+                    let w = (((b - a) / step).round() * step).max(step);
+                    (a2, (a2 + w).min(lim.max(a2 + step)))
+                };
+                if (h.moves_left() || h.moves_right()) && !guided_x {
+                    (x0, x1) = fit(x0, x1, s.x, page.x.max(b0.max.x));
+                }
+                if (h.moves_top() || h.moves_bottom()) && !guided_y {
+                    (y0, y1) = fit(y0, y1, s.y, page.y.max(b0.max.y));
+                }
             }
             if mods.shift && b0.width() > 0.0 && b0.height() > 0.0 {
                 (x0, y0, x1, y1) = keep_ratio(h, b0, (x0, y0, x1, y1));

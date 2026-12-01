@@ -19,8 +19,13 @@
 //! - *Drillthrough*: a right click on a data point of a visual that contains a drillthrough field
 //!   of a page opens that page filtered on the point's value; "Keep all filters" (on unless
 //!   `pageBinding.acceptsFilterContext` is `None`) also passes the source visual's filters; the
-//!   page's Back button returns. Cross-report drillthrough (`referenceScope: CrossReport`) is a
-//!   service feature and is refused.
+//!   page's Back button returns. A drillthrough field "used as category" takes the point's value
+//!   of that column; one "summarized" (`pageBinding.parameters[].asAggregation`, or a measure)
+//!   offers the page on a visual that shows the field summarized (`Sum(Sales[Amount])`, the
+//!   measure) and carries the point's grouping values (BIcraft's reading: Learn says when the page
+//!   is offered, not which filters a summarized field passes). A page whose binding says
+//!   `referenceScope: CrossReport` is a target of other reports (`interact_cross.rs`), not of its
+//!   own.
 //! - *Report-page tooltips*: a visual's tooltip page (`visualTooltip` `type: Canvas`, or "Auto": a
 //!   tooltip page whose tooltip fields the visual uses) is shown on hover, filtered by the hovered
 //!   point (a line chart's legend value excluded) and the source visual's filters.
@@ -96,8 +101,29 @@ pub(crate) struct Through {
     pub source: (String, String),
     /// The page's drillthrough containers (by name) and their filter.
     pub values: Vec<(String, Value)>,
+    /// The point's grouping values a summarized drillthrough field carries.
+    pub point: Vec<Value>,
     /// The source visual's filters ("Keep all filters").
     pub context: Vec<Value>,
+    /// A cross-report drillthrough: the source report (as the handoff names it) and page, where
+    /// Back returns.
+    pub from: Option<(String, String)>,
+}
+
+/// What a drillthrough carries: the drillthrough containers' values (by name) and the point's
+/// grouping values a summarized field passes.
+pub(crate) type Carried = (Vec<(String, Value)>, Vec<Value>);
+
+/// One drillthrough or tooltip field of a page: its filter container, the column (or measure),
+/// and whether it is "summarized" (`asAggregation`; always for a measure).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PageField {
+    pub name: String,
+    pub table: String,
+    /// The column, or the measure's name.
+    pub column: String,
+    pub agg: bool,
+    pub measure: bool,
 }
 
 /// The report-page tooltip being shown.
@@ -252,14 +278,17 @@ pub(crate) fn stored(v: &Visual, hier: &Hier) -> Drill {
             .pointer("/filter/Where/0/Condition/In/Values/0/0/Literal/Value")
             .and_then(Value::as_str)
             .map(literal_value);
+        // Desktop keeps a level drilled into marked active above the shown one (2.160)
         if let Some(value) = value
-            && level < top
+            && level < bottom
             && !path.iter().any(|(l, _)| *l == level)
         {
             path.push((level, value));
         }
     }
     path.sort_by_key(|(l, _)| *l);
+    let top = path.last().map_or(top, |(l, _)| top.max(l.saturating_add(1)));
+    let bottom = bottom.max(top);
     Drill {
         hier: hier.clone(),
         top: top.min(n.saturating_sub(1)),
@@ -421,9 +450,11 @@ pub(crate) fn apply(v: &mut Visual, d: &Drill) {
         .and_then(|r| r.get_mut("projections"))
         .and_then(Value::as_array_mut)
     {
+        // a chart's levels drilled into stay active, as Desktop saves them (2.160)
         for (k, p) in ps.iter_mut().enumerate() {
+            let drilled = !d.hier.matrix && d.path.iter().any(|(l, _)| *l == k);
             if let Some(o) = p.as_object_mut() {
-                o.insert("active".into(), json!(k >= d.top && k <= d.bottom));
+                o.insert("active".into(), json!(drilled || (k >= d.top && k <= d.bottom)));
             }
         }
     }
@@ -463,8 +494,9 @@ pub(crate) fn apply(v: &mut Visual, d: &Drill) {
 
 /// Applies every drill, drillthrough and tooltip state onto the data report `r`.
 pub(crate) fn apply_all(st: &Interactions, r: &mut Report) {
-    // the report's "Drilling filters other visuals", unless the visual says otherwise
-    let report_default = super::drill_filters_default(r);
+    // the visual's own `drillFilterOtherVisuals`: Desktop 2.160.1151.0 keeps the drill of a
+    // visual without it to that visual, whatever the report's "Drilling filters other visuals"
+    // (docs/formats/drill-desktop.md)
     for page in &mut r.pages {
         let mut others: Vec<(String, Vec<Value>)> = Vec::new();
         for v in &mut page.visuals {
@@ -476,7 +508,7 @@ pub(crate) fn apply_all(st: &Interactions, r: &mut Report) {
                 .visual_extra
                 .get("drillFilterOtherVisuals")
                 .and_then(Value::as_bool)
-                .unwrap_or(report_default);
+                .unwrap_or(false);
             if filters_others && !d.path.is_empty() {
                 others.push((
                     v.name.clone(),
@@ -505,6 +537,7 @@ pub(crate) fn apply_all(st: &Interactions, r: &mut Report) {
     for page in &mut r.pages {
         if let Some(t) = st.through.get(&page.name) {
             set_page_values(page, &t.values);
+            add_page_filters(page, &t.point, "point");
             add_page_filters(page, &t.context, "through");
         }
         if let Some(tip) = st.tip.as_ref().filter(|t| t.target == page.name) {
@@ -559,8 +592,8 @@ pub(crate) fn page_kind(p: &Page) -> Option<&str> {
     p.extra.get("type").and_then(Value::as_str)
 }
 
-/// A drillthrough or tooltip page's fields: (container name, column, summarized).
-pub(crate) fn page_fields(p: &Page) -> Vec<(String, String, String, bool)> {
+/// A drillthrough or tooltip page's fields.
+pub(crate) fn page_fields(p: &Page) -> Vec<PageField> {
     let params: Vec<&Value> = p
         .extra
         .get("pageBinding")
@@ -577,17 +610,111 @@ pub(crate) fn page_fields(p: &Page) -> Vec<(String, String, String, bool)> {
         .filter(|f| f.get("howCreated").and_then(Value::as_str) == Some("Drillthrough"))
         .filter_map(|f| {
             let name = f.get("name").and_then(Value::as_str)?.to_string();
-            let FieldRef::Column { table, column } = bicraft_report::query::field_ref(f.get("field")) else {
-                return None;
+            let (table, column, measure) = match bicraft_report::query::field_ref(f.get("field")) {
+                FieldRef::Column { table, column } => (table, column, false),
+                FieldRef::Measure { table, measure } => (table, measure, true),
+                _ => return None,
             };
-            let agg = params.iter().any(|x| {
-                x.get("boundFilter").and_then(Value::as_str) == Some(name.as_str())
-                    && x.get("asAggregation").and_then(Value::as_bool) == Some(true)
-            });
-            Some((name, table, column, agg))
+            let agg = measure
+                || params.iter().any(|x| {
+                    x.get("boundFilter").and_then(Value::as_str) == Some(name.as_str())
+                        && x.get("asAggregation").and_then(Value::as_bool) == Some(true)
+                });
+            Some(PageField {
+                name,
+                table,
+                column,
+                agg,
+                measure,
+            })
         })
         .take(64)
         .collect()
+}
+
+/// Whether visual field `b` is page field `f` as the page uses it: a column as a category, a
+/// summarized column aggregated, a measure. `exact`: names compared as written (cross-report
+/// drillthrough matches fields by name), else ignoring ASCII case as the model does.
+fn field_matches(f: &PageField, b: &FieldRef, exact: bool) -> bool {
+    let eq = |a: &str, b: &str| if exact { a == b } else { a.eq_ignore_ascii_case(b) };
+    match b {
+        FieldRef::Column { table, column } => !f.agg && eq(table, &f.table) && eq(column, &f.column),
+        FieldRef::Aggregation { table, column, .. } => {
+            f.agg && !f.measure && eq(table, &f.table) && eq(column, &f.column)
+        }
+        FieldRef::Measure { table, measure } => f.measure && eq(table, &f.table) && eq(measure, &f.column),
+        _ => false,
+    }
+}
+
+/// The data columns of `shown` (the visual at its drill level) whose values a point carries to
+/// a page with `fields`: the columns used as categories, and every grouping column when the
+/// visual shows a summarized field of the page. Empty: the page is not offered.
+pub(crate) fn feeding_columns(fields: &[PageField], shown: &Visual, exact: bool) -> Vec<usize> {
+    let mut cols: Vec<usize> = Vec::new();
+    for f in fields {
+        let summarized = f.agg && shown.fields.iter().any(|b| field_matches(f, &b.field, exact));
+        cols.extend(
+            shown
+                .fields
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| {
+                    if f.agg {
+                        summarized && matches!(b.field, FieldRef::Column { .. })
+                    } else {
+                        field_matches(f, &b.field, exact)
+                    }
+                })
+                .map(|(i, _)| i),
+        );
+    }
+    cols.sort_unstable();
+    cols.dedup();
+    cols
+}
+
+/// What a drillthrough from `point` of `shown` carries to a page with `fields`: the values of
+/// the fields used as categories (by container name) and, when the visual shows a summarized
+/// field of the page, the point's other grouping values. An error when the point feeds none.
+pub(crate) fn through_filters(
+    fields: &[PageField],
+    point: &[Pv],
+    shown: &Visual,
+    exact: bool,
+) -> Result<Carried, String> {
+    let eq = |a: &str, b: &str| if exact { a == b } else { a.eq_ignore_ascii_case(b) };
+    let mut values = Vec::new();
+    let mut used: Vec<usize> = Vec::new();
+    for f in fields.iter().filter(|f| !f.agg) {
+        if let Some(x) = point
+            .iter()
+            .find(|x| eq(&x.table, &f.table) && eq(&x.column, &f.column))
+        {
+            let filter = in_filter(
+                &x.table,
+                std::slice::from_ref(&x.column),
+                &[vec![x.value.clone()]],
+                &[x.ty],
+                false,
+            )?;
+            values.push((f.name.clone(), filter));
+            used.push(x.c);
+        }
+    }
+    let summarized = fields
+        .iter()
+        .filter(|f| f.agg)
+        .any(|f| shown.fields.iter().any(|b| field_matches(f, &b.field, exact)));
+    let carried = if summarized {
+        point_filters(point, &used)
+    } else {
+        Vec::new()
+    };
+    if values.is_empty() && carried.is_empty() {
+        return Err("the point holds none of the page's drillthrough fields".into());
+    }
+    Ok((values, carried))
 }
 
 pub(crate) fn cross_report(p: &Page) -> bool {
@@ -606,34 +733,14 @@ pub(crate) fn keep_all(p: &Page) -> bool {
         != Some("None")
 }
 
-/// The displayed fields of `shown` (the visual at its drill level) that match a column.
-fn column_at(shown: &Visual, table: &str, column: &str) -> Vec<usize> {
-    shown
-        .fields
-        .iter()
-        .enumerate()
-        .filter(|(_, b)| {
-            matches!(&b.field, FieldRef::Column { table: t, column: c }
-                if t.eq_ignore_ascii_case(table) && c.eq_ignore_ascii_case(column))
-        })
-        .map(|(i, _)| i)
-        .collect()
-}
-
-/// The drillthrough pages a visual can reach: `(page, columns of the point that feed it)`.
+/// The drillthrough pages of this report a visual can reach: `(page, columns of the point that
+/// feed it)`.
 pub(crate) fn drillthrough_targets<'a>(r: &'a Report, shown: &Visual) -> Vec<(&'a Page, Vec<usize>)> {
     r.pages
         .iter()
         .filter(|p| page_kind(p) == Some("Drillthrough"))
         .filter_map(|p| {
-            let mut cols: Vec<usize> = Vec::new();
-            for (_, t, c, agg) in page_fields(p) {
-                if !agg {
-                    cols.extend(column_at(shown, &t, &c));
-                }
-            }
-            cols.sort_unstable();
-            cols.dedup();
+            let cols = feeding_columns(&page_fields(p), shown, false);
             (!cols.is_empty()).then_some((p, cols))
         })
         .collect()
@@ -671,17 +778,9 @@ pub(crate) fn tooltip_page<'a>(r: &'a Report, v: &Visual) -> Option<&'a Page> {
         .iter()
         .filter(|p| page_kind(p) == Some("Tooltip"))
         .find(|p| {
-            page_fields(p).iter().any(|(_, t, c, agg)| {
-                v.fields.iter().any(|b| match &b.field {
-                    FieldRef::Column { table, column } => {
-                        !agg && table.eq_ignore_ascii_case(t) && column.eq_ignore_ascii_case(c)
-                    }
-                    FieldRef::Aggregation { table, column, .. } => {
-                        *agg && table.eq_ignore_ascii_case(t) && column.eq_ignore_ascii_case(c)
-                    }
-                    _ => false,
-                })
-            })
+            page_fields(p)
+                .iter()
+                .any(|f| !f.measure && v.fields.iter().any(|b| field_matches(f, &b.field, false)))
         })
 }
 
@@ -958,6 +1057,35 @@ pub(crate) fn drill_json(d: &Drill, stored_mode: bool) -> Value {
     })
 }
 
+/// The drill roles of a visual that has several (a matrix's Rows and Columns), each with what
+/// its header icons can do: the reader's state for the role it drills, the saved one for the
+/// others (Desktop's header "Drill on" choice). Empty with one role.
+pub(crate) fn roles_json(model: Option<&SemanticModel>, v: &Visual, state: Option<&Drill>) -> Vec<Value> {
+    let Some(vt) = v.visual_type.as_deref().and_then(bicraft_visuals::visual) else {
+        return Vec::new();
+    };
+    let out: Vec<Value> = vt
+        .data_roles
+        .iter()
+        .filter(|r| r.drill)
+        .filter_map(|r| {
+            let h = hierarchy(model, v, Some(&r.name))?;
+            let d = match state {
+                Some(d) if d.hier.role.eq_ignore_ascii_case(&h.role) => d.clone(),
+                _ => stored(v, &h),
+            };
+            let n = d.hier.levels.len();
+            Some(json!({
+                "role": d.hier.role,
+                "can_up": d.bottom > d.top || d.top > 0,
+                "can_down": d.bottom + 1 < n,
+                "mode": d.mode,
+            }))
+        })
+        .collect();
+    if out.len() > 1 { out } else { Vec::new() }
+}
+
 /// The tooltip state as JSON.
 pub(crate) fn tip_json(t: &Tip) -> Value {
     json!({"page": t.page, "visual": t.visual, "point": t.point, "target": t.target})
@@ -985,7 +1113,9 @@ pub(crate) fn through_json(m: &HashMap<String, Through>) -> Vec<Value> {
         .map(|(p, t)| {
             json!({"page": p, "source": {"page": t.source.0, "visual": t.source.1},
                    "values": t.values.iter().map(|(n, f)| json!({"name": n, "filter": f})).collect::<Vec<_>>(),
-                   "kept_filters": t.context.len()})
+                   "point_filters": t.point.len(),
+                   "kept_filters": t.context.len(),
+                   "from_report": t.from.as_ref().map(|(r, p)| json!({"report": r, "page": p}))})
         })
         .collect();
     out.sort_by_key(|x| x.to_string());
@@ -1001,21 +1131,15 @@ pub(crate) fn through_json(m: &HashMap<String, Through>) -> Vec<Value> {
 // `singleVisual.expansionStates` when the reader expanded or collapsed members, and the values
 // drilled into as `filters.byExpr` entries `{name, type: "Categorical", expression: <column>,
 // filter, howCreated: 2}` (2 being `Drill` in the filter schema's `howCreated` order; the
-// bookmark schema numbers it without naming it). The shape follows the schemas; how Desktop
-// fills it is not observed.
+// bookmark schema numbers it without naming it). Desktop 2.160.1151.0 saves a chart drilled
+// into a value this way, the level drilled into listed in `activeProjections` with the shown
+// one (docs/formats/pbir.md, "Bookmarks").
 //
-// The drill mode (a click drills into the point) has no property in the bookmark schema
-// (`SingleVisualConfigState` is closed; its `isDrillDisabled` turns drilling off, a different
-// thing). BIcraft writes it as a formatting-object update of its own, which the schema allows:
-// `singleVisual.objects.merge.bicraftDrill[0].properties.drillMode` = `true`
-// ([`DRILL_MODE_OBJECT`]). Not seen in a Desktop file; Desktop is expected to ignore an object no
-// visual declares.
+// The drill mode (a click drills into the point) is not part of a bookmark: Desktop saves none
+// and applying one leaves the mode as it was, on or off (checked 2.160.1151.0, 2026-12-01).
 
 /// The `howCreated` number of a drill filter in a bookmark (`Auto`, `User`, `Drill`… in order).
 const BOOKMARK_DRILL: u64 = 2;
-/// The formatting object of BIcraft's own that carries the drill mode in a bookmark
-/// (`singleVisual.objects.merge.<this>[0].properties.drillMode`).
-pub(crate) const DRILL_MODE_OBJECT: &str = "bicraftDrill";
 
 /// What a bookmark container holds of a visual's drill state.
 pub(crate) struct Captured {
@@ -1025,24 +1149,6 @@ pub(crate) struct Captured {
     pub expansion: Option<Value>,
     /// `filters.byExpr` entries: the values drilled into.
     pub filters: Vec<Value>,
-    /// The drill mode is on (`singleVisual.objects.merge.bicraftDrill`).
-    pub mode: bool,
-}
-
-/// The `objects.merge` entry that carries the drill mode in a bookmark container.
-pub(crate) fn mode_object() -> Value {
-    json!([{"properties": {"drillMode": {"expr": {"Literal": {"Value": "true"}}}}}])
-}
-
-/// Whether bookmark container `c` turns the drill mode on.
-fn mode_of(c: &Value) -> bool {
-    c.pointer("/singleVisual/objects/merge")
-        .and_then(|m| m.get(DRILL_MODE_OBJECT))
-        .and_then(Value::as_array)
-        .and_then(|l| l.first())
-        .and_then(|e| e.pointer("/properties/drillMode/expr/Literal/Value"))
-        .and_then(Value::as_str)
-        == Some("true")
 }
 
 /// The drill state of visual `v` of `page` the session shows, as a bookmark holds it (`None`:
@@ -1074,7 +1180,6 @@ pub(crate) fn capture(view: &Interactions, page: &str, v: &Visual) -> Option<Cap
         active: Value::Object(active),
         expansion,
         filters,
-        mode: d.mode,
     })
 }
 
@@ -1095,8 +1200,7 @@ fn from_container(v: &Visual, hier: &Hier, c: &Value) -> Option<Drill> {
         .take(MAX_LEVELS)
         .filter(|f| f.get("howCreated").and_then(Value::as_u64) == Some(BOOKMARK_DRILL))
         .collect();
-    let mode = mode_of(c);
-    if active.is_none() && expansion.is_none() && drilled.is_empty() && !mode {
+    if active.is_none() && expansion.is_none() && drilled.is_empty() {
         return None;
     }
     let mut shown = v.clone();
@@ -1152,7 +1256,6 @@ fn from_container(v: &Visual, hier: &Hier, c: &Value) -> Option<Drill> {
         }
     }
     let mut d = stored(&shown, hier);
-    d.mode = mode;
     if hier.matrix
         && let Some(e) = expansion
     {
@@ -1185,15 +1288,24 @@ pub(crate) fn restore<'a>(
             .and_then(Value::as_object)
             .and_then(|a| a.keys().next())
             .map(String::as_str);
-        let want = hierarchy(model, v, role)
-            .or_else(|| hierarchy(model, v, None))
-            .and_then(|h| c.and_then(|c| from_container(v, &h, c)));
+        let hier = hierarchy(model, v, role).or_else(|| hierarchy(model, v, None));
+        let want = hier
+            .as_ref()
+            .and_then(|h| c.and_then(|c| from_container(v, h, c)));
         let before = view.drills.get(&key).cloned();
-        match want {
-            Some(d) => {
+        // the drill mode stays as it was (Desktop's bookmarks do not hold it)
+        let mode = before.as_ref().is_some_and(|d| d.mode);
+        match (want, hier) {
+            (Some(mut d), _) => {
+                d.mode = mode;
                 view.drills.insert(key.clone(), d);
             }
-            None => {
+            (None, Some(h)) if mode => {
+                let mut d = stored(v, &h);
+                d.mode = true;
+                view.drills.insert(key.clone(), d);
+            }
+            (None, _) => {
                 view.drills.remove(&key);
             }
         }

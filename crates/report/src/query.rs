@@ -145,10 +145,19 @@ fn scope_field(b: &FieldBinding) -> bool {
         }
 }
 
-/// The `ScopedEval` scope of `kind` over `fields`: the grouping fields of its role (columns and
-/// hierarchy levels; the public `semanticQuery` schema allows only columns there, and a level
-/// groups by its column), in order; none for the grand total.
-pub fn show_as_scope(kind: ShowAs, fields: &[FieldBinding]) -> Vec<Value> {
+/// The `ScopedEval` scope of `kind`: the role whose fields the total keeps, as a `RoleRef`
+/// (`[{"RoleRef": {"Role": "Columns"}}]`, as Power BI Desktop 2.160.1151.0 saves it, so every
+/// field and hierarchy level of the role is in scope); none for the grand total.
+pub fn show_as_scope(kind: ShowAs) -> Vec<Value> {
+    kind.scope_role()
+        .map(|role| json!({"RoleRef": {"Role": role}}))
+        .into_iter()
+        .collect()
+}
+
+/// BIcraft's scope form before 2026-12-01: the grouping fields of the role (columns and
+/// hierarchy levels), in order; still read.
+fn listed_scope(kind: ShowAs, fields: &[FieldBinding]) -> Vec<Value> {
     let Some(role) = kind.scope_role() else {
         return Vec::new();
     };
@@ -159,21 +168,34 @@ pub fn show_as_scope(kind: ShowAs, fields: &[FieldBinding]) -> Vec<Value> {
         .collect()
 }
 
-/// The PBIR field of `field` shown as `kind` in a visual bound to `fields`:
+/// The PBIR field of `field` shown as `kind`:
 /// `{"Arithmetic": {"Left": f, "Right": {"ScopedEval": {"Expression": f, "Scope": [...]}},
 /// "Operator": 3}}` (3 is Divide in the public `semanticQuery` schema).
-pub fn show_as_json(field: &FieldRef, kind: ShowAs, fields: &[FieldBinding]) -> Value {
+pub fn show_as_json(field: &FieldRef, kind: ShowAs) -> Value {
     let f = field_json(field);
     json!({"Arithmetic": {
         "Left": f,
-        "Right": {"ScopedEval": {"Expression": f, "Scope": show_as_scope(kind, fields)}},
+        "Right": {"ScopedEval": {"Expression": f, "Scope": show_as_scope(kind)}},
         "Operator": 3,
     }})
 }
 
+/// Whether `scope` is `kind`'s: its `RoleRef` (role names compared without case), or the role's
+/// columns of `fields` as BIcraft listed them before.
+fn is_scope_of(kind: ShowAs, scope: &[Value], fields: &[FieldBinding]) -> bool {
+    let Some(role) = kind.scope_role() else {
+        return scope.is_empty();
+    };
+    let role_ref = matches!(scope, [one] if single(one, "RoleRef")
+        .and_then(|r| r.get("Role"))
+        .and_then(Value::as_str)
+        .is_some_and(|r| r.eq_ignore_ascii_case(role)));
+    role_ref || (!scope.is_empty() && listed_scope(kind, fields) == scope)
+}
+
 /// `(field, kind)` of a percentage field: `Arithmetic` Divide of a typed field by its
-/// `ScopedEval` whose scope is empty (grand total) or exactly the `Columns` (column total) or
-/// `Rows` (row total) columns of `fields`. Anything else is no percentage BIcraft models.
+/// `ScopedEval` whose scope is empty (grand total) or the `Columns` (column total) or `Rows`
+/// (row total) role. Anything else is no percentage BIcraft models.
 fn show_as_parts(raw: &Value, fields: &[FieldBinding]) -> Option<(FieldRef, ShowAs)> {
     let a = single(raw, "Arithmetic")?.as_object()?;
     if a.len() != 3 || a.get("Operator")?.as_u64()? != 3 {
@@ -188,7 +210,7 @@ fn show_as_parts(raw: &Value, fields: &[FieldBinding]) -> Option<(FieldRef, Show
     let base = typed_field(left)?;
     let kind = [ShowAs::GrandTotal, ShowAs::ColumnTotal, ShowAs::RowTotal]
         .into_iter()
-        .find(|k| (k.scope_role().is_none() || !scope.is_empty()) && show_as_scope(*k, fields) == *scope)?;
+        .find(|k| is_scope_of(*k, scope, fields))?;
     Some((base, kind))
 }
 
@@ -627,26 +649,15 @@ fn refs(field: &FieldRef, fallback: usize) -> (String, String) {
     }
 }
 
-/// `queryRef` / `nativeQueryRef` of a binding: a percentage field is named after the expression
-/// (`Divide(Sum(Sales.Amount), ScopedEval(Sum(Sales.Amount), []))`, `%GT Sum of Amount`).
-fn binding_refs(binding: &FieldBinding, fields: &[FieldBinding], fallback: usize) -> (String, String) {
+/// `queryRef` / `nativeQueryRef` of a binding: a percentage field keeps its field's `queryRef`,
+/// as Power BI Desktop 2.160.1151.0 saves it, and its name takes the kind's prefix (`%GT Sum of
+/// Amount`; Desktop's prefix is in its UI language).
+fn binding_refs(binding: &FieldBinding, fallback: usize) -> (String, String) {
     let (query_ref, native) = refs(&binding.field, fallback);
-    let Some(kind) = binding.show_as else {
-        return (query_ref, native);
-    };
-    let scope: Vec<String> = fields
-        .iter()
-        .filter(|b| kind.scope_role().is_some_and(|r| b.role.eq_ignore_ascii_case(r)))
-        .filter(|b| scope_field(b))
-        .map(|b| refs(&b.field, 0).0)
-        .collect();
-    (
-        format!(
-            "Divide({query_ref}, ScopedEval({query_ref}, [{}]))",
-            scope.join(", ")
-        ),
-        format!("{} {native}", kind.prefix()),
-    )
+    match binding.show_as {
+        Some(kind) => (query_ref, format!("{} {native}", kind.prefix())),
+        None => (query_ref, native),
+    }
 }
 
 /// `(Entity, Property)` of a raw `Measure` / `Column` expression whose source is an entity
@@ -873,14 +884,14 @@ fn regenerate_projections(raw: Option<&Value>, fields: &[FieldBinding]) -> Optio
             continue;
         }
         let field_of = |b: &FieldBinding| match b.show_as {
-            Some(kind) => show_as_json(&b.field, kind, fields),
+            Some(kind) => show_as_json(&b.field, kind),
             None => field_json(&b.field),
         };
         let projection = match reuse.and_then(|i| pool.get_mut(i)) {
             Some(entry) => {
                 entry.3 = true;
                 let mut p = entry.1.clone();
-                // a percentage's scope follows the fields of its role
+                // a percentage is written in the current form (BIcraft's earlier scope lists updated)
                 if binding.show_as.is_some()
                     && let Some(o) = p.as_object_mut()
                 {
@@ -889,7 +900,7 @@ fn regenerate_projections(raw: Option<&Value>, fields: &[FieldBinding]) -> Optio
                 p
             }
             None => {
-                let (mut query_ref, native) = binding_refs(binding, fields, i);
+                let (mut query_ref, native) = binding_refs(binding, i);
                 if let Some((_, same)) = placed.iter().find(|(f, _)| *f == key) {
                     query_ref = same.clone();
                 } else {
@@ -981,8 +992,9 @@ mod tests {
     }
 
     /// "Show value as": the projection's field is `field / ScopedEval(field, scope)`, the scope
-    /// the `Columns` (column total) or `Rows` (row total) columns; read back to the same binding,
-    /// and the scope follows the role's fields when they change.
+    /// the `Columns` (column total) or `Rows` (row total) role as a `RoleRef`, and the projection
+    /// keeps its field's `queryRef`, as Power BI Desktop 2.160.1151.0 saves them; read back to
+    /// the same binding, as is BIcraft's earlier form (the role's columns listed in the scope).
     #[test]
     fn show_value_as_is_a_scoped_division() {
         let amount = FieldRef::Aggregation {
@@ -1005,13 +1017,10 @@ mod tests {
             p["field"]["Arithmetic"]["Right"]["ScopedEval"],
             json!({"Expression": field_json(&amount), "Scope": []})
         );
-        assert_eq!(
-            p["queryRef"],
-            "Divide(Sum(Sales.Amount), ScopedEval(Sum(Sales.Amount), []))"
-        );
+        assert_eq!(p["queryRef"], "Sum(Sales.Amount)");
         assert_eq!(p["nativeQueryRef"], "%GT Sum of Amount");
         assert_eq!(derive(Some(&q)), fields);
-        // column and row totals keep the Columns / Rows columns
+        // column and row totals keep the Columns / Rows role
         for (kind, role, col_name) in [
             (ShowAs::ColumnTotal, "Columns", "Year"),
             (ShowAs::RowTotal, "Rows", "Region"),
@@ -1024,22 +1033,24 @@ mod tests {
             let p = &q["queryState"]["Values"]["projections"][0];
             assert_eq!(
                 p["field"]["Arithmetic"]["Right"]["ScopedEval"]["Scope"],
-                json!([field_json(&col(col_name))]),
+                json!([{"RoleRef": {"Role": role}}]),
                 "{role}"
             );
+            // BIcraft's earlier form, the role's columns, reads as the same percentage
+            let mut old = q.clone();
+            old["queryState"]["Values"]["projections"][0]["field"]["Arithmetic"]["Right"]["ScopedEval"]["Scope"] =
+                json!([field_json(&col(col_name))]);
+            assert_eq!(derive(Some(&old)), f, "{role}");
             assert_eq!(derive(Some(&q)), f, "{role}");
-            // another Columns / Rows field: the reused projection's scope follows
+            // another Columns / Rows field: the role still names them all
             // (after the role's own field: the query keeps the fields role by role)
             let mut more = f.clone();
             let at = more.iter().rposition(|x| x.role == role).map_or(0, |i| i + 1);
             more.insert(at, b(role, col("City")));
             let q2 = regenerate(Some(&q), &more).unwrap();
             assert_eq!(
-                q2["queryState"]["Values"]["projections"][0]["field"]["Arithmetic"]["Right"]["ScopedEval"]
-                    ["Scope"]
-                    .as_array()
-                    .map(Vec::len),
-                Some(2)
+                q2["queryState"]["Values"]["projections"][0]["field"]["Arithmetic"]["Right"]["ScopedEval"]["Scope"],
+                json!([{"RoleRef": {"Role": role}}])
             );
             assert_eq!(derive(Some(&q2)), more);
         }

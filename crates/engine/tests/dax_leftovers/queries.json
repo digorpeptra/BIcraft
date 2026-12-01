@@ -1,0 +1,3062 @@
+[
+ {
+  "id": "cal-001",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", TOTALWTD([Q], YMQ))",
+  "ordered": false
+ },
+ {
+  "id": "cal-002",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE([Q], DATEADD(Fiscal, -1, MONTH)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-003",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", COUNTROWS(DATESYTD(Greg, \"6-30\")))",
+  "ordered": false
+ },
+ {
+  "id": "cal-004",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", TOTALWTD([Q], Cal[Date]))",
+  "ordered": false
+ },
+ {
+  "id": "cal-005",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", COUNTROWS(STARTOFWEEK(Cal[Date])))",
+  "ordered": false
+ },
+ {
+  "id": "cal-006",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", COUNTROWS(DATESBETWEEN(YMQ, BLANK(), BLANK())))",
+  "ordered": false
+ },
+ {
+  "id": "cal-007",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(TOTALYTD([Q], Greg), Cal[Year] = 2024, Cal[MonthSort] = 3))",
+  "ordered": false
+ },
+ {
+  "id": "cal-008",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CLOSINGBALANCEYEAR([Q], Greg), Cal[Year] = 2024, Cal[MonthSort] = 3))",
+  "ordered": false
+ },
+ {
+  "id": "cal-009",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(TOTALYTD([Q], Greg), Cal[Year] = 2024, Cal[MonthNo] = 3))",
+  "ordered": false
+ },
+ {
+  "id": "cal-010",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(TOTALYTD([Q], Greg), Cal[Date] = DATE(2024, 5, 15), Cal[IsWorking] = TRUE()))",
+  "ordered": false
+ },
+ {
+  "id": "cal-011",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(TOTALYTD([Q], Greg), Cal[Date] = DATE(2024, 5, 15), Stock[Day] <= DATE(2024, 1, 31)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-012",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], DATEADD(YMQ, -1, QUARTER)), Cal[Year] = 2024, Cal[MonthNo] = 4))",
+  "ordered": false
+ },
+ {
+  "id": "cal-013",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], DATEADD(YMQ, -1, QUARTER)), Cal[Year] = 2024, Cal[MonthNo] = 5))",
+  "ordered": false
+ },
+ {
+  "id": "cal-014",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], DATEADD(YMQ, -1, QUARTER)), Cal[Year] = 2024, Cal[MonthNo] = 1))",
+  "ordered": false
+ },
+ {
+  "id": "cal-015",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], DATEADD(Greg, 1, MONTH)), DATESBETWEEN(Cal[Date], DATE(2023, 2, 25), DATE(2023, 2, 28))))",
+  "ordered": false
+ },
+ {
+  "id": "cal-016",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), DATEADD(Greg, 1, MONTH)), DATESBETWEEN(Cal[Date], DATE(2023, 2, 25), DATE(2023, 2, 28))), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-017",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), DATEADD(Greg, 1, MONTH)), DATESBETWEEN(Cal[Date], DATE(2023, 2, 25), DATE(2023, 2, 28))), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-018",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], DATEADD(Greg, 1, MONTH, EXTENDING)), DATESBETWEEN(Cal[Date], DATE(2023, 2, 25), DATE(2023, 2, 28))))",
+  "ordered": false
+ },
+ {
+  "id": "cal-019",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), DATEADD(Greg, 1, MONTH, EXTENDING)), DATESBETWEEN(Cal[Date], DATE(2023, 2, 25), DATE(2023, 2, 28))), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-020",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), DATEADD(Greg, 1, MONTH, EXTENDING)), DATESBETWEEN(Cal[Date], DATE(2023, 2, 25), DATE(2023, 2, 28))), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-021",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], DATEADD(Greg, 1, MONTH, PRECISE)), DATESBETWEEN(Cal[Date], DATE(2023, 2, 25), DATE(2023, 2, 28))))",
+  "ordered": false
+ },
+ {
+  "id": "cal-022",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), DATEADD(Greg, 1, MONTH, PRECISE)), DATESBETWEEN(Cal[Date], DATE(2023, 2, 25), DATE(2023, 2, 28))), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-023",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), DATEADD(Greg, 1, MONTH, PRECISE)), DATESBETWEEN(Cal[Date], DATE(2023, 2, 25), DATE(2023, 2, 28))), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-024",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], DATEADD(Greg, 1, MONTH, ENDALIGNED)), DATESBETWEEN(Cal[Date], DATE(2023, 2, 25), DATE(2023, 2, 28))))",
+  "ordered": false
+ },
+ {
+  "id": "cal-025",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), DATEADD(Greg, 1, MONTH, ENDALIGNED)), DATESBETWEEN(Cal[Date], DATE(2023, 2, 25), DATE(2023, 2, 28))), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-026",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), DATEADD(Greg, 1, MONTH, ENDALIGNED)), DATESBETWEEN(Cal[Date], DATE(2023, 2, 25), DATE(2023, 2, 28))), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-027",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], DATEADD(Greg, 1, MONTH, ENDALIGNED)), Cal[Date] = DATE(2023, 2, 28)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-028",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), DATEADD(Greg, 1, MONTH, ENDALIGNED)), Cal[Date] = DATE(2023, 2, 28)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-029",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), DATEADD(Greg, 1, MONTH, ENDALIGNED)), Cal[Date] = DATE(2023, 2, 28)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-030",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], DATEADD(Greg, 1, MONTH, ENDALIGNED)), Cal[Date] = DATE(2023, 2, 27)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-031",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), DATEADD(Greg, 1, MONTH, ENDALIGNED)), Cal[Date] = DATE(2023, 2, 27)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-032",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), DATEADD(Greg, 1, MONTH, ENDALIGNED)), Cal[Date] = DATE(2023, 2, 27)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-033",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], DATEADD(Greg, -1, MONTH)), Cal[Date] = DATE(2023, 3, 31)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-034",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], DATEADD(Greg, -1, MONTH, EXTENDING, BLANKS)), Cal[Date] = DATE(2023, 3, 31)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-035",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], DATEADD(Greg, -1, MONTH, EXTENDING, ANCHORED)), Cal[Date] = DATE(2023, 3, 31)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-036",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), DATEADD(Greg, -1, MONTH, EXTENDING, ANCHORED)), Cal[Date] = DATE(2023, 3, 31)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-037",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), DATEADD(Greg, -1, MONTH, EXTENDING, ANCHORED)), Cal[Date] = DATE(2023, 3, 31)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-038",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE([Q], DATEADD(Greg, 1, MONTH, SIDEWAYS)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-039",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], DATEADD(Greg, 1, MONTH)), DATESBETWEEN(Cal[Date], DATE(2024, 3, 3), DATE(2024, 3, 10))))",
+  "ordered": false
+ },
+ {
+  "id": "cal-040",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), DATEADD(Greg, 1, MONTH)), DATESBETWEEN(Cal[Date], DATE(2024, 3, 3), DATE(2024, 3, 10))), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-041",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), DATEADD(Greg, 1, MONTH)), DATESBETWEEN(Cal[Date], DATE(2024, 3, 3), DATE(2024, 3, 10))), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-042",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], DATEADD(Greg, 1, MONTH)), Cal[Month] = \"2024-02\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-043",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), DATEADD(Greg, 1, MONTH)), Cal[Month] = \"2024-02\"), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-044",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), DATEADD(Greg, 1, MONTH)), Cal[Month] = \"2024-02\"), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-045",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], DATEADD(Greg, -1, MONTH)), Cal[Month] = \"2024-03\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-046",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), DATEADD(Greg, -1, MONTH)), Cal[Month] = \"2024-03\"), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-047",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), DATEADD(Greg, -1, MONTH)), Cal[Month] = \"2024-03\"), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-048",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], DATEADD(Greg, -1, WEEK)), Cal[Date] = DATE(2024, 5, 15)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-049",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), DATEADD(Greg, -1, WEEK)), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-050",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), DATEADD(Greg, -1, WEEK)), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-051",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], DATEADD(Greg, -3, DAY)), Cal[Date] = DATE(2024, 5, 15)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-052",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), DATEADD(Greg, -3, DAY)), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-053",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), DATEADD(Greg, -3, DAY)), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-054",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], DATEADD(Greg, 1, QUARTER)), Cal[Date] = DATE(2024, 5, 15)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-055",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), DATEADD(Greg, 1, QUARTER)), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-056",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), DATEADD(Greg, 1, QUARTER)), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-057",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], DATEADD(Greg, -1, YEAR)), Cal[Month] = \"2024-02\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-058",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), DATEADD(Greg, -1, YEAR)), Cal[Month] = \"2024-02\"), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-059",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), DATEADD(Greg, -1, YEAR)), Cal[Month] = \"2024-02\"), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-060",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], DATEADD(Greg, 1, MONTH)), Cal[Week] = \"2024-05-13\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-061",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), DATEADD(Greg, 1, MONTH)), Cal[Week] = \"2024-05-13\"), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-062",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), DATEADD(Greg, 1, MONTH)), Cal[Week] = \"2024-05-13\"), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-063",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Biz[Date]), DATEADD(Business, -2, DAY)), Biz[Date] = DATE(2024, 5, 14)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-064",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], DATEADD(Greg, 3, YEAR)), Cal[Date] = DATE(2024, 5, 15)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-065",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], DATESYTD(Greg)), Cal[Date] = DATE(2024, 5, 15)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-066",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), DATESYTD(Greg)), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-067",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), DATESYTD(Greg)), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-068",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], DATESQTD(Greg)), Cal[Date] = DATE(2024, 5, 15)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-069",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), DATESQTD(Greg)), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-070",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), DATESQTD(Greg)), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-071",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], DATESMTD(Greg)), Cal[Date] = DATE(2024, 5, 15)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-072",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), DATESMTD(Greg)), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-073",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), DATESMTD(Greg)), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-074",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], DATESWTD(Greg)), Cal[Date] = DATE(2024, 5, 15)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-075",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), DATESWTD(Greg)), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-076",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), DATESWTD(Greg)), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-077",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], DATESYTD(Fiscal)), Cal[Date] = DATE(2024, 5, 15)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-078",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), DATESYTD(Fiscal)), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-079",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), DATESYTD(Fiscal)), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-080",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(COUNTROWS(DATESYTD(Greg)), Cal[Date] = DATE(2024, 5, 15)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-081",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(COUNTROWS(DATESYTD(YMQ)), Cal[Year] = 2024, Cal[MonthNo] = 5))",
+  "ordered": false
+ },
+ {
+  "id": "cal-082",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], DATESQTD(YMQ)), Cal[Year] = 2024, Cal[MonthNo] = 5))",
+  "ordered": false
+ },
+ {
+  "id": "cal-083",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], DATESBETWEEN(Greg, DATE(2024, 2, 1), DATE(2024, 2, 10)))))",
+  "ordered": false
+ },
+ {
+  "id": "cal-084",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), DATESBETWEEN(Greg, DATE(2024, 2, 1), DATE(2024, 2, 10)))), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-085",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), DATESBETWEEN(Greg, DATE(2024, 2, 1), DATE(2024, 2, 10)))), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-086",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], DATESBETWEEN(Greg, BLANK(), DATE(2024, 2, 10)))))",
+  "ordered": false
+ },
+ {
+  "id": "cal-087",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), DATESBETWEEN(Greg, BLANK(), DATE(2024, 2, 10)))), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-088",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), DATESBETWEEN(Greg, BLANK(), DATE(2024, 2, 10)))), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-089",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], DATESBETWEEN(Greg, DATE(2020, 1, 1), DATE(2024, 2, 10)))))",
+  "ordered": false
+ },
+ {
+  "id": "cal-090",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), DATESBETWEEN(Greg, DATE(2020, 1, 1), DATE(2024, 2, 10)))), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-091",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), DATESBETWEEN(Greg, DATE(2020, 1, 1), DATE(2024, 2, 10)))), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-092",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], DATESBETWEEN(Greg, DATE(2024, 12, 1), BLANK()))))",
+  "ordered": false
+ },
+ {
+  "id": "cal-093",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), DATESBETWEEN(Greg, DATE(2024, 12, 1), BLANK()))), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-094",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), DATESBETWEEN(Greg, DATE(2024, 12, 1), BLANK()))), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-095",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], DATESINPERIOD(Greg, DATE(2024, 2, 29), -6, MONTH))))",
+  "ordered": false
+ },
+ {
+  "id": "cal-096",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), DATESINPERIOD(Greg, DATE(2024, 2, 29), -6, MONTH))), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-097",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), DATESINPERIOD(Greg, DATE(2024, 2, 29), -6, MONTH))), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-098",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], DATESINPERIOD(Greg, DATE(2024, 2, 29), -6, MONTH, PRECISE))))",
+  "ordered": false
+ },
+ {
+  "id": "cal-099",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), DATESINPERIOD(Greg, DATE(2024, 2, 29), -6, MONTH, PRECISE))), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-100",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), DATESINPERIOD(Greg, DATE(2024, 2, 29), -6, MONTH, PRECISE))), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-101",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], DATESINPERIOD(Greg, DATE(2024, 2, 29), -6, MONTH, ENDALIGNED))))",
+  "ordered": false
+ },
+ {
+  "id": "cal-102",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), DATESINPERIOD(Greg, DATE(2024, 2, 29), -6, MONTH, ENDALIGNED))), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-103",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), DATESINPERIOD(Greg, DATE(2024, 2, 29), -6, MONTH, ENDALIGNED))), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-104",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], DATESINPERIOD(Greg, DATE(2024, 1, 10), 7, DAY))))",
+  "ordered": false
+ },
+ {
+  "id": "cal-105",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), DATESINPERIOD(Greg, DATE(2024, 1, 10), 7, DAY))), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-106",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), DATESINPERIOD(Greg, DATE(2024, 1, 10), 7, DAY))), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-107",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], DATESINPERIOD(Greg, DATE(2024, 6, 30), -1, YEAR))))",
+  "ordered": false
+ },
+ {
+  "id": "cal-108",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), DATESINPERIOD(Greg, DATE(2024, 6, 30), -1, YEAR))), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-109",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), DATESINPERIOD(Greg, DATE(2024, 6, 30), -1, YEAR))), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-110",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], DATESINPERIOD(Fiscal, DATE(2024, 6, 30), -1, YEAR))))",
+  "ordered": false
+ },
+ {
+  "id": "cal-111",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), DATESINPERIOD(Fiscal, DATE(2024, 6, 30), -1, YEAR))), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-112",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), DATESINPERIOD(Fiscal, DATE(2024, 6, 30), -1, YEAR))), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-113",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], DATESINPERIOD(Greg, MAX(Cal[Date]), -7, DAY)), Cal[Month] = \"2024-03\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-114",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE([Q], DATESINPERIOD(Greg, DATE(2030, 1, 1), -1, YEAR)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-115",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE([Q], DATESINPERIOD(Greg, DATE(2024, 1, 10), 0, DAY)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-116",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], PREVIOUSDAY(PREVIOUSMONTH(Greg))), Cal[Date] = DATE(2024, 5, 15)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-117",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(COUNTROWS(PREVIOUSDAY(PREVIOUSMONTH(Greg))), Cal[Date] = DATE(2024, 5, 15)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-118",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(COUNTROWS(SAMEPERIODLASTYEAR(DATESYTD(Greg))), Cal[Date] = DATE(2024, 5, 15)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-119",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(COUNTROWS(DATESBETWEEN(NEXTYEAR(Greg), BLANK(), BLANK())), Cal[Date] = DATE(2024, 5, 15)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-120",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(TOTALYTD([Q], DATEADD(Greg, -1, YEAR)), Cal[Date] = DATE(2024, 5, 15)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-121",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CLOSINGBALANCEMONTH([Q], PREVIOUSYEAR(Greg)), Cal[Date] = DATE(2024, 5, 15)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-122",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], CALCULATETABLE(PREVIOUSDAY(Greg), PREVIOUSMONTH(Greg))), Cal[Date] = DATE(2024, 5, 15)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-123",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), CALCULATETABLE(PREVIOUSDAY(Greg), PREVIOUSMONTH(Greg))), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-124",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), CALCULATETABLE(PREVIOUSDAY(Greg), PREVIOUSMONTH(Greg))), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-125",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], PARALLELPERIOD(Greg, -1, YEAR)), Cal[Date] = DATE(2024, 5, 15)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-126",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), PARALLELPERIOD(Greg, -1, YEAR)), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-127",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), PARALLELPERIOD(Greg, -1, YEAR)), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-128",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], PARALLELPERIOD(Greg, -1, MONTH)), Cal[Date] = DATE(2024, 5, 15)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-129",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), PARALLELPERIOD(Greg, -1, MONTH)), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-130",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), PARALLELPERIOD(Greg, -1, MONTH)), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-131",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], PARALLELPERIOD(Greg, 1, QUARTER)), Cal[Date] = DATE(2024, 5, 15)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-132",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), PARALLELPERIOD(Greg, 1, QUARTER)), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-133",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), PARALLELPERIOD(Greg, 1, QUARTER)), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-134",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], PARALLELPERIOD(Greg, -1, WEEK)), Cal[Date] = DATE(2024, 5, 15)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-135",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), PARALLELPERIOD(Greg, -1, WEEK)), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-136",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), PARALLELPERIOD(Greg, -1, WEEK)), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-137",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], PARALLELPERIOD(Fiscal, -1, YEAR)), Cal[Date] = DATE(2024, 5, 15)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-138",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), PARALLELPERIOD(Fiscal, -1, YEAR)), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-139",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), PARALLELPERIOD(Fiscal, -1, YEAR)), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-140",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], PARALLELPERIOD(Greg, 2, MONTH)), DATESBETWEEN(Cal[Date], DATE(2024, 2, 20), DATE(2024, 3, 5))))",
+  "ordered": false
+ },
+ {
+  "id": "cal-141",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), PARALLELPERIOD(Greg, 2, MONTH)), DATESBETWEEN(Cal[Date], DATE(2024, 2, 20), DATE(2024, 3, 5))), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-142",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), PARALLELPERIOD(Greg, 2, MONTH)), DATESBETWEEN(Cal[Date], DATE(2024, 2, 20), DATE(2024, 3, 5))), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-143",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], PARALLELPERIOD(Greg, 5, YEAR)), Cal[Date] = DATE(2024, 5, 15)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-144",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], PREVIOUSWEEK(Greg)), Cal[Date] = DATE(2024, 5, 15)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-145",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), PREVIOUSWEEK(Greg)), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-146",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), PREVIOUSWEEK(Greg)), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-147",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], NEXTWEEK(Greg)), Cal[Date] = DATE(2024, 5, 15)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-148",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), NEXTWEEK(Greg)), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-149",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), NEXTWEEK(Greg)), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-150",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], PREVIOUSMONTH(Greg)), Cal[Date] = DATE(2024, 5, 15)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-151",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), PREVIOUSMONTH(Greg)), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-152",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), PREVIOUSMONTH(Greg)), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-153",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], NEXTMONTH(Greg)), Cal[Date] = DATE(2024, 5, 15)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-154",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), NEXTMONTH(Greg)), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-155",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), NEXTMONTH(Greg)), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-156",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], PREVIOUSQUARTER(Greg)), Cal[Date] = DATE(2024, 5, 15)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-157",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), PREVIOUSQUARTER(Greg)), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-158",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), PREVIOUSQUARTER(Greg)), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-159",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], NEXTQUARTER(Greg)), Cal[Date] = DATE(2024, 5, 15)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-160",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), NEXTQUARTER(Greg)), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-161",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), NEXTQUARTER(Greg)), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-162",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], PREVIOUSYEAR(Greg)), Cal[Date] = DATE(2024, 5, 15)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-163",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), PREVIOUSYEAR(Greg)), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-164",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), PREVIOUSYEAR(Greg)), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-165",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], PREVIOUSDAY(Greg)), Cal[Date] = DATE(2024, 5, 15)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-166",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), PREVIOUSDAY(Greg)), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-167",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), PREVIOUSDAY(Greg)), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-168",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], NEXTDAY(Greg)), Cal[Date] = DATE(2024, 5, 15)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-169",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), NEXTDAY(Greg)), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-170",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), NEXTDAY(Greg)), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-171",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], PREVIOUSYEAR(Fiscal)), Cal[Date] = DATE(2024, 5, 15)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-172",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), PREVIOUSYEAR(Fiscal)), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-173",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), PREVIOUSYEAR(Fiscal)), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-174",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], NEXTYEAR(Greg)), Cal[Date] = DATE(2024, 5, 15)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-175",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], PREVIOUSMONTH(Greg)), DATESBETWEEN(Cal[Date], DATE(2024, 2, 20), DATE(2024, 3, 5))))",
+  "ordered": false
+ },
+ {
+  "id": "cal-176",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), PREVIOUSMONTH(Greg)), DATESBETWEEN(Cal[Date], DATE(2024, 2, 20), DATE(2024, 3, 5))), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-177",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), PREVIOUSMONTH(Greg)), DATESBETWEEN(Cal[Date], DATE(2024, 2, 20), DATE(2024, 3, 5))), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-178",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], NEXTMONTH(Greg)), DATESBETWEEN(Cal[Date], DATE(2024, 2, 20), DATE(2024, 3, 5))))",
+  "ordered": false
+ },
+ {
+  "id": "cal-179",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), NEXTMONTH(Greg)), DATESBETWEEN(Cal[Date], DATE(2024, 2, 20), DATE(2024, 3, 5))), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-180",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), NEXTMONTH(Greg)), DATESBETWEEN(Cal[Date], DATE(2024, 2, 20), DATE(2024, 3, 5))), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-181",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Biz[Date]), PREVIOUSDAY(Business)), Biz[Date] = DATE(2024, 5, 13)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-182",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Biz[Date]), NEXTDAY(Business)), Biz[Date] = DATE(2024, 5, 10)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "win-001",
+  "model": "win",
+  "query": "EVALUATE ADDMISSINGITEMS(Region[Region], SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Region[Region], \"IsTotal\"), \"T\", [Total]), ROLLUPISSUBTOTAL(Region[Region], [IsTotal]))",
+  "ordered": false
+ },
+ {
+  "id": "win-002",
+  "model": "win",
+  "query": "EVALUATE ADDMISSINGITEMS(Region[Region], SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Region[Region], \"IsTotal\"), \"T\", [Total]), ROLLUPISSUBTOTAL(Region[Region], [IsTotal], TREATAS({\"East\"}, Region[Region])))",
+  "ordered": false
+ },
+ {
+  "id": "win-003",
+  "model": "win",
+  "query": "EVALUATE ADDMISSINGITEMS(Region[Region], SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Region[Region], \"IsTotal\"), \"T\", [Total]), ROLLUPISSUBTOTAL(TREATAS({\"East\"}, Region[Region]), Region[Region], [IsTotal]))",
+  "ordered": false
+ },
+ {
+  "id": "win-004",
+  "model": "win",
+  "query": "EVALUATE ADDMISSINGITEMS(Region[Region], SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Region[Region], \"IsTotal\"), \"T\", [Total]), ROLLUPISSUBTOTAL(Region[Region], [IsTotal], TREATAS({\"East\"}, Region[Region]), TREATAS({\"West\"}, Region[Region])))",
+  "ordered": false
+ },
+ {
+  "id": "cal-183",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], SAMEPERIODLASTYEAR(Greg)), Cal[Date] = DATE(2024, 2, 29)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-184",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), SAMEPERIODLASTYEAR(Greg)), Cal[Date] = DATE(2024, 2, 29)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-185",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), SAMEPERIODLASTYEAR(Greg)), Cal[Date] = DATE(2024, 2, 29)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-186",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], SAMEPERIODLASTYEAR(Greg)), Cal[Month] = \"2024-02\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-187",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), SAMEPERIODLASTYEAR(Greg)), Cal[Month] = \"2024-02\"), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-188",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), SAMEPERIODLASTYEAR(Greg)), Cal[Month] = \"2024-02\"), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-189",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], SAMEPERIODLASTYEAR(Greg)), Cal[Year] = 2024))",
+  "ordered": false
+ },
+ {
+  "id": "cal-190",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), SAMEPERIODLASTYEAR(Greg)), Cal[Year] = 2024), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-191",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), SAMEPERIODLASTYEAR(Greg)), Cal[Year] = 2024), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-192",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(MINX(STARTOFWEEK(Greg), Cal[Date]), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-193",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], STARTOFWEEK(Greg)), Cal[Date] = DATE(2024, 5, 15)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-194",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(MINX(ENDOFWEEK(Greg), Cal[Date]), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-195",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], ENDOFWEEK(Greg)), Cal[Date] = DATE(2024, 5, 15)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-196",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(MINX(STARTOFMONTH(Greg), Cal[Date]), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-197",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], STARTOFMONTH(Greg)), Cal[Date] = DATE(2024, 5, 15)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-198",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(MINX(ENDOFMONTH(Greg), Cal[Date]), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-199",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], ENDOFMONTH(Greg)), Cal[Date] = DATE(2024, 5, 15)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-200",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(MINX(STARTOFQUARTER(Greg), Cal[Date]), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-201",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], STARTOFQUARTER(Greg)), Cal[Date] = DATE(2024, 5, 15)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-202",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(MINX(ENDOFQUARTER(Greg), Cal[Date]), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-203",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], ENDOFQUARTER(Greg)), Cal[Date] = DATE(2024, 5, 15)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-204",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(MINX(STARTOFYEAR(Greg), Cal[Date]), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-205",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], STARTOFYEAR(Greg)), Cal[Date] = DATE(2024, 5, 15)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-206",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(MINX(ENDOFYEAR(Greg), Cal[Date]), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-207",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], ENDOFYEAR(Greg)), Cal[Date] = DATE(2024, 5, 15)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-208",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(MINX(STARTOFWEEK(Greg), Cal[Date]), Cal[Date] = DATE(2023, 1, 1)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-209",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(MINX(ENDOFYEAR(Fiscal), Cal[Date]), Cal[Date] = DATE(2024, 5, 15)), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-210",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(MINX(STARTOFMONTH(Greg), Cal[Date]), DATESBETWEEN(Cal[Date], DATE(2024, 2, 20), DATE(2024, 3, 5))), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-211",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(MINX(ENDOFMONTH(Greg), Cal[Date]), DATESBETWEEN(Cal[Date], DATE(2024, 2, 20), DATE(2024, 3, 5))), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-212",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(MINX(FIRSTDATE(Greg), Cal[Date]), DATESBETWEEN(Cal[Date], DATE(2024, 2, 20), DATE(2024, 3, 5))), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-213",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(MINX(LASTDATE(Greg), Cal[Date]), DATESBETWEEN(Cal[Date], DATE(2024, 2, 20), DATE(2024, 3, 5))), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-214",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(COUNTROWS(STARTOFMONTH(Greg)), Cal[Year] = 2030))",
+  "ordered": false
+ },
+ {
+  "id": "cal-215",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], PARALLELPERIOD(GregTR, -1, YEAR)), Cal[Year] = 2024, Cal[Workday] = TRUE()))",
+  "ordered": false
+ },
+ {
+  "id": "cal-216",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], DATEADD(GregTR, -1, YEAR)), Cal[Year] = 2024, Cal[Workday] = TRUE()))",
+  "ordered": false
+ },
+ {
+  "id": "cal-217",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], SAMEPERIODLASTYEAR(GregTR)), Cal[Year] = 2024, Cal[Workday] = TRUE()))",
+  "ordered": false
+ },
+ {
+  "id": "cal-218",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], PARALLELPERIOD(Greg, -1, YEAR)), Cal[Year] = 2024, Cal[IsWorking] = TRUE()))",
+  "ordered": false
+ },
+ {
+  "id": "cal-219",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], DATEADD(Greg, -1, YEAR)), Cal[Year] = 2024, Cal[IsWorking] = TRUE()))",
+  "ordered": false
+ },
+ {
+  "id": "cal-220",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(COUNTROWS(DISTINCT(SELECTCOLUMNS(PARALLELPERIOD(GregTR, -1, YEAR), \"w\", Cal[Workday]))), Cal[Year] = 2024, Cal[IsWorking] = TRUE()))",
+  "ordered": false
+ },
+ {
+  "id": "cal-221",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(TOTALYTD([Q], Greg), Cal[Date] = DATE(2024, 5, 15)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-222",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(TOTALQTD([Q], Greg), Cal[Date] = DATE(2024, 5, 15)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-223",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(TOTALMTD([Q], Greg), Cal[Date] = DATE(2024, 5, 15)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-224",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(TOTALWTD([Q], Greg), Cal[Date] = DATE(2024, 5, 15)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-225",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(TOTALYTD([Q], Fiscal), Cal[Date] = DATE(2024, 5, 15)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-226",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(TOTALYTD([Q], Greg, Cal[MonthNo] = 2), Cal[Date] = DATE(2024, 5, 15)))",
+  "ordered": false
+ },
+ {
+  "id": "cal-227",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(TOTALYTD([Q], Greg), Cal[Month] = \"2024-03\"))",
+  "ordered": false
+ },
+ {
+  "id": "cal-228",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", SUMX(FILTER(VALUES(Cal[Month]), Cal[Month] IN {\"2024-01\", \"2024-02\"}), TOTALYTD([Q], Greg)))",
+  "ordered": false
+ },
+ {
+  "id": "win-005",
+  "model": "win",
+  "query": "EVALUATE ADDMISSINGITEMS(Region[Region], Sales[Product], ADDCOLUMNS(SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Region[Region], \"IsR\"), Sales[Product], \"T\", [Total]), \"IsP\", FALSE()), ROLLUPISSUBTOTAL(Region[Region], [IsR]), ROLLUPISSUBTOTAL(Sales[Product], [IsP]))",
+  "ordered": false
+ },
+ {
+  "id": "win-006",
+  "model": "win",
+  "query": "EVALUATE ADDCOLUMNS(SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Region[Region], \"IsR\"), Sales[Product], \"T\", [Total]), \"IsP\", FALSE())",
+  "ordered": false
+ },
+ {
+  "id": "win-007",
+  "model": "win",
+  "query": "EVALUATE ADDMISSINGITEMS(Region[Region], SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Region[Region], \"IsTotal\"), \"T\", [Total]), ROLLUPISSUBTOTAL(Region[Region], [IsTotal])) ORDER BY [IsTotal], Region[Region]",
+  "ordered": true
+ },
+ {
+  "id": "win-008",
+  "model": "win",
+  "query": "EVALUATE ADDMISSINGITEMS(SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Region[Region], \"IsTotal\"), \"T\", [Total]), ROLLUPISSUBTOTAL(ROLLUPGROUP(Region[Region]), [IsTotal])) ORDER BY [IsTotal], Region[Region]",
+  "ordered": true
+ },
+ {
+  "id": "win-009",
+  "model": "win",
+  "query": "EVALUATE ADDMISSINGITEMS(Region[Region], FILTER(SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Region[Region], \"IsTotal\"), \"T\", [Total]), [T] > 1000), ROLLUPISSUBTOTAL(Region[Region], [IsTotal])) ORDER BY [IsTotal], Region[Region]",
+  "ordered": true
+ },
+ {
+  "id": "win-010",
+  "model": "win",
+  "query": "EVALUATE ADDMISSINGITEMS(Region[Region], SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Region[Region], \"IsTotal\"), TREATAS({\"East\", \"North\"}, Region[Region]), \"T\", [Total]), ROLLUPISSUBTOTAL(Region[Region], [IsTotal]), TREATAS({\"East\", \"North\"}, Region[Region])) ORDER BY [IsTotal], Region[Region]",
+  "ordered": true
+ },
+ {
+  "id": "win-011",
+  "model": "win",
+  "query": "EVALUATE ADDMISSINGITEMS(Region[Region], SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Region[Region], \"IsTotal\"), \"T\", [Total]), ROLLUPISSUBTOTAL(Region[Region], [Nope]))",
+  "ordered": false
+ },
+ {
+  "id": "win-012",
+  "model": "win",
+  "query": "EVALUATE ADDMISSINGITEMS(Region[Region], SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Region[Region], \"IsTotal\"), \"T\", [Total]), ROLLUPISSUBTOTAL(Region[Region]))",
+  "ordered": false
+ },
+ {
+  "id": "win-013",
+  "model": "win",
+  "query": "EVALUATE ADDMISSINGITEMS(Region[Region], SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Region[Region], \"IsTotal\"), \"T\", [Total]), ROLLUPISSUBTOTAL(TREATAS({\"East\"}, Region[Region]), TREATAS({\"West\"}, Region[Region]), Region[Region], [IsTotal]))",
+  "ordered": false
+ },
+ {
+  "id": "win-014",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", COUNTROWS(OFFSET(1, ALL(Sales[Id]), ORDERBY(Sales[Id]), ROWS)))",
+  "ordered": false
+ },
+ {
+  "id": "win-015",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", [Form0])",
+  "ordered": false
+ },
+ {
+  "id": "win-016",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", [Form1])",
+  "ordered": false
+ },
+ {
+  "id": "win-017",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", [Form2])",
+  "ordered": false
+ },
+ {
+  "id": "week-001",
+  "model": "week",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Cal[Week], \"c\", CLOSINGBALANCEWEEK([Stock Qty], Weekly), \"o\", OPENINGBALANCEWEEK([Stock Qty], Weekly)) ORDER BY Cal[Week]",
+  "ordered": true
+ },
+ {
+  "id": "week-002",
+  "model": "week",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CLOSINGBALANCEWEEK([Stock Qty], Weekly), Cal[Date] = DATE(2024, 1, 10)))",
+  "ordered": false
+ },
+ {
+  "id": "week-003",
+  "model": "week",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(OPENINGBALANCEWEEK([Stock Qty], Weekly), Cal[Date] = DATE(2024, 1, 10)))",
+  "ordered": false
+ },
+ {
+  "id": "week-004",
+  "model": "week",
+  "query": "EVALUATE ROW(\"v\", CLOSINGBALANCEWEEK([Stock Qty], Weekly))",
+  "ordered": false
+ },
+ {
+  "id": "week-005",
+  "model": "week",
+  "query": "EVALUATE ROW(\"v\", OPENINGBALANCEWEEK([Stock Qty], Weekly))",
+  "ordered": false
+ },
+ {
+  "id": "week-006",
+  "model": "week",
+  "query": "EVALUATE ROW(\"v\", SUMX(VALUES(Cal[Week]), CLOSINGBALANCEWEEK([Stock Qty], Weekly)))",
+  "ordered": false
+ },
+ {
+  "id": "week-007",
+  "model": "week",
+  "query": "EVALUATE ROW(\"v\", CLOSINGBALANCEWEEK([Stock Qty], Weekly, Stock[Qty] > 100))",
+  "ordered": false
+ },
+ {
+  "id": "week-008",
+  "model": "week",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CLOSINGBALANCEWEEK([Stock Qty], 'ByYear'), Cal[Date] = DATE(2024, 1, 10)))",
+  "ordered": false
+ },
+ {
+  "id": "week-009",
+  "model": "week",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CLOSINGBALANCEMONTH([Stock Qty], Weekly), Cal[Date] = DATE(2024, 1, 10)))",
+  "ordered": false
+ },
+ {
+  "id": "win-018",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", SEARCH(\"b?d\", \"abcbed\"))",
+  "ordered": false
+ },
+ {
+  "id": "win-019",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", SEARCH(\"*\", \"abc\"))",
+  "ordered": false
+ },
+ {
+  "id": "win-020",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", SEARCH(\"C*E\", \"abcde\"))",
+  "ordered": false
+ },
+ {
+  "id": "win-021",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", SEARCH(\"a*\", \"banana\", 3))",
+  "ordered": false
+ },
+ {
+  "id": "win-022",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", SEARCH(\"~*\", \"a*b\"))",
+  "ordered": false
+ },
+ {
+  "id": "win-023",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", SEARCH(\"~~\", \"a~b\"))",
+  "ordered": false
+ },
+ {
+  "id": "win-024",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", SEARCH(\"~?\", \"ab\", 1, -1))",
+  "ordered": false
+ },
+ {
+  "id": "win-025",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", SEARCH(\"b?\", \"ab\", 1, 0))",
+  "ordered": false
+ },
+ {
+  "id": "win-026",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", SEARCH(\"x*\", \"abc\", 1, 0))",
+  "ordered": false
+ },
+ {
+  "id": "win-027",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FIND(\"*\", \"a*b\"))",
+  "ordered": false
+ },
+ {
+  "id": "win-028",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FIND(\"?\", \"ab\", 1, 0))",
+  "ordered": false
+ },
+ {
+  "id": "win-029",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", CONTAINSSTRING(\"Bonjour\", \"b*j?ur\"))",
+  "ordered": false
+ },
+ {
+  "id": "win-030",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", CONTAINSSTRING(\"Bonjour\", \"j*x\"))",
+  "ordered": false
+ },
+ {
+  "id": "win-031",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", CONTAINSSTRING(\"a~b\", \"~\"))",
+  "ordered": false
+ },
+ {
+  "id": "win-032",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", CONTAINSSTRING(\"ab\", \"a~*\"))",
+  "ordered": false
+ },
+ {
+  "id": "win-033",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", CONTAINSSTRINGEXACT(\"a*b\", \"*\"))",
+  "ordered": false
+ },
+ {
+  "id": "win-034",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", CONTAINSSTRINGEXACT(\"ab\", \"?\"))",
+  "ordered": false
+ },
+ {
+  "id": "win-035",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", SEARCH(\"b?\", \"ab\"))",
+  "ordered": false
+ },
+ {
+  "id": "win-036",
+  "model": "win",
+  "query": "EVALUATE SELECTCOLUMNS(TOPNSKIP(3, 0, Sales, Sales[Amount], DESC, SKIP), \"Id\", Sales[Id]) ORDER BY [Id]",
+  "ordered": true
+ },
+ {
+  "id": "win-037",
+  "model": "win",
+  "query": "EVALUATE SELECTCOLUMNS(TOPNSKIP(1, 2, Sales, Sales[Amount], DESC, SKIP), \"Id\", Sales[Id]) ORDER BY [Id]",
+  "ordered": true
+ },
+ {
+  "id": "win-038",
+  "model": "win",
+  "query": "EVALUATE SELECTCOLUMNS(TOPNSKIP(1, 3, Sales, Sales[Amount], DESC, SKIP), \"Id\", Sales[Id]) ORDER BY [Id]",
+  "ordered": true
+ },
+ {
+  "id": "win-039",
+  "model": "win",
+  "query": "EVALUATE SELECTCOLUMNS(TOPNSKIP(2, 3, Sales, Sales[Amount], DESC, DENSE), \"Id\", Sales[Id]) ORDER BY [Id]",
+  "ordered": true
+ },
+ {
+  "id": "win-040",
+  "model": "win",
+  "query": "EVALUATE SELECTCOLUMNS(TOPNSKIP(1, 2, Sales, Sales[Amount], DENSE), \"Id\", Sales[Id]) ORDER BY [Id]",
+  "ordered": true
+ },
+ {
+  "id": "win-041",
+  "model": "win",
+  "query": "EVALUATE SELECTCOLUMNS(TOPNSKIP(2, 0, Sales, Sales[Amount], ASC, DENSE), \"Id\", Sales[Id]) ORDER BY [Id]",
+  "ordered": true
+ },
+ {
+  "id": "win-042",
+  "model": "win",
+  "query": "EVALUATE SELECTCOLUMNS(TOPNSKIP(1, 0, Sales, IF(Sales[Id] = 1, \"a\", Sales[Product]), ASC, SKIP), \"Id\", Sales[Id]) ORDER BY [Id]",
+  "ordered": true
+ },
+ {
+  "id": "win-043",
+  "model": "win",
+  "query": "EVALUATE SELECTCOLUMNS(TOPNSKIP(0, 0, Sales, Sales[Amount], DESC, SKIP), \"Id\", Sales[Id]) ORDER BY [Id]",
+  "ordered": true
+ },
+ {
+  "id": "week-010",
+  "model": "week",
+  "query": "EVALUATE ROW(\"v\", CLOSINGBALANCEWEEK([Stock Qty], NoWeek))",
+  "ordered": false
+ },
+ {
+  "id": "week-011",
+  "model": "week",
+  "query": "EVALUATE ROW(\"v\", OPENINGBALANCEWEEK([Stock Qty], NoDate))",
+  "ordered": false
+ },
+ {
+  "id": "week-012",
+  "model": "week",
+  "query": "EVALUATE ROW(\"v\", CLOSINGBALANCEWEEK([Stock Qty], Cal[Date]))",
+  "ordered": false
+ },
+ {
+  "id": "week-013",
+  "model": "week",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CLOSINGBALANCEWEEK([Stock Qty], Weekly), Cal[Week] = \"W2\", Cal[IsWorking] = TRUE()))",
+  "ordered": false
+ },
+ {
+  "id": "week-014",
+  "model": "week",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CLOSINGBALANCEWEEK([Stock Qty], 'Weekly'), Cal[Week] = \"W2\", Cal[Holiday] = FALSE()))",
+  "ordered": false
+ },
+ {
+  "id": "week-015",
+  "model": "week",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CLOSINGBALANCEWEEK([Stock Qty], 'Weekly TR'), Cal[Week] = \"W2\", Cal[Holiday] = FALSE()))",
+  "ordered": false
+ },
+ {
+  "id": "week-016",
+  "model": "week",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(OPENINGBALANCEWEEK([Stock Qty], Weekly), Cal[Week] = \"W3\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-quoted-m",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1234567, \"#,##0,, \"\"M\"\"\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-k",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1234, \"0,K\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-group-k",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1234567, \"#,0,K\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-fr-k",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(12345, \"#,0,.0 k€\", \"fr-FR\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-neg-k",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(-2500, \"0,.0k;(0,.0k)\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-unquoted-m",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1234567, \"#,##0,, M\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-b",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1234, \"0,B\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-kg",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"0 kg\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-x",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"0x\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lower-m",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1234567, \"0,, m\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-h",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"0 h\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-usd",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"0 USD\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-k-dec",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1250, \"0.0,K\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-mixed",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1234567, \"#,##0,,\"\"M\"\" r\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-d",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"0 d\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-y",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"0 y\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-s",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"0 s\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-t",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"0 t\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-a",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"0 a\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-p",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"0 p\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-c",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"0 c\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-n",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"0 n\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-q",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"0 q\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-w",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"0 w\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-big-e",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"0 E\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-small-e",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"0 e\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-dd",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"0 dd\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-ampm",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"0 AM/PM\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-hhnn",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"0 hh:nn\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-mm-k",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1234567, \"#,##0,, mm\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-e-sci",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(12345, \"0.0E+00 x\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-yyyy",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"0 yyyy\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-m",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"M 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "tns-desc3",
+  "model": "win",
+  "query": "EVALUATE SELECTCOLUMNS(TOPNSKIP(3, 0, Sales, Sales[Amount], DESC), \"Id\", Sales[Id]) ORDER BY [Id]",
+  "ordered": true
+ },
+ {
+  "id": "tns-desc3-dense",
+  "model": "win",
+  "query": "EVALUATE SELECTCOLUMNS(TOPNSKIP(3, 0, Sales, Sales[Amount], DESC, DENSE), \"Id\", Sales[Id]) ORDER BY [Id]",
+  "ordered": true
+ },
+ {
+  "id": "tns-desc4-dense",
+  "model": "win",
+  "query": "EVALUATE SELECTCOLUMNS(TOPNSKIP(4, 0, Sales, Sales[Amount], DESC, DENSE), \"Id\", Sales[Id]) ORDER BY [Id]",
+  "ordered": true
+ },
+ {
+  "id": "tns-desc4-skip",
+  "model": "win",
+  "query": "EVALUATE SELECTCOLUMNS(TOPNSKIP(4, 0, Sales, Sales[Amount], DESC, SKIP), \"Id\", Sales[Id]) ORDER BY [Id]",
+  "ordered": true
+ },
+ {
+  "id": "tns-prod1",
+  "model": "win",
+  "query": "EVALUATE SELECTCOLUMNS(TOPNSKIP(1, 0, Sales, Sales[Product], ASC), \"Id\", Sales[Id]) ORDER BY [Id]",
+  "ordered": true
+ },
+ {
+  "id": "tns-prod1-skip",
+  "model": "win",
+  "query": "EVALUATE SELECTCOLUMNS(TOPNSKIP(1, 0, Sales, Sales[Product], ASC, SKIP), \"Id\", Sales[Id]) ORDER BY [Id]",
+  "ordered": true
+ },
+ {
+  "id": "tns-prod1-dense",
+  "model": "win",
+  "query": "EVALUATE SELECTCOLUMNS(TOPNSKIP(1, 0, Sales, Sales[Product], ASC, DENSE), \"Id\", Sales[Id]) ORDER BY [Id]",
+  "ordered": true
+ },
+ {
+  "id": "tns-prod2-skip",
+  "model": "win",
+  "query": "EVALUATE SELECTCOLUMNS(TOPNSKIP(2, 0, Sales, Sales[Product], ASC, SKIP), \"Id\", Sales[Id]) ORDER BY [Id]",
+  "ordered": true
+ },
+ {
+  "id": "tns-prod1-skip1",
+  "model": "win",
+  "query": "EVALUATE SELECTCOLUMNS(TOPNSKIP(1, 1, Sales, Sales[Product], ASC, SKIP), \"Id\", Sales[Id]) ORDER BY [Id]",
+  "ordered": true
+ },
+ {
+  "id": "tns-expr3-skip",
+  "model": "win",
+  "query": "EVALUATE SELECTCOLUMNS(TOPNSKIP(3, 0, Sales, Sales[Amount] + 0, DESC, SKIP), \"Id\", Sales[Id]) ORDER BY [Id]",
+  "ordered": true
+ },
+ {
+  "id": "tns-case1",
+  "model": "win",
+  "query": "EVALUATE SELECTCOLUMNS(TOPNSKIP(1, 0, Sales, IF(Sales[Id] = 1, \"a\", Sales[Product]), ASC), \"Id\", Sales[Id]) ORDER BY [Id]",
+  "ordered": true
+ },
+ {
+  "id": "tns-region1-skip",
+  "model": "win",
+  "query": "EVALUATE SELECTCOLUMNS(TOPNSKIP(1, 0, Sales, Sales[Region], ASC, SKIP), \"Id\", Sales[Id]) ORDER BY [Id]",
+  "ordered": true
+ },
+ {
+  "id": "tns-two-keys",
+  "model": "win",
+  "query": "EVALUATE SELECTCOLUMNS(TOPNSKIP(2, 0, Sales, Sales[Product], ASC, Sales[Amount], DESC, SKIP), \"Id\", Sales[Id]) ORDER BY [Id]",
+  "ordered": true
+ },
+ {
+  "id": "tns-asc3-skip",
+  "model": "win",
+  "query": "EVALUATE SELECTCOLUMNS(TOPNSKIP(3, 0, Sales, Sales[Amount], ASC, SKIP), \"Id\", Sales[Id]) ORDER BY [Id]",
+  "ordered": true
+ },
+ {
+  "id": "tns-desc3-skip1",
+  "model": "win",
+  "query": "EVALUATE SELECTCOLUMNS(TOPNSKIP(3, 1, Sales, Sales[Amount], DESC), \"Id\", Sales[Id]) ORDER BY [Id]",
+  "ordered": true
+ },
+ {
+  "id": "tns-desc2-skip2",
+  "model": "win",
+  "query": "EVALUATE SELECTCOLUMNS(TOPNSKIP(2, 2, Sales, Sales[Amount], DESC), \"Id\", Sales[Id]) ORDER BY [Id]",
+  "ordered": true
+ },
+ {
+  "id": "tns-prod-skip0-dense3",
+  "model": "win",
+  "query": "EVALUATE SELECTCOLUMNS(TOPNSKIP(5, 0, Sales, Sales[Product], ASC, DENSE), \"Id\", Sales[Id]) ORDER BY [Id]",
+  "ordered": true
+ },
+ {
+  "id": "tns-tie-order",
+  "model": "win",
+  "query": "EVALUATE TOPNSKIP(9, 0, SELECTCOLUMNS(Sales, \"Id\", Sales[Id], \"A\", Sales[Amount]), [A], DESC)",
+  "ordered": false
+ },
+ {
+  "id": "tns-tie-order-asc",
+  "model": "win",
+  "query": "EVALUATE TOPNSKIP(9, 0, SELECTCOLUMNS(Sales, \"Id\", Sales[Id], \"A\", Sales[Amount]), [A], ASC)",
+  "ordered": false
+ },
+ {
+  "id": "cpx-ytd-ymq-cols",
+  "model": "cal",
+  "query": "EVALUATE CALCULATETABLE(DATESYTD(YMQ), Cal[Year] = 2024, Cal[MonthNo] = 2)",
+  "ordered": false
+ },
+ {
+  "id": "cpx-ytd-greg-cols",
+  "model": "cal",
+  "query": "EVALUATE CALCULATETABLE(DATESMTD(Greg), Cal[Date] = DATE(2024, 5, 3))",
+  "ordered": false
+ },
+ {
+  "id": "cpx-prevmonth-cols",
+  "model": "cal",
+  "query": "EVALUATE CALCULATETABLE(PREVIOUSMONTH(Greg), Cal[Date] = DATE(2024, 5, 3))",
+  "ordered": false
+ },
+ {
+  "id": "cpx-ytd-ymq-q",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], DATESYTD(YMQ)), Cal[Year] = 2024, Cal[MonthNo] = 2))",
+  "ordered": false
+ },
+ {
+  "id": "cpx-sply-cols",
+  "model": "cal",
+  "query": "EVALUATE CALCULATETABLE(SAMEPERIODLASTYEAR(Greg), Cal[Date] = DATE(2024, 5, 3))",
+  "ordered": false
+ },
+ {
+  "id": "cpx-dateadd-cols",
+  "model": "cal",
+  "query": "EVALUATE CALCULATETABLE(DATEADD(Greg, -1, MONTH), Cal[Date] = DATE(2024, 5, 3))",
+  "ordered": false
+ },
+ {
+  "id": "cpx-startofmonth-ymq",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(COUNTROWS(STARTOFMONTH(YMQ)), Cal[Year] = 2024, Cal[MonthNo] = 5))",
+  "ordered": false
+ },
+ {
+  "id": "cpx-prevmonth-ymq",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(COUNTROWS(PREVIOUSMONTH(YMQ)), Cal[Year] = 2024, Cal[MonthNo] = 5))",
+  "ordered": false
+ },
+ {
+  "id": "cpx-sply-ymq",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], SAMEPERIODLASTYEAR(YMQ)), Cal[Year] = 2024, Cal[MonthNo] = 5))",
+  "ordered": false
+ },
+ {
+  "id": "cpx-parallel-ymq",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], PARALLELPERIOD(YMQ, -1, QUARTER)), Cal[Year] = 2024, Cal[MonthNo] = 5))",
+  "ordered": false
+ },
+ {
+  "id": "cpx-dateadd-ymq-month",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], DATEADD(YMQ, -1, MONTH)), Cal[Year] = 2024, Cal[MonthNo] = 5))",
+  "ordered": false
+ },
+ {
+  "id": "cpx-dateadd-ymq-year",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Q], DATEADD(YMQ, -1, YEAR)), Cal[Year] = 2024, Cal[MonthNo] = 5))",
+  "ordered": false
+ },
+ {
+  "id": "cpx-endal-endaligned-min",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), DATEADD(Greg, 1, MONTH, ENDALIGNED)), DATESBETWEEN(Cal[Date], DATE(2023, 2, 25), DATE(2023, 2, 28))), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cpx-endal-endaligned-max",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), DATEADD(Greg, 1, MONTH, ENDALIGNED)), DATESBETWEEN(Cal[Date], DATE(2023, 2, 25), DATE(2023, 2, 28))), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cpx-endal-precise-min",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), DATEADD(Greg, 1, MONTH, PRECISE)), DATESBETWEEN(Cal[Date], DATE(2023, 2, 25), DATE(2023, 2, 28))), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cpx-endal-precise-max",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), DATEADD(Greg, 1, MONTH, PRECISE)), DATESBETWEEN(Cal[Date], DATE(2023, 2, 25), DATE(2023, 2, 28))), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cpx-endal-extending-min",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MIN(Stock[Day]), DATEADD(Greg, 1, MONTH, EXTENDING)), DATESBETWEEN(Cal[Date], DATE(2023, 2, 25), DATE(2023, 2, 28))), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cpx-endal-extending-max",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", FORMAT(CALCULATE(CALCULATE(MAX(Stock[Day]), DATEADD(Greg, 1, MONTH, EXTENDING)), DATESBETWEEN(Cal[Date], DATE(2023, 2, 25), DATE(2023, 2, 28))), \"YYYY-MM-DD\"))",
+  "ordered": false
+ },
+ {
+  "id": "cpx-endal-27-28",
+  "model": "cal",
+  "query": "EVALUATE CALCULATETABLE(DATEADD(Greg, 1, MONTH, ENDALIGNED), DATESBETWEEN(Cal[Date], DATE(2023, 2, 27), DATE(2023, 2, 28)))",
+  "ordered": false
+ },
+ {
+  "id": "cpx-endal-20-28",
+  "model": "cal",
+  "query": "EVALUATE CALCULATETABLE(DATEADD(Greg, 1, MONTH, ENDALIGNED), DATESBETWEEN(Cal[Date], DATE(2023, 2, 20), DATE(2023, 2, 28)))",
+  "ordered": false
+ },
+ {
+  "id": "cpx-endal-mar-apr",
+  "model": "cal",
+  "query": "EVALUATE CALCULATETABLE(DATEADD(Greg, 1, MONTH, ENDALIGNED), DATESBETWEEN(Cal[Date], DATE(2023, 3, 28), DATE(2023, 3, 31)))",
+  "ordered": false
+ },
+ {
+  "id": "cpx-endal-27",
+  "model": "cal",
+  "query": "EVALUATE CALCULATETABLE(DATEADD(Greg, 1, MONTH, ENDALIGNED), Cal[Date] = DATE(2023, 2, 27))",
+  "ordered": false
+ },
+ {
+  "id": "cpx-endal-28",
+  "model": "cal",
+  "query": "EVALUATE CALCULATETABLE(DATEADD(Greg, 1, MONTH, ENDALIGNED), Cal[Date] = DATE(2023, 2, 28))",
+  "ordered": false
+ },
+ {
+  "id": "dip-after-neg",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"n\", COUNTROWS(DATESINPERIOD(Greg, DATE(2030, 1, 1), -1, YEAR)), \"q\", CALCULATE([Q], DATESINPERIOD(Greg, DATE(2030, 1, 1), -1, YEAR)))",
+  "ordered": false
+ },
+ {
+  "id": "dip-after-pos",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"n\", COUNTROWS(DATESINPERIOD(Greg, DATE(2030, 1, 1), 1, YEAR)), \"q\", CALCULATE([Q], DATESINPERIOD(Greg, DATE(2030, 1, 1), 1, YEAR)))",
+  "ordered": false
+ },
+ {
+  "id": "dip-before-pos",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"n\", COUNTROWS(DATESINPERIOD(Greg, DATE(2020, 1, 1), 1, YEAR)), \"q\", CALCULATE([Q], DATESINPERIOD(Greg, DATE(2020, 1, 1), 1, YEAR)))",
+  "ordered": false
+ },
+ {
+  "id": "dip-before-neg",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"n\", COUNTROWS(DATESINPERIOD(Greg, DATE(2020, 1, 1), -1, YEAR)), \"q\", CALCULATE([Q], DATESINPERIOD(Greg, DATE(2020, 1, 1), -1, YEAR)))",
+  "ordered": false
+ },
+ {
+  "id": "dip-blank",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"n\", COUNTROWS(DATESINPERIOD(Greg, BLANK(), -1, YEAR)), \"q\", CALCULATE([Q], DATESINPERIOD(Greg, BLANK(), -1, YEAR)))",
+  "ordered": false
+ },
+ {
+  "id": "dip-zero",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"n\", COUNTROWS(DATESINPERIOD(Greg, DATE(2024, 5, 15), 0, YEAR)), \"q\", CALCULATE([Q], DATESINPERIOD(Greg, DATE(2024, 5, 15), 0, YEAR)))",
+  "ordered": false
+ },
+ {
+  "id": "dip-inside",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"n\", COUNTROWS(DATESINPERIOD(Greg, DATE(2024, 5, 15), -1, MONTH)), \"q\", CALCULATE([Q], DATESINPERIOD(Greg, DATE(2024, 5, 15), -1, MONTH)))",
+  "ordered": false
+ },
+ {
+  "id": "dip-time",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"n\", COUNTROWS(DATESINPERIOD(Greg, DATE(2024, 5, 15) + 0.5, -1, MONTH)), \"q\", CALCULATE([Q], DATESINPERIOD(Greg, DATE(2024, 5, 15) + 0.5, -1, MONTH)))",
+  "ordered": false
+ },
+ {
+  "id": "rus-two-level",
+  "model": "win",
+  "query": "EVALUATE ADDMISSINGITEMS(Region[Region], SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Region[Region], \"IsTotal\"), \"T\", [Total]), ROLLUPISSUBTOTAL(Region[Region], [IsTotal], TREATAS({\"East\", \"North\"}, Region[Region]), TREATAS({\"North\", \"West\"}, Region[Region])))",
+  "ordered": false
+ },
+ {
+  "id": "rus-gt-one",
+  "model": "win",
+  "query": "EVALUATE ADDMISSINGITEMS(Region[Region], SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Region[Region], \"IsTotal\"), \"T\", [Total]), ROLLUPISSUBTOTAL(TREATAS({\"East\"}, Region[Region]), Region[Region], [IsTotal]))",
+  "ordered": false
+ },
+ {
+  "id": "rus-empty-total",
+  "model": "win",
+  "query": "EVALUATE ADDMISSINGITEMS(Region[Region], FILTER(SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Region[Region], \"IsTotal\"), \"T\", [Total]), [IsTotal]), ROLLUPISSUBTOTAL(Region[Region], [IsTotal]))",
+  "ordered": false
+ },
+ {
+  "id": "rus-no-total",
+  "model": "win",
+  "query": "EVALUATE ADDMISSINGITEMS(Region[Region], FILTER(SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Region[Region], \"IsTotal\"), \"T\", [Total]), NOT [IsTotal]), ROLLUPISSUBTOTAL(Region[Region], [IsTotal]))",
+  "ordered": false
+ },
+ {
+  "id": "rus-two-cols",
+  "model": "win",
+  "query": "EVALUATE ADDMISSINGITEMS(Region[Region], Region[Manager], SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Region[Region], \"IsR\", Region[Manager], \"IsM\"), \"T\", [Total]), ROLLUPISSUBTOTAL(Region[Region], [IsR], Region[Manager], [IsM]))",
+  "ordered": false
+ },
+ {
+  "id": "rus-cross-plain",
+  "model": "win",
+  "query": "EVALUATE ADDMISSINGITEMS(Region[Region], Sales[Product], SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Region[Region], \"IsR\"), Sales[Product], \"T\", [Total]), ROLLUPISSUBTOTAL(Region[Region], [IsR]), Sales[Product])",
+  "ordered": false
+ },
+ {
+  "id": "ymq-endofyear",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(COUNTROWS(ENDOFYEAR(YMQ)), Cal[Year] = 2024, Cal[MonthNo] = 5))",
+  "ordered": false
+ },
+ {
+  "id": "ymq-firstdate",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(COUNTROWS(FIRSTDATE(YMQ)), Cal[Year] = 2024, Cal[MonthNo] = 5))",
+  "ordered": false
+ },
+ {
+  "id": "ymq-lastdate",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(COUNTROWS(LASTDATE(YMQ)), Cal[Year] = 2024, Cal[MonthNo] = 5))",
+  "ordered": false
+ },
+ {
+  "id": "ymq-startofquarter",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(COUNTROWS(STARTOFQUARTER(YMQ)), Cal[Year] = 2024, Cal[MonthNo] = 5))",
+  "ordered": false
+ },
+ {
+  "id": "ymq-startofyear",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(COUNTROWS(STARTOFYEAR(YMQ)), Cal[Year] = 2024, Cal[MonthNo] = 5))",
+  "ordered": false
+ },
+ {
+  "id": "ymq-previousday",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(COUNTROWS(PREVIOUSDAY(YMQ)), Cal[Year] = 2024, Cal[MonthNo] = 5))",
+  "ordered": false
+ },
+ {
+  "id": "ymq-datesmtd",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(COUNTROWS(DATESMTD(YMQ)), Cal[Year] = 2024, Cal[MonthNo] = 5))",
+  "ordered": false
+ },
+ {
+  "id": "ymq-datesqtd",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(COUNTROWS(DATESQTD(YMQ)), Cal[Year] = 2024, Cal[MonthNo] = 5))",
+  "ordered": false
+ },
+ {
+  "id": "ymq-nextquarter",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(COUNTROWS(NEXTQUARTER(YMQ)), Cal[Year] = 2024, Cal[MonthNo] = 5))",
+  "ordered": false
+ },
+ {
+  "id": "ymq-parallelperiod-1",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(COUNTROWS(PARALLELPERIOD(YMQ, 1, MONTH)), Cal[Year] = 2024, Cal[MonthNo] = 5))",
+  "ordered": false
+ },
+ {
+  "id": "ymq-dateadd-quarter-1",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(COUNTROWS(DATEADD(YMQ, 1, QUARTER)), Cal[Year] = 2024, Cal[MonthNo] = 5))",
+  "ordered": false
+ },
+ {
+  "id": "ymq-dateadd-year-cols",
+  "model": "cal",
+  "query": "EVALUATE CALCULATETABLE(DATEADD(YMQ, -1, YEAR), Cal[Year] = 2024, Cal[MonthNo] = 5)",
+  "ordered": false
+ },
+ {
+  "id": "greg-dateadd-ext-count",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"v\", CALCULATE(COUNTROWS(DATEADD(Greg, 1, MONTH)), DATESBETWEEN(Cal[Date], DATE(2023, 2, 25), DATE(2023, 2, 28))))",
+  "ordered": false
+ },
+ {
+  "id": "greg-dateadd-jan30",
+  "model": "cal",
+  "query": "EVALUATE CALCULATETABLE(DATEADD(Greg, 1, MONTH, ENDALIGNED), DATESBETWEEN(Cal[Date], DATE(2023, 1, 29), DATE(2023, 1, 31)))",
+  "ordered": false
+ },
+ {
+  "id": "greg-dateadd-jan30-anch",
+  "model": "cal",
+  "query": "EVALUATE CALCULATETABLE(DATEADD(Greg, 1, MONTH, ENDALIGNED, ANCHORED), DATESBETWEEN(Cal[Date], DATE(2023, 1, 29), DATE(2023, 1, 31)))",
+  "ordered": false
+ },
+ {
+  "id": "greg-dateadd-mar-precise",
+  "model": "cal",
+  "query": "EVALUATE CALCULATETABLE(DATEADD(Greg, 1, MONTH, PRECISE, ANCHORED), DATESBETWEEN(Cal[Date], DATE(2023, 3, 29), DATE(2023, 3, 31)))",
+  "ordered": false
+ },
+ {
+  "id": "greg-dateadd-mar-precise-bl",
+  "model": "cal",
+  "query": "EVALUATE CALCULATETABLE(DATEADD(Greg, 1, MONTH, PRECISE), DATESBETWEEN(Cal[Date], DATE(2023, 3, 29), DATE(2023, 3, 31)))",
+  "ordered": false
+ },
+ {
+  "id": "greg-dateadd-mar-ext",
+  "model": "cal",
+  "query": "EVALUATE CALCULATETABLE(DATEADD(Greg, -1, MONTH), DATESBETWEEN(Cal[Date], DATE(2023, 3, 29), DATE(2023, 3, 31)))",
+  "ordered": false
+ },
+ {
+  "id": "dip-blank-pos",
+  "model": "cal",
+  "query": "EVALUATE ROW(\"n\", COUNTROWS(DATESINPERIOD(Greg, BLANK(), 1, MONTH)))",
+  "ordered": false
+ },
+ {
+  "id": "dip-blank-cols",
+  "model": "cal",
+  "query": "EVALUATE DATESINPERIOD(Greg, BLANK(), -1, YEAR)",
+  "ordered": false
+ },
+ {
+  "id": "ami-noshow",
+  "model": "win",
+  "query": "EVALUATE ADDMISSINGITEMS(SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Region[Region], \"IsTotal\"), \"T\", [Total]), ROLLUPISSUBTOTAL(Region[Region], [IsTotal]))",
+  "ordered": false
+ },
+ {
+  "id": "ami-show-group",
+  "model": "win",
+  "query": "EVALUATE ADDMISSINGITEMS(Region[Region], SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Region[Region], \"IsTotal\"), \"T\", [Total]), ROLLUPISSUBTOTAL(ROLLUPGROUP(Region[Region]), [IsTotal]))",
+  "ordered": false
+ },
+ {
+  "id": "ami-noshow-plain",
+  "model": "win",
+  "query": "EVALUATE ADDMISSINGITEMS(SUMMARIZECOLUMNS(Region[Region], \"T\", [Total]), Region[Region])",
+  "ordered": false
+ },
+ {
+  "id": "ami-show-plain",
+  "model": "win",
+  "query": "EVALUATE ADDMISSINGITEMS(Region[Region], SUMMARIZECOLUMNS(Region[Region], \"T\", [Total]), Region[Region])",
+  "ordered": false
+ },
+ {
+  "id": "tns-expr-skip1",
+  "model": "win",
+  "query": "EVALUATE SELECTCOLUMNS(TOPNSKIP(2, 1, Sales, Sales[Amount] + 0, DESC), \"Id\", Sales[Id]) ORDER BY [Id]",
+  "ordered": true
+ },
+ {
+  "id": "tns-expr-skip2",
+  "model": "win",
+  "query": "EVALUATE SELECTCOLUMNS(TOPNSKIP(1, 2, Sales, Sales[Amount] + 0, DESC), \"Id\", Sales[Id]) ORDER BY [Id]",
+  "ordered": true
+ },
+ {
+  "id": "tns-dense-skip1-noties",
+  "model": "win",
+  "query": "EVALUATE SELECTCOLUMNS(TOPNSKIP(1, 1, Sales, Sales[Region], ASC, DENSE), \"Id\", Sales[Id]) ORDER BY [Id]",
+  "ordered": true
+ },
+ {
+  "id": "tns-mixed-keys",
+  "model": "win",
+  "query": "EVALUATE SELECTCOLUMNS(TOPNSKIP(1, 0, Sales, Sales[Product], ASC, Sales[Amount] + 0, DESC), \"Id\", Sales[Id]) ORDER BY [Id]",
+  "ordered": true
+ },
+ {
+  "id": "tns-two-cols-desc",
+  "model": "win",
+  "query": "EVALUATE SELECTCOLUMNS(TOPNSKIP(3, 0, Sales, Sales[Product], DESC, Sales[Region], DESC), \"Id\", Sales[Id]) ORDER BY [Id]",
+  "ordered": true
+ },
+ {
+  "id": "tns-order-two",
+  "model": "win",
+  "query": "EVALUATE TOPNSKIP(9, 0, SELECTCOLUMNS(Sales, \"Id\", Sales[Id], \"P\", Sales[Product], \"A\", Sales[Amount]), [P], ASC, [A], DESC)",
+  "ordered": false
+ },
+ {
+  "id": "tns-order-desc-p",
+  "model": "win",
+  "query": "EVALUATE TOPNSKIP(9, 0, SELECTCOLUMNS(Sales, \"Id\", Sales[Id], \"P\", Sales[Product]), [P], DESC)",
+  "ordered": false
+ },
+ {
+  "id": "sc-cross-noexpr",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Region], Sales[Product])",
+  "ordered": false
+ },
+ {
+  "id": "sc-cross-manager",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Manager], Sales[Product])",
+  "ordered": false
+ },
+ {
+  "id": "sc-cross-date",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Region], Date[Month])",
+  "ordered": false
+ },
+ {
+  "id": "sc-dim-only",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Region], Region[Manager])",
+  "ordered": false
+ },
+ {
+  "id": "sc-cross-treatas",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Region], Sales[Product], TREATAS({\"North\"}, Region[Region]))",
+  "ordered": false
+ },
+ {
+  "id": "ami-cross-plain",
+  "model": "win",
+  "query": "EVALUATE ADDMISSINGITEMS(Region[Region], Sales[Product], SUMMARIZECOLUMNS(Region[Region], Sales[Product], \"T\", [Total]), Region[Region], Sales[Product])",
+  "ordered": false
+ },
+ {
+  "id": "ami-cross-removed",
+  "model": "win",
+  "query": "EVALUATE ADDMISSINGITEMS(Region[Region], Sales[Product], FILTER(SUMMARIZECOLUMNS(Region[Region], Sales[Product], \"T\", [Total]), NOT (Region[Region] = \"East\" && Sales[Product] = \"A\")), Region[Region], Sales[Product])",
+  "ordered": false
+ },
+ {
+  "id": "ami-cross-rollup-removed",
+  "model": "win",
+  "query": "EVALUATE ADDMISSINGITEMS(Region[Region], Sales[Product], FILTER(SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Region[Region], \"IsR\"), Sales[Product], \"T\", [Total]), NOT (Region[Region] = \"East\" && Sales[Product] = \"A\")), ROLLUPISSUBTOTAL(Region[Region], [IsR]), Sales[Product])",
+  "ordered": false
+ },
+ {
+  "id": "ami-same-table-rollup",
+  "model": "win",
+  "query": "EVALUATE ADDMISSINGITEMS(Region[Region], Region[Manager], SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Region[Region], \"IsR\"), Region[Manager], \"T\", [Total]), ROLLUPISSUBTOTAL(Region[Region], [IsR]), Region[Manager])",
+  "ordered": false
+ },
+ {
+  "id": "ami-rollup-product-only",
+  "model": "win",
+  "query": "EVALUATE ADDMISSINGITEMS(Sales[Product], Region[Region], SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Sales[Product], \"IsP\"), Region[Region], \"T\", [Total]), ROLLUPISSUBTOTAL(Sales[Product], [IsP]), Region[Region])",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-f00",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(45356.5, \"M 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-f01",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"d 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-f02",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"yyyy #\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-f03",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"q 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-f04",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"h 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-f05",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"n 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-f06",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"s 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-f07",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"w 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-f08",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"t 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-f09",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"c 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-f10",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"y 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-f11",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"e 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-f12",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"a 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-f13",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"p 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-f14",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"AM/PM 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-f15",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"x M 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-f16",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"\"\"x\"\" M 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-f17",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"M 0.00\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-f18",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5000, \"M #,##0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-f19",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(-5, \"M 0;(0)\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-f20",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"0 M 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-f21",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(45356, \"mm-dd 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-f22",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"k M 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-f23",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"\\M 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-f24",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"M%\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-f25",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(45356, \"d #\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-f26",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(0.75, \"hh:nn 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-f27",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1234, \"MM 0,K\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-f28",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"ww 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-f29",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"dddd 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-f30",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"M\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-f31",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(-5, \"M 0;M 1\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-f32",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(-5, \"0;M 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-f33",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"M 0;0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-f34",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"E 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-f35",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"M E+00 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "sc-own-sc1",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Product], TREATAS({\"North\"}, Region[Region]))",
+  "ordered": false
+ },
+ {
+  "id": "sc-own-sc2",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Product], TREATAS({\"Ann\"}, Region[Manager]))",
+  "ordered": false
+ },
+ {
+  "id": "sc-own-sc3",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Product], Sales[Region], TREATAS({\"North\"}, Region[Region]))",
+  "ordered": false
+ },
+ {
+  "id": "sc-own-sc5",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Region], Sales[Product], TREATAS({\"North\"}, Region[Region]), \"T\", [Total])",
+  "ordered": false
+ },
+ {
+  "id": "sc-own-sc6",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Region], Sales[Product], TREATAS({\"North\"}, Region[Region]), \"C\", IGNORE(1))",
+  "ordered": false
+ },
+ {
+  "id": "sc-own-sc7",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Region], Sales[Product], TREATAS({\"B\"}, Sales[Product]))",
+  "ordered": false
+ },
+ {
+  "id": "sc-own-sc8",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Manager], Sales[Product], TREATAS({\"North\"}, Region[Region]))",
+  "ordered": false
+ },
+ {
+  "id": "sc-own-sc9",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Region], Sales[Product], TREATAS({\"Ann\"}, Region[Manager]))",
+  "ordered": false
+ },
+ {
+  "id": "sc-own-sc10",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Region], TREATAS({\"B\"}, Sales[Product]))",
+  "ordered": false
+ },
+ {
+  "id": "sc-own-sc12",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Product], Region[Region], TREATAS({\"North\"}, Region[Region]))",
+  "ordered": false
+ },
+ {
+  "id": "sc-own-sc13",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Product], FILTER(ALL(Region), Region[Manager] = \"Cid\"))",
+  "ordered": false
+ },
+ {
+  "id": "sc-own-sc14",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Product], TREATAS({\"North\"}, Sales[Region]))",
+  "ordered": false
+ },
+ {
+  "id": "sc-own-sc15",
+  "model": "win",
+  "query": "EVALUATE CALCULATETABLE(SUMMARIZECOLUMNS(Sales[Product]), TREATAS({\"North\"}, Region[Region]))",
+  "ordered": false
+ },
+ {
+  "id": "sc-own-sc16",
+  "model": "win",
+  "query": "EVALUATE CALCULATETABLE(SUMMARIZECOLUMNS(Region[Region], Sales[Product]), TREATAS({\"North\"}, Region[Region]))",
+  "ordered": false
+ },
+ {
+  "id": "sc-own-sc18",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Region], Sales[Product], TREATAS({\"North\", \"East\"}, Region[Region]))",
+  "ordered": false
+ },
+ {
+  "id": "sc-own-sc19",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Product], Sales[Id], TREATAS({\"North\", \"East\"}, Region[Region]))",
+  "ordered": false
+ },
+ {
+  "id": "rus-sc-r1",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Region[Region], \"IsR\", Region[Manager], \"IsM\"), \"T\", [Total])",
+  "ordered": false
+ },
+ {
+  "id": "rus-sc-r2",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Region[Region], \"IsR\", Sales[Product], \"IsP\"), \"T\", [Total])",
+  "ordered": false
+ },
+ {
+  "id": "rus-sc-r4",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Region[Region], \"IsR\", Region[Manager], \"IsM\"), Sales[Product], \"T\", [Total])",
+  "ordered": false
+ },
+ {
+  "id": "rus-sc-r6",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Region[Region], \"IsR\", Region[Manager], \"IsM\"), \"T\", [Total], \"U\", IGNORE(1))",
+  "ordered": false
+ },
+ {
+  "id": "sc-own-c1",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Product], TREATAS({\"North\"}, Region[Region]), \"C\", 1)",
+  "ordered": false
+ },
+ {
+  "id": "sc-own-c2",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Product], TREATAS({\"North\"}, Region[Region]), \"C\", COUNTROWS(Region))",
+  "ordered": false
+ },
+ {
+  "id": "sc-own-c3",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Product], TREATAS({\"North\"}, Region[Region]), \"T\", [Total], \"C\", IGNORE(1))",
+  "ordered": false
+ },
+ {
+  "id": "sc-own-c4",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Region], Sales[Product], TREATAS({\"North\"}, Region[Region]), \"C\", 1)",
+  "ordered": false
+ },
+ {
+  "id": "sc-own-c5",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Product], Sales[Region], TREATAS({\"North\"}, Region[Region]), \"C\", 1)",
+  "ordered": false
+ },
+ {
+  "id": "sc-own-c6",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Region], Sales[Product], \"C\", 1)",
+  "ordered": false
+ },
+ {
+  "id": "sc-own-c7",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Product], TREATAS({\"North\"}, Region[Region]), \"C\", COUNTROWS(Sales))",
+  "ordered": false
+ },
+ {
+  "id": "sc-own-c8",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Product], TREATAS({\"North\"}, Region[Region]), \"C\", COUNTROWS(Sales) + 0)",
+  "ordered": false
+ },
+ {
+  "id": "sc-own-d1",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Product], TREATAS({DATE(2024,4,20)}, 'Date'[Date]))",
+  "ordered": false
+ },
+ {
+  "id": "sc-own-d2",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS('Date'[Month], Sales[Product], TREATAS({4}, 'Date'[Month]))",
+  "ordered": false
+ },
+ {
+  "id": "sc-own-d3",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Region], Sales[Product], 'Date'[Month], TREATAS({\"North\"}, Region[Region]), TREATAS({4}, 'Date'[Month]))",
+  "ordered": false
+ },
+ {
+  "id": "rus-sc-r3",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS('Date'[Month], ROLLUPADDISSUBTOTAL(Region[Region], \"IsR\", Sales[Product], \"IsP\"), \"T\", [Total])",
+  "ordered": false
+ },
+ {
+  "id": "rus-sc-r5",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Sales[Product], \"IsP\", Region[Region], \"IsR\", 'Date'[Month], \"IsD\"), \"T\", [Total])",
+  "ordered": false
+ },
+ {
+  "id": "rus-sc-r7",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Region[Region], \"IsR\", Region[Manager], \"IsM\"), TREATAS({\"East\"}, Region[Region]), \"T\", [Total])",
+  "ordered": false
+ },
+ {
+  "id": "rus-sc-r8",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Region[Region], \"IsR\"), ROLLUPADDISSUBTOTAL(Sales[Product], \"IsP\"), \"T\", [Total])",
+  "ordered": false
+ },
+ {
+  "id": "rus-sc-r9",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Region[Region], \"IsR\", Region[Manager], \"IsM\"))",
+  "ordered": false
+ },
+ {
+  "id": "rus-sc-r10",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Region[Region], \"IsR\", Region[Manager], \"IsM\"), \"T\", [Total], \"S\", ISSUBTOTAL(Region[Region]), \"M\", ISSUBTOTAL(Region[Manager]))",
+  "ordered": false
+ },
+ {
+  "id": "rus-sc-r11",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Region[Region], \"IsR\", Region[Region], \"IsM\"), \"T\", [Total])",
+  "ordered": false
+ },
+ {
+  "id": "rus-sc-r12",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Region[Region], \"IsR\", Region[Manager], \"IsR\"), \"T\", [Total])",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-g00",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"M;d\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-g01",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(-5, \"M;d\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-g02",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(0, \"M;d;yyyy\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-g03",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"a/p 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-g04",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"AMPM 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-g05",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"A/P 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-g06",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \". M 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-g07",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \", M 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-g08",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"% M 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-g09",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(-5, \"M 0;M 1;y 2\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-g10",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(0, \"M 0;0;y 2\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-g11",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(0, \"0;0;M 2\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-g12",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"0;M 2\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-g13",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(-5, \"#;d 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-g14",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5.5, \"M 0.0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-g15",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"T 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-g16",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"ttttt 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmt-lead-g17",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"yyyyy 0\"))",
+  "ordered": false
+ }
+]

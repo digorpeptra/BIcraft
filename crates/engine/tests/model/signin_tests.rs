@@ -1,0 +1,253 @@
+//! Sign-in to data sources with an organizational account (`source.sign_in`, `source.sign_out`;
+//! docs/sign-in.md) through `Session::execute`, against a local OAuth 2.0 provider
+//! (`bicraft_auth::fake_provider`), the scripted TDS server taking `FEDAUTH` tokens and the test
+//! HTTP server of `bicraft-webdata`. No real provider, tenant or service is involved; sign-ins
+//! are remembered in a memory store, never in the user's credential store.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use bicraft_auth::fake_provider::{self, ACCOUNT, CLIENT_ID, FakeProvider};
+use bicraft_auth::signin::AZURE_SQL_SCOPE;
+use bicraft_auth::signin_store::MemoryStore;
+use bicraft_engine::signin::SignIns;
+use bicraft_engine::{Session, SqlSettings};
+use bicraft_sqlserver::fake::{self, FakeServer, Script, tok};
+use bicraft_sqlserver::tls;
+
+fn run(s: &mut Session, id: &str, params: Value) -> Value {
+    s.execute(id, &params)
+        .unwrap_or_else(|e| panic!("{id} {params}: {e}"))
+}
+
+/// A session with `store` for its remembered sign-ins, trusting the fake TDS server's CA.
+fn session(store: &Arc<MemoryStore>) -> Session {
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Shop"}));
+    s.sign_ins = SignIns::with_store(store.clone());
+    s.sql_settings = Some(SqlSettings {
+        extra_roots: tls::pem_certificates(fake::CA_PEM).unwrap(),
+        ..SqlSettings::default()
+    });
+    s
+}
+
+fn answer(q: &str) -> Option<Vec<u8>> {
+    (q == "SELECT 7 AS n").then(|| {
+        let mut t = tok::columns(&[("n", tok::INT)]);
+        t.extend_from_slice(&tok::row(&[&tok::int(Some(7))]));
+        t
+    })
+}
+
+/// A TDS server that takes the provider's Azure SQL tokens only.
+fn azure_sql(p: &Arc<FakeProvider>) -> FakeServer {
+    let p = Arc::clone(p);
+    fake::start(Script {
+        token: Some(Arc::new(move |t: &str| p.valid(t, AZURE_SQL_SCOPE))),
+        ..Script::new("nobody", "-", Arc::new(answer))
+    })
+    .unwrap()
+}
+
+fn sign_in_params(p: &FakeProvider, source: Value) -> Value {
+    let mut v = json!({"client_id": CLIENT_ID, "tenant": "contoso.example", "authority": p.authority()});
+    if let (Some(o), Some(src)) = (v.as_object_mut(), source.as_object()) {
+        o.extend(src.clone());
+    }
+    v
+}
+
+/// The source's row of `source.settings`.
+fn row(s: &mut Session, kind: &str, key: &str) -> Value {
+    let v = run(s, "source.settings", json!({}));
+    v["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["kind"] == kind && r["key"] == key)
+        .cloned()
+        .unwrap_or_else(|| panic!("no {kind} {key} in {v}"))
+}
+
+/// Waits until the source's sign-in is no longer pending.
+fn settled(s: &mut Session, kind: &str, key: &str) -> Value {
+    let end = Instant::now() + Duration::from_secs(30);
+    loop {
+        let r = row(s, kind, key);
+        if r["sign_in"]["state"] != "pending" || Instant::now() > end {
+            return r;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn preview(s: &mut Session, srv: &FakeServer) -> Result<Value, String> {
+    s.execute(
+        "query.preview",
+        &json!({
+            "expression": format!("Sql.Database(\"{}\", \"Sales\", [Query=\"SELECT 7 AS n\"])", srv.server()),
+            "allow_connectors": ["sqlserver"],
+        }),
+    )
+}
+
+#[test]
+fn azure_sql_sign_in_in_the_browser_is_remembered_renewed_and_forgotten() {
+    let p = Arc::new(fake_provider::start().unwrap());
+    let srv = azure_sql(&p);
+    let store = Arc::new(MemoryStore::default());
+    let mut s = session(&store);
+    let key = srv.server();
+    // the browser flow: the answer names the page to open
+    let started = run(
+        &mut s,
+        "source.sign_in",
+        sign_in_params(&p, json!({"server": key})),
+    );
+    assert_eq!(started["state"], "pending", "{started}");
+    assert_eq!(started["flow"], "browser");
+    let url = started["authorize_url"].as_str().unwrap();
+    assert!(
+        url.contains("code_challenge_method=S256") && url.contains("database.windows.net"),
+        "{url}"
+    );
+    assert_eq!(fake_provider::browse(url).unwrap(), 200);
+    let r = settled(&mut s, "sqlserver", &key);
+    assert_eq!(r["credential"], "organizational", "{r}");
+    assert_eq!(r["sign_in"]["state"], "signed_in", "{r}");
+    assert_eq!(r["sign_in"]["account"], ACCOUNT);
+    // the connector logs in with the token (FEDAUTH)
+    let v = preview(&mut s, &srv).unwrap();
+    assert_eq!(v["rows"], json!([[7]]), "{v}");
+    assert_eq!(srv.seen().auth, ["token"]);
+    // no answer, debug output or remembered record holds an access token
+    let issued = p.issued();
+    let shown = format!("{} {r} {:?}", started, s.sign_ins);
+    assert!(issued.iter().all(|t| !shown.contains(t.as_str())));
+    assert_eq!(store.len(), 1);
+    assert!(issued.iter().all(|t| !store.contains_bytes(t)));
+
+    // a later session: the remembered refresh token signs in without the browser
+    let mut later = session(&store);
+    let v = preview(&mut later, &srv).unwrap();
+    assert_eq!(v["rows"], json!([[7]]));
+    assert_eq!(p.grants(), ["authorization_code", "refresh_token"]);
+    assert_eq!(
+        row(&mut later, "sqlserver", &key)["sign_in"]["flow"],
+        "remembered"
+    );
+
+    // revoked at the provider: the next session is told to sign in again, without a token
+    p.revoke_all();
+    let mut third = session(&store);
+    let e = preview(&mut third, &srv).unwrap_err();
+    assert!(e.contains("sign in again"), "{e}");
+    assert!(p.issued().iter().all(|t| !e.contains(t.as_str())));
+
+    // sign out: the session and the store forget it
+    let out = run(&mut s, "source.sign_out", json!({"server": key}));
+    assert_eq!(out["signed_out"], true);
+    assert_eq!(out["forgotten"], true);
+    assert!(store.is_empty());
+    let e = preview(&mut s, &srv).unwrap_err();
+    assert!(e.contains("source.credentials"), "{e}");
+}
+
+#[test]
+fn web_sign_in_with_a_device_code_sends_a_bearer_token() {
+    let p = Arc::new(fake_provider::start().unwrap());
+    let p2 = Arc::clone(&p);
+    let srv = bicraft_webdata::fake::start(Arc::new(move |r, base| {
+        let scope = format!("{base}/.default");
+        let ok = r
+            .header("authorization")
+            .and_then(|h| h.strip_prefix("Bearer "))
+            .is_some_and(|t| p2.valid(t, &scope));
+        if ok {
+            bicraft_webdata::fake::Reply::new(200, "text/csv", "id,name\n1,Ann\n")
+        } else {
+            bicraft_webdata::fake::Reply::status(401)
+        }
+    }))
+    .unwrap();
+    let store = Arc::new(MemoryStore::default());
+    let mut s = session(&store);
+    let site = srv.url("/reports");
+    let m = format!("Csv.Document(Web.Contents(\"{}\"))", srv.url("/reports/data.csv"));
+    let preview = |s: &mut Session| {
+        s.execute(
+            "query.preview",
+            &json!({"expression": m, "allow_connectors": ["web"]}),
+        )
+    };
+    assert!(preview(&mut s).unwrap_err().contains("401"));
+    let started = run(
+        &mut s,
+        "source.sign_in",
+        sign_in_params(&p, json!({"url": site, "flow": "device", "remember": false})),
+    );
+    assert_eq!(started["state"], "pending", "{started}");
+    assert!(
+        started["verification_uri"]
+            .as_str()
+            .unwrap()
+            .ends_with("/devicelogin")
+    );
+    assert!(p.approve(started["user_code"].as_str().unwrap()));
+    let r = settled(&mut s, "web", &bicraft_webdata::auth::normalize(&site));
+    assert_eq!(r["sign_in"]["state"], "signed_in", "{r}");
+    let v = preview(&mut s).unwrap();
+    assert!(v["rows"].to_string().contains("Ann"), "{v}");
+    // not remembered when asked so
+    assert!(store.is_empty());
+}
+
+#[test]
+fn sign_in_refusals_name_what_is_missing() {
+    let store = Arc::new(MemoryStore::default());
+    let mut s = session(&store);
+    for (p, want) in [
+        (json!({"server": "db.example"}), "`client_id`"),
+        (
+            json!({"server": "db.example", "client_id": "x", "flow": "carrier pigeon"}),
+            "flow",
+        ),
+        (
+            json!({"server": "db.example", "client_id": "x", "authority": "http://login.example"}),
+            "https",
+        ),
+        (
+            json!({"server": "db.example", "client_id": "x", "tenant": "a/b"}),
+            "tenant",
+        ),
+        (
+            json!({"server": "db.example", "client_id": "x", "wait": 9999}),
+            "wait",
+        ),
+        (json!({"url": "ftp://x/y", "client_id": "x"}), ""),
+        (json!({"kind": "sqlserver", "client_id": "x"}), "server"),
+    ] {
+        let e = s.execute("source.sign_in", &p).unwrap_err();
+        assert!(e.contains(want), "{p}: {e}");
+    }
+    assert_eq!(
+        run(&mut s, "source.sign_out", json!({"server": "db.example"}))["signed_out"],
+        false
+    );
+    // server mode: refused, as credentials are
+    let dir = crate::tempdir::TempDir::new("engine-signin-server");
+    let mut server = Session::server(bicraft_engine::ServerConfig::new(dir.path()).unwrap());
+    assert!(
+        server
+            .execute("source.sign_in", &json!({"server": "db.example"}))
+            .is_err()
+    );
+    assert!(
+        server
+            .execute("source.sign_out", &json!({"server": "db.example"}))
+            .is_err()
+    );
+}

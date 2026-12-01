@@ -457,6 +457,15 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "base64"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b25d992356d2eb0ed82172f5248873db5560c4721f564b13cb5193bda5e668e"
+dependencies = [
+ "byteorder",
+]
+
+[[package]]
+name = "base64"
 version = "0.22.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
@@ -478,7 +487,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-abf"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bicraft-env",
  "thiserror 2.0.21",
@@ -486,16 +495,20 @@ dependencies = [
 
 [[package]]
 name = "bicraft-auth"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
+ "bicraft-auth",
+ "bicraft-env",
+ "keyring-core",
  "ring",
  "serde_json",
  "ureq",
+ "windows-native-keyring-store",
 ]
 
 [[package]]
 name = "bicraft-bpa"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bicraft-dax",
  "bicraft-model",
@@ -507,7 +520,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bicraft-auth",
  "bicraft-controller",
@@ -526,7 +539,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-controller"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bicraft-auth",
  "bicraft-http",
@@ -538,7 +551,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-data"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bicraft-locale",
  "bicraft-mem",
@@ -547,13 +560,14 @@ dependencies = [
  "bicraft-opc",
  "bicraft-vertipaq",
  "miniz_oxide 0.9.1",
+ "roxmltree",
  "serde_json",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "bicraft-databricks"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bicraft-data",
  "bicraft-env",
@@ -564,7 +578,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-dax"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bicraft-env",
  "bicraft-model",
@@ -574,7 +588,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-desktop"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arboard",
  "bicraft-abf",
@@ -601,11 +615,12 @@ dependencies = [
  "ureq",
  "windows-registry",
  "winresource",
+ "zbus",
 ]
 
 [[package]]
 name = "bicraft-diff"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bicraft-dax",
  "bicraft-model",
@@ -616,9 +631,10 @@ dependencies = [
 
 [[package]]
 name = "bicraft-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bicraft-abf",
+ "bicraft-auth",
  "bicraft-bpa",
  "bicraft-data",
  "bicraft-databricks",
@@ -639,6 +655,7 @@ dependencies = [
  "bicraft-render",
  "bicraft-report",
  "bicraft-scan",
+ "bicraft-snowflake",
  "bicraft-sqlite",
  "bicraft-sqlserver",
  "bicraft-tmdl",
@@ -649,6 +666,8 @@ dependencies = [
  "bicraft-visuals",
  "bicraft-webdata",
  "bicraft-xpress9",
+ "crc32fast",
+ "flate2",
  "memchr",
  "ring",
  "roxmltree",
@@ -660,15 +679,15 @@ dependencies = [
 
 [[package]]
 name = "bicraft-env"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "bicraft-http"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "bicraft-layout"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bicraft-env",
  "bicraft-report",
@@ -679,7 +698,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-locale"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jiff",
  "serde_json",
@@ -687,7 +706,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-mcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bicraft-auth",
  "bicraft-engine",
@@ -704,11 +723,11 @@ dependencies = [
 
 [[package]]
 name = "bicraft-mem"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "bicraft-metadata"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bicraft-abf",
  "bicraft-env",
@@ -724,14 +743,14 @@ dependencies = [
 
 [[package]]
 name = "bicraft-mlang"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "bicraft-model"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -739,7 +758,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-opc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bicraft-env",
  "crc32fast",
@@ -750,7 +769,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-pbip"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bicraft-layout",
  "bicraft-model",
@@ -767,7 +786,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-pbir"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bicraft-env",
  "bicraft-report",
@@ -780,7 +799,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-pbix"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bicraft-abf",
  "bicraft-env",
@@ -803,7 +822,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-pbixwriter"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bicraft-env",
  "bicraft-model",
@@ -819,7 +838,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-powerpivot"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bicraft-abf",
  "bicraft-model",
@@ -834,7 +853,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-render"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bicraft-env",
  "bicraft-locale",
@@ -852,7 +871,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-report"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -860,7 +879,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-scan"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bicraft-env",
  "bicraft-mem",
@@ -868,8 +887,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "bicraft-snowflake"
+version = "0.2.0"
+dependencies = [
+ "bicraft-data",
+ "bicraft-env",
+ "bicraft-locale",
+ "flate2",
+ "serde_json",
+ "ureq",
+]
+
+[[package]]
 name = "bicraft-sqlite"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bicraft-env",
  "rusqlite",
@@ -879,18 +910,19 @@ dependencies = [
 
 [[package]]
 name = "bicraft-sqlserver"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bicraft-data",
  "bicraft-env",
  "bicraft-sqlserver",
  "rustls",
  "webpki-roots",
+ "winauth",
 ]
 
 [[package]]
 name = "bicraft-tmdl"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bicraft-env",
  "bicraft-model",
@@ -900,7 +932,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-tmsl"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bicraft-env",
  "bicraft-model",
@@ -910,7 +942,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-tsbuild"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "swc_bundler",
@@ -925,8 +957,9 @@ dependencies = [
 
 [[package]]
 name = "bicraft-ui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
+ "bicraft-auth",
  "bicraft-engine",
  "bicraft-env",
  "bicraft-locale",
@@ -945,11 +978,11 @@ dependencies = [
 
 [[package]]
 name = "bicraft-versions"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "bicraft-vertipaq"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bicraft-env",
  "serde_json",
@@ -958,10 +991,11 @@ dependencies = [
 
 [[package]]
 name = "bicraft-view"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bicraft-env",
  "bicraft-http",
+ "bicraft-render",
  "flate2",
  "serde_json",
  "thiserror 2.0.21",
@@ -969,7 +1003,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-visuals"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bicraft-versions",
  "serde",
@@ -978,7 +1012,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-web"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bicraft-ui",
  "eframe",
@@ -992,7 +1026,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-webdata"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bicraft-data",
  "bicraft-env",
@@ -1004,14 +1038,14 @@ dependencies = [
 
 [[package]]
 name = "bicraft-xpress8"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "bicraft-xpress9"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bicraft-env",
  "thiserror 2.0.21",
@@ -1112,6 +1146,12 @@ dependencies = [
  "quote",
  "syn 3.0.9",
 ]
+
+[[package]]
+name = "byteorder"
+version = "1.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "34fb07aac3b9f547c7af8dc897dfe73c10847b6c71130c364bdd7891d979c816"
 
 [[package]]
 name = "byteorder-lite"
@@ -1363,9 +1403,9 @@ checksum = "217698eaf96b4a3f0bc4f3662aaa55bdf913cd54d7204591faa790070c6d0853"
 
 [[package]]
 name = "crc32fast"
-version = "1.5.5"
+version = "1.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b929dd2a135771f40afabd1073f85eed59c800b7c61901e5c254270497dad64"
+checksum = "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945"
 dependencies = [
  "cfg-if",
 ]
@@ -1998,7 +2038,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1bd49230192a3797a9a4d6abe9b3eed6f7fa4c8a8a4947977c6f80025f92cbd8"
 dependencies = [
  "rustix 1.1.6",
- "windows-link",
+ "windows-link 0.2.1",
+]
+
+[[package]]
+name = "getrandom"
+version = "0.1.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8fc3cb4d91f53b50155bdcfd23f6a4c39ae1969c2ae85982b135750cccaf5fce"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "wasi 0.9.0+wasi-snapshot-preview1",
 ]
 
 [[package]]
@@ -2009,7 +2060,7 @@ checksum = "ff2abc00be7fca6ebc474524697ae276ad847ad0a6b3faa4bcb027e9a4614ad0"
 dependencies = [
  "cfg-if",
  "libc",
- "wasi",
+ "wasi 0.11.1+wasi-snapshot-preview1",
 ]
 
 [[package]]
@@ -2466,9 +2517,9 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
 name = "jiff"
-version = "1.0.2"
+version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c5e77cbfb9fff4798e283c2d69dff39fc2c45e7da017e5ce95b654e46ea41236"
+checksum = "107f2e89536b6818514025f6787b0d94d819e54fe3b40365275fc753de485b3f"
 dependencies = [
  "jiff-core",
  "jiff-static",
@@ -2477,23 +2528,23 @@ dependencies = [
  "portable-atomic",
  "portable-atomic-util",
  "serde_core",
- "windows-link",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
 name = "jiff-core"
-version = "1.0.1"
+version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6b46a105a9874634dd96231021526bf24ca04955a5998c59a9c7666e634b7b8"
+checksum = "d44c923edf2bf456a982253f1a9ee1f6e89e421dffd0065d9b9a581da0def58f"
 dependencies = [
  "log",
 ]
 
 [[package]]
 name = "jiff-static"
-version = "1.0.2"
+version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e9067a0b23e5be3147d56b2dcf652b18e6b1364caca93fb157653b6fbcab23a9"
+checksum = "4996f71e569e3a3e32b925c28ef8f0027dc30bb1d594b33eeda409eea185f5c8"
 dependencies = [
  "jiff-core",
  "proc-macro2",
@@ -2530,7 +2581,7 @@ dependencies = [
  "simd_cesu8",
  "thiserror 2.0.21",
  "walkdir",
- "windows-link",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -2596,6 +2647,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "keyring-core"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "281c851dbae0de36d405299dd463126df4826dc32665c1314e931696b8cdee77"
+dependencies = [
+ "log",
+]
+
+[[package]]
 name = "khronos-egl"
 version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2647,7 +2707,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
 dependencies = [
  "cfg-if",
- "windows-link",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -2723,6 +2783,12 @@ name = "log"
 version = "0.4.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
+
+[[package]]
+name = "md5"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e6bcd6433cff03a4bfc3d9834d504467db1f1cf6d0ea765d37d330249ed629d"
 
 [[package]]
 name = "memchr"
@@ -3352,7 +3418,7 @@ dependencies = [
  "libc",
  "redox_syscall 0.5.18",
  "smallvec",
- "windows-link",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -3429,7 +3495,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3c80231409c20246a13fddb31776fb942c38553c51e871f8cbd687a4cfb5843d"
 dependencies = [
  "phf_shared 0.11.3",
- "rand",
+ "rand 0.8.8",
 ]
 
 [[package]]
@@ -3608,6 +3674,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ppv-lite86"
+version = "0.2.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "85eae3c4ed2f50dcfe72643da4befc30deadb458a9b590d720cde2f2b1e97da9"
+dependencies = [
+ "zerocopy",
+]
+
+[[package]]
 name = "presser"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3697,11 +3772,43 @@ checksum = "ce082a9940a7ace2ad4a8b7d0b1eac6aa378895f18be598230c5f2284ac05426"
 
 [[package]]
 name = "rand"
+version = "0.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a6b1679d49b24bbfe0c803429aa1874472f50d9b363131f0e89fc356b544d03"
+dependencies = [
+ "getrandom 0.1.16",
+ "libc",
+ "rand_chacha",
+ "rand_core 0.5.1",
+ "rand_hc",
+]
+
+[[package]]
+name = "rand"
 version = "0.8.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e058c7de0b26af77780c769414d6257830bb240f3c38477dbc2c16e5f54d6d4c"
 dependencies = [
- "rand_core",
+ "rand_core 0.6.4",
+]
+
+[[package]]
+name = "rand_chacha"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4c8ed856279c9737206bf725bf36935d8666ead7aa69b52be55af369d193402"
+dependencies = [
+ "ppv-lite86",
+ "rand_core 0.5.1",
+]
+
+[[package]]
+name = "rand_core"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "90bde5296fc891b0cef12a6d03ddccc162ce7b2aff54160af9338f8d40df6d19"
+dependencies = [
+ "getrandom 0.1.16",
 ]
 
 [[package]]
@@ -3709,6 +3816,15 @@ name = "rand_core"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ec0be4795e2f6a28069bec0b5ff3e2ac9bafc99e6a9a7dc3547996c5c816922c"
+
+[[package]]
+name = "rand_hc"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ca3129af7b92a17112d59ad498c6f81eaf463253766b90396d39ea7a39d6613c"
+dependencies = [
+ "rand_core 0.5.1",
+]
 
 [[package]]
 name = "range-alloc"
@@ -4500,9 +4616,9 @@ dependencies = [
 
 [[package]]
 name = "swc_ecma_codegen"
-version = "34.0.0"
+version = "34.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "31d70bbba2a37a6de9f3c26d61598a766bf97a5933e1230b043358e4d5c7904d"
+checksum = "65e203a8b3d4c4f082e8bf5b601ed5cc62b8232bfb91a8a73fef6775cf09ec91"
 dependencies = [
  "ascii",
  "compact_str",
@@ -4562,9 +4678,9 @@ dependencies = [
 
 [[package]]
 name = "swc_ecma_parser"
-version = "48.0.0"
+version = "48.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41eaae0c6581b284ce85de2a735f345e1c1145f399104958d734d0cfb5d8e409"
+checksum = "1aeb93c8091af3f8347661a835cfb8f2e76d7da25b3e7d8c7341692c4dea6525"
 dependencies = [
  "bitflags 2.13.2",
  "either",
@@ -4582,9 +4698,9 @@ dependencies = [
 
 [[package]]
 name = "swc_ecma_transforms_base"
-version = "52.0.0"
+version = "52.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c18b0eb24de79af30c6ff115a637041770a7d5318128c5cf8f494481a9532f19"
+checksum = "a897146308d1765cbb3759337750ce517729738498b6f8a12c8007a886251e6e"
 dependencies = [
  "better_scoped_tls",
  "indexmap",
@@ -4672,9 +4788,9 @@ dependencies = [
 
 [[package]]
 name = "swc_ecma_utils"
-version = "37.0.0"
+version = "37.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b3de49820ccd753a68819579c4942122fc883b311ad7438cfaadc9dcdf6f6ed"
+checksum = "b7ff65050ce973959f01dc773b671b2156b154b93f5b0bea60f33a6ec4a3f920"
 dependencies = [
  "dragonbox_ecma",
  "hashbrown 0.14.5",
@@ -5218,6 +5334,12 @@ dependencies = [
 
 [[package]]
 name = "wasi"
+version = "0.9.0+wasi-snapshot-preview1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cccddf32554fecc6acb585f82a32a72e28b48f8c4c1883ddfeeeaa96f7d8e519"
+
+[[package]]
+name = "wasi"
 version = "0.11.1+wasi-snapshot-preview1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
@@ -5627,7 +5749,7 @@ dependencies = [
  "wgpu-types",
  "windows",
  "windows-core",
- "windows-result",
+ "windows-result 0.4.1",
 ]
 
 [[package]]
@@ -5657,12 +5779,48 @@ dependencies = [
 ]
 
 [[package]]
+name = "winapi"
+version = "0.3.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c839a674fcd7a98952e593242ea400abe93992746761e38641405d28b00f419"
+dependencies = [
+ "winapi-i686-pc-windows-gnu",
+ "winapi-x86_64-pc-windows-gnu",
+]
+
+[[package]]
+name = "winapi-i686-pc-windows-gnu"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac3b87c63620426dd9b991e5ce0329eff545bccbbb34f3be09ff6fb6ab51b7b6"
+
+[[package]]
 name = "winapi-util"
 version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "winapi-x86_64-pc-windows-gnu"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "712e227841d057c1ee1cd2fb22fa7e5a5461ae8e48fa2ca79ec42cfc1931183f"
+
+[[package]]
+name = "winauth"
+version = "0.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0e03c9d0fde636447315ff38695b14c85c6ccc738ade05a400a3ce568a557021"
+dependencies = [
+ "base64 0.10.1",
+ "bitflags 1.3.2",
+ "byteorder",
+ "md5",
+ "rand 0.7.3",
+ "winapi",
 ]
 
 [[package]]
@@ -5694,9 +5852,9 @@ checksum = "b8e83a14d34d0623b51dce9581199302a221863196a1dde71a7663a4c2be9deb"
 dependencies = [
  "windows-implement",
  "windows-interface",
- "windows-link",
- "windows-result",
- "windows-strings",
+ "windows-link 0.2.1",
+ "windows-result 0.4.1",
+ "windows-strings 0.5.1",
 ]
 
 [[package]]
@@ -5706,7 +5864,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e1d6f90251fe18a279739e78025bd6ddc52a7e22f921070ccdc67dde84c605cb"
 dependencies = [
  "windows-core",
- "windows-link",
+ "windows-link 0.2.1",
  "windows-threading",
 ]
 
@@ -5739,24 +5897,42 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
 
 [[package]]
+name = "windows-link"
+version = "0.100.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b39de7c7fe78858b0144c50c3fc000bab3be17d5e9b85b1053871693c7f7415"
+
+[[package]]
+name = "windows-native-keyring-store"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "063426e76fdec7438d56bb777f67e318a84a25c707b07e575cb8b78e10c028f8"
+dependencies = [
+ "byteorder",
+ "keyring-core",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
 name = "windows-numerics"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6e2e40844ac143cdb44aead537bbf727de9b044e107a0f1220392177d15b0f26"
 dependencies = [
  "windows-core",
- "windows-link",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
 name = "windows-registry"
-version = "0.6.1"
+version = "0.100.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "02752bf7fbdcce7f2a27a742f798510f3e5ad88dbe84871e5168e2120c3d5720"
+checksum = "a14b75dbbc0f2bb1ebbf6dcb6dc0035ae17f10ec280045d10fa27ad8874903b2"
 dependencies = [
- "windows-link",
- "windows-result",
- "windows-strings",
+ "windows-link 0.100.0",
+ "windows-result 0.100.0",
+ "windows-strings 0.100.0",
 ]
 
 [[package]]
@@ -5765,7 +5941,16 @@ version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7781fa89eaf60850ac3d2da7af8e5242a5ea78d1a11c49bf2910bb5a73853eb5"
 dependencies = [
- "windows-link",
+ "windows-link 0.2.1",
+]
+
+[[package]]
+name = "windows-result"
+version = "0.100.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "44873a1ef61c85d5e2991db91fe656cfcf0731097e00dff1ac860f1cb3b752a0"
+dependencies = [
+ "windows-link 0.100.0",
 ]
 
 [[package]]
@@ -5774,7 +5959,16 @@ version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7837d08f69c77cf6b07689544538e017c1bfcf57e34b4c0ff58e6c2cd3b37091"
 dependencies = [
- "windows-link",
+ "windows-link 0.2.1",
+]
+
+[[package]]
+name = "windows-strings"
+version = "0.100.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a70b590c684f1d2854f74999896f7c0558f1bdde62f599088599e20ea1d2f60"
+dependencies = [
+ "windows-link 0.100.0",
 ]
 
 [[package]]
@@ -5792,7 +5986,7 @@ version = "0.61.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
- "windows-link",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -5817,7 +6011,7 @@ version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3949bd5b99cafdf1c7ca86b43ca564028dfe27d66958f2470940f73d86d75b37"
 dependencies = [
- "windows-link",
+ "windows-link 0.2.1",
 ]
 
 [[package]]

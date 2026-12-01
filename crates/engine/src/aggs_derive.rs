@@ -37,6 +37,11 @@ pub(crate) struct Requirement {
     pub grain: BTreeSet<ColName>,
     /// Columns aggregated.
     pub values: BTreeSet<ColName>,
+    /// Columns whose distinct values are counted (`DISTINCTCOUNT`, `COUNTROWS` of a grouping by
+    /// one column): a distinct count of a column of the fact needs only the visual's grain (the
+    /// engine keeps a bitmap of the codes met per aggregation row); of another table's column, the
+    /// column joins the grain.
+    pub distinct: BTreeSet<ColName>,
     /// Tables aggregated, counted or iterated.
     pub facts: BTreeSet<String>,
 }
@@ -50,6 +55,7 @@ impl Requirement {
             "visual": self.visual,
             "grain": cols(&self.grain),
             "values": cols(&self.values),
+            "distinct": cols(&self.distinct),
             "facts": self.facts,
         })
     }
@@ -101,8 +107,9 @@ pub(crate) fn derive(model: &SemanticModel, report: &Report) -> Derivation {
             }
             req.grain.extend(page_grain.grain.iter().cloned());
             req.values.extend(page_grain.values.iter().cloned());
+            req.distinct.extend(page_grain.distinct.iter().cloned());
             req.facts.extend(page_grain.facts.iter().cloned());
-            if req.facts.is_empty() && req.values.is_empty() {
+            if req.facts.is_empty() && req.values.is_empty() && req.distinct.is_empty() {
                 continue;
             }
             visuals.push(req);
@@ -110,12 +117,20 @@ pub(crate) fn derive(model: &SemanticModel, report: &Report) -> Derivation {
     }
     let mut h = std::collections::hash_map::DefaultHasher::new();
     for v in &visuals {
-        (&v.grain, &v.values, &v.facts).hash(&mut h);
+        (&v.grain, &v.values, &v.distinct, &v.facts).hash(&mut h);
     }
     Derivation {
         visuals,
         hash: h.finish(),
     }
+}
+
+/// Adds what `got` needs to `out`.
+fn merge(out: &mut Requirement, got: Requirement) {
+    out.grain.extend(got.grain);
+    out.values.extend(got.values);
+    out.distinct.extend(got.distinct);
+    out.facts.extend(got.facts);
 }
 
 /// What a column read in DAX contributes.
@@ -125,6 +140,8 @@ enum Role<'t> {
     Grain,
     /// Aggregated.
     Value,
+    /// Its distinct values counted.
+    Distinct,
     /// In the body of a row iterator over table `t`: its own columns are values, others grain.
     Body(&'t str),
     /// Only removed from the filter context.
@@ -241,11 +258,12 @@ impl<'a> Reader<'a> {
             } => {
                 if let Some(c) = self.column(table, column) {
                     out.facts.insert(c.0.clone());
-                    // PBIR `Count` is a distinct count: only derivable from the grain
+                    // PBIR `Count` is a distinct count
                     if function.eq_ignore_ascii_case("Count") {
-                        out.grain.insert(c.clone());
+                        out.distinct.insert(c);
+                    } else {
+                        out.values.insert(c);
                     }
-                    out.values.insert(c);
                 }
             }
             FieldRef::Other { raw } => self.raw(raw, out),
@@ -297,9 +315,7 @@ impl<'a> Reader<'a> {
                 r
             }
         };
-        out.grain.extend(got.grain);
-        out.values.extend(got.values);
-        out.facts.extend(got.facts);
+        merge(out, got);
     }
 
     fn col_ref(&self, table: Option<&str>, name: &str, role: Role<'_>, out: &mut Requirement, depth: usize) {
@@ -321,6 +337,10 @@ impl<'a> Reader<'a> {
             Role::Value => {
                 out.facts.insert(col.0.clone());
                 out.values.insert(col);
+            }
+            Role::Distinct => {
+                out.facts.insert(col.0.clone());
+                out.distinct.insert(col);
             }
             Role::Body(t) => {
                 if col.0.eq_ignore_ascii_case(t) {
@@ -359,6 +379,47 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// `COUNTROWS` of `SUMMARIZECOLUMNS(T[g], "name", item)`, possibly under `CALCULATETABLE`
+    /// filters: the storage engine counts the distinct values of `T[g]` (`count_grouping`), so
+    /// `T[g]` is a distinct column; the item and the filters are read as usual. `false`: another
+    /// shape, read by the caller.
+    fn count_grouping(&self, e: &Expr, out: &mut Requirement, d: usize) -> bool {
+        let Expr::Call { name, args, .. } = e else {
+            return false;
+        };
+        let up = name.to_ascii_uppercase();
+        if up == "CALCULATETABLE" {
+            let Some(Some(inner)) = args.first() else {
+                return false;
+            };
+            let mut got = Requirement::default();
+            if !self.count_grouping(inner, &mut got, d) {
+                return false;
+            }
+            merge(out, got);
+            self.filters(args, out, d);
+            return true;
+        }
+        if up != "SUMMARIZECOLUMNS" {
+            return false;
+        }
+        let [Some(g @ Expr::Column { .. }), Some(Expr::Str { .. }), Some(item)] = args.as_slice() else {
+            return false;
+        };
+        self.expr(g, Role::Distinct, out, d);
+        self.expr(item, Role::Grain, out, d);
+        true
+    }
+
+    /// The filter arguments of `CALCULATE` / `CALCULATETABLE` (after the first).
+    fn filters(&self, args: &[Option<Expr>], out: &mut Requirement, d: usize) {
+        for a in args.iter().skip(1).flatten() {
+            let removes = matches!(a, Expr::Call { name, .. }
+                if REMOVERS.contains(&name.to_ascii_uppercase().as_str()));
+            self.expr(a, if removes { Role::Removed } else { Role::Grain }, out, d);
+        }
+    }
+
     fn rest(&self, args: &[Option<Expr>], from: usize, role: Role<'_>, out: &mut Requirement, d: usize) {
         for a in args.iter().skip(from).flatten() {
             self.expr(a, role, out, d);
@@ -374,8 +435,13 @@ impl<'a> Reader<'a> {
             return;
         }
         if (up == "DISTINCTCOUNT" || up == "DISTINCTCOUNTNOBLANK") && one_column {
-            self.rest(args, 0, Role::Value, out, d);
-            self.rest(args, 0, Role::Grain, out, d);
+            self.rest(args, 0, Role::Distinct, out, d);
+            return;
+        }
+        if up == "COUNTROWS"
+            && let Some(inner) = arg(0)
+            && self.count_grouping(inner, out, d)
+        {
             return;
         }
         if up == "COUNTROWS" {
@@ -409,11 +475,7 @@ impl<'a> Reader<'a> {
         match up.as_str() {
             "CALCULATE" | "CALCULATETABLE" => {
                 self.rest(args.get(..args.len().min(1)).unwrap_or_default(), 0, role, out, d);
-                for a in args.iter().skip(1).flatten() {
-                    let removes = matches!(a, Expr::Call { name, .. }
-                        if REMOVERS.contains(&name.to_ascii_uppercase().as_str()));
-                    self.expr(a, if removes { Role::Removed } else { Role::Grain }, out, d);
-                }
+                self.filters(args, out, d);
             }
             "KEEPFILTERS" | "RELATED" | "TREATAS" | "VALUES" | "DISTINCT" => {
                 self.rest(args, 0, Role::Grain, out, d);

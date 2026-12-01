@@ -349,16 +349,15 @@ fn refused_logins_and_connections() {
     let e = load_m_with(&q2, &options(&connector(USER, PASSWORD, true))).unwrap_err();
     assert!(e.to_string().contains("encrypted"), "{e}");
     assert!(plain.seen().logins.is_empty());
-    // Windows authentication
-    let win = Arc::new(SqlServerConnector::new(
-        Arc::new(|_| Ok(Credential::Windows)),
-        Settings::default(),
-    ));
-    let e = load_m_with(&q, &options(&win)).unwrap_err();
-    assert!(
-        e.to_string().contains("Windows (integrated) authentication"),
-        "{e}"
-    );
+    // Windows authentication on a server that takes SQL logins only
+    let e = load_m_with(&q, &options(&with(Credential::Windows))).unwrap_err();
+    // elsewhere than Windows there is no current Windows user, so it is refused before sign-in
+    let expected = if cfg!(windows) {
+        "Login failed"
+    } else {
+        "needs Windows"
+    };
+    assert!(e.to_string().contains(expected), "{e}");
     // no credentials
     let none = Arc::new(SqlServerConnector::new(
         Arc::new(|_| Err("no credentials for this server".into())),
@@ -411,4 +410,97 @@ fn real_server_opt_in() {
     assert_eq!(col(&t, "n"), [CellValue::Text("ü".into())]);
     let m = format!("Table.FirstN(Sql.Database(\"{server}\", \"{db}\"), 5)");
     load_m_with(&m, &options(&c)).unwrap();
+}
+
+/// A connector logging in with `c`, trusting the fake server's CA.
+fn with(c: Credential) -> Arc<SqlServerConnector> {
+    Arc::new(SqlServerConnector::new(
+        Arc::new(move |_| Ok(c.clone())),
+        Settings {
+            extra_roots: tls::pem_certificates(fake::CA_PEM).unwrap(),
+            ..Settings::default()
+        },
+    ))
+}
+
+const ANSWER_QUERY: &str = "[Query=\"SELECT 42 AS n, N'é' AS t\"]";
+
+#[test]
+fn entra_access_token_login_through_fedauth() {
+    let srv = fake::start(Script {
+        token: Some(Arc::new(|t: &str| t == "eyJ.token-for-azure-sql.sig")),
+        ..Script::new(USER, PASSWORD, Arc::new(answer))
+    })
+    .unwrap();
+    let q = format!("Sql.Database(\"{}\", \"Sales\", {ANSWER_QUERY})", srv.server());
+    let t = load_m_with(
+        &q,
+        &options(&with(Credential::AccessToken(Password::new(
+            "eyJ.token-for-azure-sql.sig",
+        )))),
+    )
+    .unwrap();
+    assert_eq!(t.row_count(), 1);
+    let seen = srv.seen();
+    assert_eq!(seen.auth, ["token"]);
+    // the server's FEDAUTHREQUIRED is echoed; no login name or password travels
+    assert_eq!(seen.fedauth_echo, [true]);
+    assert_eq!(seen.logins, [(String::new(), "Sales".to_string())]);
+    // a refused token: a credentials error that never shows the token
+    let e = load_m_with(
+        &q,
+        &options(&with(Credential::AccessToken(Password::new("expired-token-xyz")))),
+    )
+    .unwrap_err();
+    let text = e.to_string();
+    assert!(
+        matches!(e, Error::Connector(_)) && text.contains("Login failed"),
+        "{text}"
+    );
+    assert!(!text.contains("expired-token-xyz"), "{text}");
+    assert_eq!(srv.seen().auth, ["token", "refused"]);
+}
+
+#[test]
+fn windows_login_with_a_domain_account_over_ntlm() {
+    let srv = fake::start(Script {
+        windows: Some(fake::WindowsLogin::Account {
+            domain: "CONTOSO".into(),
+            user: "ada".into(),
+        }),
+        ..Script::new(USER, PASSWORD, Arc::new(answer))
+    })
+    .unwrap();
+    let q = format!("Sql.Database(\"{}\", \"Sales\", {ANSWER_QUERY})", srv.server());
+    let account = |user: &str| Credential::WindowsAccount {
+        domain: Some("CONTOSO".into()),
+        user: user.into(),
+        password: Password::new("pw-ntlm"),
+    };
+    let t = load_m_with(&q, &options(&with(account("ada")))).unwrap();
+    assert_eq!(t.row_count(), 1);
+    assert_eq!(srv.seen().auth, [r"windows CONTOSO\ada"]);
+    let e = load_m_with(&q, &options(&with(account("bob")))).unwrap_err();
+    assert!(e.to_string().contains("Login failed"), "{e}");
+    assert!(!e.to_string().contains("pw-ntlm"));
+}
+
+/// The signed-in Windows user, through Windows' own SSPI on both sides (NTLM on this machine).
+#[cfg(windows)]
+#[test]
+fn windows_login_as_the_signed_in_user() {
+    let srv = fake::start(Script {
+        windows: Some(fake::WindowsLogin::ThisMachine),
+        ..Script::new(USER, PASSWORD, Arc::new(answer))
+    })
+    .unwrap();
+    let q = format!("Sql.Database(\"{}\", \"Sales\", {ANSWER_QUERY})", srv.server());
+    let t = load_m_with(&q, &options(&with(Credential::Windows))).unwrap();
+    assert_eq!(t.row_count(), 1);
+    let auth = srv.seen().auth;
+    assert!(
+        auth.len() == 1 && auth[0].starts_with("windows ") && auth[0].contains('\\'),
+        "{} logins seen",
+        auth.len()
+    );
 }

@@ -19,6 +19,7 @@ mod huffman;
 mod ids;
 mod segments;
 
+use crate::coded::CodedColumn;
 use crate::column::{CellValue, EncodingKind, LogicalType, StorageType};
 use crate::idf::NULL_DATA_ID;
 use crate::{DEFAULT_MAX_ROWS, Error};
@@ -241,6 +242,17 @@ impl ColumnStats {
 /// TOM data type. Hostile or oversized input yields an [`Error`], never a panic.
 pub fn encode_column(
     values: &[CellValue],
+    logical_type: LogicalType,
+    options: &EncodeOptions,
+) -> Result<EncodedColumn, Error> {
+    check_common(values.len() as u64, options)?;
+    encode_coded(&CodedColumn::from_slice(values)?, logical_type, options)
+}
+
+/// [`encode_column`] of a column held as its distinct values and row codes: the same files and
+/// statistics, without one [`CellValue`] per row.
+pub fn encode_coded(
+    values: &CodedColumn,
     logical_type: LogicalType,
     options: &EncodeOptions,
 ) -> Result<EncodedColumn, Error> {

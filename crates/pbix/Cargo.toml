@@ -1,9 +1,15 @@
 [package]
 name = "bicraft-pbix"
-description = "L4: PBIX/PBIT single-file packages"
+description = "Reader of Power BI PBIX and PBIT files: report, semantic model and VertiPaq data; part of BIcraft"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
+keywords = ["power-bi", "pbix", "pbit"]
+categories = ["parser-implementations"]
 
 [dependencies]
 bicraft-locale.workspace = true

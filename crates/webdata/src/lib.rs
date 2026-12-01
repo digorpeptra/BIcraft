@@ -33,6 +33,7 @@
 pub mod auth;
 pub mod csdl;
 pub mod http;
+pub mod legacy;
 pub mod odata;
 pub mod sharepoint;
 pub mod web;

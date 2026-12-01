@@ -454,6 +454,11 @@ fn random_token_soup_never_panics() {
         "is",
         "Binary.FromText",
         "Json.Document",
+        "Web.Page",
+        "Html.Table",
+        "\"<table><tr><td>1</table>\"",
+        "Xml.Tables",
+        "Xml.Document",
         "Csv.Document",
         "Table.TransformColumnTypes",
         "Int64.Type",
@@ -698,6 +703,72 @@ fn folder_sources_match_desktop() {
             [format!("{base}sub\\"), format!("{base}sub\\deep\\")]
         );
     }
+}
+
+/// G21: `Folder.*` dates are local time, as in Desktop: the file times plus the caller's local
+/// offset (`SourceOptions::clock_local_offset_minutes`), UTC without one; and `Content Type` and
+/// `Kind` for more extensions, from their public media types.
+#[test]
+fn folder_dates_are_local_time_and_more_kinds() {
+    let (_tmp, root) = temp_dir("folder-local-time");
+    let dir = root.join("folder");
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["t.csv", "p.png", "d.parquet", "w.xlsx"] {
+        std::fs::write(dir.join(name), "x").unwrap();
+    }
+    // 2024-05-15 10:30:00 UTC
+    let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_715_769_000);
+    std::fs::File::options()
+        .write(true)
+        .open(dir.join("t.csv"))
+        .unwrap()
+        .set_modified(at)
+        .unwrap();
+    let d = m_text(dir.to_str().unwrap());
+    let modified = |offset: Option<i32>| {
+        let opts = SourceOptions {
+            file_roots: vec![root.clone()],
+            clock_local_offset_minutes: offset,
+            ..SourceOptions::default()
+        };
+        let q = format!(
+            "let F = Folder.Files({d}){{[Name = \"t.csv\"]}} in #table({{\"M\", \"C\"}}, \
+             {{{{DateTime.ToText(F[Date modified], \"yyyy-MM-dd HH:mm\"), \
+             DateTime.ToText(F[Attributes][ChangeTime], \"yyyy-MM-dd HH:mm\")}}}})"
+        );
+        let t = load_m_with(&q, &opts).unwrap();
+        (texts(&t, 0).concat(), texts(&t, 1).concat())
+    };
+    let utc = ("2024-05-15 10:30".to_string(), "2024-05-15 10:30".to_string());
+    assert_eq!(modified(None), utc);
+    assert_eq!(modified(Some(0)), utc);
+    let paris = ("2024-05-15 12:30".to_string(), "2024-05-15 12:30".to_string());
+    assert_eq!(modified(Some(120)), paris);
+    let ny = ("2024-05-15 06:30".to_string(), "2024-05-15 06:30".to_string());
+    assert_eq!(modified(Some(-240)), ny);
+    // Media types of the other extensions.
+    let opts = SourceOptions {
+        file_roots: vec![root.clone()],
+        ..SourceOptions::default()
+    };
+    let t = load_m_with(
+        &format!(
+            "let S = Folder.Files({d}) in Table.FromRecords(List.Transform(Table.ToRecords(S), \
+             each [N = [Name], C = [Attributes][#\"Content Type\"]]))"
+        ),
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(texts(&t, 0), ["d.parquet", "p.png", "t.csv", "w.xlsx"]);
+    assert_eq!(
+        texts(&t, 1),
+        [
+            "application/vnd.apache.parquet",
+            "image/png",
+            "text/csv",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        ]
+    );
 }
 
 /// A shared expression (a model query or parameter) seen from a record initializer, as in

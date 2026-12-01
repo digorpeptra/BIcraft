@@ -158,9 +158,10 @@ fn aggregations_derive_from_visuals_filters_slicers_and_measures() {
         .find(|v| v["grain"].to_string().contains("'Produit'[Prix]"))
         .expect("the SUMX card");
     assert!(v["values"].to_string().contains("'Ventes'[Quantite]"), "{v}");
-    // DISTINCTCOUNT: its column joins the grain
+    // DISTINCTCOUNT: a distinct column, not in the grain
     let v = find("'Ventes'[ClientKey]");
-    assert!(v["values"].to_string().contains("'Ventes'[ClientKey]"), "{v}");
+    assert_eq!(v["distinct"], json!(["'Ventes'[ClientKey]"]), "{v}");
+    assert!(!v["grain"].to_string().contains("ClientKey"), "{v}");
     // deterministic
     let again = crate::aggs_derive::derive(s.model.as_ref().unwrap(), s.report.as_ref().unwrap());
     assert_eq!(again.hash, d.hash);
@@ -885,5 +886,210 @@ fn forks_answer_from_the_built_aggregations() {
         assert_eq!(r.unwrap(), fact, "after the change");
     }
     set_aggregation_config(&s, AggConfig::default());
+    set_test_aggregations(None, None, false);
+}
+
+/// The bench's distinct counts under a filter or a grouping on another table (Q07, Q18 at
+/// 100 M): a bitmap of the customers met per row of a small aggregation, under the real size
+/// rule (the grain region × customer would be close to the fact's size). Identical to the fact,
+/// and answered by the aggregations.
+#[test]
+fn aggregations_count_distinct_values_under_other_filters() {
+    let sp = Spec {
+        rows: 150_000,
+        ..big_spec()
+    };
+    let mut s = model(&sp, 41);
+    add_report(&mut s);
+    let run =
+        |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+    run(
+        &mut s,
+        "report_measure.add",
+        json!({"table": "Ventes", "name": "Clients actifs",
+            "expression": "COUNTROWS(CALCULATETABLE(SUMMARIZECOLUMNS(Ventes[ClientKey], \"n\", [Lignes]), Calendrier[Annee] = 2022))"}),
+    );
+    run(&mut s, "page.add", json!({"display_name": "Actifs"}));
+    run(
+        &mut s,
+        "visual.add",
+        json!({"page": "Actifs", "visual_type": "card", "x": 0, "y": 0, "width": 200, "height": 100,
+            "fields": [{"role": "Values", "field": "[Clients actifs]"}]}),
+    );
+    for q in [
+        "EVALUATE SUMMARIZECOLUMNS(Magasin[Region], \"d\", [Nb clients]) ORDER BY Magasin[Region]",
+        "DEFINE VAR f = TREATAS({\"R1\", \"R2\"}, Magasin[Region]) EVALUATE ROW(\"d\", CALCULATE([Nb clients], f))",
+        "EVALUATE ROW(\"d\", CALCULATE([Nb clients], Calendrier[Annee] = 2022))",
+        // the bench's Q18 (its report card shows the measure)
+        "EVALUATE ROW(\"d\", COUNTROWS(CALCULATETABLE(SUMMARIZECOLUMNS(Ventes[ClientKey], \"n\", [Lignes]), Calendrier[Annee] = 2022)))",
+    ] {
+        s.execute("dax.clear_cache", &json!({})).unwrap();
+        set_test_aggregations(Some(false), Some(0), false);
+        let off = evaluate(&mut s, q, true);
+        set_test_aggregations(Some(true), Some(0), false);
+        build_now(&mut s);
+        s.execute("dax.clear_cache", &json!({})).unwrap();
+        let before = hits(&mut s);
+        let on = evaluate(&mut s, q, true);
+        assert_eq!(on, off, "distinct count from the aggregations: {q}");
+        assert!(
+            hits(&mut s) > before,
+            "not answered by an aggregation: {q}\n{}",
+            aggs(&mut s)
+        );
+    }
+    let a = aggs(&mut s);
+    assert!(a.to_string().contains("(distinct"), "{a}");
+    set_test_aggregations(None, None, false);
+}
+
+/// A fresh folder for the aggregations kept on disk by one test.
+fn kept_dir(name: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("bicraft-aggs-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    d
+}
+
+fn files_in(d: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut v: Vec<_> = std::fs::read_dir(d)
+        .map(|r| r.filter_map(Result::ok).map(|e| e.path()).collect())
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// Aggregations built by one session are read back by the next one over the same data and model
+/// (nothing built again, same answers); a damaged or truncated file, other data or another model
+/// make them be built again.
+#[test]
+fn aggregations_are_kept_between_sessions() {
+    use super::storage::aggs::disk::set_test_dir;
+    let dir = kept_dir("sessions");
+    let sp = Spec {
+        rows: 3_000,
+        ..big_spec()
+    };
+    let session = |sp: &Spec| {
+        let mut s = model(sp, 31);
+        add_report(&mut s);
+        s
+    };
+    let report = |s: &mut Session| {
+        let a = build_now(s);
+        (
+            a["built_tables"].as_u64().unwrap_or(0),
+            a["reused_tables"].as_u64().unwrap_or(0),
+        )
+    };
+    let qs = [
+        Q,
+        "EVALUATE SUMMARIZECOLUMNS(Magasin[Region], \"d\", [Nb clients]) ORDER BY Magasin[Region]",
+    ];
+    let answers = |s: &mut Session| -> Vec<Value> {
+        qs.iter()
+            .map(|q| {
+                s.execute("dax.clear_cache", &json!({})).unwrap();
+                evaluate(s, q, true).unwrap()
+            })
+            .collect()
+    };
+    set_test_aggregations(Some(true), Some(0), true);
+    set_test_dir(Some(dir.clone()), Some(7));
+    // session 1 builds and writes them
+    let mut s1 = session(&sp);
+    let (built, _) = report(&mut s1);
+    assert!(built > 0);
+    let want = answers(&mut s1);
+    let files = files_in(&dir);
+    assert_eq!(files.len(), 1, "one file per fact: {files:?}");
+    // session 2 reads them back
+    let mut s2 = session(&sp);
+    let (built, reused) = report(&mut s2);
+    assert_eq!(built, 0, "{}", aggs(&mut s2));
+    assert!(reused > 0);
+    let h = hits(&mut s2);
+    assert_eq!(answers(&mut s2), want);
+    assert!(hits(&mut s2) > h, "answered from the kept aggregations");
+    // a damaged byte: dropped, built again, written again
+    let f = files.first().unwrap().clone();
+    let mut bytes = std::fs::read(&f).unwrap();
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 0x5a;
+    std::fs::write(&f, &bytes).unwrap();
+    let mut s3 = session(&sp);
+    let (built, reused) = report(&mut s3);
+    assert!(built > 0 && reused == 0, "a damaged file is not read");
+    assert_eq!(answers(&mut s3), want);
+    // truncated: likewise
+    let bytes = std::fs::read(&f).unwrap();
+    std::fs::write(&f, &bytes[..bytes.len() / 3]).unwrap();
+    let mut s4 = session(&sp);
+    let (built, _) = report(&mut s4);
+    assert!(built > 0, "a truncated file is not read");
+    assert_eq!(answers(&mut s4), want);
+    // other data (another identity): built again
+    set_test_dir(Some(dir.clone()), Some(8));
+    let mut s5 = session(&sp);
+    let (built, reused) = report(&mut s5);
+    assert!(built > 0 && reused == 0);
+    // another structure (a relationship made inactive): built again; a measure added is not one
+    set_test_dir(Some(dir.clone()), Some(7));
+    let mut s6 = session(&sp);
+    s6.execute(
+        "measure.add",
+        &json!({"table": "Ventes", "name": "Autre", "expression": "SUM(Ventes[Quantite]) * 2"}),
+    )
+    .unwrap();
+    let (built, _) = report(&mut s6);
+    assert_eq!(built, 0, "a new measure keeps what was kept");
+    let mut s7 = session(&sp);
+    s7.execute(
+        "relationship.set",
+        &json!({"from": "Ventes[MagasinKey]", "to": "Magasin[MagasinKey]", "cross_filter": "both"}),
+    )
+    .unwrap();
+    let (built, reused) = report(&mut s7);
+    assert!(built > 0 && reused == 0);
+    set_test_dir(None, None);
+    set_test_aggregations(None, None, false);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// After a refresh the report's aggregations are built without waiting for a query to want
+/// them (a job starts once the answer is sent, and works while the session is idle).
+#[test]
+fn aggregations_build_eagerly_after_a_refresh() {
+    let (_, mut s) = small();
+    set_aggregation_config(
+        &s,
+        AggConfig {
+            sync: Some(false),
+            ..AggConfig::default()
+        },
+    );
+    set_test_aggregations(Some(true), Some(0), true);
+    // what `model.refresh` does once it succeeded, then what a server does after the answer
+    s.preview.refreshed();
+    s.background_work();
+    let a = aggs(&mut s);
+    assert!(
+        a["jobs"].as_u64().unwrap_or(0) >= 1,
+        "no job started after the refresh: {a}"
+    );
+    // the first query once the job is done is answered by its aggregations
+    let mut answered = false;
+    for _ in 0..60 {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let jobs_left = aggs(&mut s)["jobs"].as_u64().unwrap_or(0);
+        s.execute("dax.clear_cache", &json!({})).unwrap();
+        evaluate(&mut s, Q, true).unwrap();
+        s.background_work();
+        if hits(&mut s) > 0 {
+            answered = true;
+            break;
+        }
+        assert!(jobs_left > 0 || hits(&mut s) > 0, "{}", aggs(&mut s));
+    }
+    assert!(answered, "{}", aggs(&mut s));
     set_test_aggregations(None, None, false);
 }

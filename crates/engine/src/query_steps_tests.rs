@@ -586,3 +586,251 @@ fn rename_follows_in_the_drafts_and_close_and_apply_renames_and_deletes_in_one_u
         assert!(s.execute("query.apply", &bad).is_err(), "{bad}");
     }
 }
+
+fn listed<'a>(v: &'a Value, name: &str) -> &'a Value {
+    v["queries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|q| q["name"] == name)
+        .unwrap_or_else(|| panic!("query {name} in {v}"))
+}
+
+fn folders(v: &Value) -> Vec<String> {
+    v["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| g["folder"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn query_groups_are_created_renamed_removed_and_queries_move_between_them() {
+    let mut s = session();
+    run(
+        &mut s,
+        "query_group.add",
+        json!({"folder": "Staging", "description": "raw"}),
+    );
+    assert!(
+        s.execute("query_group.add", &json!({"folder": "staging"}))
+            .is_err()
+    );
+    // a table's query and a shared query; a group named only by a move is created, its parent too
+    run(
+        &mut s,
+        "query.set_group",
+        json!({"name": "Sales", "group": "staging"}),
+    );
+    run(
+        &mut s,
+        "query.set_group",
+        json!({"name": "Cities", "group": r"Staging\Lookups"}),
+    );
+    let v = run(&mut s, "query.list", json!({}));
+    assert_eq!(listed(&v, "Sales")["group"], "Staging");
+    assert_eq!(listed(&v, "Cities")["group"], r"Staging\Lookups");
+    assert_eq!(folders(&v), ["Staging", r"Staging\Lookups"]);
+    assert_eq!(v["groups"][0]["description"], "raw");
+    // renamed: the queries and the subgroup follow
+    let out = run(
+        &mut s,
+        "query_group.rename",
+        json!({"folder": "Staging", "new_folder": "Raw"}),
+    );
+    assert_eq!(out["queries"].as_array().unwrap().len(), 2, "{out}");
+    let v = run(&mut s, "query.list", json!({}));
+    assert_eq!(listed(&v, "Sales")["group"], "Raw");
+    assert_eq!(listed(&v, "Cities")["group"], r"Raw\Lookups");
+    assert_eq!(folders(&v), ["Raw", r"Raw\Lookups"]);
+    assert!(
+        s.execute(
+            "query_group.rename",
+            &json!({"folder": "Raw", "new_folder": r"Raw\Lookups"})
+        )
+        .is_err()
+    );
+    // removed: its queries and subgroups move up a level, none is deleted
+    let out = run(&mut s, "query_group.remove", json!({"folder": "Raw"}));
+    assert_eq!(out["moved_to"], Value::Null);
+    let v = run(&mut s, "query.list", json!({}));
+    assert_eq!(listed(&v, "Sales")["group"], Value::Null);
+    assert_eq!(listed(&v, "Cities")["group"], "Lookups");
+    assert_eq!(folders(&v), ["Lookups"]);
+    assert_eq!(v["queries"].as_array().unwrap().len(), 2);
+    // out of every group; each change is one undo step
+    run(
+        &mut s,
+        "query.set_group",
+        json!({"name": "Cities", "group": null}),
+    );
+    assert_eq!(
+        listed(&run(&mut s, "query.list", json!({})), "Cities")["group"],
+        Value::Null
+    );
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(
+        listed(&run(&mut s, "query.list", json!({})), "Cities")["group"],
+        "Lookups"
+    );
+    for (id, bad) in [
+        ("query_group.add", json!({"folder": ""})),
+        ("query_group.add", json!({"folder": r"A\\B"})),
+        ("query_group.rename", json!({"folder": "Nope", "new_folder": "X"})),
+        ("query_group.remove", json!({"folder": "Nope"})),
+        ("query.set_group", json!({"name": "Nope", "group": "X"})),
+        ("query.set_group", json!({"name": "Sales"})),
+    ] {
+        assert!(s.execute(id, &bad).is_err(), "{id} {bad}");
+    }
+}
+
+#[test]
+fn query_groups_round_trip_through_a_pbip_and_a_pbix() {
+    for ext in ["pbip", "pbix"] {
+        let dir = crate::tempdir::TempDir::new(&format!("engine-query-groups-{ext}"));
+        let mut s = session();
+        run(
+            &mut s,
+            "query.set_group",
+            json!({"name": "Sales", "group": "Facts"}),
+        );
+        run(
+            &mut s,
+            "query.set_group",
+            json!({"name": "Cities", "group": "Lookups"}),
+        );
+        let path = dir.join(format!("Shop.{ext}"));
+        run(&mut s, "file.save_as", json!({"path": path}));
+        let mut back = Session::new();
+        run(&mut back, "file.open", json!({"path": path}));
+        let v = run(&mut back, "query.list", json!({}));
+        assert_eq!(listed(&v, "Sales")["group"], "Facts", "{ext}: {v}");
+        assert_eq!(listed(&v, "Cities")["group"], "Lookups", "{ext}: {v}");
+    }
+}
+
+#[test]
+fn enable_load_turns_a_table_into_a_shared_query_and_back() {
+    let mut s = session();
+    run(
+        &mut s,
+        "query.set_group",
+        json!({"name": "Sales", "group": "Facts"}),
+    );
+    let out = run(&mut s, "query.set_load", json!({"name": "Sales", "load": false}));
+    assert_eq!(out["changed"], true);
+    let m = s.model.as_ref().unwrap();
+    assert!(m.tables.iter().all(|t| t.name != "Sales"));
+    let e = m.expressions.iter().find(|e| e.name == "Sales").unwrap();
+    assert_eq!(e.expression, SALES, "the text is kept as written");
+    let v = run(&mut s, "query.list", json!({}));
+    assert_eq!(listed(&v, "Sales")["load"], false);
+    assert_eq!(listed(&v, "Sales")["group"], "Facts");
+    // load on: a table again, its rows run, the group kept
+    let out = run(&mut s, "query.set_load", json!({"name": "Sales", "load": true}));
+    assert_eq!(out["rows"], 3, "{out}");
+    let v = run(&mut s, "query.list", json!({}));
+    assert_eq!(listed(&v, "Sales")["load"], true);
+    assert_eq!(listed(&v, "Sales")["group"], "Facts");
+    assert_eq!(columns(&s, "Sales"), ["Product", "Qty", "City"]);
+    // the shared query too; one undo step each
+    run(&mut s, "query.set_load", json!({"name": "Cities", "load": true}));
+    assert!(s.model.as_ref().unwrap().expressions.is_empty());
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.model.as_ref().unwrap().expressions.len(), 1);
+    // a table the model uses stays loaded; a parameter is not loaded; a query that is no
+    // table changes nothing
+    run(
+        &mut s,
+        "measure.add",
+        json!({"table": "Sales", "name": "Units", "expression": "SUM(Sales[Qty])"}),
+    );
+    let before = s.model.clone();
+    let err = s
+        .execute("query.set_load", &json!({"name": "Sales", "load": false}))
+        .unwrap_err();
+    assert!(err.contains("Units"), "{err}");
+    assert_eq!(s.model, before);
+    run(
+        &mut s,
+        "expression.add",
+        json!({"name": "Limit", "expression": "3 meta [IsParameterQuery=true, Type=\"Number\", IsParameterQueryRequired=true]"}),
+    );
+    run(
+        &mut s,
+        "expression.add",
+        json!({"name": "Answer", "expression": "42"}),
+    );
+    let before = s.model.clone();
+    for name in ["Limit", "Answer", "Nope"] {
+        assert!(
+            s.execute("query.set_load", &json!({"name": name, "load": true}))
+                .is_err(),
+            "{name}"
+        );
+        assert_eq!(s.model, before, "{name}");
+    }
+}
+
+/// Sales with a second M partition of its own rows.
+fn two_partitions() -> Session {
+    let mut s = session();
+    run(
+        &mut s,
+        "partition.add",
+        json!({"table": "Sales", "name": "Sales-old", "kind": "m",
+            "expression": "#table(type table [Product = text, Qty = Int64.Type, City = text], {{\"Cup\", 4, \"Nice\"}})"}),
+    );
+    s
+}
+
+#[test]
+fn close_and_apply_reloads_a_table_of_several_partitions() {
+    let mut s = two_partitions();
+    // the first partition's query changed: every partition runs, the rows add up
+    let v = run(
+        &mut s,
+        "query.apply_step",
+        json!({"name": "Sales", "step": {"kind": "filter_rows", "column": "Qty", "op": "greater", "value": 1}}),
+    );
+    let filtered = v["expression"].as_str().unwrap().to_string();
+    let out = run(
+        &mut s,
+        "query.apply",
+        json!({"queries": [{"name": "Sales", "expression": filtered}]}),
+    );
+    assert_eq!(out["queries"][0]["reloaded"], true, "{out}");
+    assert_eq!(
+        out["queries"][0]["rows"], 3,
+        "2 rows of the first partition, 1 of the other: {out}"
+    );
+    assert_eq!(out["warnings"], json!([]));
+    let t = s
+        .model
+        .as_ref()
+        .unwrap()
+        .tables
+        .iter()
+        .find(|t| t.name == "Sales")
+        .unwrap();
+    let names: Vec<&str> = t.partitions.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["Sales-main", "Sales-old"], "the partitions are kept");
+    assert_eq!(t.partitions[0].expression.as_deref(), Some(filtered.as_str()));
+    // a column the other partition does not give: refused, nothing changed
+    let v = run(
+        &mut s,
+        "query.apply_step",
+        json!({"name": "Sales", "step": {"kind": "remove_columns", "columns": ["City"]}}),
+    );
+    let before = s.model.clone();
+    let err = s
+        .execute(
+            "query.apply",
+            &json!({"queries": [{"name": "Sales", "expression": v["expression"]}]}),
+        )
+        .unwrap_err();
+    assert!(err.contains("different columns"), "{err}");
+    assert_eq!(s.model, before);
+}

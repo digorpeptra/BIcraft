@@ -620,10 +620,52 @@ lock). Every run reopens its output with BIcraft's reader before replacing the f
   refresh of a dimension never decodes the fact table: 0.69 GB at 10 M is the backup and the
   package. Under `BICRAFT_MEMORY_LIMIT` these are reserved first and a refresh that does not
   fit is refused before anything is written; streaming the rows into the encoder (no full
-  `CellValue` table) is the next step for larger tables.
+  `CellValue` table) is the next step for larger tables (done on 2026-12-01, next section).
 - Not measured: a PBIX whose `DataModel` the Analysis Services engine wrote (the bench's
   Desktop-refreshed files point at CSV files outside the scratch folder, and
   `sources.rebase` refuses a PBIX with stored rows).
+
+## Tables over 16.7 M rows (2026-12-01)
+
+G50: a structural save or a PBIX refresh wrote at most 16,777,216 rows a table, and held one
+`CellValue` per cell while encoding. The row cap is now the format's, 1,999,999,997 rows, and a
+CSV source read by the fast path is handed over region by region, each column kept coded (its
+distinct values and a 4-byte code a row) until it is encoded. The engine bench's star schema at
+30 M rows (`Ventes` from a 1.07 GB CSV file), release builds, one run each in a fresh process
+(peak working set sampled every 50 ms), before (the cap lifted, one value a cell) and after.
+The machine was shared with other agents' builds (measured, not under the bench-quiet lock):
+the times are noisy, the peaks less so.
+
+| 30 M rows | Before | After |
+|---|---:|---:|
+| build the PBIX (`bicraft-cli run`): time, peak memory | 47.9 s, 6.49 GB | 58.1 s, 3.20 GB |
+| refresh every table: time, peak memory | 59.2 s, 7.55 GB | 41.9 s, 4.26 GB |
+| refresh phases: load, encode, write and verify | 4.9, 52.3, 1.6 s | 24.6, 16.0, 0.96 s |
+
+- **Memory** at about half (measured). Loading takes longer: each cell is looked up among its
+  column's distinct values as it is read, work the encoder did before; the encoder then works
+  once per distinct value. The refresh is faster overall, the build 10 s slower (one run each).
+- Both files read back with the same row count (30,000,000), sums, distinct counts and latest
+  date (`bicraft-cli dax-query`).
+- **100 M rows.** `engine-bench gen --rows 100000000` (3.4 GB of CSV), then
+  `bicraft-cli run --file build.json` under `BICRAFT_MEMORY_LIMIT=12G`: 182 s, peak 10.69 GB,
+  a 1.05 GB PBIX (measured). Before, the import was refused (more than 16,777,216 rows); at one
+  value a cell, `Ventes`' cells alone would take about 14 GB (estimated: 600 M cells of 24 B).
+  On the way, the M step budget (500 M steps, sized for the evaluator's default 10 M rows)
+  refused the load near 100 M rows: a structural save's loads now get the same budget per row up
+  to their row cap, and the time limit (120 s) still bounds a runaway query.
+- **The bench queries on that file**, one run (`engine-bench bicraft --report`: the bench report
+  applied, aggregations off, cold median of 3, warm median of 5, a fresh process per query for
+  the start), same shared machine. The data was encoded by BIcraft (the milestones below read
+  files refreshed by the reference engine), and the answers were not compared with reference
+  results (none is kept at 100 M); `COUNTROWS(Ventes)` is 100,000,000.
+
+| 100 M rows | `file.open` | Start (median) | Cold (median) | Warm (median) | Peak memory |
+|---|---:|---:|---:|---:|---:|
+| BIcraft-encoded `bench.pbix` | 0.48 s | 0.63 s | 34.6 ms | 0.61 ms | 4.71 GB |
+
+  Slowest: Q17 (one group per customer, `TOPN 501`) 1,075 ms cold, 327 ms warm; Q07 428 ms
+  cold; Q18 176 ms cold; Q05 52.1 ms cold, 6.0 ms warm. The other cold times are 1.7–69 ms.
 
 ## The DAX engine bench
 
@@ -861,6 +903,55 @@ no query waits for them. 22/22 identical at every size, in both modes.
   and 100 M. Start and warm do not change (warm is answered by the scan cache either way).
 - `cargo xtask engine-bench aggs-summary --data <data-dir>` prints the table for the size folders
   that have `bicraft-aggs.json`.
+
+### Distinct counts, compact and kept aggregations (2026-12-01)
+
+Measured at 10 M rows, the release build of `perf/g31-g32` against its base (`c2021e45`), three
+alternating rounds each (`engine-bench rounds --rounds 1`, medians of the three), on the machine
+above while other builds ran on it (so a few milliseconds are noise). 22/22 answers identical
+between the two builds and the two modes in every round.
+
+| 10 M rows, with aggregations | Base | Now |
+|---|---|---|
+| Aggregations | 8 | 10 (2 with distinct-count bitmaps) |
+| Rows | 1,527,986 | 1,527,399 |
+| Memory | 139.3 MB | 69.6 MB |
+| Scans answered | 90 of 98 | 98 of 98 |
+| Build, round 1 / 2 / 3 | 5.06 / 3.25 / 2.78 s | 2.50 s built / 1.18 / 1.50 s read back from disk |
+| Peak working set (median) | 0.67 GB | 0.55 GB |
+| Cold median of the 22 queries | 3.18 ms | 2.58 ms |
+| Q07 cold (distinct customers by region) | 41.0 ms | 3.0 ms |
+| Q18 cold (active customers in 2024) | 16.5 ms | 2.6 ms |
+
+- Without aggregations nothing changed (cold median 6.00 against 5.79 ms, warm 0.74 against
+  0.72 ms: noise).
+- Rounds 2 and 3 of "now" found the file the first session kept (77.7 MB for the fact) and read
+  it back instead of building; the base builds every session (its round-to-round spread is the
+  machine's load).
+- The two new aggregations hold one bitmap of customer codes per year (5 rows, 0.6 MB) and per
+  region (8 rows, 1.0 MB).
+- Not measured at 100 M in this round: the standard 100 M tier cannot be built now: `engine-bench gen --rows 100000000` writes it, but `table.import` of its 100 M-row CSV stops at the PBIX writer's 16,777,216 rows per table (`bicraft_pbix::structural::MAX_ROWS`).
+
+### MCP replies in compact form (2026-12-01)
+
+A tool result's text content is now the compact JSON of its `structuredContent`, serialized once
+(`docs/mcp.md`, "Errors"), instead of an indented copy. Measured at 10 M rows, the release build
+of `perf/g31-g32` with and without the change (both with the G32 aggregations), three alternating
+rounds; 22/22 identical in both modes.
+
+| 10 M rows, ms (median of 3 rounds) | Before | After |
+|---|---|---|
+| Q05 reply (2,000 rows) | 428 KiB | 313 KiB |
+| Q05 warm, without / with aggregations | 7.9 / 7.2 | 6.5 / 5.6 |
+| Q13 warm, without / with aggregations | 3.1 / 3.3 | 2.4 / 2.6 |
+| Q05 cold, without / with aggregations | 13.4 / 8.9 | 12.7 / 7.3 |
+| Cold median of the 22 queries, without / with | 4.42 / 1.83 | 4.28 / 1.72 |
+| Q17 warm (grouped scan of 1 M customers, 501 rows returned) | 33.9 | 34.3 |
+
+- Q05's evaluation takes about 2 ms of its 6.5 ms warm; the rest is building, sending and
+  reading back its rows. A probe reading the reply line only (no parse) measured 3.7–5.5 ms
+  against 5.0–7.1 ms before.
+- Queries returning few rows do not change (the median moved within the noise).
 
 ### Big dimension and skewed data (2026-10-26)
 

@@ -123,10 +123,33 @@ impl StructEval {
         columns: &[(String, Vec<CellValue>)],
         stored: bool,
     ) -> Result<(), String> {
+        let owned = columns.iter().map(|(n, v)| (n.clone(), v.clone()));
+        self.provide_owned(table, rows, owned, stored)
+    }
+
+    /// [`Self::provide`] of coded columns (each one expanded to a value per row).
+    pub(crate) fn provide_coded(
+        &mut self,
+        table: &str,
+        rows: usize,
+        columns: &[(String, bicraft_vertipaq::CodedColumn)],
+        stored: bool,
+    ) -> Result<(), String> {
+        let owned = columns.iter().map(|(n, v)| (n.clone(), v.to_vec()));
+        self.provide_owned(table, rows, owned, stored)
+    }
+
+    fn provide_owned(
+        &mut self,
+        table: &str,
+        rows: usize,
+        columns: impl Iterator<Item = (String, Vec<CellValue>)>,
+        stored: bool,
+    ) -> Result<(), String> {
         let lower = table.to_lowercase();
         let mut map = HashMap::new();
         for (name, values) in columns {
-            let data = ColData::from_stored(values.clone()).map_err(|m| match m {
+            let data = ColData::from_stored(values).map_err(|m| match m {
                 Miss::Unavailable(r) | Miss::Error(r) => r,
             })?;
             map.insert(name.to_lowercase(), Arc::new(data));
@@ -295,4 +318,36 @@ fn parse(expression: &str) -> Result<bicraft_dax::ast::Expr, String> {
         return Err(format!("the expression does not parse: {}", d.message));
     }
     expr.ok_or_else(|| "the expression does not parse".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A column reference resolved at an address is not taken for another one later built at
+    /// the same address: arguments the evaluator builds anew (the levels of `ADDMISSINGITEMS`)
+    /// reuse freed memory, and the cache by address read `Region[Region]` for `Region[Manager]`.
+    #[test]
+    fn a_reused_expression_address_resolves_its_own_column() {
+        let model = bicraft_tmsl::read(
+            r#"{"name": "m", "model": {"tables": [{"name": "Region", "columns": [
+                {"name": "Region", "dataType": "string", "sourceColumn": "Region"},
+                {"name": "Manager", "dataType": "string", "sourceColumn": "Manager"}]}]}}"#,
+        )
+        .unwrap();
+        let mut ev = StructEval::new(None, model, 10);
+        let mut ctx = Ctx {
+            s: &ev.session,
+            st: &mut ev.st,
+            model: &ev.model,
+            limits: &ev.limits,
+        };
+        let mut eng = Engine::new(&mut ctx);
+        let mut slot = Box::new(parse("Region[Region]").unwrap());
+        let first = eng.col_arg(&slot, &[], "t").unwrap();
+        *slot = parse("Region[Manager]").unwrap();
+        let second = eng.col_arg(&slot, &[], "t").unwrap();
+        assert_ne!(first, second);
+        assert_eq!(Some(second), eng.col_id("Region", "Manager"));
+    }
 }

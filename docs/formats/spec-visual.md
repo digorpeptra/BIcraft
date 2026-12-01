@@ -216,8 +216,16 @@ over one measure, both with the data labels' text size set to 18 through `visual
 (`labels.fontSize`), the second also with thousands (`labels.labelDisplayUnits` 1000). Desktop
 drew the first as two series side by side with a legend naming both measures, labels at the
 larger size and numbers in French (`416 198,52`, y ticks `800 000`); the second with labels
-`416,20 k`. Only the report canvas was captured: the Format pane's new cards were not opened
-there.
+`416,20 k`. Only the report canvas was captured then.
+
+The Format pane, 2026-12-01 (Desktop 2.160.1151.0, French UI, Spec 1.5.1.0): a Spec visual over
+one measure with the data labels' size 14, bold and colour `#C00000` set through `visual.format`.
+Desktop drew the labels in that size, weight and colour as `bicraft-cli render` does. Its pane
+listed the cards Spécification, Étiquettes de données, Axe X, Axe Y, Légende and Style; the data
+labels card showed the font row (Segoe UI, 14, bold on), the colour, display units (Aucun) and
+value decimals (Auto); the Y axis card its own font row at 11. Italic set there changed the labels
+at once; Desktop saved `labels.italic` `true` beside the other options, which BIcraft read back
+and drew in italic.
 
 ## Runtime
 

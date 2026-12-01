@@ -9,17 +9,31 @@ use std::rc::Rc;
 use super::eval::{Interp, title, whole};
 use super::value::{Facet, Func, Kind, MType, Native, Num, Record, Res, Table, Value, expr_err};
 
+pub(crate) mod binfmt;
+pub(crate) mod clock;
+pub(crate) mod cube;
 pub(crate) mod datetime;
+pub(crate) mod extra;
 pub(crate) mod files;
+pub(crate) mod fuzzy;
 pub(crate) mod list;
 pub(crate) mod list_more;
 pub(crate) mod misc;
 pub(crate) mod misc_more;
 pub(crate) mod number;
+pub(crate) mod partition;
+pub(crate) mod profile;
+pub(crate) mod random;
 pub(crate) mod source;
 pub(crate) mod table;
 pub(crate) mod table_more;
 pub(crate) mod text;
+pub(crate) mod traits;
+pub(crate) mod types;
+pub(crate) mod uri;
+pub(crate) mod views;
+pub(crate) mod webpage;
+pub(crate) mod xmldoc;
 
 /// A library function implemented in Rust.
 pub(crate) struct Builtin {
@@ -60,12 +74,101 @@ pub(crate) fn table() -> HashMap<&'static str, &'static Builtin> {
         list_more::FUNCS,
         table_more::FUNCS,
         misc_more::FUNCS,
+        clock::FUNCS,
+        extra::FUNCS,
+        types::FUNCS,
+        binfmt::FUNCS,
+        uri::FUNCS,
+        xmldoc::FUNCS,
+        random::FUNCS,
+        views::FUNCS,
+        fuzzy::FUNCS,
+        cube::FUNCS,
+        partition::FUNCS,
+        profile::FUNCS,
+        traits::FUNCS,
+        webpage::FUNCS,
     ] {
         for f in group {
             m.insert(f.name, f);
         }
     }
     m
+}
+
+/// The primitive type each parameter of a builtin must have, from BIcraft's catalogue
+/// (`bicraft-mlang`, the types Desktop's engine reports): `None` for `any`; else the kind and
+/// whether null is accepted (a nullable type, or an optional parameter left out).
+type ParamKinds = Vec<Option<(Kind, bool)>>;
+
+fn param_kinds() -> &'static HashMap<&'static str, ParamKinds> {
+    static KINDS: std::sync::OnceLock<HashMap<&'static str, ParamKinds>> = std::sync::OnceLock::new();
+    KINDS.get_or_init(|| {
+        bicraft_mlang::functions()
+            .iter()
+            .map(|f| {
+                let kinds = f
+                    .params
+                    .iter()
+                    .map(|p| {
+                        let (nullable, name) = match p.ty.strip_prefix("nullable ") {
+                            Some(t) => (true, t),
+                            None => (false, p.ty),
+                        };
+                        match super::parser::primitive(name)? {
+                            Kind::Any => None,
+                            k => Some((k, nullable || p.optional)),
+                        }
+                    })
+                    .collect();
+                (f.name, kinds)
+            })
+            .collect()
+    })
+}
+
+/// The name M uses for a primitive kind in conversion errors (`DateTime`, `Text`).
+pub(crate) fn kind_title(k: Kind) -> &'static str {
+    match k {
+        Kind::Any | Kind::AnyNonNull => "Any",
+        Kind::None => "None",
+        Kind::Null => "Null",
+        Kind::Logical => "Logical",
+        Kind::Number => "Number",
+        Kind::Text => "Text",
+        Kind::Date => "Date",
+        Kind::DateTime => "DateTime",
+        Kind::DateTimeZone => "DateTimeZone",
+        Kind::Time => "Time",
+        Kind::Duration => "Duration",
+        Kind::Binary => "Binary",
+        Kind::List => "List",
+        Kind::Record => "Record",
+        Kind::Table => "Table",
+        Kind::Function => "Function",
+        Kind::Type => "Type",
+    }
+}
+
+/// Checks a builtin's arguments against its parameter types before it runs, as M does: a value
+/// of another kind, or null for a parameter that does not take null, is a conversion error.
+/// Stored errors pass through (the function raises them when it reads them).
+pub(crate) fn check_args(b: &Builtin, args: &[Value]) -> Res<()> {
+    let Some(kinds) = param_kinds().get(b.name) else {
+        return Ok(());
+    };
+    for (v, k) in args.iter().zip(kinds) {
+        let Some((kind, nullable)) = *k else { continue };
+        let ok = match v {
+            Value::Error(_) => true,
+            Value::Null => nullable,
+            _ => kind == Kind::AnyNonNull || v.kind() == kind,
+        };
+        if !ok {
+            return conv_err(v, kind_title(kind));
+        }
+    }
+    Ok(())
 }
 
 fn num(n: f64) -> Value {
@@ -90,7 +193,9 @@ pub(crate) fn constant(name: &str, interp: &Interp) -> Option<Value> {
         | "Day.Sunday"
         | "ExtraValues.List"
         | "JoinAlgorithm.Dynamic"
-        | "CsvStyle.QuoteAfterDelimiter" => Some(num(0.0)),
+        | "CsvStyle.QuoteAfterDelimiter"
+        | "ByteOrder.LittleEndian"
+        | "BinaryOccurrence.Optional" => Some(num(0.0)),
         "Order.Descending"
         | "JoinKind.LeftOuter"
         | "MissingField.Ignore"
@@ -103,20 +208,24 @@ pub(crate) fn constant(name: &str, interp: &Interp) -> Option<Value> {
         | "Precision.Decimal"
         | "Day.Monday"
         | "ExtraValues.Error"
-        | "CsvStyle.QuoteAlways" => Some(num(1.0)),
+        | "CsvStyle.QuoteAlways"
+        | "ByteOrder.BigEndian"
+        | "BinaryOccurrence.Required" => Some(num(1.0)),
         "JoinKind.RightOuter"
         | "MissingField.UseNull"
         | "Occurrence.All"
         | "RoundingMode.AwayFromZero"
         | "Day.Tuesday"
         | "ExtraValues.Ignore"
-        | "Compression.Snappy" => Some(num(2.0)),
+        | "Compression.Snappy"
+        | "BinaryOccurrence.Repeating" => Some(num(2.0)),
         "JoinKind.FullOuter" | "RoundingMode.TowardZero" | "Day.Wednesday" | "Compression.Brotli" => {
             Some(num(3.0))
         }
         "JoinKind.LeftAnti" | "RoundingMode.ToEven" | "Day.Thursday" | "Compression.LZ4" => Some(num(4.0)),
         "JoinKind.RightAnti" | "Day.Friday" | "Compression.Zstandard" => Some(num(5.0)),
-        "Day.Saturday" => Some(num(6.0)),
+        "Day.Saturday" | "JoinKind.LeftSemi" => Some(num(6.0)),
+        "JoinKind.RightSemi" => Some(num(7.0)),
         "RankKind.Competition" => Some(num(0.0)),
         "RankKind.Dense" | "PercentileMode.ExcelInc" => Some(num(1.0)),
         "RankKind.Ordinal" | "PercentileMode.ExcelExc" => Some(num(2.0)),
@@ -135,8 +244,14 @@ pub(crate) fn constant(name: &str, interp: &Interp) -> Option<Value> {
         "TextEncoding.Windows" => Some(num(1252.0)),
         "TextEncoding.Ascii" => Some(num(20127.0)),
         "Culture.Current" => Some(Value::text(interp.culture.name.as_str())),
-        "Comparer.Ordinal" => Some(native(Native::Comparer { ignore_case: false })),
-        "Comparer.OrdinalIgnoreCase" => Some(native(Native::Comparer { ignore_case: true })),
+        "Comparer.Ordinal" => Some(native(Native::Comparer {
+            ignore_case: false,
+            ordinal: true,
+        })),
+        "Comparer.OrdinalIgnoreCase" => Some(native(Native::Comparer {
+            ignore_case: true,
+            ordinal: true,
+        })),
         "Any.Type" => ty(Kind::Any),
         "None.Type" => ty(Kind::None),
         "Null.Type" => ty(Kind::Null),

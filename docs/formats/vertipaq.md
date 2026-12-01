@@ -22,7 +22,8 @@ API (`bicraft-vertipaq`, layer L0, pure functions over byte slices):
 `parse_idfmeta`, `split_idf`, `decode_data_ids`, `parse_dictionary`, `parse_hash_index`,
 `ids_to_values`, `bitpack::{pack, unpack}`, `huffman::{HuffmanCode, BitWriter}` and
 `ColumnMeta::to_bytes` (a byte-exact `.idfmeta` serializer). Hostile input returns an `Error`;
-rows are capped by `Limits::max_rows` (default 2^24), decoded output (4 B per data id, one
+rows are capped by `Limits::max_rows` (default 2^24; the structural reader and writer pass the
+format's limit, `MAX_TABLE_ROWS` = 1,999,999,997, a column's most distinct values), decoded output (4 B per data id, one
 `CellValue` per cell plus its text) by `Limits::max_bytes` (default 1 GiB), checked before allocation,
 and decoded strings by 4 × input size.
 

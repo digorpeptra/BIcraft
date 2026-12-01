@@ -21,7 +21,7 @@ pub const MAX_SERVERS: usize = 10;
 
 /// The keys of the UI preferences: the only ones a browser keeps (`recent` there holds
 /// workspace-relative names only, see [`ui_only`]).
-pub const UI_KEYS: [&str; 12] = [
+pub const UI_KEYS: [&str; 13] = [
     "theme",
     "ribbon",
     "tab",
@@ -34,6 +34,7 @@ pub const UI_KEYS: [&str; 12] = [
     "lock",
     "guides",
     "phone",
+    "detect_types",
 ];
 
 /// Recent commands kept (the command palette lists them first).
@@ -168,6 +169,10 @@ pub struct Prefs {
     /// A page with a mobile layout is read on its phone canvas in a narrow window (View ›
     /// Phone layout when narrow, `crate::mobile`).
     pub mobile_narrow: bool,
+    /// Get data does not detect column types and headers of files and web data
+    /// (`source.navigate {detect_types: false}`; off by default, File › Options and settings ›
+    /// Data load).
+    pub no_type_detection: bool,
 }
 
 /// The Report view's right panes (Build and Data, `crate::panes`): open or collapsed, and how
@@ -291,6 +296,7 @@ pub fn ui_only(v: &Value) -> Value {
         "lock": p.lock_objects,
         "guides": if p.hide_guides { "off" } else { "on" },
         "phone": if p.mobile_narrow { "narrow" } else { "off" },
+        "detect_types": !p.no_type_detection,
     })
 }
 
@@ -346,6 +352,7 @@ impl Prefs {
             lock_objects: v.get("lock").and_then(Value::as_bool) == Some(true),
             hide_guides: v.get("guides").and_then(Value::as_str) == Some("off"),
             mobile_narrow: v.get("phone").and_then(Value::as_str) == Some("narrow"),
+            no_type_detection: v.get("detect_types").and_then(Value::as_bool) == Some(false),
         }
     }
 
@@ -365,6 +372,7 @@ impl Prefs {
             "lock": self.lock_objects,
             "guides": if self.hide_guides { "off" } else { "on" },
             "phone": if self.mobile_narrow { "narrow" } else { "off" },
+            "detect_types": !self.no_type_detection,
         })
     }
 

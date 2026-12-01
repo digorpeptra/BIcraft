@@ -1,12 +1,18 @@
 [package]
 name = "bicraft-view"
-description = "L5: live viewer page (localhost HTTP + SSE, embedded web page)"
+description = "Live viewer of Power BI reports for BIcraft: localhost HTTP with server-sent events and an embedded web page"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
 
 [dependencies]
 bicraft-http.workspace = true
+# `GET /api/contrast/<page>`: a page drawn in high contrast by the renderer (docs/view-snapshot.md).
+bicraft-render.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 # The browser app (`/app/`, docs/webui.md) is embedded gzip-compressed; a client that does not

@@ -1,0 +1,248 @@
+//! The data privacy firewall of one evaluation ([`crate::privacy`]).
+//!
+//! The evaluator follows where the data of protected sources (organizational and private) goes,
+//! step by step. Each step it evaluates (a binding of a `let`, a record field, a shared query)
+//! is a partition: it records the protected sources it read itself (`own`) and those whose data
+//! came with the steps and queries it referenced (`inherited`), and passes both on to the step
+//! that references it, also when the step's value is reused. A connector value (a remote table)
+//! keeps what its query may carry: the data the step that called the connector or folded a
+//! step into its query held then.
+//!
+//! Before a request goes to a source (a file read, a `Web.Contents`, a listing, a lookup or a
+//! query of a remote table), every protected source whose data it may carry must be allowed to
+//! send to it ([`crate::privacy::may_send`]); the same source always may. Otherwise the request
+//! is not sent and the evaluation stops with a `Formula.Firewall` error naming the query and
+//! the step: *privacy levels which cannot be used together* when the step read the other
+//! source itself, *references other queries or steps* when that data came from a referenced
+//! step or query. See `docs/formats/data-sources.md`, *Privacy levels and the firewall*.
+
+use std::rc::Rc;
+
+use super::eval::Interp;
+use super::value::{Res, fatal};
+use crate::Error;
+use crate::privacy::{Level, Privacy, may_send};
+
+/// Most protected sources one evaluation follows.
+const MAX_TRACKED: usize = 64;
+
+/// A data source a request goes to, with its level.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Target {
+    pub kind: String,
+    /// The set source that covers it, else its own normalized name.
+    pub key: String,
+    pub level: Option<Level>,
+}
+
+/// One step being evaluated.
+#[derive(Debug)]
+struct Mark {
+    query: Rc<str>,
+    step: Rc<str>,
+    /// Bits of the protected sources this step read.
+    own: u64,
+    /// Bits of the protected sources whose data reached this step through its references.
+    inherited: u64,
+}
+
+#[derive(Debug)]
+pub(crate) struct Firewall {
+    privacy: Privacy,
+    /// The protected sources read so far; bit `i` of a mask is `tracked[i]`.
+    tracked: Vec<Rc<Target>>,
+    /// The steps being evaluated, outermost first; the first is the query itself.
+    stack: Vec<Mark>,
+}
+
+impl Firewall {
+    /// The firewall of an evaluation, when it runs and a level is set.
+    pub fn new(p: &Privacy) -> Option<Box<Self>> {
+        if !p.enforce || p.levels.is_empty() {
+            return None;
+        }
+        let query: Rc<str> = Rc::from(if p.query.is_empty() {
+            "Query1"
+        } else {
+            p.query.as_str()
+        });
+        Some(Box::new(Self {
+            privacy: p.clone(),
+            tracked: Vec::new(),
+            stack: vec![Mark {
+                step: Rc::clone(&query),
+                query,
+                own: 0,
+                inherited: 0,
+            }],
+        }))
+    }
+
+    /// The source `name` of kind `kind`.
+    pub fn target(&self, kind: &str, name: &str) -> Rc<Target> {
+        let (key, level) = self.privacy.level_of(kind, name);
+        Rc::new(Target {
+            kind: kind.to_string(),
+            key,
+            level,
+        })
+    }
+
+    /// Starts evaluating the step `step` (of the shared query `query` when it is one).
+    pub fn enter(&mut self, query: Option<&Rc<str>>, step: &Rc<str>) {
+        let query = match query {
+            Some(q) => Rc::clone(q),
+            None => self
+                .stack
+                .last()
+                .map_or_else(|| Rc::from("Query1"), |m| Rc::clone(&m.query)),
+        };
+        self.stack.push(Mark {
+            query,
+            step: Rc::clone(step),
+            own: 0,
+            inherited: 0,
+        });
+    }
+
+    /// Ends the step [`Firewall::enter`] started: what its value carries, which the step that
+    /// referenced it inherits.
+    pub fn leave(&mut self) -> u64 {
+        if self.stack.len() <= 1 {
+            return 0;
+        }
+        let Some(done) = self.stack.pop() else {
+            return 0;
+        };
+        let t = done.own | done.inherited;
+        let back_at_root = self.stack.len() == 1;
+        if let Some(m) = self.stack.last_mut() {
+            m.inherited |= t;
+            // what the query does with its result (a remote table read at the end) is named
+            // after the last of its own steps it evaluated
+            if back_at_root && m.query == done.query {
+                m.step = done.step;
+            }
+        }
+        t
+    }
+
+    /// The current step uses a value that carries `t`.
+    pub fn inherit(&mut self, t: u64) {
+        if let Some(m) = self.stack.last_mut() {
+            m.inherited |= t;
+        }
+    }
+
+    /// What the current step's data may carry.
+    pub fn carried(&self) -> u64 {
+        self.stack.last().map_or(0, |m| m.own | m.inherited)
+    }
+
+    /// Checks a request to `to` that may carry the data of `carried`.
+    pub fn send(&self, to: &Target, carried: u64) -> Result<(), Error> {
+        let Some(m) = self.stack.last() else {
+            return Ok(());
+        };
+        for (i, from) in self.tracked.iter().enumerate() {
+            let bit = 1u64 << i;
+            if carried & bit == 0 || (from.kind == to.kind && from.key == to.key) {
+                continue;
+            }
+            if !may_send(from.level, to.level) {
+                let why = if m.own & bit != 0 {
+                    "is accessing data sources that have privacy levels which cannot be used together."
+                } else {
+                    "references other queries or steps, so it may not directly access a data source."
+                };
+                return Err(Error::Evaluation {
+                    reason: "Formula.Firewall".into(),
+                    message: format!(
+                        "Query '{}' (step '{}') {why} Please rebuild this data combination.",
+                        m.query, m.step
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// The current step read data of `from`.
+    pub fn read(&mut self, from: &Rc<Target>) -> Result<(), Error> {
+        if !from.level.is_some_and(Level::protected) {
+            return Ok(());
+        }
+        let i = match self.tracked.iter().position(|t| **t == **from) {
+            Some(i) => i,
+            None if self.tracked.len() < MAX_TRACKED => {
+                self.tracked.push(Rc::clone(from));
+                self.tracked.len() - 1
+            }
+            None => {
+                return Err(Error::LimitExceeded(format!(
+                    "more than {MAX_TRACKED} organizational or private data sources in one evaluation"
+                )));
+            }
+        };
+        if let Some(m) = self.stack.last_mut() {
+            m.own |= 1u64 << i;
+        }
+        Ok(())
+    }
+}
+
+impl Interp {
+    /// The source `kind`/`name` a request goes to, when the firewall runs.
+    pub(crate) fn fw_target(&self, kind: &str, name: &str) -> Option<Rc<Target>> {
+        self.firewall.as_ref().map(|f| f.target(kind, name))
+    }
+
+    /// What the current step's data may carry (0 without a firewall).
+    pub(crate) fn fw_carried(&self) -> u64 {
+        self.firewall.as_ref().map_or(0, |f| f.carried())
+    }
+
+    /// A request to `to` carrying `carried`: checked, then `to` counts as read by the step.
+    pub(crate) fn fw_request(&mut self, to: Option<&Rc<Target>>, carried: u64) -> Res<()> {
+        let (Some(f), Some(to)) = (self.firewall.as_mut(), to) else {
+            return Ok(());
+        };
+        if let Err(e) = f.send(to, carried) {
+            return fatal(e);
+        }
+        f.read(to).or_else(fatal)
+    }
+
+    /// A request from the current step to the source `kind`/`name` (a file, a web URL).
+    pub(crate) fn fw_access(&mut self, kind: &str, name: &str) -> Res<()> {
+        if self.firewall.is_none() {
+            return Ok(());
+        }
+        let to = self.fw_target(kind, name);
+        let carried = self.fw_carried();
+        self.fw_request(to.as_ref(), carried)
+    }
+
+    /// The current step uses data `to` gave earlier (a remote table read before).
+    pub(crate) fn fw_reuse(&mut self, from: Option<&Rc<Target>>) -> Res<()> {
+        match (self.firewall.as_mut(), from) {
+            (Some(f), Some(from)) => f.read(from).or_else(fatal),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The kind and name of the source a connector function call reaches.
+pub(crate) fn connector_source(
+    connector: &str,
+    function: &str,
+    first_text: Option<&str>,
+) -> (String, String) {
+    let ns = function.split('.').next().unwrap_or(function);
+    let kind = match ns {
+        "Web" | "OData" | "SharePoint" => "web",
+        "Sql" => "sqlserver",
+        _ => connector,
+    };
+    (kind.to_string(), first_text.unwrap_or("").to_string())
+}

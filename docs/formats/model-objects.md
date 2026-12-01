@@ -173,6 +173,29 @@ columns and measures, selecting in the Data pane, which properties Desktop offer
 selection and how it shows differing values are BIcraft's choices. Switching several DirectQuery
 tables to Import from the pane does not offer the Dual dialog a single table gets.
 
+## Key column and row label
+
+Sources: the TMSL and TMDL Column object (`isKey`, `isDefaultLabel`); Microsoft Learn, "Set
+featured tables in Power BI Desktop to appear in Excel" (a table's Key column gives each row its
+unique ID, its Row label is the value that names the row; the page says Desktop removed featured
+tables in its June 2026 release, and that the XMLA endpoint cannot set them).
+
+A table's key column is its column with `isKey: true`, its row label its column with
+`isDefaultLabel: true`; BIcraft keeps one of each per table. `table.set {key_column}` moves
+`isKey` (outside a date table the values must be unique and not blank, checked when the session
+has the data; in a date table the date checks above apply) and `{row_label}` moves
+`isDefaultLabel`; `null` clears either. TMDL writes them as the column properties `isKey` and
+`isDefaultLabel`, TMSL as the same JSON members, the PBIX metadata as the `Column` row's `IsKey`
+and `IsDefaultLabel` (round trips in `crates/engine/tests/model/table_labels_tests.rs`). The
+snapshot flags the columns `is_key` and `is_default_label`; the Properties pane of a table offers
+both as lists with `(none)`.
+
+**Not done**: "Is featured table". Learn documents no model property for it, the XMLA endpoint
+cannot set it, so it is not stored as a TMSL property, and Desktop dropped the feature in June
+2026, so its storage cannot be observed in a file the current Desktop saves. **Unchecked**:
+whether Desktop's pane showed Key column and Row label outside the featured-table dialog, and
+whether it checked a key column's values.
+
 ## Synonyms
 
 Sources: Microsoft Learn, "Edit Q&A linguistic schema and add phrasings in Power BI Desktop"
@@ -227,9 +250,53 @@ policy with real time). TMDL, TMSL and PBIX round trips are in
 | Dual is for dimension tables | A warning when the table is on the many side of a relationship |
 | A table with an incremental refresh policy is an Import table (hybrid: a DirectQuery partition added by the policy) | Refused while the table has a policy (`table.remove_refresh_policy` first) |
 
-BIcraft evaluates imported data only: a DirectQuery table has no rows in visuals, which are
-`unavailable` with the reason "not evaluated: DirectQuery" (`dax.evaluate` fails with it too). A
-new PBIX (`file.save_as` from a model without data) writes a DirectQuery table without rows.
+A new PBIX (`file.save_as` from a model without data) writes a DirectQuery table without rows.
+
+### DirectQuery evaluation (BIcraft's own design, 2026-11-30)
+
+A DirectQuery table stores no rows. By default it stays without them: its visuals are
+`unavailable` with the reason "not evaluated: DirectQuery (… which this session does not do:
+*why*)", and `dax.evaluate` fails with it; BIcraft contacts no source. `view.set_direct_query
+{allow_connectors, max_rows?}` (View › Preview › DirectQuery sources) lets the session query the
+sources of the connector families it names, the same names as `model.refresh`'s
+`allow_connectors`, with the same credentials and tokens. It lasts for the session; nothing is
+saved or journaled.
+
+This is BIcraft's own way of answering a DirectQuery table, not Desktop's (Desktop translates
+each visual's query into the source's language; BIcraft does not generate SQL from DAX):
+
+| Step | What BIcraft does |
+|---|---|
+| Which tables | A table whose every partition is DirectQuery, with one Power Query partition whose query (or the queries it reads) calls only allowed connectors; else the reason names the connector to allow |
+| The query | The table's M query, wrapped: `Table.SelectColumns` of the model's data columns, then, for a visual, `Table.SelectRows` with the conditions it may send; query folding ([data-sources.md](data-sources.md) "Query folding") turns them into the source query where it can, and the rest runs locally. A model column the query does not name exactly drops the selection (one more request) |
+| Filters sent | Only when they cannot change the answer: conjuncts of the visual's report, page, visual and slicer filters on one column of the table: a whole-number column (`=`, `<`, `<=`, `>`, `>=`, lists as `List.Contains`), a date column with whole days (the same, as `#date`), a logical column (`= TRUE`), whose source column has that type (a `Table.FirstN(query, 0)` request reads the types), that drop blank rows as DAX does (DAX compares blank as 0 or FALSE, M as null: `= 0`, `>= 0`, `< 1`… are not sent); in a visual whose measures (read from its JSON and followed through `[Name]` references) call nothing that removes or replaces filters (`CALCULATE`, `ALL*`, `REMOVEFILTERS`, `KEEPFILTERS`, `USERELATIONSHIP`, `CROSSFILTER`, `TREATAS`, `LOOKUPVALUE`, `RELATEDTABLE`, window functions, `RANKX`, time intelligence); without calculation groups, View as, calculated columns on the table or calculated columns and tables whose text names it. A condition on a text column (any operator DAX applies to text: `=`, `<>`, `contains`, `starts_with`, lists, `OR`s of them) is sent as a list of the source's own values: BIcraft reads the column's distinct values with a folded grouping (at most 100 000), keeps each value whose text as the model stores it (trailing spaces and control characters removed), or any value the model stores as the same text (the culture's text identity, case-insensitive in English), satisfies the condition, and sends `List.Contains` of those exact values (at most 1 000; not sent when the condition keeps blanks). The source then compares exactly, so its collation never decides: on Snowflake and Databricks a text column folds only with a binary collation, on SQL Server only with a `BIN`/`BIN2` one (exact but for trailing spaces, which the model drops too); a case- or accent-insensitive SQL Server column is not sent and the condition is applied locally. Texts are always bound parameters (SQL Server: escaped `N'…'` literals), never written into a statement |
+| Aggregations sent (2026-12-01) | A visual whose values are only implicit `Sum`, `Min`, `Max`, `Avg`, `CountNonNull` (not text) and distinct `Count` of the table's columns and measures that are exactly `SUM`, `MIN`, `MAX`, `COUNT`, `COUNTA` (not text), `AVERAGE` of a column or `COUNTROWS` / `DISTINCTCOUNT` of the table, whose fields and filters (conditions only, no measure filter or top N) read that one table, gets groups from the source instead of rows: the M query is wrapped in a `Table.Group` keyed by the visual's columns, their sort-by columns, the filtered columns and the distinct-counted columns, with `List.Sum`, `List.Min`, `List.Max`, `List.NonNullCount` and `Table.RowCount` aggregates, which folds into a `GROUP BY` (data-sources.md "Query folding"). The visual runs on a state of its own over a copy of the model whose table holds the groups: an implicit aggregate's column holds the groups' sums, minimums or maximums; a measure reads a hidden column (`COUNTROWS` and counts summed, a count of 0 blank, `AVERAGE` as the summed sum over the summed count), so totals and subtotals stay exact; an implicit `Avg` or `CountNonNull` field is answered by a hidden measure of the same form, the field keeping its name, kind and type. **Joined dimensions:** the fact is the table the visual's aggregations and measures read; a column of another table (in a field, a sort-by column or a filter) is allowed when that table is a DirectQuery or Dual table of the same connection (same connector function and arguments) on the one side of the only active relationship between the two, many-to-one, single direction, on whole-number columns, the fact's column not itself grouped. The dimension's M query, with `[key] <> null` and the filters on it that can be sent, is joined with `Table.NestedJoin` (`JoinKind.LeftOuter`) and `Table.ExpandTableColumn`, which fold into a `LEFT JOIN` in the same statement (data-sources.md), and its key and columns become group keys. In the model copy, the dimension holds one row per key the groups name and the fact's relationship column holds the joined key, so an order of no known customer goes to the blank row as with the rows; the dimension's key must hold each non-null value once at the source (checked before the first join with two folded queries, the count of its non-null rows and its distinct non-null keys, kept for the session): a key held twice would repeat the fact's rows in the join while DAX relates a fact row to every dimension row of its key, so such a dimension leaves the visual on the rows; a Dual dimension is read from the source with its fact (its imported rows are used when it is read alone). Only when the whole query folds (checked with `folding::probe`, kept for the session); otherwise, and for any other visual (a median, a column both grouped and summed, a dimension not joined as above, `CALCULATE`, sparklines, visual calculations, conditional formatting, show-value-as, field parameters, error bars, calculation groups, View as, calculated columns on or over the table, a measure with a dynamic format string), the rows are read as below. Filters that can be sent go in the same query's `WHERE` |
+| Evaluation | DAX runs over the rows returned as over imported rows. A visual with filters sent runs on an evaluation state of its own, whose table holds just those rows, so no cache of the session keeps partial rows; every other visual and every `dax.evaluate` reads the whole table |
+| Row cap | `max_rows` (default 1 000 000, at most 50 000 000) rows per source query; more are refused with "too many rows for DirectQuery evaluation", never cut |
+| Cache | The rows of each (table, query text, model queries and settings) stay for the session, at most 50 million cells (oldest first); `view.set_direct_query`, a successful `model.refresh` and any change to the table's query, columns or the model's queries read the source again |
+| Saved file | Unchanged: a DirectQuery table keeps no rows; `model.refresh` still skips it |
+| Shown | A visual's data and a `dax.evaluate` result that read such a table carry `direct_query: {live: true, note, tables: [{table, connectors, path, rows, queries (the native queries sent), filters_sent, ms}]}`, `path` being `aggregate` (groups, `rows` then counts them; the note adds that the source grouped and aggregated the rows) or `rows`; the status bar of the Report view says "DirectQuery: values queried from the source live" while the page shown has one |
+
+Tests: `crates/engine/src/direct_query_tests.rs` over the fake Snowflake account (synthetic rows):
+a visual reads the source with the model's columns selected, a visual filter folds into the
+statement with the answer unchanged, a measure with `CALCULATE(…, ALL(…))` reads the whole table,
+the cap refuses, a connector not allowed keeps the old reason without any request, and a refresh
+reads the source again. `crates/engine/src/direct_query_agg_tests.rs` over the fake Snowflake
+account, the fake Databricks warehouse and the fake TDS server: visuals answered from groups give
+the values (rows and totals) of the same visuals answered from the rows, the statements sent hold
+`GROUP BY` (with the `WHERE` of a sent filter, `HAVING COUNT(*) > 0` without keys), and visuals
+that need more send none; implicit averages and counts; text (case variants, quotes, an
+injection attempt, unicode, `#(lf)`), list and date filters sent bound, with the same values;
+a dimension joined (DirectQuery and Dual) with the same values, a both-direction relationship
+and a dimension with a duplicated key left on the rows; SQL Server text keys grouped at the source for a `BIN2` column and not for a
+case-insensitive one.
+
+Left: measures beyond one aggregate of a column, dimensions of dimensions, relationships that
+are both-direction, many-to-many, inactive or on text keys, and text keys of a non-binary SQL
+Server collation read the rows; a condition on several columns (`a = 1 || b = 2`) is applied
+locally; a Dual table read alone uses its imported rows; a table with several partitions is not
+queried (no `UNION ALL` of its partitions); nothing was compared with Desktop's DirectQuery
+answers or queries.
 
 **Unchecked**: the files were not opened in Power BI Desktop; Desktop's dialog text and its exact
 choice of tables to set to Dual (its "minimum set") were not compared; whether Desktop opens a

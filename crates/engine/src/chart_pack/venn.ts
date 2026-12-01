@@ -1,16 +1,16 @@
-// BIcraft Venn (docs/formats/chart-pack.md "Venn diagram"): two or three sets read from an item
-// and set membership table, drawn as fixed overlapping circles (the layout does not depend on
+// BIcraft Venn (docs/formats/chart-pack.md "Venn diagram"): two to four sets read from an item
+// and set membership table, drawn as fixed overlapping circles, or four ellipses (the layout does not depend on
 // the counts, so it never moves; two sets can be drawn area-proportional) with the count of
 // items in each region. The TypeScript twin of
 // crates/render/src/chart_pack/venn.rs.
 "use strict";
 
-import { Out, PAD, cellLabel, cellText, fmtFixed, legend, lookOfInput, optBool, optColor, optNum, optionsOf, rowsOf, text } from "./kit";
-import { blob, color, pushCard, valueLabel } from "./runtime/style";
+import { Out, PAD, Prim, cellLabel, cellText, fmtFixed, legend, lookOfInput, optBool, optColor, optNum, optionsOf, poly, r2, rowsOf, text } from "./kit";
+import { blob, bold, color, minimal, pushCard, valueLabel } from "./runtime/style";
 
 /** Most membership rows read. */
 export const MAX_ROWS = 5000;
-/** Most distinct sets counted (three are drawn). */
+/** Most distinct sets counted (four are drawn). */
 export const MAX_SETS = 50;
 
 interface VennSet {
@@ -53,11 +53,38 @@ export function apart(a: number, b: number, ab: number): number {
     return (lo + hi) / 2;
 }
 
+/**
+ * The four-set layout (BIcraft's own, docs/formats/chart-pack.md "Venn diagram"): four equal
+ * ellipses of semi-axes ELLIPSE_A and ELLIPSE_B at 45°, the first and last centred at
+ * (∓ELLIPSE_U, ELLIPSE_V) leaning in, the middle two crossed at the origin, y down.
+ */
+export const ELLIPSE_A = 1.43;
+export const ELLIPSE_B = 0.68;
+export const ELLIPSE_U = 0.33;
+export const ELLIPSE_V = 0.38;
+/** Each four-set ellipse's centre and lean (+1: its long axis down to the right). */
+const ELLIPSES = [
+    [-ELLIPSE_U, ELLIPSE_V, 1],
+    [0, 0, 1],
+    [0, 0, -1],
+    [ELLIPSE_U, ELLIPSE_V, -1],
+];
+/** The count's point of each of the fifteen regions of four sets (index: the mask of its sets), in the ellipses' units. */
+const REGION_POINTS = [
+    [0, 0], [-1.12, -0.01], [-0.44, -0.8], [-0.8, -0.42], [0.44, -0.8], [-0.8, 0.41], [0, -0.56], [-0.42, -0.18],
+    [1.12, -0.01], [0, 1.13], [0.8, 0.41], [0.45, 0.79], [0.8, -0.42], [-0.45, 0.79], [0.42, -0.18], [0, 0.35],
+];
+
+/** A polyline (a four-set ellipse's edge). */
+function pathP(points: number[][], stroke: string, width: number): Prim {
+    return { t: "path", points: points.map((q) => [r2(q[0]), r2(q[1])]), stroke, width: r2(width) };
+}
+
 /** Lays out `{rows: [[item, set]], options, lang}` in a `w`×`h` visual. */
 export function layoutVenn(input: any, w: number, h: number): Out {
     const o = optionsOf(input);
     const lk = lookOfInput(input);
-    const colors = [optColor(o, "color1", color(lk, 0)), optColor(o, "color2", color(lk, 1)), optColor(o, "color3", color(lk, 2))];
+    const colors = [optColor(o, "color1", color(lk, 0)), optColor(o, "color2", color(lk, 1)), optColor(o, "color3", color(lk, 2)), optColor(o, "color4", color(lk, 3))];
     const showCounts = optBool(o, "showCounts", true);
     const proportional = optBool(o, "proportional", false);
     const size = optNum(o, "fontSize", 8, 24, 12 + lk.value - 10);
@@ -86,10 +113,10 @@ export function layoutVenn(input: any, w: number, h: number): Out {
     if (sets.length === 0) {
         return out;
     }
-    // the three largest sets (ties: the first seen), in the order they were seen
+    // the four largest sets (ties: the first seen), in the order they were seen
     const ranked = sets.map((s, i) => i);
     ranked.sort((a, b) => sets[b].items.size - sets[a].items.size || a - b);
-    const drawn = ranked.slice(0, 3).sort((a, b) => a - b);
+    const drawn = ranked.slice(0, 4).sort((a, b) => a - b);
     const more = sets.length - drawn.length;
     const k = drawn.length;
     const masks = new Map<string, number>();
@@ -98,7 +125,7 @@ export function layoutVenn(input: any, w: number, h: number): Out {
             masks.set(item, (masks.get(item) || 0) | (1 << j));
         });
     }
-    const counts = [0, 0, 0, 0, 0, 0, 0, 0];
+    const counts = new Array<number>(16).fill(0);
     masks.forEach((m) => {
         counts[m] += 1;
     });
@@ -122,8 +149,31 @@ export function layoutVenn(input: any, w: number, h: number): Out {
     const rs: number[] = [];
     const cs: number[][] = [];
     // region label points by mask (bit j: drawn set j)
-    const at: number[][] = [[], [], [], [], [], [], [], []];
-    if (k === 1) {
+    const at: number[][] = [];
+    for (let m = 0; m < 16; m++) {
+        at.push([]);
+    }
+    // four sets: the ellipses scaled to fit the area, centred
+    const ellipses: number[][][] = [];
+    if (k === 4) {
+        const e = Math.sqrt((ELLIPSE_A * ELLIPSE_A + ELLIPSE_B * ELLIPSE_B) / 2);
+        const f = Math.min(aw / (2 * (ELLIPSE_U + e)), ah / (ELLIPSE_V + 2 * e));
+        const to = (x: number, y: number) => [cx + x * f, cy + (y - ELLIPSE_V / 2) * f];
+        const r = Math.SQRT1_2;
+        for (const el of ELLIPSES) {
+            const pts: number[][] = [];
+            for (let i = 0; i < 72; i++) {
+                const t = (Math.PI * i) / 36;
+                const u = ELLIPSE_A * Math.cos(t);
+                const v = ELLIPSE_B * Math.sin(t);
+                pts.push(to(el[0] + (u - el[2] * v) * r, el[1] + (el[2] * u + v) * r));
+            }
+            ellipses.push(pts);
+        }
+        for (let m = 1; m < 16; m++) {
+            at[m] = to(REGION_POINTS[m][0], REGION_POINTS[m][1]);
+        }
+    } else if (k === 1) {
         rs.push(Math.min(aw, ah) / 2);
         cs.push([cx, cy]);
         at[1] = [cx, cy];
@@ -169,12 +219,20 @@ export function layoutVenn(input: any, w: number, h: number): Out {
         }
         at[7] = [cx, gy];
     }
-    for (let j = 0; j < k; j++) {
+    for (let j = 0; j < cs.length; j++) {
         out.hits.push({ row: sets[drawn[j]].first, prim: p.length, set: j, n: sets[drawn[j]].items.size });
         p.push(blob(lk, cs[j][0], cs[j][1], rs[j], colors[j], 0.35));
     }
+    for (let j = 0; j < ellipses.length && j < k; j++) {
+        out.hits.push({ row: sets[drawn[j]].first, prim: p.length, set: j, n: sets[drawn[j]].items.size });
+        const m = minimal(lk);
+        p.push(poly(ellipses[j], colors[j], m ? 0.35 : 0.28));
+        if (!m) {
+            p.push(pathP(ellipses[j].concat([ellipses[j][0]]), colors[j], bold(lk) ? 2 : 1.5));
+        }
+    }
     if (showCounts) {
-        for (let m = 1; m < 8; m++) {
+        for (let m = 1; m < 16; m++) {
             if (at[m].length === 2) {
                 const t = valueLabel(p, lk, at[m][0], at[m][1], fmtFixed(counts[m], 0), "c", 0, size);
                 out.hits.push({ row: -1, prim: t, region: m, n: counts[m] });

@@ -125,6 +125,66 @@ fn pbids_protocols_and_bad_files() {
     }
 }
 
+/// G103: a `.pbids` file leads into the Navigator of its source (`source.navigate` on the file):
+/// a local file is listed and loads like Get data's; a database is not contacted, its
+/// Navigator's parameters come back; a protocol without a Navigator is refused with the reason.
+#[test]
+fn pbids_leads_into_the_navigator_of_its_source() {
+    let dir = TempDir::new("readers-pbids-nav");
+    std::fs::write(dir.join("sales.csv"), "Region,Amount\nNorth,10\nSouth,20\n").unwrap();
+    let pbids = dir.join("Shop.pbids");
+    std::fs::write(
+        &pbids,
+        r#"{"version":"0.1","connections":[
+            {"details":{"protocol":"file","address":{"path":"sales.csv"}},"mode":"Import"},
+            {"details":{"protocol":"tds","address":{"server":"sql01.example","database":"Sales"}}},
+            {"details":{"protocol":"analysis-services","address":{"server":"as.example","database":"Cube"}}}]}"#,
+    )
+    .unwrap();
+    let mut s = Session::new();
+    let opened = run(&mut s, "file.open", json!({"path": pbids}));
+    let conns = opened["connections"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{opened}"));
+    assert_eq!(conns.len(), 3, "{opened}");
+    assert_eq!(conns[1]["navigate"]["kind"], "sqlserver", "{opened}");
+    assert!(conns[2]["reason"].is_string(), "{opened}");
+    // the first connection, a CSV file named relative to the .pbids file: listed at once
+    let nav = run(&mut s, "source.navigate", json!({"path": pbids}));
+    assert_eq!(nav["pbids"]["connection"], 1, "{nav}");
+    let items = nav["items"].as_array().unwrap_or_else(|| panic!("{nav}"));
+    assert_eq!(items.len(), 1, "{nav}");
+    let m = items[0]["m"].as_str().unwrap().to_string();
+    assert!(m.contains("sales.csv"), "{m}");
+    let tables_before = s.model.as_ref().unwrap().tables.len();
+    run(
+        &mut s,
+        "source.load",
+        json!({"tables": [{"name": "Sales", "m": m}], "data_root": nav["data_root"]}),
+    );
+    let m = s.model.as_ref().unwrap();
+    assert!(m.tables.len() > tables_before);
+    assert!(m.table("Sales").unwrap().column("Region").is_some());
+    // a database: nothing is contacted, the Navigator's parameters come back
+    let sql = run(&mut s, "source.navigate", json!({"path": pbids, "connection": 2}));
+    assert_eq!(sql["kind"], "pbids", "{sql}");
+    assert_eq!(
+        sql["navigate"],
+        json!({"kind": "sqlserver", "server": "sql01.example", "database": "Sales"})
+    );
+    assert_eq!(sql["items"], json!([]), "{sql}");
+    // no Navigator, a connection out of range, a parameter the file already names
+    for bad in [
+        json!({"path": pbids, "connection": 3}),
+        json!({"path": pbids, "connection": 4}),
+        json!({"path": pbids, "connection": 0}),
+        json!({"path": pbids, "url": "https://x.example"}),
+        json!({"path": dir.join("sales.csv"), "connection": 1}),
+    ] {
+        assert!(s.execute("source.navigate", &bad).is_err(), "{bad}");
+    }
+}
+
 #[test]
 fn m_files_give_tables_and_queries_and_save_to_pbix() {
     let dir = TempDir::new("readers-m");
@@ -309,6 +369,38 @@ fn vpax_reads_back_with_and_without_model_bim() {
         assert_eq!(c.measures[0].expression, "COUNTROWS(Customers)");
         assert_eq!(m.relationships.len(), 1, "bim {bim}");
         assert_eq!(m.relationships[0].from_table, "Orders");
+        // G103: the file's statistics are the model's storage statistics until it is saved
+        assert!(
+            v.command_enabled("model.storage_stats", bicraft_engine::Caller::Editor)
+                .is_ok()
+        );
+        let stats = run(&mut v, "model.storage_stats", json!({}));
+        assert_eq!(stats["source"], "vpax", "{stats}");
+        let c = stats["tables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "Customers")
+            .unwrap();
+        assert_eq!(c["rows"], 2, "{stats}");
+        assert!(c["total_size"].as_u64().unwrap() > 0, "{stats}");
+        assert!(c["columns"].as_array().is_some_and(|l| !l.is_empty()), "{stats}");
+        let rel = &stats["relationships"][0];
+        assert_eq!(rel["from"], "Orders[Customer]", "{stats}");
+        let one = run(
+            &mut v,
+            "model.storage_stats",
+            json!({"table": "Orders", "columns": false}),
+        );
+        assert_eq!(one["tables"].as_array().unwrap().len(), 1, "{one}");
+        assert!(
+            v.execute("model.storage_stats", &json!({"segments": true}))
+                .is_err()
+        );
+        assert!(
+            v.execute("model.storage_stats", &json!({"table": "Nope"}))
+                .is_err()
+        );
         // what opens validates and saves
         run(
             &mut v,
@@ -316,6 +408,15 @@ fn vpax_reads_back_with_and_without_model_bim() {
             json!({"path": dir.join(format!("back{bim}.pbip"))}),
         );
     }
+    // another model drops the file's statistics
+    let mut v = Session::new();
+    run(&mut v, "file.open", json!({"path": dir.join("shop-true.vpax")}));
+    run(&mut v, "model.new", json!({"name": "Other"}));
+    assert!(v.execute("model.storage_stats", &json!({})).is_err());
+    assert!(
+        v.command_enabled("model.storage_stats", bicraft_engine::Caller::Editor)
+            .is_err()
+    );
     // hostile VPAX: no DaxModel.json, deep JSON
     let bad = dir.join("bad.vpax");
     zip(&bad, &[("x", b"1")]);

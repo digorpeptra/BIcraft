@@ -727,3 +727,103 @@ fn sparkline_marker_bits_are_desktops() {
     // 0: no marker at all
     assert_eq!(marks(json!(0.0)), (0, 0));
 }
+
+/// Each point of a sparkline has its tooltip: the pointer over it shows its X and its value
+/// under the axis names the engine gives (`x_name`, `y_name`), from left to right in the
+/// points' order, and a click there still selects the row.
+#[test]
+fn a_sparkline_point_shows_its_x_and_value() {
+    use crate::hits::{HitShape, hit_at};
+    let mut v = sparkline_table("line");
+    v["data"]["columns"][2]["x_name"] = json!("Month");
+    v["data"]["columns"][2]["y_name"] = json!("Sum of Amount");
+    v["data"]["totals"] = json!([null, 440.0, {"sparkline": [[1, 105.0], [2, 310.0]]}]);
+    let img = page_hits(v);
+    let tips: Vec<(&crate::hits::Hit, f32, f32)> = img
+        .hits
+        .iter()
+        .filter(|h| h.tip.first().is_some_and(|(k, _)| k == "Month"))
+        .filter_map(|h| match h.shape {
+            HitShape::Rect { x, y, w, h: hh } => Some((h, x + w / 2.0, y + hh / 2.0)),
+            _ => None,
+        })
+        .collect();
+    // Bike's three points (and Ball's one, and the total's two): left to right
+    assert_eq!(
+        tips.len(),
+        6,
+        "{:?}",
+        tips.iter().map(|t| &t.0.tip).collect::<Vec<_>>()
+    );
+    let bike: Vec<&crate::hits::Hit> = tips
+        .iter()
+        .filter(|(h, ..)| {
+            h.tip
+                .get(1)
+                .is_some_and(|(_, v)| ["100", "300", "25"].contains(&v.as_str()))
+        })
+        .map(|t| t.0)
+        .collect();
+    assert_eq!(bike.len(), 3);
+    let mut xs: Vec<(f32, String)> = tips
+        .iter()
+        .filter(|(h, ..)| bike.iter().any(|b| std::ptr::eq(*b, *h)))
+        .map(|(h, cx, _)| (*cx, h.tip[1].1.clone()))
+        .collect();
+    xs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let order: Vec<&str> = xs.iter().map(|x| x.1.as_str()).collect();
+    assert_eq!(order, ["100", "300", "25"]);
+    // the topmost hit under the middle point is its tooltip, labelled by the axis names
+    let mid = tips
+        .iter()
+        .find(|(h, ..)| h.tip.get(1).is_some_and(|(_, v)| v == "300"))
+        .map(|(_, x, y)| (*x, *y))
+        .unwrap();
+    let h = hit_at(&img.hits, mid.0, mid.1).unwrap();
+    assert_eq!(
+        h.tip,
+        vec![
+            ("Month".to_string(), "2".to_string()),
+            ("Sum of Amount".to_string(), "300".to_string())
+        ]
+    );
+    // a click there selects Bike's row, as a click beside the sparkline does
+    let sel = h.action_for(false).unwrap();
+    assert!(sel.to_string().contains("Bike"), "{sel}");
+    // the total row's points have their tooltips too
+    assert!(
+        tips.iter()
+            .any(|(h, ..)| h.tip.get(1).is_some_and(|(_, v)| v == "310"))
+    );
+}
+
+/// A click on a table's value cell selects its row and names the value's data column (which
+/// See records follows); a click on a grouping cell names none (docs/gaps.md G49).
+#[test]
+fn a_tables_value_cell_names_its_measure() {
+    use crate::hits::hit_at;
+    let v = json!({"name": "t", "type": "tableEx", "x": 0, "y": 0, "width": 600, "height": 300, "title": "",
+        "format": {"title": {"show": false}},
+        "data": {"status": "ok", "rows": [["Bike", 425.0, 3.0], ["Car", 10.0, 1.0]],
+            "columns": [
+                {"name": "Product", "role": "Values", "kind": "column", "data_type": "string"},
+                {"name": "Total", "role": "Values", "kind": "measure", "data_type": "double"},
+                {"name": "Count", "role": "Values", "kind": "aggregation", "data_type": "double"}]}});
+    let img = page_hits(v);
+    let at = |text: &str| {
+        let r = img.texts.iter().find(|r| r.text == text).unwrap_or_else(|| {
+            panic!(
+                "{text}: {:?}",
+                img.texts.iter().map(|r| &r.text).collect::<Vec<_>>()
+            )
+        });
+        let a = hit_at(&img.hits, r.x + 1.0, r.y)
+            .and_then(|h| h.action_for(false))
+            .unwrap();
+        assert_eq!(a["point"], json!([{"c": 0, "v": "Car"}]), "{a}");
+        a["measure"].clone()
+    };
+    assert_eq!(at("Car"), Value::Null);
+    assert_eq!(at("10"), json!(1));
+    assert_eq!(at("1.00"), json!(2));
+}

@@ -322,3 +322,292 @@ fn what_is_not_an_anomaly_is_not_explained() {
         .unwrap_err();
     assert!(e.contains("Find anomalies"), "{e}");
 }
+
+/// A visual's binding of `role` as text (`Sales[Region]`, `[Total]`).
+fn bound(s: &Session, page: &str, visual: &str, role: &str) -> Vec<String> {
+    let p = s
+        .report
+        .as_ref()
+        .unwrap()
+        .pages
+        .iter()
+        .find(|p| p.name == page)
+        .unwrap();
+    let v = p.visuals.iter().find(|v| v.name == visual).unwrap();
+    v.fields
+        .iter()
+        .filter(|b| b.role == role)
+        .map(|b| match &b.field {
+            bicraft_report::FieldRef::Column { table, column } => format!("{table}[{column}]"),
+            bicraft_report::FieldRef::Measure { measure, .. } => format!("[{measure}]"),
+            other => format!("{other:?}"),
+        })
+        .collect()
+}
+
+/// G62: other measures are candidates (named, or the visual's other values) and the measure
+/// analyzed can be chosen; pairs of the best columns are scored on request.
+#[test]
+fn measures_and_pairs_are_candidates() {
+    let (mut s, page, visual) = star(CHANGE, "lineChart", "Sales[Year]");
+    for (name, region) in [("North Sales", "North"), ("East Sales", "East")] {
+        run(
+            &mut s,
+            "measure.add",
+            json!({"table": "Sales", "name": name,
+                   "expression": format!("CALCULATE(SUM(Sales[Amount]), Sales[Region] = \"{region}\")")}),
+        );
+    }
+    let v = run(
+        &mut s,
+        "visual.analyze",
+        json!({"page": page, "visual": visual, "point": [{"c": 0, "v": 2024}],
+               "fields": ["[North Sales]", "[East Sales]", "Sales[Channel]"]}),
+    );
+    let north = v["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["field"] == "[North Sales]")
+        .unwrap_or_else(|| panic!("{v}"));
+    assert_eq!(north["kind"], "measure", "{v}");
+    assert_eq!(north["same_direction"], true, "{v}");
+    assert!(north["measure_change"].as_f64().unwrap() > 0.0, "{v}");
+    // a measure that did not move is skipped with its reason
+    assert!(
+        v["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["field"] == "[East Sales]"),
+        "{v}"
+    );
+    // the measure analyzed can be another one; it cannot explain itself
+    let other = run(
+        &mut s,
+        "visual.analyze",
+        json!({"page": page, "visual": visual, "point": [{"c": 0, "v": 2024}], "measure": "[North Sales]"}),
+    );
+    assert_eq!(other["measure"], "[North Sales]", "{other}");
+    assert!(
+        other["change"]["current"].as_f64() > other["change"]["previous"].as_f64(),
+        "{other}"
+    );
+    assert!(
+        s.execute(
+            "visual.analyze",
+            &json!({"page": page, "visual": visual, "point": [{"c": 0, "v": 2024}],
+                    "measure": "[North Sales]", "fields": ["[North Sales]"]}),
+        )
+        .is_err()
+    );
+    // pairs only on request: the planted region with each other column
+    let single = run(
+        &mut s,
+        "visual.analyze",
+        json!({"page": page, "visual": visual, "point": [{"c": 0, "v": 2024}], "top": 100}),
+    );
+    assert!(
+        single["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["kind"] != "pair"),
+        "{single}"
+    );
+    let paired = run(
+        &mut s,
+        "visual.analyze",
+        json!({"page": page, "visual": visual, "point": [{"c": 0, "v": 2024}], "pairs": true, "top": 100}),
+    );
+    let pair = paired["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| {
+            c["kind"] == "pair"
+                && c["fields"].as_array().unwrap().contains(&json!("Sales[Region]"))
+                && c["fields"].as_array().unwrap().contains(&json!("Sales[Channel]"))
+        })
+        .unwrap_or_else(|| panic!("{paired}"));
+    assert!(
+        pair["member"].as_array().unwrap().contains(&json!("North")),
+        "{pair}"
+    );
+}
+
+/// Sales(Year, Size, Amount): in 2024 only the largest sizes sell more.
+fn sized() -> (Session, String, String) {
+    let mut rows = Vec::new();
+    for year in [2023, 2024] {
+        for i in 1..=10 {
+            let amount = if year == 2024 && i >= 9 { 50 } else { 10 };
+            rows.push(format!("{{{year}, {i}.5, {amount}}}"));
+        }
+    }
+    let m = format!(
+        "#table(type table [Year = Int64.Type, Size = number, Amount = number], {{{}}})",
+        rows.join(", ")
+    );
+    let mut s = Session::new();
+    for (id, p) in [
+        ("model.new", json!({"name": "Sized"})),
+        (
+            "table.add",
+            json!({"name": "Sales", "partition": {"source_type": "m", "expression": m}}),
+        ),
+        (
+            "column.add",
+            json!({"table": "Sales", "name": "Year", "data_type": "int64"}),
+        ),
+        (
+            "column.add",
+            json!({"table": "Sales", "name": "Size", "data_type": "double"}),
+        ),
+        (
+            "column.add",
+            json!({"table": "Sales", "name": "Amount", "data_type": "double"}),
+        ),
+        (
+            "measure.add",
+            json!({"table": "Sales", "name": "Total", "expression": "SUM(Sales[Amount])"}),
+        ),
+        ("report.new", json!({})),
+    ] {
+        run(&mut s, id, p);
+    }
+    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    let v = run(
+        &mut s,
+        "visual.add",
+        json!({"page": page, "visual_type": "lineChart", "x": 0, "y": 0, "width": 400, "height": 300,
+               "fields": [{"role": "Category", "field": "Sales[Year]"}, {"role": "Y", "field": "[Total]"}]}),
+    );
+    let visual = v["visual"].as_str().unwrap().to_string();
+    (s, page, visual)
+}
+
+/// G62: a decimal column is cut into equal ranges, each evaluated under its own filter; the range
+/// that carries the increase ranks first. `bins: 0` leaves decimal columns out, as before.
+#[test]
+fn numeric_columns_are_grouped_into_bins() {
+    let (mut s, page, visual) = sized();
+    let v = run(
+        &mut s,
+        "visual.analyze",
+        json!({"page": page, "visual": visual, "point": [{"c": 0, "v": 2024}]}),
+    );
+    let top = &v["candidates"][0];
+    assert_eq!(top["field"], "Sales[Size]", "{v}");
+    assert_eq!(top["kind"], "binned", "{v}");
+    assert_eq!(top["bins"]["bins"], 5, "{v}");
+    let member = top["member"].as_str().unwrap_or_else(|| panic!("{v}"));
+    assert!(member.ends_with("10.5"), "the largest range: {v}");
+    assert!(top["score"].as_f64().unwrap() > 0.9, "{v}");
+    // the measure's own column is no candidate
+    assert!(
+        v["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["field"] != "Sales[Amount]"),
+        "{v}"
+    );
+    let off = run(
+        &mut s,
+        "visual.analyze",
+        json!({"page": page, "visual": visual, "point": [{"c": 0, "v": 2024}], "bins": 0}),
+    );
+    assert!(
+        off["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["field"] != "Sales[Size]"),
+        "{off}"
+    );
+    for bad in [json!(1), json!(21), json!("5")] {
+        assert!(
+            s.execute(
+                "visual.analyze",
+                &json!({"page": page, "visual": visual, "point": [{"c": 0, "v": 2024}], "bins": bad}),
+            )
+            .is_err(),
+            "{bad}"
+        );
+    }
+    // a range has no field a visual can show: adding it is refused, nothing is added
+    let before = s.report.as_ref().unwrap().pages[0].visuals.len();
+    let e = s
+        .execute(
+            "visual.add_analysis",
+            &json!({"page": page, "visual": visual, "point": [{"c": 0, "v": 2024}]}),
+        )
+        .unwrap_err();
+    assert!(e.contains("bins"), "{e}");
+    let e = s
+        .execute(
+            "visual.add_analysis",
+            &json!({"page": page, "visual": visual, "point": [{"c": 0, "v": 2024}], "rank": 1}),
+        )
+        .unwrap_err();
+    assert!(e.contains("bins"), "{e}");
+    assert_eq!(s.report.as_ref().unwrap().pages[0].visuals.len(), before);
+}
+
+/// G62: the explanation chosen is added to the page as a new visual in one edit: a change as the
+/// field by the axis filtered to the two points, a distribution as the axis with the field as a
+/// 100% stacked legend.
+#[test]
+fn the_explanation_is_added_as_a_visual_in_one_edit() {
+    let (mut s, page, visual) = star(CHANGE, "lineChart", "Sales[Year]");
+    let visuals = |s: &Session| s.report.as_ref().unwrap().pages[0].visuals.len();
+    let before = visuals(&s);
+    let out = run(
+        &mut s,
+        "visual.add_analysis",
+        json!({"page": page, "visual": visual, "point": [{"c": 0, "v": 2024}]}),
+    );
+    assert_eq!(visuals(&s), before + 1, "{out}");
+    let added = out["visual"].as_str().unwrap().to_string();
+    assert_eq!(out["visual_type"], "clusteredColumnChart", "{out}");
+    assert_eq!(bound(&s, &page, &added, "Category"), ["Sales[Region]"], "{out}");
+    assert_eq!(bound(&s, &page, &added, "Series"), ["Sales[Year]"], "{out}");
+    assert_eq!(bound(&s, &page, &added, "Y"), ["[Total]"], "{out}");
+    let r = s.report.as_ref().unwrap();
+    let v = r.pages[0].visuals.iter().find(|v| v.name == added).unwrap();
+    let filters = v.filter_config.as_ref().map(Value::to_string).unwrap_or_default();
+    assert!(filters.contains("2023") && filters.contains("2024"), "{filters}");
+    // the new visual does not overlap the analyzed one
+    let a = &r.pages[0].visuals[0].position;
+    let b = &v.position;
+    assert!(b.x >= a.x + a.width || b.y >= a.y + a.height, "{out}");
+    // one edit
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(visuals(&s), before);
+    // another rank, and one the analysis does not have
+    let second = run(
+        &mut s,
+        "visual.add_analysis",
+        json!({"page": page, "visual": visual, "point": [{"c": 0, "v": 2024}], "rank": 2}),
+    );
+    assert_ne!(second["explanation"]["field"], "Sales[Region]", "{second}");
+    assert!(
+        s.execute(
+            "visual.add_analysis",
+            &json!({"page": page, "visual": visual, "point": [{"c": 0, "v": 2024}], "rank": 100}),
+        )
+        .is_err()
+    );
+    // a distribution
+    let (mut s, page, visual) = star(DISTRIBUTION, "clusteredColumnChart", "Sales[Region]");
+    let out = run(
+        &mut s,
+        "visual.add_analysis",
+        json!({"page": page, "visual": visual, "point": [{"c": 0, "v": "North"}]}),
+    );
+    let added = out["visual"].as_str().unwrap().to_string();
+    assert_eq!(out["visual_type"], "hundredPercentStackedColumnChart", "{out}");
+    assert_eq!(bound(&s, &page, &added, "Category"), ["Sales[Region]"], "{out}");
+    assert_eq!(bound(&s, &page, &added, "Series"), ["Sales[Channel]"], "{out}");
+}

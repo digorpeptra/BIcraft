@@ -2402,7 +2402,8 @@ pub fn line_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, 
                                 r: 7.0,
                             };
                             let tip = hits::cd_tip(&cd, p.2, *j, ctx);
-                            cv.hit(ctx.ix.hit(shape, ctx.ix.select(&pt), tip));
+                            let m = cd.series.get(*j).and_then(|se| se.src);
+                            cv.hit(ctx.ix.hit(shape, ctx.ix.select_value(&pt, m), tip));
                         }
                     }
                 }
@@ -2622,7 +2623,26 @@ pub fn waterfall_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<
             BAD
         };
         let x0 = l + bands.x(i);
-        cv.rect(x0, ya.min(yb), gw, (ya - yb).abs().max(0.5), c, 1.0);
+        let (top, hh) = (ya.min(yb), (ya - yb).abs().max(0.5));
+        // a category's step is a data point (the total is not); the selection fades the others
+        let pt = if *total {
+            Vec::new()
+        } else {
+            crate::hits::cd_point(&cd, Some(i), None)
+        };
+        cv.rect(x0, top, gw, hh, c, ctx.ix.alpha(&pt));
+        if !*total && ctx.ix.on() {
+            let shape = crate::hits::HitShape::Rect {
+                x: x0,
+                y: top,
+                w: gw,
+                h: hh,
+            };
+            cv.hit(
+                ctx.ix
+                    .hit(shape, ctx.ix.select(&pt), crate::hits::cd_tip(&cd, i, 0, ctx)),
+            );
+        }
         // connector from this bar's start to the next bar's end, at this bar's end
         if i + 1 < n {
             cv.line(x0, yb, x0 + bands.step + gw, yb, Rgb(0xa6, 0xa6, 0xa6), 1.0, None);
@@ -2652,7 +2672,9 @@ pub fn scatter_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
     let si = at("size");
     let li = cols.iter().position(|c| c.rc == Rc::Leg);
     let mut pts: Vec<(f64, f64, Option<f64>, Value)> = Vec::new();
-    for r in rows {
+    // the data row of each point
+    let mut at_rows: Vec<usize> = Vec::new();
+    for (ri, r) in rows.iter().enumerate() {
         if pts.len() >= 3000 {
             break;
         }
@@ -2660,6 +2682,7 @@ pub fn scatter_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
             let z = si.and_then(|s| r.get(s)).and_then(fin);
             let l = li.and_then(|l| r.get(l)).cloned().unwrap_or(Value::Null);
             pts.push((x, y, z, l));
+            at_rows.push(ri);
         }
     }
     if pts.is_empty() {
@@ -2816,7 +2839,14 @@ pub fn scatter_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
         }
     }
     let zmax = pts.iter().map(|p| p.2.unwrap_or(0.0).abs()).fold(0.0, f64::max);
-    for p in &pts {
+    // a point is its row's grouping columns (details, legend; not the X, Y and size values)
+    let group_cols: Vec<usize> = cols
+        .iter()
+        .enumerate()
+        .filter(|(i, c)| c.kind == "column" && ![Some(xi), Some(yi), si].contains(&Some(*i)))
+        .map(|(i, _)| i)
+        .collect();
+    for (k, p) in pts.iter().enumerate() {
         let rad = match p.2 {
             Some(z) if zmax > 0.0 => 3.0 + ((z.abs() / zmax).sqrt() as f32) * (18.0f32).min(b.h / 12.0),
             _ => 6.5,
@@ -2826,7 +2856,34 @@ pub fn scatter_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
         } else {
             0
         };
-        cv.circle(xf(p.0), yf(p.1), rad, Some((ctx.color(li2), 0.85)), None);
+        let row = at_rows.get(k).and_then(|r| rows.get(*r));
+        let pt: crate::hits::Point = group_cols
+            .iter()
+            .map(|c| (*c, row.and_then(|r| r.get(*c)).cloned().unwrap_or(Value::Null)))
+            .collect();
+        let (cx, cy) = (xf(p.0), yf(p.1));
+        cv.circle(
+            cx,
+            cy,
+            rad,
+            Some((ctx.color(li2), 0.85 * ctx.ix.alpha(&pt))),
+            None,
+        );
+        if ctx.ix.on() {
+            let tip = row.map_or_else(Vec::new, |r| {
+                cols.iter()
+                    .enumerate()
+                    .map(|(i, c)| {
+                        (
+                            c.name.clone(),
+                            crate::hits::cell(r.get(i).unwrap_or(&Value::Null), c, ctx),
+                        )
+                    })
+                    .collect()
+            });
+            let shape = crate::hits::HitShape::Circle { cx, cy, r: rad };
+            cv.hit(ctx.ix.hit(shape, ctx.ix.select(&pt), tip));
+        }
     }
     if let Some(l) = f.lines.iter().find(|l| sk(l, "kind") == "trend") {
         let (mut k, mut sx, mut sy, mut sxx, mut sxy) = (0.0, 0.0, 0.0, 0.0, 0.0);

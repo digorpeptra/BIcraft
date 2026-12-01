@@ -698,6 +698,9 @@ fn range(
 /// a slider with one handle at the value shown, the selected value, else the parameter's default,
 /// else the smallest. Its track is a hit whose popup spec (`kind: "slider"`) lists the values in
 /// order, so the front end's slider snaps to one and sends `view.interact` `slicer_set` with it.
+/// The spec also gives the value box (`box`: `[dx, dy, w, h]` from the hit's top left, so the
+/// front end can make it an input), the ends (`min`, `max`) and the step between values (`step`,
+/// the smallest gap between the values read) that a typed value is checked against.
 fn single(
     cv: &mut Canvas,
     ctx: &Ctx<'_>,
@@ -769,9 +772,16 @@ fn single(
     cv.rect(xa, ty - 1.5, (h - xa).max(0.0), 3.0, ITEM_C, 1.0);
     cv.round_rect(h - 2.25, ty - 7.5, 4.5, 15.0, 2.2, Some((ITEM_C, 1.0)), None);
     if ctx.ix.on() && !vals.is_empty() {
+        let step = vals
+            .windows(2)
+            .filter_map(|w| Some(num(w.get(1)?)? - num(w.first()?)?))
+            .filter(|d| *d > 0.0)
+            .min_by(f64::total_cmp);
         let popup = ctx.ix.popup(
             "slider",
-            json!({"values": vals, "value": value, "label": name, "text": text}),
+            json!({"values": vals, "value": value, "label": name, "text": text,
+                   "box": [9.5 - xa, y0 + 0.5 - (ty - 9.0), iw - 1.0, ih - 1.0],
+                   "min": lo, "max": hi, "step": step}),
         );
         let shape = HitShape::Rect {
             x: xa,

@@ -136,7 +136,7 @@ pub(crate) fn render(args: &[String]) -> Result<u8, Failure> {
 
 /// `bicraft-cli export-pdf FILE [--out FILE.pdf] [--pages all|current|2-4|NAME[,NAME]] [--hidden]
 /// [--title TEXT] [--scale N] [--font-dir DIR]... [--no-system-fonts] [--data-root DIR]
-/// [--lang TAG] [--format-culture NAME] [--as-of DATE]`: `report.export_pdf`, one PDF of the
+/// [--lang TAG] [--format-culture NAME] [--as-of DATE] [--high-contrast]`: `report.export_pdf`, one PDF of the
 /// report's pages (default `FILE`'s stem `.pdf` in the current directory, every page not
 /// hidden).
 pub(crate) fn export_pdf(args: &[String]) -> Result<u8, Failure> {
@@ -191,6 +191,9 @@ pub(crate) fn export_pdf(args: &[String]) -> Result<u8, Failure> {
             }
             "--no-system-fonts" => {
                 params.insert("system_fonts".into(), json!(false));
+            }
+            "--high-contrast" => {
+                params.insert("high_contrast".into(), json!(true));
             }
             s if s.starts_with('-') => return Err(usage(format!("export-pdf: unknown option {s}"))),
             _ if path.is_none() => path = Some(a),

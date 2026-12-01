@@ -96,7 +96,9 @@ fn pause_visuals_shows_the_banner_and_resumes() {
     steps(&mut h, 4);
     assert_eq!(last(&h, "report.pause_visuals"), json!({"paused": true}));
     assert_eq!(setting(&h, "paused"), json!(true));
-    h.get_by_label_contains("Visual queries are paused");
+    h.get_by_label("Visual queries are paused: visuals keep their last state until refreshed.");
+    // the status bar says it too, as Power BI Desktop 2.160's does
+    h.get_by_label("Visual queries are paused");
     // the banner's Refresh: Refresh visuals
     h.get_by_label("Refresh").click();
     steps(&mut h, 4);
@@ -118,6 +120,7 @@ fn pause_visuals_shows_the_banner_and_resumes() {
     assert_eq!(last(&h, "report.pause_visuals"), json!({"paused": false}));
     assert_eq!(setting(&h, "paused"), json!(false));
     assert!(h.query_by_label("Resume visual queries").is_none());
+    assert!(h.query_by_label("Visual queries are paused").is_none());
     // the toggle pauses and resumes
     h.get_by_label("Pause visuals").click();
     steps(&mut h, 4);
@@ -164,19 +167,32 @@ fn the_query_reduction_section_sets_each_option() {
             json!({"disable_cross_highlighting": true}),
         ),
         (
-            "Add an Apply button to each slicer",
-            json!({"slicers": "apply_button"}),
-        ),
-        (
             "Add a single Apply button to the filter pane to apply changes at once",
             json!({"filters": "single_button"}),
         ),
     ] {
+        // the section is low on the page: scrolled into view first
+        h.get_by_label(label).scroll_to_me();
+        steps(&mut h, 3);
         h.get_by_label(label).click();
         steps(&mut h, 4);
         assert_eq!(last(&h, "report.query_reduction"), params, "{label}");
     }
+    // Desktop 2.160's Query reduction leaves the slicers' own Apply buttons off
     assert_eq!(setting(&h, "query_reduction")["preset"], "query_reduction");
+    h.get_by_label("Add an Apply button to each slicer")
+        .scroll_to_me();
+    steps(&mut h, 3);
+    h.get_by_label("Add an Apply button to each slicer").click();
+    steps(&mut h, 4);
+    assert_eq!(
+        last(&h, "report.query_reduction"),
+        json!({"slicers": "apply_button"})
+    );
+    assert_eq!(setting(&h, "query_reduction")["preset"], "customized");
+    h.get_by_label("Add an Apply button to each basic filter")
+        .scroll_to_me();
+    steps(&mut h, 3);
     h.get_by_label("Add an Apply button to each basic filter").click();
     steps(&mut h, 4);
     assert_eq!(setting(&h, "query_reduction")["preset"], "customized");
@@ -187,7 +203,8 @@ fn the_optimize_group_speaks_french() {
     let mut h = app("fr-FR");
     h.get_by_label("Suspendre les visuels").click();
     steps(&mut h, 4);
-    h.get_by_label_contains("Les requêtes des visuels sont en pause");
+    h.get_by_label_contains("Les requêtes des visuels sont en pause :");
+    h.get_by_label("Les requêtes des visuels sont en pause");
     h.get_by_label("Reprendre les requêtes des visuels");
     h.get_by_label("Actualiser tous les visuels");
     h.get_by_label("Préréglages d'optimisation").click();

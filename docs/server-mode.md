@@ -157,6 +157,7 @@ command table.
 | `dax.evaluate` | `cache_abf` | path or null/"" | |
 | `model.refresh` | `data_root` | path or null/"" | writes `.pbi/bicraft-data.bin` inside the open project |
 | `visual.import_custom` | `path` | path | read (a `.pbiviz`; `data` takes its bytes instead) |
+| `view.interact` | `report` | delegated | cross-report `drillthrough`: resolved under the root by the action itself (a viewer's own state reaches it without `Session::execute`); only that report is read. The other reports the snapshot lists are the open file's folder's and the files opened before, kept under the root (`interact_cross.rs`) |
 
 Not path parameters, checked: `theme.set {theme}` (JSON), `report.custom_visuals` and the report's
 images (read from the open package or project only; `image.add`, `image.set` and

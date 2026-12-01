@@ -465,6 +465,14 @@ impl Source for DbxSource {
         }
         Ok(Some(sql::native_text(&sql::select(q))))
     }
+
+    fn folds_group(&self) -> bool {
+        true
+    }
+
+    fn folds_join(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]

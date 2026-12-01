@@ -26,11 +26,30 @@ const KEY_PEM: &[u8] = include_bytes!("../testdata/server.key");
 /// "Invalid object name".
 pub type Answer = Arc<dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync>;
 
+/// Accepts or refuses a Microsoft Entra access token.
+pub type TokenCheck = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// The Windows logins the fake server accepts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WindowsLogin {
+    /// The NTLM exchange checked by Windows' own SSPI on this machine (the signed-in user
+    /// logging in to itself): Windows only.
+    ThisMachine,
+    /// An account (domain, user): the server sends an NTLM `CHALLENGE` of its own and accepts
+    /// an `AUTHENTICATE` naming that account with an NTLMv2 response. The response itself is not
+    /// checked (no password hash here).
+    Account { domain: String, user: String },
+}
+
 /// What the fake server does.
 #[derive(Clone)]
 pub struct Script {
     pub user: String,
     pub password: String,
+    /// Accept `FEDAUTH` logins whose token this accepts.
+    pub token: Option<TokenCheck>,
+    /// Accept Windows (SSPI) logins.
+    pub windows: Option<WindowsLogin>,
     /// The `PRELOGIN` encryption answer (`ENCRYPT_ON` by default).
     pub encryption: u8,
     pub answer: Answer,
@@ -41,6 +60,8 @@ impl Script {
         Self {
             user: user.into(),
             password: password.into(),
+            token: None,
+            windows: None,
             encryption: ENCRYPT_ON,
             answer,
         }
@@ -54,6 +75,10 @@ pub struct Seen {
     pub batches: Vec<String>,
     /// The logins tried: (login, database).
     pub logins: Vec<(String, String)>,
+    /// How each login authenticated: `sql`, `token`, `windows <DOMAIN\user>`, or `refused`.
+    pub auth: Vec<String>,
+    /// The `FEDAUTHREQUIRED` echo bit of each token login.
+    pub fedauth_echo: Vec<bool>,
 }
 
 /// A running fake server; it stops with the test process.
@@ -122,18 +147,182 @@ fn read_message<R: Read>(r: &mut R, types: &'static [u8]) -> io::Result<Vec<u8>>
     Ok(out)
 }
 
-/// The server's `PRELOGIN` answer.
-fn prelogin_answer(encryption: u8) -> Vec<u8> {
-    // VERSION (16.0.1000), ENCRYPTION, then the terminator: 2 × 5 + 1 bytes of header
-    let mut v = vec![0, 0, 11, 0, 6, 1, 0, 17, 0, 1, 0xFF];
+/// The server's `PRELOGIN` answer, with `FEDAUTHREQUIRED` = 1 when it takes tokens.
+fn prelogin_answer(encryption: u8, fedauth: bool) -> Vec<u8> {
+    // VERSION (16.0.1000), ENCRYPTION, [FEDAUTHREQUIRED], then the terminator
+    let options = if fedauth { 3u8 } else { 2 };
+    let head = options * 5 + 1;
+    let mut v = vec![0, 0, head, 0, 6, 1, 0, head + 6, 0, 1];
+    if fedauth {
+        v.extend_from_slice(&[crate::login::PL_FEDAUTHREQUIRED, 0, head + 7, 0, 1]);
+    }
+    v.push(0xFF);
     v.extend_from_slice(&[16, 0, 0x03, 0xE8, 0, 0]);
     v.push(encryption);
+    if fedauth {
+        v.push(1);
+    }
     v
+}
+
+/// What a `LOGIN7` carries, as the fake server reads it ([MS-TDS] 2.2.6.4).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ParsedLogin {
+    pub user: String,
+    pub password: String,
+    pub database: String,
+    /// The first SSPI token (`fIntSecurity` set).
+    pub sspi: Option<Vec<u8>>,
+    /// The `FEDAUTH` feature: (options byte, token).
+    pub fedauth: Option<(u8, String)>,
+}
+
+/// Reads a `LOGIN7` payload; `None` when it is malformed.
+pub fn parse_login(login: &[u8]) -> Option<ParsedLogin> {
+    let u16_at = |at: usize| -> Option<usize> {
+        Some(usize::from(u16::from_le_bytes([
+            *login.get(at)?,
+            *login.get(at + 1)?,
+        ])))
+    };
+    let u32_at = |at: usize| -> Option<usize> {
+        let b = login.get(at..at + 4)?;
+        usize::try_from(u32::from_le_bytes([b[0], b[1], b[2], b[3]])).ok()
+    };
+    let field = |at: usize, scrambled: bool| -> Option<String> {
+        let (off, n) = (u16_at(at)?, u16_at(at + 2)?);
+        let b = login.get(off..off + n * 2)?;
+        Some(utf16(&if scrambled { unscramble(b) } else { b.to_vec() }))
+    };
+    let flags2 = *login.get(25)?;
+    let flags3 = *login.get(27)?;
+    let mut out = ParsedLogin {
+        user: field(40, false)?,
+        password: field(44, true)?,
+        database: field(68, false)?,
+        ..ParsedLogin::default()
+    };
+    if flags2 & crate::login::INT_SECURITY != 0 {
+        let (off, short) = (u16_at(78)?, u16_at(80)?);
+        let n = if short == 0xFFFF { u32_at(90)? } else { short };
+        out.sspi = Some(login.get(off..off + n)?.to_vec());
+    }
+    if flags3 & crate::login::EXTENSION != 0 {
+        let at = u16_at(56)?;
+        let mut p = u32_at(at)?;
+        for _ in 0..16 {
+            let id = *login.get(p)?;
+            if id == crate::login::FEATURE_TERMINATOR {
+                break;
+            }
+            let len = u32_at(p + 1)?;
+            let data = login.get(p + 5..p + 5 + len)?;
+            if id == crate::login::FEATURE_FEDAUTH {
+                let options = *data.first()?;
+                let n = usize::try_from(u32::from_le_bytes(data.get(1..5)?.try_into().ok()?)).ok()?;
+                out.fedauth = Some((options, utf16(data.get(5..5 + n)?)));
+            }
+            p += 5 + len;
+        }
+    }
+    Some(out)
+}
+
+/// An NTLM `CHALLENGE` ([MS-NLMP] 2.2.1.2) of the fake server: the flags an NTLMv2 client asks
+/// for, a fixed server challenge, the target name `FAKE` and target information with the server's DNS name.
+fn ntlm_challenge() -> Vec<u8> {
+    // UNICODE, NTLM, SEAL, ALWAYS_SIGN, EXTENDED_SESSIONSECURITY, TARGET_INFO, 128, KEY_EXCH
+    let flags: u32 = 0x1 | 0x200 | 0x20 | 0x8000 | 0x8_0000 | 0x80_0000 | 0x2000_0000 | 0x4000_0000;
+    let name: Vec<u8> = crate::wire::to_utf16("fake.example");
+    let mut info = Vec::new();
+    info.extend_from_slice(&3u16.to_le_bytes()); // MsvAvDnsComputerName
+    info.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    info.extend_from_slice(&name);
+    info.extend_from_slice(&[0, 0, 0, 0]); // MsvAvEOL
+    let mut m = b"NTLMSSP\0".to_vec();
+    m.extend_from_slice(&2u32.to_le_bytes());
+    let target = crate::wire::to_utf16("FAKE");
+    m.extend_from_slice(&(target.len() as u16).to_le_bytes());
+    m.extend_from_slice(&(target.len() as u16).to_le_bytes());
+    m.extend_from_slice(&48u32.to_le_bytes()); // the target name at 48, the target information after it
+    m.extend_from_slice(&flags.to_le_bytes());
+    m.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]); // server challenge
+    m.extend_from_slice(&[0; 8]);
+    m.extend_from_slice(&(info.len() as u16).to_le_bytes());
+    m.extend_from_slice(&(info.len() as u16).to_le_bytes());
+    m.extend_from_slice(&(48 + target.len() as u32).to_le_bytes());
+    m.extend_from_slice(&target);
+    m.extend_from_slice(&info);
+    m
+}
+
+/// The (domain, user, NT response length) of an NTLM `AUTHENTICATE` ([MS-NLMP] 2.2.1.3).
+fn ntlm_authenticate(m: &[u8]) -> Option<(String, String, usize)> {
+    if m.get(..8)? != b"NTLMSSP\0" || m.get(8..12)? != [3, 0, 0, 0] {
+        return None;
+    }
+    let field = |at: usize| -> Option<&[u8]> {
+        let n = usize::from(u16::from_le_bytes([*m.get(at)?, *m.get(at + 1)?]));
+        let off = usize::try_from(u32::from_le_bytes(m.get(at + 4..at + 8)?.try_into().ok()?)).ok()?;
+        m.get(off..off + n)
+    };
+    Some((utf16(field(28)?), utf16(field(36)?), field(20)?.len()))
+}
+
+/// An `SSPI` token.
+fn sspi_token(data: &[u8]) -> Vec<u8> {
+    let mut t = vec![0xED];
+    t.extend_from_slice(&(data.len() as u16).to_le_bytes());
+    t.extend_from_slice(data);
+    t
+}
+
+/// Runs the Windows login's NTLM exchange; the identity it proved, or `None`.
+fn windows_login<S: io::Read + io::Write>(
+    s: &mut S,
+    how: &WindowsLogin,
+    first: &[u8],
+) -> io::Result<Option<String>> {
+    match how {
+        WindowsLogin::Account { domain, user } => {
+            if first.get(..8) != Some(b"NTLMSSP\0") {
+                return Ok(None);
+            }
+            packet::write_message(s, REPLY, &sspi_token(&ntlm_challenge()), 4096)?;
+            let answer = read_message(s, &[crate::packet::SSPI_MESSAGE])?;
+            Ok(ntlm_authenticate(&answer)
+                .filter(|(d, u, nt)| {
+                    d.eq_ignore_ascii_case(domain) && u.eq_ignore_ascii_case(user) && *nt > 24
+                })
+                .map(|(d, u, _)| format!("{d}\\{u}")))
+        }
+        #[cfg(windows)]
+        WindowsLogin::ThisMachine => {
+            use winauth::NextBytes;
+            let mut server = winauth::windows::NtlmSspiBuilder::new().inbound().build()?;
+            let Some(challenge) = server.next_bytes(Some(first))? else {
+                return Ok(None);
+            };
+            packet::write_message(s, REPLY, &sspi_token(&challenge), 4096)?;
+            let answer = read_message(s, &[crate::packet::SSPI_MESSAGE])?;
+            match server.next_bytes(Some(&answer)) {
+                Ok(_) => Ok(Some(server.client_identity()?)),
+                Err(_) => Ok(None),
+            }
+        }
+        #[cfg(not(windows))]
+        WindowsLogin::ThisMachine => Ok(None),
+    }
 }
 
 fn serve(mut tcp: TcpStream, script: &Script, tls: Arc<ServerConfig>, seen: &Mutex<Seen>) -> io::Result<()> {
     read_message(&mut tcp, &[PRELOGIN])?;
-    packet::write_message(&mut tcp, REPLY, &prelogin_answer(script.encryption), 4096)?;
+    packet::write_message(
+        &mut tcp,
+        REPLY,
+        &prelogin_answer(script.encryption, script.token.is_some()),
+        4096,
+    )?;
     if script.encryption != ENCRYPT_ON && script.encryption != crate::login::ENCRYPT_REQ {
         return Ok(());
     }
@@ -155,26 +344,49 @@ fn serve(mut tcp: TcpStream, script: &Script, tls: Arc<ServerConfig>, seen: &Mut
     }
     let mut s = StreamOwned::new(conn, tcp);
     let login = read_message(&mut s, &[LOGIN7])?;
-    let field = |at: usize, scrambled: bool| -> Option<String> {
-        let off = usize::from(u16::from_le_bytes([*login.get(at)?, *login.get(at + 1)?]));
-        let n = usize::from(u16::from_le_bytes([*login.get(at + 2)?, *login.get(at + 3)?]));
-        let b = login.get(off..off + n * 2)?;
-        Some(utf16(&if scrambled { unscramble(b) } else { b.to_vec() }))
-    };
-    let (user, password, database) = (
-        field(40, false).unwrap_or_default(),
-        field(44, true).unwrap_or_default(),
-        field(68, false).unwrap_or_default(),
-    );
+    let l = parse_login(&login).ok_or_else(|| other("malformed LOGIN7"))?;
     if let Ok(mut g) = seen.lock() {
-        g.logins.push((user.clone(), database));
+        g.logins.push((l.user.clone(), l.database.clone()));
     }
-    if user != script.user || password != script.password {
-        let mut t = tok::error(18456, 14, &format!("Login failed for user '{user}'."));
+    let (accepted, how, shown) = match (&l.fedauth, &l.sspi) {
+        (Some((options, token)), _) => {
+            if let Ok(mut g) = seen.lock() {
+                g.fedauth_echo.push(options & 1 == 1);
+            }
+            let ok = options >> 1 == crate::login::FEDAUTH_LIBRARY_SECURITY_TOKEN
+                && script.token.as_ref().is_some_and(|check| check(token));
+            (
+                ok,
+                "token".to_string(),
+                "<token-identified principal>".to_string(),
+            )
+        }
+        (None, Some(first)) => match &script.windows {
+            Some(w) => match windows_login(&mut s, w, first)? {
+                Some(identity) => (true, format!("windows {identity}"), identity),
+                None => (false, String::new(), String::new()),
+            },
+            None => (false, String::new(), String::new()),
+        },
+        (None, None) => (
+            l.user == script.user && l.password == script.password,
+            "sql".to_string(),
+            l.user.clone(),
+        ),
+    };
+    if let Ok(mut g) = seen.lock() {
+        g.auth.push(if accepted { how } else { "refused".into() });
+    }
+    if !accepted {
+        let mut t = tok::error(18456, 14, &format!("Login failed for user '{shown}'."));
         t.extend_from_slice(&tok::done_error());
         return packet::write_message(&mut s, REPLY, &t, 4096);
     }
     let mut t = tok::envchange_database("master");
+    if l.fedauth.is_some() {
+        // FEATUREEXTACK of FEDAUTH (no data for a security token without a nonce)
+        t.extend_from_slice(&[0xAE, crate::login::FEATURE_FEDAUTH, 0, 0, 0, 0, 0xFF]);
+    }
     t.extend_from_slice(&tok::loginack());
     t.extend_from_slice(&tok::done(0));
     packet::write_message(&mut s, REPLY, &t, 4096)?;

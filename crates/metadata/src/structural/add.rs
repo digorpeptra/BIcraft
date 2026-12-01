@@ -274,6 +274,14 @@ impl Store {
                 .as_deref()
                 .map_or(Some(2), |m| codes::code_of(codes::mode, m))
                 .ok_or_else(|| Error::Invalid("unknown partition mode".into()))?;
+            // the query group named by folder (0: none, or a group the model does not list)
+            let query_group = extra_str(px, "queryGroup")
+                .and_then(|f| {
+                    self.ids_matching("QueryGroup", |r| r.text("Folder") == Some(f))
+                        .first()
+                        .copied()
+                })
+                .unwrap_or(0);
             self.insert(
                 "Partition",
                 vec![
@@ -300,7 +308,7 @@ impl Store {
                     ("RangeEnd", 0.0.into()),
                     ("RangeGranularity", (-1).into()),
                     ("RefreshBookmark", MetaValue::Null),
-                    ("QueryGroupID", 0.into()),
+                    ("QueryGroupID", query_group.into()),
                     ("ExpressionSourceID", 0.into()),
                     ("MAttributes", MetaValue::Null),
                     ("DataCoverageDefinitionID", 0.into()),

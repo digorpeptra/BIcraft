@@ -1,6 +1,7 @@
 //! The mobile layout view (`mobile.rs`) on an engine session: View › Mobile layout shows the
 //! phone canvas and the Page visuals pane; a visual dragged or double-clicked there lands on the
-//! phone canvas; a drag moves it and a handle resizes it on Desktop's 18 x 20 grid, one undo step each,
+//! phone canvas; a drag moves it and a handle resizes it (on Desktop's 18 x 20 grid with Snap to
+//! grid on), one undo step each,
 //! the desktop layout untouched; Delete and the X take it off; the Format pane formats the phone
 //! only; a narrow window reads the phone layout when its preference is on.
 
@@ -176,6 +177,7 @@ fn a_visual_dragged_from_page_visuals_lands_on_the_phone_on_the_grid() {
 #[test]
 fn a_drag_moves_and_a_handle_resizes_on_the_phone_snapped_in_one_step() {
     let mut h = mobile_app(true);
+    h.state_mut().prefs.snap_grid = true;
     let card = name(h.state(), "card");
     let desk = rect(&entry(h.state(), "card"));
     let r0 = phone_rect(h.state(), "card").unwrap();
@@ -211,6 +213,51 @@ fn a_drag_moves_and_a_handle_resizes_on_the_phone_snapped_in_one_step() {
     // an arrow nudges on the phone
     key(&mut h, Key::ArrowRight, Modifiers::NONE);
     assert_eq!(phone_rect(h.state(), "card").unwrap().min.x, r0.min.x + 1.0);
+}
+
+/// Power BI Desktop 2.160.1151.0's phone canvas (docs/desktop.md "Mobile layout", G72): moves
+/// are free while View › Snap to grid is off; with it on, a move puts the corner on the nearest
+/// grid lines and keeps the size, stopping at the last grid line that keeps the visual inside the
+/// phone, and a resize puts the corner and the size on the grid.
+#[test]
+fn the_phone_canvas_follows_snap_to_grid_as_desktop_does() {
+    let mut h = mobile_app(true);
+    h.state_mut().prefs.hide_guides = true;
+    h.state_mut().prefs.snap_grid = false;
+    let z = h.state().placed.unwrap().zoom;
+    let r0 = phone_rect(h.state(), "card").unwrap();
+    assert_eq!(r0, Rect::from_min_size(Pos2::ZERO, vec2(200.0, 200.0)));
+    let from = screen(h.state(), r0.center());
+    drag(&mut h, from, from + vec2(13.0, 21.0) * z, Modifiers::NONE);
+    let r = phone_rect(h.state(), "card").unwrap();
+    assert_eq!(r.min, pos2(13.0, 21.0), "free while Snap to grid is off");
+    // on the grid: the corner to the nearest lines, the size kept
+    h.state_mut().prefs.snap_grid = true;
+    let from = screen(h.state(), r.center());
+    drag(&mut h, from, from + vec2(3.0, 28.0) * z, Modifiers::NONE);
+    let r = phone_rect(h.state(), "card").unwrap();
+    assert_eq!(r, Rect::from_min_size(pos2(18.0, 40.0), r0.size()));
+    // past the right edge: the last grid line inside (324 - 200 = 124, so 108)
+    let from = screen(h.state(), r.center());
+    drag(&mut h, from, from + vec2(300.0, 0.0) * z, Modifiers::NONE);
+    let r = phone_rect(h.state(), "card").unwrap();
+    assert_eq!(r.min.x, 108.0, "{r:?}");
+    assert!(r.max.x <= PHONE_W);
+    // a resize from off the grid: the corner and the size go to the grid
+    h.state_mut().prefs.snap_grid = false;
+    let from = screen(h.state(), r.center());
+    drag(&mut h, from, from - vec2(95.0, 0.0) * z, Modifiers::NONE);
+    let r = phone_rect(h.state(), "card").unwrap();
+    assert_eq!(r.min.x, 13.0);
+    h.state_mut().prefs.snap_grid = true;
+    let from = screen(h.state(), Handle::SE.pos(r));
+    drag(&mut h, from, from + vec2(5.0, 7.0) * z, Modifiers::NONE);
+    let r = phone_rect(h.state(), "card").unwrap();
+    assert_eq!(
+        r,
+        Rect::from_min_size(pos2(18.0, 40.0), vec2(198.0, 200.0)),
+        "{r:?}"
+    );
 }
 
 #[test]

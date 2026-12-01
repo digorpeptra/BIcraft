@@ -1,0 +1,208 @@
+//! The data privacy firewall through `Session::execute` (G46): privacy levels saved with the
+//! model (`source.privacy`), the per-file option (`source.firewall`), and queries combining two
+//! in-process test HTTP servers (`bicraft-webdata`'s `fake-server`; never the internet) at each
+//! pair of levels. A refused request never reaches its server: the servers' request logs are
+//! checked.
+
+use serde_json::{Value, json};
+
+use crate::tempdir::TempDir;
+use bicraft_engine::Session;
+use bicraft_webdata::fake::{self, FakeHttp};
+
+fn run(s: &mut Session, id: &str, params: Value) -> Value {
+    s.execute(id, &params)
+        .unwrap_or_else(|e| panic!("{id} {params}: {e}"))
+}
+
+fn session() -> Session {
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Shop"}));
+    s
+}
+
+/// The server's origin: its privacy level covers every URL below it.
+fn origin(srv: &FakeHttp) -> String {
+    srv.url("/")
+}
+
+/// A name read from `from`, sent to `to` in a URL built by the step `Got`.
+fn combining(from: &FakeHttp, to: &FakeHttp) -> String {
+    format!(
+        "let Rows = Json.Document(Web.Contents(\"{}\")), Key = Rows{{0}}[name], \
+         Got = Web.Contents(\"{}?who=\" & Key) in #table({{\"n\"}}, {{{{Binary.Length(Got)}}}})",
+        from.url("/data.json"),
+        to.url("/data.csv")
+    )
+}
+
+fn preview(s: &mut Session, m: &str) -> Result<Value, String> {
+    s.execute(
+        "query.preview",
+        &json!({"expression": m, "allow_connectors": ["web", "odata"]}),
+    )
+}
+
+/// Whether `srv` was sent the private name.
+fn leaked(srv: &FakeHttp) -> bool {
+    srv.seen().iter().any(|r| r.decoded().contains("Ann"))
+}
+
+fn set_level(s: &mut Session, srv: &FakeHttp, level: Option<&str>) {
+    let p = match level {
+        Some(l) => json!({"source": origin(srv), "level": l}),
+        None => json!({"source": origin(srv), "clear": true}),
+    };
+    run(s, "source.privacy", p);
+}
+
+const LEVELS: [Option<&str>; 5] = [
+    None,
+    Some("none"),
+    Some("public"),
+    Some("organizational"),
+    Some("private"),
+];
+
+/// Learn's rules, as BIcraft reads them for a source without a level (docs/formats/data-sources.md).
+fn allowed(from: Option<&str>, to: Option<&str>) -> bool {
+    match from {
+        None | Some("none") | Some("public") => true,
+        Some("organizational") => matches!(to, Some("organizational" | "private")),
+        _ => false,
+    }
+}
+
+#[test]
+fn each_pair_of_levels_is_allowed_or_refused_and_refused_requests_are_never_sent() {
+    for from in LEVELS {
+        for to in LEVELS {
+            let a = fake::start_shop().unwrap();
+            let b = fake::start_shop().unwrap();
+            let mut s = session();
+            set_level(&mut s, &a, from);
+            set_level(&mut s, &b, to);
+            // an unrelated level keeps the firewall on when neither server has one
+            run(
+                &mut s,
+                "source.privacy",
+                json!({"kind": "file", "source": "/elsewhere", "level": "private"}),
+            );
+            let r = preview(&mut s, &combining(&a, &b));
+            if allowed(from, to) {
+                let v = r.unwrap_or_else(|e| panic!("{from:?} -> {to:?}: {e}"));
+                assert_eq!(v["rows"], json!([[23]]), "{from:?} -> {to:?}: {v}");
+                assert!(leaked(&b), "{from:?} -> {to:?}: the request was sent");
+            } else {
+                let e = r.expect_err("refused");
+                assert!(
+                    e.contains("Formula.Firewall")
+                        && e.contains("(step 'Got') references other queries or steps"),
+                    "{from:?} -> {to:?}: {e}"
+                );
+                assert!(
+                    !leaked(&b),
+                    "{from:?} -> {to:?}: a refused request reached the server"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn ignoring_the_levels_is_a_per_file_option_saved_with_the_model() {
+    let a = fake::start_shop().unwrap();
+    let b = fake::start_shop().unwrap();
+    let mut s = session();
+    let v = run(&mut s, "source.settings", json!({}));
+    assert_eq!(v["firewall"], false, "no level set: nothing to enforce");
+    set_level(&mut s, &a, Some("private"));
+    set_level(&mut s, &b, Some("public"));
+    let v = run(&mut s, "source.settings", json!({}));
+    assert_eq!(v["firewall"], true, "{v}");
+    assert!(preview(&mut s, &combining(&a, &b)).is_err());
+    assert!(!leaked(&b));
+
+    let r = run(&mut s, "source.firewall", json!({"ignore_privacy_levels": true}));
+    assert_eq!(r["firewall"], false, "{r}");
+    preview(&mut s, &combining(&a, &b)).unwrap();
+    assert!(
+        leaked(&b),
+        "with the levels ignored the value goes to the public server"
+    );
+    let snap = s.snapshot();
+    assert_eq!(snap["model"]["ignore_privacy_levels"], true);
+
+    // both settings are model edits: undone one step at a time
+    run(&mut s, "edit.undo", json!({}));
+    let v = run(&mut s, "source.settings", json!({}));
+    assert_eq!(
+        (v["firewall"].clone(), v["ignore_privacy_levels"].clone()),
+        (json!(true), json!(false))
+    );
+    run(&mut s, "edit.undo", json!({}));
+    let v = run(&mut s, "source.settings", json!({}));
+    let b_row = v["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["source"].as_str() == Some(origin(&b).trim_end_matches('/')));
+    assert!(b_row.is_none_or(|x| x["privacy"].is_null()), "{v}");
+    run(&mut s, "edit.redo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
+
+    // saved and read back with the project
+    let dir = TempDir::new("engine-privacy-pbip");
+    let path = dir.join("shop.pbip");
+    run(&mut s, "file.save_as", json!({"path": path}));
+    let mut again = Session::new();
+    run(&mut again, "file.open", json!({"path": path}));
+    let v = run(&mut again, "source.settings", json!({}));
+    assert_eq!(v["ignore_privacy_levels"], true, "{v}");
+    let private = v["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|x| x["privacy"] == "private")
+        .count();
+    assert_eq!(private, 1, "{v}");
+    run(
+        &mut again,
+        "source.firewall",
+        json!({"ignore_privacy_levels": false}),
+    );
+    assert!(preview(&mut again, &combining(&a, &b)).is_err());
+}
+
+#[test]
+fn a_private_value_is_not_folded_into_a_public_feed() {
+    let a = fake::start_shop().unwrap();
+    let b = fake::start_shop().unwrap();
+    let m = format!(
+        "let Rows = Json.Document(Web.Contents(\"{}\")), Key = Rows{{1}}[id] + 2, \
+         Feed = OData.Feed(\"{}\"), Products = Feed{{[Name = \"Products\", Signature = \"table\"]}}[Data], \
+         Picked = Table.SelectRows(Products, each [ID] = Key) in Table.SelectColumns(Picked, {{\"Name\"}})",
+        a.url("/data.json"),
+        b.url("/odata/")
+    );
+    let filtered = |srv: &FakeHttp| {
+        srv.seen()
+            .iter()
+            .any(|r| r.decoded().contains("$filter") && r.decoded().contains("ID eq 4"))
+    };
+    let mut s = session();
+    // levels that allow it: the filter is folded into the feed's request
+    set_level(&mut s, &a, Some("organizational"));
+    set_level(&mut s, &b, Some("organizational"));
+    let v = preview(&mut s, &m).unwrap();
+    assert_eq!(v["rows"], json!([["Tofu"]]), "{v}");
+    assert!(filtered(&b), "{:?}", b.seen());
+    // a private source's value never reaches the public feed
+    let b2 = fake::start_shop().unwrap();
+    let m2 = m.replace(&b.url("/odata/"), &b2.url("/odata/"));
+    set_level(&mut s, &a, Some("private"));
+    set_level(&mut s, &b2, Some("public"));
+    let e = preview(&mut s, &m2).unwrap_err();
+    assert!(e.contains("Formula.Firewall"), "{e}");
+    assert!(!filtered(&b2), "{:?}", b2.seen());
+}

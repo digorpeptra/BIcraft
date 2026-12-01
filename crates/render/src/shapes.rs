@@ -93,11 +93,11 @@ pub(crate) fn outline(tile: &str, sh: &Value, w: f32, h: f32) -> Option<tiny_ski
     let sq = Corner::Square;
     match tile {
         "rectangleRounded" => {
-            let r = pct(sh, "rectangleRoundedCurve", 10.0, 1.0) * m / 2.0;
+            let r = pct(sh, "rectangleRoundedCurve", 50.0, 1.0) * m / 2.0;
             corners(w, h, [Corner::Round(r); 4])
         }
         "rectangleRoundedByPixel" => {
-            let r = adjust(sh, "roundEdge").unwrap_or(10.0);
+            let r = adjust(sh, "roundEdge").unwrap_or(27.0);
             corners(w, h, [Corner::Round(r); 4])
         }
         "pill" => corners(w, h, [Corner::Round(m / 2.0); 4]),
@@ -111,7 +111,9 @@ pub(crate) fn outline(tile: &str, sh: &Value, w: f32, h: f32) -> Option<tiny_ski
         "triangleRight" => polygon(&[(0.0, 0.0), (w, h), (0.0, h)]),
         "arrow" => {
             let stem = pct(sh, "arrowStemWidth", 50.0, 1.0) * h;
-            let head = (pct(sh, "arrowheadSize", 40.0, 1.0) * w).min(w);
+            let head = adjust(sh, "arrowheadSize")
+                .map_or(h / 2.0, |a| (a / 100.0).clamp(0.0, 1.0) * w)
+                .min(w);
             let (a, b) = ((h - stem) / 2.0, (h + stem) / 2.0);
             polygon(&[
                 (0.0, a),
@@ -197,18 +199,18 @@ pub(crate) fn outline(tile: &str, sh: &Value, w: f32, h: f32) -> Option<tiny_ski
             ])
         }
         "tabCutCorner" => {
-            let c = pct(sh, "tabCutCornerSnipSizeTopRight", 20.0, 0.5) * m;
+            let c = pct(sh, "tabCutCornerSnipSizeTopRight", 25.0, 0.5) * m;
             corners(w, h, [sq, Corner::Snip(c), sq, sq])
         }
         "tabCutTopCorners" | "tabCutTopCornersByPixel" => {
             let (t, b) = if tile == "tabCutTopCornersByPixel" {
                 (
-                    adjust(sh, "tabCutCornerSnipSizeTop").unwrap_or(10.0),
+                    adjust(sh, "tabCutCornerSnipSizeTop").unwrap_or(25.0),
                     adjust(sh, "tabCutCornerSnipSizeBottom").unwrap_or(0.0),
                 )
             } else {
                 (
-                    pct(sh, "tabCutCornerSnipSizeTop", 20.0, 0.5) * m,
+                    pct(sh, "tabCutCornerSnipSizeTop", 25.0, 0.5) * m,
                     pct(sh, "tabCutCornerSnipSizeBottom", 0.0, 0.5) * m,
                 )
             };
@@ -219,11 +221,11 @@ pub(crate) fn outline(tile: &str, sh: &Value, w: f32, h: f32) -> Option<tiny_ski
             )
         }
         "tabRoundCorner" => {
-            let r = pct(sh, "tabRoundCornerTopRight", 20.0, 0.5) * m;
+            let r = pct(sh, "tabRoundCornerTopRight", 25.0, 0.5) * m;
             corners(w, h, [sq, Corner::Round(r), sq, sq])
         }
         "tabRoundTopCorners" => {
-            let t = pct(sh, "tabRoundCornerTop", 20.0, 0.5) * m;
+            let t = pct(sh, "tabRoundCornerTop", 25.0, 0.5) * m;
             let b = pct(sh, "tabRoundCornerBottom", 0.0, 0.5) * m;
             corners(
                 w,
@@ -446,6 +448,35 @@ mod tests {
         );
         assert_eq!(rgb(&pm, 100, 20), (0, 255, 0));
         assert_eq!(rgb(&pm, 100, 5), white);
+    }
+
+    /// Without adjustments, the corners and the arrow head take the sizes Power BI Desktop
+    /// 2.160.1151.0 drew on 2026-12-01 for 180 × 140 shapes (docs/formats/pbir.md, "Shapes in
+    /// Desktop"): rounded and cut corners of a quarter of the shorter side, about 27 and 25 px for
+    /// the by-pixel tiles, an arrow head of half the height.
+    #[test]
+    fn default_corners_and_arrow_head_follow_desktop() {
+        let white = (255, 255, 255);
+        let red = (255, 0, 0);
+        let one = |tile: &str| {
+            page(
+                json!([{"name": "s", "type": "shape", "x": 0, "y": 0, "width": 180, "height": 140,
+                "shape": {"tile": tile, "fill": "#FF0000", "show_line": false}}]),
+            )
+        };
+        for tile in ["rectangleRounded", "tabRoundTopCorners"] {
+            let pm = one(tile);
+            assert_eq!(rgb(&pm, 9, 9), white, "{tile}: a corner of radius 35");
+            assert_eq!(rgb(&pm, 90, 70), red, "{tile}");
+        }
+        assert_eq!(rgb(&one("rectangleRoundedByPixel"), 6, 6), white);
+        assert_eq!(rgb(&one("tabRoundCorner"), 171, 9), white);
+        assert_eq!(rgb(&one("tabCutCorner"), 160, 8), white, "a cut of 35");
+        assert_eq!(rgb(&one("tabCutTopCorners"), 20, 8), white);
+        assert_eq!(rgb(&one("tabCutTopCornersByPixel"), 12, 8), white);
+        let arrow = one("arrow");
+        assert_eq!(rgb(&arrow, 109, 20), white, "the head starts at 110");
+        assert_eq!(rgb(&arrow, 112, 20), red);
     }
 
     #[test]

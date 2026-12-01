@@ -4,6 +4,9 @@ Status: implemented 2026-10-26 (web stage 1, authentication lot; `docs/web-deplo
 decision 3 and security item 5). Code: `crates/auth` (`bicraft-auth`, L0), wired into the MCP
 HTTP endpoint (`crates/mcp/src/http.rs`) and `bicraft-cli serve` (`apps/bicraft-cli/src/serve_cmd.rs`).
 
+This note is about callers signing in to BIcraft. BIcraft signing in to a data source (OAuth
+2.0 with Microsoft Entra ID, Windows authentication for SQL Server) is [sign-in.md](sign-in.md).
+
 `bicraft-cli serve` authenticates every request once at least one mode is configured, then checks the
 identity against a workspace ACL. Without any mode it keeps listening on loopback only and refuses
 any other `--listen` address. Three modes, any combination:

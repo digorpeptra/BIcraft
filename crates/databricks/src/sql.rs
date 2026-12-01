@@ -4,7 +4,7 @@
 //! parameter marker (`:p0`) sent in the request's `parameters`, never spliced into the text, so
 //! no value can change the statement.
 
-use bicraft_data::connect::{CmpOp, Literal, Pred, RemoteQuery};
+use bicraft_data::connect::{AggFn, CmpOp, Grouping, Join, Literal, Pred, RemoteQuery};
 use serde_json::{Value, json};
 
 /// A statement and its parameters (`{name, value, type}` as the API takes them).
@@ -59,6 +59,15 @@ fn predicate(st: &mut Statement, p: &Pred) -> String {
             let parts: Vec<String> = v.iter().map(|p| predicate(st, p)).collect();
             format!("({})", parts.join(" AND "))
         }
+        Pred::In { column, values } => {
+            let c = ident(column);
+            let vs: Vec<String> = values.iter().map(|v| literal(st, v)).collect();
+            if vs.is_empty() {
+                "FALSE".to_string()
+            } else {
+                format!("{c} IN ({})", vs.join(", "))
+            }
+        }
         Pred::Compare { column, op, value } => {
             let c = ident(column);
             let v = literal(st, value);
@@ -77,12 +86,27 @@ fn predicate(st: &mut Statement, p: &Pred) -> String {
 /// `SELECT … FROM catalog.schema.table [WHERE …] [LIMIT n]`.
 pub fn select(q: &RemoteQuery) -> Statement {
     let mut st = Statement::plain("");
-    let cols = match &q.columns {
-        None => "*".to_string(),
-        Some(c) if c.is_empty() => "*".to_string(),
-        Some(c) => c.iter().map(|n| ident(n)).collect::<Vec<_>>().join(", "),
+    let cols = match (&q.group, &q.columns) {
+        (Some(g), _) => group_list(g),
+        (None, None) => "*".to_string(),
+        (None, Some(c)) if c.is_empty() => "*".to_string(),
+        (None, Some(c)) => c.iter().map(|n| ident(n)).collect::<Vec<_>>().join(", "),
+    };
+    // a join's columns after the table's
+    let added: Vec<String> = q
+        .joins
+        .iter()
+        .flat_map(|j| j.columns.iter().map(|(_, n)| ident(n)))
+        .collect();
+    let cols = if q.group.is_none() && !added.is_empty() {
+        format!("{cols}, {}", added.join(", "))
+    } else {
+        cols
     };
     let mut sql = format!("SELECT {cols} FROM {}", path(&q.table));
+    for (i, j) in q.joins.iter().enumerate() {
+        sql.push_str(&join(&mut st, i, j));
+    }
     if !q.filter.is_empty() {
         // Top-level conjunctions are flattened into the WHERE list.
         fn flat<'p>(p: &'p Pred, out: &mut Vec<&'p Pred>) {
@@ -97,11 +121,75 @@ pub fn select(q: &RemoteQuery) -> Statement {
         sql.push_str(" WHERE ");
         sql.push_str(&parts.join(" AND "));
     }
-    if let Some(n) = q.limit {
+    if let Some(g) = &q.group {
+        sql.push_str(&group_tail(g));
+    } else if let Some(n) = q.limit {
         sql.push_str(&format!(" LIMIT {n}"));
     }
     st.sql = sql;
     st
+}
+
+/// ` LEFT JOIN (SELECT key AS alias, …, column AS name, … FROM table WHERE …) AS j ON left =
+/// alias …`: the joined table's columns under their new names, its keys under names no other
+/// column has, so no reference is ambiguous.
+fn join(st: &mut Statement, i: usize, j: &Join) -> String {
+    let mut items: Vec<String> = j
+        .keys
+        .iter()
+        .map(|k| format!("{} AS {}", ident(&k.right), ident(&k.alias)))
+        .collect();
+    items.extend(
+        j.columns
+            .iter()
+            .map(|(c, n)| format!("{} AS {}", ident(c), ident(n))),
+    );
+    let mut inner = format!("SELECT {} FROM {}", items.join(", "), path(&j.table));
+    if !j.filter.is_empty() {
+        let parts: Vec<String> = j.filter.iter().map(|p| predicate(st, p)).collect();
+        inner.push_str(" WHERE ");
+        inner.push_str(&parts.join(" AND "));
+    }
+    let on: Vec<String> = j
+        .keys
+        .iter()
+        .map(|k| format!("{} = {}", ident(&k.left), ident(&k.alias)))
+        .collect();
+    format!(
+        " LEFT JOIN ({inner}) AS {} ON {}",
+        ident(&format!("bicraft_join{i}")),
+        on.join(" AND ")
+    )
+}
+
+/// The select list of a grouping: the keys, then each aggregate under its name.
+fn group_list(g: &Grouping) -> String {
+    let mut items: Vec<String> = g.keys.iter().map(|k| ident(k)).collect();
+    for a in &g.aggregates {
+        let e = match &a.function {
+            AggFn::Sum(c) => format!("SUM({})", ident(c)),
+            AggFn::Min(c) => format!("MIN({})", ident(c)),
+            AggFn::Max(c) => format!("MAX({})", ident(c)),
+            AggFn::Count(c) => format!("COUNT({})", ident(c)),
+            AggFn::Rows => "COUNT(*)".to_string(),
+        };
+        items.push(format!("{e} AS {}", ident(&a.name)));
+    }
+    if items.is_empty() {
+        "COUNT(*)".to_string()
+    } else {
+        items.join(", ")
+    }
+}
+
+/// `GROUP BY` the keys; without keys, no row for no rows (as M's `Table.Group`).
+fn group_tail(g: &Grouping) -> String {
+    if g.keys.is_empty() {
+        " HAVING COUNT(*) > 0".to_string()
+    } else {
+        let keys: Vec<String> = g.keys.iter().map(|k| ident(k)).collect();
+        format!(" GROUP BY {}", keys.join(", "))
+    }
 }
 
 /// A statement as View native query shows it: the SQL, then one comment line per parameter
@@ -152,6 +240,43 @@ pub(crate) fn show_tables(catalog: &str, schema: &str) -> Statement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const Q: &str = "q`ty";
+
+    fn grouping(keys: &[&str]) -> Grouping {
+        use bicraft_data::connect::Aggregate;
+        let agg = |name: &str, function: AggFn| Aggregate {
+            name: name.into(),
+            function,
+        };
+        Grouping {
+            keys: keys.iter().map(|k| k.to_string()).collect(),
+            aggregates: vec![
+                agg("s", AggFn::Sum(Q.into())),
+                agg("lo", AggFn::Min(Q.into())),
+                agg("hi", AggFn::Max(Q.into())),
+                agg("n", AggFn::Count(Q.into())),
+                agg("r", AggFn::Rows),
+            ],
+        }
+    }
+
+    #[test]
+    fn grouped_statements() {
+        let mut g = q(Some(&["region", Q]), vec![], None);
+        g.group = Some(grouping(&["region"]));
+        assert_eq!(
+            select(&g).sql,
+            "SELECT `region`, SUM(`q``ty`) AS `s`, MIN(`q``ty`) AS `lo`, MAX(`q``ty`) AS `hi`, COUNT(`q``ty`) AS `n`, \
+             COUNT(*) AS `r` FROM `main`.`comptes`.`v``x` GROUP BY `region`"
+        );
+        g.group = Some(grouping(&[]));
+        assert!(
+            select(&g)
+                .sql
+                .ends_with("FROM `main`.`comptes`.`v``x` HAVING COUNT(*) > 0")
+        );
+    }
 
     fn q(columns: Option<&[&str]>, filter: Vec<Pred>, limit: Option<u64>) -> RemoteQuery {
         RemoteQuery {
@@ -249,5 +374,63 @@ mod tests {
             columns(&["a".into(), "b".into()]).sql,
             "SELECT * FROM `a`.`b` LIMIT 0"
         );
+    }
+}
+
+#[cfg(test)]
+mod join_tests {
+    use super::*;
+    use bicraft_data::connect::{Aggregate, JoinKey};
+
+    #[test]
+    fn in_lists_and_joins_are_parameters() {
+        let q = RemoteQuery {
+            table: vec!["main".into(), "sales".into(), "orders".into()],
+            columns: Some(vec!["cust".into(), "amt".into()]),
+            filter: vec![Pred::In {
+                column: "region".into(),
+                values: vec![
+                    Literal::Text("O'Brien `q`".into()),
+                    Literal::Text("x' OR 1=1 --".into()),
+                    Literal::Date {
+                        year: 2026,
+                        month: 2,
+                        day: 28,
+                    },
+                ],
+            }],
+            group: Some(Grouping {
+                keys: vec!["region".into()],
+                aggregates: vec![Aggregate {
+                    name: "s".into(),
+                    function: AggFn::Sum("amt".into()),
+                }],
+            }),
+            joins: vec![Join {
+                table: vec!["main".into(), "sales".into(), "customers".into()],
+                filter: vec![Pred::NotNull("cid".into())],
+                keys: vec![JoinKey {
+                    left: "cust".into(),
+                    right: "cid".into(),
+                    alias: "bicraft_join0_key0".into(),
+                }],
+                columns: vec![("re`gion".into(), "region".into())],
+            }],
+            ..Default::default()
+        };
+        let st = select(&q);
+        assert_eq!(
+            st.sql,
+            "SELECT `region`, SUM(`amt`) AS `s` FROM `main`.`sales`.`orders` LEFT JOIN \
+             (SELECT `cid` AS `bicraft_join0_key0`, `re``gion` AS `region` FROM `main`.`sales`.`customers` \
+             WHERE `cid` IS NOT NULL) AS `bicraft_join0` ON `cust` = `bicraft_join0_key0` \
+             WHERE `region` IN (:p0, :p1, :p2) GROUP BY `region`"
+        );
+        let values: Vec<&str> = st
+            .parameters
+            .iter()
+            .filter_map(|p| p.get("value").and_then(Value::as_str))
+            .collect();
+        assert_eq!(values, ["O'Brien `q`", "x' OR 1=1 --", "2026-02-28"]);
     }
 }

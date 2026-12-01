@@ -166,6 +166,7 @@ pub enum Need {
     Report,
     NoReport,
     Data,
+    Stats,
     Undo,
     Redo,
 }
@@ -350,7 +351,7 @@ fn met(n: Need, snap: &Value) -> bool {
         Need::Model => snap.get("model").is_some_and(Value::is_object),
         Need::Report => snap.get("report").is_some_and(Value::is_object),
         Need::NoReport => !snap.get("report").is_some_and(Value::is_object),
-        Need::Data | Need::Undo | Need::Redo => true,
+        Need::Data | Need::Stats | Need::Undo | Need::Redo => true,
     }
 }
 
@@ -365,6 +366,9 @@ fn reason(n: Need) -> &'static str {
         Need::Report => "needs a report",
         Need::NoReport => "the session already has a report",
         Need::Data => "needs stored data (a PBIX DataModel or a PBIP project's cache.abf)",
+        Need::Stats => {
+            "needs stored data (a PBIX DataModel or a PBIP project's cache.abf) or a .vpax file's statistics"
+        }
         Need::Undo => "nothing to undo",
         Need::Redo => "nothing to redo",
     }
@@ -462,7 +466,10 @@ pub fn fr(id: &str) -> Option<&'static str> {
         "source.load" => "Charger les éléments du navigateur",
         "source.credentials" => "Identifiants de la source de données",
         "source.privacy" => "Niveau de confidentialité de la source",
+        "source.firewall" => "Niveaux de confidentialité de ce fichier",
         "source.settings" => "Paramètres de source de données",
+        "source.sign_in" => "Se connecter à une source de données",
+        "source.sign_out" => "Se déconnecter d'une source de données",
         "table.enter_data" => "Entrer des données",
         "table.entered_data" => "Modifier les données",
         "table.import" => "Importer une table",
@@ -537,6 +544,7 @@ pub fn fr(id: &str) -> Option<&'static str> {
         "function.remove" => "Supprimer la fonction",
         "tmdl.script" => "Scripter en TMDL",
         "tmdl.apply" => "Appliquer le script TMDL",
+        "tmdl.format" => "Mettre en forme le script TMDL",
         "partition.set" => "Modifier la partition",
         "partition.add" => "Nouvelle partition",
         "partition.remove" => "Supprimer la partition",
@@ -579,6 +587,7 @@ pub fn fr(id: &str) -> Option<&'static str> {
         "view.set_language" => "Langue du texte des visuels",
         "view.set_culture" => "Afficher les traductions",
         "view.set_as_of" => "Date de référence",
+        "view.set_direct_query" => "Sources DirectQuery",
         "theme.get" => "Thème actuel",
         "theme.import" => "Rechercher des thèmes",
         "theme.export" => "Enregistrer le thème actuel",
@@ -707,11 +716,17 @@ pub fn fr(id: &str) -> Option<&'static str> {
         "query.new" => "Requête vide",
         "query.rename" => "Renommer la requête (brouillon)",
         "query.apply" => "Fermer et appliquer (Power Query)",
+        "query_group.add" => "Nouveau groupe de requêtes",
+        "query_group.rename" => "Renommer le groupe de requêtes",
+        "query_group.remove" => "Supprimer le groupe de requêtes",
+        "query.set_group" => "Déplacer la requête vers un groupe",
+        "query.set_load" => "Activer le chargement",
         "query.folding" => "Indicateurs de pliage des requêtes (Power Query)",
         "query.native" => "Afficher la requête native",
         "query.diagnose" => "Diagnostics de requête",
         "visual.records" => "Voir les enregistrements",
         "visual.analyze" => "Analyser ce point",
+        "visual.add_analysis" => "Ajouter l'explication en visuel",
         "visual.explain_anomaly" => "Expliquer l'anomalie",
         "measure.get" => "Propriétés de la mesure (lecture)",
         "dax.functions" => "Fonctions DAX",
@@ -824,6 +839,10 @@ const REASONS_FR: &[(&str, &str)] = &[
     (
         "needs stored data (a PBIX DataModel or a PBIP project's cache.abf)",
         "il faut des données stockées (le DataModel d'un PBIX ou le cache.abf d'un projet PBIP)",
+    ),
+    (
+        "needs stored data (a PBIX DataModel or a PBIP project's cache.abf) or a .vpax file's statistics",
+        "il faut des données stockées (le DataModel d'un PBIX ou le cache.abf d'un projet PBIP) ou les statistiques d'un fichier .vpax",
     ),
     ("nothing to undo", "rien à annuler"),
     ("nothing to redo", "rien à rétablir"),

@@ -66,6 +66,14 @@ pub enum Origin {
         lang: String,
     },
     Remote(Server),
+    /// A model never saved, recovered from journal `id` (`recovery.apply {id}`) into a new,
+    /// empty session of its own (the desktop's recovery folder, docs/recovery.md): a tab with no
+    /// file until Save As. `name` is the model's (the tab's label).
+    Recovered {
+        id: String,
+        name: String,
+        lang: String,
+    },
     /// A file of the page's server workspace (the browser's document tabs): a document view of
     /// its own on the server (`POST …/api/session {file}`), with its own session, snapshot,
     /// event stream and commands.
@@ -85,6 +93,7 @@ impl Origin {
                 .unwrap_or_else(|| path.display().to_string()),
             Origin::New { name, .. } => format!("{name}.pbip"),
             Origin::Remote(s) => format!("{} · {}", s.workspace, host_of(&s.url)),
+            Origin::Recovered { name, .. } => name.clone(),
             Origin::Workspace { file, .. } => file.rsplit('/').next().unwrap_or(file).to_string(),
         }
     }

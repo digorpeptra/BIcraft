@@ -140,6 +140,7 @@ const EXPECTED_PATHS: &[(&str, &str, PathKind)] = &[
     ("source.navigate", "data_root", PathKind::Clearable),
     ("source.load", "data_root", PathKind::Clearable),
     ("query.apply", "data_root", PathKind::Clearable),
+    ("query.set_load", "data_root", PathKind::Clearable),
     ("env.apply", "env_file", PathKind::Many),
     ("env.list", "env_file", PathKind::Many),
     ("env.check", "env_file", PathKind::Many),
@@ -155,6 +156,7 @@ const EXPECTED_PATHS: &[(&str, &str, PathKind)] = &[
     ("visual.export_bicraft_visual", "out", PathKind::One),
     ("page.format", "background_image_path", PathKind::Clearable),
     ("page.format", "wallpaper_image_path", PathKind::Clearable),
+    ("view.interact", "report", PathKind::Delegated),
 ];
 
 #[test]
@@ -181,14 +183,22 @@ fn every_path_parameter_is_declared_and_audited() {
 }
 
 #[test]
-fn only_the_desktop_launch_and_sql_credentials_are_denied_and_only_refresh_uses_the_network() {
+fn only_the_desktop_launch_credentials_and_sign_ins_are_denied_and_only_refresh_uses_the_network() {
     let denied: Vec<&str> = COMMANDS
         .iter()
         .filter(|c| matches!(c.server.access, Access::Denied(_)))
         .map(|c| c.id)
         .collect();
-    // SQL Server credentials stay with a desktop session: a server session is shared
-    assert_eq!(denied, ["file.open_in_desktop", "source.credentials"]);
+    // credentials and sign-ins stay with a desktop session: a server session is shared
+    assert_eq!(
+        denied,
+        [
+            "file.open_in_desktop",
+            "source.credentials",
+            "source.sign_in",
+            "source.sign_out"
+        ]
+    );
     let network: Vec<&str> = COMMANDS
         .iter()
         .filter(|c| c.server.access == Access::Network)
@@ -214,7 +224,7 @@ fn denied_commands_are_not_available_in_server_mode_only() {
         s.available_commands(f).iter().map(|c| c.id).collect()
     };
     assert_eq!(ids(&local, None).len(), COMMANDS.len());
-    assert_eq!(ids(&server, None).len(), COMMANDS.len() - 2);
+    assert_eq!(ids(&server, None).len(), COMMANDS.len() - 4);
     assert!(!server.command_available("source.credentials"));
     assert!(!ids(&server, None).contains(&"file.open_in_desktop"));
     assert!(ids(&local, Some("desktop")).contains(&"file.open_in_desktop"));
@@ -741,4 +751,28 @@ fn resolve_bounds_and_shapes() {
     for (_, bad) in bad_paths() {
         assert!(c.resolve(&bad).is_err(), "{bad:?}");
     }
+}
+
+/// G103: a `.pbids` file under the root names its source itself; in server mode that source must
+/// stay under the root too (a relative path from the file's folder is read, an outside one refused).
+#[test]
+fn a_pbids_source_outside_the_root_is_refused() {
+    let (dir, mut s) = workspace("sandbox-pbids");
+    run(&mut s, "model.new", json!({"name": "M"}));
+    std::fs::write(dir.join("d.csv"), "Region,Amount\nNorth,1\n").unwrap();
+    let outside = TempDir::new("sandbox-pbids-outside");
+    std::fs::write(outside.join("o.csv"), "K\nx\n").unwrap();
+    let pbids = |path: &Path| {
+        json!({"version": "0.1", "connections": [
+            {"details": {"protocol": "file", "address": {"path": path.display().to_string()}}}]})
+        .to_string()
+    };
+    std::fs::write(dir.join("in.pbids"), pbids(Path::new("d.csv"))).unwrap();
+    std::fs::write(dir.join("out.pbids"), pbids(&outside.join("o.csv"))).unwrap();
+    let nav = run(&mut s, "source.navigate", json!({"path": "in.pbids"}));
+    assert_eq!(nav["items"].as_array().map(Vec::len), Some(1), "{nav}");
+    let e = s
+        .execute("source.navigate", &json!({"path": "out.pbids"}))
+        .unwrap_err();
+    assert!(e.contains("leaves the workspace root"), "{e}");
 }

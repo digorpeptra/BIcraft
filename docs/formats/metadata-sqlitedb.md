@@ -669,7 +669,8 @@ comparable row of the sample holds; "inf." = inferred from the sample's variatio
 | `Partition` | `Name`, `QueryDefinition`, `Description`, `DataView`, `RetainDataTillForceCalculate` | model |
 | | `Type` | `calculated` 2, `m` 4, `query` 1 (others refused) |
 | | `Mode` | model code; 2 (default) when absent |
-| | `State`, `DataSourceID`, `RangeStart`, `RangeEnd`, `RangeGranularity`, `QueryGroupID`, `ExpressionSourceID`, `DataCoverageDefinitionID` | 1, 0, 0.0, 0.0, −1, 0, 0, 0 (obs.) |
+| | `State`, `DataSourceID`, `RangeStart`, `RangeEnd`, `RangeGranularity`, `ExpressionSourceID`, `DataCoverageDefinitionID` | 1, 0, 0.0, 0.0, −1, 0, 0 (obs.) |
+| | `QueryGroupID` | the `QueryGroup` row whose `Folder` is the partition's `queryGroup` (a model built from scratch lists every group a partition names), else 0 (obs. 0 without a group) |
 | | `SystemFlags` | as the table |
 | | `ModifiedTime`, `RefreshedTime` | now (processed) |
 | `PartitionStorage` | `Name`, `StorageFolderID`, `SegmentMapStorageID` | pattern above |
@@ -861,6 +862,9 @@ Power BI Desktop 2.158 (the engine of that release), engine-observed in the comm
 - Marking a date table: `Table.DataCategory` `Time` and `Column.IsKey` 1 on the date column
   are metadata. The table's row-number column then has `IsKey` 0, as on tables the engine
   loads with a key column.
+- A table's key column and row label (`table.set {key_column, row_label}`): `Column.IsKey` as
+  above and `Column.IsDefaultLabel` are metadata on the columns' rows (2026-12-01; not loaded in
+  the engine yet).
 
 ### Model and column properties (M9.1)
 

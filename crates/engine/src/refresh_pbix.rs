@@ -31,7 +31,6 @@ use bicraft_data::connect::Connectors;
 use bicraft_dax::deps::{ObjectRef, dependencies};
 use bicraft_model::{SemanticModel, Table};
 use bicraft_pbix::structural::DataModelEditor;
-use bicraft_vertipaq::CellValue;
 use serde_json::{Value, json};
 
 use crate::pbix_struct::{Cols, Load};
@@ -46,7 +45,7 @@ pub(crate) struct Request {
     pub root: Option<PathBuf>,
     pub connectors: Connectors,
     pub connector_names: Vec<String>,
-    pub dbx: Option<std::sync::Arc<bicraft_databricks::DatabricksConnector>>,
+    pub logs: crate::refresh::StatementLogs,
     pub clock: i64,
     /// `utc_offset_minutes`: local time minus UTC (`None`: the process's local clock).
     pub offset_minutes: Option<i32>,
@@ -230,19 +229,13 @@ fn plan(model: &SemanticModel, wanted: Option<&[String]>) -> Plan {
     out
 }
 
-/// Bytes the rows of a loaded table take in memory, about (values, text, the encoder's data
-/// ids).
+/// Bytes the rows of a loaded table take in memory, about: its coded columns (codes, distinct
+/// values and their text) and the encoder's data ids (4 bytes a cell).
 fn table_bytes(rows: usize, cols: &Cols) -> usize {
-    let cell = std::mem::size_of::<CellValue>().saturating_add(8);
-    let mut total = rows.saturating_mul(cols.len()).saturating_mul(cell);
-    for (_, values) in cols {
-        for v in values {
-            if let CellValue::Text(s) = v {
-                total = total.saturating_add(s.capacity());
-            }
-        }
-    }
-    total
+    cols.iter().map(|(_, values)| values.heap_bytes()).fold(
+        rows.saturating_mul(cols.len()).saturating_mul(4),
+        usize::saturating_add,
+    )
 }
 
 /// The refresh time as Windows FILETIME ticks.
@@ -454,16 +447,7 @@ pub(crate) fn refresh(s: &mut Session, req: Request) -> Result<Value, String> {
     let read_back = read_back.into_inner();
 
     // 4. The session reads the new file.
-    let statements: Vec<Value> = req
-        .dbx
-        .as_ref()
-        .map(|c| {
-            c.take_log()
-                .into_iter()
-                .map(|e| json!({"host": e.host, "sql": e.sql, "rows": e.rows, "ms": e.millis}))
-                .collect()
-        })
-        .unwrap_or_default();
+    let statements: Vec<Value> = req.logs.take();
     s.source = Some(Source::Package {
         path: path.clone(),
         package: out_pkg,

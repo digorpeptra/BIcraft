@@ -210,6 +210,35 @@ impl Hit {
             _ => None,
         }
     }
+
+    /// The hit as the live viewer's page reads it (`drawing.hits`, docs/view-snapshot.md
+    /// "BIcraft visuals"): its shape (`rect`, `circle` or `poly`; a sector as its bounds), the
+    /// `view.interact` action of a click and whether Ctrl adds, the tooltip rows. `None` for a
+    /// hit with neither an action to send nor a tooltip.
+    pub fn to_json(&self) -> Option<Value> {
+        let (action, ctrl) = match &self.action {
+            HitAction::Send { action, ctrl } => (action.clone(), *ctrl),
+            HitAction::None if !self.tip.is_empty() => (Value::Null, false),
+            _ => return None,
+        };
+        let shape = match &self.shape {
+            HitShape::Rect { x, y, w, h } => json!({"rect": [x, y, w, h]}),
+            HitShape::Circle { cx, cy, r } => json!({"circle": [cx, cy, r]}),
+            HitShape::Polygon { rings } => {
+                json!({"poly": rings.first().map(|r| r.iter().map(|(x, y)| json!([x, y])).collect::<Vec<_>>()).unwrap_or_default()})
+            }
+            s @ HitShape::Sector { .. } => {
+                let (x, y, w, h) = s.bounds();
+                json!({"rect": [x, y, w, h]})
+            }
+        };
+        Some(json!({
+            "shape": shape,
+            "action": action,
+            "ctrl": ctrl,
+            "tip": self.tip.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(),
+        }))
+    }
 }
 
 /// The topmost hit under a point (hits are recorded back to front).
@@ -233,8 +262,10 @@ pub struct Scope {
     pub visual: String,
     /// Selected points of this visual (`interaction.selected.points`).
     pub selected: Vec<Point>,
-    /// No point hits in this visual (small-multiple panels).
-    pub off: bool,
+    /// The small-multiple panel being drawn: the visual's split data column and the panel's
+    /// value. A panel's data columns skip the split one: its points are widened back to the
+    /// visual's columns, the panel's value added ([`widen_in`]).
+    pub panel: Option<(usize, Value)>,
 }
 
 /// The renderer's interaction context (part of `Ctx`).
@@ -258,7 +289,7 @@ impl Ix {
         let mut s = self.scope.borrow_mut();
         s.page = page.to_string();
         s.visual = sk(v, "name").to_string();
-        s.off = false;
+        s.panel = None;
         s.selected = arr(get(get(get(v, "interaction"), "selected"), "points"))
             .iter()
             .take(1000)
@@ -276,8 +307,9 @@ impl Ix {
         self.scope.borrow().on
     }
 
-    pub fn set_off(&self, off: bool) {
-        self.scope.borrow_mut().off = off;
+    /// Enters (`Some((split column, value))`) or leaves a small-multiple panel.
+    pub fn set_panel(&self, panel: Option<(usize, Value)>) {
+        self.scope.borrow_mut().panel = panel;
     }
 
     pub fn page_visual(&self) -> (String, String) {
@@ -290,9 +322,10 @@ impl Ix {
     /// share is equal.
     pub fn selected(&self, point: &Point) -> Option<bool> {
         let s = self.scope.borrow();
-        if s.off || s.selected.is_empty() {
+        if s.selected.is_empty() {
             return None;
         }
+        let point = widen_in(s.panel.as_ref(), point);
         Some(s.selected.iter().any(|sp| {
             sp.iter()
                 .all(|(c, v)| match point.iter().find(|(pc, _)| pc == c) {
@@ -313,14 +346,28 @@ impl Ix {
 
     /// The `select` action of a point (`None`: hits off, or no grouping value).
     pub fn select(&self, point: &Point) -> HitAction {
+        self.select_value(point, None)
+    }
+
+    /// The `select` action of a point of the value in data column `measure` (a chart series'
+    /// mark): the action also names that column, which See records follows (`view.interact`
+    /// ignores it).
+    pub fn select_value(&self, point: &Point, measure: Option<usize>) -> HitAction {
         let s = self.scope.borrow();
-        if !s.on || s.off || point.is_empty() {
+        if !s.on || point.is_empty() {
             return HitAction::None;
         }
-        HitAction::Send {
-            action: json!({"action": "select", "page": s.page, "visual": s.visual, "point": point_json(point)}),
-            ctrl: true,
+        let wide = widen_in(s.panel.as_ref(), point);
+        let mut action =
+            json!({"action": "select", "page": s.page, "visual": s.visual, "point": point_json(&wide)});
+        if let (Some(m), Some(o)) = (measure, action.as_object_mut()) {
+            let m = match &s.panel {
+                Some((ci, _)) if m >= *ci => m.saturating_add(1),
+                _ => m,
+            };
+            o.insert("measure".into(), json!(m));
         }
+        HitAction::Send { action, ctrl: true }
     }
 
     /// A slicer action (`slicer_toggle` with `value`, `slicer_select_all`, …).
@@ -390,6 +437,20 @@ impl Ix {
             item: None,
         })
     }
+}
+
+/// A point of the data being drawn as a point of the visual: in a small-multiple panel, its
+/// columns past the split one moved up by one and the panel's value added.
+fn widen_in(panel: Option<&(usize, Value)>, point: &Point) -> Point {
+    let Some((ci, value)) = panel else {
+        return point.clone();
+    };
+    let mut out: Point = point
+        .iter()
+        .map(|(c, v)| (if c >= ci { c.saturating_add(1) } else { *c }, v.clone()))
+        .collect();
+    out.push((*ci, value.clone()));
+    out
 }
 
 /// Values compare as the viewer's `ixSame`: text without case, others exactly.
@@ -490,7 +551,12 @@ pub(crate) fn bar_mark(
     }
     if ctx.ix.on() {
         let tip = cd_tip(cd, i, j.unwrap_or(0), ctx);
-        cv.hit(ctx.ix.hit(HitShape::Rect { x, y, w, h }, ctx.ix.select(&pt), tip));
+        let measure = j.and_then(|j| cd.series.get(j)).and_then(|se| se.src);
+        cv.hit(ctx.ix.hit(
+            HitShape::Rect { x, y, w, h },
+            ctx.ix.select_value(&pt, measure),
+            tip,
+        ));
     }
 }
 
@@ -596,5 +662,33 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    /// Moved from the engine's viewer drawings with `Hit::to_json` (the viewer's high-contrast
+    /// pages use it too).
+    #[test]
+    fn hits_become_json_shapes() {
+        let h = Hit {
+            visual: "v".into(),
+            shape: HitShape::Polygon {
+                rings: vec![vec![(0.0, 0.0), (4.0, 0.0), (4.0, 3.0)]],
+            },
+            action: HitAction::Send {
+                action: json!({"action": "select", "point": [{"c": 0, "v": "a"}]}),
+                ctrl: true,
+            },
+            tip: vec![("K".into(), "a".into())],
+            item: None,
+        };
+        let j = h.to_json().unwrap();
+        assert_eq!(j["shape"]["poly"], json!([[0.0, 0.0], [4.0, 0.0], [4.0, 3.0]]));
+        assert_eq!(j["ctrl"], true);
+        assert_eq!(j["tip"], json!([["K", "a"]]));
+        let none = Hit {
+            action: HitAction::None,
+            tip: Vec::new(),
+            ..h
+        };
+        assert!(none.to_json().is_none());
     }
 }

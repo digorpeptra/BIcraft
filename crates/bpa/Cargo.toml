@@ -1,9 +1,15 @@
 [package]
 name = "bicraft-bpa"
-description = "L4: best-practice analysis of a semantic model (BPA rule files: JSON rules with Dynamic LINQ expressions)"
+description = "Best-practice analysis of Power BI semantic models with BPA rule files (JSON rules, Dynamic LINQ expressions); part of BIcraft"
 version.workspace = true
 edition.workspace = true
 license = "(MIT OR Apache-2.0) AND MIT"
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
+keywords = ["power-bi", "tabular", "lint", "best-practices"]
+categories = ["development-tools"]
 
 [dependencies]
 bicraft-dax.workspace = true

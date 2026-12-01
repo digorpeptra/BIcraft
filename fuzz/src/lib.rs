@@ -509,7 +509,8 @@ pub fn tds_tokens(data: &[u8]) {
 /// The OData readers over one input: `$metadata` (CSDL), the URL checks, the value readers, an
 /// entity-set page against a column of every type.
 pub fn odata_payloads(data: &[u8]) {
-    use bicraft_webdata::{csdl, http, odata};
+    use bicraft_data::html;
+    use bicraft_webdata::{csdl, http, legacy, odata};
     let columns: Vec<csdl::Property> = [
         ("s", "Edm.String"),
         ("b", "Edm.Boolean"),
@@ -535,8 +536,23 @@ pub fn odata_payloads(data: &[u8]) {
         })
     })
     .collect();
+    let _ = legacy::from_atom(data, "http://h/s/X");
     if let Ok(text) = std::str::from_utf8(data) {
         let _ = csdl::parse(text);
+        let limits = html::Limits {
+            max_nodes: 100_000,
+            max_cells: 1_000_000,
+            ..html::Limits::default()
+        };
+        if let Ok(doc) = html::parse(text, &limits) {
+            let mut budget = 2_000_000u64;
+            for t in doc.table_nodes() {
+                let _ = doc.table(t, &limits, &mut budget);
+            }
+            if let Ok(s) = html::Selector::parse(text.get(..text.len().min(200)).unwrap_or("td")) {
+                let _ = doc.select(0, &s, &mut budget);
+            }
+        }
         if http::check_url(text).is_ok() {
             let _ = http::join_path(text, text);
             let _ = http::with_query(text, &[(text.to_string(), text.to_string())]);

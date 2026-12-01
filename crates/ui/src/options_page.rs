@@ -1,7 +1,15 @@
-//! File › Options and settings (the File view's Options page): the current file's Report settings,
-//! as in Desktop's Options › Current file › Report settings. Each control runs
-//! `report.settings` with the one value it changes; the page reads the values back from the
-//! snapshot's `report.settings` (docs/view-snapshot.md), so it always shows the file's state.
+//! File › Options and settings (the File view's Options page): the current file's Regional
+//! settings (the model culture, `model.set {culture}`), Data load (type detection for Get data,
+//! a window preference; the file's auto date/time, `model.set_annotation`), Privacy (the Data
+//! source settings dialog; levels are recorded, not applied), Semantic model (discourage
+//! implicit measures, `model.set`), its Report settings, as in Desktop's Options › Current file ›
+//! Report settings, its Query reduction, then Save automatically and auto-recovery, and the
+//! global pages. Each control runs its command with the one value it changes; the page reads the
+//! values back from the snapshot (`model.culture`, `model.auto_date_time`,
+//! `model.discourage_implicit_measures`, `report.settings`, docs/view-snapshot.md), so it always
+//! shows the file's state. Options BIcraft does not apply are listed as such with the reason,
+//! never as controls. Save automatically is a window preference
+//! ([`crate::recovery::info_section`]).
 
 use egui::{RichText, Ui};
 use serde_json::{Value, json};
@@ -10,8 +18,10 @@ use crate::app::{App, Then};
 use crate::i18n::Lang;
 use crate::theme::{self, Tokens};
 
-/// The command every control of the page runs.
+/// The command every Report settings control runs.
 pub const COMMAND: &str = "report.settings";
+/// The command of the model culture (Regional settings).
+pub const MODEL_SET: &str = "model.set";
 
 /// The id of the page's output ([`Then::Output`]).
 const OUTPUT: &str = "options";
@@ -33,7 +43,52 @@ const FILTERS: [Flag; 1] = [Flag {
     inverted: true,
 }];
 
-const VISUALS: [Flag; 3] = [
+const VISUALS: [Flag; 9] = [
+    Flag {
+        param: "hide_visual_header",
+        label: (
+            "Hide the visual header from report readers",
+            "Masquer l'en-tête des visuels aux lecteurs du rapport",
+        ),
+        inverted: false,
+    },
+    Flag {
+        param: "modern_visual_header",
+        label: (
+            "Use the modern visual header and its formatting options",
+            "Utiliser l'en-tête de visuel moderne et ses options de mise en forme",
+        ),
+        inverted: false,
+    },
+    Flag {
+        param: "enhanced_tooltips",
+        label: ("Use the enhanced tooltips", "Utiliser les info-bulles enrichies"),
+        inverted: false,
+    },
+    Flag {
+        param: "scaled_tooltips",
+        label: (
+            "Scale tooltips with the canvas zoom",
+            "Adapter les info-bulles au zoom du canevas",
+        ),
+        inverted: false,
+    },
+    Flag {
+        param: "default_aggregate_names",
+        label: (
+            "Show the default summarization in field names",
+            "Afficher l'agrégation par défaut dans le nom des champs",
+        ),
+        inverted: false,
+    },
+    Flag {
+        param: "display_units_none",
+        label: (
+            "Show values without display units by default",
+            "Afficher les valeurs sans unité d'affichage par défaut",
+        ),
+        inverted: false,
+    },
     Flag {
         param: "personalize_visuals",
         label: ("Personalize visuals", "Personnaliser les visuels"),
@@ -54,7 +109,7 @@ const VISUALS: [Flag; 3] = [
     },
 ];
 
-const FILTERING: [Flag; 2] = [
+const FILTERING: [Flag; 3] = [
     Flag {
         param: "allow_change_filter_types",
         label: (
@@ -68,6 +123,51 @@ const FILTERING: [Flag; 2] = [
         label: (
             "Show the Filters pane to report readers",
             "Afficher le volet Filtres aux lecteurs du rapport",
+        ),
+        inverted: false,
+    },
+    Flag {
+        param: "filter_pane_search",
+        label: (
+            "Show a search box in the Filters pane",
+            "Afficher une zone de recherche dans le volet Filtres",
+        ),
+        inverted: false,
+    },
+];
+
+/// Report-level options BIcraft's viewer has nothing to do with: saved for the Power BI
+/// service and Desktop.
+const OTHER: [Flag; 4] = [
+    Flag {
+        param: "comments",
+        label: (
+            "Allow comments on this report in the Power BI service",
+            "Autoriser les commentaires sur ce rapport dans le service Power BI",
+        ),
+        inverted: false,
+    },
+    Flag {
+        param: "automated_insights",
+        label: (
+            "Allow insights to be computed in the background after a refresh",
+            "Autoriser le calcul d'analyses en arrière-plan après une actualisation",
+        ),
+        inverted: false,
+    },
+    Flag {
+        param: "developer_mode",
+        label: (
+            "Developer mode, to test custom visuals being written",
+            "Mode développeur, pour tester les visuels personnalisés en cours d'écriture",
+        ),
+        inverted: false,
+    },
+    Flag {
+        param: "field_parameter_skip_levels",
+        label: (
+            "Field parameters: don't keep the level and expanded state of hierarchies",
+            "Paramètres de champ : ne pas conserver le niveau et l'état développé des hiérarchies",
         ),
         inverted: false,
     },
@@ -111,14 +211,389 @@ fn flags(ui: &mut Ui, l: Lang, st: &Value, flags: &[Flag], enabled: bool) -> Opt
     out
 }
 
-/// The Options page.
-pub fn show(app: &mut App, ui: &mut Ui) {
+/// Current file › Regional settings: the model's culture (`model.set {culture}`), which formats
+/// and parses its values; the list holds the cultures BIcraft formats with.
+fn regional(app: &mut App, ui: &mut Ui) {
     let l = app.lang;
     let t = Tokens::of(app.prefs.theme);
+    let Some(culture) = app
+        .loaded
+        .as_ref()
+        .and_then(|x| x.snap.pointer("/model/culture"))
+        .map(|c| c.as_str().unwrap_or_default().to_string())
+    else {
+        return;
+    };
+    ui.label(
+        RichText::new(l.t("Regional settings", "Paramètres régionaux"))
+            .font(theme::bold(16.0))
+            .color(t.text),
+    );
+    dim(
+        ui,
+        l.t(
+            "The model's culture: how its numbers and dates are written and read, and the language of its own names.",
+            "La culture du modèle : comment ses nombres et ses dates s'écrivent et se lisent, et la langue de ses propres noms.",
+        ),
+    );
+    let can = crate::ribbon::state(app, MODEL_SET);
+    let shown = if culture.is_empty() {
+        l.t("(not set)", "(non définie)").to_string()
+    } else {
+        culture.clone()
+    };
+    let mut picked: Option<&'static str> = None;
+    ui.add_space(4.0);
+    ui.add_enabled_ui(can.is_ok(), |ui| {
+        ui.horizontal(|ui| {
+            let label = ui.label(RichText::new(l.t("Model culture", "Culture du modèle")).color(t.text));
+            egui::ComboBox::from_id_salt("bicraft-options-culture")
+                .selected_text(shown)
+                .height(320.0)
+                .show_ui(ui, |ui| {
+                    for loc in bicraft_locale::Locale::all() {
+                        let on = loc.name.eq_ignore_ascii_case(&culture);
+                        if ui.selectable_label(on, loc.name).clicked() && !on {
+                            picked = Some(loc.name);
+                        }
+                    }
+                })
+                .response
+                .labelled_by(label.id);
+        });
+    });
+    if let Err(why) = &can {
+        dim(ui, &format!("{} {why}", l.t("Unavailable:", "Indisponible :")));
+    }
+    if let Some(c) = picked {
+        app.run(
+            crate::actions::Call {
+                id: MODEL_SET,
+                params: json!({ "culture": c }),
+            },
+            Then::Output(OUTPUT),
+        );
+    }
+    ui.add_space(18.0);
+}
+
+/// The Options page: the current file's Regional settings, Report settings and Query reduction,
+/// then saving automatically and auto-recovery (as File › Info shows them).
+pub fn show(app: &mut App, ui: &mut Ui) {
     let Some(_) = app.loaded.as_ref() else {
         ui.spinner();
         return;
     };
+    regional(app, ui);
+    crate::privacy_options::section(app, ui);
+    report_part(app, ui);
+    crate::recovery::info_section(app, ui);
+    data_load(app, ui);
+    privacy(app, ui);
+    semantic_model(app, ui);
+    global(app, ui);
+}
+
+/// A page title of the Options page.
+fn page_title(ui: &mut Ui, text: &str) {
+    let t = Tokens::get(ui.ctx());
+    ui.add_space(18.0);
+    ui.label(RichText::new(text).font(theme::bold(16.0)).color(t.text));
+}
+
+/// A text in English and French.
+type EnFr = (&'static str, &'static str);
+
+/// Options BIcraft does not apply, each with its reason: shown as such, never as a setting.
+fn not_applied(ui: &mut Ui, l: Lang, items: &[(EnFr, EnFr)]) {
+    let t = Tokens::get(ui.ctx());
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new(l.t("Not applied by BIcraft:", "Non appliqué par BIcraft :"))
+            .font(theme::font(12.5))
+            .color(t.text),
+    );
+    for (name, why) in items {
+        ui.label(
+            RichText::new(format!("• {} — {}", l.t(name.0, name.1), l.t(why.0, why.1)))
+                .font(theme::font(12.5))
+                .color(t.text_dim),
+        );
+    }
+}
+
+/// The command auto date/time runs.
+pub const ANNOTATION: &str = "model.set_annotation";
+/// The model annotation of auto date/time (`"1"` on, `"0"` off).
+const AUTO_DATE: &str = "__PBI_TimeIntelligenceEnabled";
+
+/// Data load: type detection for Get data (a window preference, `source.navigate
+/// {detect_types}`), the file's auto date/time (`model.set_annotation`), and the load options
+/// BIcraft does not apply.
+fn data_load(app: &mut App, ui: &mut Ui) {
+    let l = app.lang;
+    page_title(ui, l.t("Data load", "Chargement des données"));
+    let mut detect = !app.prefs.no_type_detection;
+    let r = ui.checkbox(
+        &mut detect,
+        l.t(
+            "Detect column types and headers when reading files and web data",
+            "Détecter les types et les en-têtes de colonnes à la lecture des fichiers et des données web",
+        ),
+    );
+    if r.changed() {
+        app.prefs.no_type_detection = !detect;
+        app.save_prefs();
+    }
+    dim(
+        ui,
+        l.t(
+            "Kept for this window: Get data reads the next sources with it.",
+            "Conservé pour cette fenêtre : Obtenir des données lit les prochaines sources ainsi.",
+        ),
+    );
+    let auto = app
+        .loaded
+        .as_ref()
+        .and_then(|x| x.snap.pointer("/model/auto_date_time"))
+        .cloned();
+    if let Some(auto) = auto {
+        let can = crate::ribbon::state(app, ANNOTATION);
+        // an absent annotation: Power BI Desktop applies its own option (on for a new file)
+        let mut on = auto.as_bool().unwrap_or(false);
+        let r = ui.add_enabled(
+            can.is_ok(),
+            egui::Checkbox::new(
+                &mut on,
+                l.t(
+                    "Auto date/time for this file",
+                    "Date/heure automatique pour ce fichier",
+                ),
+            ),
+        );
+        if r.changed() {
+            app.run(
+                crate::actions::Call {
+                    id: ANNOTATION,
+                    params: json!({"name": AUTO_DATE, "value": if on { "1" } else { "0" }}),
+                },
+                Then::Output(OUTPUT),
+            );
+        }
+        dim(
+            ui,
+            l.t(
+                "Saved with the model for Power BI Desktop; BIcraft itself does not create the hidden date tables.",
+                "Enregistré avec le modèle pour Power BI Desktop ; BIcraft ne crée pas lui-même les tables de dates masquées.",
+            ),
+        );
+        if let Err(why) = &can {
+            dim(ui, &format!("{} {why}", l.t("Unavailable:", "Indisponible :")));
+        }
+    }
+    not_applied(
+        ui,
+        l,
+        &[
+            (
+                (
+                    "Import relationships from data sources on first load",
+                    "Importer les relations des sources de données au premier chargement",
+                ),
+                (
+                    "BIcraft reads no relationship from a source.",
+                    "BIcraft ne lit aucune relation dans une source.",
+                ),
+            ),
+            (
+                (
+                    "Update or delete relationships when refreshing data",
+                    "Mettre à jour ou supprimer les relations à l'actualisation",
+                ),
+                (
+                    "a refresh leaves the relationships as they are.",
+                    "une actualisation laisse les relations telles quelles.",
+                ),
+            ),
+            (
+                (
+                    "Autodetect new relationships after data is loaded",
+                    "Détecter les nouvelles relations après le chargement",
+                ),
+                (
+                    "run Autodetect relationships (Modeling) when you want it.",
+                    "lancez Détecter les relations (Modélisation) quand vous le souhaitez.",
+                ),
+            ),
+            (
+                ("Parallel loading of tables", "Chargement parallèle des tables"),
+                (
+                    "BIcraft chooses how tables load.",
+                    "BIcraft choisit comment les tables se chargent.",
+                ),
+            ),
+        ],
+    );
+}
+
+/// Privacy: BIcraft records each source's privacy level but runs no formula firewall.
+fn privacy(app: &mut App, ui: &mut Ui) {
+    let l = app.lang;
+    page_title(ui, l.t("Privacy", "Confidentialité"));
+    dim(
+        ui,
+        l.t(
+            "BIcraft records each data source's privacy level, but does not apply privacy levels when it combines sources: the levels do not change how queries run.",
+            "BIcraft enregistre le niveau de confidentialité de chaque source de données, mais n'applique pas ces niveaux quand il combine des sources : ils ne changent pas l'exécution des requêtes.",
+        ),
+    );
+    let can = crate::ribbon::state(app, crate::source_settings::LIST);
+    ui.add_space(4.0);
+    if ui
+        .add_enabled(
+            can.is_ok(),
+            egui::Button::new(l.t("Data source settings", "Paramètres de source de données")),
+        )
+        .clicked()
+    {
+        // the dialog shows over the document: the File view closes
+        app.close_backstage_now = true;
+        crate::source_settings::open(app);
+    }
+}
+
+/// Semantic model: discourage implicit measures (`model.set`).
+fn semantic_model(app: &mut App, ui: &mut Ui) {
+    let l = app.lang;
+    let Some(discourage) = app
+        .loaded
+        .as_ref()
+        .and_then(|x| x.snap.pointer("/model/discourage_implicit_measures"))
+        .and_then(Value::as_bool)
+    else {
+        return;
+    };
+    page_title(ui, l.t("Semantic model", "Modèle sémantique"));
+    let can = crate::ribbon::state(app, MODEL_SET);
+    let mut on = discourage;
+    let r = ui.add_enabled(
+        can.is_ok(),
+        egui::Checkbox::new(
+            &mut on,
+            l.t(
+                "Discourage implicit measures",
+                "Déconseiller les mesures implicites",
+            ),
+        ),
+    );
+    if r.changed() {
+        app.run(
+            crate::actions::Call {
+                id: MODEL_SET,
+                params: json!({ "discourage_implicit_measures": on }),
+            },
+            Then::Output(OUTPUT),
+        );
+    }
+    dim(
+        ui,
+        l.t(
+            "Saved with the model: Power BI Desktop then adds a column to a visual's values only through a measure; BIcraft's Build pane does not enforce it yet.",
+            "Enregistré avec le modèle : Power BI Desktop n'ajoute alors une colonne aux valeurs d'un visuel que par une mesure ; le volet Générer de BIcraft ne l'impose pas encore.",
+        ),
+    );
+    if let Err(why) = &can {
+        dim(ui, &format!("{} {why}", l.t("Unavailable:", "Indisponible :")));
+    }
+}
+
+/// The global pages of Desktop's Options: none maps to anything BIcraft has, so each is listed
+/// with the reason.
+fn global(app: &mut App, ui: &mut Ui) {
+    let l = app.lang;
+    page_title(ui, l.t("Global options", "Options globales"));
+    dim(
+        ui,
+        l.t(
+            "Power BI Desktop's options for all files. BIcraft keeps its window preferences (theme, panes, saving) itself.",
+            "Les options de Power BI Desktop pour tous les fichiers. BIcraft garde lui-même ses préférences de fenêtre (thème, volets, enregistrement).",
+        ),
+    );
+    not_applied(
+        ui,
+        l,
+        &[
+            (
+                ("Power Query editor", "Éditeur Power Query"),
+                (
+                    "BIcraft's query editor has its own layout, with no setting here.",
+                    "l'éditeur de requêtes de BIcraft a sa propre disposition, sans réglage ici.",
+                ),
+            ),
+            (
+                ("DirectQuery", "DirectQuery"),
+                (
+                    "each table's storage mode is set on the table (Properties).",
+                    "le mode de stockage se règle sur chaque table (Propriétés).",
+                ),
+            ),
+            (
+                ("R and Python scripting", "Scripts R et Python"),
+                (
+                    "BIcraft never runs R or Python scripts.",
+                    "BIcraft n'exécute jamais de script R ou Python.",
+                ),
+            ),
+            (
+                ("Security", "Sécurité"),
+                (
+                    "these options concern Power BI Desktop's own components; BIcraft has no setting for them.",
+                    "ces options concernent les composants de Power BI Desktop ; BIcraft n'a pas de réglage pour elles.",
+                ),
+            ),
+            (
+                ("Updates", "Mises à jour"),
+                (
+                    "BIcraft does not update itself.",
+                    "BIcraft ne se met pas à jour lui-même.",
+                ),
+            ),
+            (
+                ("Usage data", "Données d'utilisation"),
+                (
+                    "BIcraft sends no usage data.",
+                    "BIcraft n'envoie aucune donnée d'utilisation.",
+                ),
+            ),
+            (
+                ("Diagnostics", "Diagnostics"),
+                (
+                    "BIcraft's Performance analyzer (Optimize) times the visuals instead.",
+                    "l'Analyseur de performances de BIcraft (Optimiser) mesure plutôt les visuels.",
+                ),
+            ),
+            (
+                ("Preview features", "Fonctionnalités en préversion"),
+                (
+                    "BIcraft has no features to switch on.",
+                    "BIcraft n'a pas de fonctionnalité à activer.",
+                ),
+            ),
+            (
+                ("DAX query view", "Vue de requête DAX"),
+                (
+                    "its Format button lays queries out in BIcraft's own style.",
+                    "son bouton Mettre en forme met les requêtes en page dans le style de BIcraft.",
+                ),
+            ),
+        ],
+    );
+}
+
+/// Report settings and Query reduction, when the file has a report.
+fn report_part(app: &mut App, ui: &mut Ui) {
+    let l = app.lang;
+    let t = Tokens::of(app.prefs.theme);
     if app
         .loaded
         .as_ref()
@@ -168,6 +643,16 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     run = run.or(flags(ui, l, &st, &VISUALS, on));
     section(ui, l.t("Filtering experience", "Expérience de filtrage"));
     run = run.or(flags(ui, l, &st, &FILTERING, on));
+    section(ui, l.t("Other report options", "Autres options du rapport"));
+    run = run.or(flags(ui, l, &st, &OTHER, on));
+    ui.add_space(4.0);
+    dim(
+        ui,
+        l.t(
+            "BIcraft's viewer applies the interactions, the visual header, the Filters pane's visibility, search and filter types, and what readers may export; the other settings are saved with the report for the Power BI service and Desktop.",
+            "La visionneuse de BIcraft applique les interactions, l'en-tête des visuels, la visibilité, la recherche et les types de filtre du volet Filtres, et ce que les lecteurs peuvent exporter ; les autres paramètres sont enregistrés avec le rapport pour le service Power BI et Desktop.",
+        ),
+    );
     if let Err(why) = &can {
         ui.add_space(6.0);
         dim(ui, &format!("{} {why}", l.t("Unavailable:", "Indisponible :")));

@@ -834,6 +834,45 @@ item against `ROADMAP.md` before you start on it.
   text, as every command there.
 - **Effort.** —
 
+### G36. Browser document tabs as parallel views — done
+
+- **Status.** On 2026-11-05 (branch `feat/webui-parallel-views`): the browser's document tabs no
+  longer take turns in the workspace's one session. Each workspace file's tab is a **document
+  view** on the server (`POST …/view/api/session {"file"}`, [mcp.md](../mcp.md), "Document views"):
+  a private session of its own on that file, with its own snapshot, event stream, interactions
+  and MCP endpoint (`/w/<id>/mcp/view/<view>`), so tabs are edited side by side as on the
+  desktop. Saves follow the editor rules (`expected_revision` per view) plus a per-file check
+  (`file_conflict`: a save over a revision the session never read writes nothing), the
+  workspace's own session included. Caps per user (8) and per workspace (32), the memory check,
+  idle expiry (30 min, four times as long with unsaved edits) and readers' read-only views; a
+  refusal closes the tab with the server's message in the tab strip. Existing MCP clients of
+  `/w/<id>/mcp` are unchanged.
+- **Deployment.** On 2026-11-05 (branch `chore/deploy-followups`): the `bicraft` chart's
+  `viewer.documentViews.perUser` / `.perWorkspace` / `.idleSeconds` and the controller's
+  `workspaces.pod.maxViewsPerUser` / `maxViews` / `viewIdleSeconds` set the three flags (0 keeps
+  the server's defaults); `/metrics` has `bicraft_document_views_open{mode}`,
+  `bicraft_document_views_max` and, with the workspace label,
+  `bicraft_workspace_document_views_open` ([kubernetes.md](../kubernetes.md), "Observability").
+- **Page close.** On 2026-11-26 (branch `fix/g36-tab-close`): a page that goes (its browser tab
+  or window closed, a reload, another page) closes the views its tabs hold on `pagehide`, as
+  `keepalive` requests (`POST …/api/close?v=` with each view's token), so the server drops them
+  at once instead of after `--view-idle`; their unsaved edits stay in the recovery journal
+  (`--recovery-dir`, G40) and are offered when the file is opened again. The idle expiry stays
+  the fallback: a page kept in the back-forward cache keeps its views (it may come back), and a
+  release the browser never sends (a crash, a lost network) waits for it.
+- **Upload merge.** On 2026-11-28 (branch `feat/g36-upload-merge`,
+  [recovery.md](../recovery.md), "Rebasing onto a new file"): an upload (`PUT` or a zipped project)
+  over a file a document view or the workspace's session holds unsaved edits to merges instead of
+  answering 409: the upload becomes the session's base, and its edits replay on top from its
+  recovery journal as `recovery.apply` replays them, stopping at the first that fails. The
+  answer's `merged` says, per session, how many applied, which failed and why, and which did not
+  apply; when the replay stopped, the old journal is kept with a recovery copy of the edited model,
+  offered in the tab's recovery prompt, so nothing is lost silently. 409 stays when the edits
+  cannot be merged (no `--recovery-dir`, a journal holding a recovery copy, a model never saved),
+  with `X-Bicraft-Merge: F`, and for a deletion. Tests (`crates/mcp/tests/http_docviews.rs`):
+  `an_upload_merges_into_a_view_with_unsaved_edits`,
+  `a_merge_that_fails_part_way_keeps_the_rest_for_recovery`.
+
 ### G37. Calendar math through a date crate (M11.9, `jiff` since M11.43) — done
 
 - **Status.** On 2026-11-05 (branch `feat/m11-chrono`): every civil-date conversion, leap year,
@@ -883,3 +922,160 @@ item against `ROADMAP.md` before you start on it.
 - **Left.** Nothing. The automated tests feed the shells' `Paste` event; a Ctrl+V from the OS
   clipboard in the running app is a manual check.
 - **Effort.** —
+
+### G8. Distribution: first release v0.1.0 — done
+
+- **Status.** `bicraft-cli setup` is done (M7.2): it registers the MCP server with Claude Code,
+  Claude Desktop, VS Code, Cursor and Codex, with a dry run, backups, uninstall and
+  `setup doctor` (`docs/mcp.md` §"Setup"). On 2026-11-27 the binaries were renamed as in
+  DeckCraft (the desktop app `bicraft`, the CLI `bicraft-cli`); both archives of `cargo xtask dist`
+  carry both programs, the Linux archive is a glibc build with the app's desktop integration, and
+  `release.yml` runs `cargo xtask dist` per OS ([releasing.md](../releasing.md)).
+- **Done 2026-11-28.** The public repository github.com/digorpeptra/BIcraft runs the CI workflow
+  on its pull requests (Windows, Ubuntu, MSRV, lint, deny, wasm32: all green on the v0.1.0 pull
+  request). The tag `v0.1.0` ran `release.yml`, which built both archives; the release is
+  published with `SHA256SUMS`. The downloaded archives were checked: the checksums match,
+  `bicraft-cli --version` names the tag's commit, and the Linux binaries need glibc 2.35.
+- **Left.** Nothing for this gap. The binaries are not code-signed, and the Linux desktop app has
+  not been run in a full desktop session ([releasing.md](../releasing.md)).
+- **Effort.** —
+
+### G38. Dependencies and repository hygiene left after M11.5 — done 2026-11-30
+
+- **Status.** M11.5 landed `SECURITY.md`, the PR template, Dependabot, `deny.toml` with its CI
+  job and `cargo xtask deny`, `cargo xtask assets` in the gate and SHA-pinned actions
+  ([ci.md](../ci.md) "Assets and dependencies").
+- **Left.**
+  - Done 2026-11-05 (`deps/zip-9`): `zip` 9.4 (feature `deflate-flate2` only; zopfli and
+    `arbitrary` leave the tree) replaces 2.4, so RUSTSEC-2026-0367, -0368, -0369 and -0429 no
+    longer apply; `crates/opc/src/extract.rs` still extracts entry by entry and now also refuses
+    what `zip` reports as a symlink. The renderer reads fonts with `skrifa` and shapes with
+    `harfrust` (the versions epaint uses) instead of `ttf-parser` and `rustybuzz`, which leave
+    the tree (RUSTSEC-2026-0206, -0192); the UI's font tests read cmaps with skrifa. `deny.toml`
+    ignores no advisory. Checked: the 34 PBIX/PBIT fixtures of `BICRAFT_TESTDATA` give the same
+    bytes before and after when opened and written (as they are and through `write_model`); the
+    `cargo xtask dist` zip is identical (zip 9 needs `System::Unix` for its Unix modes);
+    `crates/opc/tests/golden_bytes.rs` pins the writer's bytes (CRC and length taken under zip 2)
+    and reads them back from memory, from a file on several threads and deferred; the render
+    goldens and 4 967 text measures over bundled and system faces are bit-identical.
+  - Done 2026-11-26 (`chore/g38-hygiene`): `colored` (MPL-2.0) leaves the tree with `dify`,
+    `open` and the rest of `egui_kittest`'s `snapshot` feature, which the desktop's `gpu-tests`
+    no longer enable: the screenshot tests only call `Harness::render` (the `wgpu` feature) and
+    save PNGs with tiny-skia. `deny.toml` drops its MPL-2.0 exception; no crate needs it.
+  - Done 2026-11-26: GitHub issue forms under `.github/ISSUE_TEMPLATE/` (bug report, feature
+    request; blank issues off), with security reports sent to the private advisory of
+    [SECURITY.md](../../SECURITY.md) and a no-client-data checkbox.
+  - Done 2026-11-30 (`chore/g38-publish`): every workspace crate is `publish = false`
+    (`[workspace.package]`, `publish.workspace = true`), and `deny.toml` refuses wildcards with
+    `allow-wildcard-paths = true`, so only the workspace's own path dependencies pass (seen red
+    without that line).
+  - Done 2026-11-26 (`fix/g38-queued-gauge`): `bicraft_tool_calls_queued` counts a tool call
+    only while it waits at its workspace's session gate (`crates/mcp/src/http/rwgate.rs`), raised
+    and lowered under the gate's mutex after a write has announced itself; a call that gets the
+    lock at once is not counted ([kubernetes.md](../kubernetes.md) metrics table). The HTTP test
+    `a_write_waits_for_reads_and_later_reads_see_it` runs once, without retried rounds.
+- **Effort.** S each.
+
+### G40. Auto-recovery and autosave — done
+
+- **Status.** On 2026-11-05 (branch `feat/auto-recovery`, [recovery.md](../recovery.md)): every
+  edit since the last save is journaled (one JSON line per command, its GUIDs recorded so a replay
+  is exact; a full recovery copy for commands with outside inputs, an undo past the save and past
+  the 4 MiB cap) in the per-user recovery folder (desktop) or the server's `--recovery-dir`.
+  Opening the file again offers the edits (the prompt, File > Home, `recovery.list`),
+  `recovery.apply` replays them through the normal commands and stops at the first failure; a
+  file changed since is recoverable from a recovery copy only. An expired browser view, a dropped
+  session and a server restart lose nothing. Autosave (opt-in) saves PBIP projects every N minutes
+  or after N seconds without an edit, through `file.save` and its checks; PBIX and PBIT are not
+  offered (repacking cost).
+- **Never-saved models, view settings, every tab.** On 2026-11-26 (branch `feat/g40-recovery`,
+  [recovery.md](../recovery.md)): a model never saved (`model.new`, an import read into a new model)
+  is journaled under a key of its own, its first edit as a recovery copy; `recovery.list {all}`
+  and the start screen list it (`base: "untitled"`, the model's name), and `recovery.apply {id}`
+  recovers it in any session without unsaved edits (File > Home: "New model, never saved",
+  Recover in the open tab). `project.new` and `file.save_as` end its journal. The view settings
+  (visual text language, captions' culture, as-of date, the reader's page) are journaled (header
+  and `view` lines) and put back after the edits (`view: {applied, errors}`). Autosave runs for
+  every open document tab, each on its own clock.
+- **New tab.** On 2026-11-28 (branch `feat/g36-upload-merge`): on the desktop, File > Home's
+  Recover of a never-saved model opens it in a new tab of its own (`Origin::Recovered`: a new,
+  empty session runs `recovery.apply {id}`; no file until Save As), with no document open too,
+  instead of replacing the open tab's content. The browser still recovers it into the open tab
+  (its tabs are server document views on workspace files). Test:
+  `a_never_saved_model_is_recovered_into_a_new_tab` (`apps/bicraft-desktop`).
+- **Data sources, instances, closed.** On 2026-11-30 (branch `feat/g40-recovery-copies`,
+  [recovery.md](../recovery.md)): the journal keeps where the session reads its tables' data from
+  (`data_root`, a PBIP project's explicit `cache_abf`: header `data`, and a `data` line when
+  `file.set_cache_abf` changes it), and `recovery.apply` puts them back where the session has
+  none of its own (`data: {restored, kept, errors}`). Imported rows are in the model already (a
+  `#table` partition, in the recovery copy); a model's stored data is the reopened file's own. A
+  folder or file that is gone cannot come back: the offer says so (`data_missing`, a note in the
+  prompt) and the answer names it. A session writes a holder file next to its journal
+  (`<journal>.owner.json`: process id, instance start, file, user), so `recovery.list` answers
+  `held` (the journals running sessions hold, with their instance; alive while the journal is
+  locked) and the desktop's start screen lists them after the offers ("Open in another running
+  BIcraft (process N, started DATE)" or "another tab of this window"). Zoom and panes stay out of
+  the journal, by decision: the status bar's zoom is one setting of the window for every tab over
+  the page's journaled View › Page view, the panes are UI preferences saved with the window's
+  settings (back after a crash anyway), the diagram's zoom and pan a tab's passing view. Tests:
+  `a_recovered_session_gets_its_data_sources_back`,
+  `the_listing_names_the_instance_holding_a_journal` (engine),
+  `the_start_screen_names_the_instance_holding_a_journal` (`apps/bicraft-desktop`).
+- **Deployment.** On 2026-11-05 (branch `chore/deploy-followups`): the `bicraft` chart sets
+  `--recovery-dir /var/lib/bicraft/recovery` on a claim of its own (`recovery.*`, on by default,
+  1 GiB, kept on uninstall, refused inside the workspace root) and `recovery.allowAutosave`; the
+  controller gives each workspace a claim `bws-<id>-recovery` with the data claim's reclaim
+  policy (`workspaces.recovery.*`, `status.recoveryClaim`), so an idle scale to zero keeps
+  unsaved edits; `/metrics` has `bicraft_recovery_journals` and `bicraft_recovery_journal_bytes`
+  ([recovery.md](../recovery.md), "In Kubernetes").
+
+### G57. "Show items with no data" (2026-11-18) — done 2026-12-01
+
+- **Done (M11, 2026-11-18).** `visual.show_items_no_data` sets the role's `showAll`; the preview
+  lists the rows of the category's table that pass the filters, with empty values.
+  `visual.show_value_as` writes a percentage of the grand, column or row total as the
+  projection's `Arithmetic`/`ScopedEval` (public `semanticQuery` schema); the preview divides by
+  the visual evaluated at that scope. Both are in the Build pane's well item menu.
+- **Checked in Desktop (2026-11-23, 2.159.1231.0 Store).** A PBIP BIcraft wrote opens: the
+  matrix's percent of column total and the chart's percent of grand total show the right
+  percentages and Desktop names them as its own quick calculations; a table's `showAll` lists
+  the category with no data. A chart with both `showAll` and a percent of the grand total is
+  drawn without the empty categories and flagged (the two are not compatible in Desktop): the
+  preview now leaves them out too and `visual.show_items_no_data` / `visual.show_value_as` warn
+  ([formats/pbir.md](../formats/pbir.md) "Show items with no data").
+- **Left (until 2026-12-01).** The two PBIR forms were not compared with a file Desktop saved itself (operand order,
+  the scope Desktop writes for a column total, its `queryRef`, the `0.00%` format); `showAll`
+  beside a percent of a column or row total not tried in Desktop; the subtotal levels' empty
+  members and the hierarchy levels in the Scope (below) not opened in Desktop. Other Show value
+  as kinds of Desktop's menu, if any, are not modelled.
+- **Done (2026-11-27, branch `feat/g57-subtotals`).** A matrix's subtotal levels list the members
+  with no data of their show-all fields (`preview_matrix::levels`), so a collapsed matrix shows
+  an empty category as its leaf rows do. A percent of a column or row total over hierarchy-level
+  rows or columns is accepted and writes every level of the role in the `ScopedEval` Scope as
+  its projection's `HierarchyLevel` expression (the schema says the scope holds columns; a level
+  groups by its column; inferred), read back as the same percentage from PBIP and PBIX (legacy
+  `prototypeQuery`). Per-level subtotals (`subTotals` `perRowLevel` / `perColumnLevel` with
+  `selector.metadata`) were already read, drawn and written (formats/pbir.md "Matrix expansion
+  and per-level subtotals"). Tests: engine `a_matrix_subtotal_level_lists_its_items_with_no_data`
+  and `a_percentage_over_hierarchy_level_rows_writes_the_levels_in_its_scope`, each seen red
+  without its change.
+- **Compared with a file Desktop saved (2026-12-01, 2.160.1151.0 Store, French UI).** On a PBIP
+  BIcraft wrote, Desktop's field well menus set Percent of column total and of row total on two
+  matrices, Percent of grand total on a column chart (its menu offers only that and No
+  calculation) and Show items with no data on the matrices' Rows and Columns and a table's Values;
+  the PBIP Desktop saved was read back. Desktop writes the column and row totals' scope as the
+  role, `[{"RoleRef": {"Role": "Columns"}}]` / `Rows`, not the role's columns, and keeps the
+  field's own `queryRef`; `showAll` and the `Arithmetic` operand order were BIcraft's. Fixed:
+  BIcraft writes the `RoleRef` scope (so a hierarchy level is in scope through its role) and the
+  field's `queryRef`, and reads both forms (its earlier form too); its queries then equal
+  Desktop's but for Desktop's `"active": true` on column projections, a default
+  `sortDefinition` and the UI-language prefix of `nativeQueryRef`. Desktop drew BIcraft's new file
+  with its own percentages; a matrix with `showAll` and a column or row total lists the empty
+  members blank, with no warning. Desktop saved no format string for the percentages (it shows
+  them as `0.00%`). A collapsed two-level matrix (Rows Category, Region; `showAll` on Rows) lists the empty
+  category at the top level with a blank subtotal, as BIcraft's preview does. Test: report `show_value_as_is_a_scoped_division` (seen red
+  first), engine `both_options_survive_a_pbip_save_and_reopen` and
+  `a_percentage_over_hierarchy_level_rows_scopes_the_rows_role`. Not modelled: Desktop 2.160's
+  new *Customize total calculation* item of the value menu (outside this gap). Note:
+  [formats/pbir.md](../formats/pbir.md) "Show value as".
+- **Effort.** S.

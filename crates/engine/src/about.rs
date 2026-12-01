@@ -14,76 +14,78 @@ use crate::Session;
 /// The project's licence expression.
 pub const LICENSE: &str = "MIT OR Apache-2.0";
 
-/// `THIRD_PARTY_NOTICES.md` at the repository root.
-pub const THIRD_PARTY_NOTICES: &str = include_str!("../../../THIRD_PARTY_NOTICES.md");
+/// `THIRD_PARTY_NOTICES.md` at the repository root. The files this module embeds are copies under
+/// `crates/engine/about/` (the repository root's files and `licenses/`), so the published crate
+/// carries them; `cargo xtask docs` checks that each copy equals its original.
+pub const THIRD_PARTY_NOTICES: &str = include_str!("../about/THIRD_PARTY_NOTICES.md");
 
 /// `(name, text)` of each licence file the notices refer to.
 pub const LICENSE_FILES: &[(&str, &str)] = &[
-    ("LICENSE-MIT", include_str!("../../../LICENSE-MIT")),
-    ("LICENSE-APACHE", include_str!("../../../LICENSE-APACHE")),
+    ("LICENSE-MIT", include_str!("../about/LICENSE-MIT")),
+    ("LICENSE-APACHE", include_str!("../about/LICENSE-APACHE")),
     (
         "licenses/xpress9/LICENSE-MIT-microsoft-xpress9",
-        include_str!("../../xpress9/LICENSE-MIT-microsoft-xpress9"),
+        include_str!("../about/licenses/xpress9/LICENSE-MIT-microsoft-xpress9"),
     ),
     (
         "licenses/selawik-font/OFL-Selawik.txt",
-        include_str!("../../render/fonts/OFL-Selawik.txt"),
+        include_str!("../about/licenses/selawik-font/OFL-Selawik.txt"),
     ),
     (
         "licenses/noto-sans-symbols2/OFL-NotoSansSymbols2.txt",
-        include_str!("../../ui/fonts/OFL-NotoSansSymbols2.txt"),
+        include_str!("../about/licenses/noto-sans-symbols2/OFL-NotoSansSymbols2.txt"),
     ),
     (
         "licenses/noto-sans/OFL-NotoSans.txt",
-        include_str!("../../render/fonts/OFL-NotoSans.txt"),
+        include_str!("../about/licenses/noto-sans/OFL-NotoSans.txt"),
     ),
     (
         "licenses/noto-sans-math/OFL-NotoSansMath.txt",
-        include_str!("../../render/fonts/OFL-NotoSansMath.txt"),
+        include_str!("../about/licenses/noto-sans-math/OFL-NotoSansMath.txt"),
     ),
     (
         "licenses/noto-sans-symbols/OFL-NotoSansSymbols.txt",
-        include_str!("../../render/fonts/OFL-NotoSansSymbols.txt"),
+        include_str!("../about/licenses/noto-sans-symbols/OFL-NotoSansSymbols.txt"),
     ),
     (
         "licenses/noto-emoji/OFL-NotoEmoji.txt",
-        include_str!("../../render/fonts/OFL-NotoEmoji.txt"),
+        include_str!("../about/licenses/noto-emoji/OFL-NotoEmoji.txt"),
     ),
     (
         "licenses/carlito/OFL-Carlito.txt",
-        include_str!("../../render/fonts/carlito/OFL-Carlito.txt"),
+        include_str!("../about/licenses/carlito/OFL-Carlito.txt"),
     ),
     (
         "licenses/bpa-rules/LICENSE",
-        include_str!("../../bpa/rules/LICENSE"),
+        include_str!("../about/licenses/bpa-rules/LICENSE"),
     ),
     (
         "licenses/pbir-schemas/LICENSE",
-        include_str!("../../pbir/schemas/LICENSE"),
+        include_str!("../about/licenses/pbir-schemas/LICENSE"),
     ),
     (
         "licenses/report-theme-schema/LICENSE",
-        include_str!("../../visuals/schemas/LICENSE"),
+        include_str!("../about/licenses/report-theme-schema/LICENSE"),
     ),
     (
         "licenses/unicode-cldr/LICENSE-UNICODE",
-        include_str!("../../locale/LICENSE-UNICODE"),
+        include_str!("../about/licenses/unicode-cldr/LICENSE-UNICODE"),
     ),
     (
         "licenses/dashcraft/LICENSE-MIT-dashcraft",
-        include_str!("../../data/LICENSE-MIT-dashcraft"),
+        include_str!("../about/licenses/dashcraft/LICENSE-MIT-dashcraft"),
     ),
     (
         "licenses/d3/LICENSE-BSD-d3",
-        include_str!("../../render/LICENSE-BSD-d3"),
+        include_str!("../about/licenses/d3/LICENSE-BSD-d3"),
     ),
     (
         "licenses/d3/LICENSE-BSD-d3-array",
-        include_str!("../../render/LICENSE-BSD-d3-array"),
+        include_str!("../about/licenses/d3/LICENSE-BSD-d3-array"),
     ),
     (
         "licenses/deckcraft/LICENSE-MIT-deckcraft",
-        include_str!("../../ui/LICENSE-MIT-deckcraft"),
+        include_str!("../about/licenses/deckcraft/LICENSE-MIT-deckcraft"),
     ),
 ];
 

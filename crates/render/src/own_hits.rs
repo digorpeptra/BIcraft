@@ -127,7 +127,7 @@ pub(crate) fn draw(
     if !ctx.ix.on() {
         return;
     }
-    let off = ctx.ix.scope.borrow().off;
+    let off = ctx.ix.scope.borrow().panel.is_some();
     let (page, visual) = ctx.ix.page_visual();
     for t in targets {
         let pts = points(ds, ids, &t.rows);

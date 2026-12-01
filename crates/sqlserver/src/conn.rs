@@ -8,8 +8,9 @@ use std::time::Duration;
 use bicraft_data::connect::{ConnectError, ConnectErrorKind, RemoteValue};
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
 
-use crate::login::{self, ENCRYPT_NOT_SUP, ENCRYPT_OFF, ENCRYPT_ON, ENCRYPT_REQ, Login};
-use crate::packet::{self, LOGIN7, PRELOGIN, REPLY, SQL_BATCH};
+use crate::login::{self, ENCRYPT_NOT_SUP, ENCRYPT_OFF, ENCRYPT_ON, ENCRYPT_REQ, Login, LoginAuth};
+use crate::packet::{self, LOGIN7, PRELOGIN, REPLY, SQL_BATCH, SSPI_MESSAGE};
+use crate::sspi::Context;
 use crate::token::{Column, ServerMessage, Token, Tokens};
 use crate::wire::{io_error, protocol};
 
@@ -21,14 +22,26 @@ const LOGIN_FAILED: &[i32] = &[18452, 18456, 18470, 18486, 18487, 18488];
 pub struct Target<'a> {
     pub host: &'a str,
     pub port: u16,
-    pub user: &'a str,
-    pub password: &'a str,
+    pub auth: Auth<'a>,
     pub database: &'a str,
     pub tls: Arc<ClientConfig>,
     pub connect_timeout: Duration,
     pub command_timeout: Duration,
     pub max_value: usize,
 }
+
+/// How [`open`] logs in.
+pub enum Auth<'a> {
+    /// SQL Server authentication.
+    Sql { user: &'a str, password: &'a str },
+    /// A Microsoft Entra access token (`FEDAUTH`).
+    Token(&'a str),
+    /// Windows authentication: a fresh NTLM context for each attempt.
+    Windows(&'a dyn Fn(&str, u16) -> Result<Context, ConnectError>),
+}
+
+/// Most SSPI round trips of one login.
+const MAX_SSPI_ROUNDS: usize = 4;
 
 /// An open, logged-in connection.
 pub struct Conn {
@@ -90,7 +103,8 @@ pub fn open(t: &Target<'_>) -> Result<Opened, ConnectError> {
     tcp.set_read_timeout(Some(t.connect_timeout))
         .and_then(|()| tcp.set_write_timeout(Some(t.connect_timeout)))
         .map_err(|e| io_error(&e))?;
-    packet::write_message(&mut tcp, PRELOGIN, &login::prelogin(), 4096).map_err(|e| io_error(&e))?;
+    let fedauth = matches!(t.auth, Auth::Token(_));
+    packet::write_message(&mut tcp, PRELOGIN, &login::prelogin(fedauth), 4096).map_err(|e| io_error(&e))?;
     let mut answer = Vec::new();
     std::io::Read::read_to_end(&mut packet::Message::new(&mut tcp, &[REPLY], 65_536), &mut answer)
         .map_err(|e| io_error(&e))?;
@@ -109,15 +123,39 @@ pub fn open(t: &Target<'_>) -> Result<Opened, ConnectError> {
             )));
         }
     }
+    // FEDAUTH: echo the server's FEDAUTHREQUIRED, and return its nonce (32 bytes) when it sent one
+    let echo =
+        login::prelogin_option(&answer, login::PL_FEDAUTHREQUIRED)?.is_some_and(|v| v.first() == Some(&1));
+    let nonce = login::prelogin_option(&answer, login::PL_NONCEOPT)?
+        .filter(|n| n.len() == 32)
+        .map(<[u8]>::to_vec);
     let tls = crate::tls::handshake(&mut tcp, Arc::clone(&t.tls), t.host)?;
     tcp.set_read_timeout(Some(t.command_timeout))
         .and_then(|()| tcp.set_write_timeout(Some(t.command_timeout)))
         .map_err(|e| io_error(&e))?;
     let mut stream = StreamOwned::new(tls, tcp);
+    let mut sspi = match &t.auth {
+        Auth::Windows(new) => Some(new(t.host, t.port)?),
+        _ => None,
+    };
+    let first = match sspi.as_mut() {
+        Some(c) => c
+            .next(None)?
+            .ok_or_else(|| protocol("Windows authentication produced no first token"))?,
+        None => Vec::new(),
+    };
+    let auth = match &t.auth {
+        Auth::Sql { user, password } => LoginAuth::Sql { user, password },
+        Auth::Token(token) => LoginAuth::FedAuth {
+            token,
+            echo,
+            nonce: nonce.as_deref(),
+        },
+        Auth::Windows(_) => LoginAuth::Sspi(&first),
+    };
     let login7 = login::login7(&Login {
         host_name: &host_name(),
-        user: t.user,
-        password: t.password,
+        auth,
         app_name: "BIcraft",
         server_name: t.host,
         database: t.database,
@@ -128,19 +166,39 @@ pub fn open(t: &Target<'_>) -> Result<Opened, ConnectError> {
     let mut size = 4096usize;
     let mut error: Option<ServerMessage> = None;
     let mut routed = None;
-    {
-        let msg = packet::Message::new(&mut stream, &[REPLY], 1 << 20);
-        let mut tokens = Tokens::new(msg, 1 << 16);
-        while let Some(tok) = tokens.next_token()? {
-            match tok {
-                Token::LoginAck { .. } => acked = true,
-                Token::PacketSize(n) => size = n as usize,
-                Token::Routing { host, port } => routed = Some((host, port)),
-                Token::Error(m) => {
-                    error.get_or_insert(m);
+    for round in 0..=MAX_SSPI_ROUNDS {
+        let mut challenge = None;
+        {
+            let msg = packet::Message::new(&mut stream, &[REPLY], 1 << 20);
+            let mut tokens = Tokens::new(msg, 1 << 16);
+            while let Some(tok) = tokens.next_token()? {
+                match tok {
+                    Token::LoginAck { .. } => acked = true,
+                    Token::PacketSize(n) => size = n as usize,
+                    Token::Routing { host, port } => routed = Some((host, port)),
+                    Token::Error(m) => {
+                        error.get_or_insert(m);
+                    }
+                    Token::Sspi(b) => challenge = Some(b),
+                    _ => {}
                 }
-                _ => {}
             }
+        }
+        if error.is_some() || acked {
+            break;
+        }
+        // Windows authentication: answer the server's token with the next one
+        let (Some(ctx), Some(input)) = (sspi.as_mut(), challenge) else {
+            break;
+        };
+        if round == MAX_SSPI_ROUNDS {
+            return Err(protocol("Windows authentication did not finish"));
+        }
+        match ctx.next(Some(&input))? {
+            Some(out) => {
+                packet::write_message(&mut stream, SSPI_MESSAGE, &out, 4096).map_err(|e| io_error(&e))?;
+            }
+            None => break,
         }
     }
     if let Some(e) = &error {

@@ -20,8 +20,19 @@
 //!   value (`checks`, computed under the column conditions by [`crate::see_records`]): when it
 //!   fails the card shows blank and has no records.
 //!
-//! What cannot be applied (a measure condition that also reads a column the visual does not
-//! group by, a condition over several tables `RELATED` cannot reach) is named in `not_applied`.
+//! A conjunction that cannot be applied whole (a measure condition `&&` a condition on a column
+//! the visual does not group by, a condition over several tables `RELATED` cannot reach) is
+//! applied as its conjuncts, each on its own ([`split_conjunctions`]).
+//!
+//! A measure condition that also reads columns the visual does not group by, under `||` or
+//! `NOT` (its parts cannot be separated), is tested per underlying row ([`row_measure_arg`]):
+//! `FILTER(SUMMARIZE(<the records' table>, <the reached grouping columns>, <those columns>),
+//! <condition>)`, the columns read from the row and the measure computed for the row's point
+//! (`CALCULATE(<measure>, REMOVEFILTERS(<those columns>), <their own filters>)`), when the
+//! records' table reaches those columns (itself, or through `RELATED`).
+//!
+//! What still cannot be applied (a condition over a table `RELATED` cannot reach under `||` or
+//! `NOT`) is named in `not_applied`, the condition written out after the reason.
 
 use bicraft_model::SemanticModel;
 use bicraft_report::{Page, Report, Visual};
@@ -404,6 +415,123 @@ fn measure_arg(c: &Cond, sc: &RecordScope<'_>, conds: &[String]) -> Result<Measu
     }))
 }
 
+/// A measure condition that also reads columns the visual does not group by (see the module
+/// docs): the rows of the records' table whose combination of the reached grouping columns and
+/// those columns meets it, the measure computed for the point (those columns' filters removed,
+/// then their own filters `col_args` put back), under the column conditions `conds`. `None`
+/// when the condition reads no such column.
+fn row_measure_arg(
+    c: &Cond,
+    sc: &RecordScope<'_>,
+    conds: &[String],
+    col_args: &[ColArg],
+) -> Option<Result<MeasureFilter, String>> {
+    let same =
+        |a: &(String, String), t: &str, n: &str| a.0.eq_ignore_ascii_case(t) && a.1.eq_ignore_ascii_case(n);
+    let grouped = |t: &str, n: &str| sc.groups.iter().any(|g| same(g, t, n));
+    let mut ungrouped: Vec<(String, String)> = Vec::new();
+    for o in c.operands() {
+        if let Operand::Col { table, column } = o
+            && !grouped(table, column)
+            && !ungrouped.iter().any(|u| same(u, table, column))
+        {
+            ungrouped.push((table.clone(), column.clone()));
+        }
+    }
+    if ungrouped.is_empty() {
+        return None;
+    }
+    let near = |t: &str| t.eq_ignore_ascii_case(sc.fact) || reaches(sc.model, sc.fact, t);
+    if let Some((t, n)) = ungrouped.iter().find(|(t, _)| !near(t)) {
+        return Some(Err(format!(
+            "a measure condition that also reads {}, which the visual does not group by and the records' table `{}` cannot reach through RELATED",
+            column_ref(t, n),
+            sc.fact
+        )));
+    }
+    if point_parts(sc).1.is_some() {
+        return Some(Err(format!(
+            "a measure condition that also reads a column the visual does not group by, on a visual grouped by columns the records' table `{}` cannot reach through RELATED",
+            sc.fact
+        )));
+    }
+    let refs: Vec<String> = ungrouped.iter().map(|(t, n)| column_ref(t, n)).collect();
+    let mut cols: Vec<String> = sc
+        .groups
+        .iter()
+        .filter(|(t, _)| near(t))
+        .map(|(t, n)| column_ref(t, n))
+        .collect();
+    cols.extend(refs.iter().cloned());
+    // the measure of the row's point: the row's ungrouped values removed, the filters on them
+    // (and on no grouping column) put back, as the visual computes the point
+    let mut modifiers = vec![format!("REMOVEFILTERS({})", refs.join(", "))];
+    for a in col_args {
+        let on = |set: &[(String, String)]| a.cols.iter().any(|(t, n)| set.iter().any(|x| same(x, t, n)));
+        if on(&ungrouped) && !on(sc.groups) {
+            modifiers.push(a.arg.clone());
+        }
+    }
+    let map = |o: &Operand| -> Result<String, String> {
+        match o {
+            Operand::Col { table, column } => Ok(column_ref(table, column)),
+            other => Ok(format!(
+                "CALCULATE({}, {})",
+                by_expr(other)?,
+                modifiers.join(", ")
+            )),
+        }
+    };
+    let test = match expr_with(c, 0, &map) {
+        Ok(t) => t,
+        Err(e) => return Some(Err(e)),
+    };
+    let keep = format!(
+        "FILTER(SUMMARIZE({}, {}), {test})",
+        quote_table(sc.fact),
+        cols.join(", ")
+    );
+    Some(Ok(MeasureFilter::Arg(if conds.is_empty() {
+        keep
+    } else {
+        format!("CALCULATETABLE({keep}, {})", conds.join(", "))
+    })))
+}
+
+/// A column condition's filter argument and the columns it filters (empty: a condition over
+/// several tables, which filters the records' table as a whole).
+struct ColArg {
+    cols: Vec<(String, String)>,
+    arg: String,
+}
+
+/// A condition written out for `not_applied` (its DAX, a measure as `[name]`), at most
+/// [`MAX_DESCRIBED`] characters.
+fn describe(c: &Cond) -> String {
+    let name = |o: &Operand| -> Result<String, String> {
+        Ok(match o {
+            Operand::Col { table, column } => column_ref(table, column),
+            Operand::Measure { name, .. } => format!("[{}]", name.replace(']', "]]")),
+            Operand::Agg {
+                table,
+                column,
+                function,
+            } => format!("{function}({})", column_ref(table, column)),
+        })
+    };
+    let text = expr_with(c, 0, &name).unwrap_or_else(|e| format!("({e})"));
+    if text.chars().count() > MAX_DESCRIBED {
+        let mut t: String = text.chars().take(MAX_DESCRIBED).collect();
+        t.push('…');
+        t
+    } else {
+        text
+    }
+}
+
+/// Longest condition text in a `not_applied` reason, in characters.
+const MAX_DESCRIBED: usize = 300;
+
 /// What a top N filter ranks by.
 fn by_expr(o: &Operand) -> Result<String, String> {
     Ok(match o {
@@ -443,6 +571,55 @@ fn top_arg(t: &TopN, conds: &[String]) -> Result<String, String> {
     })
 }
 
+/// Most conjuncts one condition is split into.
+const MAX_CONJUNCTS: usize = 64;
+
+/// The conjuncts of `c` (`a && (b && c)`: a, b, c), at most [`MAX_CONJUNCTS`]; `None` when it
+/// is not a conjunction or has more.
+fn conjuncts(c: &Cond) -> Option<Vec<Cond>> {
+    let mut out = Vec::new();
+    let mut stack = vec![c];
+    while let Some(x) = stack.pop() {
+        match x {
+            Cond::And(a, b) => {
+                stack.push(b);
+                stack.push(a);
+            }
+            other => out.push(other.clone()),
+        }
+        if out.len() + stack.len() > MAX_CONJUNCTS {
+            return None;
+        }
+    }
+    (out.len() > 1).then_some(out)
+}
+
+/// The filters with each conjunction that cannot be applied whole (a measure condition that also
+/// reads a column the visual does not group by, a condition over several tables `RELATED`
+/// cannot reach) split into its conjuncts, each applied on its own: a column conjunct as a
+/// column filter (which the model's relationships carry to the records, both ways and
+/// many-to-many included, as the evaluator propagates them), a measure conjunct over the
+/// visual's points. A conjunction that can be applied whole is kept as it is.
+fn split_conjunctions(items: &[Item], scope: &RecordScope<'_>) -> Vec<Item> {
+    let mut out = Vec::with_capacity(items.len());
+    for it in items {
+        let Item::Cond(c) = it else {
+            out.push(it.clone());
+            continue;
+        };
+        let whole = if on_measure(c) {
+            measure_arg(c, scope, &[]).is_ok()
+        } else {
+            cond_arg(c, Some(scope)).is_ok()
+        };
+        match conjuncts(c).filter(|_| !whole) {
+            Some(parts) => out.extend(parts.into_iter().map(Item::Cond)),
+            None => out.push(it.clone()),
+        }
+    }
+    out
+}
+
 /// The filter arguments of every filter that applies to `v` on `page` (see the module docs).
 pub(crate) fn record_filters(
     report: &Report,
@@ -456,21 +633,42 @@ pub(crate) fn record_filters(
         not_applied: applied.ignored.clone(),
         ..RecordFilters::default()
     };
-    for it in &applied.items {
+    let items = split_conjunctions(&applied.items, scope);
+    let mut col_args: Vec<ColArg> = Vec::new();
+    for it in &items {
         if let Item::Cond(c) = it
             && !on_measure(c)
         {
             match cond_arg(c, Some(scope)) {
-                Ok(a) => out.args.push(a),
-                Err(e) => out.not_applied.push(e),
+                Ok(a) => {
+                    let mut cols: Vec<(String, String)> = Vec::new();
+                    for o in c.operands() {
+                        if let Some((t, n)) = col(o)
+                            && !cols.iter().any(|(x, y)| x == t && y == n)
+                        {
+                            cols.push((t.to_string(), n.to_string()));
+                        }
+                    }
+                    if cols
+                        .iter()
+                        .all(|(t, _)| cols.first().is_some_and(|f| f.0.eq_ignore_ascii_case(t)))
+                    {
+                        col_args.push(ColArg { cols, arg: a.clone() });
+                    }
+                    out.args.push(a);
+                }
+                Err(e) => out.not_applied.push(format!("{e}: {}", describe(c))),
             }
         }
     }
     // the filters of the visual's points (measures, top N), under the column conditions
     let conds = out.args.clone();
-    for it in &applied.items {
+    for it in &items {
         let r = match it {
-            Item::Cond(c) if on_measure(c) => measure_arg(c, scope, &conds),
+            // one that also reads columns the visual does not group by: tested per row
+            Item::Cond(c) if on_measure(c) => measure_arg(c, scope, &conds)
+                .or_else(|e| row_measure_arg(c, scope, &conds, &col_args).unwrap_or(Err(e)))
+                .map_err(|e| format!("{e}: {}", describe(c))),
             Item::Cond(_) => continue,
             Item::TopN(t) => top_arg(t, &conds).map(MeasureFilter::Arg),
         };
@@ -494,6 +692,76 @@ mod tests {
             table: t.into(),
             column: n.into(),
         }
+    }
+
+    /// A measure condition `&&` a condition on a column the visual does not group by, and a
+    /// condition over a table `RELATED` cannot reach `&&` one over the records' table: applied as
+    /// their conjuncts (docs/gaps.md G49); under `||` they stay not applied.
+    #[test]
+    fn conjunctions_that_cannot_apply_whole_apply_as_their_conjuncts() {
+        let model = SemanticModel::default();
+        let groups = vec![("Product".to_string(), "Category".to_string())];
+        let sc = RecordScope {
+            fact: "Sales",
+            groups: &groups,
+            model: &model,
+        };
+        let total = Cond::Cmp {
+            op: CmpOp::Gt,
+            left: Operand::Measure {
+                table: "Sales".into(),
+                name: "Total".into(),
+            },
+            right: Val::Num(10.0),
+        };
+        let red = Cond::Cmp {
+            op: CmpOp::Eq,
+            left: c("Product", "Color"),
+            right: Val::Text("Red".into()),
+        };
+        let big = Cond::Cmp {
+            op: CmpOp::Gt,
+            left: c("Sales", "Amount"),
+            right: Val::Num(5.0),
+        };
+        let and = |a: &Cond, b: &Cond| Cond::And(Box::new(a.clone()), Box::new(b.clone()));
+        // whole, neither applies
+        assert!(measure_arg(&and(&total, &red), &sc, &[]).is_err());
+        assert!(cond_arg(&and(&red, &big), Some(&sc)).is_err());
+        let items = vec![
+            Item::Cond(and(&total, &red)),
+            Item::Cond(and(&red, &big)),
+            Item::Cond(Cond::Or(Box::new(total.clone()), Box::new(red.clone()))),
+        ];
+        let split = split_conjunctions(&items, &sc);
+        assert_eq!(
+            split,
+            vec![
+                Item::Cond(total),
+                Item::Cond(red.clone()),
+                Item::Cond(red),
+                Item::Cond(big.clone()),
+                items[2].clone()
+            ]
+        );
+        // each conjunct applies on its own
+        for it in &split[..4] {
+            let Item::Cond(x) = it else {
+                panic!("a condition: {it:?}")
+            };
+            let ok = if on_measure(x) {
+                measure_arg(x, &sc, &[]).is_ok()
+            } else {
+                cond_arg(x, Some(&sc)).is_ok()
+            };
+            assert!(ok, "{x:?}");
+        }
+        // a conjunction that applies whole is kept whole
+        let one = and(&big, &big);
+        assert_eq!(
+            split_conjunctions(&[Item::Cond(one.clone())], &sc),
+            vec![Item::Cond(one)]
+        );
     }
 
     #[test]

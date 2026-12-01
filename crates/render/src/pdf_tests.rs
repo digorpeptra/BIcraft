@@ -520,6 +520,103 @@ fn a_table_visual_is_tagged_as_a_table_of_header_and_data_cells() {
     assert!(info.ua_issues().is_empty(), "{:?}", info.ua_issues());
 }
 
+/// A matrix: Region > Category on rows (expanded), Channel on columns, two values.
+fn matrix(name: &str) -> Value {
+    let mut rows = Vec::new();
+    for (r, c) in [("East", "Bikes"), ("East", "Kits"), ("West", "Bikes")] {
+        for ch in ["Online", "Store"] {
+            rows.push(json!([r, c, ch, 10.0, 2.0]));
+        }
+    }
+    json!({"name": name, "type": "pivotTable", "x": 20, "y": 20, "width": 600, "height": 300, "title": "",
+           "format": {"title": {"show": false}},
+           "data": {"status": "ok", "rows": rows, "columns": [
+               {"name": "Region", "role": "Rows", "kind": "column", "data_type": "string"},
+               {"name": "Category", "role": "Rows", "kind": "column", "data_type": "string"},
+               {"name": "Channel", "role": "Columns", "kind": "column", "data_type": "string"},
+               {"name": "Amount", "role": "Values", "kind": "measure", "data_type": "double"},
+               {"name": "Qty", "role": "Values", "kind": "measure", "data_type": "double"}]}})
+}
+
+#[test]
+fn a_matrix_is_tagged_as_a_table_with_spanning_column_headers_and_row_headers_per_level() {
+    let s = report(
+        json!([{"name": "p1", "display_name": "P", "width": 700, "height": 400,
+        "visuals": [matrix("m")]}]),
+    );
+    let info = pdf_read::inspect(&pdf(&s, &[0]).bytes).unwrap();
+    assert!(info.structure_issues.is_empty(), "{:?}", info.structure_issues);
+    assert!(info.ua_issues().is_empty(), "{:?}", info.ua_issues());
+    let nodes: Vec<&pdf_read::StructNode> = info.structure.iter().skip_while(|n| n.role != "Table").collect();
+    assert!(!nodes.is_empty(), "no Table: {:?}", info.structure);
+    let by_id = |id: &str| {
+        nodes
+            .iter()
+            .find(|n| n.id.as_deref() == Some(id))
+            .map(|n| n.text.as_str())
+    };
+    // a column member's header spans its two values' columns
+    let online = nodes
+        .iter()
+        .find(|n| n.role == "TH" && n.text == "Online")
+        .unwrap_or_else(|| panic!("{nodes:?}"));
+    assert_eq!(
+        (online.scope.as_deref(), online.col_span),
+        (Some("Column"), Some(2))
+    );
+    // the row members are row headers, a child's naming its parent's
+    for t in ["East", "Bikes", "Kits", "West"] {
+        assert!(
+            nodes
+                .iter()
+                .any(|n| n.role == "TH" && n.text == t && n.scope.as_deref() == Some("Row")),
+            "{t}: {nodes:?}"
+        );
+    }
+    let kits = nodes.iter().find(|n| n.role == "TH" && n.text == "Kits").unwrap();
+    let kit_heads: Vec<&str> = kits.headers.iter().filter_map(|h| by_id(h)).collect();
+    assert!(kit_heads.contains(&"East"), "{kit_heads:?}");
+    assert!(!kit_heads.contains(&"West"), "{kit_heads:?}");
+    // a value cell is headed by its row's members and its column's member and value
+    let mut row_of_kits = false;
+    let mut cell_heads: Option<Vec<&str>> = None;
+    for n in &nodes {
+        match n.role.as_str() {
+            "TR" => row_of_kits = false,
+            "TH" if n.text == "Kits" => row_of_kits = true,
+            "TD" if row_of_kits && cell_heads.is_none() => {
+                cell_heads = Some(n.headers.iter().filter_map(|h| by_id(h)).collect());
+            }
+            _ => {}
+        }
+    }
+    let cell_heads = cell_heads.unwrap_or_default();
+    for h in ["East", "Kits", "Online", "Amount"] {
+        assert!(cell_heads.contains(&h), "{h} not in {cell_heads:?}");
+    }
+    // every row covers every column (spans counted)
+    let mut widths = Vec::new();
+    let d = nodes.first().map_or(0, |n| n.depth);
+    for n in &nodes {
+        if n.depth <= d && n.role != "Table" {
+            break;
+        }
+        match n.role.as_str() {
+            "TR" => widths.push(0),
+            "TH" | "TD" => {
+                if let Some(w) = widths.last_mut() {
+                    *w += n.col_span.unwrap_or(1);
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        widths.len() >= 6 && widths.iter().all(|w| *w == widths[0]),
+        "{widths:?}"
+    );
+}
+
 #[test]
 fn a_chart_without_alt_text_is_a_figure_labelled_with_its_title_and_keeps_its_text() {
     let info = pdf_read::inspect(&pdf(&sample(), &[0]).bytes).unwrap();
@@ -818,4 +915,56 @@ fn a_cff_face_is_embedded_whole_as_opentype() {
         info.pages[0].text
     );
     assert!(info.pdfa_issues().is_empty(), "{:?}", info.pdfa_issues());
+}
+
+/// The contrast ratio of two colours (RGB from 0 to 1, WCAG relative luminance).
+fn ratio(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let lum = |c: [f64; 3]| {
+        let l = |v: f64| {
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * l(c[0]) + 0.7152 * l(c[1]) + 0.0722 * l(c[2])
+    };
+    let (x, y) = (lum(a), lum(b));
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
+}
+
+/// High contrast (`RenderOptions::high_contrast`) reaches the PDF: the page is filled dark and
+/// every text run reads on it at 7:1 or more; without the option the same page is light with
+/// dark text, which would not.
+#[test]
+fn high_contrast_reaches_the_pdf() {
+    let s = sample();
+    let fonts = FontBook::bundled_only();
+    let none = HashMap::<String, Vec<u8>>::new();
+    let page = |hc: bool| {
+        let o = RenderOptions {
+            high_contrast: hc,
+            ..opts()
+        };
+        let doc = render_pdf(&s, &[0], &none, &fonts, &o, "Sales").unwrap();
+        pdf_read::inspect(&doc.bytes).unwrap().pages.remove(0)
+    };
+    let (plain, hc) = (page(false), page(true));
+    for p in [&plain, &hc] {
+        assert!(!p.fills.is_empty() && !p.text_fills.is_empty(), "{p:?}");
+    }
+    let black = [0.0, 0.0, 0.0];
+    // the page: light without the option, dark with it
+    assert!(ratio(plain.fills[0], black) > 15.0, "{:?}", plain.fills[0]);
+    assert!(ratio(hc.fills[0], black) < 1.1, "{:?}", hc.fills[0]);
+    for c in &hc.text_fills {
+        assert!(ratio(*c, hc.fills[0]) >= 7.0, "{c:?} on {:?}", hc.fills[0]);
+    }
+    assert!(
+        plain.text_fills.iter().any(|c| ratio(*c, black) < 7.0),
+        "{:?}",
+        plain.text_fills
+    );
+    // the option is scoped to that render: the next one is plain again
+    assert_eq!(page(false).fills, plain.fills);
 }

@@ -7,7 +7,7 @@
 // (docs/formats/visual-look.md). The TypeScript twin of crates/render/src/chart_pack/gauge.rs.
 "use strict";
 
-import { Out, PAD, Prim, cellLabel, cellNum, est, fit, fmtAuto, fmtFixed, hlNum, highlighted, line, lookOfInput, optBool, optColor, optionsOf, poly, rowsOf, text } from "./kit";
+import { Out, PAD, Prim, cellLabel, cellNum, circle, est, fit, fmtAuto, fmtFixed, hlNum, highlighted, line, lookOfInput, optBool, optColor, optionsOf, poly, rowsOf, text } from "./kit";
 import { domain, inside } from "./spec";
 import { Look, band, bar, color, dim, dot, lineWidth, minimal, mix, part, pushCard, textW } from "./runtime/style";
 import { formatNumber } from "./runtime/format";
@@ -110,6 +110,11 @@ interface G {
     /** The highlighted part of the value (null: none). */
     hv: number | null;
     lit: boolean;
+    /** The thresholds inside the range (the bands' inner edges) and their texts. */
+    ticks: [number, string][];
+    /** The sparkline's lowest and highest values and their texts (its axis). */
+    sparkLo: [number, string];
+    sparkHi: [number, string];
 }
 
 function frac(g: G, v: number): number {
@@ -221,7 +226,17 @@ function prepare(input: any, k: Look): G | null {
         varTexts = [varText, bare, diffText];
     }
     const lit = highlighted(input);
+    const ticks: [number, string][] = edges.slice(1, edges.length - 1).map((t) => [t, fmtNum(t, f, lang)] as [number, string]);
+    let sLo = Infinity;
+    let sHi = -Infinity;
+    for (const q of pts) {
+        sLo = Math.min(sLo, q.v);
+        sHi = Math.max(sHi, q.v);
+    }
     return {
+        ticks,
+        sparkLo: [sLo, fmtNum(sLo, f, lang)],
+        sparkHi: [sHi, fmtNum(sHi, f, lang)],
         pts,
         row: cur.row,
         val,
@@ -254,11 +269,22 @@ function valueHit(g: G, prim: number): any {
 function spark(out: Out, k: Look, g: G, input: any, x0: number, y0: number, x1: number, y1: number): void {
     const p = out.prims;
     const n = g.pts.length;
-    let lo = Infinity;
-    let hi = -Infinity;
-    for (const q of g.pts) {
-        lo = Math.min(lo, q.v);
-        hi = Math.max(hi, q.v);
+    const lo = g.sparkLo[0];
+    const hi = g.sparkHi[0];
+    // the axis (option `trendAxis`): the highest and lowest values left of a vertical line, when
+    // the box is two text lines tall and the texts take at most a third of its width
+    const size = k.tick - 1;
+    const aw = Math.max(est(g.sparkLo[1], size), est(g.sparkHi[1], size));
+    if (optBool(optionsOf(input), "trendAxis", false) && y1 - y0 >= 2 * size && aw + 6 <= (x1 - x0) / 3) {
+        const ax = x0 + aw + 3;
+        p.push(line(ax, y0, ax, y1, k.axis, 1));
+        if (hi > lo) {
+            p.push(text(x0 + aw, y0 + size / 2, g.sparkHi[1], size, k.text, "end"));
+            p.push(text(x0 + aw, y1 - size / 2, g.sparkLo[1], size, k.text, "end"));
+        } else {
+            p.push(text(x0 + aw, (y0 + y1) / 2, g.sparkHi[1], size, k.text, "end"));
+        }
+        x0 = ax + 4;
     }
     const xs = (i: number) => (n === 1 ? (x0 + x1) / 2 : x0 + ((x1 - x0) * i) / (n - 1));
     const ys = (v: number) => (hi > lo ? y1 - ((v - lo) / (hi - lo)) * (y1 - y0) : (y0 + y1) / 2);
@@ -274,11 +300,52 @@ function spark(out: Out, k: Look, g: G, input: any, x0: number, y0: number, x1: 
     }
 }
 
+/** Where a ray from (`cx`, `cy`) along (`dx`, `dy`) leaves the boxes it crosses (`[x0, y0, x1, y1]` each): the largest exit distance, 0 when it crosses none. */
+function rayExit(cx: number, cy: number, dx: number, dy: number, boxes: number[][]): number {
+    const slab = (p: number, d: number, a: number, b: number): number[] | null => {
+        if (Math.abs(d) < 1e-12) {
+            return a <= p && p <= b ? [-Infinity, Infinity] : null;
+        }
+        const t1 = (a - p) / d;
+        const t2 = (b - p) / d;
+        return [Math.min(t1, t2), Math.max(t1, t2)];
+    };
+    let far = 0;
+    for (const b of boxes) {
+        const sx = slab(cx, dx, b[0], b[2]);
+        const sy = slab(cy, dy, b[1], b[3]);
+        if (sx === null || sy === null) {
+            continue;
+        }
+        const t0 = Math.max(sx[0], sy[0], 0);
+        const t1 = Math.min(sx[1], sy[1]);
+        if (t1 >= t0) {
+            far = Math.max(far, t1);
+        }
+    }
+    return far;
+}
+
 function arcStyle(out: Out, k: Look, g: G, input: any, trend: boolean, w: number, h: number): void {
     const p = out.prims;
+    const o = optionsOf(input);
     const trendH = trend && h >= 120 ? Math.min(40, h * 0.22) : 0;
     const ah = h - 2 * PAD - (trendH > 0 ? trendH + 6 : 0) - (k.tick + 6);
-    const R = Math.min((w - 2 * PAD) / 2 - 4, ah - 4);
+    let R = Math.min((w - 2 * PAD) / 2 - 4, ah - 4);
+    // threshold ticks (option `thresholdTicks`): their values outside the ring take room around
+    // it when the ring keeps a radius of 16 px or more, else the ticks go without their values
+    const ticks = optBool(o, "thresholdTicks", false) && g.ticks.length > 0;
+    let side = 0;
+    for (const t of g.ticks) {
+        side = Math.max(side, est(t[1], k.tick));
+    }
+    side += 6;
+    const top = k.tick + 6;
+    const withR = Math.min((w - 2 * PAD) / 2 - 4 - side, ah - 4 - top);
+    const tickTexts = ticks && withR >= 16;
+    if (tickTexts) {
+        R = withR;
+    }
     if (!(R >= 16)) {
         const vs = Math.min(Math.max(h * 0.3, 10), 28);
         const s = fit(g.valText, vs, w - 2 * PAD);
@@ -289,7 +356,7 @@ function arcStyle(out: Out, k: Look, g: G, input: any, trend: boolean, w: number
         return;
     }
     const cx = w / 2;
-    const cy = PAD + 4 + R;
+    const cy = PAD + 4 + (tickTexts ? top : 0) + R;
     const thick = R * 0.26;
     for (let j = 0; j < g.bands.length; j++) {
         p.push(arc(cx, cy, R - thick, R, frac(g, g.edges[j]), frac(g, g.edges[j + 1]), g.bands[j]));
@@ -309,6 +376,29 @@ function arcStyle(out: Out, k: Look, g: G, input: any, trend: boolean, w: number
             }
         }
     }
+    if (ticks) {
+        // a tick across the band at each threshold, its value outside the ring (left out when
+        // it would meet one placed before)
+        const placed: number[][] = [];
+        for (const t of g.ticks) {
+            const sc = sinCos(Math.PI * (1 - frac(g, t[0])));
+            const a = R - thick;
+            const b = R + 4;
+            p.push(line(cx + a * sc[1], cy - a * sc[0], cx + b * sc[1], cy - b * sc[0], k.text, 1.5));
+            if (!tickTexts) {
+                continue;
+            }
+            const tw = est(t[1], k.tick);
+            const px = cx + (R + 6) * sc[1] + (sc[1] * tw) / 2;
+            const py = cy - (R + 6) * sc[0] - (sc[0] * k.tick) / 2;
+            const bx = [px - tw / 2, py - k.tick / 2, px + tw / 2, py + k.tick / 2];
+            if (placed.some((q) => bx[0] < q[2] && q[0] < bx[2] && bx[1] < q[3] && q[1] < bx[3])) {
+                continue;
+            }
+            placed.push(bx);
+            p.push(text(px, py, t[1], k.tick, k.text, "middle"));
+        }
+    }
     if (g.target !== null) {
         const sc = sinCos(Math.PI * (1 - frac(g, g.target)));
         const a = R - thick - 3;
@@ -319,29 +409,62 @@ function arcStyle(out: Out, k: Look, g: G, input: any, trend: boolean, w: number
     const ly = cy + 4 + k.tick / 2;
     const minX = inside(cx - R + thick / 2, g.minText, k.tick, w);
     const maxX = inside(cx + R - thick / 2, g.maxText, k.tick, w);
-    p.push(text(minX, ly, g.minText, k.tick, k.text, "middle"));
-    p.push(text(maxX, ly, g.maxText, k.tick, k.text, "middle"));
     const inner = R - thick;
     const vs = Math.min(Math.max(R * 0.3, 12), 40);
     const vy = cy - inner * 0.35;
     const s = fit(g.valText, vs, 2 * inner - 8);
-    if (s !== "") {
-        out.hits.push(valueHit(g, p.length));
-        p.push(textW(cx, vy, s, vs, k.label, "middle", 0, 700));
-    }
     // the variance under the value: the most of it that fits whole inside the ring, and between
     // the minimum and the maximum when it reaches their line, at the name size, else the tick size
     const gap = Math.min(cx - minX - est(g.minText, k.tick) / 2, maxX - est(g.maxText, k.tick) / 2 - cx);
     const varY = (size: number) => vy + vs / 2 + 3 + size / 2;
     const room = (size: number) => (varY(size) + size / 2 > ly - k.tick / 2 ? Math.min(2 * inner - 8, 2 * gap - 8) : 2 * inner - 8);
-    let picked = false;
+    let pick: [string, number] | null = null;
     for (const t of g.varTexts) {
         for (const size of [k.name, k.tick]) {
-            if (!picked && t !== "" && est(t, size) <= room(size)) {
-                p.push(textW(cx, varY(size), t, size, g.varInk, "middle", 0, 600));
-                picked = true;
+            if (pick === null && t !== "" && est(t, size) <= room(size)) {
+                pick = [t, size];
             }
         }
+    }
+    if (optBool(o, "needle", false)) {
+        // the needle (option `needle`): from the middle, or from past the value and variance
+        // texts when they are in its way, to the band, at the value
+        const boxes: number[][] = [];
+        if (s !== "") {
+            const sw = est(s, vs) / 2;
+            boxes.push([cx - sw, vy - vs / 2, cx + sw, vy + vs / 2]);
+        }
+        if (pick !== null) {
+            const vw = est(pick[0], pick[1]) / 2;
+            const y = varY(pick[1]);
+            boxes.push([cx - vw, y - pick[1] / 2, cx + vw, y + pick[1] / 2]);
+        }
+        const sc = sinCos(Math.PI * (1 - fv));
+        const sn = sc[0];
+        const cs = sc[1];
+        const exit = rayExit(cx, cy, cs, -sn, boxes);
+        const hw = Math.min(Math.max(R * 0.035, 2), 6);
+        const from = exit > 0 ? exit + hw + 2 : 0;
+        const to = R - 1;
+        if (to - from >= 6) {
+            const bx = cx + from * cs;
+            const by = cy - from * sn;
+            const faded = g.lit && g.hv === null;
+            out.hits.push(valueHit(g, p.length));
+            const nd = poly([[bx + hw * sn, by + hw * cs], [cx + to * cs, cy - to * sn], [bx - hw * sn, by - hw * cs]], k.label, 1);
+            p.push(faded ? dim(nd) : nd);
+            const hub = circle(bx, by, hw, k.label, 1);
+            p.push(faded ? dim(hub) : hub);
+        }
+    }
+    p.push(text(minX, ly, g.minText, k.tick, k.text, "middle"));
+    p.push(text(maxX, ly, g.maxText, k.tick, k.text, "middle"));
+    if (s !== "") {
+        out.hits.push(valueHit(g, p.length));
+        p.push(textW(cx, vy, s, vs, k.label, "middle", 0, 700));
+    }
+    if (pick !== null) {
+        p.push(textW(cx, varY(pick[1]), pick[0], pick[1], g.varInk, "middle", 0, 600));
     }
     if (trendH > 0) {
         spark(out, k, g, input, PAD + 4, h - PAD - trendH, w - PAD - 4, h - PAD - 4);

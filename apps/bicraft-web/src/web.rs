@@ -341,11 +341,24 @@ fn shell() -> Shell {
     }));
     s.prefs = Some(Box::new(LocalStore));
     // the system's high contrast (Windows contrast themes force colours; others ask for more)
-    s.system_high_contrast = web_sys::window().is_some_and(|w| {
-        ["(forced-colors: active)", "(prefers-contrast: more)"]
-            .iter()
-            .any(|q| w.match_media(q).ok().flatten().is_some_and(|m| m.matches()))
-    });
+    let queries: Vec<web_sys::MediaQueryList> = web_sys::window()
+        .map(|w| {
+            ["(forced-colors: active)", "(prefers-contrast: more)"]
+                .iter()
+                .filter_map(|q| w.match_media(q).ok().flatten())
+                .collect()
+        })
+        .unwrap_or_default();
+    s.system_high_contrast = queries.iter().any(web_sys::MediaQueryList::matches);
+    // and as it changes while the page is open (read at each frame)
+    let mut last = s.system_high_contrast;
+    s.system_contrast = Some(Box::new(move || {
+        let now = queries.iter().any(web_sys::MediaQueryList::matches);
+        (now != last).then(|| {
+            last = now;
+            now
+        })
+    }));
     // each workspace file opens in a tab of its own, a document view on the server with its own
     // session (docs/webui.md, "Document tabs"); Open > Browse lists the workspace's files on
     // `bicraft-cli serve`

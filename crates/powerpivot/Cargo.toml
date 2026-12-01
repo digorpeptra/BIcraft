@@ -1,9 +1,15 @@
 [package]
 name = "bicraft-powerpivot"
-description = "L3: Excel Power Pivot workbooks: the data model backup in xl/model/item.data, its XML metadata and its VertiPaq data"
+description = "Reader of Excel Power Pivot data models (the xl/model backup, its XML metadata and VertiPaq data); part of BIcraft"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
+keywords = ["power-pivot", "excel", "vertipaq", "power-bi"]
+categories = ["parser-implementations"]
 
 [dependencies]
 bicraft-abf.workspace = true

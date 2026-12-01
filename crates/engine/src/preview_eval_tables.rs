@@ -37,6 +37,8 @@ use super::{
 
 /// Most rows a table function builds.
 const MAX_TABLE_ROWS: usize = 2_000_000;
+/// Most subtotal levels `SUMMARIZECOLUMNS` builds for its `ROLLUPADDISSUBTOTAL` arguments.
+const MAX_ROLLUP_LEVELS: usize = 1024;
 /// Deepest measure chain followed to guess a column's type.
 const MAX_TYPE_DEPTH: usize = 8;
 
@@ -742,8 +744,9 @@ impl Engine<'_, '_> {
     fn summarize_columns_eval(&mut self, args: &[Option<Expr>], s: &Scope) -> Result<(Tab, bool), Fail> {
         let f = "SUMMARIZECOLUMNS";
         let mut groups: Vec<ColId> = Vec::new();
-        // `ROLLUPADDISSUBTOTAL(column, "name")`: (position in `groups`, name of the flag column)
-        let mut rollup: Option<(usize, String)> = None;
+        // each `ROLLUPADDISSUBTOTAL(column, "name"…)`: its (position in `groups`, name of the
+        // flag column) pairs
+        let mut rollups: Vec<Vec<(usize, String)>> = Vec::new();
         let mut filters: Vec<Option<Expr>> = vec![None];
         let mut i = 0usize;
         while let Some(a) = arg(args, i) {
@@ -756,22 +759,29 @@ impl Engine<'_, '_> {
                     }
                     groups.push(c);
                 }
-                Expr::Call { name, args: ra, .. }
-                    if name.eq_ignore_ascii_case("ROLLUPADDISSUBTOTAL") && rollup.is_none() =>
-                {
-                    let (Some(col @ Expr::Column { .. }), Some(Expr::Str { value, .. }), 2) =
-                        (arg(ra, 0), arg(ra, 1), ra.len())
-                    else {
+                Expr::Call { name, args: ra, .. } if name.eq_ignore_ascii_case("ROLLUPADDISSUBTOTAL") => {
+                    if ra.is_empty() || ra.len() % 2 != 0 {
                         return unsupported(
-                            "ROLLUPADDISSUBTOTAL() in SUMMARIZECOLUMNS() other than (column, \"name\")",
+                            "ROLLUPADDISSUBTOTAL() in SUMMARIZECOLUMNS() other than (column, \"name\"…)",
                         );
-                    };
-                    let c = self.col_arg(col, &[], f)?;
-                    if groups.contains(&c) {
-                        return dax_error("SUMMARIZECOLUMNS(): a group-by column is given twice");
                     }
-                    rollup = Some((groups.len(), value.clone()));
-                    groups.push(c);
+                    let mut pairs = Vec::with_capacity(ra.len() / 2);
+                    for k in (0..ra.len()).step_by(2) {
+                        let (Some(col @ Expr::Column { .. }), Some(Expr::Str { value, .. })) =
+                            (arg(ra, k), arg(ra, k.saturating_add(1)))
+                        else {
+                            return unsupported(
+                                "ROLLUPADDISSUBTOTAL() in SUMMARIZECOLUMNS() other than (column, \"name\"…)",
+                            );
+                        };
+                        let c = self.col_arg(col, &[], f)?;
+                        if groups.contains(&c) {
+                            return dax_error("SUMMARIZECOLUMNS(): a group-by column is given twice");
+                        }
+                        pairs.push((groups.len(), value.clone()));
+                        groups.push(c);
+                    }
+                    rollups.push(pairs);
                 }
                 Expr::Call { name, .. }
                     if matches!(
@@ -801,8 +811,8 @@ impl Engine<'_, '_> {
         for c in &groups {
             cols.push(TCol::of(*c));
         }
-        // the subtotal flag comes after every group-by column, as the engine returns it
-        if let Some((_, name)) = &rollup {
+        // the subtotal flags come after every group-by column, as the engine returns them
+        for (_, name) in rollups.iter().flatten() {
             cols.push(TCol::named(name.clone(), Some(DataType::Boolean)));
         }
         for (n, e) in &items {
@@ -814,11 +824,25 @@ impl Engine<'_, '_> {
         let saved_outer = self
             .shadow
             .then(|| std::mem::replace(&mut self.outer, fc.child()));
-        // the detail level, then (with `ROLLUPADDISSUBTOTAL`) the level without the rolled-up
-        // column: its rows have that column blank and the flag column TRUE
-        let mut levels: Vec<Option<usize>> = vec![None];
-        if let Some((at, _)) = &rollup {
-            levels.push(Some(*at));
+        // the detail level, then the subtotal levels: a `ROLLUPADDISSUBTOTAL` of n columns rolls
+        // up its last 1, 2 … n columns (Desktop 2.160), and several of them cross their levels.
+        // A level's rows have its rolled-up columns blank and their flag columns TRUE.
+        let mut levels: Vec<Vec<usize>> = vec![Vec::new()];
+        for pairs in &rollups {
+            let mut next = Vec::new();
+            for level in &levels {
+                for keep in (0..=pairs.len()).rev() {
+                    let mut l = level.clone();
+                    l.extend(pairs.iter().skip(keep).map(|(at, _)| *at));
+                    next.push(l);
+                }
+            }
+            if next.len() > MAX_ROLLUP_LEVELS {
+                return unsupported(format!(
+                    "{f}() with more than {MAX_ROLLUP_LEVELS} subtotal levels"
+                ));
+            }
+            levels = next;
         }
         // items that are one aggregation each: evaluated for every combination by one grouped scan
         let mut direct = Vec::with_capacity(items.len());
@@ -845,11 +869,11 @@ impl Engine<'_, '_> {
                 let active: Vec<ColId> = groups
                     .iter()
                     .enumerate()
-                    .filter(|(gi, _)| Some(*gi) != rolled)
+                    .filter(|(gi, _)| !rolled.contains(gi))
                     .map(|(_, c)| *c)
                     .collect();
                 self.group_cols = active.clone();
-                let combos = self.combos(&fc, &active)?;
+                let combos = self.combos(&fc, &active, true)?;
                 // the sums of several columns in one pass
                 let sums: Vec<_> = direct.iter().flatten().copied().collect();
                 self.prefetch_sums(&sums, &fc, &active)?;
@@ -885,7 +909,7 @@ impl Engine<'_, '_> {
                     let mut row = Vec::with_capacity(cols.len());
                     let mut codes = combo.iter();
                     for (gi, c) in groups.iter().enumerate() {
-                        if Some(gi) == rolled {
+                        if rolled.contains(&gi) {
                             row.push(V::Blank);
                         } else {
                             let code = codes.next().copied().unwrap_or(0);
@@ -895,8 +919,8 @@ impl Engine<'_, '_> {
                             row.push(self.value_of_code(*c, code)?);
                         }
                     }
-                    if rollup.is_some() {
-                        row.push(V::Bool(rolled.is_some()));
+                    for (at, _) in rollups.iter().flatten() {
+                        row.push(V::Bool(rolled.contains(at)));
                     }
                     let inner = Scope {
                         fc: &sub,
@@ -1517,6 +1541,20 @@ impl Engine<'_, '_> {
                         if a == b { a } else { None }
                     }
                     "RELATED" | "IGNORE" | "MAXA" | "MINA" => first(self),
+                    // the expression's type, as CALCULATE (Desktop 2.160: an integer measure's
+                    // TOTALYTD is int64)
+                    "TOTALYTD"
+                    | "TOTALQTD"
+                    | "TOTALMTD"
+                    | "TOTALWTD"
+                    | "OPENINGBALANCEWEEK"
+                    | "OPENINGBALANCEMONTH"
+                    | "OPENINGBALANCEQUARTER"
+                    | "OPENINGBALANCEYEAR"
+                    | "CLOSINGBALANCEWEEK"
+                    | "CLOSINGBALANCEMONTH"
+                    | "CLOSINGBALANCEQUARTER"
+                    | "CLOSINGBALANCEYEAR" => first(self),
                     "LOOKUPVALUE" => first(self),
                     "FIRSTNONBLANKVALUE" | "LASTNONBLANKVALUE" => {
                         arg(args, 1).and_then(|a| self.static_type(a, d))

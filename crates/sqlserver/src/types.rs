@@ -176,6 +176,22 @@ impl TypeInfo {
         matches!(self.code, IMAGE | TEXT | NTEXT)
     }
 
+    /// Character data under a binary collation (`_BIN`, `_BIN2`; [MS-TDS] 2.2.5.1.2: the
+    /// collation's `fBinary` or `fBinary2` flag, bits 24 and 25 after the 20-bit LCID, and no
+    /// SQL collation sort id): the server compares such values exactly, except that trailing
+    /// spaces are ignored (SQL's padded comparison). `char`, `varchar`, `nchar`, `nvarchar` only
+    /// (`text` and `ntext` do not compare).
+    pub fn padded_text(&self) -> bool {
+        let Some(c) = self.collation else {
+            return false;
+        };
+        let [a, b, x, d, sort_id] = c;
+        let info = u32::from_le_bytes([a, b, x, d]);
+        matches!(self.code, BIGVARCHR | BIGCHAR | NVARCHAR | NCHAR)
+            && sort_id == 0
+            && info & (0b11 << 24) != 0
+    }
+
     /// A character type read in a code page (`char`, `varchar`, `text`).
     pub fn is_ansi_text(&self) -> bool {
         matches!(self.code, BIGVARCHR | BIGCHAR | TEXT)

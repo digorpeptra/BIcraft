@@ -1,9 +1,15 @@
 [package]
 name = "bicraft-render"
-description = "L4: renders report pages from a viewer snapshot to PNG (pure Rust: tiny-skia, skrifa, harfrust)"
+description = "Pure-Rust renderer of Power BI report pages to PNG and PDF (tiny-skia, skrifa, harfrust); part of BIcraft"
 version.workspace = true
 edition.workspace = true
 license = "(MIT OR Apache-2.0) AND OFL-1.1"
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
+keywords = ["power-bi", "report", "render", "png"]
+categories = ["rendering", "visualization"]
 
 [dependencies]
 serde_json.workspace = true

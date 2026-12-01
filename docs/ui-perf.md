@@ -90,7 +90,8 @@ Reading the table:
   row count, since the grids lay out only the rows in view.
 - What grows with the rows is engine work off the window's thread: opening (the M query that
   generates the table, evaluated in full) and the Power Query preview, which evaluates the
-  query at its step (5.7–9.1 s at a million rows). The window keeps drawing meanwhile.
+  query at its step (5.7–9.1 s at a million rows; since 2026-12-01 only the rows it shows, see
+  "Power Query preview and the row-by-row fallback" below). The window keeps drawing meanwhile.
 - The idle window settles: after a few frames it requests no repaint.
 
 ## Opening a file from disk
@@ -203,6 +204,45 @@ snapshot; the row-by-row evaluator runs only when the general evaluator cannot (
 first. Results are the same, real-number sums to their last digits (`preview_grid_tests.rs`);
 the memory is that of the storage engine, under the session's memory limit
 ([beyond-ram.md](beyond-ram.md)); the window's memory was not measured.
+
+## Measured on 2026-12-01: Power Query preview and the row-by-row fallback (G70)
+
+**Measured** on the same Windows 11 laptop (20 threads, 31 GB), `bicraft-cli run` of a release
+build with `CARGO_PROFILE_RELEASE_LTO=false` and `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16`
+(release-like, as above), before and after the change, each command run two or three times;
+other work may have been running on the machine. Synthetic files generated for the run and
+deleted after. BIcraft's own numbers only.
+
+| Command | Before | After |
+|---|---|---|
+| `query.preview` (1,000 rows) of a 1,000,000-row CSV: `Csv.Document`, promoted headers, types, an added column, a filter | 8.1–10.1 s | 84–306 ms |
+| `query.profile` (first 1,000 rows) of the same query | 8.5–15.3 s | 97–196 ms |
+| `query.preview` of the UI test's generated table (`List.Numbers`, `List.Transform`, `Table.FromColumns`, 1,000,000 rows) | 11.1–11.3 s | 8–26 ms |
+| A table visual of 100,000 groups and a measure over 3,000,000 rows (`perf.refresh`, warm) | `unsupported` (the 2,000,000-row cap) | 364–426 ms, drawn |
+| The same over 10,000,000 rows | `unsupported` | 353–388 ms, drawn |
+
+`elapsed_ms` of the command (the preview's) or `evaluation_ms` of the Performance analyzer (the
+visual's second refresh; the first, 4–15 s before and after, also builds the storage engine's
+columns from the loaded table). The previews return the same rows, columns and types before and
+after. The process's peak working set was the same before and after (about 1.0 GB at 3,000,000
+rows, 3.8 GB at 10,000,000, mostly the loaded table).
+
+What changed:
+
+- **The preview evaluates what it shows** (`crates/data/src/m/eval/prefix.rs`,
+  [formats/data-sources.md](formats/data-sources.md) "First rows only"): `Table.FirstN` with a
+  literal count, as `query.preview` and `query.profile` wrap the query, runs the steps that allow
+  it on their input's first rows, a filter on a few more, and stops `Csv.Document` after them.
+  Before, the query was evaluated whole and cut. A sort, a grouping or a join still evaluates its
+  input whole; `Csv.Document` still reads and decodes the whole file (most of the 84–306 ms
+  left).
+- **The row-by-row fallback streams its rows** (`crates/engine/src/preview.rs`,
+  `Eval::table_groups`): the grouping key of each row is computed a block of 65,536 rows at a
+  time (before: a 16-byte key and a copy of each grouping column's codes per row), and compressed
+  columns are read a block at a time instead of unpacked. It now reads any table the storage
+  engine reads (`SnapshotLimits::data_table_rows` defaults to that limit) and caps what grows
+  with the result instead: at most 2,000,000 groups a visual, the reason naming that cap. View as
+  keeps its own 2,000,000-row cap.
 
 ## Not covered
 

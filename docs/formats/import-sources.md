@@ -28,7 +28,11 @@ A VPAX holds no data. The storage statistics are returned by `file.open` as `sta
 per table `rows` (`RowsCount`), `columns_size` (sum of the columns' `TotalSize`),
 `user_hierarchies_size`, `total_size`, `referential_integrity_violations`, per column
 `cardinality`, `data_size`, `dictionary_size`, `hierarchies_size`, `total_size`, `encoding`;
-per relationship `used_size_from`, `used_size_to`, `missing_keys`, `invalid_rows`.
+per relationship `from` and `to` (`Table[Column]`, resolved through the `$ref`s), `used_size_from`,
+`used_size_to`, `missing_keys`, `invalid_rows`. While the model read from the file is not saved
+(the session has no file), `model.storage_stats` returns the same figures in its own shape, with
+`source: "vpax"` (no partitions, segments or refresh; `segments: true` is refused), so Analyze ›
+Storage statistics shows them; `file.open` of another file or `model.new` drops them.
 
 ## `.pbids` (Power BI data source file)
 
@@ -48,7 +52,22 @@ data starts from:
 | `sharepoint-list` | `url` | `SharePoint.Tables(url, [ApiVersion = 15])` |
 
 Other protocols (`powerbi-dataflows`, …) are refused with the list. The table has no columns
-until its query runs (Desktop shows the Navigator at this point; BIcraft does not).
+until its query runs (load them with `table.import`, or through the Navigator below).
+
+**Navigator.** Desktop opens a data source file into the Navigator of its source. BIcraft does
+the same through `source.navigate {path: "….pbids", connection?}` (`kind: "pbids"` is the default
+for the extension; `connection` 1-based, default 1). Each connection maps to Get data's own
+Navigator parameters: `tds` with a database to `{kind: "sqlserver", server, database, query?}`,
+`folder` to `{kind: "folder", path}`, `file` to `csv` (csv, txt, tsv), `excel` (xlsx, xlsm) or
+`json` by extension, `odata` to `{kind: "odata", url}`, `http` to `{kind: "web", url}`,
+`sharepoint-list` to `{kind: "sharepoint_list", url}`. A local file or folder is listed at once
+(a relative path is read from the `.pbids` file's folder; in server mode it must stay under the
+root); a database or a URL is not contacted: the answer gives its parameters (`navigate`) for
+the caller to run once credentials are set. `analysis-services`, a `tds` server without a
+database and other file types have no Navigator and are refused with the reason. `file.open`
+lists the same mapping per connection in its `connections`. In the app, opening a `.pbids` file
+opens Get data on its first connection: the Navigator of a local source, or the database or
+address filled in for Connect.
 
 ## `.pq`, `.m` and `.pqt` (Power Query)
 
@@ -98,12 +117,39 @@ absolute path (`C:\…`, `\\server\…`, `/a/b`) or a connection string (`server
 `pwd=`… with `;`), the model's `connectionString`, `server`, `database`, `url`, `path`,
 `account`, `domain` and credential properties, and strings of the model, report and other
 package text parts that read as a URL or an absolute path, or hold a URL inside a longer text
-(a text box sentence) (`$schema` URLs kept). Placeholders,
+(a text box sentence) (`$schema` URLs kept) or a path inside a sentence (from `C:\`, `\\server`
+or a `/a/b` after a space to the next space; a Windows path goes on over a space while the next
+word holds `\` or `/`). The names an item access navigates to (`Source{[Name = "db"]}`,
+`{[Schema = "dbo", Item = "Orders"]}`, `{[Name = …, Kind = "Database"]}`) are redacted too: a
+database (by the record's `Kind`, the `Database` or `Catalog` field, or a `Name` alone in its
+record, as after `Sql.Databases`) like a source's database argument, everywhere; a schema or an
+item only in the queries (`schema_N`, `item_N`), since it is often also a model table's name,
+which is kept. Placeholders,
 numbered in the order found: `server_N.redacted.invalid`, `database_N`, `C:\redacted\path_N.ext`
 (the extension kept), `https://redacted.invalid/url_N`, `connection_N`, `credential_N`, `text_N`;
-with `data`, stored text values become `value_N` (and the report's literals of them). Values
+with `data`, the stored text values of import and calculated tables become `value_N`, and so do
+the texts of the queries' literal data (Enter data's compressed JSON rows, inflated and written
+again; `#table` rows), the text literals inside braces of calculated tables' DAX (`DATATABLE`
+rows, `{…}` tables), every text literal of measures and calculated columns (but the format
+argument of `FORMAT`, which shapes the result; a comparison with a stored value still matches,
+while a literal the measure only shows, or compares with a name rather than data, changes too)
+and the report's literals of them, the same text always the same placeholder. Numbers, dates,
+times and logicals are kept, also where they are stored or written as text (Enter data keeps
+every cell as text and types it in a later step): replacing them would change the column types
+and the model's results. Values
 shorter than 4 characters are replaced only as whole strings and are not searched for in the
-output. `SecurityBindings` is left out. A PBIX keeps its stored rows (a table whose query was
-redacted is written from its stored columns, not run again); a PBIP copy is a new project
-without its `.pbi` folder. The written copy is opened again and searched byte by byte (each
-package part and the decompressed `DataModel`, UTF-8 and UTF-16LE); a survivor deletes it.
+output. `SecurityBindings` is left out. A `DataMashup` part (an older model's Power Query
+document, [pbix-package.md](pbix-package.md#mashup-datamashup-and-unappliedchanges)) is read:
+the members of its section documents are scanned like the model's queries (also those found
+only there), its M documents rewritten like them (the same placeholders; with `data`, their
+literal data too), its permissions, metadata XML and other text parts like text parts; its
+permission bindings are kept, so Desktop may not trust the copy's permissions (untested). A
+`DataMashup` that does not read fails the command. A PBIX keeps its stored rows (a table whose
+query was redacted is written from its stored columns, not run again); a PBIP copy is a new project whose
+`.pbi` folder holds only `cache.abf`, rebuilt from the source's the same way (aligned with the
+cache's model as `file.convert` does; when that fails the copy has no cache and the result's
+notes say why); the source's `localSettings.json`, `editorSettings.json` and other `.pbi` files
+are machine and editor state and are not copied. The written copy is opened again and searched
+byte by byte (each package part, the decompressed `DataModel` and `cache.abf`, each part of the
+`DataMashup` with its ZIPs opened, UTF-8 and UTF-16LE), and its queries (the `DataMashup`'s
+too) for the navigated schema and item names; a survivor deletes it. Not tried on a PBIX that Desktop saved with a `DataMashup` part.

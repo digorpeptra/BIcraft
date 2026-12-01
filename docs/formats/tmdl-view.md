@@ -47,10 +47,23 @@ createOrReplace
 - A successful Apply is one undo step and answers `{applied: [{kind, name, table?, action:
   added|replaced}], warnings}`.
 
+## Format
+
+`tmdl.format {script}` (read-only, the TMDL view's **Format**, the palette's Format TMDL script)
+lays a script out anew with BIcraft's TMDL writer: the script is read as Apply reads it, and each
+object it declares is written back as `tmdl.script` writes it (tabs, one blank line between
+objects, the writer's order of properties; members under one `ref table`). A script with a
+`database` or `model` entry is written as Script model writes the whole model. The result is
+read again and must declare the same objects with the same definitions, else nothing changes and
+an error says so; a script that does not parse gets the `line L, column C` error Apply gives.
+Formatting a formatted script changes nothing. Answers `{script, changed}`. Desktop's own
+Format layout was not compared; this is BIcraft's writer's layout.
+
 ## UI
 
-The TMDL view (its status bar icon; the palette's Script TMDL and Apply TMDL script) has script tabs along the bottom (new,
-rename, duplicate, close), the editor, **Apply** (Ctrl+Enter), **Script model** and **Copy**.
+The TMDL view (its status bar icon; the palette's Script TMDL, Apply TMDL script and Format TMDL
+script) has script tabs along the bottom (new, rename, duplicate, close), the editor, **Apply**
+(Ctrl+Enter), **Script model**, **Copy** and **Format** (a text typed while it runs wins).
 Script TMDL is on the Data pane's table and field menus and on the Model explorer's model,
 table, measure and function menus. A failed Apply shows Error with the message and Go to line L,
 column C, which puts the editor's cursor there.

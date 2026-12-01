@@ -24,8 +24,8 @@
 //! - **Live region**: when Ctrl+F6 or F6 moves the focus into a section, the status bar, a
 //!   polite live region ([`live_region`]), names it ("Focus: Data pane").
 //! - **Data pane tables**: Alt+Shift+1 collapses every table, Alt+Shift+9 expands them all
-//!   (Desktop's keys), in the Report view's Data pane and the Model view's; the live region says
-//!   so.
+//!   (Desktop's keys), in the Report view's Data pane, the Model view's and the DAX query view's;
+//!   on a Model tab, every branch of its tree; the live region says so.
 //! - **The canvas's visuals** take the focus one by one, in the report's tab order
 //!   (`crate::visual_focus`).
 //!
@@ -574,9 +574,10 @@ fn sections_keys(app: &mut App, ctx: &Context) {
 }
 
 /// Alt+Shift+1 collapses every table of the Data pane, Alt+Shift+9 expands them all (Desktop's
-/// keys; the Report view's Data pane and the Model view's), wherever the focus is; the live
-/// region says so. The digit is read from the physical key, so a layout where Shift+1 types
-/// another character (US `!`) or the digit (AZERTY) works alike.
+/// keys; the Report view's Data pane, the Model view's and the DAX query view's), wherever the
+/// focus is; on a Model tab, every branch of its tree. The live region says so. The digit is
+/// read from the physical key, so a layout where Shift+1 types another character (US `!`) or
+/// the digit (AZERTY) works alike.
 fn tables_keys(app: &mut App, ctx: &Context) {
     let hit = ctx.input(|i| {
         i.events.iter().find_map(|e| match e {
@@ -608,21 +609,58 @@ fn tables_keys(app: &mut App, ctx: &Context) {
         .filter_map(|t| t.get("name")?.as_str().map(|n| format!("t:{n}")))
         .take(10_000)
         .collect();
-    let set = match app.tab {
-        crate::app::Tab::Report if app.prefs.panes.data => &mut app.panes.open,
-        crate::app::Tab::Model => &mut app.model_view.explorer.open,
+    use crate::model_explorer::Tab as Pane;
+    let model = app.loaded.as_ref().and_then(|d| d.snap.get("model").cloned());
+    let model = model.unwrap_or(serde_json::Value::Null);
+    // a Model tab rolls up or unrolls every branch of its tree
+    let mut branches = false;
+    match app.tab {
+        crate::app::Tab::Report if app.prefs.panes.data => {
+            let set = &mut app.panes.open;
+            set.retain(|k| !k.starts_with("t:"));
+            if open {
+                set.extend(tables);
+            }
+        }
+        crate::app::Tab::Model => {
+            let e = &mut app.model_view.explorer;
+            branches = e.tab == Pane::Model;
+            e.set_all(open, &model);
+        }
+        // the DAX query view's Data pane: its own tree, or its Model tab
+        crate::app::Tab::Query if !app.cmd.dax_query.data.hidden => {
+            let d = &mut app.cmd.dax_query.data;
+            if d.tab == Pane::Model {
+                branches = true;
+                d.model.tab = Pane::Model;
+                d.model.set_all(open, &model);
+            } else {
+                d.open.clear();
+                d.open_hierarchies.clear();
+                if open {
+                    d.open.extend(
+                        tables
+                            .iter()
+                            .filter_map(|t| t.strip_prefix("t:"))
+                            .map(str::to_string),
+                    );
+                }
+            }
+        }
         _ => {
             app.status = l
                 .t("No Data pane in this view", "Pas de volet Données dans cette vue")
                 .to_string();
             return;
         }
-    };
-    set.retain(|k| !k.starts_with("t:"));
-    if open {
-        set.extend(tables);
     }
-    app.status = if open {
+    app.status = if branches {
+        if open {
+            l.t("All branches expanded", "Toutes les branches développées")
+        } else {
+            l.t("All branches collapsed", "Toutes les branches réduites")
+        }
+    } else if open {
         l.t("All tables expanded", "Toutes les tables développées")
     } else {
         l.t("All tables collapsed", "Toutes les tables réduites")

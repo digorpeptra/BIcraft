@@ -16,7 +16,9 @@ literals, `null` in comparisons, `$orderby` null order), *JSON Format* (`@odata.
 `@odata.nextLink`, `IEEE754Compatible`, primitive value representations; v3 JSON light names
 `odata.metadata`, `odata.nextLink`) and *CSDL XML Representation* (`EntityContainer`,
 `EntitySet`, `EntityType`, `BaseType`, `Property`, `EnumType`, `TypeDefinition`, schema
-`Alias`). The tests run against an in-process HTTP server of our own
+`Alias`); for v2 and v3 services (2026-12-01, G69), the OData v2/v3 protocol documents *Atom
+Format* and *JSON Verbose Format* (`d`, `results`, `__next`, `EntitySets`, `__metadata`), RFC
+4287 (Atom) and RFC 5023 (AtomPub service documents, `xml:base`). The tests run against an in-process HTTP server of our own
 (`crates/webdata/src/fake.rs`); no Desktop capture and no public service were used, and the M
 shapes were not compared with a file Desktop saved.
 
@@ -56,10 +58,13 @@ Any other option is refused (`Error::UnsupportedSource`). A status outside 200�
 
 **Get data › Web** (`source.navigate {kind: web, url}`) reads the URL once, then lists it as a
 JSON file when its first non-blank byte is `{` or `[` (`Json.Document(Web.Contents(url))`), as a
-delimited text file otherwise (`Csv.Document(Web.Contents(url),[Delimiter=…, Encoding=…,
-QuoteStyle=QuoteStyle.Csv])`, the header and type steps of a local file), and refuses an HTML or
-XML page (`<`): `Web.Page` and `Web.BrowserContents` are not implemented. The item is named
-after the last segment of the URL's path without its extension (else the host).
+delimited text file when it does not start with `<` (`Csv.Document(Web.Contents(url),[Delimiter=…,
+Encoding=…, QuoteStyle=QuoteStyle.Csv])`, the header and type steps of a local file), and as the
+tables of an HTML page (2026-12-01, G69: `Web.Page(Web.Contents(url))`, each table with rows an
+item, [data-sources.md](data-sources.md), *Navigator (Get data)* and *Library*, Web pages). An XML document is
+refused (read it with `Xml.Tables(Web.Contents(url))`); `Web.BrowserContents` is not
+implemented. A JSON or text item is named after the last segment of the URL's path without its
+extension (else the host).
 
 ## OData.Feed
 
@@ -77,6 +82,25 @@ options:
 Any other option (`IncludeAnnotations`, `OmitValues`, `ApiKeyName`, …) is refused. Requests send
 `Accept: application/json;odata.metadata=minimal;IEEE754Compatible=true` and
 `OData-MaxVersion: 4.0`; the `$metadata` request sends `Accept: application/xml`.
+
+### Formats
+
+Requests accept JSON light first (`Accept: application/json;odata.metadata=minimal;
+IEEE754Compatible=true`), then plain JSON, Atom (`application/atom+xml`, `application/atomsvc+xml`)
+and XML, with `OData-MaxVersion: 4.0` and `MaxDataServiceVersion: 3.0`. Since 2026-12-01 (G69) a
+v2 or v3 service's other answers are read too, rewritten into the JSON light shape before
+anything else looks at them (`crates/webdata/src/legacy.rs`):
+
+| Answer | Read as |
+|---|---|
+| AtomPub service document (`<service>`) | each `workspace`'s `collection`: name its `atom:title` (else its `href`), URL its `href` resolved against `xml:base` (else the service root); the `$metadata` beside `xml:base` |
+| Atom feed (`<feed>`) or entry | each `entry`'s `m:properties` (in its `content`, or in the entry for a media entry): `m:null="true"` null, `Edm.Boolean` values logical, the others their text, read by the column's type below; complex values left out; the entity set from the feed's `self` link (else the URL's last segment); `<link rel="next">` resolved against `xml:base` |
+| verbose JSON `{"d": …}` | `d.EntitySets` (a list of names): a service document; `d.results` (with `d.__next`) or a `d` list (v1): an entity set's page, named after the URL's last segment, `$metadata` beside it; `__metadata` and deferred navigation properties are not columns |
+
+Such a service is *legacy*: a date literal in a folded filter is written
+`datetime'YYYY-MM-DDT00:00:00'` (v2 and v3 have no date type). The XML is read without a DTD,
+with a node cap (8 million) and the depth check of `$metadata`. An Atom or XML error body gives
+its `message` element's text.
 
 ### Navigation
 
@@ -114,7 +138,7 @@ up to 32 levels, aliases resolved), in `$metadata` order:
 | EDM type | M type | JSON value read |
 |---|---|---|
 | `Edm.String`, `Edm.Guid`, an enumeration | text | a string |
-| `Edm.Boolean` | logical | `true` / `false` |
+| `Edm.Boolean` | logical | `true` / `false` (or the texts `"true"` / `"false"`) |
 | `Edm.SByte`, `Edm.Byte`, `Edm.Int16`, `Edm.Int32`, `Edm.Int64` | `Int8`, `Int16` (both), `Int16`, `Int32`, `Int64` | a number or a string of digits (`IEEE754Compatible`), range-checked |
 | `Edm.Single`, `Edm.Double` | `Single`, `Double` | a number, or `"INF"`, `"-INF"`, `"NaN"`, a numeric string |
 | `Edm.Decimal` | decimal | a number (its JSON text) or a numeric string, exact |
@@ -164,7 +188,7 @@ origin is refused.
 
 Windows authentication and OAuth sign-in (Basic, Web API key and a supplied bearer token are
 read since 2026-11-20, [sharepoint.md](sharepoint.md)), the privacy firewall,
-`Web.Page`, `Web.BrowserContents`, `Web.Headers`, the binary's metadata, OData Atom/XML payloads
-(v2/v3 services that do not answer JSON), singletons, function imports, `$expand` and navigation
+`Web.BrowserContents`, `Web.Headers`, the binary's metadata, singletons, function imports,
+`Edm.Time` (v3 durations), Atom `$links` and inline expansions, `$expand` and navigation
 columns, complex and collection columns, `$count`, delta links, OData batch requests (SharePoint:
 [sharepoint.md](sharepoint.md)). See docs/gaps.md, G69.

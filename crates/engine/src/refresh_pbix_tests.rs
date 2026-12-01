@@ -6,6 +6,7 @@
 use std::path::Path;
 
 use bicraft_pbix::structural::DataModelEditor;
+use bicraft_vertipaq::CellValue;
 use serde_json::{Value, json};
 
 use super::*;
@@ -511,6 +512,13 @@ fn a_large_table_refreshes_within_the_memory_limit() {
     let mut s = Session::new();
     run(&mut s, "file.open", json!({"path": path, "data_root": data}));
     std::fs::write(&csv, lines(250_000, 11)).unwrap();
+    let part = bicraft_opc::Package::open(&path)
+        .unwrap()
+        .get(bicraft_pbix::DATA_MODEL)
+        .unwrap()
+        .data
+        .len();
+    let held = editor(&path).backup_len() + part;
     let pool: &'static bicraft_mem::Pool = Box::leak(Box::new(bicraft_mem::Pool::new()));
     let limit = 256usize << 20;
     pool.set_limit(Some(limit));
@@ -518,8 +526,9 @@ fn a_large_table_refreshes_within_the_memory_limit() {
     let out = run(&mut s, "model.refresh", json!({}));
     assert_eq!(out["tables"][0]["rows"], 250_000, "{out}");
     let st = pool.stats();
-    // the rows were counted (3 columns of 250,000 values), under the limit, then given back
-    assert!(st.peak > 250_000 * 3 * 40, "{st:?}");
+    // the rows were counted on top of the part and its backup (3 columns of 250,000 values: a
+    // 4-byte code and a 4-byte data id each at least), under the limit, then given back
+    assert!(st.peak > held + 250_000 * 3 * 8, "{st:?}");
     assert!(st.peak <= limit, "{st:?}");
     assert_eq!(st.used, 0, "{st:?}");
     assert_eq!(editor(&path).row_count("Lines").unwrap(), Some(250_000));

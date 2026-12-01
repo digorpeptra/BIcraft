@@ -74,19 +74,19 @@ pub(crate) fn open(path: &Path) -> Result<Imported, String> {
         model.name = stem.to_string();
     }
     let rows: u64 = wb.tables.iter().map(|t| t.rows() as u64).sum();
+    let mut tables = Vec::with_capacity(wb.tables.len());
+    for t in wb.tables {
+        let mut columns = Vec::with_capacity(t.columns.len());
+        for (name, values) in t.columns {
+            columns.push(ColumnValues::new(name, values).map_err(|e| at(&e.to_string()))?);
+        }
+        tables.push(TableValues {
+            name: t.name,
+            columns,
+        });
+    }
     let data = StructuralData {
-        tables: wb
-            .tables
-            .into_iter()
-            .map(|t| TableValues {
-                name: t.name,
-                columns: t
-                    .columns
-                    .into_iter()
-                    .map(|(name, values)| ColumnValues { name, values })
-                    .collect(),
-            })
-            .collect(),
+        tables,
         columns: Vec::new(),
     };
     let part = bicraft_pbix::fresh::build_data_model_at(&model, &data, filetime_now()?).map_err(|e| {

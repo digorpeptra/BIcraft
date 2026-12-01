@@ -13,6 +13,8 @@ pub const SQL_BATCH: u8 = 0x01;
 pub const REPLY: u8 = 0x04;
 pub const LOGIN7: u8 = 0x10;
 pub const PRELOGIN: u8 = 0x12;
+/// An SSPI message: the client's next Windows authentication token ([MS-TDS] 2.2.6.8).
+pub const SSPI_MESSAGE: u8 = 0x11;
 /// Status bit: end of message.
 const EOM: u8 = 0x01;
 

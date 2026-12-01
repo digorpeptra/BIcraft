@@ -170,10 +170,12 @@ fn the_presets_write_query_reduction_and_turn_default_interactions_off() {
     );
     assert_eq!(out["changed"], true);
     assert_eq!(out["preset"], "query_reduction");
+    // Power BI Desktop 2.160.1151.0 saves the preset with its four options, the slicers' Apply
+    // buttons off (the Filters pane's single Apply button on)
     assert_eq!(
         s.report.as_ref().unwrap().extra["slowDataSourceSettings"],
-        json!({"isCrossHighlightingDisabled": true, "isSlicerSelectionsButtonEnabled": true,
-               "isApplyAllButtonEnabled": true})
+        json!({"isCrossHighlightingDisabled": true, "isSlicerSelectionsButtonEnabled": false,
+               "isFilterSelectionsButtonEnabled": false, "isApplyAllButtonEnabled": true})
     );
     // a selection in the chart no longer reaches the card by default
     run(
@@ -202,27 +204,25 @@ fn the_presets_write_query_reduction_and_turn_default_interactions_off() {
     assert_eq!(out["preset"], "customized");
     assert_eq!(
         s.report.as_ref().unwrap().extra["slowDataSourceSettings"],
-        json!({"isCrossHighlightingDisabled": true, "isFilterSelectionsButtonEnabled": true})
+        json!({"isCrossHighlightingDisabled": true, "isSlicerSelectionsButtonEnabled": false,
+               "isFilterSelectionsButtonEnabled": true, "isApplyAllButtonEnabled": false})
     );
     assert_eq!(
         s.snapshot()["report"]["settings"]["query_reduction"],
         json!({"preset": "customized", "disable_cross_highlighting": true, "slicers": "instantly",
                "filters": "apply_buttons"})
     );
-    // Interactivity: Desktop's default, nothing left in the file
+    // Interactivity: Desktop's default, saved as its four options off
     let out = run(
         &mut s,
         "report.query_reduction",
         json!({"preset": "interactivity"}),
     );
     assert_eq!(out["preset"], "interactivity");
-    assert!(
-        s.report
-            .as_ref()
-            .unwrap()
-            .extra
-            .get("slowDataSourceSettings")
-            .is_none()
+    assert_eq!(
+        s.report.as_ref().unwrap().extra["slowDataSourceSettings"],
+        json!({"isCrossHighlightingDisabled": false, "isSlicerSelectionsButtonEnabled": false,
+               "isFilterSelectionsButtonEnabled": false, "isApplyAllButtonEnabled": false})
     );
     assert_eq!(
         run(
@@ -245,8 +245,8 @@ fn check_kept(s: &Session, label: &str) {
     assert_eq!(r.extra["settings"]["pauseQueries"], true, "{label}");
     assert_eq!(
         r.extra["slowDataSourceSettings"],
-        json!({"isCrossHighlightingDisabled": true, "isSlicerSelectionsButtonEnabled": true,
-               "isApplyAllButtonEnabled": true}),
+        json!({"isCrossHighlightingDisabled": true, "isSlicerSelectionsButtonEnabled": false,
+               "isFilterSelectionsButtonEnabled": false, "isApplyAllButtonEnabled": true}),
         "{label}"
     );
     assert_eq!(

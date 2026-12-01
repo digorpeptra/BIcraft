@@ -159,7 +159,7 @@ struct RowCriteria {
 }
 
 fn is_ci(v: &Value) -> bool {
-    matches!(v, Value::Function(f) if matches!(&**f, Func::Native(Native::Comparer { ignore_case: true })))
+    matches!(v, Value::Function(f) if matches!(&**f, Func::Native(Native::Comparer { ignore_case: true, .. })))
 }
 
 fn row_criteria(v: &Value, whole_row: bool) -> Res<RowCriteria> {
@@ -650,6 +650,7 @@ fn combine_columns_to_record(interp: &mut Interp, a: &[Value]) -> Res<Value> {
         interp.tick(1)?;
         let rec = Value::Record(Rc::new(Record {
             names: field_names.clone(),
+            view_error: false,
             values: src
                 .iter()
                 .map(|&i| r.get(i).cloned().unwrap_or(Value::Null))
@@ -758,9 +759,9 @@ fn type_name(ty: &MType) -> String {
     }
 }
 
-/// `Table.Schema`: one row per column (name, position, type name, kind, nullable); the
-/// columns about native types and precision are null.
-fn schema(interp: &mut Interp, a: &[Value]) -> Res<Value> {
+/// `Table.Schema`: one row per column (name, position, type name, kind, nullable, and the facets
+/// its type carries); the other columns are null.
+pub(crate) fn schema(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let t = tbl(arg(a, 0))?.clone();
     let rows: Vec<Vec<Value>> = t
         .columns
@@ -775,6 +776,16 @@ fn schema(interp: &mut Interp, a: &[Value]) -> Res<Value> {
                 Value::Logical(c.ty.nullable),
             ];
             row.resize(SCHEMA_COLUMNS.len(), Value::Null);
+            // the facets `Type.ReplaceFacets` set
+            for (name, _) in super::types::FACETS {
+                if let Some(slot) = SCHEMA_COLUMNS
+                    .iter()
+                    .position(|n| *n == name)
+                    .and_then(|i| row.get_mut(i))
+                {
+                    *slot = super::types::facet_value(&c.ty, name);
+                }
+            }
             row
         })
         .collect();

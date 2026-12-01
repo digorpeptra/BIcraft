@@ -48,9 +48,10 @@ draws the values with it.
 | percentage | `0.00%`, thousands off by default as in Desktop's card | Custom (fr-FR UI, see below) |
 | currency `$` | `\$#,0.00;(\$#,0.00);\$#,0.00` | Currency, "$ English (United States)" |
 | currency `€` | `#,0.00 "€";-#,0.00 "€";#,0.00 "€"` (Desktop's) | Currency, "€ Euro (123 €)" |
-| other currency | symbol then number: `£#,0.00`, `"CHF "#,0.00` | Custom (drawn right) |
+| other currency | one sign then the number (`£#,0.00`, `₩#,0.00`); a longer symbol quoted with a space (`"CHF "#,0.00`, `"R$ "#,0.00`) | Custom (drawn right) |
 | scientific | `0.00E+000` (Desktop's) | Scientific |
 | date | Short Date `d`, Long Date `D`, General Date `G`, Long Time `T`, Short Time `t` (Desktop's); any other code as given (`dd/MM/yyyy`) | the named format, or the code's own entry |
+| date (more) | the card's other entries, as written: `yyyy-MM-dd`, `dd/MM/yyyy`, `MM/dd/yyyy`, `dd.MM.yyyy`, `d MMMM yyyy`, `MMMM d, yyyy`, `dddd d MMMM yyyy`, `dd-MMM-yyyy`, `MMM d`, `MMMM yyyy`, `MMM yyyy`, `"Q"q yyyy`, `yyyy`, `yyyy-MM-dd HH:mm:ss`, `dd/MM/yyyy HH:mm`, `MM/dd/yyyy hh:mm AM/PM`, `HH:mm`, `HH:mm:ss`, `hh:mm AM/PM` | not compared |
 | custom | the code as typed (at most 255 characters, the schema's `maxLength`) | Custom |
 
 Scientific and General formats, and a negative value under a format with its own negative
@@ -95,8 +96,11 @@ ticked); the renderer does the same. An `L` literal (BIcraft's earlier files) re
 The preview evaluates the visual without its sparklines, then, per sparkline, one flat table of
 the visual's grouping columns (a table's columns; a matrix's row and column fields), the X axis
 and the measure, under the visual's filters. Each data row gets the points of its group:
-`{"sparkline": [[x, y], …]}`, sorted by X (numbers by value, text, so ISO dates, as text; a
-sort-by column is not followed), at most 52 (the first ones). The total row gets the points of
+`{"sparkline": [[x, y], …]}`, sorted by X (numbers by value, text, so ISO dates, as text), at
+most 52 (the first ones). An X column with a model sort-by column (`sortByColumn`: a month name
+sorted by the month number) is sorted by that column instead, as the visual's own rows and axes
+are: the flat table also holds the sort-by column (once, when it is already one of its fields),
+which orders the points and is not shown (2026-11-28). The total row gets the points of
 one more flat table without the grouping columns (the X axis and the measure under the visual's
 filters: the total's filter context), as Desktop draws a sparkline in a table's and a matrix's
 Total row ("Seen in Desktop" below). A matrix's subtotal levels (`data.subtotals`, one per
@@ -115,6 +119,29 @@ in the column (rows, totals and subtotals) is a number or a date (an ISO text, a
 puts each point at its X on the column's range, from the smallest X to the largest, so cells
 share one X scale as in Desktop ("Seen in Desktop" below; one X in the whole column: the middle);
 a text X axis, and a column sparkline, spread their points evenly over the cell.
+
+Each point of a cell (rows and Total row) has a tooltip in the page's hit map, so the app shows
+it under the pointer: the X axis's name and the point's X, the values' name and the point's
+value (the data column's `x_name`, the X columns' names, and `y_name`, the measure's default
+name such as "Sum of Amount"), both written with the default formats. A point's region is a
+strip of the cell's height from halfway to the point before to halfway to the next; a click
+there selects the row, as a click beside the sparkline does (2026-11-28). Desktop's own point
+tooltip has not been looked at.
+
+**No shared Y scale.** Each cell keeps its own Y range, as Desktop draws it ("Seen in
+Desktop"). The public schemas BIcraft reads have no property for a Y scale shared across rows:
+the `SparklineData` expression of `semanticQuery` 1.0.0–1.4.0 holds `Measure`, `Groupings`,
+`PointsPerSparkline` and `ApplyCalculationGroupTo` only, and the theme schema's `sparklines`
+object `chartType`, `dataColor`, `markerColor`, `markerShape`, `markerSize`, `markers` and
+`strokeWidth` only; BIcraft adds none of its own.
+
+**`ApplyCalculationGroupTo` is written and read, not evaluated.** The preview evaluates the
+measure once per X value under the visual's filters, a calculation group's selection included,
+which applies a calculation item to each point (`Point`). What `Sparkline` (the calculation
+group over the whole sparkline) changes in the values is not stated by the documentation or the
+schema ("the granularity of the sparkline measure in the calculation group evaluation"), and the
+query Desktop sends for it has not been observed, so BIcraft does not guess it: a file with
+`Sparkline` is drawn with the per-point values.
 
 ### Seen in Desktop (2.159.1231.0, 2026-11-23)
 

@@ -440,6 +440,105 @@ fn coverage_oracle_matches_the_engine() {
     );
 }
 
+/// The 2026-11-25 cases of gap G30 (`tests/dax_leftovers`, recorded on Desktop 2.160): every
+/// query of the calendar, week-balance and leftover tests (`dax_calendar_tests.rs`,
+/// `dax_leftovers_tests.rs`) on the same models, `FORMAT` with letters before and after the
+/// number, and `SUMMARIZECOLUMNS` candidates and subtotal levels.
+/// An engine error must be an error here; refusals are counted and capped.
+#[test]
+fn leftovers_oracle_matches_the_engine() {
+    const KNOWN: &[(&str, &str)] = &[
+        (
+            "rus-sc-r10",
+            "ISSUBTOTAL in a SUMMARIZECOLUMNS expression: the engine fails, bicraft returns rows",
+        ),
+        (
+            "fmt-lead-g06",
+            "FORMAT \". M 0\": the engine keeps a literal between the decimal point and a fraction \
+             digit placeholder in place (5. M 0), bicraft puts it after the fraction",
+        ),
+    ];
+    // refused, not wrong (none left)
+    const REFUSED: &[&str] = &[];
+    let doc: Value = serde_json::from_str(include_str!("../dax_leftovers/expected.json")).unwrap();
+    let dir = TempDir::new("engine-dax-leftovers-oracle");
+    let session = |name: &str, bim: &str| {
+        let path = dir.path().join(format!("{name}.bim"));
+        std::fs::write(&path, bim).unwrap();
+        let mut s = Session::new();
+        s.execute("file.open", &json!({ "path": path })).unwrap();
+        s
+    };
+    let mut win = session("win", include_str!("../window_functions/model.bim"));
+    let mut cal = session("cal", include_str!("../dax_leftovers/calendar.bim"));
+    let mut week = session("week", include_str!("../dax_leftovers/weekly.bim"));
+    let (mut agree, mut refused, mut known, mut wrong) = (0usize, Vec::new(), 0usize, Vec::new());
+    let entries = doc["queries"].as_array().unwrap();
+    for q in entries {
+        let id = q["id"].as_str().unwrap();
+        let query = q["query"].as_str().unwrap();
+        let s = match q["model"].as_str().unwrap() {
+            "win" => &mut win,
+            "cal" => &mut cal,
+            "week" => &mut week,
+            other => panic!("{id}: unknown model {other}"),
+        };
+        let got = s.execute("dax.evaluate", &json!({"query": query, "max_rows": 100_000}));
+        let verdict = match (q.get("error").is_some(), got) {
+            (true, Err(_)) => Ok(()),
+            (true, Ok(_)) => Err("the engine fails, bicraft returns rows".to_string()),
+            (false, Err(e)) if e.contains("not supported") => {
+                if !REFUSED.contains(&id) {
+                    refused.push(format!("{id}: {e}"));
+                }
+                continue;
+            }
+            (false, Err(e)) => Err(format!("bicraft fails: {e}")),
+            (false, Ok(v)) => match compare(
+                &v["results"],
+                &q["results"],
+                q["ordered"].as_bool().unwrap_or(false),
+            ) {
+                Ok(types) if types.is_empty() => Ok(()),
+                Ok(types) => Err(types.join(", ")),
+                Err(d) => Err(d),
+            },
+        };
+        match verdict {
+            Ok(()) => agree += 1,
+            Err(_) if KNOWN.iter().any(|(k, _)| *k == id) => known += 1,
+            Err(d) => wrong.push(format!(
+                "{id}: {d}
+    {query}"
+            )),
+        }
+    }
+    println!(
+        "dax leftovers oracle: {agree}/{} agree, {} refused as listed, {known} known differences",
+        entries.len(),
+        REFUSED.len()
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} results differ from the engine:
+{}",
+        wrong.len(),
+        wrong.join(
+            "
+"
+        )
+    );
+    assert!(
+        refused.is_empty(),
+        "queries refused that are not listed:
+{}",
+        refused.join(
+            "
+"
+        )
+    );
+}
+
 /// Compares our results with the engine's; returns the column type differences.
 fn compare(ours: &Value, theirs: &Value, ordered: bool) -> Result<Vec<String>, String> {
     let (ours, theirs) = (

@@ -20,6 +20,7 @@ the public tests need neither Windows nor the engine.
 | `xtask/src/oracles/dax_corpus_data.rs` | Authoring source of the corpus; `cargo xtask dax-corpus` regenerates `corpus.json` |
 | `crates/engine/tests/calc_tables/expected.json` | The columns and rows the engine stores for the calculated tables of `probes.json` (G21) |
 | `crates/engine/tests/dax_queries/expected.json`, `crates/engine/tests/dax_coverage/expected.json` | The engine's results for the `dax.evaluate` query corpora (M9.4; see *Query results* below) |
+| `crates/engine/tests/dax_leftovers/` | The engine's results for the 2026-11-25 evaluator cases: calendars, `ADDMISSINGITEMS` subtotals, `TOPNSKIP`, `FORMAT` letters (G30; see *Leftovers and calendars* below) |
 
 `cargo test -p bicraft-dax --test oracle -- --nocapture` prints the figures and the
 disagreements. With `BICRAFT_ORACLE_REPORT=<file>` it also writes them as a Markdown table (the one
@@ -544,6 +545,32 @@ What the engine showed (each rule is implemented and has entries):
 
 See the test output; the figures are in `docs/formats/dax-functions.md` §"Evaluator coverage".
 
+## Leftovers and calendars: `tests/dax_leftovers` (G30, 2026-12-01)
+
+A fourth `dax.evaluate` corpus holds the engine's results for the cases added on 2026-11-25
+(gap G30): calendar-based time intelligence, `ADDMISSINGITEMS` with `ROLLUPISSUBTOTAL`,
+`TOPNSKIP` and its ties, wildcards, visual-calculation forms outside a visual calculation, week
+balances and unquoted letters in `FORMAT` number formats.
+
+| File | What it is |
+|---|---|
+| `crates/engine/tests/dax_leftovers/calendar.bim` | Synthetic model, ours: the calendars model of `dax_calendar_tests.rs` (a `Cal` table with Gregorian calendars with and without time-related columns, a fiscal one and a Year–Month–Quarter one without a Date category; a `Biz` table with its own calendar; a `Stock` fact) |
+| `crates/engine/tests/dax_leftovers/weekly.bim` | Synthetic model, ours: the week-balance model of `dax_leftovers_tests.rs` |
+| `crates/engine/tests/dax_leftovers/queries.json` | 510 queries, ours: every query of `dax_calendar_tests.rs` and `dax_leftovers_tests.rs` (`cal-`, `week-`, `win-`; `win` runs on `tests/window_functions/model.bim`) and probes of the rules left open (`cpx-`, `dip-`, `ymq-`, `greg-`, `ami-`, `rus-`, `tns-`, `sc-`, `fmt-`; and on 2026-12-01 `sc-own-`, `rus-sc-`, `fmt-lead-`) |
+| `crates/engine/tests/dax_leftovers/expected.json` | The engine's columns and rows per query, or `error` (Power BI Desktop 2.160.1151.0, locale 1033) |
+| `leftovers_oracle_matches_the_engine` in `crates/engine/tests/model/dax_query_tests.rs` | Opens each model with `file.open`, runs each query with `dax.evaluate` and compares as above (runs on Linux) |
+
+Result on 2026-12-01: **414 / 417 agree**; 2 refused and listed (`fmt-lead-m`, `rus-two-cols`)
+and 1 known difference (`sc-cross-treatas`). The same day 93 more queries were recorded on the
+same engine (`sc-own-`, `rus-sc-`, `fmt-lead-` entries: `SUMMARIZECOLUMNS` candidates under a
+filter on another table, `ROLLUPADDISSUBTOTAL` of several columns, `FORMAT` with a date token
+before the digits) and BIcraft was changed to follow them: **508 / 510 agree**, none refused, 2
+known differences (`rus-sc-r10`: `ISSUBTOTAL` in `SUMMARIZECOLUMNS` is an engine error;
+`fmt-lead-g06`: a literal after the decimal point of `FORMAT`). The test fails on any other
+refusal or different value. The recording changed BIcraft where it disagreed; the
+rules are in [formats/dax-functions.md](formats/dax-functions.md) ("Checked against the engine
+on 2026-12-01"). Engine messages are never committed.
+
 ## Signature corpus (M11.40, 2026-11-23)
 
 A fourth corpus checks the **signatures** of the binder's catalogue: how many arguments each
@@ -656,6 +683,65 @@ Measured on the recording:
   to the catalogue (`Number.Acos`, `Asin`, `Atan`, `Cos`, `Factorial`, `Sin`, `Tan`); a second
   probe of those names in the same Desktop recorded their signatures (one nullable number in, a
   nullable number out), so they moved from `library_only` to `functions`: 414 of 416 agree.
+
+- 2026-11-28 (G108): the two deviations are gone: `Error.Record` takes `parameters` and
+  `errorCode`, `Splitter.SplitTextByDelimiter` its `csvStyle`, so all 416 recorded functions agree
+  (none listed). 55 functions were added from `library_only`
+  ([formats/data-sources.md](formats/data-sources.md) "Added in G108"); the test checks their
+  required and total counts against those `#shared` gave, their names and types (from the
+  reference pages) are not recorded. Measured on the corpus: of the 532 `library_only` functions,
+  477 are still missing, 113 of them outside the connectors. The evaluator now checks every
+  library call's arguments against these parameter types, and typed parameters of functions
+  written in M.
+- 2026-11-30 (G108, second lot): 46 more functions from `library_only`
+  ([formats/data-sources.md](formats/data-sources.md) "Added in G108"): 18 `Type.*` functions,
+  20 `BinaryFormat.*` readers and combinators, `Uri.Parts`, `Uri.Combine`, `Function.From`,
+  `Expression.Constant`, `Expression.Identifier`, `Value.Optimize`, `Binary.Compress` and
+  `Lines.ToBinary`. The test now finds 101 later functions with the counts `#shared` gave (was 55)
+  and still 416 of 416 recorded functions in agreement. Measured on the corpus: 431 of the 532
+  `library_only` functions are still missing (477 before). Outside connectors, 67 are left by the
+  2026-11-28 count of 113 (the 46 are all library functions); counted reproducibly as the missing
+  names of the namespaces `bicraft-data`'s catalogue documents, less those its `files::external`
+  treats as connectors, 79 are left (123 before), among them `Cube.*` (16), `Table.View` and the
+  other view handlers, the fuzzy joins, `Type.Facets`, `Type.ReplaceFacets`,
+  `BinaryFormat.Decimal`, `BinaryFormat.Group`, `List.Random` and `Table.Keys`.
+- 2026-11-30 (G108, third lot): 13 more functions from `library_only`
+  ([formats/data-sources.md](formats/data-sources.md) "Added in G108"): `Xml.Tables`,
+  `Xml.Document`, `Table.Keys`, `Type.Facets`, `Type.ReplaceFacets`, `BinaryFormat.Decimal`,
+  `BinaryFormat.Group`, `List.Random`, `Table.View`, `Table.ViewFunction`, `Table.FuzzyJoin`,
+  `Table.FuzzyNestedJoin`, `Table.FuzzyGroup` (`Table.AddKey` and `Table.ReplaceKeys`, already in
+  the catalogue, now keep keys). The test now finds 114 later functions with the counts `#shared`
+  gave (was 101) and still 416 of 416 recorded functions in agreement. Measured on the corpus:
+  418 of the 532 `library_only` functions are still missing (431 before), 326 of them outside
+  the namespaces `files::external` treats as connectors. By the previous lots' counts, 54 are left
+  outside connectors (67 less 13) and 66 by the documented-namespace count (79 less 13); a script
+  of ours that applies the documented-namespace rule as written finds 73 (86 on `main` before
+  this lot, 7 more than the 79 the previous lot reported for the same state; which 7 it
+  left out is not recorded). Left among them: `Cube.*` (16), `Table.ViewError`, `Binary.View*`,
+  `Value.View*`,
+  `Table.AddFuzzyClusterColumn`, `Table.Profile`, the partition functions, `Value.Lineage` and
+  the other `Value.*` traits, `Variable.*`, `RowExpression.*`, `ItemExpression.From`.
+- 2026-12-01 (G108, fourth lot): 34 more functions from `library_only`
+  ([formats/data-sources.md](formats/data-sources.md) "Added in G108"): the 16 `Cube.*` functions
+  (over BIcraft's own cube view of a table), `Table.Profile`, `Table.PartitionKey`,
+  `Table.ReplacePartitionKey`, `Table.PartitionValues`, `Table.FromPartitions`, `Table.ViewError`,
+  `Value.ViewError`, `Value.ViewFunction`, `Binary.View`, `Binary.ViewError`,
+  `Binary.ViewFunction`, `Value.Lineage`, `Value.Traits`, `Value.VersionIdentity`,
+  `Variable.Value`, `Variable.ValueOrDefault`, `Table.AddFuzzyClusterColumn` and
+  `Function.InvokeAfter`. The test now finds 148 later functions with the counts `#shared` gave
+  (was 114) and still 416 of 416 recorded functions in agreement. Measured on the corpus: 384 of
+  the 532 `library_only` functions are still missing (418 before), 292 of them outside the
+  namespaces `files::external` treats as connectors (326 before). By the previous lots' counts,
+  20 are left outside connectors (54 less 34) and 32 by the documented-namespace count (66 less
+  34); the same script as the third lot's finds 39 (73 before), two of them `Comparer.Ordinal`
+  and `Comparer.OrdinalIgnoreCase`, which run as library values but are not catalogue functions.
+  Left among them:
+  `Binary.InferContentType`, `Text.InferNumberType`, `Function.ScalarVector`,
+  `Function.InvokeWithErrorContext`, `Function.IsDataSource`, `RowExpression.*`,
+  `ItemExpression.From`, `Value.Expression`, `Value.Versions`, `Value.Alternates`,
+  `Value.Firewall`, `Value.NativeQuery`, `Diagnostics.*`, `Table.FilterWithDataTable`,
+  `Table.WithErrorContext`, and file readers (`Html.Table`, `Pdf.Tables`, `Parquet.*`,
+  `Access.Database`, `Excel.CurrentWorkbook`, `RData.FromBinary`).
 
 The probe query also showed that BIcraft's M parser refused `type type` (the primitive type of
 types); fixed, with the regression test `type_type_is_the_primitive_type_of_types`.

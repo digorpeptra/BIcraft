@@ -1,9 +1,13 @@
 [package]
 name = "bicraft-env"
-description = "Foundation (below L0): reads bicraft's environment variables, with the pre-rename names as fallback until 2027-01-31"
+description = "Reads BIcraft's BICRAFT_* environment variables, with the older names as fallback"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
 
 [dependencies]
 

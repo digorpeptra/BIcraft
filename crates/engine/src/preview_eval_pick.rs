@@ -6,13 +6,14 @@
 //!   one row for each combination of the show-all columns (their existing combinations within a
 //!   table, crossed between tables, under the filter tables: what `SUMMARIZECOLUMNS` of those
 //!   columns returns) that no row of `table` has on the group-by columns; the new rows hold the
-//!   combination in those columns and blank elsewhere. Show-all columns left out are the group-by
-//!   columns. With `ROLLUPISSUBTOTAL(group, [is_subtotal]…)` (a group is a column or a
+//!   combination in those columns and blank elsewhere. Without show-all columns nothing is added
+//!   (Desktop 2.160). With `ROLLUPISSUBTOTAL(group, [is_subtotal]…)` (a group is a column or a
 //!   `ROLLUPGROUP`), each group is a subtotal level whose rows have the table's `is_subtotal`
 //!   column TRUE; the levels nest as `ROLLUPADDISSUBTOTAL` builds them, and the missing
 //!   combinations of the show-all columns still grouped are added at every level, flagged as
-//!   it (one row when none is left grouped). Its filter arguments are filter tables of one
-//!   level: `grandTotalFilter` of the level where every group is rolled up, the
+//!   it (nothing where none is left grouped: a missing grand total row is not added). Its
+//!   filter arguments are filter tables of one level, several of one level all applying:
+//!   `grandTotalFilter` of the level where every group is rolled up, the
 //!   `groupLevelFilter` after a group of the level where that group is the deepest one still
 //!   grouped (a reading of the reference's "filter applied to the current level"). Several
 //!   `ROLLUPISSUBTOTAL` are crossed, as `SUMMARIZECOLUMNS` crosses several
@@ -31,10 +32,10 @@
 //! - `TOPNSKIP(n, skip, table [, order_by [, order]]…)` (no Learn page; the engine's function
 //!   list names its parameters): the rows after the first `skip` of `table` sorted by the keys
 //!   (descending when the order is left out, as `TOPN`), at most `n` of them; unlike `TOPN`, rows
-//!   that tie on the keys are not added, except rows identical to the last one kept. The `ties`
-//!   argument (dax.guide's reading, unconfirmed): the rows ranked in the sort order, ties
-//!   sharing a rank, `SKIP` counting the rows before, `DENSE` the distinct keys before; the
-//!   rows ranked after `skip` and up to `skip + n` are kept.
+//!   that tie on the keys are not added, except rows identical to the last one kept. Rows that
+//!   tie on a descending first key are taken last row first. The engine's ties (Desktop 2.160):
+//!   with `DENSE`, or an order key that is not a column, the first `n` rows and the rows that
+//!   tie with the last of them, and a `skip` above 0 is an error; `SKIP` is the default.
 //!
 //! Counts are truncated to whole rows; blank, negative and NaN counts are 0. Sorting is DAX's
 //! order (`sort_cmp`), stable, so rows the keys do not tell apart keep the table's order.
@@ -48,7 +49,7 @@ use bicraft_model::DataType;
 use super::super::Fail;
 use super::tables::{row_key, sort_cmp};
 use super::{
-    ColId, Engine, Scope, TCol, Tab, V, arg, dax_error, keyword, need, num, subset, truth, unsupported,
+    ColId, Engine, Scope, TCol, Tab, TabId, V, arg, dax_error, keyword, need, num, subset, truth, unsupported,
 };
 
 /// Most rows `ADDMISSINGITEMS` builds.
@@ -231,45 +232,60 @@ impl Engine<'_, '_> {
             }
         }
         let keys = self.order_args(args, 3, true, s)?;
+        // ties come along (as in TOPN) with DENSE or an order key that is not a column
+        // (Desktop 2.160); the engine refuses to skip rows then
+        let tied = ties == Some(true)
+            || keys.iter().any(|(e, _)| match e {
+                Expr::Column {
+                    table,
+                    name,
+                    variation: None,
+                    ..
+                } => self.measure_def(table.as_deref(), name).is_some(),
+                _ => true,
+            });
+        if tied && skip > 0 {
+            return dax_error(
+                "TOPNSKIP(): rows cannot be skipped when ties are kept (DENSE, or an order key that is not a column)",
+            );
+        }
         let t = self.table(source, s)?;
         if n == 0 {
             return Ok(subset(&t, &[]));
         }
-        let (order, kvals) = self.sorted_rows_keyed(&t, &keys, s)?;
+        let (mut order, kvals) = self.sorted_rows_keyed(&t, &keys, s)?;
         let len = order.len();
-        if let Some(dense) = ties {
-            // the rank of each row in the sort order: `SKIP` counts the rows before it, `DENSE`
-            // the distinct keys before it; the rows ranked after `skip` and up to `skip + n` stay
-            // keys tie as they sort (text without regard to case)
-            let key_of = |p: usize| order.get(p).and_then(|r| kvals.get(*r));
-            let same = |a: Option<&Vec<V>>, b: Option<&Vec<V>>| match (a, b) {
-                (Some(a), Some(b)) => {
-                    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| sort_cmp(x, y) == Ordering::Equal)
-                }
-                _ => false,
-            };
-            let (lo, hi) = (skip as u128, (skip as u128).saturating_add(n as u128));
-            let mut picked: Vec<usize> = Vec::new();
-            let mut rank: u128 = 0;
-            for p in 0..len {
-                let new_key = p == 0 || !same(key_of(p), key_of(p.saturating_sub(1)));
-                if new_key {
-                    rank = if dense {
-                        rank.saturating_add(1)
-                    } else {
-                        (p as u128).saturating_add(1)
-                    };
-                }
-                if rank > hi {
-                    break;
-                }
-                if rank > lo
-                    && let Some(r) = order.get(p)
-                {
-                    picked.push(*r);
-                }
+        // keys tie as they sort (text without regard to case)
+        let same = |a: Option<&usize>, b: Option<&usize>| match (
+            a.and_then(|r| kvals.get(*r)),
+            b.and_then(|r| kvals.get(*r)),
+        ) {
+            (Some(a), Some(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(x, y)| sort_cmp(x, y) == Ordering::Equal)
             }
-            return Ok(subset(&t, &picked));
+            _ => false,
+        };
+        // the engine orders rows that tie on a descending first key last row first
+        if keys.first().is_some_and(|(_, desc)| *desc) {
+            let mut i = 0usize;
+            while i < len {
+                let mut j = i.saturating_add(1);
+                while j < len && same(order.get(i), order.get(j)) {
+                    j = j.saturating_add(1);
+                }
+                if let Some(run) = order.get_mut(i..j) {
+                    run.reverse();
+                }
+                i = j;
+            }
+        }
+        if tied {
+            // the first n rows, then the rows that tie with the last of them
+            let mut end = n.min(len);
+            while end > 0 && end < len && same(order.get(end.saturating_sub(1)), order.get(end)) {
+                end = end.saturating_add(1);
+            }
+            return Ok(subset(&t, order.get(..end).unwrap_or_default()));
         }
         let start = skip.min(len);
         let mut end = start.saturating_add(n).min(len);
@@ -398,7 +414,7 @@ impl Engine<'_, '_> {
         // the levels of every ROLLUPISSUBTOTAL, one after the other, and for each of them
         // (its first level, its level count, its grand total filter)
         let mut levels: Vec<Level> = Vec::new();
-        let mut rollups: Vec<(usize, usize, Option<Expr>)> = Vec::new();
+        let mut rollups: Vec<(usize, usize, Vec<Expr>)> = Vec::new();
         let mut filters: Vec<Option<Expr>> = Vec::new();
         for a in args.iter().skip(i).flatten() {
             match a {
@@ -442,8 +458,9 @@ impl Engine<'_, '_> {
         if all.is_empty() {
             return Ok(t);
         }
+        // without show-all columns nothing is added (Desktop 2.160)
         if show.is_empty() {
-            show = all.clone();
+            return Ok(t);
         }
         let tcols = self.tab_cols(&t);
         let mut at_col: HashMap<ColId, usize> = HashMap::new();
@@ -502,23 +519,23 @@ impl Engine<'_, '_> {
         for state in states {
             // levels still grouped, flags, and the filter tables of this state's levels
             let mut grouped = vec![false; levels.len()];
-            let mut level_filters: Vec<Option<Expr>> = Vec::new();
+            let mut level_filters: Vec<Expr> = Vec::new();
             for ((start, n, grand), rolled) in rollups.iter().zip(&state) {
                 for k in 0..*rolled {
                     if let Some(g) = grouped.get_mut(start.saturating_add(k)) {
                         *g = true;
                     }
                 }
-                let filter = match rolled.checked_sub(1) {
-                    None => grand.clone(),
-                    Some(k) if k < *n => levels.get(start.saturating_add(k)).and_then(|l| l.filter.clone()),
-                    Some(_) => None,
-                };
-                if filter.is_some() {
-                    level_filters.push(filter);
+                match rolled.checked_sub(1) {
+                    None => level_filters.extend(grand.iter().cloned()),
+                    Some(k) if k < *n => {
+                        if let Some(l) = levels.get(start.saturating_add(k)) {
+                            level_filters.extend(l.filters.iter().cloned());
+                        }
+                    }
+                    Some(_) => {}
                 }
             }
-            let detail = grouped.iter().all(|g| *g);
             let active: HashSet<ColId> = groups
                 .iter()
                 .map(|(c, _)| *c)
@@ -538,8 +555,9 @@ impl Engine<'_, '_> {
                 .filter(|(_, (c, _))| active.contains(c))
                 .filter_map(|(si, (c, _))| Some((si, *at_col.get(c)?)))
                 .collect();
-            if pairs.is_empty() && detail {
-                // detail rows without a show-all column among them
+            if pairs.is_empty() {
+                // no show-all column grouped at this level: nothing is added, not even a
+                // missing grand total row (Desktop 2.160)
                 continue;
             }
             let of_level = |r: &[V]| -> Result<bool, Fail> {
@@ -558,16 +576,25 @@ impl Engine<'_, '_> {
                     seen.insert(pairs.iter().map(|(_, ti)| r.get(*ti).and_then(V::key)).collect());
                 }
             }
-            // the combinations of the active show-all columns (one empty one without any)
-            let combos: Vec<Vec<V>> = if pairs.is_empty() {
-                vec![Vec::new()]
-            } else {
+            // the combinations of the active show-all columns
+            let combos: Vec<Vec<V>> = {
                 let mut domain_args: Vec<Option<Expr>> = pairs
                     .iter()
                     .filter_map(|(si, _)| show.get(*si).map(|(_, e)| Some(e.clone())))
                     .collect();
                 domain_args.extend(filters.iter().cloned());
-                domain_args.extend(level_filters.iter().cloned());
+                domain_args.extend(level_filters.iter().cloned().map(Some));
+                // show-all columns of several tables: the combinations the data has, through
+                // the table that relates them (Desktop 2.160 adds no region without sales for
+                // a region and a product), not the cross join
+                let cols: Vec<ColId> = pairs
+                    .iter()
+                    .filter_map(|(si, _)| show.get(*si).map(|(c, _)| *c))
+                    .collect();
+                if let Some(rows) = self.relating_table(&cols)? {
+                    domain_args.push(bicraft_dax::parse_expression("\"__bicraft_rows\"").0);
+                    domain_args.push(Some(rows));
+                }
                 let domain = self.summarize_columns(&domain_args, s)?;
                 let d = self.tab_values(&domain)?;
                 self.tick(d.len())?;
@@ -598,6 +625,33 @@ impl Engine<'_, '_> {
         Ok(Tab::tuples(tcols, rows))
     }
 
+    /// `COUNTROWS(T)` for the table `T` whose expanded table holds every column of `cols`, when
+    /// they belong to several tables (the first such table of the model); `None` for columns of
+    /// one table or when no table relates them.
+    fn relating_table(&mut self, cols: &[ColId]) -> Result<Option<Expr>, Fail> {
+        let mut own: Vec<TabId> = Vec::new();
+        for c in cols {
+            let t = self.col_table(*c)?;
+            if !own.contains(&t) {
+                own.push(t);
+            }
+        }
+        if own.len() < 2 {
+            return Ok(None);
+        }
+        let found = (0..self.tabs.len()).find(|t| {
+            let reach = self.expanded_cols(*t);
+            cols.iter().all(|c| reach.contains(c))
+        });
+        let Some(name) = found
+            .and_then(|t| self.tabs.get(t))
+            .map(|t| t.name.replace('\'', "''"))
+        else {
+            return Ok(None);
+        };
+        Ok(bicraft_dax::parse_expression(&format!("COUNTROWS('{name}')")).0)
+    }
+
     /// The columns of a `ROLLUPGROUP(column…)`.
     fn rollup_group_cols(&mut self, args: &[Option<Expr>]) -> Result<Vec<(ColId, Expr)>, Fail> {
         let mut out = Vec::new();
@@ -621,13 +675,9 @@ impl Engine<'_, '_> {
     /// flag the name of a column of the table, each filter a table expression (the grand total
     /// filter before the first group, a level filter after its group's flag); returns the
     /// levels and the grand total filter.
-    fn subtotal_levels(
-        &mut self,
-        args: &[Option<Expr>],
-        s: &Scope,
-    ) -> Result<(Vec<Level>, Option<Expr>), Fail> {
+    fn subtotal_levels(&mut self, args: &[Option<Expr>], s: &Scope) -> Result<(Vec<Level>, Vec<Expr>), Fail> {
         let mut levels: Vec<Level> = Vec::new();
-        let mut grand: Option<Expr> = None;
+        let mut grand: Vec<Expr> = Vec::new();
         let mut i = 0usize;
         while i < args.len() {
             let Some(a) = arg(args, i) else {
@@ -643,14 +693,11 @@ impl Engine<'_, '_> {
                     name, args: inner, ..
                 } if name.eq_ignore_ascii_case("ROLLUPGROUP") => self.rollup_group_cols(inner)?,
                 other if self.is_table_expr(other, s.env) => {
-                    let slot = match levels.last_mut() {
-                        Some(l) => &mut l.filter,
-                        None => &mut grand,
-                    };
-                    if slot.is_some() {
-                        return dax_error("ROLLUPISSUBTOTAL(): two filters for one level");
+                    // several filters of one level all apply (Desktop 2.160)
+                    match levels.last_mut() {
+                        Some(l) => l.filters.push(other.clone()),
+                        None => grand.push(other.clone()),
                     }
-                    *slot = Some(other.clone());
                     continue;
                 }
                 _ => return dax_error("ROLLUPISSUBTOTAL(): expected a group-by column or a filter table"),
@@ -669,7 +716,7 @@ impl Engine<'_, '_> {
             levels.push(Level {
                 cols,
                 flag,
-                filter: None,
+                filters: Vec::new(),
             });
         }
         if levels.is_empty() {
@@ -680,10 +727,10 @@ impl Engine<'_, '_> {
 }
 
 /// One subtotal level of `ROLLUPISSUBTOTAL`: its group-by columns, the name of the table's
-/// column that is TRUE on the rows where they are rolled up, and its level filter (a table
-/// expression applied to the combinations added where this group is the deepest grouped).
+/// column that is TRUE on the rows where they are rolled up, and its level filters (table
+/// expressions applied to the combinations added where this group is the deepest grouped).
 struct Level {
     cols: Vec<(ColId, Expr)>,
     flag: String,
-    filter: Option<Expr>,
+    filters: Vec<Expr>,
 }

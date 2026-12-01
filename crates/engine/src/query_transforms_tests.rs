@@ -340,3 +340,138 @@ fn number_date_duration_and_text_operations_evaluate_and_read_back() {
         );
     }
 }
+
+fn number(v: &Value) -> f64 {
+    v.as_f64().unwrap_or_else(|| panic!("not a number: {v}"))
+}
+
+#[test]
+fn statistics_steps_give_a_value_or_a_column() {
+    let mut s = session();
+    // Transform › Statistics: the query's value becomes the column's statistic
+    let v = run(
+        &mut s,
+        "query.apply_step",
+        json!({"name": "Sales", "step": {"kind": "statistics", "op": "sum", "columns": ["Qty"]}}),
+    );
+    assert_eq!(v["step"], "Calculated Sum");
+    assert_eq!(v["kind"], "statistics");
+    let m = v["expression"].as_str().unwrap().to_string();
+    assert!(m.contains("List.Sum(Kept[Qty])"), "{m}");
+    // a value previews as one cell only when the caller asks for it
+    assert!(s.execute("query.preview", &json!({"expression": m})).is_err());
+    let p = run(&mut s, "query.preview", json!({"expression": m, "scalar": true}));
+    assert_eq!(p["scalar"], true);
+    assert_eq!(p["row_count"], 1);
+    assert_eq!(number(&p["rows"][0][0]), 12.0);
+    let table = run(&mut s, "query.preview", json!({"name": "Sales", "scalar": true}));
+    assert_eq!(table["scalar"], false);
+    // Qty is 2, 1, 9; City is Paris, Lyon, Paris
+    for (op, column, want) in [
+        ("min", "Qty", 1.0),
+        ("max", "Qty", 9.0),
+        ("median", "Qty", 2.0),
+        ("average", "Qty", 4.0),
+        ("count", "City", 3.0),
+        ("count_distinct", "City", 2.0),
+    ] {
+        let v = run(
+            &mut s,
+            "query.apply_step",
+            json!({"name": "Sales", "step": {"kind": "statistics", "op": op, "columns": [column]}}),
+        );
+        let p = run(
+            &mut s,
+            "query.preview",
+            json!({"expression": v["expression"], "scalar": true}),
+        );
+        assert_eq!(number(&p["rows"][0][0]), want, "{op}: {}", v["expression"]);
+    }
+    let v = run(
+        &mut s,
+        "query.apply_step",
+        json!({"name": "Sales", "step": {"kind": "statistics", "op": "standard_deviation", "columns": ["Qty"]}}),
+    );
+    let p = run(
+        &mut s,
+        "query.preview",
+        json!({"expression": v["expression"], "scalar": true}),
+    );
+    // spread around the mean 4: wider than the smallest gap, narrower than the range
+    let sd = number(&p["rows"][0][0]);
+    assert!(sd > 2.0 && sd < 8.0, "{sd}");
+    // Add column › Statistics: a value per row over the columns picked
+    let v = run(
+        &mut s,
+        "query.apply_step",
+        json!({"name": "Sales", "step": {"kind": "add_index", "start": 10}}),
+    );
+    let v = run(
+        &mut s,
+        "query.apply_step",
+        json!({"expression": v["expression"], "step": {"kind": "statistics", "op": "max",
+            "columns": ["Qty", "Index"], "add": true}}),
+    );
+    assert_eq!(v["step"], "Inserted Maximum");
+    let p = run(&mut s, "query.preview", json!({"expression": v["expression"]}));
+    let max: Vec<f64> = column(&p, "Maximum").iter().map(number).collect();
+    assert_eq!(max, [10.0, 11.0, 12.0]);
+    for bad in [
+        json!({"kind": "statistics", "op": "sum", "columns": ["Qty", "Product"]}),
+        json!({"kind": "statistics", "op": "sum", "columns": []}),
+        json!({"kind": "statistics", "op": "mode", "columns": ["Qty"]}),
+        json!({"kind": "statistics", "op": "sum", "columns": ["Qty"], "name": ""}),
+        json!({"kind": "statistics", "columns": ["Qty"]}),
+    ] {
+        assert!(
+            s.execute("query.apply_step", &json!({"name": "Sales", "step": bad}))
+                .is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn parse_xml_reads_each_text_as_tables() {
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Shop"}));
+    let m = "let
+    Source = #table(type table [X = text], {{\"<r><a>1</a></r>\"}})
+in
+    Source";
+    run(&mut s, "table.import", json!({"name": "Docs", "m": m}));
+    let v = run(
+        &mut s,
+        "query.apply_step",
+        json!({"name": "Docs", "step": {"kind": "column_op", "op": "parse_xml", "columns": ["X"]}}),
+    );
+    assert_eq!(v["step"], "Parsed XML");
+    assert!(v["expression"].as_str().unwrap().contains("Xml.Tables"), "{v}");
+    let p = run(&mut s, "query.preview", json!({"expression": v["expression"]}));
+    assert_eq!(column(&p, "X"), [json!("[Table]")]);
+}
+
+#[test]
+fn parse_json_reads_each_text_as_a_value() {
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Shop"}));
+    let m = "let\n    Source = #table(type table [J = text], {{\"{\"\"a\"\": 1}\"}, {\"[1, 2]\"}})\nin\n    Source";
+    run(&mut s, "table.import", json!({"name": "Docs", "m": m}));
+    let v = run(
+        &mut s,
+        "query.apply_step",
+        json!({"name": "Docs", "step": {"kind": "column_op", "op": "parse_json", "columns": ["J"]}}),
+    );
+    assert_eq!(v["step"], "Parsed JSON");
+    assert!(v["expression"].as_str().unwrap().contains("Json.Document"), "{v}");
+    let p = run(&mut s, "query.preview", json!({"expression": v["expression"]}));
+    assert_eq!(column(&p, "J"), [json!("[Record]"), json!("[List]")]);
+    let v = run(
+        &mut s,
+        "query.apply_step",
+        json!({"name": "Docs", "step": {"kind": "column_op", "op": "parse_json", "columns": ["J"], "add": true}}),
+    );
+    let p = run(&mut s, "query.preview", json!({"expression": v["expression"]}));
+    assert_eq!(column(&p, "J")[1], json!("[1, 2]"));
+    assert_eq!(column(&p, "JSON"), [json!("[Record]"), json!("[List]")]);
+}

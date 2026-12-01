@@ -713,7 +713,9 @@ fn bicraft_visual_title(
     }
     values.sort();
     cats.sort();
-    let values: Vec<String> = values.into_iter().take(TITLE_VALUES).map(|x| x.2).collect();
+    // every measure field, not the first three (Desktop 2.160.1151.0, 2026-12-01: a Gauge / KPI+
+    // of six measures is titled with all six)
+    let values: Vec<String> = values.into_iter().map(|x| x.2).collect();
     let cats: Vec<String> = cats.into_iter().map(|x| x.2).collect();
     let t = if values.is_empty() {
         lang.join_and(&cats)

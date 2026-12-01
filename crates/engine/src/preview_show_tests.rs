@@ -395,7 +395,13 @@ fn both_options_survive_a_pbip_save_and_reopen() {
     assert_eq!(f["Operator"], 3, "{qs}");
     assert_eq!(
         f["Right"]["ScopedEval"]["Scope"],
-        json!([{"Column": {"Expression": {"SourceRef": {"Entity": "Product"}}, "Property": "Category"}}])
+        json!([{"RoleRef": {"Role": "Rows"}}]),
+        "{qs}"
+    );
+    // the projection keeps its field's queryRef (Desktop 2.160.1151.0)
+    assert_eq!(
+        qs["Values"]["projections"][0]["queryRef"], "Sum(Sales.Amount)",
+        "{qs}"
     );
     let orig = s
         .report
@@ -581,7 +587,7 @@ fn a_matrix_subtotal_level_lists_its_items_with_no_data() {
 }
 
 #[test]
-fn a_percentage_over_hierarchy_level_rows_writes_the_levels_in_its_scope() {
+fn a_percentage_over_hierarchy_level_rows_scopes_the_rows_role() {
     let mut s = shop();
     run(
         &mut s,
@@ -632,8 +638,8 @@ fn a_percentage_over_hierarchy_level_rows_writes_the_levels_in_its_scope() {
         .flatten()
         .map(|p| p["field"].clone())
         .collect();
-    // the scope is the row levels, as their projections name them
-    assert_eq!(scope, Value::Array(rows.clone()), "{qs}");
+    // the scope is the Rows role, which holds both levels (Desktop 2.160.1151.0 form)
+    assert_eq!(scope, json!([{"RoleRef": {"Role": "Rows"}}]), "{qs}");
     assert!(
         rows.len() == 2 && rows.iter().all(|f| f.get("HierarchyLevel").is_some()),
         "{qs}"

@@ -181,8 +181,8 @@ fn free_names(tree: &Expr, at: &HashMap<usize, &IdentAt>) -> Vec<Reference> {
                     TypeExpr::Nullable(x) | TypeExpr::List(x) | TypeExpr::Table(x) => {
                         stack.push(Work::Type(x));
                     }
-                    TypeExpr::Record(fields) => {
-                        for (_, x) in fields.iter().rev() {
+                    TypeExpr::Record(fields, _) => {
+                        for (_, x, _) in fields.iter().rev() {
                             stack.push(Work::Type(x));
                         }
                     }
@@ -349,6 +349,7 @@ fn call_result(name: &str) -> Option<&'static str> {
         | "Json.Document"
         | "Xml.Tables"
         | "Html.Table"
+        | "Web.Page"
         | "Parquet.Document"
         | "Pdf.Tables"
         | "Folder.Files"

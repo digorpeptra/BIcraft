@@ -218,3 +218,114 @@ fn bad_settings_are_refused() {
             .is_err()
     );
 }
+
+#[test]
+fn the_other_settings_keys_have_their_parameters() {
+    let mut s = shop();
+    // absent keys: the inferred defaults (docs/formats/pbir.md, "Report settings")
+    let read = run(&mut s, "report.settings", json!({}));
+    for (k, v) in [
+        ("hide_visual_header", json!(false)),
+        ("filter_pane_search", json!(true)),
+        ("comments", json!(true)),
+        ("developer_mode", json!(false)),
+        ("pages_position", Value::Null),
+        ("field_parameter_skip_levels", json!(false)),
+    ] {
+        assert_eq!(read[k], v, "{k}: {read}");
+    }
+    let all = json!({
+        "hide_visual_header": true,
+        "modern_visual_header": true,
+        "comments": false,
+        "enhanced_tooltips": true,
+        "scaled_tooltips": true,
+        "filter_pane_search": false,
+        "filter_pane_hidden_in_edit_mode": true,
+        "pages_position": "bottom",
+        "automated_insights": true,
+        "default_aggregate_names": true,
+        "developer_mode": true,
+        "query_limit": "Custom",
+        "custom_memory_limit": "1024",
+        "custom_timeout_limit": "225",
+        "default_perspective": "Sales view",
+        "locale": "fr-FR",
+        "display_units_none": true,
+        "field_parameter_skip_levels": true,
+    });
+    let out = run(&mut s, "report.settings", all.clone());
+    assert_eq!(out["changed"], true);
+    let st = settings(&s);
+    for (key, v) in [
+        ("hideVisualContainerHeader", json!(true)),
+        ("useStylableVisualContainerHeader", json!(true)),
+        ("isReportAnnotationsDisabled", json!(true)),
+        ("useEnhancedTooltips", json!(true)),
+        ("useScaledTooltips", json!(true)),
+        ("disableFilterPaneSearch", json!(true)),
+        ("filterPaneHiddenInEditMode", json!(true)),
+        ("pagesPosition", json!("Bottom")),
+        ("allowAutomatedInsightsNotification", json!(true)),
+        ("useDefaultAggregateDisplayName", json!(true)),
+        ("enableDeveloperMode", json!(true)),
+        ("queryLimitOption", json!("Custom")),
+        ("customMemoryLimit", json!("1024")),
+        ("customTimeoutLimit", json!("225")),
+        ("defaultDataExplorePerspective", json!("Sales view")),
+        ("locale", json!("fr-FR")),
+        ("defaultDisplayUnitsToNone", json!(true)),
+        (
+            "fieldParameterReportSettings",
+            json!({"skipHierarchyLevelPersistence": true}),
+        ),
+    ] {
+        assert_eq!(st[key], v, "{key}: {st}");
+    }
+    let snap = s.snapshot();
+    let read = &snap["report"]["settings"];
+    for (k, v) in all.as_object().unwrap() {
+        let want = if k == "pages_position" {
+            json!("Bottom")
+        } else {
+            v.clone()
+        };
+        assert_eq!(read[k], want, "{k} in {read}");
+    }
+    // the negated keys and the texts leave the file again
+    run(
+        &mut s,
+        "report.settings",
+        json!({"comments": true, "filter_pane_search": true, "locale": null, "pages_position": ""}),
+    );
+    let st = settings(&s);
+    for key in [
+        "isReportAnnotationsDisabled",
+        "disableFilterPaneSearch",
+        "locale",
+        "pagesPosition",
+    ] {
+        assert!(st.get(key).is_none(), "{key}: {st}");
+    }
+    // a PBIP and a PBIX keep them
+    let dir = TempDir::new("report-settings-more");
+    for file in ["More.pbip", "More.pbix"] {
+        let back = reopened(&mut s, &dir, file);
+        let st = settings(&back);
+        assert_eq!(st["hideVisualContainerHeader"], true, "{file}: {st}");
+        assert_eq!(st["queryLimitOption"], "Custom", "{file}: {st}");
+        assert_eq!(
+            st["fieldParameterReportSettings"]["skipHierarchyLevelPersistence"], true,
+            "{file}: {st}"
+        );
+    }
+    for bad in [
+        json!({"hide_visual_header": "yes"}),
+        json!({"pages_position": "Left"}),
+        json!({"query_limit": 3}),
+        json!({"locale": "x".repeat(300)}),
+        json!({"default_perspective": "a\u{0}b"}),
+    ] {
+        assert!(s.execute("report.settings", &bad).is_err(), "{bad}");
+    }
+}
