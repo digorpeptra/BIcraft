@@ -1,9 +1,13 @@
 [package]
 name = "bicraft-tsbuild"
-description = "L0: compiles a custom visual's TypeScript and bundles it into one JavaScript file with swc (no Node)"
+description = "Compiles a Power BI custom visual's TypeScript and bundles it into one JavaScript file with swc, without Node; part of BIcraft"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
 
 [dependencies]
 # swc (https://swc.rs, Apache-2.0, crates.io): the parser, the TypeScript strip pass, the code

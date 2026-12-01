@@ -585,3 +585,26 @@ pub(crate) fn tmdl_apply(s: &mut Session, p: &Value) -> Result<Value, String> {
     }
     Ok(out)
 }
+
+/// `tmdl.format {script}`: the TMDL view's Format, the script laid out anew by the TMDL writer
+/// ([`bicraft_tmdl::format_script`]); read-only, the model is not used.
+pub(crate) fn tmdl_format(_s: &Session, p: &Value) -> Result<Value, String> {
+    allow(p, &["script"])?;
+    let text = str_param(p, "script")?;
+    if text.len() > MAX_SCRIPT_BYTES {
+        return Err(format!("the script is larger than {MAX_SCRIPT_BYTES} bytes"));
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    if let Err(e) = bicraft_tmdl::read_script(text) {
+        return Err(match e {
+            bicraft_tmdl::Error::Syntax { line, message, .. } => format!(
+                "the script does not parse, nothing was changed: line {line}, column {}: {message}",
+                first_column(&lines, line)
+            ),
+            other => format!("the script does not parse, nothing was changed: {other}"),
+        });
+    }
+    let out = bicraft_tmdl::format_script(text)?;
+    let changed = out != text;
+    Ok(json!({"script": out, "changed": changed}))
+}

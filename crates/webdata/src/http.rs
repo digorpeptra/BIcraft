@@ -52,6 +52,27 @@ pub fn encode(text: &str) -> String {
     out
 }
 
+/// A percent-encoded URL component decoded (invalid UTF-8 replaced, a stray `%` kept).
+pub fn decode_component(text: &str) -> String {
+    let b = text.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while let Some(&c) = b.get(i) {
+        let hex = |j: usize| b.get(j).and_then(|x| char::from(*x).to_digit(16));
+        match (c, hex(i + 1), hex(i + 2)) {
+            (b'%', Some(h), Some(l)) => {
+                out.push(u8::try_from(h * 16 + l).unwrap_or(b'?'));
+                i += 3;
+            }
+            _ => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// `text` percent-encoded for a path segment (`/` kept: a relative path may hold several).
 fn encode_path(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -411,6 +432,9 @@ impl Client {
                         auth::base64(format!("{user}:{}", password.expose()).as_bytes())
                     ),
                 ));
+            }
+            Credential::Unavailable { reason } => {
+                return Err(ConnectError::new(ConnectErrorKind::Credentials, reason));
             }
             Credential::Bearer { token } => {
                 headers.push(("Authorization".into(), format!("Bearer {}", token.expose())));

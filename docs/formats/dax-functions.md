@@ -330,8 +330,9 @@ its parameters come from the engine's function list (`$SYSTEM.MDSCHEMA_FUNCTIONS
   row per combination of the show-all columns that no row of `table` has on the group-by columns,
   with that combination in those columns and blank in the others (the measures). The combinations
   are what `SUMMARIZECOLUMNS` of the show-all columns and the filter tables returns: existing
-  combinations within a table, crossed between tables, under the filter context. Show-all columns
-  left out are the group-by columns. The subtotal form (`ROLLUPISSUBTOTAL`, `ROLLUPGROUP`): see
+  combinations within a table, and between tables the combinations a table related to all of
+  them holds (its rows counted, as a measure would), under the filter context. Without show-all
+  columns nothing is added. These two rules are the engine's (2026-12-01). The subtotal form (`ROLLUPISSUBTOTAL`, `ROLLUPGROUP`): see
   "Added on 2026-11-25" below.
 - `SUBSTITUTEWITHINDEX(table, name, index_table [, order_by [, order]]…)`: a left semijoin on the
   columns both tables have (same name, same kind of data type: text, number, date, boolean); left
@@ -347,9 +348,10 @@ its parameters come from the engine's function list (`$SYSTEM.MDSCHEMA_FUNCTIONS
   reference gives no default order: ascending here (unconfirmed). Without an order key the
   reference's sample is random: refused.
 - `TOPNSKIP(n, skip, table [, order_by [, order]]…)`: the rows sorted by the keys (descending by
-  default; the table's order without keys), the first `skip` left out, then at most `n`; rows that
-  only tie on the keys are not added (unlike `TOPN`), rows identical to the last one kept are. The
-  `ties` argument (`SKIP`/`DENSE`): see "Added on 2026-11-25" below.
+  default; the table's order without keys; rows that tie on a descending first key come last row
+  first), the first `skip` left out, then at most `n`; rows that only tie on the keys are not
+  added (unlike `TOPN`), rows identical to the last one kept are. The `ties` argument
+  (`SKIP`/`DENSE`) and keys that are not columns: see "Added on 2026-11-25" below.
 - Counts are truncated to whole rows; blank, negative and NaN counts are 0. Sorting is DAX's
   order (blank first ascending), stable: rows the keys do not tell apart keep the table's order.
 
@@ -386,18 +388,18 @@ context clearing), and for `TOPNSKIP` the public description on
   with the last level rolled up, …, then every level rolled up. At each level, the combinations
   of the show-all columns still grouped there (from `SUMMARIZECOLUMNS` of them and the filter
   tables) that no row of the level has are added, with blank in the rolled-up columns and the
-  measures and the level's flags; a level whose show-all columns are all rolled up gets its one
-  row when the table has none (the total row of a `SUMMARIZECOLUMNS` whose values are all blank).
-  Plain group-by columns stay grouped at every level. Unconfirmed: the engine's order of the
-  added rows (here after the table's, level by level), and whether a missing total row is added.
+  measures and the level's flags; a level none of whose show-all columns is still grouped gets
+  nothing, so a missing total row is not added (the engine, 2026-12-01). Plain group-by columns
+  stay grouped at every level. The added rows come after the table's, level by level (the engine's
+  order is not compared: the oracle queries sort or compare rows as multisets).
   The filter arguments of `ROLLUPISSUBTOTAL` and a second `ROLLUPISSUBTOTAL`: see "Calendar-based
   time intelligence" below (added later the same day).
-- `TOPNSKIP(…, SKIP|DENSE)`, the last argument: the rows are ranked in the sort order, rows that
-  tie on every key sharing a rank (text without regard to case, as the sort): `SKIP` ranks a row
-  one more than the rows before it (1, 2, 3, 3, 5), `DENSE` one more than the distinct keys
-  before it (1, 2, 3, 3, 4); the rows ranked after `skip` and up to `skip + n` are returned (so
-  `skip` and `n` count ranks, and a tie at the boundary comes whole). This reading of dax.guide's
-  two sentences is unconfirmed.
+- `TOPNSKIP(…, SKIP|DENSE)`, the last argument. The engine (2026-12-01) does not read it as
+  ranks: with order keys that are all columns and `SKIP` (or no `ties` argument), `skip` and `n`
+  count rows, exactly as without the argument. With `DENSE`, or with an order key that is not a
+  column (an expression), the first `n` rows come with every following row that ties with the
+  `n`-th on the keys (text without regard to case, as the sort), and a `skip` above 0 is then an
+  error.
 - Calendars are the model's `calendars` (TMSL, under a table; `calendar` in TMDL). A calendar
   reference is a bare or quoted name. The period is identified by the primary columns of the
   first set of categories the calendar has, in the page's "Period uniqueness" order: for a week
@@ -432,9 +434,11 @@ context clearing), and for `TOPNSKIP` the public description on
   when given, still wins. Calculated tables and columns read the same clock since the
   "Calendar-based time intelligence" lot below.
 
-None of these cases was checked against the engine (no oracle ran for them): their tests
-(`crates/engine/tests/model/dax_leftovers_tests.rs`, `crates/engine/tests/local_clock.rs`) are
-**documented, not oracle-checked**.
+Checked against the engine on 2026-12-01 (Power BI Desktop 2.160.1151.0): every query of
+`crates/engine/tests/model/dax_leftovers_tests.rs` is in the `tests/dax_leftovers` corpus
+([dax-oracle.md](../dax-oracle.md) "Leftovers and calendars") and agrees, with the
+`ADDMISSINGITEMS` and `TOPNSKIP` rules above taken from it and the wildcards (a lone `~`
+included) confirmed. `crates/engine/tests/local_clock.rs` is not oracle-checked.
 
 ### Calendar-based time intelligence
 
@@ -480,9 +484,12 @@ rules kept:
   after context transition. `DATEADD` and `SAMEPERIODLASTYEAR` read it with the filters on the
   table's time-related and untagged columns left out (they still apply afterwards: the page's
   lateral-shift example, where the shifted year keeps the same `IsWorkingDay` values).
-- **The result** is the calendar's rows at the selected positions, as a table of the
-  calendar's primary columns and its time-related columns (`DATEADD` and `SAMEPERIODLASTYEAR`:
-  the primary columns only), in the calendar's order; used as a filter (a `CALCULATE` or
+- **The result** is the calendar's rows at the selected positions, one row per row of the
+  calendar's table (not distinct: a Year–Month–Quarter calendar's year to date has a row per day
+  of the table), and a row once more for each further selected position shifted onto it, as a
+  table of the calendar's primary columns from the finest unit to the coarsest (Date, Week,
+  Month, Quarter, Year: the engine's column order) and its time-related columns (`DATEADD` and
+  `SAMEPERIODLASTYEAR`: the primary columns only), in the calendar's order; used as a filter (a `CALCULATE` or
   `CALCULATETABLE` argument, `TOTAL*TD`, the balances), the filters on the columns tagged in a
   category of any calendar of the table, on the time-related columns of any calendar of the
   table (not by `DATEADD` and `SAMEPERIODLASTYEAR`), and on the sort-by columns of those columns
@@ -512,9 +519,11 @@ rules kept:
   February a year back is February (the page's "selection at a finer grain" reading of whole
   months; unconfirmed for weeks). The rules below then count those periods. A run reaching its period's end, when the
   target is longer: `EXTENDING` (the default) extends it to the target's end (February 25–28 →
-  March 25–31), `PRECISE` keeps its positions (→ March 25–28), `ENDALIGNED` keeps its length,
-  aligned on the target's end (→ March 28–31; February 28 → March 31, February 27 → March 27).
-  Positions the target lacks: `BLANKS` (the default) drops them (March 31 one month back →
+  March 25–31), `PRECISE` keeps its positions (→ March 25–28), `ENDALIGNED` keeps every position
+  but moves the period's last one to the target's last (→ March 25, 26, 27 and 31; February 28
+  → March 31, February 27 → March 27: the engine, 2026-12-01). When the target is shorter, a
+  position it lacks follows the truncation rule, and `ENDALIGNED` can then select a day twice
+  (March 28–31 a month on: April 28, 29, 30 and 30 again). Positions the target lacks: `BLANKS` (the default) drops them (March 31 one month back →
   nothing), `ANCHORED` puts them on the target's last position (→ February 28). `EXTENDED` and
   `BLANK` are read as `EXTENDING` and `BLANKS`. `SAMEPERIODLASTYEAR(calendar)` is
   `DATEADD(calendar, -1, YEAR)`.
@@ -523,7 +532,9 @@ rules kept:
   `PRECISE` (the default) or `ENDALIGNED`, a position the target lacks anchored on its last one;
   the result is `(boundary, start]` for a negative `n`, `[start, boundary)` for a positive one
   (to the calendar's end when the target period is beyond it, from its start when before). A
-  start the calendar does not have (the reference: undefined) or `n` = 0 is an empty table. The
+  blank start is the calendar's first day; a start the calendar does not have (the reference:
+  undefined; a date with a time part too) gives every day of the calendar; `n` = 0 is an empty
+  table (the engine, 2026-12-01). The
   reference's examples agree: February 28 six months back is August 28 (`PRECISE`, seven month
   names) or August 31 (`ENDALIGNED`, six); a year back from the last day of a 366-day fiscal year
   is anchored on the previous year's last day (July 1 to June 30).
@@ -537,11 +548,10 @@ rules kept:
   filter tables of one level's combinations: `grandTotalFilter` (before the first group) to the
   level where every group is rolled up, a `groupLevelFilter` (after a group's subtotal column) to
   the level where that group is the deepest one still grouped (the detail level for the last
-  group). The reference only says "filter applied to the grand total level" and "to the current
-  level": this reading is unconfirmed. Two filters for one level are an error.
+  group). Several filters for one level all apply (the engine, 2026-12-01).
 - **Several `ROLLUPISSUBTOTAL`** in one `ADDMISSINGITEMS` are crossed, as `SUMMARIZECOLUMNS`
   crosses several `ROLLUPADDISSUBTOTAL`: every combination of their levels (each with its own
-  flags), the first one's levels outermost; unconfirmed.
+  flags), the first one's levels outermost.
 - **Nested calendar functions** (2026-11-25, branch `fix/g30-format-calendar`): a calendar
   function whose calendar argument is itself a calendar function over a calendar
   (`PREVIOUSDAY(PREVIOUSMONTH(Cal))`, `TOTALYTD([m], DATEADD(Cal, -1, YEAR))`,
@@ -549,14 +559,30 @@ rules kept:
   as filter argument, in `TOTAL*TD` and in the balances: the page's "Considerations" say such
   nesting is not supported. Its alternative, the inner function as a `CALCULATETABLE` filter
   (`CALCULATETABLE(PREVIOUSDAY(Cal), PREVIOUSMONTH(Cal))`), is evaluated by the rules above.
-  The engine's own error text is not known.
+  The engine gives an error too (2026-12-01).
 - **Clock of calculated tables and columns.** `NOW()`/`TODAY()` in a calculated table or column
   are local time and `UTCNOW()`/`UTCTODAY()` that minus the offset, as in `dax.evaluate`: the
   process's local clock (`crate::clock`) at the evaluation's instant (a refresh's start for
   `model.refresh`), or `model.refresh`'s `utc_offset_minutes` (-1080 to 1080) when given, which
   also sets the offset `DateTime.LocalNow()` adds in its M queries.
 
-Unconfirmed choices: the cross-calendar clearing of time-related columns (kept from the balances:
+**Calendars without a Date category** (the engine, 2026-12-01): `STARTOF*`, `ENDOF*`,
+`FIRSTDATE`, `LASTDATE` and `PREVIOUSDAY`/`NEXTDAY` are errors; `DATEADD` and
+`SAMEPERIODLASTYEAR` shift the finest period the calendar identifies (a month for a
+Year–Month–Quarter calendar) and need its category within the unit (by `QUARTER`, a Month of
+Quarter category: an error without it; by `YEAR` and `MONTH` they work); `DATES*TD`, `PREVIOUS*`
+and `NEXT*` of coarser units and `PARALLELPERIOD` work. `SAMEPERIODLASTYEAR` keeps the day's
+index in its year (May 3, 2024 → May 4, 2023). `TOTAL*TD` and the balances have the
+expression's type (an integer measure gives an integer).
+
+Checked against the engine on 2026-12-01 (Power BI Desktop 2.160.1151.0): every query of
+`crates/engine/tests/model/dax_calendar_tests.rs` and probes of the choices below are in the
+`tests/dax_leftovers` corpus ([dax-oracle.md](../dax-oracle.md) "Leftovers and calendars") and
+agree. The engine's results corrected the result rows and column order, `ENDALIGNED`,
+`DATESINPERIOD`'s start, the calendars without a Date category, the `ROLLUPISSUBTOTAL` filters
+and the types above.
+
+Earlier unconfirmed choices, now covered by the corpus where its queries reach them: the cross-calendar clearing of time-related columns (kept from the balances:
 the page's text clears them for every calendar of the table, while its hierarchical-shift
 example keeps `IsWorkingDay` with the calendar that does not tag it although another calendar of
 the same table does); `DATEADD`'s selection without the time-related and untagged filters;
@@ -565,10 +591,8 @@ rows without a Date category. The first example of `DATESINPERIOD`'s page (a yea
 June 30, 2020 starts on July 1, 2019) holds here for a fiscal year ending on June 30 (the
 anchored boundary above); over a Gregorian year the range starts a day later, July 2, since
 June 30, 2020 is the 182nd day of its year and the 182nd day of 2019 is July 1 (the
-position rule the reference gives for February 29). None of these cases was checked against
-the engine: their tests
-(`crates/engine/tests/model/dax_calendar_tests.rs`, the clock test in
-`crates/engine/src/preview_eval_tests.rs`) are **documented, not oracle-checked**.
+position rule the reference gives for February 29). The clock test in
+`crates/engine/src/preview_eval_tests.rs` is not oracle-checked.
 
 Behavior changes of functions that were already evaluated, all taken from the engine: text to
 number conversion reads dates and times (culture of the model), dates and booleans as text
@@ -577,10 +601,10 @@ arguments, date arithmetic result types, `ROUND`/`TRUNC` of integers stay intege
 blank is blank, `IF` and other conditions accept the texts `"TRUE"`, `"FALSE"` and `""`.
 
 Still refused (deliberately or not yet): `RAND`, `RANDBETWEEN` (not deterministic), `USERNAME`,
-`USERPRINCIPALNAME`, `USEROBJECTID`, `USERCULTURE`, `CUSTOMDATA` (no user), `SAMPLE` without an order key (random), `FORMAT`
-with an unquoted date, time or numeric letter in a number format (`"#,##0,, M"`: the reference
-says those characters cannot be literal, their meaning there is unknown), and the rest of the
-catalog not listed here or in the evaluator's module headers.
+`USERPRINCIPALNAME`, `USEROBJECTID`, `USERCULTURE`, `CUSTOMDATA` (no user), `SAMPLE` without an
+order key (random), `ROLLUPADDISSUBTOTAL` with filter tables or `ROLLUPGROUP` in
+`SUMMARIZECOLUMNS`, and the rest of the catalog not listed here or in the evaluator's module
+headers.
 
 `FORMAT` scaling commas (2026-11-25, branch `fix/g30-format-calendar`): one or more commas right
 before the decimal point or the end of the number's placeholders divide by 1000 each, also when
@@ -589,9 +613,40 @@ is `1K`, `"#,0,.0 k€"` of 12345 is `12,3 k€` in fr-FR); commas after the dec
 group nor scale (the engine's results, `crates/locale/tests/oracle`). A letter that is none of
 the reference's date, time or numeric characters (`a c d h m n p q s t w y`, `E e`) is a
 literal in a number format. Source: the custom numeric format characters of Microsoft Learn's
-[FORMAT](https://learn.microsoft.com/en-us/dax/format-function-dax) page. The unquoted-letter
-cases are documented, not oracle-checked (`crates/locale/src/tests.rs`,
-`scaling_commas_before_a_literal_suffix`); the 701-probe `FORMAT` corpus still agrees as before.
+[FORMAT](https://learn.microsoft.com/en-us/dax/format-function-dax) page. The engine
+(2026-12-01, `fmt-` entries of `tests/dax_leftovers`) also reads a date or time letter after a
+digit placeholder as a literal (`"#,##0,, M"` of 1234567 is `1 M`, `"0 hh:nn"` of 5 is
+`5 hh:nn`, `"0 AM/PM"` is `5 AM/PM`) and drops an `E` or `e` not followed by a sign (`"0 E"` is
+`5 `); the 701-probe `FORMAT` corpus still agrees as before.
+
+`FORMAT` with a date or time token before the first digit placeholder (the engine, 2026-12-01,
+`fmt-lead-` entries of `tests/dax_leftovers`): when the first section has `d`, `m`, `y`, `h`,
+`n`, `s`, `q`, `w`, `c`, `ttttt`, `AM/PM`, `A/P` or `AMPM` outside quotes and escapes before any
+`0`, `#` or `.`, the whole format is a date format of the value as a date serial, its digit
+placeholders, commas and other letters literal (`"M 0"` of 5 is `1 0`, `"M #,##0"` of 5000 is
+`9 #,##0`, `"AM/PM 0"` is `AM 0`); a lone `t`, `a`, `p` or `E` there is not such a token
+(`"t 0"` is `t 5`). A date format keeps only its first section, with or without digit
+placeholders (`"M;d"` of -5 is `12`, `"M 0;(0)"` of -5 is `12 0`). In a number format any letter
+is literal, before the digits too (`"0;M 0"` of -5 is `M 5`, `"#;d 0"` is `d 5`). Known
+difference: a literal between the decimal point and a fraction placeholder is written after the
+fraction (`". M 0"` of 5 is `5. M 0` in the engine, `5.0 M ` here).
+
+`SUMMARIZECOLUMNS` candidates (the engine, 2026-12-01, `sc-own-` entries): the rows a table's
+group-by columns can take are narrowed only by the filters on that table's own columns, from the
+filter arguments or the outer context; a filter on another table does not reach them through a
+relationship (`SUMMARIZECOLUMNS(Region[Region], Sales[Product], TREATAS({"North"},
+Region[Region]))` is North with every product, `Sales[Region]` and `Sales[Id]` are not narrowed
+by a filter on `Region` either, a `CALCULATETABLE` filter neither). The expressions then drop the
+rows where none that is not under `IGNORE` has a value, so a measure over the fact still gives
+no row there while a constant keeps them (`"C", 1`). Both-direction relationships were not
+probed. The visuals' own evaluation is unchanged.
+
+`ROLLUPADDISSUBTOTAL` in `SUMMARIZECOLUMNS` (the engine, 2026-12-01, `rus-sc-` entries): with
+several (column, name) pairs, the subtotal levels roll up the last pair, then the last two, up to
+all of them (a hierarchy, the grand total last); several `ROLLUPADDISSUBTOTAL` arguments cross
+their levels. The flag columns follow every group-by column, in argument order. A column or a
+name given twice is an error. Known difference: `ISSUBTOTAL` in a `SUMMARIZECOLUMNS` expression
+is an error in the engine and is evaluated here.
 
 Known differences (`KNOWN` in `coverage_oracle_matches_the_engine`): BIcraft has one number
 type, so a blank or a sum of integers can come out typed `double` where the engine says `int64`

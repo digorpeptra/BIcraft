@@ -136,11 +136,11 @@ fn real_pbix_structural_saves() {
             columns: vec![
                 ColumnValues {
                     name: "Key".into(),
-                    values: fact_keys.clone(),
+                    values: bicraft_vertipaq::CodedColumn::from_values(fact_keys.clone()).unwrap(),
                 },
                 ColumnValues {
                     name: "Amount".into(),
-                    values: amounts.clone(),
+                    values: bicraft_vertipaq::CodedColumn::from_values(amounts.clone()).unwrap(),
                 },
             ],
         }],
@@ -172,7 +172,7 @@ fn real_pbix_structural_saves() {
         columns: vec![NewColumnValues {
             table: "bicraft Fact".into(),
             column: "Double".into(),
-            values: doubled.clone(),
+            values: bicraft_vertipaq::CodedColumn::from_values(doubled.clone()).unwrap(),
         }],
     };
     let p2 = write(&p1, &m2, &data2, &out, "struct_add_column.pbix");
@@ -227,15 +227,15 @@ fn real_pbix_structural_saves() {
             columns: vec![
                 ColumnValues {
                     name: "Key".into(),
-                    values: k4.clone(),
+                    values: bicraft_vertipaq::CodedColumn::from_values(k4.clone()).unwrap(),
                 },
                 ColumnValues {
                     name: "Qty".into(),
-                    values: q4.clone(),
+                    values: bicraft_vertipaq::CodedColumn::from_values(q4.clone()).unwrap(),
                 },
                 ColumnValues {
                     name: "Double".into(),
-                    values: d4,
+                    values: bicraft_vertipaq::CodedColumn::from_values(d4).unwrap(),
                 },
             ],
         }],
@@ -341,11 +341,16 @@ fn real_pbix_structural_saves() {
             columns: vec![
                 ColumnValues {
                     name: "N".into(),
-                    values: vec![Cell::Int(1), Cell::Int(2)],
+                    values: bicraft_vertipaq::CodedColumn::from_values(vec![Cell::Int(1), Cell::Int(2)])
+                        .unwrap(),
                 },
                 ColumnValues {
                     name: "Label".into(),
-                    values: vec![Cell::Text("a".into()), Cell::Text("b".into())],
+                    values: bicraft_vertipaq::CodedColumn::from_values(vec![
+                        Cell::Text("a".into()),
+                        Cell::Text("b".into()),
+                    ])
+                    .unwrap(),
                 },
             ],
         }],

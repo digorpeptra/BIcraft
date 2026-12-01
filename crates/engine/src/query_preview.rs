@@ -17,7 +17,7 @@ use bicraft_data::{Limits, SourceOptions, TableData};
 use serde_json::{Value, json};
 
 use crate::Session;
-use crate::params::{allow, opt_str};
+use crate::params::{allow, opt_bool, opt_str};
 
 /// Rows previewed when `limit` is not given (Power Query's editor shows a thousand).
 const DEFAULT_LIMIT: usize = 1_000;
@@ -111,6 +111,8 @@ pub(crate) struct Evaluated {
     pub errors: Vec<usize>,
     pub connectors: Vec<String>,
     pub started: Instant,
+    /// The query's value is not a table: `data` holds it as one cell (`scalar: true` asked it).
+    pub scalar: bool,
 }
 
 /// `query.preview`; see the module docs.
@@ -127,6 +129,8 @@ pub(crate) fn query_preview(s: &Session, p: &Value) -> Result<Value, String> {
             "timeout_ms",
             "step",
             "queries",
+            "scalar",
+            "sort",
         ],
     )?;
     let limit = usize::try_from(uint(p, "limit", DEFAULT_LIMIT as u64, 1, MAX_LIMIT as u64)?)
@@ -169,9 +173,57 @@ pub(crate) fn query_preview(s: &Session, p: &Value) -> Result<Value, String> {
         "rows": rows,
         "row_count": shown,
         "truncated": total > limit,
+        "scalar": ev.scalar,
+        "sort": sort_param(p)?.map(|(column, desc)| json!({"column": column, "descending": desc})),
         "connectors": ev.connectors,
         "elapsed_ms": u64::try_from(ev.started.elapsed().as_millis()).unwrap_or(u64::MAX),
     }))
+}
+
+/// Longest column name a sort names.
+const MAX_SORT_COLUMN: usize = 1_024;
+
+/// The `sort` param of a preview or See records: `{column, descending?}` (the column's name as
+/// the answer's `columns` give it; ascending by default).
+pub(crate) fn sort_param(p: &Value) -> Result<Option<(String, bool)>, String> {
+    let s = match p.get("sort") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(s) => s,
+    };
+    let bad = || "`sort` must be {column: a column's name, descending?: true|false}".to_string();
+    if !s.is_object() {
+        return Err(bad());
+    }
+    allow(s, &["column", "descending"]).map_err(|e| format!("sort: {e}"))?;
+    let column = s
+        .get("column")
+        .and_then(Value::as_str)
+        .filter(|c| !c.is_empty() && c.len() <= MAX_SORT_COLUMN)
+        .ok_or_else(bad)?;
+    let desc = match s.get("descending") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(bad()),
+    };
+    Ok(Some((column.to_string(), desc)))
+}
+
+/// An M text literal of `t` (`"` doubled, `#(` written as an escape, control characters as
+/// their code).
+fn m_text(t: &str) -> String {
+    let mut out = String::with_capacity(t.len() + 2);
+    out.push('"');
+    let mut chars = t.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => out.push_str("\"\""),
+            '#' if chars.peek() == Some(&'(') => out.push_str("#(#)"),
+            c if c.is_control() => out.push_str(&format!("#({:04X})", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// Most drafts one call passes (`queries`).
@@ -231,7 +283,7 @@ pub(crate) fn evaluate(
     let given_root = crate::datasrc::data_root_param(p)?;
     let root = crate::datasrc::effective_root(&given_root, s.data_root.as_deref());
     let allow_list = crate::refresh::string_list(p, "allow_connectors")?.unwrap_or_default();
-    let (connectors, _dbx) = crate::refresh::connectors(s, &allow_list, false)?;
+    let (connectors, _logs) = crate::refresh::connectors(s, &allow_list, false)?;
     let started = Instant::now();
     // intermediate tables may be larger than the preview: the default row cap applies to them
     let limits = Limits {
@@ -249,10 +301,20 @@ pub(crate) fn evaluate(
         }
         o
     };
+    // sorted over the whole query (a source that folds a sort sorts it) before the row limit
+    let sort = sort_param(p)?;
+    let sorted = |of: &str| match &sort {
+        Some((c, desc)) => format!(
+            "Table.Sort({of}, {{{{{}, Order.{}}}}})",
+            m_text(c),
+            if *desc { "Descending" } else { "Ascending" }
+        ),
+        None => of.to_string(),
+    };
     // the first rows only: a source that folds a row limit reads no more
     let rows = |of: &str| match limit {
-        Some(n) => format!("Table.FirstN({of}, {})", n.saturating_add(1)),
-        None => of.to_string(),
+        Some(n) => format!("Table.FirstN({}, {})", sorted(of), n.saturating_add(1)),
+        None => sorted(of),
     };
     let wrapped = format!("let\n    {STEP} =\n{text}\nin\n    {}", rows(STEP));
     // nested values (a merge's table column, records, lists) show as `[Table]`… as the editor
@@ -270,7 +332,31 @@ pub(crate) fn evaluate(
             bicraft_data::m::load_m_with(m, &opts(m)).map(|d| (d, Vec::new()))
         }
     };
-    let (data, errors) = match load(&wrapped).or_else(|_| load(&structured)) {
+    // a value that is not a table (Transform › Statistics, a parameter) as one cell `Value`, when
+    // the caller asks for it (`scalar`)
+    let one = format!(
+        "let\n    {STEP} =\n{text}\nin\n    if {STEP} is table then error \"a table\" else \
+         #table({{\"Value\"}}, {{{{if {STEP} is record then \"[Record]\" else if {STEP} is list \
+         then \"[List]\" else if {STEP} is function then \"[Function]\" else {STEP}}}}})"
+    );
+    let as_value = opt_bool(p, "scalar")?.unwrap_or(false);
+    let mut scalar = false;
+    let tables = load(&wrapped).or_else(|_| load(&structured));
+    // a sort the query's rows cannot take (no such column, values that do not compare): said,
+    // not answered with the rows unsorted
+    if let (Err(_), Some((c, _))) = (&tables, &sort) {
+        let plain = format!("let\n    {STEP} =\n{text}\nin\n    Table.FirstN({STEP}, 1)");
+        if load(&plain).is_ok() {
+            return Err(format!(
+                "the preview cannot be sorted on `{c}`: the query has no such column, or its values do not compare"
+            ));
+        }
+    }
+    let tables = match tables {
+        Err(e) if as_value => load(&one).inspect(|_| scalar = true).map_err(|_| e),
+        other => other,
+    };
+    let (data, errors) = match tables {
         Ok(d) => d,
         // not a table, or an error of the query: the query's own answer says which
         Err(_) => load(&text).map_err(|e| {
@@ -290,5 +376,6 @@ pub(crate) fn evaluate(
         errors,
         connectors: allow_list,
         started,
+        scalar,
     })
 }

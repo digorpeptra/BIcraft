@@ -71,6 +71,25 @@ pub fn composite(model: &Value) -> bool {
         .is_some_and(|a| a.iter().any(|t| table_mode(t) != "import"))
 }
 
+/// The status bar's note while the page shown has visuals whose values were queried from their
+/// source live (`data.direct_query`, `view.set_direct_query`), not read from stored data.
+pub fn live_note(app: &App) -> Option<&'static str> {
+    let l = app.loaded.as_ref()?;
+    let page = l
+        .snap
+        .pointer(&format!("/report/pages/{}/visuals", app.active_page()))?
+        .as_array()?;
+    page.iter()
+        .take(2000)
+        .any(|v| v.pointer("/data/direct_query/live").and_then(Value::as_bool) == Some(true))
+        .then(|| {
+            app.lang.t(
+                "DirectQuery: values queried from the source live",
+                "DirectQuery : valeurs interrogées en direct à la source",
+            )
+        })
+}
+
 fn tables(app: &App) -> Vec<Value> {
     app.loaded
         .as_ref()

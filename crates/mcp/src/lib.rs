@@ -77,8 +77,10 @@ pub type Observer = Box<dyn FnMut(&Session) + Send>;
 
 /// Called by [`serve_with_idle`] with the session while no message waits, after a `tools/call`
 /// armed it and every poll interval after that, until it returns `false`. Each run should be
-/// short (a bounded snapshot): a message that arrives meanwhile is read once it returns.
-pub type IdleHook = Box<dyn FnMut(&Session) -> bool + Send>;
+/// short (a bounded snapshot): a message that arrives meanwhile is read once it returns. The
+/// session is mutable for reader actions only (`mcp --view` answers the viewer's clicks with
+/// `view.interact`, which never changes the model, the report or the files).
+pub type IdleHook = Box<dyn FnMut(&mut Session) -> bool + Send>;
 
 /// An MCP server bound to one engine session.
 #[derive(Default)]
@@ -152,7 +154,7 @@ impl Server {
 
     /// This server, with `hook` run while idle (see [`IdleHook`]); armed from the start.
     #[must_use]
-    pub fn with_idle(mut self, hook: impl FnMut(&Session) -> bool + Send + 'static) -> Self {
+    pub fn with_idle(mut self, hook: impl FnMut(&mut Session) -> bool + Send + 'static) -> Self {
         self.idle = Some(Box::new(hook));
         self.idle_armed = true;
         self
@@ -173,7 +175,7 @@ impl Server {
             self.idle_armed = false;
             return;
         };
-        let session = &self.session;
+        let session = &mut self.session;
         self.idle_armed = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook(session))) {
             Ok(again) => again,
             Err(_) => {

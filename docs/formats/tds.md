@@ -31,14 +31,21 @@ Timeouts: connection 15 s (`ConnectionTimeout` option), each statement 10 minute
 
 ## Credentials
 
-- SQL Server authentication only. `source.credentials {server, user, password}` stores a login
+- SQL Server authentication: `source.credentials {server, user, password}` stores a login
   for the session, in memory, keyed by the normalized server name (`host[\instance][,port]`, lower
   case); without one, `BICRAFT_SQLSERVER_USER` and `BICRAFT_SQLSERVER_PASSWORD` of the process are
   used. They are read when a connection opens, never written to a file, the recovery journal
   (`Replay::Skip`), an answer, a log or `Debug` output.
 - `source.credentials` is refused in server mode (a server session is shared) and to readers.
-- `authentication: "windows"` is refused with a message: no pure-Rust integrated authentication
-  is used. Azure Active Directory logins are not supported either.
+- Windows authentication (`authentication: "windows"`, 2026-12-01): `LOGIN7` with
+  `OptionFlags2.fIntSecurity` and an NTLM `NEGOTIATE` in its SSPI field, the server's `SSPI`
+  tokens (0xED) answered with SSPI messages (packet type 0x11); as the signed-in Windows user
+  (Windows' SSPI) or as a given domain account (NTLMv2 in Rust). No Kerberos.
+- Microsoft Entra ID (`source.sign_in`, 2026-12-01): `PRELOGIN` with `FEDAUTHREQUIRED`, `LOGIN7`
+  with the `FEDAUTH` feature extension carrying the access token (security-token library, the
+  server's echo and nonce), `FEATUREEXTACK` read. Tokens are never logged or shown; a sign-in
+  comes after a stored login and before the environment variables. Both:
+  [sign-in.md](../sign-in.md).
 - A refused login (errors 18452, 18456, 18470, 18486 to 18488) is a credentials error, which `try` cannot catch.
 
 ## Navigation
@@ -120,7 +127,8 @@ are connector errors. Readers of the token stream are fuzzed (`tds_tokens`,
 
 ## Not done
 
-- Windows and Azure AD authentication; `MultiSubnetFailover`, `MaxDegreeOfParallelism` and the
+- Kerberos (Windows authentication is NTLM only); Entra ID with a service principal, a managed
+  identity or a password (only the interactive sign-in); `MultiSubnetFailover`, `MaxDegreeOfParallelism` and the
   other options listed in `IGNORED_OPTIONS` are accepted and change nothing.
 - `Sql.Databases` is not offered by the Get data gallery (M only).
 - Never run against a real SQL Server or Azure SQL: the TLS-in-PRELOGIN handshake, routing and

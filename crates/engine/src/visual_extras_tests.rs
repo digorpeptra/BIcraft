@@ -1465,11 +1465,10 @@ fn mobile_auto_create_stacks_the_shown_visuals_inside_the_phone() {
         .collect();
     let phone = bicraft_render::phone::WIDTH;
     for (i, a) in rects.iter().enumerate() {
-        // inside the phone's width, on its grid
+        // inside the phone's width, in whole points (Desktop's Auto-create leaves the grid)
         assert!(a.0 >= 0.0 && a.0 + a.2 <= phone, "{a:?}");
         assert!(a.1 >= 0.0 && a.2 > 0.0 && a.3 > 0.0, "{a:?}");
-        let snapped = bicraft_render::phone::snap_rect(a.0, a.1, a.2, a.3);
-        assert_eq!(snapped, *a, "off the grid");
+        assert!([a.0, a.1, a.2, a.3].iter().all(|v| v.fract() == 0.0), "{a:?}");
         for b in rects.iter().skip(i + 1) {
             assert!(!overlap(*a, *b), "{a:?} overlaps {b:?}");
         }
@@ -1478,6 +1477,28 @@ fn mobile_auto_create_stacks_the_shown_visuals_inside_the_phone() {
     // reading order: the cards share the top row, left to right; then the chart, full width
     assert!(c1.1 == c2.1 && c1.0 < c2.0, "{c1:?} {c2:?}");
     assert!(ch.1 > c1.1 && ch.2 > c1.2 && ch.2 == phone, "{ch:?}");
+    // Power BI Desktop 2.160's Auto-create: 8 points between the rows and between the two cards,
+    // which fill the width together
+    assert_eq!(
+        (c1.0, c2.0 - (c1.0 + c1.2), c2.0 + c2.2),
+        (0.0, 8.0, phone),
+        "{c1:?} {c2:?}"
+    );
+    assert_eq!(ch.1 - c1.3.max(c2.3), 8.0, "{c1:?} {ch:?}");
+    assert_eq!(sl.1 - (ch.1 + ch.3), 8.0, "{ch:?} {sl:?}");
+    assert_eq!(sl.2, phone, "a lone slicer takes the full width: {sl:?}");
+    // the phone's layers and tab order are the desktop layout's
+    for v in &shown {
+        let doc = crate::visual_extras::mobile_doc(report(&s), &pg, v).unwrap();
+        let desk = report(&s).pages[0]
+            .visuals
+            .iter()
+            .find(|x| &x.name == v)
+            .unwrap()
+            .position;
+        assert_eq!(doc["position"]["z"].as_f64(), Some(desk.z), "{doc}");
+        assert_eq!(doc["position"]["tabOrder"].as_i64(), desk.tab_order, "{doc}");
+    }
     // the slicer (left on the desktop) comes before the table, alone in its row
     assert!(sl.1 > ch.1 && tb.1 > sl.1, "{sl:?} {tb:?}");
     // the wide chart keeps a wide shape, the tall table a tall one, both within limits

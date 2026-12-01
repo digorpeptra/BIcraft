@@ -4,7 +4,7 @@
 //! allows it (`allow_connectors: ["sqlserver"]`), it runs the M functions Power BI Desktop
 //! writes for SQL Server, `Sql.Database(server, database, options)` and
 //! `Sql.Databases(server, options)`, over **TDS 7.4** ([MS-TDS], Microsoft's public Open
-//! Specification) on TCP, always encrypted with TLS ([`tls`]), with SQL Server authentication:
+//! Specification) on TCP, always encrypted with TLS ([`tls`]), with SQL Server, Windows or Microsoft Entra authentication:
 //!
 //! - navigation: the database's user tables and views (`Name` `schema.item`, `Schema`, `Item`,
 //!   `Kind` `Table`/`View`), or its schemas then their tables with `HierarchicalNavigation =
@@ -18,8 +18,10 @@
 //! Network access goes only to the server the query names (and its SQL Server Browser on UDP
 //! 1434 for a named instance without a port, or the host an Azure SQL gateway routes to). The
 //! credentials come from a [`CredentialProvider`] the caller supplies, asked when the first
-//! connection opens; they are never logged, displayed or written. Windows (integrated)
-//! authentication is refused with a message: no pure-Rust implementation of it is used here.
+//! connection opens; they are never logged, displayed or written. Besides SQL Server logins, it
+//! logs in with a Microsoft Entra access token (`FEDAUTH`, [`Credential::AccessToken`]) and with
+//! Windows authentication (NTLM: as the signed-in Windows user through Windows' SSPI, or with a
+//! domain account's name and password on any OS).
 //! See `docs/formats/tds.md`.
 
 #![deny(
@@ -36,6 +38,7 @@ mod login;
 mod packet;
 pub mod server;
 pub mod sql;
+mod sspi;
 pub mod tls;
 pub mod token;
 pub mod types;
@@ -88,8 +91,17 @@ impl std::fmt::Debug for Password {
 pub enum Credential {
     /// SQL Server authentication: a login and its password.
     Sql { user: String, password: Password },
-    /// Windows (integrated) authentication: refused when the connection opens.
+    /// Windows authentication as the signed-in Windows user (Windows' SSPI, NTLM).
     Windows,
+    /// Windows authentication with a domain account (NTLMv2, any OS): `user`, with its `domain`
+    /// when given apart.
+    WindowsAccount {
+        domain: Option<String>,
+        user: String,
+        password: Password,
+    },
+    /// A Microsoft Entra ID access token for Azure SQL (`FEDAUTH`), from the caller's sign-in.
+    AccessToken(Password),
 }
 
 /// Where the credentials of a server come from, asked with the server text of the query when a
@@ -339,16 +351,22 @@ fn text_at(row: &[bicraft_data::connect::RemoteValue], i: usize) -> Option<Strin
 impl SqlSource {
     fn connect(&mut self) -> Result<&mut Conn, ConnectError> {
         if self.conn.is_none() {
-            let (user, password) = match (self.credentials)(&self.server_text)
-                .map_err(|e| ConnectError::new(ConnectErrorKind::Credentials, e))?
-            {
-                Credential::Sql { user, password } => (user, password),
-                Credential::Windows => {
-                    return Err(ConnectError::new(
-                        ConnectErrorKind::Credentials,
-                        "Windows (integrated) authentication is not supported by bicraft's SQL Server \
-                         connector: use a SQL Server login and password",
-                    ));
+            let credential = (self.credentials)(&self.server_text)
+                .map_err(|e| ConnectError::new(ConnectErrorKind::Credentials, e))?;
+            let windows = |spn_host: &str, port: u16| -> Result<sspi::Context, ConnectError> {
+                let spn = sspi::spn(spn_host, port);
+                match &credential {
+                    Credential::WindowsAccount {
+                        domain,
+                        user,
+                        password,
+                    } => Ok(sspi::Context::account(
+                        &spn,
+                        domain.as_deref(),
+                        user,
+                        password.text(),
+                    )),
+                    _ => sspi::Context::current_user(&spn),
                 }
             };
             let port = match (self.server.port, &self.server.instance) {
@@ -365,8 +383,16 @@ impl SqlSource {
                 let target = conn::Target {
                     host: &host,
                     port,
-                    user: &user,
-                    password: password.text(),
+                    auth: match &credential {
+                        Credential::Sql { user, password } => conn::Auth::Sql {
+                            user,
+                            password: password.text(),
+                        },
+                        Credential::AccessToken(token) => conn::Auth::Token(token.text()),
+                        Credential::Windows | Credential::WindowsAccount { .. } => {
+                            conn::Auth::Windows(&windows)
+                        }
+                    },
                     database: &database,
                     tls: Arc::clone(&self.tls),
                     connect_timeout: self.settings.connect_timeout,
@@ -467,6 +493,20 @@ impl SqlSource {
         })
     }
 
+    /// The statement of a folded query, with the tables it joins.
+    fn select(&mut self, q: &RemoteQuery) -> Result<String, ConnectError> {
+        let name = self.table(&q.table)?;
+        let cols = self.table_columns(&name)?;
+        let mut joined = Vec::with_capacity(q.joins.len());
+        for j in &q.joins {
+            let n = self.table(&j.table)?;
+            let c = self.table_columns(&n)?;
+            joined.push((n, c));
+        }
+        sql::select_joined(q, &name, &cols, &joined)
+            .map_err(|e| ConnectError::new(ConnectErrorKind::DataSource, e))
+    }
+
     fn table_columns(&mut self, name: &str) -> Result<Vec<Column>, ConnectError> {
         if let Some(c) = self.tables.get(name) {
             return Ok(c.clone());
@@ -487,6 +527,7 @@ fn remote_columns(cols: &[Column]) -> Result<Vec<RemoteColumn>, ConnectError> {
                 name: c.name.clone(),
                 ty,
                 comparable,
+                padded_text: c.ty.padded_text(),
             })
         })
         .collect()
@@ -562,10 +603,7 @@ impl Source for SqlSource {
             };
             return rows(self.run(&native, max_rows)?);
         }
-        let name = self.table(&q.table)?;
-        let cols = self.table_columns(&name)?;
-        let text =
-            sql::select(q, &name, &cols).map_err(|e| ConnectError::new(ConnectErrorKind::DataSource, e))?;
+        let text = self.select(q)?;
         rows(self.run(&text, max_rows)?)
     }
 
@@ -573,14 +611,18 @@ impl Source for SqlSource {
         if q.table.is_empty() {
             return Ok(self.query.clone());
         }
-        let name = self.table(&q.table)?;
-        let cols = self.table_columns(&name)?;
-        sql::select(q, &name, &cols)
-            .map(Some)
-            .map_err(|e| ConnectError::new(ConnectErrorKind::DataSource, e))
+        self.select(q).map(Some)
     }
 
     fn folds_sort(&self) -> bool {
+        true
+    }
+
+    fn folds_group(&self) -> bool {
+        true
+    }
+
+    fn folds_join(&self) -> bool {
         true
     }
 

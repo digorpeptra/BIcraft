@@ -1,10 +1,16 @@
 [package]
 name = "bicraft-xpress8"
-description = "L0: the Plain LZ77 (\"Xpress\") codec of [MS-XCA] and the chunk framing of files in Excel Power Pivot backups"
+description = "Plain LZ77 (Xpress) codec of MS-XCA and the chunk framing of Excel Power Pivot backups; part of BIcraft"
 version.workspace = true
 edition.workspace = true
 # The decoder is ported from DashCraft (MIT OR Apache-2.0, see THIRD_PARTY_NOTICES.md).
 license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
+keywords = ["xpress", "lz77", "compression", "power-pivot"]
+categories = ["compression"]
 
 [dependencies]
 thiserror.workspace = true

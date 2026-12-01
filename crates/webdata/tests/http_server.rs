@@ -307,3 +307,115 @@ fn odata_feed_of_an_entity_set_is_a_table() {
     assert_eq!(names(&t), ["ID", "Name"]);
     assert_eq!(rows(&t), [["1", "Beverages"], ["2", "Condiments"]]);
 }
+
+#[test]
+fn web_page_reads_the_tables_of_a_page() {
+    let srv = shop();
+    let page = format!("Web.Page(Web.Contents({}))", lit(&srv.url("/tables.html")));
+    let t = load(&format!(
+        "Table.SelectColumns({page}, {{\"Caption\", \"Source\", \"Id\"}})"
+    ))
+    .unwrap();
+    assert_eq!(
+        rows(&t),
+        [
+            ["Price list", "Table", "prices"],
+            ["null", "Table", "null"],
+            ["null", "Table", "null"],
+            ["Document", "Document", "null"],
+        ]
+    );
+    let t = load(&format!("{page}{{0}}[Data]")).unwrap();
+    assert_eq!(names(&t), ["Product", "Price"]);
+    assert_eq!(rows(&t), [["Chai", "18.00"], ["Chang", "19.50"]]);
+    let t = load(&format!("{page}{{1}}[Data]")).unwrap();
+    assert_eq!(names(&t), ["Column1", "Column2"]);
+    assert_eq!(rows(&t), [["Tofu", "4"], ["Konbu", "0"]]);
+}
+
+#[test]
+fn the_web_navigator_lists_the_tables_of_a_page() {
+    use bicraft_data::m::navigate::{NavOptions, web};
+    let srv = shop();
+    let o = opts(Settings::default());
+    let items = web(&srv.url("/tables.html"), &o, &NavOptions::default()).unwrap();
+    let listed: Vec<(&str, &str)> = items.iter().map(|i| (i.name.as_str(), i.kind.as_str())).collect();
+    // the empty table is not listed
+    assert_eq!(listed, [("Price list", "Table"), ("Table 1", "Table")]);
+    assert!(items.iter().all(|i| i.error.is_none()), "{items:?}");
+    assert!(items[1].m.contains("Web.Page(Web.Contents("), "{}", items[1].m);
+    assert!(items[1].m.contains("Source{1}[Data]"), "{}", items[1].m);
+    // the query the Navigator wrote loads, with the types it detected
+    let t = load(&items[1].m).unwrap();
+    assert_eq!(rows(&t), [["Tofu", "4"], ["Konbu", "0"]]);
+    // a page without a table with rows is refused, saying so
+    let e = web(&srv.url("/page.html"), &o, &NavOptions::default()).unwrap_err();
+    assert!(e.to_string().contains("HTML page with no table"), "{e}");
+}
+
+fn legacy_feed(srv: &FakeHttp, path: &str) -> String {
+    format!("OData.Feed({})", lit(&srv.url(path)))
+}
+
+#[test]
+fn odata_v3_atom_and_verbose_json_read_as_json_light() {
+    let srv = shop();
+    let mut seen = Vec::new();
+    for root in ["/atom/", "/verbose/"] {
+        let t = load(&format!(
+            "Table.SelectColumns({}, {{\"Name\"}})",
+            legacy_feed(&srv, root)
+        ))
+        .unwrap();
+        assert_eq!(rows(&t), [["Products"], ["Categories"]], "{root}");
+        let t = load(&format!(
+            "{}{{[Name=\"Products\"]}}[Data]",
+            legacy_feed(&srv, root)
+        ))
+        .unwrap();
+        assert_eq!(
+            names(&t),
+            ["ID", "Name", "Price", "InStock", "Released"],
+            "{root}"
+        );
+        let r = rows(&t);
+        assert_eq!(r.len(), 5, "{root}");
+        assert_eq!(r[1][..4], ["2", "Chang", "19.5", "false"], "{root}");
+        assert!(r[0][4].starts_with('d'), "{root}: {r:?}");
+        seen.push(r);
+        // three pages of two, the metadata once
+        let path = format!("{root}Products");
+        assert_eq!(targets(&srv, &path).len(), 3, "{root}");
+        assert_eq!(targets(&srv, &format!("{root}$metadata")).len(), 1, "{root}");
+        // a null value and an entity-set URL
+        let t = load(&legacy_feed(&srv, &format!("{root}Categories"))).unwrap();
+        assert_eq!(rows(&t), [["1", "Beverages"], ["2", "null"]], "{root}");
+    }
+    // both formats give the same values, the dates included
+    assert_eq!(seen[0], seen[1]);
+}
+
+#[test]
+fn odata_v3_folds_into_the_same_system_query_options() {
+    let srv = shop();
+    let t = load(&format!(
+        "let P = {}{{[Name=\"Products\"]}}[Data], \
+         S = Table.SelectColumns(P, {{\"ID\", \"InStock\"}}), \
+         F = Table.SelectRows(S, each [ID] > 3) in Table.FirstN(F, 1)",
+        legacy_feed(&srv, "/atom/")
+    ))
+    .unwrap();
+    assert_eq!(rows(&t), [["4", "true"]]);
+    assert_eq!(
+        targets(&srv, "/atom/Products"),
+        ["/atom/Products?$select=ID,InStock&$filter=ID gt 3&$top=1"]
+    );
+    // the requests also accept the v3 formats
+    let accept = srv
+        .seen()
+        .iter()
+        .find(|r| r.path() == "/atom/Products")
+        .and_then(|r| r.header("accept").map(str::to_string))
+        .unwrap_or_default();
+    assert!(accept.contains("application/atom+xml"), "{accept}");
+}

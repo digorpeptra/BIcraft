@@ -1,9 +1,15 @@
 [package]
 name = "bicraft-pbip"
-description = "L4: PBIP project folders (<Name>.pbip, <Name>.SemanticModel/, <Name>.Report/)"
+description = "Reader and writer of Power BI project folders (PBIP: .pbip, .SemanticModel, .Report); part of BIcraft"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
+keywords = ["power-bi", "pbip", "pbir", "tmdl"]
+categories = ["parser-implementations"]
 
 [dependencies]
 bicraft-versions.workspace = true

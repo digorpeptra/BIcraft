@@ -102,7 +102,7 @@ fn slicer_page(s: &Session, page: Option<&str>) -> Result<usize, String> {
 
 /// A free spot of `size` on `page`: the first place on a 20 px grid, rows first, that overlaps no
 /// visual; the top left corner when the page is full.
-fn free_spot(page: &Page, size: (f64, f64)) -> (f64, f64) {
+pub(crate) fn free_spot(page: &Page, size: (f64, f64)) -> (f64, f64) {
     let (w, h) = size;
     let overlaps = |x: f64, y: f64| {
         page.visuals.iter().any(|v| {
@@ -184,7 +184,10 @@ fn add_slicer(
 
 /// Runs `f`; when it fails, puts the model and the report back as they were (the command's
 /// parts form one edit).
-fn atomic(s: &mut Session, f: impl FnOnce(&mut Session) -> Result<Value, String>) -> Result<Value, String> {
+pub(crate) fn atomic(
+    s: &mut Session,
+    f: impl FnOnce(&mut Session) -> Result<Value, String>,
+) -> Result<Value, String> {
     let saved = (
         s.model.clone(),
         s.model_error.clone(),

@@ -43,7 +43,7 @@ pub(crate) static FUNCS: &[Builtin] = &[
     b("Value.Multiply", 2, 3, value_multiply),
     b("Value.Divide", 2, 3, value_divide),
     b("Diagnostics.Trace", 3, 4, trace),
-    b("Error.Record", 1, 3, error_record),
+    b("Error.Record", 1, 5, error_record),
     b("Function.Invoke", 2, 2, invoke),
     b("Expression.Evaluate", 1, 2, evaluate),
     b("Comparer.FromCulture", 1, 2, comparer_from_culture),
@@ -61,7 +61,7 @@ pub(crate) static FUNCS: &[Builtin] = &[
     b("Lines.FromText", 1, 3, lines_from_text),
     b("Lines.FromBinary", 1, 4, lines_from_binary),
     b("Lines.ToText", 1, 2, lines_to_text),
-    b("Splitter.SplitTextByDelimiter", 1, 2, split_by_delimiter),
+    b("Splitter.SplitTextByDelimiter", 1, 3, split_by_delimiter),
     b("Splitter.SplitTextByAnyDelimiter", 1, 3, split_by_any_delimiter),
     b("Splitter.SplitTextByPositions", 1, 2, split_by_positions),
     b("Splitter.SplitTextByLengths", 1, 2, split_by_lengths),
@@ -284,7 +284,7 @@ fn value_as(_: &mut Interp, a: &[Value]) -> Res<Value> {
 }
 
 /// `Value.ReplaceType`: for tables, the new type's columns rename and retype by position.
-fn replace_type(interp: &mut Interp, a: &[Value]) -> Res<Value> {
+pub(crate) fn replace_type(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let t = mtype(arg(a, 1))?;
     match (arg(a, 0), &t.fields) {
         (Value::Table(tb), Some(f)) if t.kind == Kind::Table => {
@@ -298,7 +298,16 @@ fn replace_type(interp: &mut Interp, a: &[Value]) -> Res<Value> {
                     ty: ty.clone(),
                 })
                 .collect();
-            make(interp, cols, tb.rows.clone())
+            let ext = t.ext();
+            match make(interp, cols, tb.rows.clone())? {
+                Value::Table(nt) if !ext.keys.is_empty() || ext.partition.is_some() => {
+                    let mut nt = Rc::unwrap_or_clone(nt);
+                    nt.keys = ext.keys;
+                    nt.partition = ext.partition;
+                    Ok(Value::table(nt))
+                }
+                v => Ok(v),
+            }
         }
         (v, _) => Ok(v.clone()),
     }
@@ -409,10 +418,22 @@ fn trace(interp: &mut Interp, a: &[Value]) -> Res<Value> {
 fn error_record(_: &mut Interp, a: &[Value]) -> Res<Value> {
     let reason = text(arg(a, 0))?;
     let message = opt_text(arg(a, 1))?.unwrap_or("");
+    let parameters = match arg(a, 3) {
+        Value::Null => Value::Null,
+        v @ Value::List(_) => v.clone(),
+        other => return conv_err(other, "List"),
+    };
+    let code = match opt_text(arg(a, 4))? {
+        Some(c) => Value::text(c),
+        None => Value::Null,
+    };
     Ok(crate::m::eval::error_record(&MError {
         reason: reason.into(),
         message: message.into(),
         detail: arg(a, 2).clone(),
+        parameters,
+        code,
+        view: false,
     }))
 }
 
@@ -428,7 +449,10 @@ fn evaluate(_: &mut Interp, _: &[Value]) -> Res<Value> {
 
 fn comparer_from_culture(_: &mut Interp, a: &[Value]) -> Res<Value> {
     let ci = matches!(arg(a, 1), Value::Logical(true));
-    Ok(native(Native::Comparer { ignore_case: ci }))
+    Ok(native(Native::Comparer {
+        ignore_case: ci,
+        ordinal: false,
+    }))
 }
 
 fn comparer_equals(interp: &mut Interp, a: &[Value]) -> Res<Value> {
@@ -752,7 +776,16 @@ pub(crate) fn quote_csv(v: &Value) -> Res<bool> {
 
 fn split_by_delimiter(_: &mut Interp, a: &[Value]) -> Res<Value> {
     let d = text(arg(a, 0))?;
-    Ok(native(Native::SplitByDelimiter(d.into(), quote_csv(arg(a, 1))?)))
+    let always = match opt_number(arg(a, 2))? {
+        None => false,
+        Some(n) if n == 0.0 || n == 1.0 => n == 1.0,
+        Some(n) => return expr_err(format!("The value {n} is not a CsvStyle.")),
+    };
+    Ok(native(Native::SplitByDelimiter(
+        d.into(),
+        quote_csv(arg(a, 1))?,
+        always,
+    )))
 }
 
 fn split_by_any_delimiter(_: &mut Interp, a: &[Value]) -> Res<Value> {
@@ -780,7 +813,10 @@ fn split_by_nothing(_: &mut Interp, _: &[Value]) -> Res<Value> {
 }
 
 fn combine_by_delimiter(_: &mut Interp, a: &[Value]) -> Res<Value> {
-    Ok(native(Native::CombineByDelimiter(text(arg(a, 0))?.into())))
+    Ok(native(Native::CombineByDelimiter(
+        text(arg(a, 0))?.into(),
+        super::extra::quote_style(arg(a, 1))?,
+    )))
 }
 
 fn replace_text(interp: &mut Interp, a: &[Value]) -> Res<Value> {
@@ -804,14 +840,15 @@ fn replace_value(_: &mut Interp, a: &[Value]) -> Res<Value> {
 }
 
 /// Splits on any of `delims`; with `csv`, a field starting with `"` runs to its
-/// closing quote (`""` is a quote).
-pub(crate) fn split_text(t: &str, delims: &[&str], csv: bool) -> Vec<String> {
+/// closing quote (`""` is a quote). With `always` too, a quote anywhere in a field opens a
+/// quoted part, not only at its start.
+pub(crate) fn split_text(t: &str, delims: &[&str], csv: bool, always: bool) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut rest = t;
     let mut at_field_start = true;
     while !rest.is_empty() {
-        if csv && at_field_start && rest.starts_with('"') {
+        if csv && (at_field_start || always) && rest.starts_with('"') {
             let mut body = rest.get(1..).unwrap_or("");
             loop {
                 match body.find('"') {
@@ -855,29 +892,35 @@ pub(crate) fn split_text(t: &str, delims: &[&str], csv: bool) -> Vec<String> {
 }
 
 pub(crate) fn call_native(interp: &mut Interp, n: &Native, args: Vec<Value>) -> Res<Value> {
-    let x = args.into_iter().next().unwrap_or(Value::Null);
     match n {
-        Native::Comparer { ignore_case } => {
-            // As a two-argument comparer: (x, y) → -1, 0, 1.
-            unsupported(format!(
-                "calling a comparer function directly (ignore case: {ignore_case})"
+        Native::Typed(t, f) => return super::types::call_typed(interp, t, f, args),
+        Native::BinaryFormat(fmt) => return super::binfmt::call(interp, fmt, &args),
+        Native::CubeMeasure(c) => return super::cube::call_measure(interp, c, &args),
+        _ => {}
+    }
+    let mut args = args.into_iter();
+    let x = args.next().unwrap_or(Value::Null);
+    match n {
+        Native::Comparer {
+            ignore_case,
+            ordinal: true,
+        } => {
+            // (x, y) → -1, 0 or 1, comparing texts by their UTF-16 code units
+            let y = args.next().unwrap_or(Value::Null);
+            Ok(Value::num(
+                match crate::m::eval::compare_values(&x, &y, *ignore_case) {
+                    std::cmp::Ordering::Less => -1.0,
+                    std::cmp::Ordering::Equal => 0.0,
+                    std::cmp::Ordering::Greater => 1.0,
+                },
             ))
         }
+        Native::Comparer { ordinal: false, .. } => {
+            unsupported("calling a culture comparer function directly (culture order)")
+        }
         Native::SplitByNothing => Ok(Value::list(vec![x])),
-        Native::CombineByDelimiter(d) => {
-            let mut out = String::new();
-            for (i, v) in items(&x)?.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(d);
-                }
-                match v {
-                    Value::Null => {}
-                    Value::Text(t) => out.push_str(t),
-                    other => return conv_err(other, "Text"),
-                }
-                interp.check_text(out.len())?;
-            }
-            Ok(Value::text(out))
+        Native::CombineByDelimiter(..) | Native::CombineByEachDelimiter(..) | Native::CombineByRanges(..) => {
+            super::extra::call_combiner(interp, n, &x)
         }
         _ => {
             let Value::Text(t) = &x else {
@@ -887,10 +930,10 @@ pub(crate) fn call_native(interp: &mut Interp, n: &Native, args: Vec<Value>) -> 
                 };
             };
             let parts: Vec<String> = match n {
-                Native::SplitByDelimiter(d, csv) => split_text(t, &[d], *csv),
+                Native::SplitByDelimiter(d, csv, always) => split_text(t, &[d], *csv, *always),
                 Native::SplitByAnyDelimiter(ds, csv) => {
                     let ds: Vec<&str> = ds.iter().map(|d| &**d).collect();
-                    split_text(t, &ds, *csv)
+                    split_text(t, &ds, *csv, false)
                 }
                 Native::SplitByPositions(ps) => {
                     let c: Vec<char> = t.chars().collect();

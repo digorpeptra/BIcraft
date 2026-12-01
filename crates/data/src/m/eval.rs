@@ -16,12 +16,15 @@ use super::value::{
 };
 use crate::Error;
 
+mod prefix;
+
 pub(crate) const MS_PER_DAY: i64 = 86_400_000;
 
 enum Slot {
     Pending(Rc<Expr>),
     Busy,
-    Done(Value),
+    /// The value, and what it carries for the privacy firewall (`super::firewall`).
+    Done(Value, u64),
 }
 
 /// One scope: a `let`, a record initializer, a function call or the shared queries.
@@ -54,8 +57,16 @@ pub(crate) struct Interp {
     pub probe: bool,
     /// The connector whose rows a probe needed.
     pub probe_hit: Option<&'static str>,
+    /// [`crate::SourceOptions::stored_text`].
+    pub stored_text: bool,
     /// The source requests of the evaluation (query diagnostics), when kept.
     pub requests: Option<Vec<super::folding::SourceRequest>>,
+    /// How many unseeded `List.Random` lists this evaluation has drawn (each call differs).
+    pub random_draws: u64,
+    /// Rows the next `Csv.Document` call may stop after (`prefix`): its first rows are wanted.
+    pub row_hint: Option<usize>,
+    /// The data privacy firewall (`super::firewall`), when it runs.
+    pub(crate) firewall: Option<Box<super::firewall::Firewall>>,
     steps: u64,
     deadline: Option<Instant>,
     depth: usize,
@@ -88,6 +99,11 @@ impl Drop for Interp {
 }
 
 impl Interp {
+    /// The library function `name` itself.
+    pub(crate) fn builtin(&self, name: &str) -> Option<&'static lib::Builtin> {
+        self.lib.get(name).copied()
+    }
+
     pub fn new(opts: &SourceOptions, shared: Vec<(Rc<str>, Rc<Expr>)>) -> Self {
         let millis = opts.limits.max_millis;
         let mut me = Self {
@@ -99,6 +115,10 @@ impl Interp {
             clock_local_offset_minutes: opts.clock_local_offset_minutes,
             probe: false,
             probe_hit: None,
+            stored_text: opts.stored_text,
+            random_draws: 0,
+            row_hint: None,
+            firewall: super::firewall::Firewall::new(&opts.privacy),
             requests: None,
             steps: 0,
             deadline: (millis > 0).then(|| Instant::now() + std::time::Duration::from_millis(millis)),
@@ -203,7 +223,14 @@ impl Interp {
                 return expr_err("A cyclic reference was encountered during evaluation.");
             };
             match &*slot {
-                Slot::Done(v) => return v.clone().check(),
+                Slot::Done(v, carried) => {
+                    if *carried != 0
+                        && let Some(f) = self.firewall.as_mut()
+                    {
+                        f.inherit(*carried);
+                    }
+                    return v.clone().check();
+                }
                 Slot::Busy => return expr_err("A cyclic reference was encountered during evaluation."),
                 Slot::Pending(e) => {
                     let e = e.clone();
@@ -212,10 +239,18 @@ impl Interp {
                 }
             }
         };
+        // each binding is a step of the privacy firewall; a shared binding is a query
+        if let Some(f) = self.firewall.as_mut()
+            && let Some(name) = frame.names.get(i)
+        {
+            let shared = self.globals.as_ref().is_some_and(|g| Rc::ptr_eq(g, frame));
+            f.enter(shared.then_some(name), name);
+        }
         let r = self.eval(&expr, &Some(frame.clone()));
+        let carried = self.firewall.as_mut().map_or(0, |f| f.leave());
         let stored = Value::store(r)?;
         if let Ok(mut slot) = cell.try_borrow_mut() {
-            *slot = Slot::Done(stored.clone());
+            *slot = Slot::Done(stored.clone(), carried);
         }
         stored.check()
     }
@@ -287,6 +322,17 @@ impl Interp {
             }))),
             Expr::Call(f, args) => {
                 let f = self.eval(f, env)?;
+                if self.prefix_ok()
+                    && let Some(n) = Self::literal_count(&f, args)
+                    && let Some(t) = args.first()
+                {
+                    let (t, _) = self.eval_first_rows(t, env, n)?;
+                    let count = match args.get(1) {
+                        Some(Expr::Const(c)) => c.clone(),
+                        _ => Value::num(n as f64),
+                    };
+                    return self.call(&f, vec![t, count]);
+                }
                 let mut vals = Vec::with_capacity(args.len());
                 for a in args {
                     vals.push(self.eval(a, env)?);
@@ -339,6 +385,7 @@ impl Interp {
                 }
                 Ok(Value::Record(Rc::new(Record {
                     names: Rc::new(names),
+                    view_error: false,
                     values,
                 })))
             }
@@ -459,6 +506,9 @@ impl Interp {
                 reason: "Expression.Error".into(),
                 message: t.to_string(),
                 detail: Value::Null,
+                parameters: Value::Null,
+                code: Value::Null,
+                view: false,
             }),
             Value::Record(r) => {
                 let text = |v: Option<&Value>| match v {
@@ -469,6 +519,9 @@ impl Interp {
                     reason: text(r.get("Reason")).unwrap_or_else(|| "Expression.Error".into()),
                     message: text(r.get("Message")).unwrap_or_default(),
                     detail: r.get("Detail").cloned().unwrap_or(Value::Null),
+                    parameters: r.get("Message.Parameters").cloned().unwrap_or(Value::Null),
+                    code: r.get("ErrorCode").cloned().unwrap_or(Value::Null),
+                    view: r.view_error,
                 })
             }
             other => expr_err(format!(
@@ -490,18 +543,29 @@ impl Interp {
             TypeExpr::Prim(t) => t.clone(),
             TypeExpr::Nullable(t) => self.eval_type(t, env)?.nullable(),
             TypeExpr::List(t) => {
-                // The item type is checked but not kept: list types only matter for `is`.
-                self.eval_type(t, env)?;
-                MType::prim(Kind::List)
+                let item = self.eval_type(t, env)?;
+                MType::prim(Kind::List).with_ext(|e| e.item = Some(item))
             }
-            TypeExpr::Record(fields) => {
+            TypeExpr::Record(fields, open) => {
                 let mut out = Vec::with_capacity(fields.len());
-                for (n, t) in fields {
+                let mut optional = Vec::new();
+                for (n, t, opt) in fields {
                     out.push((n.clone(), self.eval_type(t, env)?));
+                    if *opt {
+                        optional.push(n.clone());
+                    }
                 }
-                MType {
+                let t = MType {
                     fields: Some(Rc::new(out)),
                     ..MType::prim(Kind::Record)
+                };
+                if optional.is_empty() && !open {
+                    t
+                } else {
+                    t.with_ext(|e| {
+                        e.optional = optional;
+                        e.open = *open;
+                    })
                 }
             }
             TypeExpr::Table(row) => {
@@ -551,9 +615,16 @@ impl Interp {
                     ));
                 }
                 args.resize(params.len(), Value::Null);
+                for (p, v) in params.iter().zip(&args) {
+                    if let Some(t) = &p.ty
+                        && !(matches!(v, Value::Error(_)) || (p.optional && v.is_null()) || conforms(v, t))
+                    {
+                        return lib::conv_err(v, lib::kind_title(t.kind));
+                    }
+                }
                 let frame = Rc::new(Frame {
                     names: params.iter().map(|p: &Param| p.name.clone()).collect(),
-                    slots: args.into_iter().map(|v| RefCell::new(Slot::Done(v))).collect(),
+                    slots: args.into_iter().map(|v| RefCell::new(Slot::Done(v, 0))).collect(),
                     parent: env.clone(),
                 });
                 self.eval(body, &Some(frame))
@@ -574,6 +645,7 @@ impl Interp {
                     }
                     super::remote::force_args(self, &mut args)?;
                 }
+                lib::check_args(b, &args)?;
                 (b.f)(self, &args)
             }
             Func::Native(n) => {
@@ -590,6 +662,8 @@ impl Interp {
             Value::Function(func) => match &**func {
                 Func::Closure { params, .. } => params.len(),
                 Func::Builtin(b) => b.max,
+                Func::Native(super::value::Native::Comparer { .. }) => 2,
+                Func::Native(super::value::Native::Typed(t, _)) => t.ext().sig.map_or(0, |s| s.params.len()),
                 Func::Native(_) => 1,
                 Func::Connector(_) => 3,
             },
@@ -969,17 +1043,27 @@ pub(crate) fn title(s: &str) -> String {
     }
 }
 
+/// The record `try` shows for an error. An error that carries message parameters or an error
+/// code (`Error.Record`'s last two arguments) also shows `Message.Format` (its message),
+/// `Message.Parameters` and `ErrorCode`.
 pub(crate) fn error_record(e: &MError) -> Value {
-    Value::record(vec![
+    let mut fields = vec![
         ("Reason", Value::text(e.reason.as_str())),
         ("Message", Value::text(e.message.as_str())),
         ("Detail", e.detail.clone()),
-    ])
+    ];
+    if !e.parameters.is_null() || !e.code.is_null() {
+        fields.push(("Message.Format", Value::text(e.message.as_str())));
+        fields.push(("Message.Parameters", e.parameters.clone()));
+        fields.push(("ErrorCode", e.code.clone()));
+    }
+    Value::record(fields)
 }
 
 pub(crate) fn row_record(t: &Table, row: &[Value]) -> Value {
     Value::Record(Rc::new(Record {
         names: t.names(),
+        view_error: false,
         values: row.to_vec(),
     }))
 }

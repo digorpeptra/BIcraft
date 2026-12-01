@@ -58,13 +58,13 @@ const NAVIGATION: &[(&str, &str, &str)] = &[
     ),
     (
         "Alt+Shift+1",
-        "Collapse all the tables of the Data pane",
-        "Réduire toutes les tables du volet Données",
+        "Collapse all the tables of the Data pane (on its Model tab, every branch)",
+        "Réduire toutes les tables du volet Données (sur son onglet Modèle, toutes les branches)",
     ),
     (
         "Alt+Shift+9",
-        "Expand all the tables of the Data pane",
-        "Développer toutes les tables du volet Données",
+        "Expand all the tables of the Data pane (on its Model tab, every branch)",
+        "Développer toutes les tables du volet Données (sur son onglet Modèle, toutes les branches)",
     ),
     (
         "Tab, Shift+Tab (report canvas)",

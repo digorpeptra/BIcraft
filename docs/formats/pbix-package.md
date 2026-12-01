@@ -164,7 +164,16 @@ files `/DataModel` is the last zip entry (OBS, PK-ORDER); Desktop opens any orde
 | `/DataMashup` starts with a little-endian Int32 version 0, then length-prefixed blocks ([MS-QDEFF]). Desktop refused a `/DataMashup` with another version (ORA-x01), but also the control with version 0 and empty blocks (ORA-x03). | Public; Observed |
 | A package holding both `/DataMashup` and `/UnappliedChanges` was refused (ORA-x02); the control x03 shows the oracle does not isolate the rule (PK-MASHUP). | Observed (not isolated) |
 
-BIcraft never writes either part and keeps them byte-identical.
+BIcraft never writes either part and keeps them byte-identical, except `file.redact`, which
+rewrites `/DataMashup`'s queries ([import-sources.md](import-sources.md#fileredact)).
+
+The layout BIcraft reads and writes (`crates/pbix/src/mashup.rs`, from [MS-QDEFF]): the version
+(`u32` 0), then four blocks, each a little-endian `u32` length and its bytes: the package parts
+(a ZIP holding `Formulas/Section1.m`, the queries' section document, and `Config/Package.xml`),
+the permissions (XML), the metadata (`u32` version 0, then the metadata XML and a content ZIP,
+each length-prefixed), and the permission bindings, a checksum of the blocks before it that is
+protected for the machine that wrote it; BIcraft keeps it as read. Bytes after the last block
+are kept. Not yet observed on a file Desktop saved (none of the local samples holds the part).
 
 ---
 

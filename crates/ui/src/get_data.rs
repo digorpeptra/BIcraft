@@ -21,6 +21,9 @@
 //!
 //! The ribbon's Get data button, the palette's `source.navigate` and `source.load` without
 //! their values open the dialog ([`intercept`]); programmatic calls never do.
+//!
+//! Opening a `.pbids` file opens the dialog on its first connection ([`open_pbids`]): the Navigator
+//! of a local file or folder, or the database or address filled in for Connect (G103).
 
 use std::collections::BTreeSet;
 
@@ -429,6 +432,43 @@ pub fn intercept(app: &mut App, id: &str, params: &Value) -> bool {
     true
 }
 
+/// A `.pbids` file was opened: Get data shows its source, as Desktop leads into the Navigator.
+/// `source.navigate` on the file lists a local file or folder at once; a database or a URL comes
+/// back as the form's values, filled in, for Connect to run with the credentials typed.
+pub fn open_pbids(app: &mut App, path: &str) {
+    open_on(app, Source::Excel);
+    let Some(d) = app.cmd.get_data.as_mut() else {
+        return;
+    };
+    d.path = path.to_string();
+    d.generation = d.generation.wrapping_add(1);
+    d.busy = true;
+    let g = d.generation;
+    app.run(
+        Call {
+            id: NAVIGATE,
+            params: json!({"path": path, "kind": "pbids"}),
+        },
+        Then::GetData(Step::Navigate(g)),
+    );
+}
+
+/// A `.pbids` answer that names a network source: the form takes its values (nothing listed yet).
+fn fill_from_pbids(d: &mut GetData, nav: &Value) {
+    let kind = s(nav, "kind");
+    let Some(source) = Source::ALL.into_iter().find(|x| x.kind() == kind) else {
+        return;
+    };
+    d.source = source;
+    if source == Source::Sql {
+        d.sql.server = s(nav, "server");
+        d.sql.database = s(nav, "database");
+        d.sql.query = s(nav, "query");
+    } else {
+        d.url = s(nav, "url");
+    }
+}
+
 fn s(v: &Value, k: &str) -> String {
     v.get(k).and_then(Value::as_str).unwrap_or_default().to_string()
 }
@@ -453,6 +493,11 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
         Step::Navigate(g) if g == d.generation => {
             d.busy = false;
             match r {
+                // a .pbids file naming a database or a URL: its values go into the form
+                Ok(v) if v.get("kind").and_then(Value::as_str) == Some("pbids") => {
+                    fill_from_pbids(d, v.get("navigate").unwrap_or(&Value::Null));
+                    d.problem = None;
+                }
                 Ok(v) => {
                     let items: Vec<Item> = v
                         .get("items")
@@ -470,6 +515,12 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                         .collect();
                     // a source of one item comes checked and shown, as Desktop's text files
                     let one = items.len() == 1 && items.first().is_some_and(|i| i.error.is_none());
+                    // the source of a .pbids file: its gallery entry shows
+                    if v.get("pbids").is_some()
+                        && let Some(src) = Source::ALL.into_iter().find(|x| x.kind() == s(&v, "kind"))
+                    {
+                        d.source = src;
+                    }
                     let path = match (v.get("server"), v.get("url")) {
                         (Some(_), _) => format!("{} › {}", s(&v, "server"), s(&v, "database")),
                         (None, Some(_)) => s(&v, "url"),
@@ -545,6 +596,7 @@ pub fn preview_of(v: &Value, max: usize) -> Preview {
 
 /// Connect: `source.navigate` on the path typed or picked.
 pub fn connect(app: &mut App) {
+    let detect = !app.prefs.no_type_detection;
     let Some(d) = app.cmd.get_data.as_mut() else {
         return;
     };
@@ -574,6 +626,10 @@ pub fn connect(app: &mut App) {
     let mut p = json!({"path": path, "kind": d.source.kind()});
     if d.source == Source::Csv && !d.delimiter.is_empty() {
         p["delimiter"] = json!(d.delimiter);
+    }
+    // File › Options and settings › Data load: type detection off
+    if !detect {
+        p["detect_types"] = json!(false);
     }
     let g = d.generation;
     app.run(
@@ -660,6 +716,7 @@ fn connect_sql(app: &mut App) {
 
 /// `source.navigate` on the SQL Server database or the address typed.
 fn navigate(app: &mut App) {
+    let detect = !app.prefs.no_type_detection;
     let Some(d) = app.cmd.get_data.as_mut() else {
         return;
     };
@@ -667,7 +724,12 @@ fn navigate(app: &mut App) {
     d.busy = true;
     d.problem = None;
     let p = if d.source.is_url() {
-        json!({"kind": d.source.kind(), "url": d.url.trim()})
+        let mut p = json!({"kind": d.source.kind(), "url": d.url.trim()});
+        // File › Options and settings › Data load: type detection off
+        if !detect && d.source.kind() == "web" {
+            p["detect_types"] = json!(false);
+        }
+        p
     } else {
         let mut p = json!({
             "kind": Source::Sql.kind(),

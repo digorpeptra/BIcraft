@@ -1,9 +1,13 @@
 [package]
 name = "bicraft-locale"
-description = "L0: culture data (separators, currency, date patterns, names, display units) and locale-aware formatting and parsing"
+description = "Culture data and locale-aware formatting and parsing (separators, currency, dates, display units) as Power BI uses them; part of BIcraft"
 version.workspace = true
 edition.workspace = true
 license = "(MIT OR Apache-2.0) AND Unicode-3.0"
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
 
 [dependencies]
 jiff.workspace = true

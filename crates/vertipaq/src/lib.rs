@@ -31,6 +31,7 @@
 )]
 
 pub mod bitpack;
+mod coded;
 mod column;
 pub mod compression;
 mod cursor;
@@ -42,6 +43,7 @@ pub mod idf;
 pub mod idfmeta;
 pub mod system;
 
+pub use coded::{CodedColumn, MAX_CODED_DISTINCT};
 pub use column::{
     CellValue, ColumnEncoding, EncodingKind, LogicalType, StorageType, convert, decode_column,
     decode_column_with_limits, ids_to_values,
@@ -50,7 +52,7 @@ pub use compression::{Compression, InnerCompression};
 pub use dictionary::{Dictionary, DictionaryValues, parse_dictionary};
 pub use encode::{
     ColumnStats, EncodeOptions, EncodedColumn, EncodingRequest, SegmentStatsOut, StringCompression,
-    ValueParams, encode_column, encode_row_number, encode_row_number_from,
+    ValueParams, encode_coded, encode_column, encode_row_number, encode_row_number_from,
 };
 pub use hidx::{HashIndex, parse_hash_index};
 pub use idf::{FIRST_DATA_ID, NULL_DATA_ID, decode_data_ids, split_idf};
@@ -64,6 +66,12 @@ pub use system::{
 /// (2^20 rows each) or two Analysis Services ones (2^23). Callers that know the table's row
 /// count (from `metadata.sqlitedb`) should pass it instead.
 pub const DEFAULT_MAX_ROWS: u64 = 1 << 24;
+
+/// Most rows one table can hold: a column holds at most 1,999,999,997 distinct values
+/// (Microsoft Learn, "Maximum capacity specifications for SQL Server Analysis Services",
+/// tabular models), and the row-number column has one per row. Writers cap a table here; the
+/// memory a table takes is bounded separately (decode limits, the process' memory limit).
+pub const MAX_TABLE_ROWS: u64 = 1_999_999_997;
 
 /// Default cap on the memory one decode produces (data ids, cells and their text): 1 GiB.
 pub const DEFAULT_MAX_BYTES: u64 = 1 << 30;

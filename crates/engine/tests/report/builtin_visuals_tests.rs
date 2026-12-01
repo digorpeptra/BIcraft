@@ -392,15 +392,25 @@ fn first_pack_visuals_are_added_by_name() {
 /// Power BI Desktop 2.159.1231.0 (2026-11-24) titles BIcraft's visuals by the kind of their roles:
 /// the measure roles' fields by the grouping roles' fields, each in the visual's role order, or the
 /// grouping fields alone ("People par Score", "Total et Goal par Dept", "Total par Id, Parent et
-/// Name", "Id et Skill" in a French Desktop); the snapshot's `auto_title` says the same.
+/// Name", "Id et Skill" in a French Desktop); the snapshot's `auto_title` says the same. Every
+/// measure field is named, not only the first three: Desktop 2.160.1151.0 (2026-12-01) titled a
+/// Gauge / KPI+ with six measures "Total, Target, T1, T2, T3 et Prev par Day".
 #[test]
 fn bicraft_visuals_take_desktop_auto_titles() {
     let mut s = session();
-    run(
-        &mut s,
-        "measure.add",
-        json!({"table": "T", "name": "Goal", "expression": "SUM(T[V]) * 2"}),
-    );
+    for (name, expression) in [
+        ("Goal", "SUM(T[V]) * 2"),
+        ("Low", "1"),
+        ("Mid", "2"),
+        ("High", "3"),
+        ("Prev", "4"),
+    ] {
+        run(
+            &mut s,
+            "measure.add",
+            json!({"table": "T", "name": name, "expression": expression}),
+        );
+    }
     let cases = [
         (
             "bicraftBullet",
@@ -429,6 +439,14 @@ fn bicraft_visuals_take_desktop_auto_titles() {
             json!([{"role": "source", "field": "T[K]"}, {"role": "destination", "field": "T[V]"},
                    {"role": "weight", "field": "[Total]"}]),
             "Total by K and V",
+        ),
+        (
+            "bicraftGaugeKpi",
+            json!([{"role": "previous", "field": "[Prev]"}, {"role": "trend", "field": "T[K]"},
+                   {"role": "value", "field": "[Total]"}, {"role": "target", "field": "[Goal]"},
+                   {"role": "threshold1", "field": "[Low]"}, {"role": "threshold2", "field": "[Mid]"},
+                   {"role": "threshold3", "field": "[High]"}]),
+            "Total, Goal, Low, Mid, High and Prev by K",
         ),
     ];
     for (name, fields, title) in cases {

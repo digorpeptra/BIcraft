@@ -82,6 +82,13 @@ pub(crate) struct MError {
     pub reason: String,
     pub message: String,
     pub detail: Value,
+    /// `Message.Parameters`: the values an `Error.Record` was given for its message (null when none).
+    pub parameters: Value,
+    /// `ErrorCode`: the identifier an `Error.Record` was given (null when none).
+    pub code: Value,
+    /// Raised from a record `Table.ViewError` (or `Value.ViewError`, `Binary.ViewError`) made: a
+    /// view does not fall back to its own table when a handler raises it.
+    pub view: bool,
 }
 
 /// Why an evaluation stopped: a catchable M error, or a fatal condition
@@ -99,6 +106,9 @@ pub(crate) fn err<T>(reason: &str, message: impl Into<String>) -> Res<T> {
         reason: reason.into(),
         message: message.into(),
         detail: Value::Null,
+        parameters: Value::Null,
+        code: Value::Null,
+        view: false,
     })))
 }
 
@@ -164,6 +174,35 @@ pub(crate) struct MType {
     pub facet: Facet,
     /// Record fields or table columns.
     pub fields: Option<Fields>,
+    /// What only some types carry: a list's item type, a record's optional fields and openness,
+    /// a function's signature, a table's keys (G108).
+    pub ext: Option<Rc<TypeExt>>,
+}
+
+/// The parts of a type beyond its kind and fields (`MType::ext`).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TypeExt {
+    /// A list type's item type (`{number}`); `any` when absent.
+    pub item: Option<MType>,
+    /// The optional fields of a record type (`[optional a = number]`).
+    pub optional: Vec<Rc<str>>,
+    /// An open record type (`[a = number, ...]`).
+    pub open: bool,
+    /// A function type's parameters (name, type, optional) and return type.
+    pub sig: Option<Rc<FnSig>>,
+    /// A table type's keys: column names, and whether the key is primary.
+    pub keys: Vec<(Vec<Rc<str>>, bool)>,
+    /// A table type's partition key columns.
+    pub partition: Option<Vec<Rc<str>>>,
+    /// The facets `Type.ReplaceFacets` set, by name (`MaxLength`, `NativeTypeName`, …).
+    pub facets: Vec<(&'static str, Value)>,
+}
+
+/// A function type's signature.
+#[derive(Debug, Clone)]
+pub(crate) struct FnSig {
+    pub params: Vec<(Rc<str>, MType, bool)>,
+    pub returns: MType,
 }
 
 impl MType {
@@ -173,7 +212,26 @@ impl MType {
             nullable: matches!(kind, Kind::Any | Kind::Null),
             facet: Facet::None,
             fields: None,
+            ext: None,
         }
+    }
+
+    /// The type's extra parts (all empty when it has none).
+    pub fn ext(&self) -> TypeExt {
+        self.ext.as_deref().cloned().unwrap_or_default()
+    }
+
+    /// The type with its extra parts changed by `f`.
+    pub fn with_ext(mut self, f: impl FnOnce(&mut TypeExt)) -> Self {
+        let mut e = self.ext();
+        f(&mut e);
+        self.ext = Some(Rc::new(e));
+        self
+    }
+
+    /// A function type of the signature.
+    pub fn function(sig: FnSig) -> Self {
+        Self::prim(Kind::Function).with_ext(|e| e.sig = Some(Rc::new(sig)))
     }
 
     pub fn any() -> Self {
@@ -228,6 +286,9 @@ impl MType {
 pub(crate) struct Record {
     pub names: Rc<Vec<Rc<str>>>,
     pub values: Vec<Value>,
+    /// Made by `Table.ViewError` (or `Value.ViewError`, `Binary.ViewError`): an error raised from
+    /// it does not make a view fall back (`MError::view`). Any change to the record drops it.
+    pub view_error: bool,
 }
 
 impl Record {
@@ -236,6 +297,7 @@ impl Record {
         Self {
             names: Rc::new(names),
             values,
+            view_error: false,
         }
     }
 
@@ -260,6 +322,12 @@ pub(crate) struct Column {
 pub(crate) struct Table {
     pub columns: Vec<Column>,
     pub rows: Vec<Vec<Value>>,
+    /// The table's keys (`Table.AddKey`): column names, and whether the key is primary.
+    pub keys: Vec<(Vec<Rc<str>>, bool)>,
+    /// The table's partition key columns (`Table.ReplacePartitionKey`, `Table.FromPartitions`).
+    pub partition: Option<Vec<Rc<str>>>,
+    /// The cube this table is the tabular view of (`Cube.*`, `lib::cube`); `None` for a plain table.
+    pub cube: Option<Rc<super::lib::cube::Cube>>,
 }
 
 impl Table {
@@ -272,12 +340,20 @@ impl Table {
     }
 
     pub fn ty(&self) -> MType {
-        MType::table(
+        let t = MType::table(
             self.columns
                 .iter()
                 .map(|c| (c.name.clone(), c.ty.clone()))
                 .collect(),
-        )
+        );
+        if self.keys.is_empty() && self.partition.is_none() {
+            t
+        } else {
+            t.with_ext(|e| {
+                e.keys = self.keys.clone();
+                e.partition = self.partition.clone();
+            })
+        }
     }
 }
 
@@ -285,8 +361,10 @@ impl Table {
 /// `Splitter.*`, `Combiner.*`, `Comparer.*`, …).
 #[derive(Debug, Clone)]
 pub(crate) enum Native {
-    /// `Splitter.SplitTextByDelimiter(delimiter, quoteStyle)`.
-    SplitByDelimiter(Rc<str>, bool),
+    /// `Splitter.SplitTextByDelimiter(delimiter, quoteStyle, csvStyle)`: the delimiter, whether
+    /// quotes are read, and whether a quote opens a quoted part anywhere (`CsvStyle.QuoteAlways`)
+    /// rather than only at the start of a field.
+    SplitByDelimiter(Rc<str>, bool, bool),
     /// `Splitter.SplitTextByAnyDelimiter(delimiters, quoteStyle)`.
     SplitByAnyDelimiter(Rc<Vec<Rc<str>>>, bool),
     /// `Splitter.SplitByNothing()`.
@@ -305,10 +383,25 @@ pub(crate) enum Native {
     SplitByWhitespace(bool),
     /// `Splitter.SplitTextByCharacterTransition(before, after)`.
     SplitByTransition(Rc<(super::lib::misc_more::CharTest, super::lib::misc_more::CharTest)>),
-    /// `Combiner.CombineTextByDelimiter(delimiter)`.
-    CombineByDelimiter(Rc<str>),
-    /// `Comparer.FromCulture(culture, ignoreCase)` / `Comparer.Ordinal` / `Comparer.OrdinalIgnoreCase`.
-    Comparer { ignore_case: bool },
+    /// `Combiner.CombineTextByDelimiter(delimiter, quoteStyle)`: the delimiter, and whether texts
+    /// holding it are quoted (`QuoteStyle.Csv`).
+    CombineByDelimiter(Rc<str>, bool),
+    /// `Combiner.CombineTextByEachDelimiter(delimiters, quoteStyle)`.
+    CombineByEachDelimiter(Rc<Vec<Rc<str>>>, bool),
+    /// `Combiner.CombineTextByRanges`, `ByLengths` and `ByPositions`: (offset, length or whole)
+    /// per text, written over the template.
+    CombineByRanges(Rc<Vec<(usize, Option<usize>)>>, Rc<str>),
+    /// `Comparer.FromCulture(culture, ignoreCase)` (`ordinal` false) / `Comparer.Ordinal` /
+    /// `Comparer.OrdinalIgnoreCase`.
+    Comparer { ignore_case: bool, ordinal: bool },
+    /// A reader built by the `BinaryFormat.*` combinators (`lib::binfmt`).
+    BinaryFormat(Rc<super::lib::binfmt::Fmt>),
+    /// `Function.From(type, function)`: a function of that type that calls `function` with its
+    /// arguments as one list.
+    Typed(Rc<MType>, Value),
+    /// A measure of BIcraft's cube view (`lib::cube`): called with a table of facts, the sum of the
+    /// column's numbers.
+    CubeMeasure(Rc<str>),
 }
 
 /// A function value.

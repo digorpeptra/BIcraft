@@ -5,8 +5,17 @@
 //!
 //! - **Summarized data**: the fields of the visual in their order, aggregated as the visual
 //!   aggregates them, under its filters, slicers and cross-filters; every level of a hierarchy.
-//! - **Underlying data**: each aggregated column grouped instead of aggregated (a row per
-//!   distinct combination), measures evaluated on each row. Only when the report allows it.
+//! - **Underlying data**: each aggregated column grouped instead of aggregated, and the data
+//!   flattened as Microsoft Learn (same page) describes the underlying export, in BIcraft's
+//!   reading: the other visible columns of each table that holds an aggregated column or a
+//!   measure of the visual, and every visible measure of a table that holds one of its measures
+//!   (`preview::export_rows`). A row per distinct combination of those columns, measures
+//!   evaluated on each row. Only when the report allows it.
+//! - **Applied filters**: an XLSX file starts with a row that names the filters applied to the
+//!   visual (report, page and visual filters, slicers, the reader's selection), in BIcraft's own
+//!   words (`Applied filters: Region is North; …`), as Microsoft Learn says Power BI's exported
+//!   workbooks do; no row when no filter applies. A CSV file has none (its first row is the
+//!   header). The result lists them as `applied_filters`.
 //! - **Data with current layout** (XLSX only): the summarized data in the visual's shape. A
 //!   matrix with column fields is a cross table: a header row per column field (each label
 //!   merged over its values), then the row fields' and values' names, then a row per distinct
@@ -222,6 +231,9 @@ pub(crate) fn visual_export_data(s: &Session, p: &Value) -> Result<Value, String
         }
     }
     let roles: Vec<&str> = roles.into_iter().map(|r| r.1).collect();
+    let applied = crate::preview::applied_filters(s, data_report, page, v);
+    let note = (!applied.is_empty()).then(|| format!("Applied filters: {}", applied.join("; ")));
+    let note = note.as_deref();
     let mut truncated = truncated;
     let crossed = layout && v.visual_type.as_deref() == Some("pivotTable") && roles.contains(&"Columns");
     let bytes = match format {
@@ -229,11 +241,11 @@ pub(crate) fn visual_export_data(s: &Session, p: &Value) -> Result<Value, String
         Format::Xlsx if crossed => {
             let grid = cross_table(&cols, &roles, rows);
             truncated |= grid.truncated;
-            xlsx(&grid.head, &grid.cols, &grid.rows, &grid.merges, truncated)?
+            xlsx(note, &grid.head, &grid.cols, &grid.rows, &grid.merges, truncated)?
         }
         Format::Xlsx => {
             let head = vec![cols.iter().map(|c| c.name.clone()).collect::<Vec<_>>()];
-            xlsx(&head, &cols, rows, &[], truncated)?
+            xlsx(note, &head, &cols, rows, &[], truncated)?
         }
     };
     write_file(&out, &bytes)?;
@@ -250,6 +262,7 @@ pub(crate) fn visual_export_data(s: &Session, p: &Value) -> Result<Value, String
         "limit": limit,
         "truncated": truncated,
         "export_data_mode": mode.as_str(),
+        "applied_filters": applied,
     });
     if truncated {
         r["warnings"] = json!([format!(
@@ -527,9 +540,11 @@ fn serial(s: &str) -> Option<(f64, bool)> {
     Some((days as f64 + frac, frac != 0.0))
 }
 
-/// The XLSX workbook: one sheet `Data`, the header rows (bold; `merges` joins header cells:
-/// row, first and last column, 0-based), the rows; a last row notes a truncation.
+/// The XLSX workbook: one sheet `Data`, the applied filters' row (`note`, when there is one), the
+/// header rows (bold; `merges` joins header cells: row, first and last column, 0-based, of the
+/// header rows), the rows; a last row notes a truncation.
 fn xlsx(
+    note: Option<&str>,
     head: &[Vec<String>],
     cols: &[Col],
     rows: &[Value],
@@ -552,6 +567,13 @@ fn xlsx(
         );
     };
     let mut n = 0usize;
+    if let Some(t) = note {
+        n += 1;
+        let _ = write!(sheet, "<row r=\"{n}\">");
+        inline(&mut sheet, &format!("A{n}"), t, 0);
+        sheet.push_str("</row>");
+    }
+    let head_top = n;
     for line in head {
         n += 1;
         let _ = write!(sheet, "<row r=\"{n}\">");
@@ -610,9 +632,9 @@ fn xlsx(
                 sheet,
                 "<mergeCell ref=\"{}{}:{}{}\"/>",
                 col_letters(*a),
-                r + 1,
+                r + head_top + 1,
                 col_letters(*b),
-                r + 1
+                r + head_top + 1
             );
         }
         sheet.push_str("</mergeCells>");

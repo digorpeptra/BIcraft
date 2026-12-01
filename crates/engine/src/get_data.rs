@@ -86,9 +86,25 @@ pub(crate) fn source_navigate(s: &Session, p: &Value) -> Result<Value, String> {
             "database",
             "query",
             "url",
+            "connection",
         ],
     )?;
     let kind = opt_str(p, "kind")?.map(str::to_ascii_lowercase);
+    let pbids_path = p
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|t| match kind.as_deref() {
+            Some(k) => k == "pbids",
+            None => t.to_ascii_lowercase().ends_with(".pbids"),
+        });
+    if kind.as_deref() == Some("pbids") || pbids_path.is_some() {
+        let text = pbids_path.ok_or("kind pbids reads the .pbids file `path` names")?;
+        let path = std::path::absolute(text).map_err(|e| format!("path `{text}`: {e}"))?;
+        return navigate_pbids(s, p, &path);
+    }
+    if p.get("connection").is_some() {
+        return Err("`connection` picks a connection of a .pbids file".into());
+    }
     let sql = kind.as_deref() == Some("sqlserver");
     if sql || p.get("server").is_some() {
         return navigate_sql(s, p);
@@ -156,6 +172,100 @@ pub(crate) fn source_navigate(s: &Session, p: &Value) -> Result<Value, String> {
         "items": items,
         "truncated": truncated,
     }))
+}
+
+/// `source.navigate` on a `.pbids` file: the Navigator of its connection `connection` (1-based,
+/// default 1). A local file or folder is listed at once (a relative path is read from the
+/// `.pbids` file's folder; in server mode it must stay under the root); a database or a URL is
+/// not contacted: the answer's `navigate` holds the `source.navigate` parameters that list it,
+/// to run once its credentials are set (`items` is then empty and `connect` says so).
+fn navigate_pbids(s: &Session, p: &Value, path: &Path) -> Result<Value, String> {
+    for k in ["server", "database", "query", "url"] {
+        if p.get(k).is_some() {
+            return Err(format!(
+                "a .pbids file names its own source: `{k}` is not taken with it"
+            ));
+        }
+    }
+    let bytes = {
+        let len = std::fs::metadata(path)
+            .map_err(|e| format!("{}: {e}", path.display()))?
+            .len();
+        if len > crate::readers::MAX_TEXT_BYTES {
+            return Err(format!(
+                "{}: {len} bytes, too large for a .pbids file",
+                path.display()
+            ));
+        }
+        std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?
+    };
+    let connections = crate::readers::pbids_navigation(&bytes)?;
+    let count = connections.len();
+    let n = match p.get("connection").filter(|x| !x.is_null()) {
+        None => 1,
+        Some(x) => x
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| (1..=count).contains(n))
+            .ok_or_else(|| format!("`connection` must be a whole number from 1 to {count}"))?,
+    };
+    let chosen = connections
+        .get(n - 1)
+        .ok_or("internal: connection out of range")?
+        .clone();
+    if let Some(why) = chosen.get("reason").and_then(Value::as_str) {
+        return Err(why.to_string());
+    }
+    let mut params = chosen.get("navigate").cloned().unwrap_or(Value::Null);
+    let network = chosen.get("network").and_then(Value::as_bool) == Some(true);
+    let protocol = chosen.get("protocol").cloned().unwrap_or(Value::Null);
+    let about = json!({
+        "path": path.display().to_string(),
+        "connection": n,
+        "connections": connections,
+        "protocol": protocol,
+    });
+    if network {
+        return Ok(json!({
+            "kind": "pbids",
+            "path": path.display().to_string(),
+            "pbids": about,
+            "navigate": params,
+            "items": [],
+            "truncated": false,
+            "connect": "this source is reached over the network: run source.navigate with `navigate` \
+                        (after source.credentials when it needs a login)",
+        }));
+    }
+    // a local source: its path, from the .pbids file's folder when relative
+    let inner = params
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or("internal: a local source without a path")?;
+    let inner = if Path::new(inner).is_absolute() {
+        PathBuf::from(inner)
+    } else {
+        path.parent()
+            .map_or_else(|| PathBuf::from(inner), |d| d.join(inner))
+    };
+    if let Some(server) = s.server_config()
+        && !server.contains(&inner)
+    {
+        return Err("server mode: the .pbids file's source leaves the workspace root".into());
+    }
+    if let Some(o) = params.as_object_mut() {
+        o.insert("path".into(), json!(inner.display().to_string()));
+        for k in ["delimiter", "data_root", "detect_types"] {
+            if let Some(x) = p.get(k) {
+                o.insert(k.into(), x.clone());
+            }
+        }
+    }
+    let mut out = source_navigate(s, &params)?;
+    if let Some(o) = out.as_object_mut() {
+        o.insert("pbids".into(), about);
+    }
+    Ok(out)
 }
 
 /// Longest native query `source.navigate` takes, in bytes.

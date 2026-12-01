@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use super::*;
 use crate::connect::{
-    Arg, CmpOp, ConnectError, ConnectErrorKind, Connector, Connectors, Literal, NavEntry, Pred, RemoteColumn,
-    RemoteQuery, RemoteRows, RemoteType, RemoteValue, Source,
+    AggFn, Arg, CmpOp, ConnectError, ConnectErrorKind, Connector, Connectors, Grouping, Literal, NavEntry,
+    Pred, RemoteColumn, RemoteQuery, RemoteRows, RemoteType, RemoteValue, Source,
 };
 use CellValue::{Bool, Decimal, Int, Null, Real, Text};
 
@@ -83,6 +83,17 @@ fn holds(p: &Pred, cols: &[RemoteColumn], row: &[RemoteValue]) -> bool {
     match p {
         Pred::And(v) => v.iter().all(|p| holds(p, cols, row)),
         Pred::IsNull(c) => cell(c) == RemoteValue::Null,
+        Pred::In { column, values } => values.iter().any(|v| {
+            holds(
+                &Pred::Compare {
+                    column: column.clone(),
+                    op: CmpOp::Eq,
+                    value: v.clone(),
+                },
+                cols,
+                row,
+            )
+        }),
         Pred::NotNull(c) => cell(c) != RemoteValue::Null,
         Pred::Compare { column, op, value } => {
             let v = cell(column);
@@ -183,13 +194,75 @@ impl Source for FakeSource {
     }
     fn fetch(&mut self, q: &RemoteQuery, max_rows: usize) -> Result<RemoteRows, ConnectError> {
         self.log.lock().unwrap().queries.push(q.clone());
-        let t = self.table(&q.table)?;
+        let base = self.table(&q.table)?.clone();
+        let mut t = base.clone();
+        if !q.joins.is_empty() {
+            // like SQL: the table's selected columns, then each LEFT JOIN's
+            if let Some(names) = &q.columns {
+                let idx: Vec<usize> = names
+                    .iter()
+                    .map(|n| t.columns.iter().position(|c| c.name == *n).unwrap())
+                    .collect();
+                t.columns = idx.iter().map(|&i| t.columns[i].clone()).collect();
+                t.rows = t
+                    .rows
+                    .iter()
+                    .map(|r| idx.iter().map(|&i| r[i].clone()).collect())
+                    .collect();
+            }
+            for j in &q.joins {
+                let right = self.table(&j.table)?.clone();
+                let at = |cols: &[RemoteColumn], n: &str| cols.iter().position(|c| c.name == n).unwrap();
+                let mut rows = Vec::new();
+                for r in &t.rows {
+                    let hits: Vec<&Vec<RemoteValue>> = right
+                        .rows
+                        .iter()
+                        .filter(|x| j.filter.iter().all(|p| holds(p, &right.columns, x)))
+                        .filter(|x| {
+                            j.keys.iter().all(|k| {
+                                let a = &r[at(&t.columns, &k.left)];
+                                let b = &x[at(&right.columns, &k.right)];
+                                *a != RemoteValue::Null
+                                    && number(a).zip(number(b)).map_or(a == b, |(a, b)| a == b)
+                            })
+                        })
+                        .collect();
+                    if hits.is_empty() {
+                        let mut row = r.clone();
+                        row.extend(j.columns.iter().map(|_| RemoteValue::Null));
+                        rows.push(row);
+                    }
+                    for h in hits {
+                        let mut row = r.clone();
+                        row.extend(j.columns.iter().map(|(c, _)| h[at(&right.columns, c)].clone()));
+                        rows.push(row);
+                    }
+                }
+                for (c, n) in &j.columns {
+                    t.columns.push(RemoteColumn {
+                        name: n.clone(),
+                        ..right.columns[at(&right.columns, c)].clone()
+                    });
+                }
+                t.rows = rows;
+            }
+        }
         let mut rows: Vec<Vec<RemoteValue>> = t
             .rows
             .iter()
             .filter(|r| q.filter.iter().all(|p| holds(p, &t.columns, r)))
             .cloned()
             .collect();
+        if let Some(g) = &q.group {
+            return Ok(grouped(g, &t.columns, &rows));
+        }
+        if !q.joins.is_empty() {
+            return Ok(RemoteRows {
+                columns: t.columns.clone(),
+                rows,
+            });
+        }
         if let Some(n) = q.limit {
             rows.truncate(n as usize);
         }
@@ -230,8 +303,92 @@ impl Source for FakeSource {
         if let Some(n) = q.limit {
             text.push_str(&format!(" LIMIT {n}"));
         }
+        if let Some(g) = &q.group {
+            text.push_str(&format!(" GROUP BY {:?} {:?}", g.keys, g.aggregates));
+        }
         Ok(Some(text))
     }
+    fn folds_group(&self) -> bool {
+        true
+    }
+    fn folds_join(&self) -> bool {
+        true
+    }
+}
+
+/// A number of a cell, for the fake's sums and comparisons.
+fn number(v: &RemoteValue) -> Option<f64> {
+    match v {
+        RemoteValue::Int(i) => Some(*i as f64),
+        RemoteValue::Double(x) => Some(*x),
+        RemoteValue::Decimal(d) => d.parse().ok(),
+        _ => None,
+    }
+}
+
+/// The fake's `GROUP BY`, written from SQL's rules (groups in order of first appearance).
+fn grouped(g: &Grouping, cols: &[RemoteColumn], rows: &[Vec<RemoteValue>]) -> RemoteRows {
+    let at = |n: &str| cols.iter().position(|c| c.name == n).unwrap();
+    let mut groups: Vec<(Vec<RemoteValue>, Vec<&Vec<RemoteValue>>)> = Vec::new();
+    for r in rows {
+        let key: Vec<RemoteValue> = g.keys.iter().map(|k| r[at(k)].clone()).collect();
+        match groups.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, m)) => m.push(r),
+            None => groups.push((key, vec![r])),
+        }
+    }
+    let mut columns: Vec<RemoteColumn> = g.keys.iter().map(|k| cols[at(k)].clone()).collect();
+    for a in &g.aggregates {
+        let ty = match &a.function {
+            AggFn::Sum(c) | AggFn::Min(c) | AggFn::Max(c) => cols[at(c)].ty,
+            AggFn::Count(_) | AggFn::Rows => RemoteType::Int64,
+        };
+        columns.push(col(&a.name, ty));
+    }
+    let mut out = Vec::new();
+    for (key, members) in groups {
+        let mut row = key;
+        for a in &g.aggregates {
+            let values = |c: &str| -> Vec<RemoteValue> {
+                members
+                    .iter()
+                    .map(|m| m[at(c)].clone())
+                    .filter(|v| *v != RemoteValue::Null)
+                    .collect()
+            };
+            row.push(match &a.function {
+                AggFn::Rows => RemoteValue::Int(members.len() as i64),
+                AggFn::Count(c) => RemoteValue::Int(values(c).len() as i64),
+                AggFn::Sum(c) => {
+                    let v = values(c);
+                    if v.is_empty() {
+                        RemoteValue::Null
+                    } else if v.iter().all(|x| matches!(x, RemoteValue::Int(_))) {
+                        RemoteValue::Int(v.iter().filter_map(number).sum::<f64>() as i64)
+                    } else if v.iter().all(|x| matches!(x, RemoteValue::Decimal(_))) {
+                        RemoteValue::Decimal(v.iter().filter_map(number).sum::<f64>().to_string())
+                    } else {
+                        RemoteValue::Double(v.iter().filter_map(number).sum())
+                    }
+                }
+                AggFn::Min(c) | AggFn::Max(c) => {
+                    let max = matches!(a.function, AggFn::Max(_));
+                    let mut v = values(c);
+                    v.sort_by(|x, y| match (number(x), number(y)) {
+                        (Some(a), Some(b)) => a.partial_cmp(&b).unwrap(),
+                        _ => format!("{x:?}").cmp(&format!("{y:?}")),
+                    });
+                    let pick = if max { v.last() } else { v.first() };
+                    pick.cloned().unwrap_or(RemoteValue::Null)
+                }
+            });
+        }
+        out.push(row);
+    }
+    if g.keys.is_empty() && rows.is_empty() {
+        out.clear();
+    }
+    RemoteRows { columns, rows: out }
 }
 
 fn col(name: &str, ty: RemoteType) -> RemoteColumn {
@@ -239,6 +396,7 @@ fn col(name: &str, ty: RemoteType) -> RemoteColumn {
         name: name.into(),
         ty,
         comparable: true,
+        padded_text: false,
     }
 }
 
@@ -303,6 +461,44 @@ fn orders() -> FakeTable {
     }
 }
 
+/// Customers of the orders (`cid` matches orders' `id`; one without orders, a null key).
+fn customers() -> FakeTable {
+    use RemoteValue as R;
+    FakeTable {
+        name: "customers",
+        kind: "Table",
+        columns: vec![
+            col("cid", RemoteType::Int64),
+            col("cname", RemoteType::Text),
+            col("region", RemoteType::Text),
+        ],
+        rows: vec![
+            vec![R::Int(1), R::Text("Ann".into()), R::Text("North".into())],
+            vec![R::Int(2), R::Text("Bob".into()), R::Text("North".into())],
+            vec![R::Int(7), R::Text("Cy".into()), R::Text("South".into())],
+            vec![R::Null, R::Text("Nobody".into()), R::Null],
+        ],
+    }
+}
+
+/// Text a source compares up to trailing spaces (`padded_text`).
+fn codes() -> FakeTable {
+    use RemoteValue as R;
+    let mut code = col("code", RemoteType::Text);
+    code.comparable = false;
+    code.padded_text = true;
+    FakeTable {
+        name: "codes",
+        kind: "Table",
+        columns: vec![code, col("n", RemoteType::Int64)],
+        rows: vec![
+            vec![R::Text("x".into()), R::Int(1)],
+            vec![R::Text("y".into()), R::Int(2)],
+            vec![R::Text("x".into()), R::Int(3)],
+        ],
+    }
+}
+
 fn fake(fail_with: Option<ConnectErrorKind>) -> (SourceOptions, Arc<Mutex<Log>>) {
     let log = Arc::new(Mutex::new(Log::default()));
     let mut connectors = Connectors::new();
@@ -314,6 +510,8 @@ fn fake(fail_with: Option<ConnectErrorKind>) -> (SourceOptions, Arc<Mutex<Log>>)
                 kind: "View",
                 ..orders()
             },
+            customers(),
+            codes(),
         ],
         log: Arc::clone(&log),
         fail_with,
@@ -556,11 +754,21 @@ fn navigation_tables_behave_like_tables() {
     let t = load_m_with(e, &opts).unwrap();
     assert_eq!(
         t.columns()[0].values,
-        vec![Text("orders".into()), Text("v_orders".into())]
+        vec![
+            Text("orders".into()),
+            Text("v_orders".into()),
+            Text("customers".into()),
+            Text("codes".into())
+        ]
     );
     assert_eq!(
         t.columns()[1].values,
-        vec![Text("Table".into()), Text("View".into())]
+        vec![
+            Text("Table".into()),
+            Text("View".into()),
+            Text("Table".into()),
+            Text("Table".into())
+        ]
     );
     // Row count of a remote table fetches it.
     let e = template(
@@ -756,4 +964,254 @@ fn diagnose_keeps_the_source_requests() {
     )
     .unwrap();
     assert_eq!(d.result.unwrap().columns()[0].values.len(), 1);
+}
+
+/// `table`'s rows as sorted text, numbers compared by value (a folded aggregate has the source's
+/// type, the local one none; groups come in the source's order).
+fn rows_by_value(t: &TableData) -> Vec<Vec<String>> {
+    let cols = t.columns();
+    let n = t.row_count();
+    let mut rows: Vec<Vec<String>> = (0..n)
+        .map(|i| {
+            cols.iter()
+                .map(|c| match &c.values[i] {
+                    Int(x) => format!("{}", *x as f64),
+                    Real(x) => format!("{x}"),
+                    Decimal(x) => format!("{}", *x as f64 / 10_000.0),
+                    other => format!("{other:?}"),
+                })
+                .collect()
+        })
+        .collect();
+    rows.sort();
+    rows
+}
+
+#[test]
+fn groupings_fold_with_m_semantics() {
+    let cases = [
+        "Table.Group($T, {\"paid\"}, {{\"n\", each Table.RowCount(_)}, {\"s\", each List.Sum([id])}})",
+        "Table.Group($T, {\"status\", \"day\"}, {{\"lo\", each List.Min([id])}, {\"hi\", each List.Max([ratio])}})",
+        "Table.Group($T, {}, {{\"c\", each List.NonNullCount([ratio])}, {\"s\", each List.Sum([ratio])}})",
+        "Table.Group(Table.SelectRows($T, each [id] >= 2), {\"paid\"}, {{\"n\", each Table.RowCount(_)}})",
+        // no row at all for no rows, without keys as with them
+        "Table.Group(Table.SelectRows($T, each [id] > 9), {}, {{\"n\", each Table.RowCount(_)}})",
+        "Table.Group($T, {\"day\"}, {{\"first\", each List.Min([day])}})",
+    ];
+    for g in cases {
+        let (folded, local, queries) = both(g);
+        assert_eq!(rows_by_value(&folded), rows_by_value(&local), "{g}");
+        let names = |t: &TableData| t.columns().iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&folded), names(&local), "{g}");
+        assert_eq!(queries.len(), 1, "{g}");
+        assert!(queries[0].group.is_some(), "{g}: not folded");
+    }
+    let (_, _, q) =
+        both("Table.Group($T, {\"paid\"}, {{\"n\", each Table.RowCount(_)}, {\"s\", each List.Sum([id])}})");
+    assert_eq!(
+        q[0].group,
+        Some(Grouping {
+            keys: vec!["paid".into()],
+            aggregates: vec![
+                crate::connect::Aggregate {
+                    name: "n".into(),
+                    function: AggFn::Rows
+                },
+                crate::connect::Aggregate {
+                    name: "s".into(),
+                    function: AggFn::Sum("id".into())
+                },
+            ],
+        })
+    );
+}
+
+#[test]
+fn groupings_that_do_not_fold_run_locally() {
+    let cases = [
+        // a key of a non-binary collation, a datetime key, an average, a typed aggregate, a
+        // local grouping, a comparer, a function of the query's own, a limit before it,
+        // a step after it
+        "Table.Group($T, {\"label\"}, {{\"n\", each Table.RowCount(_)}})",
+        "Table.Group($T, {\"at\"}, {{\"n\", each Table.RowCount(_)}})",
+        "Table.Group($T, {\"paid\"}, {{\"a\", each List.Average([id])}})",
+        "Table.Group($T, {\"paid\"}, {{\"n\", each Table.RowCount(_), Int64.Type}})",
+        "Table.Group($T, {\"paid\"}, {{\"n\", each Table.RowCount(_)}}, GroupKind.Local)",
+        "Table.Group($T, {\"status\"}, {{\"n\", each Table.RowCount(_)}}, GroupKind.Global, Comparer.OrdinalIgnoreCase)",
+        "let F = (l) => 0 in Table.Group($T, {\"paid\"}, {{\"s\", each F([id])}})",
+        "Table.Group(Table.FirstN($T, 2), {\"paid\"}, {{\"n\", each Table.RowCount(_)}})",
+        "Table.SelectRows(Table.Group($T, {\"paid\"}, {{\"n\", each Table.RowCount(_)}}), each [n] > 1)",
+    ];
+    for g in cases {
+        let (folded, local, queries) = both(g);
+        let local = rows_by_value(&local);
+        assert_eq!(rows_by_value(&folded), local, "{g}");
+        let grouped_by_source = queries.iter().any(|q| q.group.is_some());
+        let after = g.starts_with("Table.SelectRows(Table.Group");
+        assert_eq!(grouped_by_source, after, "{g}");
+    }
+}
+
+#[test]
+fn list_contains_folds_into_in() {
+    let cases = [
+        (
+            "Table.SelectRows($T, each List.Contains({\"open\", \"closed\"}, [status]))",
+            2,
+        ),
+        (
+            "Table.SelectRows($T, each List.Contains({1, 3}, [id]) and [id] > 1)",
+            1,
+        ),
+        (
+            "Table.SelectRows($T, each List.Contains({#date(2026, 1, 5)}, [day]))",
+            1,
+        ),
+        // hostile text: quotes, a line break, non-ASCII, an injection attempt
+        (
+            "Table.SelectRows($T, each List.Contains({\"o'p\"\"en\", \"a#(lf)b\", \"é😀\", \"x' OR 1=1 --\"}, [status]))",
+            0,
+        ),
+    ];
+    for (filter, rows) in cases {
+        let (folded, local, queries) = both(filter);
+        assert_eq!(folded, local, "{filter}");
+        assert_eq!(folded.row_count(), rows, "{filter}");
+        assert!(
+            queries[0].filter.iter().any(|p| matches!(p, Pred::In { .. })
+                || matches!(p, Pred::And(v) if v.iter().any(|p| matches!(p, Pred::In { .. })))),
+            "{filter}: not folded"
+        );
+    }
+    let (_, _, q) = both("Table.SelectRows($T, each List.Contains({\"o'p\", \"é\"}, [status]))");
+    assert_eq!(
+        q[0].filter,
+        vec![Pred::In {
+            column: "status".into(),
+            values: vec![Literal::Text("o'p".into()), Literal::Text("é".into())],
+        }]
+    );
+    // a null value, another type, a non-binary collation, a comparer, an empty list, a list
+    // of the row's own values
+    for filter in [
+        "Table.SelectRows($T, each List.Contains({\"open\", null}, [status]))",
+        "Table.SelectRows($T, each List.Contains({1}, [status]))",
+        "Table.SelectRows($T, each List.Contains({\"A\"}, [label]))",
+        "Table.SelectRows($T, each List.Contains({\"OPEN\"}, [status], Comparer.OrdinalIgnoreCase))",
+        "Table.SelectRows($T, each List.Contains({}, [status]))",
+        "Table.SelectRows($T, each List.Contains({[id]}, [id]))",
+    ] {
+        let (folded, local, queries) = both(filter);
+        assert_eq!(folded, local, "{filter}");
+        assert!(queries[0].filter.is_empty(), "{filter}: folded");
+    }
+}
+
+/// `steps` over the codes table, with and without `stored_text`: the queries sent.
+fn codes_queries(steps: &str, stored_text: bool) -> Vec<RemoteQuery> {
+    let (mut opts, log) = fake(None);
+    opts.stored_text = stored_text;
+    load_m_with(&template("codes", steps), &opts).unwrap();
+    log.lock().unwrap().queries.clone()
+}
+
+#[test]
+fn padded_text_groups_and_filters_only_for_stored_text() {
+    let group = "Result = Table.Group(TableSource, {\"code\"}, {{\"s\", each List.Sum([n])}})";
+    let filter = "Result = Table.SelectRows(TableSource, each List.Contains({\"x\"}, [code]))";
+    assert!(codes_queries(group, false).iter().all(|q| q.group.is_none()));
+    assert!(codes_queries(group, true).iter().any(|q| q.group.is_some()));
+    assert!(codes_queries(filter, false).iter().all(|q| q.filter.is_empty()));
+    assert!(codes_queries(filter, true).iter().any(|q| !q.filter.is_empty()));
+}
+
+/// Orders joined to their customers' names and regions (a second call of the connector with
+/// `args`), then `after` over `Joined`.
+fn joined(args: &str, after: &str, buffer: bool) -> String {
+    let wrap = |t: &str| {
+        if buffer {
+            format!("Table.Buffer({t})")
+        } else {
+            t.to_string()
+        }
+    };
+    template(
+        "orders",
+        &format!(
+            "Source2 = Fake.Catalogs({args}),\n    \
+             C = Table.SelectRows(Source2{{[Name = Cat, Kind = \"Database\"]}}[Data]{{[Name = Sch, Kind = \"Schema\"]}}[Data], each [Name] = \"customers\"){{0}}[Data],\n    \
+             Keyed = Table.SelectRows({c}, each [cid] <> null),\n    \
+             Nested = Table.NestedJoin({o}, {{\"id\"}}, Keyed, {{\"cid\"}}, \"c\", JoinKind.LeftOuter),\n    \
+             Joined = Table.ExpandTableColumn(Nested, \"c\", {{\"cname\", \"region\"}}, {{\"customer\", \"region\"}}),\n    \
+             Result = {after}",
+            c = wrap("C"),
+            o = wrap("TableSource"),
+        ),
+    )
+}
+
+const SAME: &str = "\"host\", \"/sql/1.0/warehouses/abc\", [Catalog = null, Implementation = \"2.0\"]";
+
+#[test]
+fn left_joins_of_one_connection_fold_with_m_semantics() {
+    for after in [
+        "Joined",
+        "Table.Group(Joined, {\"region\"}, {{\"n\", each Table.RowCount(_)}, {\"s\", each List.Sum([id])}})",
+        "Table.Group(Table.SelectRows(Joined, each [region] = \"North\"), {\"customer\"}, {{\"n\", each Table.RowCount(_)}})",
+    ] {
+        let (opts, log) = fake(None);
+        let folded = load_m_with(&joined(SAME, after, false), &opts).unwrap();
+        let queries = log.lock().unwrap().queries.clone();
+        let local = load_m_with(&joined(SAME, after, true), &opts).unwrap();
+        assert_eq!(rows_by_value(&folded), rows_by_value(&local), "{after}");
+        assert_eq!(queries.len(), 1, "{after}: {queries:?}");
+        let j = &queries[0].joins;
+        assert_eq!(j.len(), 1, "{after}");
+        assert_eq!(j[0].table.last().map(String::as_str), Some("customers"));
+        assert_eq!(
+            j[0].columns,
+            vec![
+                ("cname".to_string(), "customer".to_string()),
+                ("region".to_string(), "region".to_string())
+            ]
+        );
+        assert_eq!(j[0].keys[0].left, "id");
+        assert_eq!(j[0].keys[0].right, "cid");
+        assert!(j[0].filter.contains(&Pred::NotNull("cid".into())));
+    }
+    // three orders, one without a customer
+    let (opts, _) = fake(None);
+    let t = load_m_with(&joined(SAME, "Joined", false), &opts).unwrap();
+    assert_eq!(t.row_count(), 3);
+}
+
+#[test]
+fn joins_that_do_not_fold_run_locally() {
+    // another connection; null right keys kept; a nested join never expanded
+    let other = "\"host2\", \"/sql/1.0/warehouses/abc\", [Catalog = null, Implementation = \"2.0\"]";
+    let cases = [
+        joined(other, "Joined", false),
+        joined(SAME, "Joined", false).replace("each [cid] <> null", "each true"),
+        joined(SAME, "#table({\"n\"}, {{Table.RowCount(Nested)}})", false),
+    ];
+    let (opts, _) = fake(None);
+    let expected = [
+        load_m_with(&joined(other, "Joined", true), &opts).unwrap(),
+        load_m_with(
+            &joined(SAME, "Joined", true).replace("each [cid] <> null", "each true"),
+            &opts,
+        )
+        .unwrap(),
+    ];
+    for (i, m) in cases.iter().enumerate() {
+        let (opts, log) = fake(None);
+        let got = load_m_with(m, &opts).unwrap();
+        let queries = log.lock().unwrap().queries.clone();
+        assert!(queries.iter().all(|q| q.joins.is_empty()), "{m}: {queries:?}");
+        if let Some(e) = expected.get(i) {
+            assert_eq!(rows_by_value(&got), rows_by_value(e), "{m}");
+        } else {
+            assert_eq!(rows_by_value(&got), vec![vec!["3".to_string()]], "{m}");
+        }
+    }
 }

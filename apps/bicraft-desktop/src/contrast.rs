@@ -1,12 +1,24 @@
-//! The operating system's high-contrast setting, read once at start: when it is on, a window
-//! without a theme preference starts in the high-contrast theme with the report pages in high
-//! contrast ([`bicraft_ui::shell::Shell::system_high_contrast`]; docs/desktop.md, "High contrast").
+//! The operating system's high-contrast setting, read at start and watched while the app runs:
+//! when it is on at start, a window without a theme preference starts in the high-contrast
+//! theme with the report pages in high contrast
+//! ([`bicraft_ui::shell::Shell::system_high_contrast`]); when it changes while the app runs, the
+//! window follows ([`bicraft_ui::shell::Shell::system_contrast`], [`watch`]; docs/desktop.md,
+//! "High contrast").
 //!
 //! Windows keeps the setting of Settings › Accessibility › Contrast themes in the per-user value
 //! `HKCU\Control Panel\Accessibility\HighContrast` `Flags`, a decimal number whose bit 0 is the
 //! "on" flag of the `HIGHCONTRAST` structure (`HCF_HIGHCONTRASTON`, Win32 documentation); it is
 //! read with the safe API of `windows-registry`. Linux: winit and eframe expose light and dark
-//! only, so the desktop does not follow a desktop environment's contrast preference there.
+//! only, so the setting is the XDG desktop portal's `org.freedesktop.appearance` `contrast`
+//! (the Settings interface of the portal documentation: 1 asks for higher contrast), read over
+//! the session bus with `zbus` (already in the Linux build through AccessKit); without a portal
+//! or that key it reads as off.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+/// How often [`watch`] reads the setting again.
+const POLL: Duration = Duration::from_secs(2);
 
 /// The registry key and value that hold the Windows high-contrast flags.
 #[cfg(windows)]
@@ -14,20 +26,83 @@ const KEY: &str = r"Control Panel\Accessibility\HighContrast";
 #[cfg(windows)]
 const VALUE: &str = "Flags";
 
-/// Whether Windows high contrast is on (false when the value is missing or unreadable, and on
-/// other systems).
+/// Whether the system asks for high contrast (false when the setting is missing or unreadable,
+/// and on other systems).
 pub fn system_high_contrast() -> bool {
+    Reader::default().read()
+}
+
+/// Reads the setting; on Linux it keeps its session-bus connection between reads.
+#[derive(Default)]
+struct Reader {
+    #[cfg(target_os = "linux")]
+    bus: Option<zbus::blocking::Connection>,
+}
+
+impl Reader {
     #[cfg(windows)]
-    {
+    fn read(&mut self) -> bool {
         windows_registry::CURRENT_USER
             .open(KEY)
             .and_then(|k| k.get_string(VALUE))
             .is_ok_and(|flags| flags_on(&flags))
     }
-    #[cfg(not(windows))]
-    {
+
+    #[cfg(target_os = "linux")]
+    fn read(&mut self) -> bool {
+        if self.bus.is_none() {
+            self.bus = zbus::blocking::Connection::session().ok();
+        }
+        let Some(bus) = &self.bus else {
+            return false;
+        };
+        let reply = bus.call_method(
+            Some("org.freedesktop.portal.Desktop"),
+            "/org/freedesktop/portal/desktop",
+            Some("org.freedesktop.portal.Settings"),
+            "ReadOne",
+            &("org.freedesktop.appearance", "contrast"),
+        );
+        match reply {
+            Ok(m) => m
+                .body()
+                .deserialize::<zbus::zvariant::OwnedValue>()
+                .ok()
+                .and_then(|v| portal_u32(&v))
+                .is_some_and(portal_on),
+            Err(zbus::Error::MethodError(..)) => false,
+            // the bus went away: connect again at the next read
+            Err(_) => {
+                self.bus = None;
+                false
+            }
+        }
+    }
+
+    #[cfg(not(any(windows, target_os = "linux")))]
+    fn read(&mut self) -> bool {
         false
     }
+}
+
+/// The number a portal setting holds, inside any variants around it.
+#[cfg(target_os = "linux")]
+fn portal_u32(v: &zbus::zvariant::Value<'_>) -> Option<u32> {
+    let mut v = v;
+    for _ in 0..4 {
+        match v {
+            zbus::zvariant::Value::U32(n) => return Some(*n),
+            zbus::zvariant::Value::Value(inner) => v = inner.as_ref(),
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Whether the portal's `contrast` value asks for high contrast (1; 0 is no preference, and
+/// anything else is not a known value).
+pub fn portal_on(contrast: u32) -> bool {
+    contrast == 1
 }
 
 /// Whether the `Flags` text (a decimal number) has the high-contrast "on" bit; anything that is
@@ -36,9 +111,57 @@ pub fn flags_on(flags: &str) -> bool {
     flags.trim().parse::<u32>().is_ok_and(|f| f & 1 == 1)
 }
 
+/// Watches the setting while the app runs, from `start` (its value at start): a thread reads it
+/// every [`POLL`] and, when it changed, calls `notify` (a repaint, so the window follows at
+/// once). The closure returned gives the new setting once, at the next frame
+/// ([`bicraft_ui::shell::Shell::system_contrast`]); it never gives anything when the thread
+/// cannot start.
+pub fn watch(start: bool, notify: Arc<dyn Fn() + Send + Sync>) -> Box<dyn FnMut() -> Option<bool>> {
+    watch_with(start, notify, POLL, || {
+        let mut reader = Reader::default();
+        move || reader.read()
+    })
+}
+
+/// [`watch`] reading with what `make` returns (made on the thread), every `every`.
+fn watch_with<R: FnMut() -> bool>(
+    start: bool,
+    notify: Arc<dyn Fn() + Send + Sync>,
+    every: Duration,
+    make: impl FnOnce() -> R + Send + 'static,
+) -> Box<dyn FnMut() -> Option<bool>> {
+    let (tx, rx) = std::sync::mpsc::channel::<bool>();
+    let spawned = std::thread::Builder::new()
+        .name("bicraft-contrast".into())
+        .spawn(move || {
+            let mut read = make();
+            let mut last = start;
+            loop {
+                std::thread::sleep(every);
+                let now = read();
+                if now != last {
+                    last = now;
+                    // the window is gone: stop
+                    if tx.send(now).is_err() {
+                        return;
+                    }
+                    notify();
+                }
+            }
+        });
+    if spawned.is_err() {
+        return Box::new(|| None);
+    }
+    Box::new(move || rx.try_iter().last())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::flags_on;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use super::{flags_on, portal_on, watch_with};
 
     /// Only the "on" bit counts (126, the value read on Windows 11 with high contrast off, is off;
     /// the same with bit 0 set is on); a missing or garbled value never turns it on.
@@ -47,5 +170,46 @@ mod tests {
         assert!(flags_on("127") && flags_on(" 1 "));
         assert!(!flags_on("126") && !flags_on("0"));
         assert!(!flags_on("") && !flags_on("on") && !flags_on("-1") && !flags_on("99999999999"));
+    }
+
+    /// The portal's values: 1 asks for high contrast, 0 (no preference) and unknown values do
+    /// not.
+    #[test]
+    fn the_portal_asks_with_one() {
+        assert!(portal_on(1));
+        assert!(!portal_on(0) && !portal_on(2) && !portal_on(u32::MAX));
+    }
+
+    /// A change of the setting while the app runs reaches the window once, with a repaint; a
+    /// setting that stays as it started gives nothing.
+    #[test]
+    fn a_change_is_given_once_with_a_repaint() {
+        let repaints = Arc::new(AtomicUsize::new(0));
+        let r = Arc::clone(&repaints);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let n = Arc::clone(&reads);
+        // off for the first reads, then on
+        let mut next = watch_with(
+            false,
+            Arc::new(move || {
+                r.fetch_add(1, Ordering::SeqCst);
+            }),
+            Duration::from_millis(5),
+            move || move || n.fetch_add(1, Ordering::SeqCst) >= 3,
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut seen = Vec::new();
+        while Instant::now() < deadline && seen.is_empty() {
+            seen.extend(next());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(seen, vec![true]);
+        // read again since, still on: nothing more
+        let at = reads.load(Ordering::SeqCst);
+        while reads.load(Ordering::SeqCst) < at + 3 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(next(), None);
+        assert_eq!(repaints.load(Ordering::SeqCst), 1);
     }
 }

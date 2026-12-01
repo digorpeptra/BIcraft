@@ -743,8 +743,11 @@ fn every_command_declares_how_it_is_journaled() {
         "file.set_cache_abf",
         // secrets live in session memory only: never written to a journal
         "source.credentials",
-        // privacy levels are session settings, as credentials are
-        "source.privacy",
+        // sign-ins: tokens in memory and the user's credential store, never journaled
+        "source.sign_in",
+        "source.sign_out",
+        // which connectors DirectQuery tables may query: a session setting, never saved
+        "view.set_direct_query",
     ];
     for c in COMMANDS {
         let ro = READ_ONLY_COMMANDS.contains(&c.id);
@@ -862,4 +865,119 @@ fn images_read_from_files_are_copied_and_never_replayed() {
         out["failed"]["error"].as_str().unwrap().contains("not replayed"),
         "{out}"
     );
+}
+
+/// A recovered session gets back where its tables read their data from: the `data_root` it was
+/// opened with and the cache file set after the first edit. Gone, they are named in the offer
+/// and in the answer, and not set.
+#[test]
+fn a_recovered_session_gets_its_data_sources_back() {
+    let dir = TempDir::new("recovery-data");
+    let path = project(dir.path());
+    let cfg = cfg(dir.path());
+    let data = std::path::absolute(dir.path().join("data")).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    let cache = std::path::absolute(dir.path().join("other-cache.abf")).unwrap();
+    std::fs::write(&cache, b"synthetic").unwrap();
+    let mut s = Session::new();
+    s.set_recovery(Some(cfg.clone()));
+    run(&mut s, "file.open", json!({"path": path, "data_root": data}));
+    run(
+        &mut s,
+        "measure.add",
+        json!({"table": "Sales", "name": "Kept", "expression": "1"}),
+    );
+    // after the journal started: a line of its own
+    run(&mut s, "file.set_cache_abf", json!({"cache_abf": cache}));
+    drop(s);
+
+    let mut r = open(&cfg, &path);
+    assert_eq!(r.data_root, None);
+    let o = offers(&r);
+    assert_eq!(o[0]["data_root"], json!(data.to_string_lossy()), "{o:?}");
+    assert_eq!(o[0]["cache_abf"], json!(cache.to_string_lossy()), "{o:?}");
+    assert_eq!(o[0]["data_missing"], json!([]));
+    let out = run(&mut r, "recovery.apply", json!({}));
+    assert_eq!(out["complete"], true, "{out}");
+    assert_eq!(out["data"]["errors"], json!([]), "{out}");
+    assert_eq!(r.data_root.as_deref(), Some(data.as_path()));
+    assert_eq!(r.cache_abf.as_deref(), Some(cache.as_path()));
+
+    // the recovered session journals them again; gone, they cannot come back
+    drop(r);
+    std::fs::remove_dir_all(&data).unwrap();
+    let mut g = open(&cfg, &path);
+    let o = offers(&g);
+    assert_eq!(o[0]["data_missing"], json!(["data_root"]), "{o:?}");
+    let out = run(&mut g, "recovery.apply", json!({}));
+    assert_eq!(out["complete"], true, "{out}");
+    assert_eq!(out["data"]["errors"][0]["name"], "data_root", "{out}");
+    assert_eq!(out["data"]["restored"], json!(["cache_abf"]), "{out}");
+    assert_eq!(g.data_root, None);
+
+    // a session opened with a data folder of its own keeps it
+    drop(g);
+    let mine = std::path::absolute(dir.path().join("mine")).unwrap();
+    std::fs::create_dir_all(&mine).unwrap();
+    let mut k = Session::new();
+    k.set_recovery(Some(cfg.clone()));
+    run(&mut k, "file.open", json!({"path": path, "data_root": mine}));
+    let out = run(&mut k, "recovery.apply", json!({}));
+    assert_eq!(k.data_root.as_deref(), Some(mine.as_path()));
+    assert_eq!(out["data"]["restored"], json!(["cache_abf"]), "{out}");
+}
+
+/// The listing says which running instance holds a journal (its holder file: process id and
+/// start), while it holds it; a holder file left by a crash names no live instance.
+#[test]
+fn the_listing_names_the_instance_holding_a_journal() {
+    let dir = TempDir::new("recovery-held");
+    let path = project(dir.path());
+    let cfg = cfg(dir.path());
+    let mut a = open(&cfg, &path);
+    run(
+        &mut a,
+        "measure.add",
+        json!({"table": "Sales", "name": "A", "expression": "1"}),
+    );
+    let id = a
+        .recovery_journal()
+        .unwrap()
+        .file_stem()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    // a second window on the same file
+    let mut c = open(&cfg, &path);
+    assert!(offers(&c).is_empty());
+    let list = c.execute("recovery.list", &json!({})).unwrap();
+    let held = list["held"].as_array().unwrap();
+    assert_eq!(held.len(), 1, "{list}");
+    assert_eq!(held[0]["id"], json!(id));
+    assert!(
+        held[0]["label"].as_str().is_some_and(|l| l.ends_with(".pbip")),
+        "{list}"
+    );
+    assert_eq!(held[0]["recoverable"], false);
+    assert_eq!(held[0]["held"]["pid"], json!(std::process::id()));
+    assert_eq!(held[0]["held"]["alive"], true);
+    assert_eq!(held[0]["held"]["this_instance"], true);
+    assert_eq!(recovery_held(&cfg).len(), 1);
+    // another user's listing does not show it
+    let other = cfg.clone().with_owner(Some("someone-else".into()));
+    assert!(recovery_held(&other).is_empty());
+
+    let holder = cfg.dir.join(format!("{id}.owner.json"));
+    let kept = std::fs::read(&holder).unwrap();
+    drop(a);
+    assert!(!holder.exists(), "the holder file goes with the session");
+    assert!(recovery_held(&cfg).is_empty());
+    // a crash leaves the holder file, the journal unlocked: no live instance holds it
+    std::fs::write(&holder, kept).unwrap();
+    assert!(recovery_held(&cfg).is_empty());
+    let all = recovery_offers(&cfg);
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert_eq!(all[0]["instance"]["pid"], json!(std::process::id()));
+    assert_eq!(all[0]["instance"]["alive"], false);
+    drop(c);
 }

@@ -17,7 +17,7 @@ pub(crate) static FUNCS: &[Builtin] = &[
 ];
 
 /// Text of a `binary` or `text` source.
-fn source_text(interp: &Interp, v: &Value, encoding: Option<f64>) -> Res<String> {
+pub(crate) fn source_text(interp: &Interp, v: &Value, encoding: Option<f64>) -> Res<String> {
     let s = match v {
         Value::Text(t) => t.to_string(),
         Value::Binary(_) => decode(&binary(v)?, encoding)?,
@@ -38,7 +38,14 @@ fn source_text(interp: &Interp, v: &Value, encoding: Option<f64>) -> Res<String>
 /// Splits CSV text into records. With `quotes` (QuoteStyle.Csv) a quoted field
 /// may contain delimiters and line breaks; otherwise line breaks always end a
 /// record but quotes still group delimiters within a line.
-fn csv_records(interp: &mut Interp, t: &str, delim: &str, quotes_span_lines: bool) -> Res<Vec<Vec<String>>> {
+/// With `max`, only the first `max` records (the first rows are wanted, `eval::prefix`).
+fn csv_records(
+    interp: &mut Interp,
+    t: &str,
+    delim: &str,
+    quotes_span_lines: bool,
+    max: Option<usize>,
+) -> Res<Vec<Vec<String>>> {
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut row: Vec<String> = Vec::new();
     let mut field = String::new();
@@ -100,6 +107,9 @@ fn csv_records(interp: &mut Interp, t: &str, delim: &str, quotes_span_lines: boo
             rows.push(std::mem::take(&mut row));
             interp.tick(1)?;
             interp.check_rows(rows.len())?;
+            if max.is_some_and(|m| rows.len() >= m) {
+                return Ok(rows);
+            }
             field_start = true;
             row_has_content = false;
             continue;
@@ -151,8 +161,9 @@ fn csv_document(interp: &mut Interp, a: &[Value]) -> Res<Value> {
         Value::Text(t) => t.to_string(),
         other => return conv_err(other, "Text"),
     };
+    let max = interp.row_hint.take();
     let src = source_text(interp, arg(a, 0), encoding)?;
-    let records = csv_records(interp, &src, &delim, quote_style == 1.0)?;
+    let records = csv_records(interp, &src, &delim, quote_style == 1.0, max)?;
     let cols: Vec<Column> = match &columns {
         Value::Null => {
             // Without `Columns`, the first record gives the width (as Desktop does).
@@ -199,6 +210,9 @@ fn csv_document(interp: &mut Interp, a: &[Value]) -> Res<Value> {
                             i + 1
                         ),
                         detail: Value::Null,
+                        parameters: Value::Null,
+                        code: Value::Null,
+                        view: false,
                     }));
                     if let Some(last) = row.last_mut() {
                         *last = e;
@@ -578,6 +592,9 @@ fn read_sheet(interp: &mut Interp, x: &str, shared: &[Rc<str>], dates: &[bool], 
                         reason: "DataFormat.Error".into(),
                         message: v.trim().to_string(),
                         detail: Value::Null,
+                        parameters: Value::Null,
+                        code: Value::Null,
+                        view: false,
                     })),
                     ("d", Some(v)) => match crate::m::convert::datetime_from_text(v, &interp.culture) {
                         Some((ms, _)) => Value::DateTime(ms),

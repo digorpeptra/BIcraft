@@ -986,6 +986,125 @@ fn span(x: f64, unit: u64) -> Result<(f64, f64), String> {
     })
 }
 
+/// Most values named in one filter description (the rest are counted).
+const DESCRIBED_VALUES: usize = 10;
+
+/// The filters `items` in words, one line per filter, as the "Applied filters" row of an
+/// exported workbook gives them (`export_data.rs`): BIcraft's own wording.
+pub(super) fn describe(items: &[Item]) -> Vec<String> {
+    items
+        .iter()
+        .map(|it| match it {
+            Item::Cond(c) => describe_cond(c, 0),
+            Item::TopN(t) => format!(
+                "{} is the {} {} by {}",
+                t.column,
+                if t.desc { "top" } else { "bottom" },
+                t.n,
+                operand_name(&t.by)
+            ),
+        })
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+fn operand_name(o: &Operand) -> String {
+    match o {
+        Operand::Col { column, .. } => column.clone(),
+        Operand::Measure { name, .. } => name.clone(),
+        Operand::Agg { column, function, .. } => format!("{function} of {column}"),
+    }
+}
+
+fn val_text(v: &Val) -> String {
+    match v {
+        Val::Null => "(Blank)".into(),
+        Val::Num(n) if n.fract() == 0.0 && n.abs() < 1e15 => format!("{}", *n as i64),
+        Val::Num(n) => n.to_string(),
+        Val::Text(t) => t.chars().take(200).collect(),
+        Val::Bool(b) => if *b { "True" } else { "False" }.into(),
+        Val::Date(d) => iso_day(*d),
+    }
+}
+
+fn value_list(rows: &[Vec<Val>]) -> String {
+    let mut out: Vec<String> = rows
+        .iter()
+        .take(DESCRIBED_VALUES)
+        .map(|r| match r.as_slice() {
+            [one] => val_text(one),
+            many => format!("({})", many.iter().map(val_text).collect::<Vec<_>>().join(", ")),
+        })
+        .collect();
+    if rows.len() > DESCRIBED_VALUES {
+        out.push(format!("{} more", rows.len() - DESCRIBED_VALUES));
+    }
+    out.join(", ")
+}
+
+fn describe_cond(c: &Cond, depth: usize) -> String {
+    if depth > MAX_DEPTH {
+        return String::new();
+    }
+    let what = |exprs: &[Operand]| -> String {
+        match exprs {
+            [one] => operand_name(one),
+            many => format!(
+                "({})",
+                many.iter().map(operand_name).collect::<Vec<_>>().join(", ")
+            ),
+        }
+    };
+    match c {
+        Cond::In { exprs, rows } if rows.len() == 1 => format!("{} is {}", what(exprs), value_list(rows)),
+        Cond::In { exprs, rows } => format!("{} is one of {}", what(exprs), value_list(rows)),
+        Cond::Not(inner) => match inner.as_ref() {
+            Cond::In { exprs, rows } => format!("{} is not {}", what(exprs), value_list(rows)),
+            Cond::Text { op, left, right } => format!(
+                "{} does not {} \"{right}\"",
+                operand_name(left),
+                match op {
+                    TextOp::Contains => "contain",
+                    TextOp::StartsWith => "start with",
+                    TextOp::EndsWith => "end with",
+                }
+            ),
+            other => format!("not ({})", describe_cond(other, depth + 1)),
+        },
+        Cond::Cmp { op, left, right } => format!(
+            "{} is {}{}",
+            operand_name(left),
+            match op {
+                CmpOp::Eq => "",
+                CmpOp::Gt => "greater than ",
+                CmpOp::Ge => "greater than or equal to ",
+                CmpOp::Lt => "less than ",
+                CmpOp::Le => "less than or equal to ",
+            },
+            val_text(right)
+        ),
+        Cond::Text { op, left, right } => format!(
+            "{} {} \"{right}\"",
+            operand_name(left),
+            match op {
+                TextOp::Contains => "contains",
+                TextOp::StartsWith => "starts with",
+                TextOp::EndsWith => "ends with",
+            }
+        ),
+        Cond::And(a, b) => format!(
+            "{} and {}",
+            describe_cond(a, depth + 1),
+            describe_cond(b, depth + 1)
+        ),
+        Cond::Or(a, b) => format!(
+            "{} or {}",
+            describe_cond(a, depth + 1),
+            describe_cond(b, depth + 1)
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

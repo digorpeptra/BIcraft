@@ -182,9 +182,15 @@ in
 /// Product(Key, Category) 1—* Sales(ProductKey, Amount); a column chart of [Total] by
 /// Product[Category].
 fn star() -> (Session, String, String) {
+    star_with(
+        r#"#table(type table [Key = Int64.Type, Category = text], {{1, "Toys"}, {2, "Games"}, {3, "Toys"}})"#,
+        &[],
+    )
+}
+
+/// [`star`] with Product made by `product`, its text columns `more` added after Category.
+fn star_with(product: &str, more: &[&str]) -> (Session, String, String) {
     let mut s = Session::new();
-    let product =
-        r#"#table(type table [Key = Int64.Type, Category = text], {{1, "Toys"}, {2, "Games"}, {3, "Toys"}})"#;
     let sales = r#"#table(type table [ProductKey = Int64.Type, Amount = number], {{1, 10}, {2, 20}, {3, 30}, {1, 40}, {2, 50}})"#;
     for (id, p) in [
         ("model.new", json!({"name": "Star"})),
@@ -200,6 +206,17 @@ fn star() -> (Session, String, String) {
             "column.add",
             json!({"table": "Product", "name": "Category", "data_type": "string"}),
         ),
+    ] {
+        run(&mut s, id, p);
+    }
+    for c in more {
+        run(
+            &mut s,
+            "column.add",
+            json!({"table": "Product", "name": c, "data_type": "string"}),
+        );
+    }
+    for (id, p) in [
         (
             "table.add",
             json!({"name": "Sales", "partition": {"source_type": "m", "expression": sales}}),
@@ -488,6 +505,173 @@ fn see_records_applies_a_condition_over_several_tables() {
     );
 }
 
+/// Sets the filters of visual `visual` to one condition `cond` over the sources `from`
+/// (`[(alias, entity)]`).
+fn set_visual_filter(s: &mut Session, visual: &str, from: &[(&str, &str)], cond: Value) {
+    let from: Vec<Value> = from
+        .iter()
+        .map(|(a, e)| json!({"Name": a, "Entity": e, "Type": 0}))
+        .collect();
+    let filter = json!({"filters": [{"name": "Mixed", "filter": {
+        "Version": 2, "From": from, "Where": [{"Condition": cond}],
+    }}]});
+    s.report
+        .as_mut()
+        .unwrap()
+        .pages
+        .iter_mut()
+        .flat_map(|p| p.visuals.iter_mut())
+        .find(|x| x.name == visual)
+        .unwrap()
+        .filter_config = Some(filter);
+}
+
+/// A measure condition that also reads a column the visual does not group by, under `||` or
+/// `NOT`, is tested per underlying row, the measure being the row's point's: the rows are those
+/// of the points a separate evaluation keeps (docs/gaps.md G49).
+#[test]
+fn a_measure_condition_reading_an_ungrouped_column_applies_under_or_and_not() {
+    // Product 1 is a blue toy, 2 a red game, 3 a red toy: Toys 80 (blue 50, red 30), Games 70
+    let (mut s, page, visual) = star_with(
+        r#"#table(type table [Key = Int64.Type, Category = text, Color = text], {{1, "Toys", "Blue"}, {2, "Games", "Red"}, {3, "Toys", "Red"}})"#,
+        &["Color"],
+    );
+    let total = |kind: u8, lit: &str| {
+        json!({"Comparison": {"ComparisonKind": kind,
+            "Left": {"Measure": {"Expression": {"SourceRef": {"Source": "s"}}, "Property": "Total"}},
+            "Right": {"Literal": {"Value": lit}}}})
+    };
+    let blue = cmp("p", "Color", 0, "'Blue'");
+    let either = json!({"Or": {"Left": total(1, "75D"), "Right": blue}});
+    let from = [("s", "Sales"), ("p", "Product")];
+    let point = |s: &mut Session, category: &str| {
+        amounts(&run(
+            s,
+            "visual.records",
+            json!({"page": page, "visual": visual, "point": [{"c": 0, "v": category}]}),
+        ))
+    };
+    let (toys, games) = (point(&mut s, "Toys"), point(&mut s, "Games"));
+    let all = json!({"page": page, "visual": visual});
+    // Toys' total (80) passes for all its rows, not only its blue product's (50 alone)
+    set_visual_filter(&mut s, &visual, &from, either.clone());
+    let v = run(&mut s, "visual.records", all.clone());
+    assert_eq!(amounts(&v), toys, "{v}");
+    assert_eq!(v["not_applied"], json!([]), "{v}");
+    // its negation keeps the rest
+    set_visual_filter(&mut s, &visual, &from, json!({"Not": {"Expression": either}}));
+    let v = run(&mut s, "visual.records", all.clone());
+    assert_eq!(amounts(&v), games, "{v}");
+    assert_eq!(v["not_applied"], json!([]), "{v}");
+    // the point's total is computed under the filters on that column: red toys total 30
+    set_visual_filter(
+        &mut s,
+        &visual,
+        &from,
+        json!({"Or": {"Left": total(1, "75D"), "Right": cmp("p", "Color", 0, "'Blue'")}}),
+    );
+    run(
+        &mut s,
+        "page.filter",
+        json!({"page": page, "field": "Product[Color]", "in": ["Red"]}),
+    );
+    let v = run(&mut s, "visual.records", all.clone());
+    assert!(amounts(&v).is_empty(), "{v}");
+    assert_eq!(v["not_applied"], json!([]), "{v}");
+}
+
+/// A sorted preview and sorted records are the whole source's first rows in that order, not
+/// the rows read first sorted (docs/gaps.md G49).
+#[test]
+fn previews_and_records_sort_over_the_whole_source() {
+    let (mut s, page, visual) = star();
+    let all: Vec<f64> = {
+        let v = run(&mut s, "query.preview", json!({"name": "Sales"}));
+        v["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r[1].as_f64().unwrap())
+            .collect()
+    };
+    let col = |v: &Value| -> Vec<f64> {
+        v["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r[1].as_f64().unwrap())
+            .collect()
+    };
+    for desc in [true, false] {
+        let mut want = all.clone();
+        want.sort_by(f64::total_cmp);
+        if desc {
+            want.reverse();
+        }
+        want.truncate(2);
+        let sort = json!({"column": "Amount", "descending": desc});
+        let v = run(
+            &mut s,
+            "query.preview",
+            json!({"name": "Sales", "limit": 2, "sort": sort}),
+        );
+        assert_eq!(col(&v), want, "{v}");
+        assert_eq!(v["truncated"], true, "{v}");
+        let v = run(
+            &mut s,
+            "visual.records",
+            json!({"page": page, "visual": visual, "limit": 2, "sort": sort}),
+        );
+        assert_eq!(col(&v), want, "{v}");
+        assert_eq!(v["truncated"], true, "{v}");
+    }
+    // the first rows read are not the largest
+    assert_ne!(&all[..2], &[50.0, 40.0]);
+    for (id, bad) in [
+        (
+            "query.preview",
+            json!({"name": "Sales", "sort": {"column": "Nope"}}),
+        ),
+        ("query.preview", json!({"name": "Sales", "sort": "Amount"})),
+        (
+            "visual.records",
+            json!({"page": page, "visual": visual, "sort": {"column": "Nope"}}),
+        ),
+        (
+            "visual.records",
+            json!({"page": page, "visual": visual, "sort": {"column": "Amount", "descending": 1}}),
+        ),
+    ] {
+        assert!(s.execute(id, &bad).is_err(), "{id} {bad}");
+    }
+}
+
+/// A condition `not_applied` names is written out after the reason (docs/gaps.md G49).
+#[test]
+fn a_condition_not_applied_is_named() {
+    let (mut s, page, visual) = star();
+    let region = r#"#table(type table [Name = text], {{"North"}, {"South"}})"#;
+    run(
+        &mut s,
+        "table.add",
+        json!({"name": "Region", "partition": {"source_type": "m", "expression": region}}),
+    );
+    run(
+        &mut s,
+        "column.add",
+        json!({"table": "Region", "name": "Name", "data_type": "string"}),
+    );
+    // over Product and a table the records' table cannot reach
+    let cond =
+        json!({"Or": {"Left": cmp("p", "Category", 0, "'Toys'"), "Right": cmp("r", "Name", 0, "'North'")}});
+    set_visual_filter(&mut s, &visual, &[("p", "Product"), ("r", "Region")], cond);
+    let v = run(&mut s, "visual.records", json!({"page": page, "visual": visual}));
+    let reasons = v["not_applied"].as_array().unwrap();
+    assert_eq!(reasons.len(), 1, "{v}");
+    let r = reasons[0].as_str().unwrap();
+    assert!(r.contains("'Region'[Name] = \"North\""), "{r}");
+}
+
 /// A measure filter on a visual without grouping columns (a card) keeps the card's records
 /// when the condition holds in the card's filter context and drops them all when it fails, as
 /// the card then shows blank (docs/gaps.md G49).
@@ -643,6 +827,56 @@ fn see_records_reads_the_table_of_the_measures_columns() {
     );
     assert_eq!(v["table"], "Sales", "{v}");
     assert_eq!(amounts(&v), [10.0, 30.0, 40.0], "{v}");
+}
+
+/// See records follows the measure of the clicked mark (`measure`: its data column, or its
+/// name), not the visual's first measure (docs/gaps.md G49).
+#[test]
+fn see_records_follows_the_clicked_measure() {
+    let (mut s, page, _) = star();
+    run(
+        &mut s,
+        "measure.add",
+        json!({"table": "Product", "name": "Products", "expression": "COUNTROWS(Product)"}),
+    );
+    let chart = run(
+        &mut s,
+        "visual.add",
+        json!({"page": page, "visual_type": "clusteredColumnChart", "x": 0, "y": 320, "width": 400, "height": 300,
+               "fields": [{"role": "Category", "field": "Product[Category]"},
+                          {"role": "Y", "field": "[Total]"}, {"role": "Y", "field": "[Products]"}]}),
+    )["visual"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let point = json!([{"c": 0, "v": "Toys"}]);
+    // no measure given: the first one's table
+    let v = run(
+        &mut s,
+        "visual.records",
+        json!({"page": page, "visual": chart, "point": point}),
+    );
+    assert_eq!(v["table"], "Sales", "{v}");
+    assert_eq!(v["measure"], "Total", "{v}");
+    // the second series' mark (data column 2), or the measure by name: Product's rows
+    for m in [json!(2), json!("products")] {
+        let v = run(
+            &mut s,
+            "visual.records",
+            json!({"page": page, "visual": chart, "point": point, "measure": m}),
+        );
+        assert_eq!(v["table"], "Product", "{v}");
+        assert_eq!(v["measure"], "Products", "{v}");
+        assert_eq!(v["rows"].as_array().map(Vec::len), Some(2), "{v}");
+    }
+    // a grouping column is not a measure
+    let e = s
+        .execute(
+            "visual.records",
+            &json!({"page": page, "visual": chart, "point": point, "measure": 0}),
+        )
+        .unwrap_err();
+    assert!(e.contains("not a measure"), "{e}");
 }
 
 /// A measure with a detail rows expression shows that expression's rows under the point and the

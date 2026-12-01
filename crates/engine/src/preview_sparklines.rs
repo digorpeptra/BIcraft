@@ -4,7 +4,8 @@
 //! - A sparkline field (`SparklineData`) is left out of the visual's evaluation ([`split`]);
 //!   [`apply`] then evaluates, as one flat table, the visual's grouping columns, the sparkline's
 //!   X axis and its measure under the same filters, and gives each row of the visual its points:
-//!   the measure per X value of that row's group, in X order, at most 52 (Microsoft Learn: "up
+//!   the measure per X value of that row's group, in X order (an X column with a model sort-by
+//!   column, such as a month name, in the order of that column), at most 52 (Microsoft Learn: "up
 //!   to 52 points per sparkline"). The column is inserted where the projection stands, with the
 //!   sparkline's look (`objects.sparklines`); its cells are `{"sparkline": [[x, y], …]}`. The
 //!   total row gets the points without grouping, and a matrix's subtotals the points per member
@@ -104,9 +105,25 @@ fn grouping_fields(base: &Visual) -> Vec<usize> {
         .collect()
 }
 
+/// Where the cells of a [`series_visual`] row are: the group cells first, then the X cells;
+/// `keys`, the cell each X sorts by (its own, or its model sort-by column's); `y`, the measure.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Layout {
+    n_groups: usize,
+    n_x: usize,
+    keys: Vec<usize>,
+    y: usize,
+}
+
 /// The flat table that holds the points of `spark` for every group of the fields of `base` at
-/// `groups` (those grouping fields, the X axis, the measure; no group: the total).
-pub(super) fn series_visual(base: &Visual, spark: &Sparkline, groups: &[usize]) -> Visual {
+/// `groups` (those grouping fields, the X axis, the sort-by columns `sort_by` gives the X
+/// columns that have one, the measure; no group: the total), and where its cells are.
+pub(super) fn series_visual(
+    base: &Visual,
+    spark: &Sparkline,
+    groups: &[usize],
+    sort_by: &dyn Fn(&FieldRef) -> Option<FieldRef>,
+) -> (Visual, Layout) {
     let mut sv = base.clone();
     sv.visual_type = Some("tableEx".into());
     sv.visual_extra.shift_remove("query");
@@ -122,14 +139,42 @@ pub(super) fn series_visual(base: &Visual, spark: &Sparkline, groups: &[usize]) 
         .filter_map(|i| base.fields.get(*i))
         .map(|b| bind(b.field.clone()))
         .collect();
+    let n_groups = fields.len();
     for g in &spark.groupings {
         if !fields.iter().any(|b| &b.field == g) {
             fields.push(bind(g.clone()));
         }
     }
+    let n_x = fields.len().saturating_sub(n_groups);
+    // an X column with a model sort-by column (a month name by its number) sorts by it, as
+    // the visual's own axes do; a sort-by column already in the table is not added twice
+    let mut keys = Vec::with_capacity(n_x);
+    for at in n_groups..n_groups.saturating_add(n_x) {
+        let by = fields.get(at).and_then(|b| sort_by(&b.field));
+        let key = match by {
+            Some(by) => match fields.iter().position(|b| b.field == by) {
+                Some(i) => i,
+                None => {
+                    fields.push(bind(by));
+                    fields.len().saturating_sub(1)
+                }
+            },
+            None => at,
+        };
+        keys.push(key);
+    }
+    let y = fields.len();
     fields.push(bind(spark.measure.clone()));
     sv.fields = fields;
-    sv
+    (
+        sv,
+        Layout {
+            n_groups,
+            n_x,
+            keys,
+            y,
+        },
+    )
 }
 
 /// The points of `spark` per group of the fields of `base` at `groups` (keyed by [`key_of`]
@@ -140,6 +185,7 @@ fn points_for(
     spark: &Sparkline,
     groups: &[usize],
     eval: &mut dyn FnMut(&Visual) -> Value,
+    sort_by: &dyn Fn(&FieldRef) -> Option<FieldRef>,
 ) -> Result<(HashMap<String, Vec<Value>>, bool), String> {
     let n_x = spark
         .groupings
@@ -153,7 +199,8 @@ fn points_for(
     if n_x == 0 {
         return Err("the X axis is one of the visual's own rows: each row would have one point".into());
     }
-    points_by_group(&eval(&series_visual(base, spark, groups)), groups.len(), n_x)
+    let (sv, layout) = series_visual(base, spark, groups, sort_by);
+    points_by_group(&eval(&sv), &layout)
 }
 
 /// The sparkline cell of `row` (its group's cells at `groups`).
@@ -162,6 +209,37 @@ fn cell_of(row: &[Value], groups: &[usize], pts: &HashMap<String, Vec<Value>>) -
     match pts.get(&key) {
         Some(p) => json!({"sparkline": p}),
         None => Value::Null,
+    }
+}
+
+/// The model sort-by column of column `f` (`sortByColumn`), if it has one other than itself.
+pub(super) fn sort_by_column(model: &bicraft_model::SemanticModel, f: &FieldRef) -> Option<FieldRef> {
+    let FieldRef::Column { table, column } = f else {
+        return None;
+    };
+    let t = model
+        .tables
+        .iter()
+        .find(|t| t.name == *table)
+        .or_else(|| model.tables.iter().find(|t| t.name.eq_ignore_ascii_case(table)))?;
+    let by = t
+        .columns
+        .iter()
+        .find(|c| c.name.eq_ignore_ascii_case(column))?
+        .sort_by_column
+        .clone()
+        .filter(|b| !b.eq_ignore_ascii_case(column))?;
+    Some(FieldRef::Column {
+        table: t.name.clone(),
+        column: by,
+    })
+}
+
+/// The name of an X axis field: a column's own name, else the field's default name.
+fn axis_name(f: &FieldRef) -> String {
+    match f {
+        FieldRef::Column { column, .. } => column.clone(),
+        other => query::default_native_name(other),
     }
 }
 
@@ -187,13 +265,11 @@ fn cmp_x(a: &Value, b: &Value) -> Ordering {
     }
 }
 
-/// The points of each group of the flat table `d` (its rows: the groups' cells, the X cells,
-/// the measure), keyed by [`key_of`] the group cells; `Err` when it could not be evaluated.
-fn points_by_group(
-    d: &Value,
-    n_groups: usize,
-    n_x: usize,
-) -> Result<(HashMap<String, Vec<Value>>, bool), String> {
+/// The points of each group of the flat table `d` (its cells where `layout` says), keyed by
+/// [`key_of`] the group cells, in the order of their X's sort keys; `Err` when it could not be
+/// evaluated.
+fn points_by_group(d: &Value, layout: &Layout) -> Result<(HashMap<String, Vec<Value>>, bool), String> {
+    let Layout { n_groups, n_x, .. } = *layout;
     if d.get("status").and_then(Value::as_str) != Some("ok") {
         let why = d
             .get("reason")
@@ -201,7 +277,7 @@ fn points_by_group(
             .unwrap_or("the sparkline's values could not be evaluated");
         return Err(why.to_string());
     }
-    let mut series: HashMap<String, Vec<(Value, Value)>> = HashMap::new();
+    let mut series: HashMap<String, Vec<(Vec<Value>, Value, Value)>> = HashMap::new();
     for row in d
         .get("rows")
         .and_then(Value::as_array)
@@ -216,23 +292,31 @@ fn points_by_group(
         } else {
             Value::Array(x)
         };
-        let y = row
-            .get(n_groups.saturating_add(n_x))
-            .cloned()
-            .unwrap_or(Value::Null);
-        series.entry(key).or_default().push((x, y));
+        let y = row.get(layout.y).cloned().unwrap_or(Value::Null);
+        let sort: Vec<Value> = layout
+            .keys
+            .iter()
+            .map(|k| row.get(*k).cloned().unwrap_or(Value::Null))
+            .collect();
+        series.entry(key).or_default().push((sort, x, y));
     }
     let mut cut = d.get("truncated") == Some(&Value::Bool(true));
     let cap = usize::try_from(query::SPARKLINE_POINTS).unwrap_or(52);
     let out = series
         .into_iter()
         .map(|(k, mut pts)| {
-            pts.sort_by(|a, b| cmp_x(&a.0, &b.0));
+            pts.sort_by(|a, b| {
+                a.0.iter()
+                    .zip(&b.0)
+                    .map(|(p, q)| cmp_x(p, q))
+                    .find(|o| o.is_ne())
+                    .unwrap_or(Ordering::Equal)
+            });
             if pts.len() > cap {
                 cut = true;
                 pts.truncate(cap);
             }
-            let pts = pts.into_iter().map(|(x, y)| json!([x, y])).collect();
+            let pts = pts.into_iter().map(|(_, x, y)| json!([x, y])).collect();
             (k, pts)
         })
         .collect();
@@ -240,8 +324,14 @@ fn points_by_group(
 }
 
 /// Inserts the sparklines' columns into the base visual's data `d`. `eval` evaluates a flat
-/// table visual (the same filters as the visual).
-pub(super) fn apply(sp: &Split, d: &mut Value, eval: &mut dyn FnMut(&Visual) -> Value) {
+/// table visual (the same filters as the visual); `sort_by` gives a column's model sort-by
+/// column, if it has one.
+pub(super) fn apply(
+    sp: &Split,
+    d: &mut Value,
+    eval: &mut dyn FnMut(&Visual) -> Value,
+    sort_by: &dyn Fn(&FieldRef) -> Option<FieldRef>,
+) {
     let Some(o) = d.as_object_mut() else { return };
     if o.get("status").and_then(Value::as_str) != Some("ok") {
         return;
@@ -255,7 +345,7 @@ pub(super) fn apply(sp: &Split, d: &mut Value, eval: &mut dyn FnMut(&Visual) -> 
     let row_fields = matrix::group_fields(&sp.base, &is_group, "Rows");
     let col_fields = matrix::group_fields(&sp.base, &is_group, "Columns");
     for s in order {
-        let result = points_for(&sp.base, &s.spark, &groups, eval);
+        let result = points_for(&sp.base, &s.spark, &groups, eval, sort_by);
         let at = s.at;
         let (pts, mut cut) = match &result {
             Ok((p, c)) => (Some(p), *c),
@@ -272,7 +362,7 @@ pub(super) fn apply(sp: &Split, d: &mut Value, eval: &mut dyn FnMut(&Visual) -> 
         // the total row: the points in the total's filter context (Desktop 2.159.1231.0 draws
         // a sparkline there), a blank when they cannot be evaluated
         if let Some(t) = o.get_mut("totals").and_then(Value::as_array_mut) {
-            let cell = match points_for(&sp.base, &s.spark, &[], eval) {
+            let cell = match points_for(&sp.base, &s.spark, &[], eval, sort_by) {
                 Ok((p, c)) => {
                     cut |= c;
                     cell_of(&[], &[], &p)
@@ -297,7 +387,7 @@ pub(super) fn apply(sp: &Split, d: &mut Value, eval: &mut dyn FnMut(&Visual) -> 
                     .chain(col_fields.iter().take(depth("columns")))
                     .copied()
                     .collect();
-                let level_pts = match points_for(&sp.base, &s.spark, &kept, eval) {
+                let level_pts = match points_for(&sp.base, &s.spark, &kept, eval, sort_by) {
                     Ok((p, c)) => {
                         cut |= c;
                         Some(p)
@@ -340,6 +430,13 @@ pub(super) fn apply(sp: &Split, d: &mut Value, eval: &mut dyn FnMut(&Visual) -> 
             col.insert("kind".into(), json!("sparkline"));
             col.insert("data_type".into(), json!("sparkline"));
             col.insert("sparkline".into(), Value::Object(s.style.clone()));
+            // the names a point's tooltip shows beside its X and its value
+            let x_name: Vec<String> = s.spark.groupings.iter().map(axis_name).collect();
+            col.insert("x_name".into(), json!(x_name.join(", ")));
+            col.insert(
+                "y_name".into(),
+                json!(query::default_native_name(&s.spark.measure)),
+            );
             if let Err(r) = &result {
                 col.insert("reason".into(), json!(r));
             }

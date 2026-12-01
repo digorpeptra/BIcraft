@@ -550,3 +550,81 @@ fn argument_counts_follow_the_signature_corpus() {
         "1",
     );
 }
+
+/// G21: the right, full, anti and semi kinds of `Table.Join` and `Table.NestedJoin` (the kinds of
+/// the public `JoinKind` reference). Rows matched from the left come first, in the left table's
+/// order; the right rows no left row matched follow, in the right table's order (not compared
+/// with Desktop).
+#[test]
+fn join_kinds_right_full_anti_semi() {
+    let a = "#table({\"K\", \"X\"}, {{\"a\", 1}, {\"b\", 2}, {null, 3}})";
+    let b = "#table({\"K2\", \"Y\"}, {{\"a\", \"A1\"}, {\"c\", \"C1\"}, {\"a\", \"A2\"}, {\"c\", \"C2\"}, {\"d\", \"D\"}})";
+    let flat = |kind: &str| format!("Table.Join({a}, \"K\", {b}, \"K2\", JoinKind.{kind})");
+    eq(
+        &flat("RightOuter"),
+        "#table({\"K\", \"X\", \"K2\", \"Y\"}, {{\"a\", 1, \"a\", \"A1\"}, {\"a\", 1, \"a\", \"A2\"}, \
+         {null, null, \"c\", \"C1\"}, {null, null, \"c\", \"C2\"}, {null, null, \"d\", \"D\"}})",
+    );
+    eq(
+        &flat("FullOuter"),
+        "#table({\"K\", \"X\", \"K2\", \"Y\"}, {{\"a\", 1, \"a\", \"A1\"}, {\"a\", 1, \"a\", \"A2\"}, \
+         {\"b\", 2, null, null}, {null, 3, null, null}, \
+         {null, null, \"c\", \"C1\"}, {null, null, \"c\", \"C2\"}, {null, null, \"d\", \"D\"}})",
+    );
+    eq(
+        &flat("RightAnti"),
+        "#table({\"K2\", \"Y\"}, {{\"c\", \"C1\"}, {\"c\", \"C2\"}, {\"d\", \"D\"}})",
+    );
+    eq(&flat("LeftSemi"), "#table({\"K\", \"X\"}, {{\"a\", 1}})");
+    eq(
+        &flat("RightSemi"),
+        "#table({\"K2\", \"Y\"}, {{\"a\", \"A1\"}, {\"a\", \"A2\"}})",
+    );
+    // Nested: one row per left row kept, then one per key of the right rows left over, its
+    // left columns null and its nested table those right rows.
+    let nested = |kind: &str| format!("Table.NestedJoin({a}, \"K\", {b}, \"K2\", \"N\", JoinKind.{kind})");
+    let expanded = |kind: &str| format!("Table.ExpandTableColumn({}, \"N\", {{\"Y\"}})", nested(kind));
+    eq(&format!("Table.RowCount({})", nested("RightOuter")), "3");
+    eq(
+        &expanded("RightOuter"),
+        "#table({\"K\", \"X\", \"Y\"}, {{\"a\", 1, \"A1\"}, {\"a\", 1, \"A2\"}, \
+         {null, null, \"C1\"}, {null, null, \"C2\"}, {null, null, \"D\"}})",
+    );
+    eq(&format!("Table.RowCount({})", nested("FullOuter")), "5");
+    eq(
+        &expanded("FullOuter"),
+        "#table({\"K\", \"X\", \"Y\"}, {{\"a\", 1, \"A1\"}, {\"a\", 1, \"A2\"}, {\"b\", 2, null}, \
+         {null, 3, null}, {null, null, \"C1\"}, {null, null, \"C2\"}, {null, null, \"D\"}})",
+    );
+    eq(&format!("Table.RowCount({})", nested("RightAnti")), "2");
+    eq(
+        &expanded("RightAnti"),
+        "#table({\"K\", \"X\", \"Y\"}, {{null, null, \"C1\"}, {null, null, \"C2\"}, {null, null, \"D\"}})",
+    );
+    eq(
+        &expanded("LeftSemi"),
+        "#table({\"K\", \"X\", \"Y\"}, {{\"a\", 1, \"A1\"}, {\"a\", 1, \"A2\"}})",
+    );
+    eq(&format!("Table.RowCount({})", nested("RightSemi")), "1");
+    // An unknown kind is an error, not a panic.
+    fails(&format!("Table.Join({a}, \"K\", {b}, \"K2\", 8)"));
+}
+
+/// G21: `Table.Sort` takes a two-argument comparer of rows, alone or with an `Order` (as
+/// `List.Sort` does since G108); ties keep the table's order.
+#[test]
+fn table_sort_with_a_two_argument_comparer() {
+    let t = "#table({\"N\", \"Q\"}, {{\"b\", 2}, {\"a\", 3}, {\"c\", 2}, {\"d\", 1}})";
+    let by_q = "(x, y) => Value.Compare(x[Q], y[Q])";
+    eq(
+        &format!("Table.Sort({t}, {by_q})[N]"),
+        "{\"d\", \"b\", \"c\", \"a\"}",
+    );
+    eq(
+        &format!("Table.Sort({t}, {{{by_q}, Order.Descending}})[N]"),
+        "{\"a\", \"b\", \"c\", \"d\"}",
+    );
+    eq(&format!("Table.Sort({t}, {by_q})[Q]"), "{1, 2, 2, 3}");
+    // A comparer that does not return a number is an error.
+    fails(&format!("Table.Sort({t}, (x, y) => \"no\")"));
+}

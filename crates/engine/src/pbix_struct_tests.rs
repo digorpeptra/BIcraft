@@ -860,7 +860,7 @@ fn calculated_tables_match_the_engine() {
                 continue;
             }
         };
-        let cols = stored_cols(&m, false, cols);
+        let cols = stored_cols(&m, false, coded(cols).unwrap()).unwrap();
         let t = find_table(&m, "P").unwrap();
         let ours: Vec<String> = t
             .columns
@@ -910,7 +910,7 @@ fn calculated_tables_match_the_engine() {
                     .map(|n| {
                         cols.iter()
                             .find(|(c, _)| c.eq_ignore_ascii_case(n))
-                            .map_or("<missing>".into(), |(_, v)| cell_text(&v[r]))
+                            .map_or("<missing>".into(), |(_, v)| cell_text(v.get(r).unwrap()))
                     })
                     .collect::<Vec<_>>()
                     .join(" | ")

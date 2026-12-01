@@ -433,6 +433,8 @@ fn pdf_inner(
     job: &PdfJob<'_>,
 ) -> Result<PdfDocument, RenderError> {
     let _vector = canvas::VectorScope::with_cap(job.cap);
+    // high contrast: the colours recorded are the ones painted (`RenderOptions::high_contrast`)
+    let _contrast = canvas::ContrastScope::new(opts.high_contrast);
     let scale = if opts.scale <= 1.0 {
         2.0
     } else {
@@ -1374,10 +1376,7 @@ fn draw_visual(
                     }
                     match f.sm {
                         Some(_) if !ds.fake && SM_KINDS.contains(&k) => {
-                            // no point selection in small-multiple panels (the viewer's `IXB.off`)
-                            ctx.ix.set_off(true);
                             small_multiples(&mut body, &ds, b, &f, ctx, k);
-                            ctx.ix.set_off(false);
                         }
                         _ => draw_body(&mut body, &ds, b, &f, ctx, v, k),
                     }
@@ -1770,15 +1769,36 @@ fn small_multiples(cv: &mut Canvas, ds: &data::Dataset, b: Bx, f: &Fmt, ctx: &Ct
                 }
             }
         }
+        // a highlighted visual: each panel highlights its own rows
+        let hl = ds.hl.as_ref().map(|h| {
+            at_rows
+                .iter()
+                .map(|r| {
+                    h.get(*r)
+                        .map(|x| {
+                            x.iter()
+                                .enumerate()
+                                .filter(|(i, _)| *i != ci)
+                                .map(|(_, c)| c.clone())
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                })
+                .collect()
+        });
         let pds = data::Dataset {
             cols: cols2.clone(),
             rows: rows.clone(),
             truncated: ds.truncated,
             styles,
+            hl,
             ..data::Dataset::default()
         };
         if let Some(mut panel) = cv.layer(gx, gy + th, pb.w, pb.h) {
+            // the panel's points are the visual's, with the panel's value
+            ctx.ix.set_panel(Some((ci, value.clone())));
             draw_body(&mut panel, &pds, pb, &sub, ctx, &Value::Null, k);
+            ctx.ix.set_panel(None);
             cv.draw(&panel, gx, gy + th, 1.0);
         }
     }

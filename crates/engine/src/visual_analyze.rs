@@ -41,6 +41,11 @@ const DEFAULT_TOP: u64 = 10;
 const MAX_TOP: u64 = 100;
 /// Time the whole analysis may take.
 const BUDGET: Duration = Duration::from_secs(60);
+/// Columns whose pairs are scored (`pairs: true`): the best ones scored as categories.
+const PAIR_FIELDS: usize = 4;
+/// Ranges a numeric column is grouped into by default, and at most.
+const DEFAULT_BINS: u64 = 5;
+const MAX_BINS: u64 = 20;
 
 /// Which analysis runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +76,7 @@ fn same(a: &Value, b: &Value) -> bool {
         (Value::String(x), Value::String(y)) => x.to_lowercase() == y.to_lowercase(),
         (Value::Number(x), Value::Number(y)) => x.as_f64() == y.as_f64(),
         (Value::Null, Value::String(s)) | (Value::String(s), Value::Null) => s.is_empty(),
+        (Value::Array(x), Value::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(a, b)| same(a, b)),
         _ => a == b,
     }
 }
@@ -104,32 +110,115 @@ fn measure_of(v: &Visual) -> Option<FieldRef> {
         .iter()
         .filter(|b| !b.role.eq_ignore_ascii_case("Tooltips"))
         .map(|b| &b.field)
-        .find(|f| matches!(f, FieldRef::Measure { .. } | FieldRef::Aggregation { .. }))
+        .find(|f| is_value(f))
         .cloned()
 }
 
-/// The default candidates: every visible column of the model but the point's, the measure's own
-/// column and the decimal columns (amounts rather than categories).
-fn default_candidates(model: &SemanticModel, point: &[FieldRef], measure: &FieldRef) -> Vec<FieldRef> {
+fn is_value(f: &FieldRef) -> bool {
+    matches!(f, FieldRef::Measure { .. } | FieldRef::Aggregation { .. })
+}
+
+/// The measure analyzed: `measure` (a measure or an aggregated column of the model), else the
+/// visual's first value.
+fn chosen_measure(model: &SemanticModel, v: &Visual, p: &Value) -> Result<FieldRef, String> {
+    match p.get("measure").filter(|x| !x.is_null()) {
+        Some(m) => {
+            let text = m.as_str().ok_or(
+                "`measure` must be a measure like [Total] or an aggregation like Sum(Sales[Amount])",
+            )?;
+            let r = crate::refs::resolve_field(Some(model), text)?;
+            if !is_value(&r.field) {
+                return Err(format!(
+                    "`{text}` is a column: `measure` takes a measure or an aggregated column"
+                ));
+            }
+            Ok(r.field)
+        }
+        None => measure_of(v).ok_or_else(|| {
+            format!(
+                "visual `{}` shows no measure or aggregated value: there is nothing to analyze",
+                v.name
+            )
+        }),
+    }
+}
+
+/// The data type of the column `f` (`None`: not a column of the model).
+fn column_type(model: &SemanticModel, f: &FieldRef) -> Option<DataType> {
+    let FieldRef::Column { table, column } = f else {
+        return None;
+    };
+    model
+        .tables
+        .iter()
+        .find(|t| t.name.eq_ignore_ascii_case(table))?
+        .columns
+        .iter()
+        .find(|c| c.name.eq_ignore_ascii_case(column))
+        .map(|c| c.data_type)
+}
+
+/// The columns `measure` reads: an aggregation's column, or the columns a measure's DAX names
+/// (`T[C]` or `'T'[C]`, spaces ignored). They explain the measure by definition, so they are no
+/// candidates.
+fn measure_columns(model: &SemanticModel, measure: &FieldRef) -> Vec<FieldRef> {
+    let compact = |s: &str| -> String {
+        s.chars()
+            .filter(|c| !c.is_whitespace())
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    match measure {
+        FieldRef::Aggregation { table, column: c, .. } => vec![column(table, c)],
+        FieldRef::Measure { table, measure } => {
+            let Some(expr) = model
+                .tables
+                .iter()
+                .filter(|t| t.name.eq_ignore_ascii_case(table))
+                .flat_map(|t| t.measures.iter())
+                .find(|m| m.name.eq_ignore_ascii_case(measure))
+                .map(|m| compact(&m.expression))
+            else {
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            for t in &model.tables {
+                let tn = compact(&t.name);
+                for c in &t.columns {
+                    let cn = compact(&c.name);
+                    if expr.contains(&format!("{tn}[{cn}]")) || expr.contains(&format!("'{tn}'[{cn}]")) {
+                        out.push(column(&t.name, &c.name));
+                    }
+                }
+            }
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The default candidates: every visible column of the model but the point's and the columns the
+/// measure reads; decimal columns (amounts rather than categories) only when `decimals` (they
+/// are then grouped into bins).
+fn default_candidates(
+    model: &SemanticModel,
+    point: &[FieldRef],
+    measure: &FieldRef,
+    decimals: bool,
+) -> Vec<FieldRef> {
+    let read = measure_columns(model, measure);
     let mut out = Vec::new();
     for t in &model.tables {
         for c in &t.columns {
             if c.is_hidden
                 || c.is_row_number()
-                || matches!(
-                    c.data_type,
-                    DataType::Binary | DataType::Double | DataType::Decimal
-                )
+                || c.data_type == DataType::Binary
+                || (!decimals && matches!(c.data_type, DataType::Double | DataType::Decimal))
             {
                 continue;
             }
-            let in_point = point.iter().any(|p| {
-                matches!(p, FieldRef::Column { table, column }
-                    if table.eq_ignore_ascii_case(&t.name) && column.eq_ignore_ascii_case(&c.name))
-            });
-            let measured = matches!(measure, FieldRef::Aggregation { table, column, .. }
-                if table.eq_ignore_ascii_case(&t.name) && column.eq_ignore_ascii_case(&c.name));
-            if !in_point && !measured {
+            let is = |f: &FieldRef| same_field_column(f, &t.name, &c.name);
+            if !point.iter().any(is) && !read.iter().any(is) {
                 out.push(column(&t.name, &c.name));
             }
         }
@@ -137,30 +226,71 @@ fn default_candidates(model: &SemanticModel, point: &[FieldRef], measure: &Field
     out
 }
 
-/// The candidates named by `fields`: columns of the model.
-fn named_candidates(model: &SemanticModel, v: &Value) -> Result<Vec<FieldRef>, String> {
+/// The candidates named by `fields`: columns of the model, and with `measures` measures and
+/// aggregated columns too (not `measure` itself).
+fn named_candidates(
+    model: &SemanticModel,
+    v: &Value,
+    measures: Option<&FieldRef>,
+) -> Result<Vec<Cand>, String> {
     let list = v
         .as_array()
         .ok_or("`fields` must be a list of columns like Product[Color]")?;
     if list.is_empty() || list.len() > MAX_CANDIDATES {
-        return Err(format!("`fields` names 1 to {MAX_CANDIDATES} columns"));
+        return Err(format!("`fields` names 1 to {MAX_CANDIDATES} fields"));
     }
     let mut out = Vec::new();
     for x in list {
         let text = x
             .as_str()
-            .ok_or("each entry of `fields` must be a column like Product[Color]")?;
+            .ok_or("each entry of `fields` must be a field like Product[Color]")?;
         let r = crate::refs::resolve_field(Some(model), text)?;
-        if !matches!(r.field, FieldRef::Column { .. }) {
-            return Err(format!(
-                "`{text}` is not a column: only columns can explain a point"
-            ));
-        }
-        if !out.contains(&r.field) {
-            out.push(r.field);
+        let c = match (&r.field, measures) {
+            (FieldRef::Column { .. }, _) => Cand::Column(r.field),
+            (f, Some(m)) if is_value(f) => {
+                if f == m {
+                    return Err(format!(
+                        "`{text}` is the measure analyzed: it cannot explain itself"
+                    ));
+                }
+                Cand::Measure(r.field)
+            }
+            _ => {
+                return Err(format!(
+                    "`{text}` is not a column: only columns can explain a point"
+                ));
+            }
+        };
+        if !out.contains(&c) {
+            out.push(c);
         }
     }
     Ok(out)
+}
+
+/// A candidate: a column (grouped into bins when it is numeric with many values), another
+/// measure, or a pair of columns.
+#[derive(Debug, Clone, PartialEq)]
+enum Cand {
+    Column(FieldRef),
+    Measure(FieldRef),
+    Pair(FieldRef, FieldRef),
+}
+
+impl Cand {
+    fn name(&self) -> String {
+        match self {
+            Cand::Column(f) | Cand::Measure(f) => crate::refs::field_text(f),
+            Cand::Pair(a, b) => format!("{}, {}", crate::refs::field_text(a), crate::refs::field_text(b)),
+        }
+    }
+
+    fn fields(&self) -> Vec<String> {
+        match self {
+            Cand::Column(f) | Cand::Measure(f) => vec![crate::refs::field_text(f)],
+            Cand::Pair(a, b) => vec![crate::refs::field_text(a), crate::refs::field_text(b)],
+        }
+    }
 }
 
 /// Where the queries run.
@@ -175,15 +305,18 @@ struct Scope<'a> {
 impl Scope<'_> {
     /// Rows of `groups` then the measure; `Err` says why there are none.
     fn rows(&self, groups: &[FieldRef]) -> Result<Vec<Vec<Value>>, String> {
-        let d = crate::preview::grouped_rows(
-            self.s,
-            self.report,
-            self.page,
-            self.v,
-            groups,
-            std::slice::from_ref(self.measure),
-            MAX_ROWS,
-        );
+        self.rows_of(self.v, groups, std::slice::from_ref(self.measure))
+    }
+
+    /// Rows of `groups` then `values`, under the filters of `v` (the visual, or a copy of it with
+    /// one more filter).
+    fn rows_of(
+        &self,
+        v: &Visual,
+        groups: &[FieldRef],
+        values: &[FieldRef],
+    ) -> Result<Vec<Vec<Value>>, String> {
+        let d = crate::preview::grouped_rows(self.s, self.report, self.page, v, groups, values, MAX_ROWS);
         match d.get("status").and_then(Value::as_str) {
             Some("ok") => {}
             Some("no_rows") => return Ok(Vec::new()),
@@ -216,17 +349,328 @@ fn top_of(p: &Value) -> Result<u64, String> {
     }
 }
 
+/// `bins`: how many ranges a numeric column is grouped into (0: none).
+fn bins_of(p: &Value) -> Result<u64, String> {
+    match p.get("bins") {
+        None | Some(Value::Null) => Ok(DEFAULT_BINS),
+        Some(v) => v
+            .as_u64()
+            .filter(|n| *n == 0 || (2..=MAX_BINS).contains(n))
+            .ok_or_else(|| format!("`bins` must be 0 (no bins) or a whole number from 2 to {MAX_BINS}")),
+    }
+}
+
 /// One scored candidate.
 struct Scored {
     field: String,
     score: f64,
     row: Value,
+    /// A column scored as categories (it may form pairs).
+    pairable: Option<FieldRef>,
+}
+
+/// A number as a bin's edge is shown: at most 4 decimals, no trailing zeros.
+fn edge_text(x: f64) -> String {
+    let t = format!("{:.4}", round(x));
+    let t = t.trim_end_matches('0').trim_end_matches('.');
+    if t == "-0" { "0".into() } else { t.to_string() }
+}
+
+/// What one analysis compares (see the module docs).
+struct Ctx<'a> {
+    scope: Scope<'a>,
+    model: &'a SemanticModel,
+    point: &'a [crate::interact::Pv],
+    point_cols: Vec<FieldRef>,
+    axis: usize,
+    x0: Value,
+    kind: Kind,
+    /// The previous point and the measure there (`change`).
+    previous: Option<(Value, f64)>,
+    current: f64,
+    /// The other points' axis values (`distribution`).
+    others: Vec<Value>,
+    bins: u64,
+}
+
+impl Ctx<'_> {
+    /// Whether a row has the point's other columns (a legend value).
+    fn fixed(&self, row: &[Value]) -> bool {
+        self.point
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != self.axis)
+            .all(|(i, x)| row.get(i).is_some_and(|c| same(c, &x.value)))
+    }
+
+    /// The rows of the point's columns, `f` grouped into bins, then the measure: `f` is cut into
+    /// `bins` equal ranges between its smallest and largest value under the visual's filters,
+    /// and the measure of each range is evaluated with that range as one more filter of the
+    /// visual. Blanks are in no range. `int`: whole-number edges.
+    fn binned_rows(&self, f: &FieldRef, int: bool) -> Result<(Vec<Vec<Value>>, Value), String> {
+        let text = crate::refs::field_text(f);
+        let filtered = crate::visual_props::filter_fields(self.scope.v.filter_config.as_ref());
+        if filtered.iter().any(|x| x == f) {
+            return Err("the visual filters this column: it is not grouped into bins".into());
+        }
+        let agg = |func: &str| {
+            crate::refs::resolve_field(Some(self.model), &format!("{func}({text})")).map(|r| r.field)
+        };
+        let ends = self
+            .scope
+            .rows_of(self.scope.v, &[], &[agg("Min")?, agg("Max")?])?;
+        let row = ends.first().ok_or("no value to group into bins")?;
+        let (Some(lo), Some(hi)) = (
+            row.first().and_then(Value::as_f64).filter(|x| x.is_finite()),
+            row.get(1).and_then(Value::as_f64).filter(|x| x.is_finite()),
+        ) else {
+            return Err("no value to group into bins".into());
+        };
+        if hi <= lo {
+            return Err("fewer than two values under the points".into());
+        }
+        let n = self.point_cols.len();
+        let edge = |i: u64| {
+            let x = lo + (hi - lo) * i as f64 / self.bins as f64;
+            if int { x.ceil() } else { x }
+        };
+        let typed = |x: f64| if int { json!(x as i64) } else { json!(x) };
+        let mut out = Vec::new();
+        let mut used = 0u64;
+        for b in 0..self.bins {
+            let last = b + 1 == self.bins;
+            let (a, z) = (edge(b), if last { hi } else { edge(b + 1) });
+            if !last && a >= z {
+                continue;
+            }
+            let conditions = if last {
+                json!([{"op": ">=", "value": typed(a)}, {"op": "<=", "value": typed(z)}])
+            } else {
+                json!([{"op": ">=", "value": typed(a)}, {"op": "<", "value": typed(z)}])
+            };
+            let mut v = self.scope.v.clone();
+            crate::visual_props::add_filter(
+                &mut v,
+                json!({"field": text, "conditions": conditions, "logic": "and"}),
+                Some(self.model),
+            )?;
+            let label = json!(format!("{} – {}", edge_text(a), edge_text(z)));
+            for mut r in self
+                .scope
+                .rows_of(&v, &self.point_cols, std::slice::from_ref(self.scope.measure))?
+            {
+                if r.len() > n {
+                    r.insert(n, label.clone());
+                    out.push(r);
+                }
+            }
+            used += 1;
+        }
+        Ok((out, json!({"bins": used, "low": lo, "high": hi})))
+    }
+
+    /// Scores one candidate.
+    fn score(&self, cand: &Cand) -> Result<Scored, String> {
+        let name = cand.name();
+        let n = self.point_cols.len();
+        let mut binned = None;
+        let rows: Vec<Vec<Value>> = match cand {
+            Cand::Measure(m) => return self.score_measure(&name, m),
+            Cand::Column(f) => {
+                let ty = column_type(self.model, f);
+                let int = ty == Some(DataType::Int64);
+                let decimal = matches!(ty, Some(DataType::Double | DataType::Decimal));
+                if decimal && self.bins > 0 {
+                    let (r, meta) = self.binned_rows(f, false)?;
+                    binned = Some(meta);
+                    r
+                } else {
+                    let mut groups = self.point_cols.clone();
+                    groups.push(f.clone());
+                    match self.scope.rows(&groups) {
+                        Ok(r) => {
+                            let many = {
+                                let mut ms: Vec<&Value> = Vec::new();
+                                for row in r.iter().filter(|r| self.fixed(r)) {
+                                    let m = row.get(n).unwrap_or(&Value::Null);
+                                    if !ms.iter().any(|x| same(x, m)) {
+                                        ms.push(m);
+                                    }
+                                    if ms.len() > MAX_MEMBERS {
+                                        break;
+                                    }
+                                }
+                                ms.len() > MAX_MEMBERS
+                            };
+                            if many && int && self.bins > 0 {
+                                let (r, meta) = self.binned_rows(f, true)?;
+                                binned = Some(meta);
+                                r
+                            } else {
+                                r
+                            }
+                        }
+                        Err(e) if int && self.bins > 0 && e.starts_with("more than") => {
+                            let (r, meta) = self.binned_rows(f, true)?;
+                            binned = Some(meta);
+                            r
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            Cand::Pair(a, b) => {
+                let mut groups = self.point_cols.clone();
+                groups.push(a.clone());
+                groups.push(b.clone());
+                self.scope
+                    .rows(&groups)?
+                    .into_iter()
+                    .map(|mut r| {
+                        if r.len() > n + 1 {
+                            let pair: Vec<Value> = r.drain(n..n + 2).collect();
+                            r.insert(n, Value::Array(pair));
+                        }
+                        r
+                    })
+                    .collect()
+            }
+        };
+        let rows: Vec<&Vec<Value>> = rows.iter().filter(|r| self.fixed(r)).collect();
+        let member = |r: &Vec<Value>| r.get(n).cloned().unwrap_or(Value::Null);
+        let mut members: Vec<Value> = Vec::new();
+        for r in &rows {
+            let m = member(r);
+            if !members.iter().any(|x| same(x, &m)) {
+                members.push(m);
+            }
+        }
+        if members.len() > MAX_MEMBERS {
+            return Err(format!("more than {MAX_MEMBERS} values"));
+        }
+        if members.len() < 2 {
+            return Err("fewer than two values under the points".into());
+        }
+        // the measure of each member at axis value x (summed: a bin's rows are one member)
+        let axis = self.axis;
+        let cell = |x: &Value, m: &Value| -> f64 {
+            rows.iter()
+                .filter(|r| r.get(axis).is_some_and(|c| same(c, x)) && same(&member(r), m))
+                .map(|r| num(r.get(n + 1)))
+                .sum()
+        };
+        let mut sc = match (&self.kind, &self.previous) {
+            (Kind::Change, Some((prev, before))) => score_change(
+                &name,
+                &members,
+                |m| (cell(&self.x0, m), cell(prev, m)),
+                (self.current, *before),
+            )?,
+            _ => score_distribution(&name, &members, &self.x0, &self.others, &cell)?,
+        };
+        let kind = match (cand, &binned) {
+            (Cand::Pair(..), _) => "pair",
+            (_, Some(_)) => "binned",
+            _ => "column",
+        };
+        if let Some(o) = sc.row.as_object_mut() {
+            o.insert("kind".into(), json!(kind));
+            o.insert("fields".into(), json!(cand.fields()));
+            if let Some(b) = binned {
+                o.insert("bins".into(), b);
+            }
+        }
+        if kind == "column"
+            && let Cand::Column(f) = cand
+        {
+            sc.pairable = Some(f.clone());
+        }
+        Ok(sc)
+    }
+
+    /// Scores another measure: for a change, how far it moved between the two points (its change
+    /// over the sum of its two values' sizes, 0 to 1); for a distribution, how far its ratio to
+    /// the analyzed measure at the point is from that ratio's mean over the other points (their
+    /// difference over the sum of their sizes, 0 to 1).
+    fn score_measure(&self, name: &str, m: &FieldRef) -> Result<Scored, String> {
+        let rows = self.scope.rows_of(
+            self.scope.v,
+            &self.point_cols,
+            &[self.scope.measure.clone(), m.clone()],
+        )?;
+        let n = self.point_cols.len();
+        let at = |x: &Value| -> Option<(f64, f64)> {
+            rows.iter()
+                .filter(|r| self.fixed(r))
+                .find(|r| r.get(self.axis).is_some_and(|c| same(c, x)))
+                .map(|r| (num(r.get(n)), num(r.get(n + 1))))
+        };
+        let rel = |a: f64, b: f64| {
+            let size = a.abs() + b.abs();
+            if size == 0.0 {
+                0.0
+            } else {
+                ((a - b).abs() / size).clamp(0.0, 1.0)
+            }
+        };
+        let (score, row) = match &self.previous {
+            Some((prev, before)) => {
+                let (_, c) = at(&self.x0).ok_or("the visual shows no value at this point")?;
+                let (_, b) = at(prev).unwrap_or((0.0, 0.0));
+                if c == b {
+                    return Err("the measure did not change between the two points".into());
+                }
+                let total = self.current - before;
+                (
+                    rel(c, b),
+                    json!({
+                        "measure_current": c,
+                        "measure_previous": b,
+                        "measure_change": c - b,
+                        "same_direction": (c - b).signum() == total.signum(),
+                    }),
+                )
+            }
+            None => {
+                let ratio = |x: &Value| -> Option<f64> {
+                    at(x).and_then(|(base, v)| (base != 0.0).then(|| v / base))
+                };
+                let here = ratio(&self.x0).ok_or("the measure analyzed is zero at this point")?;
+                let rs: Vec<f64> = self.others.iter().filter_map(ratio).collect();
+                if rs.is_empty() {
+                    return Err("the other points have no value to compare with".into());
+                }
+                let mean = rs.iter().sum::<f64>() / rs.len() as f64;
+                (
+                    rel(here, mean),
+                    json!({"ratio_at_point": round(here), "ratio_elsewhere": round(mean)}),
+                )
+            }
+        };
+        let mut out = json!({"field": name, "score": round(score), "kind": "measure", "fields": [name]});
+        if let (Some(o), Value::Object(extra)) = (out.as_object_mut(), row) {
+            o.extend(extra);
+        }
+        Ok(Scored {
+            field: name.to_string(),
+            score,
+            row: out,
+            pairable: None,
+        })
+    }
 }
 
 /// `visual.analyze`; see the module docs.
 pub(crate) fn visual_analyze(s: &Session, p: &Value) -> Result<Value, String> {
-    allow(p, &["page", "visual", "point", "kind", "fields", "top"])?;
+    allow(
+        p,
+        &[
+            "page", "visual", "point", "kind", "fields", "top", "measure", "pairs", "bins",
+        ],
+    )?;
     let top = top_of(p)?;
+    let bins = bins_of(p)?;
+    let pairs = crate::params::opt_bool(p, "pairs")?.unwrap_or(false);
     let asked = match p.get("kind").and_then(|k| (!k.is_null()).then_some(k)) {
         None => None,
         Some(k) => match k.as_str() {
@@ -249,12 +693,7 @@ pub(crate) fn visual_analyze(s: &Session, p: &Value) -> Result<Value, String> {
             );
         }
     };
-    let measure = measure_of(v).ok_or_else(|| {
-        format!(
-            "visual `{}` shows no measure or aggregated value: there is nothing to analyze",
-            v.name
-        )
-    })?;
+    let measure = chosen_measure(model, v, p)?;
     // the axis: the point's first sequential column for a change, else its first column
     let seq = point.iter().position(|x| sequential(x.ty));
     let kind = match asked {
@@ -270,9 +709,22 @@ pub(crate) fn visual_analyze(s: &Session, p: &Value) -> Result<Value, String> {
         Kind::Distribution => 0,
     };
     let point_cols: Vec<FieldRef> = point.iter().map(|x| column(&x.table, &x.column)).collect();
-    let candidates = match p.get("fields").filter(|x| !x.is_null()) {
-        Some(f) => named_candidates(model, f)?,
-        None => default_candidates(model, &point_cols, &measure),
+    let candidates: Vec<Cand> = match p.get("fields").filter(|x| !x.is_null()) {
+        Some(f) => named_candidates(model, f, Some(&measure))?,
+        None => {
+            let mut c: Vec<Cand> = default_candidates(model, &point_cols, &measure, bins > 0)
+                .into_iter()
+                .map(Cand::Column)
+                .collect();
+            // the visual's other values (tooltips too)
+            for b in &v.fields {
+                let m = Cand::Measure(b.field.clone());
+                if is_value(&b.field) && b.field != measure && !c.contains(&m) {
+                    c.push(m);
+                }
+            }
+            c
+        }
     };
     let scope = Scope {
         s,
@@ -281,39 +733,44 @@ pub(crate) fn visual_analyze(s: &Session, p: &Value) -> Result<Value, String> {
         v,
         measure: &measure,
     };
-    // the point's other columns (a legend) stay as they are
-    let fixed = |row: &[Value]| {
-        point
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| *i != axis)
-            .all(|(i, x)| row.get(i).is_some_and(|c| same(c, &x.value)))
-    };
     let Some(x0) = point.get(axis).map(|x| x.value.clone()) else {
         return Err("the point has no value".into());
     };
-    let axis_rows: Vec<Vec<Value>> = scope
-        .rows(&point_cols)?
+    let mut ctx = Ctx {
+        scope,
+        model,
+        point: &point,
+        point_cols,
+        axis,
+        x0,
+        kind,
+        previous: None,
+        current: 0.0,
+        others: Vec::new(),
+        bins,
+    };
+    let axis_rows: Vec<Vec<Value>> = ctx
+        .scope
+        .rows(&ctx.point_cols)?
         .into_iter()
-        .filter(|r| fixed(r))
+        .filter(|r| ctx.fixed(r))
         .collect();
-    let n = point_cols.len();
+    let n = ctx.point_cols.len();
     let total_at = |x: &Value| -> Option<f64> {
         axis_rows
             .iter()
             .find(|r| r.get(axis).is_some_and(|c| same(c, x)))
             .map(|r| num(r.get(n)))
     };
-    let current = total_at(&x0).ok_or("the visual shows no value at this point")?;
+    let current = total_at(&ctx.x0).ok_or("the visual shows no value at this point")?;
     let mut others: Vec<Value> = axis_rows
         .iter()
         .filter_map(|r| r.get(axis).cloned())
-        .filter(|x| !same(x, &x0))
+        .filter(|x| !same(x, &ctx.x0))
         .collect();
-    let mut previous = None;
     match kind {
         Kind::Change => {
-            others.retain(|x| !x.is_null() && order(x, &x0) == Ordering::Less);
+            others.retain(|x| !x.is_null() && order(x, &ctx.x0) == Ordering::Less);
             others.sort_by(order);
             let prev = others
                 .pop()
@@ -324,7 +781,7 @@ pub(crate) fn visual_analyze(s: &Session, p: &Value) -> Result<Value, String> {
                     "the point has the same value as the previous one: there is no change to explain".into(),
                 );
             }
-            previous = Some((prev, before));
+            ctx.previous = Some((prev, before));
         }
         Kind::Distribution => {
             if others.is_empty() {
@@ -332,66 +789,49 @@ pub(crate) fn visual_analyze(s: &Session, p: &Value) -> Result<Value, String> {
             }
         }
     }
+    ctx.current = current;
+    ctx.others = others;
     let start = Instant::now();
     let mut scored: Vec<Scored> = Vec::new();
     let mut skipped: Vec<Value> = Vec::new();
     let mut considered = 0usize;
-    for (i, f) in candidates.iter().enumerate() {
-        let name = crate::refs::field_text(f);
-        if i >= MAX_CANDIDATES {
-            skipped.push(json!({"field": name, "reason": format!("past the first {MAX_CANDIDATES} fields")}));
-            continue;
-        }
-        if start.elapsed() > BUDGET {
-            skipped.push(json!({"field": name, "reason": "not reached within the time budget"}));
-            continue;
-        }
-        considered += 1;
-        let mut groups = point_cols.clone();
-        groups.push(f.clone());
-        let rows = match scope.rows(&groups) {
-            Ok(r) => r,
-            Err(e) => {
-                skipped.push(json!({"field": name, "reason": e}));
+    let run = |list: &[Cand], scored: &mut Vec<Scored>, skipped: &mut Vec<Value>, considered: &mut usize| {
+        for (i, c) in list.iter().enumerate() {
+            let name = c.name();
+            if i >= MAX_CANDIDATES {
+                skipped.push(
+                    json!({"field": name, "reason": format!("past the first {MAX_CANDIDATES} fields")}),
+                );
                 continue;
             }
-        };
-        let rows: Vec<&Vec<Value>> = rows.iter().filter(|r| fixed(r)).collect();
-        let member = |r: &Vec<Value>| r.get(n).cloned().unwrap_or(Value::Null);
-        let mut members: Vec<Value> = Vec::new();
-        for r in &rows {
-            let m = member(r);
-            if !members.iter().any(|x| same(x, &m)) {
-                members.push(m);
+            if start.elapsed() > BUDGET {
+                skipped.push(json!({"field": name, "reason": "not reached within the time budget"}));
+                continue;
+            }
+            *considered += 1;
+            match ctx.score(c) {
+                Ok(sc) => scored.push(sc),
+                Err(reason) => skipped.push(json!({"field": name, "reason": reason})),
             }
         }
-        if members.len() > MAX_MEMBERS {
-            skipped.push(json!({"field": name, "reason": format!("more than {MAX_MEMBERS} values")}));
-            continue;
+    };
+    run(&candidates, &mut scored, &mut skipped, &mut considered);
+    if pairs {
+        // the pairs of the best columns scored as categories
+        let mut best: Vec<&Scored> = scored.iter().filter(|x| x.pairable.is_some()).collect();
+        best.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.field.cmp(&b.field)));
+        let cols: Vec<FieldRef> = best
+            .iter()
+            .take(PAIR_FIELDS)
+            .filter_map(|x| x.pairable.clone())
+            .collect();
+        let mut list = Vec::new();
+        for (i, a) in cols.iter().enumerate() {
+            for b in cols.iter().skip(i + 1) {
+                list.push(Cand::Pair(a.clone(), b.clone()));
+            }
         }
-        if members.len() < 2 {
-            skipped.push(json!({"field": name, "reason": "fewer than two values under the points"}));
-            continue;
-        }
-        // the measure of each member at axis value x
-        let cell = |x: &Value, m: &Value| -> f64 {
-            rows.iter()
-                .find(|r| r.get(axis).is_some_and(|c| same(c, x)) && same(&member(r), m))
-                .map_or(0.0, |r| num(r.get(n + 1)))
-        };
-        let result = match (&kind, &previous) {
-            (Kind::Change, Some((prev, before))) => score_change(
-                &name,
-                &members,
-                |m| (cell(&x0, m), cell(prev, m)),
-                (current, *before),
-            ),
-            _ => score_distribution(&name, &members, &x0, &others, &cell),
-        };
-        match result {
-            Ok(sc) => scored.push(sc),
-            Err(reason) => skipped.push(json!({"field": name, "reason": reason})),
-        }
+        run(&list, &mut scored, &mut skipped, &mut considered);
     }
     scored.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.field.cmp(&b.field)));
     let found = scored.len();
@@ -405,19 +845,22 @@ pub(crate) fn visual_analyze(s: &Session, p: &Value) -> Result<Value, String> {
         "visual": v.name,
         "kind": kind.name(),
         "measure": crate::refs::field_text(&measure),
+        "axis": ctx.point_cols.get(axis).map(crate::refs::field_text),
         "point": point.iter().map(|x| json!({"table": x.table, "column": x.column, "value": x.value})).collect::<Vec<_>>(),
         "candidates": list,
         "found": found,
         "considered": considered,
         "skipped": skipped,
+        "bins": bins,
+        "pairs": pairs,
         "estimate": "BIcraft's own ranking of the model's fields (docs/analyze-point.md), not Power BI's result",
     });
-    if let (Some((prev, before)), Some(o)) = (previous, out.as_object_mut()) {
+    if let (Some((prev, before)), Some(o)) = (ctx.previous.clone(), out.as_object_mut()) {
         let delta = current - before;
         o.insert(
             "change".into(),
             json!({
-                "axis": point_cols.get(axis).map(crate::refs::field_text),
+                "axis": ctx.point_cols.get(axis).map(crate::refs::field_text),
                 "current": current,
                 "previous_point": prev,
                 "previous": before,
@@ -427,9 +870,220 @@ pub(crate) fn visual_analyze(s: &Session, p: &Value) -> Result<Value, String> {
         );
     } else if let Some(o) = out.as_object_mut() {
         o.insert("value".into(), json!(current));
-        o.insert("other_points".into(), json!(others.len()));
+        o.insert("other_points".into(), json!(ctx.others.len()));
     }
     Ok(out)
+}
+
+/// The size of the visual `visual.add_analysis` adds when none is given.
+const ADDED_SIZE: (f64, f64) = (480.0, 300.0);
+
+/// A number parameter of `p`, when given.
+fn opt_num(p: &Value, key: &str) -> Result<Option<f64>, String> {
+    match p.get(key).filter(|x| !x.is_null()) {
+        None => Ok(None),
+        Some(v) => v
+            .as_f64()
+            .filter(|x| x.is_finite() && *x >= 0.0)
+            .map(Some)
+            .ok_or_else(|| format!("`{key}` must be a number of pixels, 0 or more")),
+    }
+}
+
+/// `visual.add_analysis`: runs [`visual_analyze`] and adds the explanation ranked `rank` to the
+/// page as a new visual, in one edit (docs/analyze-point.md "Add the explanation as a visual").
+/// BIcraft's own choice of chart: a change shows the field's members at the previous point and
+/// at the point (clustered columns, the axis as the legend, filtered to the two points); a
+/// distribution shows the field's share under every point (100% stacked columns, the field as
+/// the legend); another measure is shown beside the analyzed one by the axis. A pair is its first
+/// field filtered to its second field's member; the point's other columns (a legend) filter the
+/// visual to their values. A field grouped into bins has no field a visual can show: refused.
+pub(crate) fn visual_add_analysis(s: &mut Session, p: &Value) -> Result<Value, String> {
+    allow(
+        p,
+        &[
+            "page", "visual", "point", "kind", "fields", "measure", "pairs", "bins", "rank", "x", "y",
+            "width", "height",
+        ],
+    )?;
+    // `None`: the best explanation a visual can show (not one grouped into bins)
+    let asked = match p.get("rank").filter(|x| !x.is_null()) {
+        None => None,
+        Some(v) => Some(
+            v.as_u64()
+                .filter(|n| (1..=MAX_TOP).contains(n))
+                .ok_or_else(|| format!("`rank` must be a whole number from 1 to {MAX_TOP}"))?,
+        ),
+    };
+    let (x, y) = (opt_num(p, "x")?, opt_num(p, "y")?);
+    let size = (
+        opt_num(p, "width")?.unwrap_or(ADDED_SIZE.0),
+        opt_num(p, "height")?.unwrap_or(ADDED_SIZE.1),
+    );
+    if size.0 < 1.0 || size.1 < 1.0 {
+        return Err("`width` and `height` must be at least 1 pixel".into());
+    }
+    let mut q = p.clone();
+    if let Some(o) = q.as_object_mut() {
+        for k in ["rank", "x", "y", "width", "height"] {
+            o.remove(k);
+        }
+        o.insert("top".into(), json!(asked.unwrap_or(MAX_TOP)));
+    }
+    let a = visual_analyze(s, &q)?;
+    let list = a
+        .get("candidates")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let found = a.get("found").and_then(Value::as_u64).unwrap_or(0);
+    let (rank, c) = match asked {
+        Some(r) => {
+            let idx = usize::try_from(r - 1).map_err(|_| "`rank` is too large".to_string())?;
+            let c = list
+                .get(idx)
+                .cloned()
+                .ok_or_else(|| format!("the analysis found {found} explanation(s): there is no rank {r}"))?;
+            (r, c)
+        }
+        None => list
+            .iter()
+            .enumerate()
+            .find(|(_, c)| c.get("kind").and_then(Value::as_str) != Some("binned"))
+            .map(|(i, c)| (i as u64 + 1, c.clone()))
+            .ok_or_else(|| {
+                format!(
+                    "the analysis found {found} explanation(s), none a visual can show (a field grouped \
+                     into bins has no field that shows its ranges)"
+                )
+            })?,
+    };
+    let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+    let ckind = text(&c, "kind");
+    let field = text(&c, "field");
+    if ckind == "binned" {
+        return Err(format!(
+            "the explanation ranked {rank} groups {field} into bins, which no field of a visual can \
+             show: add the visual of another rank, or pass bins: 0"
+        ));
+    }
+    let fields: Vec<String> = c
+        .get("fields")
+        .and_then(Value::as_array)
+        .map(|l| l.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default();
+    let first = fields
+        .first()
+        .cloned()
+        .ok_or("internal: an explanation without its field")?;
+    let measure = text(&a, "measure");
+    let axis = text(&a, "axis");
+    let page = text(&a, "page");
+    // the point's columns: the axis value, and the others as filters
+    let mut at = Value::Null;
+    let mut filters: Vec<Value> = Vec::new();
+    for pt in a.get("point").and_then(Value::as_array).into_iter().flatten() {
+        let f = crate::refs::field_text(&column(&text(pt, "table"), &text(pt, "column")));
+        let value = pt.get("value").cloned().unwrap_or(Value::Null);
+        if f == axis {
+            at = value;
+        } else {
+            filters.push(json!({"field": f, "in": [value]}));
+        }
+    }
+    let previous = a.pointer("/change/previous_point").cloned();
+    if let Some(prev) = &previous {
+        filters.push(json!({"field": axis, "in": [prev, at]}));
+    }
+    // a pair: its first field, filtered to its second field's member
+    if ckind == "pair"
+        && let (Some(second), Some(m)) = (fields.get(1), c.get("member").and_then(|m| m.get(1)))
+    {
+        filters.push(json!({"field": second, "in": [m]}));
+    }
+    let role = |r: &str, f: &str| json!({"role": r, "field": f});
+    let (visual_type, bound) = match (previous.is_some(), ckind == "measure") {
+        (_, true) => (
+            "clusteredColumnChart",
+            vec![role("Category", &axis), role("Y", &measure), role("Y", &first)],
+        ),
+        (true, false) => (
+            "clusteredColumnChart",
+            vec![
+                role("Category", &first),
+                role("Series", &axis),
+                role("Y", &measure),
+            ],
+        ),
+        (false, false) => (
+            "hundredPercentStackedColumnChart",
+            vec![
+                role("Category", &axis),
+                role("Series", &first),
+                role("Y", &measure),
+            ],
+        ),
+    };
+    let shown = |v: &Value| match v {
+        Value::String(t) => t.clone(),
+        Value::Null => "(Blank)".to_string(),
+        other => other.to_string(),
+    };
+    let title = match &previous {
+        Some(prev) => format!("{measure} · {field} · {} → {}", shown(prev), shown(&at)),
+        None => format!("{measure} · {field} · {axis}"),
+    };
+    let out = crate::parameters::atomic(s, |s| {
+        let (px, py) = match (x, y) {
+            (Some(x), Some(y)) => (x, y),
+            _ => {
+                let r = crate::report::report_ref(s)?;
+                let pg = r
+                    .pages
+                    .iter()
+                    .find(|pg| pg.name == page)
+                    .ok_or("internal: the page is gone")?;
+                let (fx, fy) = crate::parameters::free_spot(pg, size);
+                (x.unwrap_or(fx), y.unwrap_or(fy))
+            }
+        };
+        let added = crate::report::visual_add(
+            s,
+            &json!({
+                "page": page, "visual_type": visual_type, "x": px, "y": py,
+                "width": size.0, "height": size.1, "fields": bound,
+            }),
+        )?;
+        let name = added
+            .get("visual")
+            .and_then(Value::as_str)
+            .ok_or("internal: the new visual has no name")?
+            .to_string();
+        for f in &filters {
+            let mut q = f.clone();
+            if let Some(o) = q.as_object_mut() {
+                o.insert("page".into(), json!(page));
+                o.insert("visual".into(), json!(name));
+            }
+            crate::visual_props::visual_filter(s, &q)?;
+        }
+        crate::visual_props::edit_visual(s, &json!({"page": page, "visual": name}), |_, _| {
+            Ok(json!({"title": {"text": title, "show": true}}))
+        })?;
+        Ok(json!({"visual": name, "position": added.get("position")}))
+    })?;
+    Ok(json!({
+        "page": page,
+        "visual": out.get("visual"),
+        "position": out.get("position"),
+        "visual_type": visual_type,
+        "title": title,
+        "filters": filters,
+        "analyzed": {"page": a.get("page"), "visual": a.get("visual"), "kind": a.get("kind"),
+                      "measure": measure, "point": a.get("point")},
+        "rank": rank,
+        "explanation": c,
+        "estimate": "BIcraft's own ranking and choice of chart (docs/analyze-point.md), not Power BI's result",
+    }))
 }
 
 /// Most anomalies listed in `anomalies`.
@@ -603,8 +1257,14 @@ pub(crate) fn visual_explain_anomaly(s: &Session, p: &Value) -> Result<Value, St
     }
     let axis_cols = vec![axis.clone()];
     let candidates = match p.get("fields").filter(|x| !x.is_null()) {
-        Some(f) => named_candidates(model, f)?,
-        None => default_candidates(model, &axis_cols, &measure),
+        Some(f) => named_candidates(model, f, None)?
+            .into_iter()
+            .filter_map(|c| match c {
+                Cand::Column(f) => Some(f),
+                _ => None,
+            })
+            .collect(),
+        None => default_candidates(model, &axis_cols, &measure, false),
     };
     let start = Instant::now();
     let mut scored: Vec<Scored> = Vec::new();
@@ -768,6 +1428,7 @@ fn score_change(
             "share_of_change": if total == 0.0 { Value::Null } else { json!(round((c - b) / total)) },
             "members": members.len(),
         }),
+        pairable: None,
     })
 }
 
@@ -825,6 +1486,7 @@ fn score_distribution(
             "share_elsewhere": round(mean.get(best).copied().unwrap_or(0.0)),
             "members": members.len(),
         }),
+        pairable: None,
     })
 }
 

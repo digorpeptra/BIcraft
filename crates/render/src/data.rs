@@ -723,7 +723,11 @@ fn data_col(c: &Value, fields: &[Value], ctx: &Ctx<'_>) -> Col {
             clip(sk(c, "format_string"), 200)
         },
         func: base.func,
-        spark: (sk(c, "kind") == "sparkline").then(|| SparkStyle::of(get(c, "sparkline"))),
+        spark: (sk(c, "kind") == "sparkline").then(|| SparkStyle {
+            x_name: clip(sk(c, "x_name"), 200),
+            y_name: clip(sk(c, "y_name"), 200),
+            ..SparkStyle::of(get(c, "sparkline"))
+        }),
     }
 }
 
@@ -747,6 +751,10 @@ pub struct SparkStyle {
     /// The X range of every cell of the column (the rows', totals' and subtotals'), when every
     /// point's X is a number or a date: a line places its points on it, as Desktop does.
     pub domain: Option<(f64, f64)>,
+    /// The names of its X axis and its values (`data.columns[].x_name`, `y_name`), the labels of
+    /// a point's tooltip.
+    pub x_name: String,
+    pub y_name: String,
 }
 
 impl SparkStyle {
@@ -768,6 +776,8 @@ impl SparkStyle {
             },
             marker_size: clampf(nk(v, "marker_size", 4.0) as f32, 1.0, 50.0),
             domain: None,
+            x_name: String::new(),
+            y_name: String::new(),
         }
     }
 }

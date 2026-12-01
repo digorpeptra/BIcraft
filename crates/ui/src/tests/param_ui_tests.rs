@@ -300,3 +300,35 @@ fn the_what_if_slider_drags_to_a_value_and_the_measure_follows() {
     assert_eq!(card_value(&h), json!([[0]]));
     assert_eq!(slider(&h).1, Some(0.0));
 }
+
+/// G64: the what-if slider's value box is a labelled input: a value typed between the ends on a
+/// step selects it (the measure follows); a value past the ends or between two steps is refused,
+/// with the reason in the status line, and the selection stays.
+#[test]
+fn the_what_if_value_box_takes_a_typed_value() {
+    let mut h = what_if_app();
+    let type_in = |h: &mut Harness<'_, App>, text: &str| {
+        h.get_by(|n| n.role() == Role::TextInput && n.label().as_deref() == Some("Rate, value"))
+            .focus();
+        h.step();
+        h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+        h.event(egui::Event::Text(text.into()));
+        h.step();
+        h.key_press(Key::Enter);
+        settle(h);
+    };
+    assert_eq!(card_value(&h), json!([[5]]));
+    type_in(&mut h, "8");
+    assert_eq!(card_value(&h), json!([[8]]));
+    // past the end: refused, the selection stays
+    type_in(&mut h, "12");
+    assert_eq!(card_value(&h), json!([[8]]));
+    assert!(h.state().status.contains("0 to 10"), "{}", h.state().status);
+    // between two steps: refused
+    type_in(&mut h, "2.5");
+    assert_eq!(card_value(&h), json!([[8]]));
+    assert!(h.state().status.contains("steps of 1"), "{}", h.state().status);
+    // a value on a step, with a decimal comma
+    type_in(&mut h, "3,0");
+    assert_eq!(card_value(&h), json!([[3]]));
+}

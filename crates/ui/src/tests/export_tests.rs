@@ -160,6 +160,24 @@ fn export_to_pdf_picks_pages_and_writes_the_file() {
     assert_eq!(last_params(&h, "report.export_pdf")["pdf_a"], true);
     let info = bicraft_render::pdf_read::inspect(&std::fs::read(&pdf).unwrap()).unwrap();
     assert_eq!(info.conformance.pdf_a.as_deref(), Some("2B"));
+    // high-contrast colours: off while the pages are shown as they are, then asked for (G73)
+    assert!(info.pages[0].fills[0].iter().all(|c| *c > 0.9));
+    assert!(
+        last_params(&h, "report.export_pdf")
+            .get("high_contrast")
+            .is_none()
+    );
+    h.get_by_label_contains("High-contrast colours:").click();
+    steps(&mut h, 2);
+    h.get_by_label("Choose where…").click();
+    steps(&mut h, 4);
+    assert_eq!(last_params(&h, "report.export_pdf")["high_contrast"], true);
+    let info = bicraft_render::pdf_read::inspect(&std::fs::read(&pdf).unwrap()).unwrap();
+    assert!(
+        info.pages[0].fills[0].iter().all(|c| *c < 0.05),
+        "{:?}",
+        info.pages[0].fills[0]
+    );
     // a range that is not one waits for numbers
     if let Some(b) = h.state_mut().backstage.as_mut() {
         b.pdf_range = "abc".into();

@@ -227,6 +227,9 @@ pub enum Need {
     /// Stored data: a PBIX DataModel, or a PBIP project's `.pbi/cache.abf` (or the session's
     /// explicit cache file).
     Data,
+    /// Storage statistics: stored data (as [`Need::Data`]), or a new model read from a `.vpax` file
+    /// and not saved yet, whose file holds them.
+    Stats,
     /// An edit to undo.
     Undo,
     /// An undone edit to redo.
@@ -244,6 +247,7 @@ impl Need {
             Need::Report => "report",
             Need::NoReport => "no_report",
             Need::Data => "data",
+            Need::Stats => "stats",
             Need::Undo => "undo",
             Need::Redo => "redo",
         }
@@ -260,6 +264,9 @@ impl Need {
             Need::Report => "needs a report",
             Need::NoReport => "the session already has a report",
             Need::Data => "needs stored data (a PBIX DataModel or a PBIP project's cache.abf)",
+            Need::Stats => {
+                "needs stored data (a PBIX DataModel or a PBIP project's cache.abf) or a .vpax file's statistics"
+            }
             Need::Undo => "nothing to undo",
             Need::Redo => "nothing to redo",
         }
@@ -292,6 +299,7 @@ impl Need {
                 Some(Source::Project { .. }) => crate::cache_abf::path(s).is_ok_and(|p| p.is_some()),
                 _ => false,
             },
+            Need::Stats => Need::Data.met(s) || (s.source.is_none() && s.vpax_statistics.is_some()),
             Need::Undo => s.history.can_undo(),
             Need::Redo => s.history.can_redo(),
         }

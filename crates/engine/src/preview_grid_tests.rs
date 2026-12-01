@@ -456,7 +456,12 @@ fn model_again(s: &Session) -> Session {
 /// `Sales` of 25,000 rows and a table of its 25,000 ids: more grouping combinations than the
 /// general evaluator takes for one visual.
 fn ids() -> (Session, String) {
-    let mut s = model(25_000);
+    ids_of(25_000)
+}
+
+/// `Sales` of `n` rows and a table of its `n` ids and units.
+fn ids_of(n: usize) -> (Session, String) {
+    let mut s = model(n);
     let first = s
         .report
         .as_ref()
@@ -495,4 +500,16 @@ fn the_row_cap_applies_only_to_the_row_by_row_fallback() {
     let reason = d["reason"].as_str().unwrap_or_default();
     assert!(reason.contains("combinations"), "{reason}");
     assert!(reason.contains("10000 rows (preview limit)"), "{reason}");
+}
+
+/// The row-by-row fallback reads a table whole (its rows streamed a block at a time) and caps
+/// the groups it makes instead: over that cap the reason names it.
+#[test]
+fn the_row_by_row_fallback_caps_its_groups() {
+    let (s, v) = ids_of(60_000);
+    let d = find(&settled(&s, &crate::SnapshotLimits::default()), &v);
+    assert_eq!(d["status"], "unsupported", "{d}");
+    let reason = d["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("combinations"), "{reason}");
+    assert!(reason.contains("groups (preview limit)"), "{reason}");
 }

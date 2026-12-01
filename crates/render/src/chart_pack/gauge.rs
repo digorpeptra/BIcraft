@@ -12,8 +12,8 @@ use serde_json::{Value, json};
 
 use super::waterfall::{fmt_num, format_at, pct_text, signed};
 use super::{
-    Out, PAD, cell_label, cell_num, est, fit, highlighted, hl_num, is_fr, line, look_of, opt_bool, opt_color,
-    options_of, poly, rows_of, text,
+    Out, PAD, cell_label, cell_num, circle, est, fit, highlighted, hl_num, is_fr, line, look_of, opt_bool,
+    opt_color, options_of, poly, rows_of, text,
 };
 use crate::data::{Ctx, Dataset};
 use crate::look::{Look, dim, mix, part, text_w};
@@ -201,6 +201,11 @@ struct G {
     /// The highlighted part of the value (`None`: none).
     hv: Option<f64>,
     lit: bool,
+    /// The thresholds inside the range (the bands' inner edges) and their texts.
+    ticks: Vec<(f64, String)>,
+    /// The sparkline's lowest and highest values and their texts (its axis).
+    spark_lo: (f64, String),
+    spark_hi: (f64, String),
 }
 
 impl G {
@@ -335,7 +340,18 @@ fn prepare(input: &Value, k: &Look) -> Option<G> {
     }
     let lit = highlighted(input);
     let row = cur.row;
+    let ticks: Vec<(f64, String)> = edges
+        .get(1..edges.len().saturating_sub(1))
+        .unwrap_or(&[])
+        .iter()
+        .map(|t| (*t, fmt_value(*t, &f, fr)))
+        .collect();
+    let lo = pts.iter().map(|p| p.v).fold(f64::INFINITY, f64::min);
+    let hi = pts.iter().map(|p| p.v).fold(f64::NEG_INFINITY, f64::max);
     Some(G {
+        ticks,
+        spark_lo: (lo, fmt_value(lo, &f, fr)),
+        spark_hi: (hi, fmt_value(hi, &f, fr)),
         row,
         val,
         target,
@@ -365,11 +381,44 @@ fn prepare(input: &Value, k: &Look) -> Option<G> {
 #[allow(clippy::too_many_arguments)]
 fn spark(out: &mut Out, k: &Look, g: &G, input: &Value, x0: f64, y0: f64, x1: f64, y1: f64) {
     let n = g.pts.len();
-    let mut lo = f64::INFINITY;
-    let mut hi = f64::NEG_INFINITY;
-    for q in &g.pts {
-        lo = lo.min(q.v);
-        hi = hi.max(q.v);
+    let (lo, hi) = (g.spark_lo.0, g.spark_hi.0);
+    let mut x0 = x0;
+    // the axis (option `trendAxis`): the highest and lowest values left of a vertical line, when
+    // the box is two text lines tall and the texts take at most a third of its width
+    let size = k.tick - 1.0;
+    let aw = est(&g.spark_lo.1, size).max(est(&g.spark_hi.1, size));
+    if opt_bool(options_of(input), "trendAxis", false) && y1 - y0 >= 2.0 * size && aw + 6.0 <= (x1 - x0) / 3.0
+    {
+        let ax = x0 + aw + 3.0;
+        out.prims.push(line(ax, y0, ax, y1, k.axis, 1.0));
+        if hi > lo {
+            out.prims.push(text(
+                x0 + aw,
+                y0 + size / 2.0,
+                g.spark_hi.1.clone(),
+                size,
+                k.text,
+                "end",
+            ));
+            out.prims.push(text(
+                x0 + aw,
+                y1 - size / 2.0,
+                g.spark_lo.1.clone(),
+                size,
+                k.text,
+                "end",
+            ));
+        } else {
+            out.prims.push(text(
+                x0 + aw,
+                (y0 + y1) / 2.0,
+                g.spark_hi.1.clone(),
+                size,
+                k.text,
+                "end",
+            ));
+        }
+        x0 = ax + 4.0;
     }
     let xs = |i: usize| {
         if n == 1 {
@@ -405,14 +454,48 @@ fn spark(out: &mut Out, k: &Look, g: &G, input: &Value, x0: f64, y0: f64, x1: f6
     }
 }
 
+/// Where a ray from (`cx`, `cy`) along (`dx`, `dy`) leaves the boxes it crosses (`(x0, y0, x1,
+/// y1)` each): the largest exit distance, 0 when it crosses none.
+fn ray_exit(cx: f64, cy: f64, dx: f64, dy: f64, boxes: &[(f64, f64, f64, f64)]) -> f64 {
+    let slab = |p: f64, d: f64, a: f64, b: f64| -> Option<(f64, f64)> {
+        if d.abs() < 1e-12 {
+            return (a <= p && p <= b).then_some((f64::NEG_INFINITY, f64::INFINITY));
+        }
+        let (t1, t2) = ((a - p) / d, (b - p) / d);
+        Some((t1.min(t2), t1.max(t2)))
+    };
+    let mut far: f64 = 0.0;
+    for &(x0, y0, x1, y1) in boxes {
+        let (Some(sx), Some(sy)) = (slab(cx, dx, x0, x1), slab(cy, dy, y0, y1)) else {
+            continue;
+        };
+        let (t0, t1) = (sx.0.max(sy.0).max(0.0), sx.1.min(sy.1));
+        if t1 >= t0 {
+            far = far.max(t1);
+        }
+    }
+    far
+}
+
 fn arc_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64, h: f64) {
+    let o = options_of(input);
     let trend_h = if trend && h >= 120.0 {
         (h * 0.22).min(40.0)
     } else {
         0.0
     };
     let ah = h - 2.0 * PAD - if trend_h > 0.0 { trend_h + 6.0 } else { 0.0 } - (k.tick + 6.0);
-    let big_r = ((w - 2.0 * PAD) / 2.0 - 4.0).min(ah - 4.0);
+    let mut big_r = ((w - 2.0 * PAD) / 2.0 - 4.0).min(ah - 4.0);
+    // threshold ticks (option `thresholdTicks`): their values outside the ring take room around
+    // it when the ring keeps a radius of 16 px or more, else the ticks go without their values
+    let ticks = opt_bool(o, "thresholdTicks", false) && !g.ticks.is_empty();
+    let side = g.ticks.iter().map(|t| est(&t.1, k.tick)).fold(0.0, f64::max) + 6.0;
+    let top = k.tick + 6.0;
+    let with_r = ((w - 2.0 * PAD) / 2.0 - 4.0 - side).min(ah - 4.0 - top);
+    let tick_texts = ticks && with_r >= 16.0;
+    if tick_texts {
+        big_r = with_r;
+    }
     if big_r.is_nan() || big_r < 16.0 {
         let vs = (h * 0.3).clamp(10.0, 28.0);
         let s = fit(&g.val_text, vs, w - 2.0 * PAD);
@@ -424,7 +507,7 @@ fn arc_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64,
         return;
     }
     let cx = w / 2.0;
-    let cy = PAD + 4.0 + big_r;
+    let cy = PAD + 4.0 + if tick_texts { top } else { 0.0 } + big_r;
     let thick = big_r * 0.26;
     for (j, fill) in g.bands.iter().enumerate() {
         let (Some(a), Some(b)) = (g.edges.get(j), g.edges.get(j + 1)) else {
@@ -448,6 +531,33 @@ fn arc_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64,
             }
         }
     }
+    if ticks {
+        // a tick across the band at each threshold, its value outside the ring (left out when
+        // it would meet one placed before)
+        let mut placed: Vec<(f64, f64, f64, f64)> = Vec::new();
+        for (t, label) in &g.ticks {
+            let (s, c) = sin_cos(PI * (1.0 - g.frac(*t)));
+            let (a, b) = (big_r - thick, big_r + 4.0);
+            out.prims
+                .push(line(cx + a * c, cy - a * s, cx + b * c, cy - b * s, k.text, 1.5));
+            if !tick_texts {
+                continue;
+            }
+            let tw = est(label, k.tick);
+            let px = cx + (big_r + 6.0) * c + c * tw / 2.0;
+            let py = cy - (big_r + 6.0) * s - s * k.tick / 2.0;
+            let bx = (px - tw / 2.0, py - k.tick / 2.0, px + tw / 2.0, py + k.tick / 2.0);
+            if placed
+                .iter()
+                .any(|p| bx.0 < p.2 && p.0 < bx.2 && bx.1 < p.3 && p.1 < bx.3)
+            {
+                continue;
+            }
+            placed.push(bx);
+            out.prims
+                .push(text(px, py, label.clone(), k.tick, k.text, "middle"));
+        }
+    }
     if let Some(t) = g.target {
         let (s, c) = sin_cos(PI * (1.0 - g.frac(t)));
         let a = big_r - thick - 3.0;
@@ -465,18 +575,10 @@ fn arc_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64,
     let ly = cy + 4.0 + k.tick / 2.0;
     let min_x = inside(cx - big_r + thick / 2.0, &g.min_text, k.tick, w);
     let max_x = inside(cx + big_r - thick / 2.0, &g.max_text, k.tick, w);
-    out.prims
-        .push(text(min_x, ly, g.min_text.clone(), k.tick, k.text, "middle"));
-    out.prims
-        .push(text(max_x, ly, g.max_text.clone(), k.tick, k.text, "middle"));
     let inner = big_r - thick;
     let vs = (big_r * 0.3).clamp(12.0, 40.0);
     let vy = cy - inner * 0.35;
     let s = fit(&g.val_text, vs, 2.0 * inner - 8.0);
-    if !s.is_empty() {
-        out.hit(g.row as i64, g.value_hit());
-        out.prims.push(text_w(cx, vy, s, vs, k.label, "middle", 0.0, 700));
-    }
     // the variance under the value: the most of it that fits whole inside the ring, and between
     // the minimum and the maximum when it reaches their line, at the name size, else the tick size
     let gap = (cx - min_x - est(&g.min_text, k.tick) / 2.0).min(max_x - est(&g.max_text, k.tick) / 2.0 - cx);
@@ -494,6 +596,46 @@ fn arc_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64,
         .iter()
         .flat_map(|t| [(t, k.name), (t, k.tick)])
         .find(|(t, size)| !t.is_empty() && est(t, *size) <= room(*size));
+    if opt_bool(o, "needle", false) {
+        // the needle (option `needle`): from the middle, or from past the value and variance
+        // texts when they are in its way, to the band, at the value
+        let mut boxes = Vec::new();
+        if !s.is_empty() {
+            let sw = est(&s, vs) / 2.0;
+            boxes.push((cx - sw, vy - vs / 2.0, cx + sw, vy + vs / 2.0));
+        }
+        if let Some((v, size)) = pick {
+            let (vw, y) = (est(v, size) / 2.0, var_y(size));
+            boxes.push((cx - vw, y - size / 2.0, cx + vw, y + size / 2.0));
+        }
+        let (sn, cs) = sin_cos(PI * (1.0 - fv));
+        let from = ray_exit(cx, cy, cs, -sn, &boxes);
+        let hw = (big_r * 0.035).clamp(2.0, 6.0);
+        let from = if from > 0.0 { from + hw + 2.0 } else { 0.0 };
+        let to = big_r - 1.0;
+        if to - from >= 6.0 {
+            let (bx, by) = (cx + from * cs, cy - from * sn);
+            let pts = [
+                (bx + hw * sn, by + hw * cs),
+                (cx + to * cs, cy - to * sn),
+                (bx - hw * sn, by - hw * cs),
+            ];
+            let faded = g.lit && g.hv.is_none();
+            out.hit(g.row as i64, g.value_hit());
+            let p = poly(&pts, k.label, 1.0);
+            out.prims.push(if faded { dim(p) } else { p });
+            let hub = circle(bx, by, hw, k.label, 1.0);
+            out.prims.push(if faded { dim(hub) } else { hub });
+        }
+    }
+    out.prims
+        .push(text(min_x, ly, g.min_text.clone(), k.tick, k.text, "middle"));
+    out.prims
+        .push(text(max_x, ly, g.max_text.clone(), k.tick, k.text, "middle"));
+    if !s.is_empty() {
+        out.hit(g.row as i64, g.value_hit());
+        out.prims.push(text_w(cx, vy, s, vs, k.label, "middle", 0.0, 700));
+    }
     if let Some((v, size)) = pick {
         out.prims.push(text_w(
             cx,
@@ -979,6 +1121,143 @@ mod tests {
                     text_boxes(&out).iter().any(|t| t.4.starts_with("Previous: ")),
                     "{at}: no reference line"
                 );
+            }
+        }
+    }
+
+    /// The texts of a layout.
+    fn texts_of(out: &Out) -> Vec<String> {
+        text_boxes(out).into_iter().map(|b| b.4).collect()
+    }
+
+    /// With `thresholdTicks` the arc marks each threshold inside the range by a tick across its
+    /// band with its value outside the ring, every text whole, inside and clear of the others;
+    /// without it, no tick and no value. A threshold the ring cannot hold a value for keeps its
+    /// tick.
+    #[test]
+    fn the_arc_marks_its_thresholds() {
+        let row = json!([[null, 55, 60, 0, 100, 40, 70, 90]]);
+        let base = json!({"rows": row, "formats": ["", "0"]});
+        let mut on = base.clone();
+        on["options"] = json!({"thresholdTicks": true});
+        let is_tick = |p: &Prim| matches!(p, Prim::Line { width, .. } if (*width - 1.5).abs() < 1e-9);
+        for (w, h) in [(360.0, 240.0), (300.0, 168.0), (240.0, 130.0), (600.0, 200.0)] {
+            let at = format!("{w}x{h}");
+            let out = layout(&on, w, h);
+            texts_fit(&out, w, h, &at);
+            assert_eq!(out.prims.iter().filter(|p| is_tick(p)).count(), 3, "{at}");
+            let texts = texts_of(&out);
+            for t in ["40", "70", "90"] {
+                assert!(texts.iter().any(|x| x == t), "{at}: no {t} in {texts:?}");
+            }
+            let off = layout(&base, w, h);
+            assert!(!off.prims.iter().any(is_tick), "{at}: a tick without the option");
+            assert!(!texts_of(&off).iter().any(|x| x == "40"), "{at}");
+        }
+        // too small for the values: the ticks alone
+        let out = layout(&on, 80.0, 70.0);
+        assert_eq!(out.prims.iter().filter(|p| is_tick(p)).count(), 3);
+        assert!(!texts_of(&out).iter().any(|x| x == "40"));
+    }
+
+    /// Whether point (`x`, `y`) is inside the box.
+    fn within(b: &(f64, f64, f64, f64, String), x: f64, y: f64) -> bool {
+        b.0 < x && x < b.2 && b.1 < y && y < b.3
+    }
+
+    /// With `needle` the arc points a needle at the value: its tip on the value's angle near
+    /// the band, never over the value or variance texts, its hub at the middle when no text is
+    /// in its way; a value of the visual's data point.
+    #[test]
+    fn the_needle_points_at_the_value_clear_of_the_texts() {
+        for (v, w, h) in [
+            (55.0, 360.0, 240.0),
+            (50.0, 300.0, 168.0),
+            (5.0, 360.0, 240.0),
+            (97.0, 240.0, 130.0),
+            (0.0, 360.0, 240.0),
+        ] {
+            let at = format!("{v} {w}x{h}");
+            let input = json!({"rows": [[null, v, 60, 0, 100]], "options": {"needle": true}});
+            let out = layout(&input, w, h);
+            let needle = out
+                .prims
+                .iter()
+                .enumerate()
+                .find_map(|(i, p)| match p {
+                    Prim::Poly { points, .. } if points.len() == 3 => Some((i, points.clone())),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{at}: no needle"));
+            assert!(
+                out.hits
+                    .iter()
+                    .any(|x| x["prim"] == json!(needle.0) && x["part"] == "value"),
+                "{at}: the needle is no data point"
+            );
+            let tip = needle.1[1];
+            let base = (
+                (needle.1[0].0 + needle.1[2].0) / 2.0,
+                (needle.1[0].1 + needle.1[2].1) / 2.0,
+            );
+            let (s, c) = sin_cos(PI * (1.0 - v / 100.0));
+            let (dx, dy) = (tip.0 - base.0, base.1 - tip.1);
+            let len = dx.hypot(dy);
+            assert!(len >= 6.0, "{at}: {len}");
+            assert!(
+                (dx / len - c).abs() < 0.02 && (dy / len - s).abs() < 0.02,
+                "{at}: the needle points at ({dx}, {dy}), not the value"
+            );
+            for b in text_boxes(&out) {
+                for k in 0..=20 {
+                    let f = f64::from(k) / 20.0;
+                    let (x, y) = (base.0 + (tip.0 - base.0) * f, base.1 + (tip.1 - base.1) * f);
+                    assert!(!within(&b, x, y), "{at}: the needle runs over {b:?}");
+                }
+            }
+            let off = layout(&json!({"rows": [[null, v, 60, 0, 100]]}), w, h);
+            assert!(
+                !off.prims
+                    .iter()
+                    .any(|p| matches!(p, Prim::Poly { points, .. } if points.len() == 3)),
+                "{at}: a needle without the option"
+            );
+        }
+    }
+
+    /// With `trendAxis` the sparkline writes its highest and lowest values beside a vertical
+    /// line, its dots right of it, every text whole, inside and clear of the others, in each
+    /// style; without it, neither value.
+    #[test]
+    fn the_trend_axis_writes_the_sparkline_range() {
+        let rows = json!([
+            ["a", 52, 70],
+            ["b", 79, 70],
+            ["c", 58, 75],
+            ["d", 61, 75],
+            ["e", 66, 80]
+        ]);
+        for style in ["arc", "bullet", "kpi"] {
+            for (w, h) in [(360.0, 300.0), (300.0, 200.0), (240.0, 140.0)] {
+                let at = format!("{style} {w}x{h}");
+                let input = json!({"rows": rows, "formats": ["", "0"],
+                                   "options": {"gaugeStyle": style, "trendAxis": true, "compareTo": "previous"}});
+                let out = layout(&input, w, h);
+                texts_fit(&out, w, h, &at);
+                let boxes = text_boxes(&out);
+                let hi = boxes.iter().find(|b| b.4 == "79");
+                let lo = boxes.iter().find(|b| b.4 == "52");
+                let (Some(hi), Some(lo)) = (hi, lo) else {
+                    panic!("{at}: no range in {boxes:?}");
+                };
+                assert!(hi.3 <= lo.1, "{at}: the highest value is not above the lowest");
+                for p in &out.prims {
+                    if let Prim::Circle { cx, .. } = p {
+                        assert!(*cx > hi.2.max(lo.2), "{at}: a dot left of the axis");
+                    }
+                }
+                let off = json!({"rows": rows, "formats": ["", "0"], "options": {"gaugeStyle": style}});
+                assert!(!texts_of(&layout(&off, w, h)).iter().any(|t| t == "52"), "{at}");
             }
         }
     }

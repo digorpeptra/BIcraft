@@ -1,9 +1,13 @@
 [package]
 name = "bicraft-webdata"
-description = "L3: the Web and OData connectors of bicraft's Power Query evaluator (Web.Contents and OData.Feed over HTTP(S)), run only when explicitly allowed"
+description = "Web and OData connectors of BIcraft's Power Query evaluator (Web.Contents, OData.Feed over HTTP(S)), run only when explicitly allowed"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
 
 [features]
 # A scripted HTTP server on 127.0.0.1 for the tests of this crate, the engine and the UI (src/fake.rs).

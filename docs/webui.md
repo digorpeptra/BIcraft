@@ -306,6 +306,10 @@ to the active document's source as `Request::Command` and answered with `Update:
     per-file check (`file_conflict`): a tab saving a file another tab or an agent saved since it
     opened it is refused, nothing is written, and the window shows the message (Save As, or reopen
     the file).
+  - **Uploads** over a file a tab has unsaved edits to merge (with `--recovery-dir`): the tab
+    shows the uploaded file with its edits replayed on top; edits that could not be replayed leave
+    the tab's edited model offered in its recovery prompt ([recovery.md](recovery.md), "Rebasing
+    onto a new file").
   - **Limits.** The server caps document views per user (default 8) and per workspace (default
     32); every snapshot carries them (`view.limits`), and the window opens at most
     `views_per_user` workspace tabs beside its first one, 8 tabs in all. At a cap the server first
@@ -612,10 +616,11 @@ difference is the shell's.
 | Error toast of a refused action (6 s) | 🟡 red bar `✕ reason` | 🟡 red bar | stays until closed |
 | Escape closes popup / clears selection | 🟡 popup only | 🟡 | |
 | Read-only viewer (`--read-only`, no token) | 🟡 | 🟡 clicks answer "read-only" | page.html shows no hit regions then |
-| Drill: header icons on hover (up, drill mode, next level, expand all), right-click Drill down / up / Show next level / Expand to next level | ✅ | ✅ | not in page.html (`view.interact` drill_*; gaps.md G51) |
-| Matrix +/− and Expand / Collapse > Selection, Entire level, All | ✅ | ✅ | not in page.html |
-| Drillthrough (right click > Drill through, Drillthrough buttons, Back) | ✅ | ✅ | not in page.html; cross-report refused |
-| Report-page tooltips (the page drawn small under the pointer) | ✅ | ✅ | not in page.html |
+| Drill: header icons on hover (up, drill mode, next level, expand all; on a selected point with drill mode off, drill down on that point; a matrix with hierarchies on Rows and Columns, "Drill on" Rows / Columns), right-click Drill down / up / Show next level / Expand to next level | ✅ | ✅ | page.html too: the header icons (buttons on hover or keyboard focus, labelled, greyed from the drill state; `drillHead`, `drillOn`) and the data point menu on right click, Shift+F10 or the context-menu key (`ctxMenu`: menuitems, arrows, Escape back to the visual) |
+| Matrix +/− and Expand / Collapse > Selection, Entire level, All | ✅ | ✅ | page.html: the +/- buttons and the menu's Expand / Collapse entries (Selection from a member's +/-) |
+| Drillthrough (right click > Drill through, Drillthrough buttons, Back) | ✅ | ✅ | page.html: the menu's Drill through to each page; cross-report: the other report opens in a tab and is filtered, in `bicraft-cli view` the viewer opens it in its session (a viewer that cannot says which report to open; docs/view-snapshot.md "Cross-report drillthrough") |
+| Show as a table, See records (right click on a point) | ✅ | ✅ | page.html: the menu's entries (`show_table`, `records` in a dialog) |
+| Report-page tooltips (the page drawn small under the pointer) | ✅ | ✅ | page.html: the tooltip page drawn by the server (`GET api/drawn/<page>`) after `view.interact tooltip`, kept per point until the state changes; not in a served workspace's viewer (default tooltip) |
 | View as (Model › Security › View as: None, Other user, roles, OK; "Now viewing as" banner, Stop viewing) | ✅ | ✅ | not in page.html; `view.interact` view_as, view state (docs/view-snapshot.md "View as"); readers too (`crates/ui/src/tests/view_as_ui_tests.rs`) |
 | Bookmarks, matrix points, scatter/waterfall/ribbon points | ❌ | ❌ | not in page.html either (gaps.md G29) |
 

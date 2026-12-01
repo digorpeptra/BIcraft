@@ -1,9 +1,15 @@
 [package]
 name = "bicraft-tmdl"
-description = "L3: TMDL (Tabular Model Definition Language) <-> semantic model"
+description = "Reader and writer of TMDL (Tabular Model Definition Language) for Power BI semantic models; part of BIcraft"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
+keywords = ["power-bi", "tmdl", "tabular", "semantic-model"]
+categories = ["parser-implementations"]
 
 [dependencies]
 bicraft-model.workspace = true

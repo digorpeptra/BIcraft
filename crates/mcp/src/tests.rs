@@ -890,8 +890,8 @@ fn response_lines_are_the_bytes_of_the_value_path() {
 }
 
 /// End to end: `dax.evaluate` replies over `handle_line` carry the structured result once in
-/// compact form and once as its pretty text, exactly as the value path serializes them (the
-/// line is the re-serialization of its own parse, and the text the pretty form of the result).
+/// compact form and once as its text (the same compact JSON), exactly as the value path
+/// serializes them (the line is the re-serialization of its own parse).
 #[test]
 fn evaluate_replies_keep_their_format() {
     let mut s = Server::new();
@@ -918,7 +918,7 @@ fn evaluate_replies_keep_their_format() {
         if v["result"]["isError"] == true {
             assert_eq!(text, structured["error"].as_str().unwrap());
         } else {
-            assert_eq!(text, serde_json::to_string_pretty(structured).unwrap(), "{q}");
+            assert_eq!(text, serde_json::to_string(structured).unwrap(), "{q}");
         }
     }
 }

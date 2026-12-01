@@ -69,6 +69,8 @@ pub struct DocUi {
     /// All the points of the mark under that right click when it stands for several (a
     /// histogram bin, a Venn set), for See records.
     pub points: Option<Value>,
+    /// The data column of the value that mark draws (a chart series), for See records.
+    pub measure: Option<Value>,
     /// The text box editor and the Insert, Action and Page format windows (`crate::rich`).
     pub rich: crate::rich::RichUi,
     /// The visual calculations edit window, while it is open (`crate::viscalc_dialog`).
@@ -654,10 +656,12 @@ pub fn invoke(app: &mut App, id: &str, params: Value) {
         crate::formula::new_column(app, table);
         return;
     }
-    // Analyze and Explain the anomaly on the data point under the right click: the ranked
-    // fields in the answer window
-    if matches!(c.id, "visual.analyze" | "visual.explain_anomaly")
-        && params.get("point").is_none()
+    // Analyze, Add the explanation as a visual and Explain the anomaly on the data point under the
+    // right click: the ranked fields in the answer window, or the new visual
+    if matches!(
+        c.id,
+        "visual.analyze" | "visual.add_analysis" | "visual.explain_anomaly"
+    ) && params.get("point").is_none()
         && params.get("visual").is_some()
         && let (Some(pt), Value::Object(mut o)) = (app.cmd.point.clone(), params.clone())
     {

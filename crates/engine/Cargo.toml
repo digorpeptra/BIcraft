@@ -1,9 +1,15 @@
 [package]
 name = "bicraft-engine"
-description = "L5: session and commands; the single API the CLI and MCP server both drive"
+description = "BIcraft's session and command layer: open, edit, validate, query and save Power BI files (PBIX, PBIT, PBIP, PBIR, TMDL, TMSL); the API behind bicraft-cli and its MCP server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
+keywords = ["power-bi", "pbix", "pbip", "tmdl", "dax"]
+categories = ["parser-implementations", "development-tools"]
 
 [dependencies]
 bicraft-env.workspace = true
@@ -14,8 +20,11 @@ bicraft-bpa.workspace = true
 bicraft-data.workspace = true
 bicraft-mlang.workspace = true
 bicraft-databricks.workspace = true
+bicraft-snowflake.workspace = true
 bicraft-sqlserver.workspace = true
 bicraft-webdata.workspace = true
+# the OAuth 2.0 sign-in of the connectors and where sign-ins are remembered (signin.rs)
+bicraft-auth.workspace = true
 bicraft-dax.workspace = true
 bicraft-diff.workspace = true
 bicraft-layout.workspace = true
@@ -39,6 +48,8 @@ bicraft-xpress9.workspace = true
 # visual.build / visual.pack: a custom visual's TypeScript compiled and bundled with swc
 bicraft-tsbuild.workspace = true
 serde.workspace = true
+# report-derived aggregations kept between sessions: the file's check and the data's identity
+crc32fast.workspace = true
 # visual.scaffold draws the project's icon (the PNG encoder bicraft-render already uses)
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "png-format"] }
 serde_json.workspace = true
@@ -54,8 +65,12 @@ roxmltree = "0.21"
 bicraft-sqlserver = { workspace = true, features = ["fake-server"] }
 # the test HTTP server of the Web and OData connector tests
 bicraft-webdata = { workspace = true, features = ["fake-server"] }
+# the local OAuth 2.0 provider of the sign-in tests
+bicraft-auth = { workspace = true, features = ["fake-provider"] }
 # SHA-256 of the corpus files (tests/corpus.rs; already in the tree through rustls)
 ring = "0.17"
+# gzip partitions of the fake Snowflake account (testsupport/fake_snowflake.rs; already in the tree)
+flate2.workspace = true
 
 [lints]
 workspace = true

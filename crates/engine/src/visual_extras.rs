@@ -3215,8 +3215,9 @@ mod tests;
 /// `visual.drill_filter {page, visual, apply_to: "page" | "visual" | "default"}`: Desktop's
 /// "Apply drill down filters to" (Format ribbon): `page` ("Entire page") writes
 /// `drillFilterOtherVisuals: true`, so drilling into the visual filters the page's other visuals;
-/// `visual` ("Selected visual") writes `false`; `default` removes it, so the report's
-/// "Drilling filters other visuals" (`report.settings`) applies.
+/// `visual` ("Selected visual") writes `false`; `default` removes it, and Desktop 2.160.1151.0
+/// then keeps the drill to the visual: the report's "Drilling filters other visuals"
+/// (`report.settings`) is not read for it (docs/formats/drill-desktop.md).
 pub(crate) fn visual_drill_filter(s: &mut Session, p: &Value) -> Result<Value, String> {
     allow(p, &["page", "visual", "apply_to"])?;
     let page_key = str_param(p, "page")?;
@@ -3253,8 +3254,7 @@ pub(crate) fn visual_drill_filter(s: &mut Session, p: &Value) -> Result<Value, S
     if changed {
         s.report_dirty = true;
     }
-    let r = s.report.as_ref().ok_or("the session has no report")?;
-    let effective = value.unwrap_or_else(|| crate::interact::drill_filters_default(r));
+    let effective = value.unwrap_or(false);
     Ok(json!({
         "visual": name,
         "changed": changed,

@@ -1,10 +1,10 @@
-//! `column.group`: Power BI Desktop's New group on a column (Data pane › New group, Column tools
-//! › Data groups), as `docs/formats/groups.md` describes it.
+//! `column.group`: Power BI Desktop's New group on a column (Data pane â€º New group, Column tools
+//! â€º Data groups), as `docs/formats/groups.md` describes it.
 //!
 //! A group is a calculated column next to the grouped one, with the `GroupingMetadata` extended
 //! property naming the column it groups:
 //!
-//! - a **list** group maps values to named groups with `SWITCH(TRUE, …)`; a blank value that no
+//! - a **list** group maps values to named groups with `SWITCH(TRUE, â€¦)`; a blank value that no
 //!   group lists is `(Blank)`, the values left out go to `Other` (or keep their own value);
 //! - a **bin** group puts numbers into bins of a size or into a number of equal bins between the
 //!   column's minimum and maximum, and dates into bins of years, months, days, hours, minutes or
@@ -127,9 +127,6 @@ pub(crate) const GROUPING_DESIGN_STATE: &str = "GroupingDesignState";
 /// `datetime'2025-01-31T00:00:00'`), as the public `semanticQuery` schema writes literals.
 fn query_literal(v: &Value, t: DataType) -> Option<String> {
     Some(match (v, t) {
-        // a blank listed in a group: the public `semanticQuery` null literal (BIcraft's form, not
-        // compared with a file Desktop saved: Desktop's dialog never lists a blank)
-        (Value::Null, _) => "null".to_string(),
         (Value::String(s), DataType::String) => format!("'{}'", s.replace('\'', "''")),
         (Value::String(s), DataType::DateTime) => {
             let (y, m, d) = date_parts(s)?;
@@ -145,23 +142,29 @@ fn query_literal(v: &Value, t: DataType) -> Option<String> {
 
 /// The `GroupingDesignState` of a list group, as Desktop writes it for its own: the grouped
 /// column through a source alias, a `(Blank)` placeholder item, one item per group with an `In`
-/// of its values, and an `Other` item when `other` is on. A group that lists a blank holds it as
-/// an explicit member, the `null` literal in its `In`, and the `(Blank)` placeholder is left out
-/// (the blank is no longer left to it); Desktop's dialog has no such group, so this form is
-/// BIcraft's own (docs/formats/groups.md).
+/// of its values, and an `Other` item when `other` is on. Desktop has no blank member: when a
+/// group lists a blank, the placeholder item takes that group's name and the blank stays out of
+/// its `In`. Desktop 2.160.1151.0's Edit groups opens this form (it never finished loading one
+/// with a `null` literal) and, if the dialog is confirmed, sends the blank back to its own
+/// `(Blank)` (docs/formats/groups.md).
 fn design_state(table: &str, column: &str, dt: DataType, groups: &[Group], other: bool) -> Option<String> {
     let (mut state, col) = design_header(table, column);
-    let blank_listed = groups.iter().any(|g| g.values.iter().any(Value::is_null));
-    let mut items = Vec::new();
-    if !blank_listed {
-        items.push(json!({"DisplayName": BLANK_GROUP, "BlankDefaultPlaceholder": true}));
-    }
+    let blank_group = groups
+        .iter()
+        .find(|g| g.values.iter().any(Value::is_null))
+        .map_or(BLANK_GROUP, |g| g.name.as_str());
+    let mut items = vec![json!({"DisplayName": blank_group, "BlankDefaultPlaceholder": true})];
     for g in groups {
         let values = g
             .values
             .iter()
+            .filter(|v| !v.is_null())
             .map(|v| query_literal(v, dt).map(|l| json!([{"Literal": {"Value": l}}])))
             .collect::<Option<Vec<_>>>()?;
+        if values.is_empty() {
+            // a group of the blank only: the placeholder item carries its name
+            continue;
+        }
         items.push(json!({"DisplayName": g.name,
                           "Expression": {"In": {"Expressions": [col], "Values": values}}}));
     }
@@ -285,7 +288,7 @@ fn value_key(v: &Value) -> String {
     }
 }
 
-/// `SWITCH(TRUE, …)` of a list group.
+/// `SWITCH(TRUE, â€¦)` of a list group.
 fn list_expression(c: &str, dt: DataType, groups: &[Group], other: bool) -> Result<String, String> {
     let mut seen = std::collections::HashSet::new();
     let mut branches: Vec<(String, String)> = Vec::new();
@@ -372,6 +375,18 @@ fn count_bins(c: &str, count: &str) -> String {
     )
 }
 
+/// `count` equal bins between a date column's first and last date, as Power BI Desktop
+/// 2.160.1151.0 writes them: the numbers' form with the bin number guarded for a blank date.
+fn date_count_bins(c: &str, count: &str) -> String {
+    format!(
+        "VAR __Count = {count}\nVAR __Min = MIN({c})\nVAR __Max = MAX({c})\nVAR __Difference = (__Max - __Min)\n\
+         VAR __Size = IF(__Difference > 0, __Difference / __Count, 1)\n\
+         VAR __BinNumber = {}\nRETURN\n    {}",
+        unless_blank(c, &format!("ROUNDDOWN(({c} - __Min) / __Size, 0)")).replace('\n', "\n    "),
+        unless_blank(c, "__Min + (MIN(__BinNumber, __Count - 1) * __Size)").replace('\n', "\n    ")
+    )
+}
+
 /// The format string Desktop gives a date bin column of `unit`.
 fn date_format(unit: &str) -> &'static str {
     match unit {
@@ -380,65 +395,6 @@ fn date_format(unit: &str) -> &'static str {
         "day" => "Short Date",
         _ => "General Date",
     }
-}
-
-/// The date units from the largest, as a number of bins picks one.
-const DATE_UNITS: &[&str] = &["year", "month", "day", "hour", "minute", "second"];
-
-/// How many `unit`s the dates from `lo` to `hi` (serial numbers) touch, counted on the
-/// boundaries the date bins use (calendar years and months, days, hours, minutes, seconds).
-fn date_span(lo: f64, hi: f64, unit: &str) -> Option<f64> {
-    let ym = |x: f64| {
-        let (y, m, _) = bicraft_locale::calendar::civil_from_serial(x.floor() as i64);
-        (y, m)
-    };
-    let per_day = |k: f64| (hi * k).floor() - (lo * k).floor() + 1.0;
-    let span = match unit {
-        "year" => (ym(hi).0 - ym(lo).0) as f64 + 1.0,
-        "month" => {
-            let ((y0, m0), (y1, m1)) = (ym(lo), ym(hi));
-            ((y1 - y0) * 12 + (m1 - m0)) as f64 + 1.0
-        }
-        "day" => per_day(1.0),
-        "hour" => per_day(24.0),
-        "minute" => per_day(1440.0),
-        _ => per_day(86400.0),
-    };
-    (span.is_finite() && span >= 1.0).then_some(span)
-}
-
-/// The unit and the whole bin size of `count` date bins between serial numbers `lo` and `hi`:
-/// the size is the span in units divided by `count`, rounded up. Without a unit, the largest
-/// unit the span holds `count` times (seconds at least). The bins start on the unit's usual
-/// boundaries (the form of a bin size), so the data may fall into one bin more or fewer than
-/// `count`; the size is fixed when the group is made and does not follow a refresh.
-fn date_count_size(
-    lo: f64,
-    hi: f64,
-    count: f64,
-    unit: Option<&'static str>,
-) -> Result<(&'static str, f64), String> {
-    // serial numbers of years 1 to 9999
-    let valid = |x: f64| (-693_593.0..=2_958_466.0).contains(&x);
-    if !valid(lo) || !valid(hi) || lo > hi {
-        return Err("the column's dates are outside years 1 to 9999".into());
-    }
-    let unit = match unit {
-        Some(u) => u,
-        None => DATE_UNITS
-            .iter()
-            .copied()
-            .find(|u| date_span(lo, hi, u).is_some_and(|n| n >= count))
-            .unwrap_or("second"),
-    };
-    let span = date_span(lo, hi, unit).ok_or("the column's dates have no span")?;
-    let size = (span / count).ceil().max(1.0);
-    if size > 10_000.0 {
-        return Err(format!(
-            "{count} bins of {unit}s over these dates would be over 10000 {unit}s each: pick a larger unit"
-        ));
-    }
-    Ok((unit, size))
 }
 
 /// `column.group {table, column, name?, kind?, groups?, other?, bin_size?, bin_count?, unit?, replace?}`.
@@ -538,7 +494,7 @@ pub(crate) fn group(s: &mut Session, p: &Value) -> Result<Value, String> {
             ),
             None => None,
         };
-        let mut unit = given_unit.unwrap_or(default_unit);
+        let unit = given_unit.unwrap_or(default_unit);
         if (unit == "number") != is_number(dt) {
             return Err(if is_number(dt) {
                 format!("'{table}'[{column}] is a number: its unit is `number`")
@@ -553,26 +509,25 @@ pub(crate) fn group(s: &mut Session, p: &Value) -> Result<Value, String> {
             }
             _ => {}
         }
-        if unit != "number" {
-            // a number of bins on dates: a size in units, from the column's minimum and maximum
-            let size = match count {
-                Some(count) => {
-                    if count < 1.0 || count.fract() != 0.0 || count > MAX_BINS {
-                        return Err(format!("`bin_count` must be a whole number from 1 to {MAX_BINS}"));
-                    }
-                    let (lo, hi, _) = crate::preview::column_bounds(s, &table, &column).ok_or_else(|| {
-                        format!(
-                            "'{table}'[{column}] has no dates in the data: a number of bins needs its \
-                             minimum and maximum (pass `bin_size` instead)"
-                        )
-                    })?;
-                    let (u, n) = date_count_size(lo, hi, count, given_unit)?;
-                    unit = u;
-                    result.insert("bin_count".into(), json_number(count));
-                    Some(n)
-                }
-                None => size,
-            };
+        if let (false, Some(count)) = (unit == "number", count) {
+            // a number of bins on dates: Desktop 2.160.1151.0's form, the numbers' `Discretize`
+            // over the dates, its bins the span from the first to the last date divided by the
+            // count (they follow the data on refresh), with no unit
+            if given_unit.is_some() {
+                return Err(
+                    "a number of bins on dates takes no unit: the span of the dates is divided by \
+                     the count (pass bin_size and unit for calendar bins)"
+                        .into(),
+                );
+            }
+            if count < 1.0 || count.fract() != 0.0 || count > MAX_BINS {
+                return Err(format!("`bin_count` must be a whole number from 1 to {MAX_BINS}"));
+            }
+            result.insert("bin_count".into(), json_number(count));
+            design = Some(bin_design_state(&table, &column, &BinBy::Count(count)));
+            format = Some("General Date");
+            (date_count_bins(&c, &dax_number(count)), DataType::DateTime, None)
+        } else if unit != "number" {
             let n = size.unwrap_or(1.0);
             if n < 1.0 || n.fract() != 0.0 || n > 10_000.0 {
                 return Err(
@@ -707,7 +662,7 @@ fn joined_name(values: &[Value], dt: DataType) -> String {
         return name;
     }
     let head: Vec<String> = all.iter().take(3).map(|s| s.chars().take(30).collect()).collect();
-    format!("{} & …", head.join(" & "))
+    format!("{} & â€¦", head.join(" & "))
 }
 
 /// The key that tells two values of a `dt` column apart as the group's DAX compares them (a date
@@ -731,6 +686,11 @@ pub(crate) fn group_points(s: &mut Session, p: &Value) -> Result<Value, String> 
         &["page", "visual", "points", "point", "name", "group", "other"],
     )?;
     let (table, column, values) = crate::interact::point_values(s, p)?;
+    let (page_name, visual_name) = {
+        let r = s.report.as_ref().ok_or("no report is open")?;
+        let (page, v) = crate::interact::find_visual(r, p)?;
+        (page.name.clone(), v.name.clone())
+    };
     let (column, dt, existing) = {
         let m = crate::commands::model(s)?;
         let t = m
@@ -805,16 +765,122 @@ pub(crate) fn group_points(s: &mut Session, p: &Value) -> Result<Value, String> 
             (out, other.unwrap_or(was), true)
         }
     };
+    let saved = (s.model.clone(), s.model_error.clone(), s.dirty);
     let mut r = group(
         s,
         &json!({"table": table, "column": column, "name": name, "kind": "list",
                 "groups": groups, "other": other, "replace": replace}),
     )?;
+    // the column `group` wrote (its spelling when it existed)
+    let written = r
+        .get("column")
+        .and_then(Value::as_str)
+        .unwrap_or(&name)
+        .to_string();
+    let bound = match show_group(s, &page_name, &visual_name, &table, &column, &written) {
+        Ok(b) => b,
+        Err(e) => {
+            // the group and the visual change together, or not at all
+            (s.model, s.model_error, s.dirty) = saved;
+            return Err(e);
+        }
+    };
     if let Some(o) = r.as_object_mut() {
         o.insert("group".into(), json!(group_name));
         o.insert("values".into(), Value::Array(values));
+        o.insert("bound".into(), Value::Array(bound));
     }
     Ok(r)
+}
+
+/// Shows group column `group` in the visual Group data ran on. A visual whose `Category` shows
+/// `'table'[column]` and whose legend (`Series`) is empty keeps the column and takes the group as
+/// its legend, as Power BI Desktop 2.160.1151.0 does (docs/formats/groups.md "Group data in
+/// Desktop"). Otherwise (BIcraft's own choice, Desktop not observed) the group takes the
+/// column's place in each role that shows it; a role that already shows the group column only
+/// loses the grouped one. The page's selection of points in that visual is cleared: its points
+/// name values the visual now groups. Returns the roles changed.
+fn show_group(
+    s: &mut Session,
+    page: &str,
+    visual: &str,
+    table: &str,
+    column: &str,
+    group: &str,
+) -> Result<Vec<Value>, String> {
+    use bicraft_report::FieldRef;
+    let is_col = |f: &FieldRef, c: &str| {
+        matches!(f, FieldRef::Column { table: t, column: x }
+            if t.eq_ignore_ascii_case(table) && x.eq_ignore_ascii_case(c))
+    };
+    let r = s.report.as_mut().ok_or("no report is open")?;
+    let v = r
+        .pages
+        .iter_mut()
+        .find(|x| x.name == page)
+        .and_then(|x| x.visuals.iter_mut().find(|v| v.name == visual))
+        .ok_or_else(|| format!("no visual `{visual}` on page `{page}`"))?;
+    let in_role = |role: &str, pred: &dyn Fn(&FieldRef) -> bool| {
+        v.fields
+            .iter()
+            .any(|b| b.role.eq_ignore_ascii_case(role) && pred(&b.field))
+    };
+    let legend = v
+        .visual_type
+        .as_deref()
+        .is_some_and(|t| bicraft_visuals::data_role(t, "Series").is_some())
+        && in_role("Category", &|f| is_col(f, column))
+        && !in_role("Series", &|_| true);
+    if legend {
+        let mut b = v
+            .fields
+            .iter()
+            .find(|b| b.role.eq_ignore_ascii_case("Category") && is_col(&b.field, column))
+            .cloned()
+            .ok_or("internal: the grouped column left the visual")?;
+        b.role = "Series".to_string();
+        b.show_as = None;
+        b.field = FieldRef::Column {
+            table: table.to_string(),
+            column: group.to_string(),
+        };
+        b.display_name = None;
+        v.fields.push(b);
+        s.report_dirty = true;
+        s.interactions.clear_selection_in(page, visual);
+        return Ok(vec![json!("Series")]);
+    }
+    let mut roles: Vec<String> = Vec::new();
+    let mut fields = Vec::with_capacity(v.fields.len());
+    for b in &v.fields {
+        if !is_col(&b.field, column) {
+            fields.push(b.clone());
+            continue;
+        }
+        let shown = v
+            .fields
+            .iter()
+            .any(|o| o.role.eq_ignore_ascii_case(&b.role) && is_col(&o.field, group));
+        if !shown {
+            let mut b = b.clone();
+            b.field = FieldRef::Column {
+                table: table.to_string(),
+                column: group.to_string(),
+            };
+            b.display_name = None;
+            fields.push(b);
+        }
+        if !roles.iter().any(|x| x.eq_ignore_ascii_case(&b.role)) {
+            roles.push(b.role.clone());
+        }
+    }
+    if roles.is_empty() {
+        return Ok(Vec::new());
+    }
+    v.fields = fields;
+    s.report_dirty = true;
+    s.interactions.clear_selection_in(page, visual);
+    Ok(roles.into_iter().map(Value::String).collect())
 }
 
 /// The code of a bin unit in `binningMetadata.binSize.unit`, as Power BI Desktop 2.159.1231.0
@@ -879,7 +945,7 @@ fn set_metadata(c: &mut Column, ext: Value) {
 
 /// The definition of group column `c` as `column.group` takes it (`{column, kind,
 /// groups, other}` or `{column, kind, bin_size, unit}`), when it is one: what the Edit groups
-/// dialog starts from. A list group whose expression is not the `SWITCH(TRUE, …)` form gives
+/// dialog starts from. A list group whose expression is not the `SWITCH(TRUE, â€¦)` form gives
 /// its column and kind only.
 pub(crate) fn column_definition(c: &Column) -> Option<Value> {
     let meta = grouping(c)?;
@@ -900,7 +966,10 @@ pub(crate) fn column_definition(c: &Column) -> Option<Value> {
     if let Some(n) = count {
         out["kind"] = json!("bin");
         out["bin_count"] = json_number(n);
-        out["unit"] = json!("number");
+        // a number of bins on dates has no unit (Desktop 2.160.1151.0)
+        if c.data_type != DataType::DateTime {
+            out["unit"] = json!("number");
+        }
         return Some(out);
     }
     if let Some(b) = meta.get("binningMetadata") {
@@ -943,7 +1012,7 @@ fn literal_value(e: &Expr) -> Option<Value> {
     }
 }
 
-/// The values one condition of the `SWITCH` lists: `ISBLANK(c)`, `c IN {…}`, or both joined by
+/// The values one condition of the `SWITCH` lists: `ISBLANK(c)`, `c IN {â€¦}`, or both joined by
 /// `||`.
 fn condition_values(e: &Expr, out: &mut Vec<Value>) -> Option<()> {
     match e {
@@ -968,7 +1037,7 @@ fn condition_values(e: &Expr, out: &mut Vec<Value>) -> Option<()> {
     }
 }
 
-/// The groups and `other` of a `SWITCH(TRUE, cond, "name", …, else)` list group.
+/// The groups and `other` of a `SWITCH(TRUE, cond, "name", â€¦, else)` list group.
 fn read_switch(expression: &str) -> Option<(Vec<Value>, bool)> {
     let (Some(Expr::Call { name, args, .. }), _) = bicraft_dax::parse_expression(expression) else {
         return None;

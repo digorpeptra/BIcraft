@@ -41,16 +41,17 @@
 //!   - `{gradient: {field, min, mid?, max, empty?}}`: a color scale. Stops are `"#hex"` (lowest /
 //!     middle / highest value) or `{color, value}` (a number); `{color, value, percent: true}`
 //!     reads `value` as a percent (0 to 100) of the range from the lowest to the highest value,
-//!     the stop's value then written as the Percent rules' bound below (inferred). `empty`:
+//!     the stop's value then written as the Percent rules' bound below. `empty`:
 //!     `zero`, `none` or a color for blank values. Written as a `FillRule` (`linearGradient2` /
 //!     `linearGradient3`).
 //!   - `{rules: {field, cases: [{op, value | values, color}], else?}}`: `op` is `=`, `>`, `>=`,
 //!     `<`, `<=` or `between` (`values: [low, high]`, both included); `{gte?, gt?, lte?, lt?,
 //!     eq?, color}` combines up to two bounds. `= null` is "is blank". `percent: true` reads the
 //!     case's bounds as percents (0 to 100) of the range from the lowest to the highest value
-//!     (Desktop's Percent); each bound is then written as `Min + (Max - Min) * p / 100` of the
-//!     rule field (`Arithmetic` over two `Aggregation`s, BIcraft's shape). Written as
-//!     `Conditional` cases.
+//!     (Desktop's Percent); each bound is then written as Desktop 2.160.1151.0 writes it, a
+//!     `RangePercent` of the rule field's lowest and highest value with the fraction
+//!     (docs/formats/pbir.md, "Percent bounds"); BIcraft's older `Arithmetic` shape is still
+//!     read. Written as `Conditional` cases.
 //!   - `{field_value: {field, as?: color|value}}`: the color (or text) comes from a field. A
 //!     column is read through `Min` (Desktop's "First").
 //!   - `{icons: {field, cases: [{…, icon}] | preset + thresholds: [low, high], else?, position?:
@@ -597,18 +598,21 @@ fn field_expr(f: &FieldRef) -> Result<Value, String> {
     field_to_json(f, None).ok_or_else(|| format!("{} cannot be written in a rule", field_text(f)))
 }
 
-/// `Min + (Max - Min) * p / 100` of `field` over the visual's points: a Percent bound.
+/// A Percent bound, `p` percent (0 to 100) of the way from the lowest to the highest value of
+/// `field` over the visual's points, as Desktop 2.160.1151.0 saves it: a `RangePercent` whose
+/// `Min` and `Max` are the field's `Aggregation` 3 / 4 over every role (`ScopedEval` with
+/// `AllRolesRef`) and whose `Percent` is the fraction.
 fn percent_bound(field: &Value, p: f64) -> Value {
-    let agg = |f: u64| json!({"Aggregation": {"Expression": field, "Function": f}});
-    json!({"Arithmetic": {
-        "Left": agg(3),
-        "Right": {"Arithmetic": {
-            "Left": {"Arithmetic": {"Left": agg(4), "Right": agg(3), "Operator": 1}},
-            "Right": lit_expr(format!("{}D", num_text(p / 100.0))),
-            "Operator": 2
-        }},
-        "Operator": 0
-    }})
+    let agg = |f: u64| {
+        json!({"ScopedEval": {
+            "Expression": {"Aggregation": {
+                "Expression": {"ScopedEval": {"Expression": field, "Scope": [{"AllRolesRef": {}}]}},
+                "Function": f
+            }},
+            "Scope": []
+        }})
+    };
+    json!({"RangePercent": {"Min": agg(3), "Max": agg(4), "Percent": p / 100.0}})
 }
 
 fn condition(field: &Value, conds: &[(u64, Lit)], percent: bool) -> Result<Value, String> {
@@ -1536,8 +1540,12 @@ fn decode_color_lit(v: &Value) -> Option<String> {
     decode_text_lit(v).filter(|c| is_color(c))
 }
 
-/// The percent `p` of a [`percent_bound`] of `field`, exactly that shape.
+/// The percent `p` of a [`percent_bound`] of `field`: Desktop's `RangePercent`, or the
+/// `Min + (Max - Min) * p / 100` `Arithmetic` BIcraft wrote before 2026-12-01.
 fn decode_percent_bound(v: &Value, field: &FieldRef) -> Option<f64> {
+    if let Some(r) = exactly(v, "RangePercent") {
+        return decode_range_percent(r, field);
+    }
     let arith = |v: &Value, op: u64| -> Option<(Value, Value)> {
         let a = exactly(v, "Arithmetic")?.as_object()?;
         if a.len() != 3 || a.get("Operator")?.as_u64()? != op {
@@ -1561,6 +1569,36 @@ fn decode_percent_bound(v: &Value, field: &FieldRef) -> Option<f64> {
     let Lit::Num(f, _) = decode_lit_expr(&frac)? else {
         return None;
     };
+    let p = (f * 100.0 * 1e9).round() / 1e9;
+    (0.0..=100.0).contains(&p).then_some(p)
+}
+
+/// The percent of a `RangePercent` body over `field` (Desktop 2.160.1151.0's Percent bound).
+fn decode_range_percent(r: &Value, field: &FieldRef) -> Option<f64> {
+    let r = r.as_object()?;
+    if r.len() != 3 {
+        return None;
+    }
+    // ScopedEval(Aggregation(ScopedEval(field, [AllRolesRef]), f), [])
+    let bound = |v: &Value, f: u64| -> Option<()> {
+        let outer = exactly(v, "ScopedEval")?.as_object()?;
+        if outer.len() != 2 || !outer.get("Scope")?.as_array()?.is_empty() {
+            return None;
+        }
+        let a = exactly(outer.get("Expression")?, "Aggregation")?.as_object()?;
+        if a.len() != 2 || a.get("Function")?.as_u64()? != f {
+            return None;
+        }
+        let inner = exactly(a.get("Expression")?, "ScopedEval")?.as_object()?;
+        let scope = inner.get("Scope")?.as_array()?;
+        if inner.len() != 2 || scope.len() != 1 || exactly(scope.first()?, "AllRolesRef").is_none() {
+            return None;
+        }
+        same_field(&decode_field(inner.get("Expression")?)?, field).then_some(())
+    };
+    bound(r.get("Min")?, 3)?;
+    bound(r.get("Max")?, 4)?;
+    let f = r.get("Percent")?.as_f64()?;
     let p = (f * 100.0 * 1e9).round() / 1e9;
     (0.0..=100.0).contains(&p).then_some(p)
 }

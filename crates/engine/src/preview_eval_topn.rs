@@ -437,7 +437,7 @@ impl Engine<'_, '_> {
             .shadow
             .then(|| std::mem::replace(&mut self.outer, fc.child()));
         let computed = (|| -> Result<Option<Computed>, Fail> {
-            let combos = self.combos(&fc, &groups)?;
+            let combos = self.combos(&fc, &groups, true)?;
             self.prefetch_sums(&direct, &fc, &groups)?;
             let nc = combos.len();
             // the values, the kept positions and the first key of every group

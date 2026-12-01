@@ -260,7 +260,7 @@ fn enabled_follows_the_session() {
     assert_eq!(why(&s, "page.add"), None);
     assert_eq!(
         why(&s, "model.storage_stats").as_deref(),
-        Some(Need::Data.reason())
+        Some(Need::Stats.reason())
     );
 
     // a saved project: file commands, refresh; no cache.abf, so no stored data
@@ -276,7 +276,7 @@ fn enabled_follows_the_session() {
     }
     assert_eq!(
         why(&s, "model.storage_stats").as_deref(),
-        Some(Need::Data.reason())
+        Some(Need::Stats.reason())
     );
 
     // read-only callers: only reading commands

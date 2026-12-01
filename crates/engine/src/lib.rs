@@ -52,6 +52,7 @@ mod desktop_defaults;
 mod desktop_open;
 mod diagram_layout;
 mod diff;
+mod direct_query;
 mod edit;
 mod envprofile;
 mod export_data;
@@ -90,6 +91,7 @@ mod query_deps;
 mod query_diagnose;
 mod query_export;
 mod query_folding;
+mod query_groups;
 mod query_preview;
 mod query_profile;
 mod query_steps;
@@ -128,6 +130,7 @@ mod see_records;
 mod set_properties;
 mod shape_maps;
 mod shared;
+pub mod signin;
 mod slicer_sync;
 mod snapshot;
 mod source_settings;
@@ -177,6 +180,7 @@ pub use about::licenses_text;
 pub use bicraft_databricks::Token as DatabricksToken;
 pub use bicraft_report;
 pub use bicraft_report::Report;
+pub use bicraft_snowflake::{Token as SnowflakeToken, token_from_env as snowflake_token_from_env};
 pub use bicraft_sqlserver::{Credential as SqlCredential, Password as SqlPassword, Settings as SqlSettings};
 pub use clock::{LocalClock, MAX_OFFSET_MINUTES, OffsetFn, local_clock, set_local_clock};
 pub use command_ui::{At, Caller, Kind, Menu, Need, Obj, Param, Place, Tab, UI_SHORTCUTS};
@@ -186,15 +190,18 @@ pub use history::{DEFAULT_MAX_BYTES, DEFAULT_MAX_STEPS, HistoryLimits};
 pub use images::SnapshotAsset;
 pub use interact::{Interactions, ViewAs};
 pub use obs::{EngineGauges, engine_gauges};
-pub use recovery::{DEFAULT_MAX_JOURNAL_BYTES, RECOVERY_DIR_ENV, RecoveryConfig, Replay, recovery_offers};
-pub use refresh::{SNAPSHOT_FILE, TokenSource, token_from_env};
+pub use recovery::{
+    DEFAULT_MAX_JOURNAL_BYTES, PendingEdits, RECOVERY_DIR_ENV, RecoveryConfig, Replay, recovery_held,
+    recovery_offers,
+};
+pub use refresh::{SNAPSHOT_FILE, SnowflakeTokenSource, TokenSource, token_from_env};
 pub use sandbox::{
     Access, Effect, PathKind, PathParam, Refusal, SERVER_NETWORK_ENV, SERVER_ROOT_ENV, ServerConfig,
     ServerPolicy, server_policy,
 };
 pub use shared::{SharedFn, runs_shared, shared_fn};
 pub use snapshot::{SNAPSHOT_VERSION, SnapshotLimits};
-pub use source_settings::{PrivacyLevel, PrivacyLevels};
+pub use source_settings::PrivacyLevel;
 pub use sqlserver::SqlCredentials;
 pub use ui_lang::{SUPPORTED_LANGUAGES, UiLanguage};
 
@@ -258,6 +265,10 @@ pub struct Session {
     /// `.pbi/cache.abf` (`file.open {cache_abf}`, `file.set_cache_abf`; `cache_abf.rs`). Read-only:
     /// never written or copied. `file.open` resets it.
     pub cache_abf: Option<PathBuf>,
+    /// The storage statistics of the `.vpax` file the session's new model was read from
+    /// (`readers.rs`): `model.storage_stats` shows them while that model is not saved to a file
+    /// (`source` is `None`). `file.open` and `model.new` reset it.
+    pub vpax_statistics: Option<serde_json::Value>,
     /// How `file.open_in_desktop` hands the saved file to the OS (`desktop_open.rs`). `None`
     /// (the default): [`open_with_default_app`]. Tests inject one so nothing is launched.
     pub external_opener: Option<ExternalOpener>,
@@ -269,6 +280,10 @@ pub struct Session {
     /// (`refresh.rs`). `None` (the default): the environment variable `BICRAFT_DATABRICKS_TOKEN`.
     /// The token is read once per refresh, when the first request is made, and never stored.
     pub token_source: Option<TokenSource>,
+    /// Where `model.refresh` gets the Snowflake token when it is allowed to run that connector
+    /// (`refresh.rs`). `None` (the default): `BICRAFT_SNOWFLAKE_TOKEN`, else the file
+    /// `BICRAFT_SNOWFLAKE_TOKEN_FILE` names. Read once per refresh, at the first request; never stored.
+    pub snowflake_token_source: Option<SnowflakeTokenSource>,
     /// Credentials of SQL Server sources for this session (`source.credentials`, `sqlserver.rs`):
     /// in memory only, never saved, journaled or returned.
     pub sql_credentials: SqlCredentials,
@@ -276,15 +291,27 @@ pub struct Session {
     /// (`source.credentials {kind: web}`, `source_settings.rs`): in memory only, never saved,
     /// journaled or returned.
     pub web_credentials: bicraft_webdata::auth::Store,
-    /// The privacy level of each data source (`source.privacy`): recorded and shown, in memory
-    /// for the session.
-    pub privacy: PrivacyLevels,
+    /// Sign-ins to data sources with an organizational account (`source.sign_in`, `signin.rs`):
+    /// their access tokens in memory, their refresh tokens also in the user's credential store
+    /// when remembered; never saved with the model, journaled or returned.
+    pub sign_ins: signin::SignIns,
     /// How the SQL Server connector connects; `None` (the default): [`SqlSettings::from_env`]
     /// (`BICRAFT_SQLSERVER_CA_FILE`, `BICRAFT_SQLSERVER_TRUST_SERVER_CERTIFICATE`).
     pub sql_settings: Option<SqlSettings>,
+    /// Which DirectQuery tables' sources the session queries live (`view.set_direct_query`,
+    /// `direct_query.rs`): in memory only, never saved or journaled.
+    pub(crate) direct_query: direct_query::Settings,
     /// Tests: a fake Databricks warehouse the connector talks to instead of the real host.
     #[cfg(test)]
     pub(crate) test_endpoint: Option<refresh::TestEndpoint>,
+    /// Tests: a fake Snowflake account (host, loopback base, settings).
+    #[cfg(test)]
+    pub(crate) snowflake_test_endpoint: Option<(String, String, bicraft_snowflake::Settings)>,
+    /// The files `file.open` opened in this session, oldest first (cross-report drillthrough
+    /// looks for target pages in them, `interact_cross.rs`).
+    pub(crate) opened: Vec<PathBuf>,
+    /// The cross-report target pages of the other reports read (`interact_cross.rs`).
+    cross: interact::cross::Cache,
     /// Data-preview cache for [`Session::snapshot`] (decoded columns, evaluated visuals).
     preview: preview::PreviewCache,
     /// The Performance analyzer's recording (`perf.rs`): diagnostics, never saved.
@@ -381,6 +408,7 @@ pub const READ_ONLY_COMMANDS: &[&str] = &[
     "m.hover",
     "dax.evaluate",
     "tmdl.script",
+    "tmdl.format",
     "report.summary",
     "report.validate",
     "report.check",

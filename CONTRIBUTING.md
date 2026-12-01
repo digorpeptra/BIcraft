@@ -138,4 +138,4 @@ Report vulnerabilities privately, never in a public issue: see [SECURITY.md](SEC
 ## License
 
 By contributing, you agree that your contributions are dual licensed under MIT OR Apache-2.0, as
-described in the [README](README.md#license), without any additional terms or conditions.
+described in the [README](README.md#license-and-credits), without any additional terms or conditions.

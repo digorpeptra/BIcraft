@@ -41,6 +41,7 @@ pub(crate) fn column(name: &str, type_name: &str, type_text: &str) -> RemoteColu
         name: name.to_string(),
         ty,
         comparable,
+        padded_text: false,
     }
 }
 

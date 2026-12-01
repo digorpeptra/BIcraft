@@ -77,6 +77,8 @@ const FUNCTIONS: &[(&str, &[Role])] = &[
     ("Json.Document", &[Role::Content]),
     ("Xml.Tables", &[Role::Content]),
     ("Xml.Document", &[Role::Content]),
+    ("Web.Page", &[Role::Content]),
+    ("Html.Table", &[Role::Content]),
     ("Parquet.Document", &[Role::Content]),
     ("Pdf.Tables", &[Role::Content]),
     ("Lines.FromBinary", &[Role::Content]),

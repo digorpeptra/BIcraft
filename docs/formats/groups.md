@@ -62,6 +62,7 @@ BI Desktop 2.159.1231.0 wrote for the bins made in its own Groups dialog (see "D
 |---|---|---|---|---|
 | numbers by size `s` | `IF(c >= 0, ROUNDDOWN(c / s, 0) * s, ROUNDUP(c / s, 0) * s)` (toward zero) | 0 | — | — |
 | numbers into `n` bins | `VAR __Count = n`, `__Min = MIN(c)`, `__Max = MAX(c)`, `__Size = IF(__Max - __Min > 0, (__Max - __Min) / __Count, 1)`, then `__Min + MIN(INT((c - __Min) / __Size), __Count - 1) * __Size` (the bins follow the data) | no `binningMetadata` | — | — |
+| dates into `n` bins | the same on the dates, with `ROUNDDOWN((c - __Min) / __Size, 0)` as the bin number (seen in Desktop 2.160.1151.0) | no `binningMetadata` | — | `General Date` |
 | dates by `k` years | `DATE(INT(YEAR(c) / k) * k, 1, 1)` (`DATE(YEAR(c), 1, 1)` for 1) | 4 | 3 | `yyyy` |
 | dates by `k` months | `DATE(YEAR(c), 1 + (INT((MONTH(c) - 1) / k) * k), 1)` (each year restarts) | 6 | 2 | `mmmm yyyy` |
 | dates by `k` days | `1 + (INT((INT(c) - 1) / k) * k)` (day serial numbers) | 8 | 0 | `Short Date` |
@@ -167,26 +168,39 @@ BIcraft's evaluator stores a calculated column's numbers as dates when the colum
 (`preview_eval_rows.rs` `as_declared`), as the engine does for Desktop's day and time bins,
 whose DAX returns serial numbers.
 
-## BIcraft's own forms (2026-11-27, not compared with Desktop)
+## Desktop answers (2026-12-01, Power BI Desktop 2.160.1151.0, Store edition)
 
-- **A blank listed in a list group** is an explicit member of its group: the SWITCH branch is
-  `ISBLANK(c) || c IN {…}` (above), and the design state lists the public `semanticQuery` null
-  literal, `[{"Literal": {"Value": "null"}}]`, among the group's `In` values, with no `(Blank)`
-  placeholder item (the blank is no longer left to it). The other choice, the blank sent to
-  Other, would lose the group's member on a round trip. Desktop's dialog never lists a blank, so
-  no Desktop file has this form; BIcraft writes and reads it back (PBIP tested).
-- **A number of bins on dates** (`column.group {kind: bin, bin_count: n, unit?}` on a date
-  column) is written as a bin size of the date form above: the span of the data's dates in the
-  unit (calendar years or months touched, days, hours, minutes or seconds) divided by `n`,
-  rounded up. Without a unit, the largest unit the span holds `n` times. The size is fixed when
-  the group is made (it does not follow a refresh, unlike the numbers' `Discretize`), and the
-  bins start on the unit's usual boundaries, so the data may fall into one bin more or fewer
-  than `n`. Whether Desktop offers a number of bins on dates, and its form, were not checked; no
-  `binCount` or other metadata is added.
-- **Group data** (`visual.group_points`, the menu of a data point): the data points selected in
-  a visual (Ctrl+click), else the point right-clicked, give the values of their category column
-  (the first grouping value of the first point); `column.group` makes a list group of them,
-  named by joining the values with ` & ` as Desktop names a group of several values, in the
-  column `<column> (groups)`. When that column already groups the same column, the new group joins
-  its groups (its values leave the groups that listed them). Desktop also adds the group to the
-  visual's Legend (Microsoft Learn); BIcraft leaves the visual's fields as they are.
+Black-box checks on a synthetic model BIcraft wrote (a `Sales` table with a `Region` text column
+that holds one blank, a `Day` date column and an amount), opened in Desktop's French UI; what
+Desktop drew and the PBIP files it saved were read.
+
+- **A blank listed in a list group.** Desktop's Edit groups never finished loading the design
+  state BIcraft wrote from 2026-11-27 to 2026-12-01 (the `semanticQuery` null literal among the
+  group's `In` values). It opens the form BIcraft now writes: the blank stays its own
+  `{"DisplayName": <group>, "BlankDefaultPlaceholder": true}` item, first, named after the group
+  that lists it, and the group's item lists only its other values (`In` values without the null;
+  a group that lists only the blank has no item of its own). The SWITCH is unchanged
+  (`ISBLANK(c) || c IN {…}`). When the dialog is confirmed, Desktop sends the blank back to its
+  own placeholder, named in the UI's language (`(Vide)` in French): its dialog has no blank
+  member of a group.
+- **A number of bins on dates.** Desktop's Groups dialog offers Number of bins on a date column
+  too; it showed the data's first and last date and the bin size in days. The column it saved is
+  the numbers' `Discretize` form (above) on the dates: `VAR __Count = n`, `__Min`, `__Max`,
+  `__Size = IF(__Max - __Min > 0, (__Max - __Min) / __Count, 1)`, a bin number
+  `ROUNDDOWN((c - __Min) / __Size, 0)` and the bin `__Min + MIN(__BinNumber, __Count - 1) * __Size`,
+  each inside `IF(ISBLANK(c), BLANK(), …)`; a date/time column with format string
+  `General Date`, no `binningMetadata`, and a design state `BinItem` of `Discretize` with
+  `Member: "Min"`. BIcraft now writes this form for `bin_count` on dates (no unit; a unit is
+  refused), so the bins follow the data like the numbers'; this replaces the 2026-11-27 form (a
+  fixed size in a calendar unit). BIcraft's Groups dialog offers Number of bins on dates too.
+- **Group data in Desktop.** With two bars of a column chart selected (Ctrl+click), the data
+  point menu's Group data made a list group of their two category values (named `North & South`,
+  with `(Vide)` and the localized Other) in a new column named in the UI's language, even though
+  a group column of that column already existed, and added it to the chart's **Legend**
+  (`Series`) while the axis kept the grouped column. BIcraft now does the same on a chart that
+  shows the column in `Category` with an empty legend (`bound` is `["Series"]`); elsewhere the
+  group still takes the column's place (BIcraft's own choice, not observed in Desktop).
+  Desktop's field in the legend is a `GroupRef` (`{"GroupRef": {"Expression": {"SourceRef":
+  {"Entity": "Sales"}}, "Property": <group column>, "GroupedColumns": [<the grouped column>]}}`);
+  BIcraft writes a plain `Column` of the group column, which Desktop also reads and draws (the
+  table visual of the synthetic report showed the group column that way).

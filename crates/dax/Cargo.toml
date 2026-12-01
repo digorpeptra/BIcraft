@@ -1,9 +1,15 @@
 [package]
 name = "bicraft-dax"
-description = "L2: DAX lexer, parser and binder (validation against a semantic model)"
+description = "DAX lexer, parser and binder that validates expressions against a Power BI semantic model; part of BIcraft"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
+keywords = ["power-bi", "dax", "parser", "tabular"]
+categories = ["parser-implementations"]
 
 [dependencies]
 bicraft-model.workspace = true

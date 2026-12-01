@@ -158,13 +158,29 @@ fn without_credentials_or_with_windows_auth_it_says_what_to_do() {
         .unwrap_err();
     assert!(e.contains("source.credentials"), "{e}");
     assert!(srv.seen().logins.is_empty());
+    // a Windows account is stored; this server takes SQL logins only and refuses it
+    let c = run(
+        &mut s,
+        "source.credentials",
+        json!({"server": srv.server(), "user": r"CONTOSO\ada", "password": "pw", "authentication": "windows"}),
+    );
+    assert_eq!(c["authentication"], "windows");
     let e = s
         .execute(
-            "source.credentials",
-            &json!({"server": srv.server(), "user": "x", "authentication": "windows"}),
+            "source.navigate",
+            &json!({"kind": "sqlserver", "server": srv.server(), "database": "Sales"}),
         )
         .unwrap_err();
-    assert!(e.contains("Windows"), "{e}");
+    assert!(e.contains("Login failed"), "{e}");
+    for bad in [json!(r"\ada"), json!(r"CONTOSO\"), json!("a\u{1}b")] {
+        assert!(
+            s.execute(
+                "source.credentials",
+                &json!({"server": srv.server(), "user": bad, "authentication": "windows"}),
+            )
+            .is_err()
+        );
+    }
     // stored then cleared
     credentials(&mut s, &srv);
     let c = run(

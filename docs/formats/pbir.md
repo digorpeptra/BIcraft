@@ -150,23 +150,31 @@ matrix with a two-level hierarchy on its rows).
 the public `semanticQuery` schema's `QueryArithmeticExpression` (operator 3 is Divide) and
 `QueryScopedEvalExpression` ("evaluates an expression in a specified scope"; the scope "can
 only be Columns"); `crates/pbir/schemas/semanticQuery/1.4.0/schema.json`. BIcraft reads and
-writes three scopes as `FieldBinding::show_as`: empty (percent of grand total), the grouping
-fields of the matrix's `Columns` role in order (percent of column total) and those of its
-`Rows` role (percent of row total). A grouping field is a plain column or a hierarchy level:
-a level is written in the scope as its projection's own `HierarchyLevel` expression, every
-level of the role whether shown or not (a level groups by its column; *inferred*, no
-Desktop-saved scope over hierarchy levels has been seen); any other `Arithmetic` stays an `Other` field, written as
-read. A reused projection's scope is rewritten when the role's columns change. A new
-projection is named `Divide(Sum(T.C), ScopedEval(Sum(T.C), [T.Col, …]))` with
-`nativeQueryRef` `%GT Sum of C` (`%CT`, `%RT`), the prefixes Desktop shows; the field and its
-percentage are two select items. Power BI Desktop 2.159.1231.0 (Store, 2026-11-23, black box:
-a PBIP BIcraft wrote) reads both forms BIcraft writes as its own quick calculations: a matrix's
-percent of column total shows each column summing to 100 %, a chart's percent of grand total
-the shares of the total, and the field well names them with Desktop's localized prefix ("%TG
-Total" in French), naming the quick calculation by its kind. *Not yet checked
-against a file Desktop saved itself* (the operand order and `queryRef` it forms, the scope it
-writes for a column total); reading accepts only the shape above, so a different Desktop form
-stays raw and round-trips unchanged. The legacy layout carries the same expression in
+writes three scopes as `FieldBinding::show_as`: empty (percent of grand total), and
+`[{"RoleRef": {"Role": "Columns"}}]` (percent of column total) or `[{"RoleRef": {"Role":
+"Rows"}}]` (percent of row total), the role whose fields the total keeps, so every column and
+hierarchy level of the role is in scope. The projection keeps its field's `queryRef`
+(`Sum(Sales.Amount)`, `Sales.Total`) and its `nativeQueryRef` takes the kind's prefix
+(`%GT Sum of C`, `%CT`, `%RT`; Desktop writes its UI language's, `%TG`, `%TC`, `%TL` in
+French, and shows its own whatever the file says). The field and its percentage are two select
+items. Any other `Arithmetic` stays an `Other` field, written as read. BIcraft's form before
+2026-12-01 (the role's grouping fields listed in the scope, a `Divide(…)` `queryRef`) is still
+read and rewritten in the current form.
+
+**Seen in Desktop.** Power BI Desktop 2.160.1151.0 (Store, French UI, 2026-12-01, black box: a
+PBIP BIcraft wrote, the options set through Desktop's field well menus, the PBIP Desktop saved
+read back): a matrix's Show value as > Percent of column total and of row total, a column
+chart's Percent of grand total (the only kind its menu offers next to No calculation), and Show
+items with no data on a matrix's Rows and Columns and on a table's Values. Desktop saved the
+`Arithmetic` / `ScopedEval` above with the `RoleRef` scopes, the field's own `queryRef` and
+`showAll: true` on the role; besides, it added `"active": true` to the column projections and a
+default `sortDefinition` on the chart. BIcraft's writer now produces the same queries (minus
+those two additions and the prefix language), and Desktop drew BIcraft's file with the same
+percentages as its own. A matrix with `showAll` and a percent of a column or row total lists the
+empty category with blank cells and no warning (only the chart's grand total with `showAll` is
+flagged, as below). Desktop 2.160's value menu also offers *Customize total calculation*, which
+BIcraft does not model. (2.159.1231.0, 2026-11-23, had already drawn BIcraft's earlier form.)
+The legacy layout carries the same expression in
 `prototypeQuery.Select` (the `SourceRef` aliases resolved as for any field).
 
 **Show items with no data.** The role object's `showAll: true` (`queryState.<role>.showAll`, the
@@ -178,10 +186,11 @@ empty categories of a table's role with `showAll` BIcraft wrote, but in a chart 
 shown as a percentage of the grand total it leaves them out and flags the visual with a warning
 icon, whose details say the two options are not compatible and ask to remove the quick
 calculation or untick the option. BIcraft's preview does the same and both commands warn
-(`warnings`) when they make that pair; the percentages of a column or row total with `showAll`
-were not tried. In a matrix, each subtotal level lists the members with no data of its
+(`warnings`) when they make that pair; a matrix's percent of a column or row total with `showAll`
+lists the empty members with blank cells and no warning (2.160.1151.0, 2026-12-01, above). In a matrix, each subtotal level lists the members with no data of its
 show-all fields too (a blank subtotal), so a collapsed level shows the empty members its leaf
-rows list (BIcraft's reading; not tried in Desktop).
+rows list (Desktop 2.160.1151.0 does the same: a collapsed matrix of Category and Region with
+`showAll` on Rows lists the empty category with a blank subtotal, 2026-12-01).
 
 **Visual calculations.** A projection whose field is `{"NativeVisualCalculation": {"Language":
 "dax", "Expression": E, "Name": N}}` (the public `semanticQuery` schema's
@@ -323,7 +332,7 @@ corpus (`linearGradient2` with `nullColoringStrategy`). Implemented in
 |---|---|
 | Minimum / Center / Maximum: lowest, middle, highest value | the stop without `value` (`linearGradient2` / `linearGradient3` `min`, `mid`, `max` `{color}`) |
 | Minimum / Center / Maximum: Number | the stop's `value` literal beside its `color` |
-| Minimum / Center / Maximum: Percent (**inferred**) | the stop's `value` is the Percent rules' bound below over the gradient's `Input`, beside its `color` |
+| Minimum / Center / Maximum: Percent (BIcraft's; not in Desktop 2.160's dialog) | the stop's `value` is the Percent rules' `RangePercent` bound below over the gradient's `Input`, beside its `color` |
 | How should we format empty values? | `nullColoringStrategy.strategy` `'asZero'`, `'noColor'` or `'specificColor'` with `color`; Don't format writes nothing |
 | Apply to | the selector's `dataViewWildcard.matchingOption` 1 (values), 0 (values and totals), 2 (totals) |
 | If value `op` x and `op2` y | one `Conditional` case whose condition is `And` of two `Comparison`s (kinds 0 `=`, 1 `>`, 2 `>=`, 3 `<`, 4 `<=`); "is blank" compares with a `null` literal |
@@ -331,19 +340,35 @@ corpus (`linearGradient2` with `nullColoringStrategy`). Implemented in
 | Data bars | `columnFormatting.dataBars` with `selector.metadata` only: `positiveColor`, `negativeColor`, `axisColor`, `reverseDirection`, `hideText` (Show bar only), `minValue` / `maxValue` when a number |
 | Web URL | `values.webURL` `{expr: <field>}` |
 
-Rules' **Percent** bounds (a percent of the range from the lowest to the highest value,
-Microsoft Learn) are written since 2026-11-25 (G54) as BIcraft's own shape built from the
-semantic query schema's `Arithmetic` (operators 0 add, 1 subtract, 2 multiply) and
-`Aggregation` (functions 3 min, 4 max) of the rule's field: the bound `p` is
-`Min + (Max - Min) * (p / 100)`, the literal `p / 100` a `D` number. The decoder reads exactly
-that shape back as `percent: true`; any other expression stays untouched in the file. No public
-source gives Desktop's own shape, so a file Desktop formats may differ (black-box oracle to
-run). The gradient's **Percent** stops (since 2026-11-27, G54) take the same shape as the
-stop's `value`, an expression where a Number stop has a literal: the schemas type the stop's
-`value` as a number and give no Percent form, so this is BIcraft's inference, read back only in
-that exact shape (`{color, value, percent: true}` in `visual.conditional`); the viewer places
-the stop at `p` % of the visual's lowest to highest value. Percentile stops are not written. The data bars', icons', percent and two-condition rules' shapes **were not
-compared with a file Desktop formatted** through these dialogs.
+Rules' **Percent** bounds ("Percent" beside a rule's value; Power BI Desktop 2.160.1151.0,
+2026-12-01, a table's font colour rule `>= 20 Percent and < 60 Percent` on our synthetic model,
+saved and read back) are a `RangePercent` of the rule's field:
+
+```json
+{"RangePercent": {
+  "Min": {"ScopedEval": {"Expression": {"Aggregation": {
+           "Expression": {"ScopedEval": {"Expression": <field>, "Scope": [{"AllRolesRef": {}}]}},
+           "Function": 3}}, "Scope": []}},
+  "Max": <the same with Function 4>,
+  "Percent": 0.2}}
+```
+
+`Percent` is the fraction (a JSON number, 20 % → 0.2). BIcraft writes that shape since
+2026-12-01 and reads it as `percent: true`; it still reads the `Min + (Max - Min) * p`
+`Arithmetic` it wrote from 2026-11-25: Desktop 2.160 drew nothing at all for a column chart
+whose rules had that shape and read such gradient stops as the lowest and highest value. The
+rules' value types in Desktop 2.160 are Number and Percent (no Percentile).
+
+The gradient's **Percent** stops (since 2026-11-27, G54) take the same shape as the stop's
+`value`. Desktop 2.160.1151.0's gradient dialog offers no Percent or Percentile stop (Minimum:
+Lowest value or Custom; Maximum: Highest value or Custom; a Custom stop is saved as a `D`
+literal). It drew a table's background gradient whose minimum BIcraft wrote as a 50 %
+`RangePercent` and whose maximum was the highest value (the values below 50 % in the minimum
+colour), but **no colour at all** when both stops were `RangePercent` (50 % and 90 %, with or
+without `nullColoringStrategy`); its dialog shows such stops as the lowest and highest value. The viewer places the stop at `p` % of the visual's
+lowest to highest value. Percentile stops are not written. Desktop also writes the gradient's
+`nullColoringStrategy` (`'asZero'`) when the dialog is confirmed. The data bars' and icons'
+shapes **were not compared with a file Desktop formatted** through these dialogs.
 
 ### Conditional formats of the container and of labels
 
@@ -398,6 +423,26 @@ M11.20).
 | Vertical alignment | `objects.displayArea[0].properties.verticalAlignment` | `'Top'` / `'Middle'` |
 | Page size | `page.json` `width`, `height` | 16:9 = 1280 × 720, 4:3 = 960 × 720, Letter = 816 × 1056, Tooltip = 320 × 240 (the theme schema's `pageSize.pageSizeTypes`; BIcraft writes only the dimensions) |
 
+### Shapes in Desktop
+
+Power BI Desktop 2.160.1151.0 (Store edition, 2026-12-01) drew the 23 tile shapes of a PBIX
+`bicraft` wrote (`shape.add`, 180 × 140 each, no adjustment, fill or outline written), captured
+with `tools/render-oracle/capture.ps1` and measured on the capture. Without adjustments Desktop's
+rounded and cut corners are a quarter of the shorter side (`rectangleRounded`, `tabCutCorner`,
+`tabCutTopCorners`, `tabRoundCorner`, `tabRoundTopCorners`: about 35 px), the by-pixel tiles
+about 27 px (`rectangleRoundedByPixel`) and 25 px (`tabCutTopCornersByPixel`), and the arrow's
+head, like the chevron's and the pentagon arrow's point, half the height (45° sides); BIcraft drew
+smaller corners (a twentieth of the shorter side, 10 px, a fifth) and a head of 40 % of the width,
+and takes Desktop's sizes since (`default_corners_and_arrow_head_follow_desktop`). How a written
+adjustment maps to a size, and what Desktop's Format pane shows as the default percentage, were
+not observed. Alike in both: the rectangle, oval, line, triangles, chevron, pentagon arrow,
+trapezoid and pill. Still different: the heart (Desktop's lobes are fuller, its notch shallower
+and its point rounded), the speech bubble (Desktop's body is about 89 % of the height with a
+narrow tail from 12 % to 25 % of the width whose tip is under its left end; BIcraft's 80 %, tail
+from 15 % to 35 %), and smaller offsets on the pentagon (shoulders at 34 % of the height, not
+38 %), hexagon and parallelogram (slant about 41 px, not 45) and octagon (cut about 46 px, not
+41).
+
 Image bytes are untrusted. `image.add`, `image.set` and `page.format` take at most 16 MB, type
 the bytes by their content (PNG, JPEG, GIF, WebP, SVG; a `.png` name on text is refused) and
 decode them with the renderer's decoder before storing them (raster: at most 16 million pixels
@@ -425,6 +470,33 @@ file was compared; defaults marked *inferred* are our choice.
 | `cross_report_drillthrough` | Cross-report drillthrough (of the target report) | `settings.useCrossReportDrillthrough`, written either way | off (*inferred*) |
 | `allow_change_filter_types` | Filtering experience: "Allow users to change filter types" | `settings.allowChangeFilterTypes`, written either way | off (*inferred*, like `defaultDrillFilterOtherVisuals`; a new report writes `true`) |
 | `filter_pane_visible` | the eye next to Filters (hidden from readers in reading mode) | the `objects.outspacePane[]` entry without a selector: `properties.visible` `{"expr": {"Literal": {"Value": "false"}}}` when hidden, removed when shown (an entry left empty goes) | shown |
+
+The other `ExplorationSettings` keys each have a parameter (G63, 2026-12-01). Their meanings are
+the schema's descriptions; the defaults of an absent key are *inferred* (no Desktop file was
+compared), except `hideVisualContainerHeader`, which Desktop leaves out of PBIR when `false`
+(`crates/layout-bb/src/read.rs`, `SETTING_DEFAULTS`):
+
+| Parameter | `report.json` `settings` | Absent means | BIcraft's viewer |
+|---|---|---|---|
+| `hide_visual_header` | `hideVisualContainerHeader` (written either way) | shown | a reader's window draws no visual header (neither More options and Focus mode nor the drill icons); the right-click menu stays |
+| `filter_pane_search` | `disableFilterPaneSearch: true` when off, removed when on | on (*inferred*) | the Filters pane has no search box, for the author and readers |
+| `comments` | `isReportAnnotationsDisabled: true` when off, removed when on | on (*inferred*) | nothing (a service feature) |
+| `modern_visual_header` | `useStylableVisualContainerHeader` | off (*inferred*; a new report writes `true`) | nothing |
+| `enhanced_tooltips`, `scaled_tooltips` | `useEnhancedTooltips`, `useScaledTooltips` | off (*inferred*) | nothing |
+| `filter_pane_hidden_in_edit_mode` | `filterPaneHiddenInEditMode` | off | nothing (the schema's description, "Hide the filter pane in view mode", does not match the key's name; not observed) |
+| `pages_position` | `pagesPosition`: `PagesPane` or `Bottom`; `null`/`""` removes it | the service's choice | nothing |
+| `automated_insights`, `default_aggregate_names`, `developer_mode`, `display_units_none` | `allowAutomatedInsightsNotification`, `useDefaultAggregateDisplayName`, `enableDeveloperMode`, `defaultDisplayUnitsToNone` | off (*inferred*) | nothing |
+| `query_limit`, `custom_memory_limit`, `custom_timeout_limit` | `queryLimitOption` (`None`, `Shared`, `Premium`, `SQLServerAS`, `AzureAS`, `Custom`, `Auto`), `customMemoryLimit`, `customTimeoutLimit` (texts) | none | nothing (BIcraft's engine has its own limits) |
+| `default_perspective`, `locale` | `defaultDataExplorePerspective`, `locale` (texts) | none | nothing |
+| `field_parameter_skip_levels` | `fieldParameterReportSettings.skipHierarchyLevelPersistence` | off (*inferred*) | nothing |
+
+What the viewer applies of the earlier settings: the interaction defaults, `export_data`
+(`visual.export_data` and the Export data dialog), `filter_pane_visible` and
+`allow_change_filter_types` (a reader's Filters pane and `view.interact filter`). Not applied,
+for want of the feature in BIcraft: `persistent_filters` (no BIcraft host keeps a reader's
+filters between sessions, which is what the setting off asks; on is a service behaviour),
+`personalize_visuals` (no personalize pane) and `cross_report_drillthrough` (`view.interact
+drillthrough` refuses cross-report pages).
 
 Desktop's View › Filters only hides the pane while editing and is not saved (Learn); BIcraft's
 pane toggles are window preferences. A legacy layout keeps the same keys in `config.settings` and
@@ -677,8 +749,17 @@ formatting), filters and bookmarks, with `From` aliases resolved:
 - `PropertyVariationSource`: the column has a variation of that `Name`.
 
 A missing hierarchy or level in a visual's query: Desktop shows "one or more fields have a
-problem" in the visual, so these are errors (warnings in bookmarks). Variations were not tried in
-Desktop (the test model had no auto date tables); they follow the same rule. A missing table or
+problem" in the visual, so these are errors (warnings in bookmarks). Variations, tried in Power BI
+Desktop 2.160.1151.0 (Store, 2026-12-01) on a PBIP BIcraft wrote, with a date table of its own
+made a variation by hand in the TMDL (`showAsVariationsOnly` on the table and
+`joinOnDateBehavior: datePartOnly` on the relationship: without them Desktop did not open the
+project): a table visual bound to the variation's hierarchy level (`HierarchyLevel` over
+`Hierarchy` over `PropertyVariationSource`) draws the years; with a variation `Name` the column
+lacks, or a level its hierarchy lacks, the visual shows "one or more fields have a problem", as
+`report.validate`'s errors say. The same three bound as a `Column` over the
+`PropertyVariationSource` (an auto date/time level without its hierarchy) drew an empty visual
+with no message, the resolved one too, so that form's verdicts (errors for a wrong name or column,
+nothing for a resolved one) are not confirmed by Desktop; BIcraft never writes that form. A missing table or
 column is reported once, by the field check, not again as a hierarchy.
 
 ### Bookmarks
@@ -696,31 +777,41 @@ It listed all nine in the bookmarks pane and applied each with no error: a missi
 leaves the current page shown; broken filters are ignored and the visuals still show their data.
 Saving the unmodified project wrote nothing. So every bookmark finding is a **warning**.
 
-**Drill states (G55, 2026-11-25).** `bookmark.capture` / `bookmark.update` write the reader's
-drill of a visual into its `visualContainers` entry, in the bookmark schema 2.1.0's
-`VisualContainerState`: `singleVisual.activeProjections` (role → the active fields, as
-`QueryExpressionContainer`s), `singleVisual.expansionStates` for a matrix whose rows are
-expanded, and the drilled values as `filters.byExpr` entries (`{name, type: "Categorical",
-expression, filter, howCreated: 2}`; 2 is the filter schema's third origin, `Drill`, read from
-the order of its `howCreated` strings). `bookmark.apply` and `view.interact {action: "bookmark"}`
-read them back into the view's drill (a bookmark without them resets the visual's drill), within
-the Data option. This shape is BIcraft's reading of the public schemas: **no file Desktop saved
-with a drilled visual was compared**.
+**Drill states (G55, 2026-11-25; checked in Desktop 2026-12-01).** `bookmark.capture` /
+`bookmark.update` write the reader's drill of a visual into its `visualContainers` entry, in the
+bookmark schema's `VisualContainerState`: `singleVisual.activeProjections` (role → the active
+fields, as `QueryExpressionContainer`s), `singleVisual.expansionStates` for a matrix whose rows
+are expanded, and the drilled values as `filters.byExpr` entries (`{name, type: "Categorical",
+expression, filter, howCreated: 2}`; 2 is the filter schema's third origin, `Drill`).
+`bookmark.apply` and `view.interact {action: "bookmark"}` read them back into the view's drill (a
+bookmark without them resets the visual's drill), within the Data option.
 
-The drill mode (drill down on click, the reader's ↓ toggle) is captured since 2026-11-27. The
-bookmark schema has no property for it (`SingleVisualConfigState` is closed; `isDrillDisabled`
-turns drilling off, which is another thing), so BIcraft writes it as a formatting-object update
-of its own, which the schema allows (`DataViewObjectDefinitions` takes any object name):
+Power BI Desktop 2.160.1151.0 (2026-12-01), on our synthetic column chart (axis Category,
+Product; drill mode on, a click on one category, then Bookmarks › Add and save):
 
-```json
-"singleVisual": { "objects": { "merge": {
-  "bicraftDrill": [ { "properties": { "drillMode": { "expr": { "Literal": { "Value": "true" } } } } } ] } } }
-```
+| Where | What Desktop saved |
+|---|---|
+| `visual.json` | `"active": true` on **both** axis projections (the level drilled into stays active above the shown one) and a `filterConfig` filter `{name, field: <Category column>, type: "Categorical", filter: <In 'value'>, howCreated: "Drill"}` |
+| bookmark `activeProjections` | both levels, top first (`{"Category": [<Category>, <Product>]}`) |
+| bookmark `filters.byExpr` | the drill filter (`howCreated: 2`, with `expression` and `filter`), plus `howCreated: 0` entries without a filter for the visual's other fields (Product `Categorical`, the measure `Advanced`) |
+| bookmark rest | `singleVisual.visualType` and `objects: {}`; `options: {targetVisualNames: [<visual>], preserveNewVisualVisibility: true}`; schema 2.2.0, `explorationState.version` 1.3; a top-level `objects.merge.outspacePane` `expanded false` |
 
-`bookmark.apply` and `view.interact {action: "bookmark"}` turn the mode on for a container that
-has it and off for one that has not (within the Data option). **Not seen in a Desktop file**:
-whether Desktop's bookmarks keep the drill mode, and where, is not known; Desktop is expected to
-ignore an object no visual declares.
+Desktop draws the drilled chart as the shown level's members labelled with the value drilled
+into under them (a two-level axis filtered to that value). BIcraft writes the same `active`
+flags and `activeProjections` and reads them back as the drill (a `Drill` filter on an active
+level above the last one makes that level drilled into, not expanded), so its evaluator shows
+the same two-level rows. It does not write the `howCreated: 0` entries, `visualType`, the
+`options` Desktop adds or `outspacePane`; it still writes bookmark schema 2.1.0.
+
+**The drill mode** (drill down on click, the ↓ toggle) is not part of a bookmark: Desktop saved
+nothing for it, and applying the bookmark left the mode as it was, whether on or off
+(2.160.1151.0). BIcraft does the same since 2026-12-01; from 2026-11-27 it had written the mode
+as a formatting object of its own (`singleVisual.objects.merge.bicraftDrill`), which older
+bookmarks may still hold: it is kept as written and no longer applied.
+
+**A chart without `active` flags.** On a hierarchy axis with no projection marked, Desktop
+showed the top level only (three categories) before drilling, as it does for a matrix; BIcraft's
+evaluator draws every level of such a chart (`preview::drilled_out`; not changed here).
 
 ### Bookmark display mode and sort
 

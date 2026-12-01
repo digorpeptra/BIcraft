@@ -16,10 +16,10 @@ built the same way, have their own note ([waterfall-gauge.md](waterfall-gauge.md
 |---|---|---|---|---|---|
 | display name | BIcraft Org Chart | BIcraft Venn | BIcraft Marimekko | BIcraft Calendar Heatmap | BIcraft Sankey |
 | guid (visual type) | `bicraftOrgChart3C8E1A6F2D4B9E7A5C1F0D2B` | `bicraftVenn9A2E4C6B8D1F3A5E7C9B0D2F` | `bicraftMarimekko5D7F9B1E3A6C8E0B2D4F6A` | `bicraftCalendarHeatmap1E3B5D7F9A2C4E6B8D0F` | `bicraftSankey7B3D5F1A9C2E4B6D8F0A1C3E` |
-| version | 1.3.6.0 | 1.3.5.0 | 1.3.6.0 | 1.3.4.0 | 1.3.8.0 (each raised on 2026-11-25 for the runtime's text settings it bundles, G119, nothing it draws changed; the Sankey's 1.3.7.0, 2026-11-26, places its labels beside the plot, below; each raised again on 2026-11-27 for the runtime's number formatting, which reads commas right after the last decimal placeholder as scaling commas) |
+| version | 1.3.6.0 | 1.3.6.0 (four sets, 2026-12-01) | 1.3.6.0 | 1.3.5.0 (week ranges and fiscal years, 2026-12-01) | 1.3.8.0 (each raised on 2026-11-25 for the runtime's text settings it bundles, G119, nothing it draws changed; the Sankey's 1.3.7.0, 2026-11-26, places its labels beside the plot, below; each raised again on 2026-11-27 for the runtime's number formatting, which reads commas right after the last decimal placeholder as scaling commas) |
 | data roles (at most one field each) | `id`, `parent` (Grouping, required), `label` (Grouping), `value` (Measure) | `item`, `set` (Grouping, required) | `category` (Grouping, required), `series` (Grouping), `value` (Measure, required) | `date` (Grouping, required), `value` (Measure, required) | `source`, `destination` (Grouping, required), `weight` (Measure, required) |
 | data view | categorical: categories `id`, `parent`, `label` (top 1,000), values `value` | categorical: categories `item`, `set` (top 5,000) | categorical: categories `category`, `series` (top 3,000), values `value` | categorical: category `date` (top 4,000), values `value` | categorical: categories `source`, `destination` (top 3,000), values `weight` |
-| format objects | `nodes`: `fill`, `fontColor`, `fontSize`, `showValues`; `tree`: `levels`, `toggled`, `compact`, `leftToRight` | `sets`: `color1`–`color3`, `proportional`; `labels`: `show`, `fontSize` | `colors`: `series1`–`series6`; `labels`: `show`, `fontSize`; `legend`: `show`; `columns`: `sort`, `widthAxis` | `colors`: `low`, `high`, `empty`; `legend`: `show`; `range`: `months`, `sundayFirst` | `nodes`: `width`, `padding`; `colors` (since 1.3.4.0): `node1`–`node12`; `links`: `colorBy` (enumeration `source`, `destination`, `fixed`), `fill`, `opacity`; `labels`: `show`, `fontSize` |
+| format objects | `nodes`: `fill`, `fontColor`, `fontSize`, `showValues`; `tree`: `levels`, `toggled`, `compact`, `leftToRight` | `sets`: `color1`–`color4` (`color4` since 1.3.6.0), `proportional`; `labels`: `show`, `fontSize` | `colors`: `series1`–`series6`; `labels`: `show`, `fontSize`; `legend`: `show`; `columns`: `sort`, `widthAxis` | `colors`: `low`, `high`, `empty`; `legend`: `show`; `range`: `months`, `sundayFirst`, `weeks`, `fiscalStart` (both since 1.3.5.0) | `nodes`: `width`, `padding`; `colors` (since 1.3.4.0): `node1`–`node12`; `links`: `colorBy` (enumeration `source`, `destination`, `fixed`), `fill`, `opacity`; `labels`: `show`, `fontSize` |
 | look (all five, since 1.1.0.0) | `style`: `preset`, `palette`, `rounded`, `gradient`, `shadow`, `animation`, `card`, `pills` (since 1.2.0.0), the layouts' options `stylePreset` … `stylePills`, and the input's `theme` (`{colors, background?}`); see [visual-look.md](visual-look.md). A colour left unset is the look's (the theme's first colours); Minimal draws what 1.0.3.0 drew | | | | |
 
 Each package holds `src/visual.ts` (the `IVisual` class, `chart_pack/<kind>_visual.ts` in the
@@ -70,9 +70,9 @@ Each layout exists twice, in `crates/render/src/chart_pack/<kind>.rs` and
 
 `rows` holds one array per data row with the cells of the kind's roles in the order of the table
 above (null for an unbound role); `options` the format properties under their layout keys
-(`color`, `textColor`, `fontSize`, `showValues`, `levels`, `toggled`, `compact`, `leftToRight`; `color1`–`color3`,
+(`color`, `textColor`, `fontSize`, `showValues`, `levels`, `toggled`, `compact`, `leftToRight`; `color1`–`color4`,
 `proportional`, `showCounts`, `fontSize`; `color1`–`color6`, `showLabels`, `fontSize`, `showLegend`, `sortColumns`,
-`widthAxis`; `low`, `high`, `empty`, `showLegend`, `monthsOnly`, `sundayFirst`; `nodeWidth`,
+`widthAxis`; `low`, `high`, `empty`, `showLegend`, `monthsOnly`, `sundayFirst`, `weeksOnly`, `fiscalStart`; `nodeWidth`,
 `nodePadding`, `nodeColor1`–`nodeColor12`, `linkColor`, `linkFill`, `linkOpacity`, `showLabels`, `fontSize`); `lang` is `fr` for a French host locale (BIcraft's renderer: the snapshot's UI
 language), else `en`. In Power BI the visual builds it from the data view (a `Date` as ISO text on
 its own clock); in BIcraft the snapshot carries `chart_pack: {kind, visual, options}` (read from
@@ -146,9 +146,20 @@ list in its view state, as the visual does where the host persists nothing.
 ### Venn diagram
 
 - Sets: the distinct non-empty `set` values (at most 50, in row order), each with its distinct
-  non-empty items (at most 5,000 rows read). The three largest are drawn (ties: the first seen),
-  in the order they were seen; `N more sets not drawn` / `N autres ensembles non dessinés` says
-  how many were left out.
+  non-empty items (at most 5,000 rows read). The four largest are drawn (ties: the first seen;
+  three until 1.3.5.0), in the order they were seen; `N more sets not drawn` / `N autres
+  ensembles non dessinés` says how many were left out.
+- Four sets (since 1.3.6.0; BIcraft's own approximate layout, not area-proportional): four equal
+  ellipses of semi-axes 1.43 and 0.68 tilted 45°, the first centred at (−0.33, 0.38) and leaning
+  down to the right, the second and third crossed at (0, 0) leaning down to the right and to the
+  left, the fourth at (0.33, 0.38) leaning down to the left (y down). The parameters were chosen
+  by a search over symmetric arrangements for the largest smallest region on a grid; every one
+  of the fifteen regions exists (the smallest about 4.3 % of the union). Each count is written at
+  a fixed point of its region, the grid point farthest from every edge, kept as a table in both
+  drawers (`REGION_POINTS`). The ellipses (half-widths `√((a² + b²) / 2)` beyond their centres)
+  are scaled to fit the area and centred, each a 72-point polygon at opacity 0.35 (Minimal) or
+  0.28 with a 1.5 px (Bold 2 px) outline of its colour; `color4` (Fourth set, Quatrième ensemble)
+  defaults to the look's fourth colour. Five sets or more draw the four largest and the note.
 - By default the circles never depend on the counts, so the drawing does not move when the data
   changes: with the area below the legend (`w − 16` × `h − 38`, 14 px less with the note) of centre
   (cx, cy), one set is a circle of radius `min(w, h) / 2`; two sets have radius
@@ -208,6 +219,17 @@ selection by category and series).
 - Cell size `min(24, (w − 46) / weeks, (block − 22) / 7)`, gap 2 px from 10 px, 1 px from 4 px;
   nothing is drawn below 2 px. A day with data is coloured from `low` to `high` by
   `(v − min) / (max − min)` (1 when all are equal); a day without data takes `empty`.
+- Week ranges (`range.weeks`, layout key `weeksOnly`, off by default, since 1.3.5.0; Only the
+  weeks with data, Seulement les semaines avec des données): only the days from the first day of
+  the first week with data (Monday, or Sunday with `sundayFirst`) to the last day of the last
+  week with data, within the drawn years; it takes the place of `range.months` when both are on.
+- Fiscal years (`range.fiscalStart`, 1–12, default 1, since 1.3.5.0; First month of the year (1
+  to 12), Premier mois de l'année (1 à 12)): with a first month m above 1, each block is a fiscal
+  year from the first of month m to the day before it a year later, named after the calendar
+  year it ends in (`FY2026`, French `Ex. 2026`), its months in fiscal order (July first for 7);
+  the latest four are drawn, and the months and weeks ranges apply within them. In Minimal the
+  gutter widens to the heading plus 4 px when it is wider than 30 px. With 1, every drawing is
+  as before.
 - Legend (`show`): the minimum, five swatches from `low` to `high` and the maximum at the bottom
   right, when they fit.
 
@@ -439,6 +461,15 @@ are 1.3.2.0 since, for their label size ("Seen in Desktop").
   only and Sunday-first rows; the Sankey's columns by longest path and heights by flow, ribbons
   of 34 points a piece inside the visual, no overlap in a column, cycles and self links left out with the
   note (EN, FR), a crossing removed by the sweeps, the options, and the caps under 20,000 rows.
+- 2026-12-01 (G109): `venn_counts_each_region_and_keeps_the_four_largest_sets` (fifteen regions,
+  red on 1.3.5.0, which drew three sets) and `venn_four_sets_draw_every_region_with_its_count_inside_it`
+  (each region's point in exactly its ellipses, in the layout's units and on the drawn polygons,
+  at four sizes and three presets; the ellipses independent of the counts);
+  `calendar_week_ranges_and_fiscal_years` (two weeks of 14 days either week start, weeks over
+  months, a July fiscal year of 366 days headed `FY2024` / `Ex. 2024` with July first, texts
+  inside); 5 golden cases (`venn_four`, `venn_four_bold_fr`, `calendar_weeks`, `calendar_fiscal`,
+  `calendar_fiscal_weeks_fr`), and `venn_more_fr` redrawn with four sets (listed in
+  `look_minimal_tests.rs` as changed on purpose).
 - `crates/engine/tests/report/chart_pack_tests.rs`: 46 golden layouts (since 1.0.3.0 three with
   date cells under their format strings; 9 of them Sankey's, one at a narrow 264 px). Since
   1.2.0.0 every Sankey case is checked in Rust and TypeScript for two ribbons sharing a slot of a
@@ -595,5 +626,56 @@ Driven through the WebView2 DevTools port as above.
   was not checked.
 
 The G110, G113, G115, G116 and G117 changes of 2026-11-25 (dumbbell 1.3.2.0, Sankey 1.3.4.0,
-Scatter+ 1.0.1.0, Line / Area+ 1.0.2.0, Waterfall+ 1.0.1.0) were checked by their tests, not yet
-in Desktop.
+Scatter+ 1.0.1.0, Line / Area+ 1.0.2.0, Waterfall+ 1.0.1.0) were checked by their tests then, and
+in Desktop on 2026-12-01 (below).
+
+### The 2026-11-25 changes in Desktop (2026-12-01)
+
+Power BI Desktop 2.160.1151.0 (Store edition, French UI), from a PBIX `bicraft` wrote with the
+packages of this tree (dumbbell 1.3.6.0, Sankey 1.3.8.0, Scatter+ 1.0.4.0, Line / Area+ 1.0.5.0,
+Waterfall+ 1.0.4.0, Spec 1.5.1.0), one page per visual, the golden cases' data in synthetic
+tables; each page captured with `tools/render-oracle/capture.ps1` and compared by eye with
+`bicraft-cli render --lang fr-FR` of the same file. High contrast was not checked (it is a
+Windows setting; switching it would disturb the machine's user).
+
+- **Dumbbell (G110).** The thirteen close rows of `dumbbell_crowded` at 360 × 200 (Modern) and
+  360 × 260 (Minimal with value chips), and the twenty rows of `dumbbell_overfull` at 360 × 200:
+  the start labels that fit stay inside the plot with their leader lines and the others are
+  left out, nothing is drawn above the plot or past the frame, in Desktop as in
+  `bicraft-cli render` (same labels kept, same positions). Alike in both: at twenty rows the
+  category names overlap each other (they are not thinned).
+- **Sankey node colours (G113).** The ten links of `sankey_node_colors` with `colors.node1`
+  `#112233` and `colors.node4` `#C00000` set through `visual.format`: Coal and Gas (the first and
+  fourth nodes seen) drew in those colours with their links following them, the other nodes in
+  the palette, in Desktop as in `bicraft-cli render`.
+- **Scatter+ R² (G115).** The five points of `scatter_trend_labels` with the trend and the top
+  five labelled: `R² = 1.00` sits at the plot's top right, clear of Eve's label at the right edge,
+  in Desktop as in `bicraft-cli render`. Alike in both: the R² keeps a decimal point under the
+  French UI, and Ann's label at the axes' corner touches the trend line.
+- **Stacked Line / Area+ (G116).** The rows of `line_stacked_lines_fr` (three series over three
+  months, B missing in February, C negative in January) as stacked lines with markers and every
+  label, and as stacked areas with the lowest and highest labels: each series stands on the ones
+  before it, its labels with its own values, B's missing month drawn straight across, the
+  areas down to the series below, in Desktop as in `bicraft-cli render`.
+- **Waterfall+ (G117).** `wf_thousands_fr`'s steps (1,200, −450, 300.5, format `#,0`) vertical:
+  the axis reads `1 000` and `1 500` and the labels `+1 200` and `1 051`, grouped as the French
+  UI groups digits; `wf_small_fall_horizontal`'s steps horizontal: the small fall's `-5` sits
+  right of its bar, clear of its name, and the large fall's `-300` left of its bar inside the
+  plot; in Desktop as in `bicraft-cli render`.
+
+### Venn 1.3.6.0 and calendar 1.3.5.0 in Desktop (2026-12-01)
+
+Power BI Desktop 2.160.1151.0 (Store edition, French UI, 2026-12-01), from a PBIX `bicraft` wrote (synthetic `#table` data, a page per kind), each page captured with `tools/render-oracle/capture.ps1` and compared with `bicraft-cli render --lang fr-FR` of the same file by eye and with `cargo xtask render-compare` (similarity 0.99 or more for each visual):
+
+- **Venn, four sets.** Four channels with items in each of the fifteen regions: the four tilted
+  ellipses, the fifteen counts each inside its region and the legend, in Desktop as in
+  `bicraft-cli render`.
+- **Calendar, week ranges.** Three weeks of March 2026 with data and a week without between
+  them, `range.weeks` on: the four week columns from the first to the last week with data (the
+  empty week drawn empty), `2026`, `mars`, `lun.`, `mer.`, `ven.`, alike in both.
+- **Calendar, fiscal years.** A value every third day from July 1, 2025 to June 30, 2026 with
+  `range.fiscalStart` 7: one block headed `Ex. 2026`, July to June (`juil.` … `juin`), alike in
+  both.
+
+No drawing difference was found. High contrast was not checked (a Windows setting the machine's
+user would see).

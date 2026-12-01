@@ -505,3 +505,109 @@ fn current_layout_writes_a_matrix_as_a_cross_table() {
         .unwrap_err();
     assert!(e.contains("XLSX only"), "{e}");
 }
+
+#[test]
+fn underlying_data_is_flattened_to_the_rows_of_the_aggregated_columns_table() {
+    let mut s = shop();
+    run(
+        &mut s,
+        "report.settings",
+        json!({"export_data": "AllowSummarizedAndUnderlying"}),
+    );
+    let v = add_visual(
+        &mut s,
+        "clusteredColumnChart",
+        json!([{"role": "Category", "field": "Product[Category]"}, {"role": "Y", "field": "Sum(Sales[Amount])"}]),
+    );
+    let out = tmp("flat.csv");
+    let r = run(
+        &mut s,
+        "visual.export_data",
+        json!({"visual": v, "kind": "underlying", "out": out.display().to_string()}),
+    );
+    let csv = read_csv(&out);
+    // the visual's columns first, then the other visible columns of the aggregated column's table
+    let head = csv[0].clone();
+    assert_eq!(
+        head[..2],
+        ["Category".to_string(), "Amount".to_string()],
+        "{head:?}"
+    );
+    for c in ["Product", "Qty"] {
+        assert!(head.contains(&c.to_string()), "{c} not in {head:?}");
+    }
+    assert_eq!(r["columns"].as_array().map(Vec::len), Some(head.len()));
+    // a row per Sales row: Bike's two sales stay two rows
+    let at = |name: &str| head.iter().position(|h| h == name).unwrap();
+    let bikes: Vec<&Vec<String>> = csv[1..].iter().filter(|r| r[at("Product")] == "Bike").collect();
+    assert_eq!(bikes.len(), 2, "{csv:?}");
+    assert!(
+        bikes
+            .iter()
+            .any(|r| r[at("Qty")] == "2" && r[at("Amount")] == "50.5"),
+        "{csv:?}"
+    );
+    assert_eq!(csv.len() - 1, 5, "{csv:?}");
+    // a hidden column is left out
+    run(
+        &mut s,
+        "column.set",
+        json!({"table": "Sales", "name": "Qty", "hidden": true}),
+    );
+    run(
+        &mut s,
+        "visual.export_data",
+        json!({"visual": v, "kind": "underlying", "out": out.display().to_string()}),
+    );
+    assert!(!read_csv(&out)[0].contains(&"Qty".to_string()));
+}
+
+#[test]
+fn an_xlsx_export_starts_with_the_applied_filters_row() {
+    let mut s = shop();
+    let v = add_visual(
+        &mut s,
+        "tableEx",
+        json!([{"role": "Values", "field": "Sales[Product]"}, {"role": "Values", "field": "[Total]"}]),
+    );
+    let out = tmp("filters.xlsx");
+    // no filter: the header row comes first
+    run(
+        &mut s,
+        "visual.export_data",
+        json!({"visual": v, "out": out.display().to_string()}),
+    );
+    assert_eq!(
+        read_xlsx(&out)[0],
+        vec!["Product".to_string(), "Total".to_string()]
+    );
+    run(
+        &mut s,
+        "page.filter",
+        json!({"page": "Main", "field": "Sales[Product]", "in": ["Bike", "Car"]}),
+    );
+    let r = run(
+        &mut s,
+        "visual.export_data",
+        json!({"visual": v, "out": out.display().to_string()}),
+    );
+    let x = read_xlsx(&out);
+    assert!(x[0][0].starts_with("Applied filters:"), "{x:?}");
+    for w in ["Product", "Bike", "Car"] {
+        assert!(x[0][0].contains(w), "{w} not in {:?}", x[0][0]);
+    }
+    assert_eq!(x[1], vec!["Product".to_string(), "Total".to_string()]);
+    assert_eq!(x.len(), 4, "{x:?}");
+    assert_eq!(r["applied_filters"].as_array().map(Vec::len), Some(1), "{r}");
+    // a CSV file keeps its first row for the header
+    let csv_out = tmp("filters.csv");
+    run(
+        &mut s,
+        "visual.export_data",
+        json!({"visual": v, "out": csv_out.display().to_string()}),
+    );
+    assert_eq!(
+        read_csv(&csv_out)[0],
+        vec!["Product".to_string(), "Total".to_string()]
+    );
+}

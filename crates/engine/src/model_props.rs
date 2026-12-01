@@ -560,7 +560,7 @@ fn sort_conflicts(a: &[CellValue], b: &[CellValue]) -> Vec<String> {
 }
 
 /// Duplicate (or blank) values of a key column (at most [`MAX_LISTED`]).
-fn key_conflicts(a: &[CellValue]) -> Vec<String> {
+pub(crate) fn key_conflicts(a: &[CellValue]) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for v in a {

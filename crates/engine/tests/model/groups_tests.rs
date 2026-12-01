@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 
 use crate::tempdir::TempDir;
 use bicraft_engine::Session;
+use bicraft_report::FieldRef;
 
 fn run(s: &mut Session, id: &str, params: Value) -> Value {
     s.execute(id, &params)
@@ -192,7 +193,8 @@ fn a_list_group_carries_desktop_s_grouping_design_state() {
     let d = design_state(&s, "Qty (groups)").unwrap();
     assert_eq!(d["GroupItems"].as_array().unwrap().len(), 2, "{d}");
     assert_eq!(d["GroupItems"][1]["Expression"]["In"]["Values"][1], lit("2L"));
-    // a group listing a blank: the blank is a `null` member, no `(Blank)` placeholder (G75)
+    // a group listing a blank: the blank placeholder takes that group's name and the group's
+    // own item lists only its values, a form Desktop's Edit groups opens (G75)
     run(
         &mut s,
         "column.group",
@@ -200,8 +202,16 @@ fn a_list_group_carries_desktop_s_grouping_design_state() {
             {"name": "Wheels", "values": ["Bike", null]}]}),
     );
     let d = design_state(&s, "Product (groups)").unwrap();
-    assert_eq!(d["GroupItems"][0]["DisplayName"], "Wheels", "{d}");
-    assert_eq!(d["GroupItems"][0]["Expression"]["In"]["Values"][1], lit("null"));
+    assert_eq!(
+        d["GroupItems"][0],
+        json!({"DisplayName": "Wheels", "BlankDefaultPlaceholder": true}),
+        "{d}"
+    );
+    assert_eq!(
+        d["GroupItems"][1]["Expression"]["In"]["Values"],
+        json!([lit("'Bike'")]),
+        "{d}"
+    );
     // it is saved as a TMDL annotation and read back
     let dir = TempDir::new("bicraft-groups-design");
     let mut s = shop();
@@ -656,59 +666,48 @@ fn date_bins(s: &mut Session, column: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// A number of bins on dates (G75): the size in units comes from the data's first and last date,
-/// written as a bin size (Desktop's date form); not seen in a file Desktop saved.
+/// A number of bins on dates (G75), in the form Power BI Desktop 2.160.1151.0 saved for one made
+/// in its dialog: the numbers' `Discretize` over the dates, the span from the first to the last
+/// date divided by the count, no unit and no `binningMetadata`.
 #[test]
-fn a_number_of_bins_on_dates_sizes_them_from_the_first_and_last_date() {
+fn a_number_of_bins_on_dates_divides_the_span_of_the_dates() {
     let mut s = shop();
-    // 2024-01-05 to 2025-08-01: two years, so four bins are counted in months, 20 months / 4 = 5
     let r = run(
         &mut s,
         "column.group",
         json!({"table": "Sales", "column": "Date", "name": "Four", "bin_count": 4}),
     );
-    assert_eq!(r["unit"], "month", "{r}");
-    assert_eq!(r["bin_size"], json!(5), "{r}");
     assert_eq!(r["bin_count"], json!(4), "{r}");
-    // each date falls in the five-month bin that holds it (months restart each year)
-    for (date, bin) in date_bins(&mut s, "Four") {
-        let (y, m): (i32, i32) = (date[..4].parse().unwrap(), date[5..7].parse().unwrap());
-        let start = 1 + (m - 1) / 5 * 5;
-        assert_eq!(bin, format!("{y:04}-{start:02}-01"), "{date}");
-    }
-    // stored as a bin size of months, as Edit groups reads it back
-    assert_eq!(
-        ext(&s, "Four")["value"]["binningMetadata"],
-        json!({"binSize": {"value": 5.0, "unit": 6}})
+    assert!(r.get("unit").is_none() && r.get("bin_size").is_none(), "{r}");
+    assert_eq!(r["data_type"], "dateTime", "{r}");
+    // four bins from the first date (2024-01-05 to 2025-08-01: 143.5 days each), each date in
+    // the last bin that starts on or before it; the third bin holds no date here
+    let rows = date_bins(&mut s, "Four");
+    let mut starts: Vec<String> = rows.iter().map(|(_, b)| b.clone()).collect();
+    starts.dedup();
+    assert_eq!(starts, ["2024-01-05", "2024-10-18", "2025-03-10"], "{rows:?}");
+    assert_eq!(starts.first(), rows.first().map(|(d, _)| d), "{rows:?}");
+    assert!(starts.windows(2).all(|w| w[0] < w[1]), "{starts:?}");
+    assert!(rows.iter().all(|(d, b)| b <= d), "{rows:?}");
+    // stored as Desktop stores a count: the design state only, read back without a unit
+    assert!(
+        ext(&s, "Four")["value"].get("binningMetadata").is_none(),
+        "{}",
+        ext(&s, "Four")
     );
     assert_eq!(
         snapshot_column(&s, "Four")["group"],
-        json!({"column": "Date", "kind": "bin", "bin_size": 5, "unit": "month"})
+        json!({"column": "Date", "kind": "bin", "bin_count": 4})
     );
-    // a unit given is kept: 2 bins of years over 2024-2025 are one year each
-    let r = run(
-        &mut s,
-        "column.group",
-        json!({"table": "Sales", "column": "Date", "name": "Years", "unit": "year", "bin_count": 2}),
-    );
-    assert_eq!(
-        (r["unit"].clone(), r["bin_size"].clone()),
-        (json!("year"), json!(1))
-    );
-    let years: Vec<String> = date_bins(&mut s, "Years").into_iter().map(|(_, b)| b).collect();
-    assert!(
-        years.iter().all(|b| b == "2024-01-01" || b == "2025-01-01"),
-        "{years:?}"
-    );
-    // a count that a unit cannot hold in 10000 units is refused, and changes nothing
+    // a unit with a count is refused (calendar bins take a size), and changes nothing
     let before = s.model.clone();
     let e = s
         .execute(
             "column.group",
-            &json!({"table": "Sales", "column": "Date", "name": "X", "unit": "second", "bin_count": 1}),
+            &json!({"table": "Sales", "column": "Date", "name": "X", "unit": "year", "bin_count": 2}),
         )
         .unwrap_err();
-    assert!(e.contains("larger unit"), "{e}");
+    assert!(e.contains("no unit"), "{e}");
     assert_eq!(s.model, before);
 }
 
@@ -731,8 +730,11 @@ fn a_blank_listed_in_a_group_is_a_member_of_its_design_state_and_round_trips() {
     let d = design_state(&s, "Product (groups)").expect("a design state");
     assert_eq!(
         d["GroupItems"],
+        // Desktop's form, which its Edit groups opens (2.160.1151.0): the blank stays the
+        // placeholder item, named after the group that lists it, and no null literal
         json!([
-            {"DisplayName": "Wheels", "Expression": {"In": {"Expressions": [col], "Values": [lit("'Bike'"), lit("null")]}}},
+            {"DisplayName": "Wheels", "BlankDefaultPlaceholder": true},
+            {"DisplayName": "Wheels", "Expression": {"In": {"Expressions": [col], "Values": [lit("'Bike'")]}}},
             {"DisplayName": "Toys", "Expression": {"In": {"Expressions": [col], "Values": [lit("'Ball'")]}}},
             {"DisplayName": "Other"}])
     );
@@ -798,15 +800,51 @@ fn group_data_groups_exactly_the_selected_points() {
         totals(&mut s, "Product (groups)"),
         pairs(&[("(Blank)", 7.0), ("Bike & Kite", 192.0), ("Other", 1023.0)])
     );
-    // one undo step
+    // the chart keeps the products and shows the groups in its legend, as Power BI Desktop
+    // 2.160.1151.0 does
+    assert_eq!(r["bound"], json!(["Series"]), "{r}");
+    let role = |s: &Session, role: &str| {
+        let v = s.report.as_ref().unwrap().pages[0]
+            .visuals
+            .iter()
+            .find(|v| v.name == chart)
+            .unwrap()
+            .clone();
+        v.fields
+            .iter()
+            .filter(|b| b.role == role)
+            .map(|b| b.field.clone())
+            .collect::<Vec<_>>()
+    };
+    let col = |c: &str| FieldRef::Column {
+        table: "Sales".into(),
+        column: c.into(),
+    };
+    assert_eq!(role(&s, "Category"), vec![col("Product")]);
+    assert_eq!(role(&s, "Series"), vec![col("Product (groups)")]);
+    // one undo step, the visual's change with the group's
     run(&mut s, "edit.undo", json!({}));
+    let undone = s.report.clone();
     assert_eq!(s.model, before);
+    assert_eq!(role(&s, "Category"), vec![col("Product")]);
+    assert!(role(&s, "Series").is_empty());
     run(&mut s, "edit.redo", json!({}));
-    // given points: Kite moves to a new group, Bike stays alone in the first
+    assert_ne!(s.report, undone);
+    // given points of another chart by product: Kite moves to a new group, Bike stays alone in
+    // the first
+    let other = run(
+        &mut s,
+        "visual.add",
+        json!({"page": page, "visual_type": "clusteredColumnChart", "x": 400, "y": 0, "width": 400, "height": 300,
+               "fields": [{"role": "Category", "field": "Sales[Product]"}, {"role": "Y", "field": "[Total]"}]}),
+    )["visual"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let r = run(
         &mut s,
         "visual.group_points",
-        json!({"page": page, "visual": chart, "group": "Air",
+        json!({"page": page, "visual": other, "group": "Air",
                "points": [[{"c": 0, "v": "Kite"}], [{"c": 0, "v": "Doll"}]]}),
     );
     assert_eq!(r["values"], json!(["Kite", "Doll"]));

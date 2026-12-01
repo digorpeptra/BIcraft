@@ -4,7 +4,9 @@
 //! Drill up, Show next level, Expand to next level, a matrix's Expand and Collapse, Drill
 //! through), and report-page tooltips drawn small under the pointer. Every action is a
 //! `view.interact` action sent like the other reader clicks; the rules are the engine's
-//! (`crates/engine/src/interact_drill.rs`).
+//! (`crates/engine/src/interact_drill.rs`). A cross-report drillthrough
+//! (`crates/engine/src/interact_cross.rs`) answers a handoff: the other report opens in its own
+//! tab and gets `drillthrough_apply` once loaded; its Back opens the source report the same way.
 
 use egui::{Color32, Pos2, Rect, Response, Sense, Stroke, TextureHandle, TextureOptions, Ui, Vec2};
 use serde_json::{Value, json};
@@ -33,6 +35,63 @@ pub struct DrillUi {
     /// The tooltip page drawn: (snapshot seq, page index) and its texture.
     tip_tex: Option<((u64, usize), TextureHandle, Vec2)>,
     fonts: Option<bicraft_render::FontBook>,
+    /// A cross-report step waiting for the other report to load: its file name and the action
+    /// it then gets.
+    pub cross_wait: Option<(String, Value)>,
+    /// The drill role chosen in the header of a visual with several (a matrix's Rows or
+    /// Columns, Desktop's "Drill on"), by visual name: pure view state.
+    pub role: std::collections::HashMap<String, String>,
+}
+
+/// Width of the header's "Drill on" button, in screen points.
+const ROLE_W: f32 = 64.0;
+
+/// The drill role a visual's header and menu act on, and its icons' state: the role chosen
+/// ("Drill on") among the snapshot's `drill.roles`, else the one `drill` describes. `None` for
+/// the role when the visual has a single drill role (the actions then name none).
+fn drill_on(app: &App, visual: &str, drill: &Value) -> (Option<String>, Value) {
+    let roles = drill
+        .get("roles")
+        .and_then(Value::as_array)
+        .filter(|r| r.len() > 1);
+    let Some(roles) = roles else {
+        return (None, drill.clone());
+    };
+    let current = drill.get("role").and_then(Value::as_str).unwrap_or("");
+    let want = app.drill.role.get(visual).map_or(current, String::as_str);
+    let entry = roles
+        .iter()
+        .find(|r| r.get("role").and_then(Value::as_str) == Some(want))
+        .or_else(|| roles.first())
+        .cloned()
+        .unwrap_or(Value::Null);
+    let role = entry.get("role").and_then(Value::as_str).map(str::to_string);
+    (role, entry)
+}
+
+/// The header's "Drill on" button of a visual whose box is `screen`, left of the icons.
+pub fn role_rect(screen: Rect) -> Rect {
+    let left = icon_rects(screen)
+        .iter()
+        .map(|(_, r)| r.left())
+        .fold(screen.right(), f32::min);
+    Rect::from_min_size(
+        egui::pos2(left - 2.0 - ROLE_W, screen.min.y + 2.0),
+        egui::vec2(ROLE_W, ICON),
+    )
+}
+
+/// The one point selected in a visual (its `interaction.selected`), for the header's drill down
+/// on the selection.
+fn one_selected(interaction: &Value) -> Option<Value> {
+    match interaction
+        .pointer("/selected/points")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+    {
+        Some([one]) => Some(one.clone()),
+        _ => None,
+    }
 }
 
 /// One header icon.
@@ -59,6 +118,15 @@ impl Icon {
             Icon::Next => l.t("Go to the next level", "Aller au niveau suivant"),
             Icon::Expand => l.t("Expand all down one level", "Tout développer d'un niveau"),
         }
+    }
+
+    /// The drill-mode icon's label when one point of the visual is selected and drill mode is
+    /// off: it then drills into that point (Desktop).
+    pub fn label_selection(l: Lang) -> &'static str {
+        l.t(
+            "Drill down on the selected point",
+            "Descendre dans le point sélectionné",
+        )
     }
 
     fn action(self) -> &'static str {
@@ -159,6 +227,10 @@ fn paint(ui: &Ui, ic: Icon, r: Rect, color: Color32) {
 /// when the action cannot be done (drill up at the top level…). Returns whether the pointer is
 /// on one (the page's own click is then not a page click).
 pub fn header(app: &mut App, ui: &Ui, page_rect: Rect, zoom: f32) -> bool {
+    // a reader's window of a report that hides the visual header (menus.rs)
+    if crate::menus::header_hidden(app) {
+        return false;
+    }
     let Some(pointer) = ui.ctx().pointer_hover_pos() else {
         return false;
     };
@@ -167,20 +239,64 @@ pub fn header(app: &mut App, ui: &Ui, page_rect: Rect, zoom: f32) -> bool {
     }
     let to_screen = |r: Rect| Rect::from_min_size(page_rect.min + r.min.to_vec2() * zoom, r.size() * zoom);
     // the topmost drillable visual under the pointer (the icons stay while the pointer is on them)
-    let Some((name, screen, drill)) = visuals(app)
+    let Some((name, screen, all, interaction)) = visuals(app)
         .into_iter()
         .filter(|(_, _, d, _)| d.is_object())
-        .map(|(n, r, d, _)| (n, to_screen(r), d))
-        .rfind(|(_, s, _)| s.expand(2.0).contains(pointer))
+        .map(|(n, r, d, i)| (n, to_screen(r), d, i))
+        .rfind(|(_, s, _, _)| s.expand(2.0).contains(pointer))
     else {
         return false;
     };
     let Some(page) = page_name(app) else { return false };
     let t = Tokens::of(app.prefs.theme);
     let l = app.lang;
+    // a matrix with hierarchies on Rows and Columns: the icons act on the role chosen here
+    let (role, drill) = drill_on(app, &name, &all);
     let flag = |k: &str| drill.get(k).and_then(Value::as_bool) == Some(true);
     let mut on_icon = false;
     let mut send = None;
+    if let Some(current) = &role {
+        let r = role_rect(screen);
+        let id = ui.scope_id().with(("bicraft-drill-role", &name));
+        let resp = ui.interact(r, id, Sense::click());
+        let shown = role_word(l, current);
+        let label = format!("{}: {shown}", l.t("Drill on", "Explorer sur"));
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
+        let bg = if resp.hovered() { t.hover } else { t.card };
+        ui.painter().rect_filled(r, egui::CornerRadius::same(3), bg);
+        ui.painter().rect_stroke(
+            r,
+            egui::CornerRadius::same(3),
+            Stroke::new(1.0, t.border),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().text(
+            r.center(),
+            egui::Align2::CENTER_CENTER,
+            shown,
+            egui::FontId::proportional(11.0),
+            t.text,
+        );
+        if resp.hovered() {
+            on_icon = true;
+        }
+        if resp.on_hover_text(&label).clicked() {
+            // the next drill role of the visual
+            let roles: Vec<String> = all
+                .get("roles")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|x| x.get("role").and_then(Value::as_str).map(str::to_string))
+                .collect();
+            let at = roles.iter().position(|x| x == current).unwrap_or(0);
+            if let Some(next) = roles.get((at + 1) % roles.len().max(1)) {
+                app.drill.role.insert(name.clone(), next.clone());
+            }
+        }
+    }
+    // drill mode off and one point selected: the drill-mode icon drills into that point
+    let selected = one_selected(&interaction).filter(|_| !flag("mode") && flag("can_down"));
     for (ic, r) in icon_rects(screen) {
         let enabled = match ic {
             Icon::Up => flag("can_up"),
@@ -190,7 +306,10 @@ pub fn header(app: &mut App, ui: &Ui, page_rect: Rect, zoom: f32) -> bool {
         let mode_on = ic == Icon::Mode && flag("mode");
         let id = ui.scope_id().with(("bicraft-drill-icon", &name, ic.action()));
         let resp = ui.interact(r, id, if enabled { Sense::click() } else { Sense::hover() });
-        let label = ic.label(l, mode_on);
+        let label = match ic {
+            Icon::Mode if selected.is_some() => Icon::label_selection(l),
+            _ => ic.label(l, mode_on),
+        };
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
         let bg = if mode_on {
             t.accent_soft
@@ -212,13 +331,32 @@ pub fn header(app: &mut App, ui: &Ui, page_rect: Rect, zoom: f32) -> bool {
         }
         let resp = resp.on_hover_text(label);
         if resp.clicked() {
-            send = Some(json!({"action": ic.action(), "page": page, "visual": name}));
+            let mut a = json!({"action": ic.action(), "page": page, "visual": name});
+            if ic == Icon::Mode && selected.is_some() {
+                // the engine drills the visual's selected point (`drill_down` without `point`)
+                a["action"] = json!("drill_down");
+            }
+            if let Some(r) = &role {
+                a["role"] = json!(r);
+            }
+            send = Some(a);
         }
     }
     if let Some(a) = send {
         app.interact(a);
     }
     on_icon
+}
+
+/// A drill role's name as the header shows it (Desktop's "Drill on" choices).
+fn role_word(l: Lang, role: &str) -> &'static str {
+    if role.eq_ignore_ascii_case("Columns") {
+        l.t("Columns", "Colonnes")
+    } else if role.eq_ignore_ascii_case("Rows") {
+        l.t("Rows", "Lignes")
+    } else {
+        l.t("Axis", "Axe")
+    }
 }
 
 /// The command that edits the report for a matrix's expand and collapse.
@@ -272,7 +410,12 @@ pub fn route(app: &mut App, action: &Value) -> bool {
                 "drill_next" => "next",
                 _ => "up",
             });
-            if let Some(r) = drill.get("role").filter(|r| r.is_string()) {
+            // the role the header chose ("Drill on"), else the one the snapshot describes
+            if let Some(r) = action
+                .get("role")
+                .filter(|r| r.is_string())
+                .or_else(|| drill.get("role").filter(|r| r.is_string()))
+            {
                 p["role"] = r.clone();
             }
         }
@@ -377,8 +520,14 @@ fn point_of(hit: &bicraft_render::hits::Hit) -> Option<Value> {
 pub fn menu(app: &mut App, ui: &mut Ui, visual: &str) {
     let l = app.lang;
     let Some(page) = page_name(app) else { return };
-    let Some((_, _, drill, interaction)) = visuals(app).into_iter().find(|(n, ..)| n == visual) else {
+    let Some((_, _, all, interaction)) = visuals(app).into_iter().find(|(n, ..)| n == visual) else {
         return;
+    };
+    // a matrix drills the role its header shows ("Drill on": Rows or Columns)
+    let (role, drill) = if all.is_object() {
+        drill_on(app, visual, &all)
+    } else {
+        (None, Value::Null)
     };
     let hit = app.drill.menu_hit.clone().filter(|h| h.visual == visual);
     let point = hit.as_ref().and_then(point_of);
@@ -390,6 +539,17 @@ pub fn menu(app: &mut App, ui: &mut Ui, visual: &str) {
     });
     let flag = |k: &str| drill.get(k).and_then(Value::as_bool) == Some(true);
     let base = json!({"page": page, "visual": visual});
+    let with_role = |action: &str, extra: Value| {
+        let mut a = base.clone();
+        a["action"] = json!(action);
+        if let (Some(o), Value::Object(e)) = (a.as_object_mut(), extra) {
+            o.extend(e);
+        }
+        if let Some(r) = &role {
+            a["role"] = json!(r);
+        }
+        a
+    };
     let with = |action: &str, extra: Value| {
         let mut a = base.clone();
         a["action"] = json!(action);
@@ -409,24 +569,24 @@ pub fn menu(app: &mut App, ui: &mut Ui, visual: &str) {
             point.is_some() && flag("can_down"),
         ) && let Some(p) = &point
         {
-            send = Some(with("drill_down", json!({"point": p})));
+            send = Some(with_role("drill_down", json!({"point": p})));
         }
         if item(ui, l.t("Drill up", "Remonter"), flag("can_up")) {
-            send = Some(with("drill_up", json!({})));
+            send = Some(with_role("drill_up", json!({})));
         }
         if item(
             ui,
             l.t("Show next level", "Afficher le niveau suivant"),
             flag("can_down"),
         ) {
-            send = Some(with("drill_next", json!({})));
+            send = Some(with_role("drill_next", json!({})));
         }
         if item(
             ui,
             l.t("Expand to next level", "Développer au niveau suivant"),
             flag("can_down"),
         ) {
-            send = Some(with("drill_expand", json!({})));
+            send = Some(with_role("drill_expand", json!({})));
         }
     }
     if let Some(r) = &row {
@@ -494,15 +654,26 @@ pub fn menu(app: &mut App, ui: &mut Ui, visual: &str) {
                 for t in usable.iter().take(50) {
                     let label = t.get("label").and_then(Value::as_str).unwrap_or("");
                     let cross = t.get("cross_report").and_then(Value::as_bool) == Some(true);
-                    let r = ui.add_enabled(!cross, egui::Button::new(crate::app::clip(label, 60)));
-                    if cross {
+                    // another report's page names its file; a page of this report set as a
+                    // cross-report target is for other reports
+                    let other = t.get("report").filter(|r| r.is_string());
+                    let text = match t.get("report_label").and_then(Value::as_str) {
+                        Some(file) if other.is_some() => format!("{} ({file})", crate::app::clip(label, 60)),
+                        _ => crate::app::clip(label, 60),
+                    };
+                    let r = ui.add_enabled(!cross || other.is_some(), egui::Button::new(text));
+                    if cross && other.is_none() {
                         r.on_disabled_hover_text(l.t(
-                            "Cross-report drillthrough is a Power BI service feature; BIcraft does not follow it.",
-                            "L'extraction entre rapports est une fonction du service Power BI ; BIcraft ne la suit pas.",
+                            "This page is a cross-report drillthrough target: other reports drill through to it.",
+                            "Cette page est une cible d'extraction entre rapports : d'autres rapports y mènent.",
                         ));
                     } else if r.clicked() {
                         let target = t.get("page").cloned().unwrap_or(Value::Null);
-                        send = Some(with("drillthrough", json!({"point": p, "target": target})));
+                        let mut extra = json!({"point": p, "target": target});
+                        if let Some(rep) = other {
+                            extra["report"] = rep.clone();
+                        }
+                        send = Some(with("drillthrough", extra));
                         ui.close();
                     }
                 }
@@ -514,6 +685,61 @@ pub fn menu(app: &mut App, ui: &mut Ui, visual: &str) {
     }
     if let Some(a) = send {
         ui.close();
+        app.interact(a);
+    }
+}
+
+/// The file name a path or workspace path ends with, compared without case.
+fn file_name(path: &str) -> String {
+    path.rsplit(['/', '\\']).next().unwrap_or(path).to_lowercase()
+}
+
+/// A `view.interact` answer that leads to another report: a cross-report drillthrough's
+/// handoff (`cross_report`) or a Back to the source report (`cross_back`). The other report
+/// opens (its tab when it is already open: a file of the disk on the desktop, of the server's
+/// workspace in the browser) and gets the action once its snapshot is there ([`cross_ready`]).
+pub fn interacted(app: &mut App, v: &Value) {
+    let (file, action) = if let Some(h) = v.get("cross_report").filter(|h| h.is_object()) {
+        let mut a = json!({"action": "drillthrough_apply"});
+        a["target"] = h.get("page").cloned().unwrap_or(Value::Null);
+        for k in ["values", "point", "context", "source"] {
+            a[k] = h.get(k).cloned().unwrap_or(Value::Null);
+        }
+        (h.get("report").and_then(Value::as_str), a)
+    } else if let Some(b) = v.get("cross_back").filter(|b| b.is_object()) {
+        let a = json!({"action": "page", "page": b.get("page").cloned().unwrap_or(Value::Null)});
+        (b.get("report").and_then(Value::as_str), a)
+    } else {
+        return;
+    };
+    let Some(file) = file.filter(|f| !f.trim().is_empty()).map(str::to_string) else {
+        return;
+    };
+    app.drill.cross_wait = Some((file_name(&file), action));
+    match app.origin.clone() {
+        Some(crate::source::Origin::Local { .. } | crate::source::Origin::New { .. }) | None => {
+            app.open_path(std::path::Path::new(&file));
+        }
+        Some(_) => app.open_ws_file(&file),
+    }
+    cross_ready(app);
+}
+
+/// Sends the waiting cross-report step when the report shown is the one it waits for.
+pub fn cross_ready(app: &mut App) {
+    let Some((want, _)) = &app.drill.cross_wait else {
+        return;
+    };
+    let here = app.loaded.as_ref().and_then(|l| {
+        l.snap
+            .pointer("/source/path")
+            .and_then(Value::as_str)
+            .map(file_name)
+    });
+    if here.as_deref() != Some(want.as_str()) {
+        return;
+    }
+    if let Some((_, a)) = app.drill.cross_wait.take() {
         app.interact(a);
     }
 }

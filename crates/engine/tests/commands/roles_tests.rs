@@ -55,6 +55,7 @@ const READ: &[&str] = &[
     "dax.cancel",
     "dax.queries",
     "tmdl.script",
+    "tmdl.format",
     "report.summary",
     "report.validate",
     "report.check",
@@ -133,13 +134,16 @@ const MUTATING: &[&str] = &[
     "report.export_pdf", "report.print", "visual.export_data", "query.export",
     "theme.set_visual_style", "dax.clear_cache", "model.refresh", "edit.undo", "edit.redo",
     "recovery.apply", "recovery.discard",
-    "visual.set_hidden", "visual.rename_group", "visual.tab_order", "visual.group_points",
+    "visual.set_hidden", "visual.rename_group", "visual.tab_order", "visual.group_points", "visual.add_analysis",
     "bookmark.capture", "bookmark.update", "bookmark.set", "bookmark.remove",
     "bookmark.group", "bookmark.ungroup", "bookmark.rename_group", "bookmark.apply",
     "slicer.set_sync",
     "report.rebind", "report.remove_reference", "visual.fix_query_refs", "parameter.fix_field",
-    "source.load", "source.credentials", "source.privacy", "table.enter_data", "query.apply",
+    "source.load", "source.credentials", "source.sign_in", "source.sign_out", "source.privacy", "source.firewall", "table.enter_data", "query.apply",
+    "query_group.add", "query_group.rename", "query_group.remove", "query.set_group", "query.set_load",
     "dax.set_queries",
+    // opens connections to the sources for the session (DirectQuery): editors only
+    "view.set_direct_query",
 ];
 
 fn expected(id: &str) -> Option<Effect> {

@@ -383,3 +383,47 @@ fn pdf_ua_by_default_and_pdf_a_on_request() {
         .unwrap_err();
     assert!(e.contains("pdf_a"), "{e}");
 }
+
+/// `high_contrast: true` reaches the PDF: the page is filled black and every text run is white
+/// or a bright colour at 7:1 or more on it; without it the page stays white. A non-boolean is
+/// refused.
+#[test]
+fn high_contrast_reaches_the_pdf() {
+    let mut s = session();
+    let page = |s: &mut Session, name: &str, hc: bool| {
+        let out = tmp(name);
+        run(
+            s,
+            "report.export_pdf",
+            json!({"out": out.display().to_string(), "pages": "1-1", "system_fonts": false, "high_contrast": hc}),
+        );
+        let info = bicraft_render::pdf_read::inspect(&std::fs::read(&out).unwrap()).unwrap();
+        info.pages.into_iter().next().unwrap()
+    };
+    let lum = |c: [f64; 3]| {
+        let l = |v: f64| {
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * l(c[0]) + 0.7152 * l(c[1]) + 0.0722 * l(c[2])
+    };
+    let plain = page(&mut s, "plain.pdf", false);
+    let hc = page(&mut s, "hc.pdf", true);
+    assert!(lum(plain.fills[0]) > 0.9, "{:?}", plain.fills[0]);
+    assert!(lum(hc.fills[0]) < 0.01, "{:?}", hc.fills[0]);
+    assert!(!hc.text_fills.is_empty());
+    for c in &hc.text_fills {
+        let ratio = (lum(*c) + 0.05) / (lum(hc.fills[0]) + 0.05);
+        assert!(ratio >= 7.0, "{c:?}: {ratio}");
+    }
+    let err = s
+        .execute(
+            "report.export_pdf",
+            &json!({"out": tmp("bad.pdf").display().to_string(), "high_contrast": "on"}),
+        )
+        .unwrap_err();
+    assert!(err.contains("high_contrast"), "{err}");
+}

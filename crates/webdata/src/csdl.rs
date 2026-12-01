@@ -78,7 +78,7 @@ const MAX_DEPTH: usize = 256;
 
 /// Whether the elements of `xml` nest at most [`MAX_DEPTH`] deep, counted from its tags (an
 /// overestimate when a comment or an attribute value holds `<`: never an underestimate).
-fn shallow(xml: &str) -> bool {
+pub(crate) fn shallow(xml: &str) -> bool {
     let b = xml.as_bytes();
     let mut depth = 0usize;
     let mut i = 0usize;

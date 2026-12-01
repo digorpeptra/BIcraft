@@ -490,6 +490,8 @@ pub(crate) fn dax_evaluate(s: &Session, p: &Value) -> Result<Value, String> {
     };
     #[cfg(test)]
     super::super::test_gate::pass(text);
+    // the DirectQuery tables this query reads from their sources (its `direct_query` entry)
+    st.dq_used.clear();
     let mut ctx = super::super::Ctx {
         s,
         st,
@@ -593,7 +595,10 @@ pub(crate) fn dax_evaluate(s: &Session, p: &Value) -> Result<Value, String> {
         "elapsed_ms".into(),
         json!(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)),
     );
-    Ok(Value::Object(o))
+    let used = std::mem::take(&mut ctx.st.dq_used);
+    let mut out = Value::Object(o);
+    super::super::dq::note(s, model, &mut out, &used, &std::collections::HashMap::new());
+    Ok(out)
 }
 
 /// A query `TABLE`: a new table, like a calculated table, so its columns lose the lineage of

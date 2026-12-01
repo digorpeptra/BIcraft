@@ -1,9 +1,13 @@
 [package]
 name = "bicraft-mem"
-description = "Foundation (below L0): the process-wide memory limit (BICRAFT_MEMORY_LIMIT): reservations of BIcraft's big allocations, eviction, fair shares between queries"
+description = "Process-wide memory limit for BIcraft: reservations of large allocations, eviction and fair shares between queries"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
 
 [dependencies]
 

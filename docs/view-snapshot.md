@@ -33,7 +33,7 @@ Producers may add fields; consumers ignore unknown fields. All names are as in t
                    "saved_in": "project|session" },
   "last_command": { "id": "visual.add", "ok": true, "error": null, "at_ms": 1760363000000 },
   "model": null | {
-    "name": "Sales", "culture": "fr-FR",
+    "name": "Sales", "culture": "fr-FR", "ignore_privacy_levels": false,
     "tables": [ {
       "name": "Ventes", "hidden": false, "calculated": false, "description": null,
       "columns":  [ { "name": "Montant", "data_type": "double", "format_string": "#,0.00" | null, "calculated": false, "hidden": false,
@@ -160,7 +160,8 @@ Colors resolve literals and `ThemeDataColor` (`ColorId` 0 = background, 1 = fore
   evaluator below first, whose aggregations the storage engine answers (`docs/storage-engine.md`:
   one grouped scan over the columns' codes serves every cell, as for `dax.evaluate`); the fast
   path below runs only when the general evaluator cannot (more than 20 000 groups, the work it
-  allows), on tables of at most `SnapshotLimits::data_table_rows` (2 M) rows. A visual of columns
+  allows); since 2026-12-01 it reads tables of any size the storage engine reads, a block of rows
+  at a time, and makes at most 2 M groups a visual. A visual of columns
   only (a slicer, a list of categories) keeps the fast path first: it lists the combinations the
   rows hold (no blank row of a dimension, no cross of tables). Real-number sums may differ from
   the fast path's in their last digits (the storage engine adds rows in parallel, with
@@ -228,10 +229,11 @@ Colors resolve literals and `ThemeDataColor` (`ColorId` 0 = background, 1 = fore
   literal tables, and those added since the data was stored, are computed: the expression once
   per row (at most 2 M rows, 60 s), kept until the model or the data changes. The general
   evaluator reads tables of any size up to 2·10⁹ rows (its memory bounded by the session's
-  memory limit, `docs/beyond-ram.md`); the fast path reads at most `data_table_rows` (2 M) rows a
-  table: a visual only it can evaluate is `unsupported` over that, its reason naming both the
-  general evaluator's limit and the row cap; a visual of columns of several tables over it is an
-  `error` that says so.
+  memory limit, `docs/beyond-ram.md`); the fast path reads tables as large (since 2026-12-01; a caller may
+  still cap them, `SnapshotLimits::data_table_rows`), streams their rows a block at a time and
+  makes at most 2 M groups a visual: a visual only it can evaluate is `unsupported` over that,
+  its reason naming both the general evaluator's limit and the group cap (or the caller's row
+  cap); a visual of columns of several tables over a cap is an `error` that says so.
 - Caching (per session): the decompressed backup and decoded columns live until the source data
   changes (checked when `revision` changes: hash of the `DataModel` part; path/size/mtime of
   `cache.abf`). Results are keyed by (data generation, hash of the model, visual type + fields +
@@ -823,6 +825,25 @@ field `label`, and/blank/total/all/multiple selections/search) comes from the sn
 chrome (buttons, badges) still follows the browser language. Exception: the header's "Open in Power BI Desktop" button
 is labelled with `ui.strings.open_in_desktop` (all eight languages).
 
+### High contrast (2026-12-01; no snapshot field)
+
+The page bar's **High contrast** button (rendering mode; `aria-pressed`, a check mark when on, kept
+in the browser's storage as `contrast`) draws the page with the renderer's high-contrast palette,
+the one of `report.render {high_contrast}`, `report.export_pdf {high_contrast}` and the app's View ›
+High-contrast colours ([render.md](render.md), "High contrast"): black page, white text, bright
+series colours, every text run at 7:1 or more. Until the reader presses it, it follows the system:
+on while `forced-colors: active` or `prefers-contrast: more` matches, and again when that changes.
+
+The page asks `GET api/contrast/<page index>` (`crates/view/src/contrast.rs`): the viewer draws that
+page of the latest snapshot with the snapshot's images and answers `{seq, page, asset, width,
+height, hits}`; the image is served at `api/asset/<asset>` (an id unique to the run, snapshot and
+page) and replaces the page's boxes, and the hit map (as a BIcraft visual's `drawing`) keeps
+clicks and tooltips. A page is drawn once per snapshot; the last eight drawings are kept. Where the
+route is missing or fails (`bicraft-cli serve`, whose viewer has no such route yet), the page is
+drawn as usual and the page information says "High contrast is not available" with the reason.
+Test: `pages_are_drawn_in_high_contrast` (crates/view/tests/server.rs: the image served is the
+renderer's high-contrast picture of the page, not its plain one).
+
 ### Open in Power BI Desktop (still version 1; every field optional)
 
 `source.desktop` says what the viewer's "Open in Power BI Desktop" button opens
@@ -958,6 +979,13 @@ journal holds since the last save (`copy`: it has a recovery copy; `error`: the 
 failed); `offers` are the edits other sessions left unsaved for the open file, which the app
 offers to recover ([recovery.md](recovery.md)). A document view's `view.limits` adds `recovery`
 (the server keeps journals) and `autosave` (it allows automatic saves).
+
+### Model options (2026-12-01; still version 1; every field optional)
+
+File › Options and settings reads two model settings back: `model.discourage_implicit_measures`
+(the model's `discourageImplicitMeasures`, `model.set`) and `model.auto_date_time` (the
+`__PBI_TimeIntelligenceEnabled` annotation: `true` for `"1"`, `false` otherwise, `null` when the
+model has none; `model.set_annotation` sets it).
 
 ### Performance analyzer (2026-11-27; still version 1; every field optional)
 
@@ -1129,9 +1157,10 @@ Fields, method and thresholds: [key-influencers.md](key-influencers.md). Its `da
 
 ### Interactions (M8.3; still version 1; every field optional)
 
-`bicraft-cli view PATH` serves the page as a report reader (`--read-only` turns it off; `mcp --view`
-stays read-only). What a click does is decided in Rust (`crates/engine/src/interact.rs`); the page
-only says what was clicked and draws the next snapshot.
+`bicraft-cli view PATH` and `bicraft-cli mcp --view` serve the page as a report reader
+(`--read-only` turns it off; `mcp --view` answers the clicks between tool calls, [mcp.md](mcp.md)).
+What a click does is decided in Rust (`crates/engine/src/interact.rs`); the page only says what
+was clicked and draws the next snapshot.
 
 ```
 page (JS)   click -> POST /api/interact {action, ...}   (token header, JSON body)
@@ -1190,7 +1219,9 @@ kept across re-reads of the files (unknown pages and visuals are ignored).
 - `report.active_page` is the page the reader is on (the stored one until a navigation).
 - `selected.points`: each point's grouping values, `c` being a `data.columns` index of that
   visual; `selected.rows`: the `data.rows` a point matches (every value it holds equal). The viewer
-  fades the other points of the source visual (opacity 0.4; table rows under a 60 % white veil).
+  fades the other points of the source visual (opacity 0.4; table rows and matrix value cells under
+  a 60 % white veil). In a small-multiple panel a point holds the panel's value too (the split
+  column), and a highlighted visual draws each panel's own rows' highlighted part.
 - `filtered_by` / `mode`: the selection reaches the visual; `filter`: its data are filtered;
   `highlight`: its data keep their full values and `data.highlights` holds, row by row, the
   highlighted part of each value column (`null` under grouping columns and where nothing is
@@ -1270,7 +1301,10 @@ states agree too (171 / 171).
   it, today included. `slicer_clear` removes the bounds.
 - *Data points* (rules 9, 12, 13, 14, 15). A click selects the point (a chart's category and
   legend value, a table row's grouping columns, a slice, a treemap tile, a funnel stage, a line
-  point); Ctrl+click adds or removes points; a plain click on one of several selected points
+  point; since 2026-12-01 a matrix value cell: its row and column members, fewer in a subtotal;
+  a scatter point: its row's grouping columns, not X, Y and size; a waterfall step: its
+  category, the total being none; a small-multiple panel's mark: its point and the panel's
+  value); Ctrl+click adds or removes points; a plain click on one of several selected points
   keeps only that one; a plain click on the only selected point clears the selection, as does a
   click on the visual's background. One selection per page: a click in another visual replaces
   it. The source visual is not re-evaluated (its other points fade). Every other visual with
@@ -1281,6 +1315,17 @@ states agree too (171 / 171).
   is highlighted, any other (cards, KPIs, gauges, tables, matrices, line, area, scatter,
   waterfall, slicers, and the types the probe did not settle: maps, Q&A) filtered; `DataFilter` filters;
   `HighlightFilter` highlights when the visual can, else filters; `NoFilter` leaves it alone.
+  *Points over columns of several tables* (BIcraft's reading, 2026-12-01). The selection's
+  filter holds one `In` per table over that table's columns (exact for one point or one table)
+  and, for several points over several tables, one `In` over the points' whole tuples, as
+  Desktop's filter table over columns of several tables (oracle rule 10's `TREATAS`, here with
+  columns of two tables) selects only the clicked combinations. The evaluator applies that
+  tuple condition on each table whose active many-to-one relationships reach every one of the
+  tables (a fact table under two dimensions), keeping its rows whose related values form a
+  clicked tuple; a table that reaches another such table takes the filter from it. With no table
+  reaching them all the condition is listed in `filters_ignored_reason` and the per-table `In`s
+  (a superset of the points) still apply. Not compared with Desktop: no oracle state clicks
+  several points over two tables.
 - *Apply all slicers, Clear all slicers* (rules 16, 17). While a page has a visible action button
   of type `ApplyAllSlicers`, slicer clicks on that page wait for it, whatever the storage mode
   (Import included): `slicer.pending`, the page's other visuals keep the applied selection.
@@ -1348,7 +1393,9 @@ one table (`crates/engine/src/interact.rs`):
   visual's Export data may write (`visual.export_data`, M11.21). Also `persistent_filters`,
   `personalize_visuals`, `cross_report_drillthrough`, `filter_pane_visible` (whether readers see
   the Filters pane) and `allow_change_filter_types` (G63, `docs/formats/pbir.md` "Report
-  settings"); `paused` (Pause visuals, `settings.pauseQueries`) and `query_reduction: {preset:
+  settings"), and every other parameter of `report.settings` (`hide_visual_header`,
+  `filter_pane_search`, `comments`, …, `field_parameter_skip_levels`; a text one is `null` when
+  absent); `paused` (Pause visuals, `settings.pauseQueries`) and `query_reduction: {preset:
   "query_reduction"|"interactivity"|"customized", disable_cross_highlighting, slicers:
   "instantly"|"apply_button", filters: "instantly"|"apply_buttons"|"single_button"}`
   (`slowDataSourceSettings`, G60). While paused, a visual's `data` that would need an evaluation
@@ -1368,12 +1415,34 @@ shown only: the viewer has no drill yet (G29).
 BIcraft's DAX evaluator takes `IGNORE`); the pie highlight's drawing (share of the slice's area)
 and the highlight of ribbon charts, line series of combos, decomposition trees and Q&A visuals are
 not checked against Desktop's drawing; a multi-point selection over columns of several tables
-filters each table by its own values (a superset when the points differ on more than one table);
-no point selection in matrices, scatter, waterfall and ribbon charts, gauges, KPIs, cards and
-small-multiple panels; no bookmarks (drill, drillthrough and report-page tooltips: see "Drill,
+is exact only where a table's relationships reach them all (else a superset), and is not compared
+with Desktop; no point selection in gauges, KPIs and cards, nor on a matrix's row headers (their
+click opens the drill menu); no bookmarks (drill, drillthrough and report-page tooltips: see "Drill,
 drillthrough and page tooltips");
 hierarchy slicers select on their first column; `strictSingleSelect` / `singleSelect` are not in
-the oracle corpus; `mcp --view` is read-only.
+the oracle corpus.
+
+### Exports (2026-12-01; still version 1; no new field)
+
+With interactions on (`bicraft-cli view` without `--read-only`; not `mcp --view`, not server
+mode), the page offers the report's exports. Each visual with fields has a More options (⋯)
+button (top right, shown on hover and on keyboard focus, labelled "More options" and the
+visual's title; on a drillable visual it sits in one header row after the drill icons, which
+Tab reaches first) that opens Export data: the data (Summarized data; Underlying data when the
+report's `export_data_mode` is `AllowSummarizedAndUnderlying`; Data with current layout, XLSX
+only) and the file type (CSV, XLSX); a report whose mode is `None` says it does not allow
+exports. The page bar has Export to PDF (the current page or every page that is not hidden).
+The page posts `{action: "export_data", page, visual, kind, format}` or `{action:
+"export_pdf", page, pages: "current"|"all"}` to `POST /api/interact`; the front end runs
+`visual.export_data` or `report.export_pdf` on the session (so the reader's slicers and
+selections, the report's export setting and the commands' checks apply) into a temporary file,
+reads and removes it, and offers it at `GET /api/download/<id>` (a random id, 10 minutes, the
+last 8 files; the page's token and origin required). The answer is the command's result
+without its local `path`, plus `download` (that URL) and `name` (`data.csv`, `data.xlsx`, or the
+report's title `.pdf`). The page fetches the file with its token and saves it; the status line
+says what was exported, with the command's warnings, or why not. Nothing is written to the
+project. Server mode's viewer has no export yet: there the commands write into the workspace
+and are editor-only ([auth.md](auth.md) "Roles").
 
 ### View as (2026-11-18, row-level security; still version 1; every field optional)
 
@@ -1509,7 +1578,8 @@ tooltips", read 2026-11-06); not recorded in Desktop yet (**documented, not meas
 { "drill": { "role": "Category", "levels": ["Category", "Product"], "top": 0, "bottom": 0,
              "mode": false, "can_up": false, "can_down": true,
              "path": [{"level": 0, "value": "Wheels"}], "matrix": false,
-             "expansion": {"open": [false], "toggled": [["Wheels"]]} | null },
+             "expansion": {"open": [false], "toggled": [["Wheels"]]} | null,
+             "roles": [{"role": "Rows", "can_up": false, "can_down": true, "mode": false}, {"role": "Columns", …}] },
   "interaction": { "drillthrough": [{"page": "…", "label": "Detail", "columns": [0], "cross_report": false}],
                    "tooltip_page": "…" } }
 ```
@@ -1518,10 +1588,19 @@ tooltips", read 2026-11-06); not recorded in Desktop yet (**documented, not meas
   or more columns or hierarchy levels. `top` / `bottom`: the displayed levels (`bottom > top`:
   expanded down); `path`: the values drilled into above `top`; `mode`: drill mode is on;
   `expansion`: a matrix's expansion as the reader set it (`null`: the saved one). Without a
-  reader state the visual's saved state is described (`active` flags, `Drill` filters).
-- `interaction.drillthrough`: the drillthrough pages a point of the visual reaches (a page one of
-  whose drillthrough fields is a displayed column of the visual), with the data columns that feed
-  them; `cross_report` pages are listed but refused.
+  reader state the visual's saved state is described (`active` flags, `Drill` filters). `roles`
+  (2026-12-01): a visual with two drill roles of two levels or more (a matrix with hierarchies on
+  Rows and Columns) lists each with what its header icons can do, the reader's state for the role
+  it drills and the saved one for the other; the shells' header then offers "Drill on" Rows or
+  Columns (Desktop's choice) and every drill action sends that `role`. Absent with one role.
+- `interaction.drillthrough`: the drillthrough pages a point of the visual reaches, with the data
+  columns that feed them: a page one of whose drillthrough fields "used as category" is a
+  displayed column of the visual (that column), or one whose "summarized" field
+  (`pageBinding.parameters[].asAggregation`, or a measure) the visual shows summarized
+  (`Sum(Sales[Amount])`, the measure; every grouping column). A page of this report set as a
+  cross-report target is listed with `cross_report: true` and refused here (other reports reach
+  it); a page of another report has `cross_report: true`, `report` (the file to open) and
+  `report_label` (its file name), see "Cross-report drillthrough" below.
 - `interaction.tooltip_page`: the visual's report-page tooltip: the page its `visualTooltip`
   names (`type: Canvas`), else ("Auto") the first tooltip page one of whose tooltip fields the
   visual uses (a column as a column, a summarized field summarized).
@@ -1533,16 +1612,18 @@ tooltips", read 2026-11-06); not recorded in Desktop yet (**documented, not meas
 
 | Action | Parameters | What it does |
 |---|---|---|
-| `drill_down` | `page, visual, point, role?` | the displayed levels' values of the point become drill filters; the next level is shown |
+| `drill_down` | `page, visual, point?, role?` | the displayed levels' values of the point become drill filters; the next level is shown. Without `point`: the one point selected in the visual (the header's drill down on a selected point with drill mode off, which Desktop drills alone; refused with none or several) |
 | `drill_up` | `page, visual, role?` | undoes the last expansion, else the last level drilled into |
 | `drill_next` | `page, visual, role?` | "Go to the next level": every point moves down one level, no filter |
 | `drill_expand` | `page, visual, role?` | "Expand all down one level": the next level is added under the shown ones (charts group by both, labels concatenated) |
 | `drill_mode` | `page, visual, on?` | toggles drill mode: a `select` on a point of the visual drills into it (answer `drilled: true`); at the lowest level it selects |
 | `matrix_expand` / `matrix_collapse` | `page, visual, path: [values] \| level: n \| all: true` | a member (+/−, "Selection"; `path` from the top level shown), an entire level (0: the top one shown), or everything; expanding the deepest level shown adds the next one |
-| `drillthrough` | `page, visual, point, target` | opens `target` with its drillthrough filters set from the point; "Keep all filters" (unless `acceptsFilterContext: None`) also carries the source visual's page filters, own filters (drill and cross-filter included) and the selections of the slicers that reach it; the source page goes in the Back history |
+| `drillthrough` | `page, visual, point, target, report?` | opens `target` with its drillthrough filters set from the point (a field used as category takes the point's value of it; a summarized field carries the point's other grouping values as page filters); "Keep all filters" (unless `acceptsFilterContext: None`) also carries the source visual's page filters, own filters (drill and cross-filter included) and the selections of the slicers that reach it; the source page goes in the Back history. With `report`: a page of another report, see below |
+| `drillthrough_apply` | `target, values, point?, context?, source?` | in the other report's session, applies the handoff of a cross-report `drillthrough` (below) |
 | `tree_toggle` | `page, visual, id` | a BIcraft Org Chart node's collapse button: the reader's list of toggled ids (the stored `tree.toggled`, the id removed or added last) replaces the stored one in this view, the report unchanged; back to the stored list, the override is dropped; `reset` drops it. The app's editing view saves it instead (`visual.toggle_node`, [formats/chart-pack.md](formats/chart-pack.md)) |
 | `gantt_toggle` | `page, visual, path, collapsed` | a Gantt's expand/collapse icon: the category named by `path` (its members, top level first, one per `Category` field down to it) collapsed or expanded in this view, over the saved `row` state; the snapshot's `format.gantt_rows` carries it last; the report unchanged; `reset` drops it ([formats/gantt.md](formats/gantt.md)) |
 | `tooltip` | `page, visual, point \| null` | shows the visual's tooltip page under the point (a line chart's legend value excluded) and the source visual's filters; `null` hides it |
+| `records` | `page, visual, point, points?, measure?, limit?, sort?` | See records of the point under this view's state, as `visual.records` answers it, in the answer's `records`; the state does not change (page.html's data point menu) |
 
 A `visualLink` button of type `Drillthrough` (`drillthroughSection`) drills through the page's
 selection (one point; refused without one, as Desktop greys the button). Drilling filters the
@@ -1551,8 +1632,48 @@ drill down filters to: Entire page", `visual.drill_filter`), else when the repor
 `settings.defaultDrillFilterOtherVisuals` is on ("Drilling filters other visuals",
 `report.settings`; absent: off), within the page's `visualInteractions` (`NoFilter` stops it). A drill
 action drops the visual's own data-point selection (its points name levels no longer shown).
-`view.interactions` adds `drills`, `drillthrough` (per page: source, values, `kept_filters`) and
-`tooltip`. Not done: cross-report drillthrough, summarized (`asAggregation`) drillthrough fields,
-drill on a matrix's Columns from the canvas (the actions take `role: "Columns"`), drilling the
-selection with the header's ⇓ while drill mode is off (Desktop's "expand only the selected
-point").
+`view.interactions` adds `drills`, `drillthrough` (per page: source, values, `point_filters`,
+`kept_filters`, `from_report`) and `tooltip`. Summarized drillthrough fields: Microsoft Learn
+says when the page is offered ("Drill through when: Summarized"), not what a summarized field
+passes; carrying the point's grouping values is BIcraft's reading (2026-12-01, not measured).
+
+#### Cross-report drillthrough (2026-12-01; BIcraft's reading, not measured)
+
+The Power BI service lets a visual drill through to a page of another report of the workspace
+when the source report allows it (`settings.useCrossReportDrillthrough`, `report.settings
+{cross_report_drillthrough}`) and the page is a drillthrough page with `pageBinding.referenceScope:
+"CrossReport"` (`page.set_type {cross_report: true}`); Learn matches the fields by name. The
+service cannot be observed here, so the viewer reads it this way (`crates/engine/src/interact_cross.rs`):
+
+- The other reports are the files opened before in the session (`file.open`) and the `.pbix` and
+  `.pbip` files of the open file's folder (in server mode, under the workspace root): a served
+  folder stands for the workspace. Only their report is read, cached until the file changes.
+- A page is offered when one of its fields matches a field of the visual by table and column (or
+  measure) name written the same, as category or summarized as above.
+- `drillthrough {report, target, page, visual, point}` leaves the session as it is and answers
+  `cross_report: {report, page, label, values: [{name, filter}], point, context, source: {report,
+  page, visual}}`, the handoff. The caller opens `report` and sends `drillthrough_apply` with the
+  handoff's `page` as `target` and its `values`, `point`, `context` and `source`: the page opens
+  filtered; filters naming a table, column or measure the target's model lacks are dropped
+  (`dropped_filters`). On that page, Back (the action or a Back button) with no page to return to
+  answers `cross_back: {report, page}` for the caller to open; `interaction.can_go_back` is true.
+- The app (desktop and browser) does both steps: Drill through > "Page (File.pbip)" opens the
+  other report in a tab of its own and applies the handoff once it is loaded; its Back opens the
+  source report the same way. page.html sends the drillthrough from its data point menu;
+  `bicraft-cli view` then opens the other report in its session, applies the handoff and watches
+  that file (`followed: {report, page, dropped_filters}` in the answer), and follows the target's
+  Back only to a report it drilled through from; a viewer that does not follow (`mcp --view`, a
+  served workspace) leaves the answer as it is and the page names the report to open.
+
+**page.html** (2026-12-01): a right click on a data point (Shift+F10 or the context-menu key on a
+focused visual, for its selected point) opens a menu of Drill down, Drill up, Show next level,
+Expand to next level, a matrix's Expand / Collapse › Selection (on a member's +/-), Entire level
+and All, Drill through to each page the point reaches (`interaction.drillthrough[].columns` holds
+one of its columns), Show as a table and See records (a dialog). Report-page tooltips: after a
+250 ms rest on a point of a visual with `interaction.tooltip_page`, the page sends `tooltip`; the
+viewer publishes the snapshot under the point before answering, and the page asks
+`GET api/drawn/<page>` (the tooltip page drawn by the renderer in its own colours, as
+`api/contrast/<page>` draws it in high contrast) and shows the image under the pointer instead
+of the default tooltip. Each point's image is kept until `interaction.seq` moves past the last
+tooltip's or the file's `revision` changes; leaving the point sends `tooltip` with `point: null`.
+A served workspace's viewer has no drawing route: the default tooltip stays.

@@ -581,6 +581,8 @@ fn see_records_shows_the_rows_behind_a_data_point() {
     assert_eq!(h.state().tab, Tab::Data);
     let p = last_params(&h, "visual.records");
     assert_eq!(p["point"], point);
+    // the bar's own value column, which the records follow (G49)
+    assert!(p["measure"].is_u64(), "{p}");
     let s = h.state().cmd.data.stat.clone().unwrap();
     let category = point[0]["v"].as_str().unwrap().to_string();
     assert!(!s.rows.is_empty());
@@ -631,6 +633,48 @@ fn see_records_rows_sort_from_a_headers_menu() {
     sort(&mut h, "Clear sort");
     assert_eq!(amount(&h), read);
     assert_eq!(reads(&h), calls, "a sort sent a request");
+}
+
+/// A preview of more rows than were read sorts over the whole source: a header's sort reads
+/// the source's first rows in that order (`sort`), Clear sort its first rows again (docs/gaps.md
+/// G49).
+#[test]
+fn a_cut_preview_sorts_over_the_whole_source() {
+    let mut h = open(Caps::DESKTOP);
+    data_view(&mut h);
+    crate::data_view::preview(h.state_mut(), json!({"name": "Sales", "limit": 2}));
+    until(&mut h, "the preview", |a| a.cmd.data.stat.is_some());
+    steps(&mut h, 2);
+    let ids = |h: &Harness<'_, App>| -> Vec<f64> {
+        let dv = &h.state().cmd.data;
+        let c = dv.cols().iter().position(|c| c.name == "Id").unwrap();
+        (0..dv.rows().unwrap())
+            .map(|r| dv.cell(r, c).and_then(Value::as_f64).unwrap())
+            .collect()
+    };
+    let read = ids(&h);
+    assert!(h.state().cmd.data.stat.as_ref().unwrap().truncated);
+    let sort = |h: &mut Harness<'_, App>, button: &str| {
+        h.get_by_label("Sort Id").click();
+        steps(h, 2);
+        h.get_by_label(button).click();
+        until(h, "the sorted preview", |a| a.cmd.data.stat.is_some());
+        steps(h, 2);
+    };
+    sort(&mut h, "Sort descending");
+    let p = last_params(&h, "query.preview");
+    assert_eq!(p["sort"], json!({"column": "Id", "descending": true}), "{p}");
+    let down = ids(&h);
+    assert_eq!(down.len(), read.len());
+    // the source's largest ids, none of which was among the rows read first
+    assert!(down.windows(2).all(|w| w[0] >= w[1]), "not descending");
+    assert!(
+        down.iter().all(|x| read.iter().all(|r| x > r)),
+        "{down:?} {read:?}"
+    );
+    sort(&mut h, "Clear sort");
+    assert!(last_params(&h, "query.preview").get("sort").is_none());
+    assert_eq!(ids(&h), read);
 }
 
 /// The desktop's and the browser's shells draw the same Data view: grid, menu, Column tools.
@@ -875,4 +919,46 @@ fn explain_the_anomaly_runs_on_the_right_clicked_anomaly() {
     };
     assert_eq!(v["anomaly"]["at"], 7, "{v}");
     assert!(v["candidates"].is_array() && v["skipped"].is_array(), "{v}");
+}
+
+/// The visuals of the snapshot's pages.
+fn visual_count(a: &App) -> usize {
+    a.loaded
+        .as_ref()
+        .and_then(|l| l.snap.pointer("/report/pages").and_then(Value::as_array).cloned())
+        .unwrap_or_default()
+        .iter()
+        .map(|p| p["visuals"].as_array().map_or(0, Vec::len))
+        .sum()
+}
+
+/// Add the explanation as a visual (G62) sends the right-clicked point; the engine adds the
+/// visual, which the next snapshot shows.
+#[test]
+fn add_the_explanation_runs_on_the_right_clicked_point() {
+    // the shop with a two-value column, an explanation a visual can show
+    fn with_parity() -> Session {
+        let mut s = session();
+        s.execute(
+            "column.add",
+            &json!({"table": "Sales", "name": "Parity", "data_type": "string",
+                    "expression": "IF(MOD(Sales[Id], 2) = 0, \"Even\", \"Odd\")"}),
+        )
+        .unwrap();
+        s.dirty = false;
+        s
+    }
+    let mut h = open_with(Caps::DESKTOP, with_parity);
+    let point = right_click(&mut h, &|_| true);
+    let before = visual_count(h.state());
+    h.get_by_label("Add the explanation as a visual").click();
+    until(&mut h, "the command sent", |a| {
+        a.sent.iter().any(|c| c.id == "visual.add_analysis")
+    });
+    assert_eq!(last_params(&h, "visual.add_analysis")["point"], point);
+    until(&mut h, "a new visual or an error", |a| {
+        visual_count(a) > before || a.error.is_some()
+    });
+    assert_eq!(h.state().error, None);
+    assert_eq!(visual_count(h.state()), before + 1);
 }

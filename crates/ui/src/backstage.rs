@@ -246,6 +246,8 @@ pub struct Backstage {
     pub pdf_hidden: bool,
     /// Export to PDF: an archival file (PDF/A-2b).
     pub pdf_archive: bool,
+    /// Export to PDF: the high-contrast palette; `None` follows View › High-contrast colours.
+    pub pdf_contrast: Option<bool>,
     /// Redact a copy: replace the stored text values too (`file.redact {data}`).
     pub redact_data: bool,
 }
@@ -266,6 +268,7 @@ impl Backstage {
             pdf_range: String::new(),
             pdf_hidden: false,
             pdf_archive: false,
+            pdf_contrast: None,
             redact_data: false,
         }
     }
@@ -1706,12 +1709,26 @@ fn export_pdf(app: &mut App, ui: &mut Ui, bs: &mut Backstage, path: &str) {
             "PDF d'archivage (PDF/A-2b) : métadonnées et couleurs sRGB pour la conservation à long terme",
         ),
     );
+    // the pages as the app shows them, until the box is changed
+    let mut contrast = bs.pdf_contrast.unwrap_or(app.prefs.report_contrast);
+    if ui
+        .checkbox(
+            &mut contrast,
+            l.t(
+                "High-contrast colours: black pages, white text and bright series colours (the report does not change)",
+                "Couleurs à contraste élevé : pages noires, texte blanc et couleurs de série vives (le rapport ne change pas)",
+            ),
+        )
+        .changed()
+    {
+        bs.pdf_contrast = Some(contrast);
+    }
     ui.add_space(8.0);
     let ext = "pdf";
     if let Some(to) = target(app, bs, ui, &default_name(path, ext, ""), &[ext]) {
         let then = exported(app, Task::Pdf, &to);
         app.run(
-            actions::report_export_pdf(&to, pages, bs.pdf_hidden, bs.pdf_archive),
+            actions::report_export_pdf(&to, pages, bs.pdf_hidden, bs.pdf_archive, contrast),
             then,
         );
     }

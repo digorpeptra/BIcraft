@@ -48,7 +48,7 @@ impl SqlCredentials {
 }
 
 /// The name credentials are kept under: `host[\instance][,port]`, lower case.
-fn key(server: &str) -> String {
+pub(crate) fn key(server: &str) -> String {
     match bicraft_sqlserver::server::parse(server) {
         Ok(s) => {
             let mut k = s.host;
@@ -65,10 +65,18 @@ fn key(server: &str) -> String {
     }
 }
 
-/// The credentials of `server`: the session's, else the environment's.
-fn credential(store: &SqlCredentials, server: &str) -> Result<Credential, String> {
+/// The credentials of `server`: the session's, else its sign-in's access token (renewed when
+/// due), else the environment's.
+fn credential(
+    store: &SqlCredentials,
+    sign_ins: &crate::signin::SignIns,
+    server: &str,
+) -> Result<Credential, String> {
     if let Some(c) = store.get(server) {
         return Ok(c);
+    }
+    if let Some(token) = sign_ins.access_token("sqlserver", &key(server)) {
+        return token.map(|t| Credential::AccessToken(Password::new(t.expose())));
     }
     let user = bicraft_env::var(bicraft_sqlserver::USER_ENV)
         .ok()
@@ -97,8 +105,9 @@ pub(crate) fn connector(s: &Session) -> Result<Arc<SqlServerConnector>, String> 
         None => Settings::from_env()?,
     };
     let store = s.sql_credentials.clone();
+    let sign_ins = s.sign_ins.clone();
     Ok(Arc::new(SqlServerConnector::new(
-        Arc::new(move |server: &str| credential(&store, server)),
+        Arc::new(move |server: &str| credential(&store, &sign_ins, server)),
         settings,
     )))
 }
@@ -155,17 +164,63 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value) -> Result<Value, St
                 password: Password::new(password),
             }
         }
-        "windows" => {
-            return Err(
-                "Windows (integrated) authentication is not supported by bicraft's SQL Server connector: \
-                 use a SQL Server login and password"
-                    .into(),
-            );
+        "windows" => match opt_str(p, "user")?.map(str::trim).filter(|u| !u.is_empty()) {
+            // the signed-in Windows user, through Windows' SSPI
+            None => {
+                if !cfg!(windows) {
+                    return Err(
+                        "signing in as the current Windows user needs Windows: give a domain account's \
+                         `user` (DOMAIN\\user or user@domain) and `password`"
+                            .into(),
+                    );
+                }
+                if p.get("password").is_some_and(|v| !v.is_null()) {
+                    return Err("`password` needs the `user` it belongs to".into());
+                }
+                Credential::Windows
+            }
+            // another account: DOMAIN\user, or user@domain (the domain then stays in the name)
+            Some(name) => {
+                let (domain, user) = match name.split_once('\\') {
+                    Some((d, u)) => (Some(d.to_string()), u.to_string()),
+                    None => (None, name.to_string()),
+                };
+                if user.is_empty()
+                    || user.chars().count() > 256
+                    || domain
+                        .as_ref()
+                        .is_some_and(|d| d.is_empty() || d.chars().count() > 256)
+                    || name.chars().any(char::is_control)
+                {
+                    return Err("`user` must be DOMAIN\\user or user@domain".into());
+                }
+                let password = match p.get("password") {
+                    None | Some(Value::Null) => "",
+                    Some(Value::String(pw)) => pw.as_str(),
+                    Some(_) => return Err("`password` must be text".into()),
+                };
+                if password.chars().count() > 256 {
+                    return Err("`password` is longer than 256 characters".into());
+                }
+                Credential::WindowsAccount {
+                    domain,
+                    user,
+                    password: Password::new(password),
+                }
+            }
+        },
+        other => {
+            return Err(format!(
+                "unknown `authentication` `{other}` (expected sql or windows)"
+            ));
         }
-        other => return Err(format!("unknown `authentication` `{other}` (expected sql)")),
+    };
+    let authentication = match c {
+        Credential::Sql { .. } => "sql",
+        _ => "windows",
     };
     s.sql_credentials.set(server, c);
-    Ok(json!({"kind": "sqlserver", "server": key(server), "stored": true}))
+    Ok(json!({"kind": "sqlserver", "server": key(server), "authentication": authentication, "stored": true}))
 }
 
 #[cfg(test)]

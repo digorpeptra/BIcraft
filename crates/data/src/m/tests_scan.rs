@@ -1,6 +1,6 @@
 //! Section documents and text literal scans (`scan.rs`).
 
-use super::scan::{section_members, text_literals};
+use super::scan::{map_literal_data, section_members, text_literals};
 use crate::Limits;
 
 #[test]
@@ -57,4 +57,62 @@ fn text_literals_know_their_call_and_field() {
     );
     let deep = "(".repeat(100_000);
     assert!(text_literals(&deep, &Limits::default()).is_err());
+}
+
+#[test]
+fn text_literals_know_the_record_of_an_item_access() {
+    let m = "let Source = Sql.Databases(\"srv\"), Db = Source{[Name = \"WideWorld\"]}[Data], \
+             T = Db{[Schema = \"dbo\", Item = \"Orders\"]}[Data], L = {[Name = \"list\"]} in T";
+    let (lits, _) = text_literals(m, &Limits::default()).unwrap();
+    let find = |v: &str| lits.iter().find(|l| l.value == v).unwrap();
+    let db = find("WideWorld");
+    assert!(db.selector.is_some());
+    assert_eq!(m.get(db.span.0..db.span.1), Some("\"WideWorld\""));
+    assert_eq!(find("dbo").selector, find("Orders").selector);
+    assert_ne!(find("dbo").selector, db.selector);
+    // a list of records is no item access, a call argument no record field
+    assert_eq!(find("list").selector, None);
+    assert_eq!(find("srv").selector, None);
+}
+
+#[test]
+fn literal_data_of_entered_and_table_literals_is_rewritten() {
+    let l = Limits::default();
+    let json = r#"[["Paris","10"],["Lyon","20"]]"#;
+    let b64 = super::lib::misc::base64_encode(&miniz_oxide::deflate::compress_to_vec(json.as_bytes(), 9));
+    let m = format!(
+        "let Source = Table.FromRows(Json.Document(Binary.Decompress(Binary.FromText(\"{b64}\", \
+         BinaryEncoding.Base64), Compression.Deflate)), let _t = ((type nullable text) meta \
+         [Serialized.Text = true]) in type table [City = _t, N = _t]), \
+         T = #table({{\"City\", \"N\"}}, {{{{\"Nice\", 1}}, {{\"Paris\", 2}}}}) in T"
+    );
+    let mut seen = Vec::new();
+    let mut f = |s: &str| {
+        seen.push(s.to_string());
+        (s.parse::<f64>().is_err()).then(|| format!("v_{}", s.len()))
+    };
+    let out = map_literal_data(&m, &l, &mut f).unwrap().unwrap();
+    // the column names are kept, every row text was offered, numbers kept
+    assert!(
+        out.contains("{\"City\", \"N\"}") && out.contains("{\"v_4\", 1}"),
+        "{out}"
+    );
+    assert!(!out.contains("Nice") && !out.contains(&b64), "{out}");
+    assert!(seen.iter().any(|s| s == "Lyon") && seen.iter().any(|s| s == "10"));
+    let (lits, _) = text_literals(&out, &l).unwrap();
+    let packed = lits
+        .iter()
+        .find(|x| x.call.as_ref().is_some_and(|(c, _)| c == "Binary.FromText"))
+        .unwrap();
+    let raw =
+        miniz_oxide::inflate::decompress_to_vec(&super::lib::misc::base64_decode(&packed.value).unwrap())
+            .unwrap();
+    assert_eq!(String::from_utf8(raw).unwrap(), r#"[["v_5","10"],["v_4","20"]]"#);
+    // nothing to change, and a block that is not rows is refused
+    assert_eq!(
+        map_literal_data("let a = \"x\" in a", &l, &mut |_| Some("y".into())).unwrap(),
+        None
+    );
+    let bad = "Binary.Decompress(Binary.FromText(\"!!!\", BinaryEncoding.Base64), Compression.Deflate)";
+    assert!(map_literal_data(bad, &l, &mut |_| None).is_err());
 }

@@ -2,10 +2,14 @@
 //! levels in Power Query*): the button runs `source.settings`; the dialog lists the model's data
 //! sources and those the session holds a setting for, each with its credential kind and privacy
 //! level, both as an icon and a word. Edit Permissions opens a source's credential (web sources:
-//! anonymous, basic, Web API key, bearer token; SQL Server: a login) and privacy level; OK runs
-//! `source.credentials` and `source.privacy`, Clear Permissions runs `source.credentials {clear}`
-//! and `source.privacy {clear}`, then the list is read again. Secrets are emptied from the form
-//! once sent. Privacy levels are recorded, not enforced (the dialog says so).
+//! anonymous, basic, Web API key, bearer token; SQL Server: a login or Windows authentication) and
+//! privacy level; OK runs `source.credentials` and `source.privacy`, Clear Permissions runs
+//! `source.credentials {clear}` (or `source.sign_out`) and `source.privacy {clear}`, then the list is
+//! read again. Sign in… signs a web or SQL Server source in with an organizational account
+//! (`source.sign_in`: the browser opens on the answer's page, or the device code is shown), the
+//! list is read again every second while the sign-in is pending; Sign out runs `source.sign_out`.
+//! Secrets are emptied from the form once sent. Privacy levels are saved with the file and the
+//! privacy firewall enforces them (the dialog says so).
 
 use egui::{RichText, Ui};
 use serde_json::{Value, json};
@@ -22,8 +26,12 @@ use crate::widgets;
 pub const LIST: &str = "source.settings";
 pub const CREDENTIALS: &str = "source.credentials";
 pub const PRIVACY: &str = "source.privacy";
+pub const SIGN_IN: &str = "source.sign_in";
+pub const SIGN_OUT: &str = "source.sign_out";
 /// The commands the dialog runs (the coverage test reads it).
-pub const COMMANDS: &[&str] = &[LIST, CREDENTIALS, PRIVACY];
+pub const COMMANDS: &[&str] = &[LIST, CREDENTIALS, PRIVACY, SIGN_IN, SIGN_OUT];
+/// While a sign-in is pending the list is read again this often (seconds).
+const POLL_SECS: f64 = 1.0;
 /// Most sources listed.
 const MAX_LISTED: usize = 500;
 /// The privacy levels, as `source.privacy` names them.
@@ -37,6 +45,52 @@ pub struct Row {
     pub functions: Vec<String>,
     pub credential: Option<String>,
     pub privacy: Option<String>,
+    /// An organizational account's sign-in (`source.sign_in`).
+    pub sign_in: Option<SignInRow>,
+}
+
+/// A source's sign-in, as `source.settings` lists it (never a token).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SignInRow {
+    /// `pending`, `signed_in` or `failed`.
+    pub state: String,
+    pub account: Option<String>,
+    pub user_code: Option<String>,
+    pub verification_uri: Option<String>,
+    pub error: Option<String>,
+}
+
+/// How a SQL Server source logs in, in Edit Permissions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SqlAuth {
+    /// A SQL Server login and password.
+    #[default]
+    Login,
+    /// Windows authentication as the signed-in Windows user.
+    WindowsCurrent,
+    /// Windows authentication with another account.
+    WindowsAccount,
+}
+
+impl SqlAuth {
+    pub const ALL: [SqlAuth; 3] = [SqlAuth::Login, SqlAuth::WindowsCurrent, SqlAuth::WindowsAccount];
+
+    pub fn text(self, l: Lang) -> &'static str {
+        match self {
+            SqlAuth::Login => l.t(
+                "Database (SQL Server login)",
+                "Base de données (connexion SQL Server)",
+            ),
+            SqlAuth::WindowsCurrent => l.t(
+                "Windows: use my current credentials",
+                "Windows : utiliser mes informations d'identification actuelles",
+            ),
+            SqlAuth::WindowsAccount => l.t(
+                "Windows: use alternate credentials",
+                "Windows : utiliser d'autres informations d'identification",
+            ),
+        }
+    }
 }
 
 /// Edit Permissions of one source.
@@ -44,20 +98,45 @@ pub struct Row {
 pub struct Edit {
     pub row: usize,
     pub auth: WebAuth,
-    /// A SQL Server login.
+    pub sql_auth: SqlAuth,
+    /// A SQL Server login, or a Windows account (DOMAIN\user).
     pub sql_user: String,
     pub sql_password: Secret,
     /// The level picked (`None`: not set).
     pub privacy: Option<&'static str>,
 }
 
+/// Sign in… of one source: an organizational account (Microsoft Entra ID).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignInForm {
+    pub row: usize,
+    /// Device code instead of the browser.
+    pub device: bool,
+    /// The application (client) id registered in the tenant; empty: the environment's.
+    pub client_id: String,
+    /// Tenant id or domain; empty: the environment's, else any organization.
+    pub tenant: String,
+    /// The authority; empty: the environment's, else Microsoft Entra's public cloud.
+    pub authority: String,
+    pub remember: bool,
+}
+
 /// The dialog while it is open (pure view state).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Dialog {
     /// `None` while the list is read.
     pub rows: Option<Vec<Row>>,
     pub selected: Option<usize>,
     pub edit: Option<Edit>,
+    pub sign_in: Option<SignInForm>,
+    /// The settings of the last sign-in sent, offered again by the next Sign in….
+    pub last_sign_in: Option<SignInForm>,
+    /// The sign-in page to open in the system browser at the next frame.
+    pub open_url: Option<String>,
+    /// The last sign-in page opened (shown with a link, should the browser not open).
+    pub opened: Option<String>,
+    /// When the list was last read (`egui` time), to read it again while a sign-in is pending.
+    pub listed_at: f64,
     pub error: Option<String>,
     /// Commands sent whose answers are awaited.
     pub pending: usize,
@@ -68,6 +147,8 @@ pub struct Dialog {
 pub enum Step {
     List,
     Saved,
+    /// `source.sign_in`'s answer: the page to open, then the list.
+    SignIn,
 }
 
 /// The button (or the palette) opens the dialog.
@@ -134,6 +215,13 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                         .collect(),
                     credential: text(s, "credential"),
                     privacy: text(s, "privacy"),
+                    sign_in: s.get("sign_in").filter(|v| v.is_object()).map(|v| SignInRow {
+                        state: text(v, "state").unwrap_or_default(),
+                        account: text(v, "account"),
+                        user_code: text(v, "user_code"),
+                        verification_uri: text(v, "verification_uri"),
+                        error: text(v, "error"),
+                    }),
                 })
                 .collect();
             if d.selected.is_some_and(|i| i >= rows.len()) {
@@ -145,7 +233,23 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
             d.error = None;
             list(app);
         }
+        (Step::SignIn, Ok(v)) => {
+            d.error = v.get("error").and_then(Value::as_str).map(|e| clip(e, 600));
+            if let Some(u) = v.get("authorize_url").and_then(Value::as_str) {
+                d.open_url = Some(u.to_string());
+                d.opened = Some(u.to_string());
+            }
+            list(app);
+        }
     }
+}
+
+/// Whether a listed sign-in is still pending.
+fn any_pending(d: &Dialog) -> bool {
+    d.rows
+        .iter()
+        .flatten()
+        .any(|r| r.sign_in.as_ref().is_some_and(|s| s.state == "pending"))
 }
 
 /// A credential kind in the window's language.
@@ -157,6 +261,8 @@ pub fn credential_text(c: Option<&str>, l: Lang) -> &'static str {
         Some("key") => l.t("Web API key", "Clé d'API web"),
         Some("bearer") => l.t("Access token", "Jeton d'accès"),
         Some("database") => l.t("Database", "Base de données"),
+        Some("windows") => "Windows",
+        Some("organizational") => l.t("Organizational account", "Compte professionnel"),
         Some(_) => l.t("Other", "Autre"),
     }
 }
@@ -194,6 +300,19 @@ enum Act {
     Clear(usize),
     Ok,
     Cancel,
+    SignIn(usize),
+    SignInGo,
+    SignOut(usize),
+}
+
+/// Whether a row's source can sign in with an organizational account.
+fn can_sign_in(r: &Row) -> bool {
+    matches!(r.kind.as_str(), "web" | "sqlserver")
+}
+
+/// Whether a row's source has a sign-in to sign out of.
+fn signed_in(r: &Row) -> bool {
+    r.sign_in.is_some() || r.credential.as_deref() == Some("organizational")
 }
 
 /// Draws the open dialog.
@@ -219,7 +338,23 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         close = true;
     }
+    // the sign-in page opens in the system browser
+    if let Some(u) = d.open_url.take() {
+        ctx.open_url(egui::OpenUrl::new_tab(u));
+    }
+    let now = ctx.input(|i| i.time);
+    let poll = open && !close && any_pending(&d) && d.pending == 0;
+    if poll {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(POLL_SECS));
+    }
+    let due = poll && now - d.listed_at >= POLL_SECS;
+    if due {
+        d.listed_at = now;
+    }
     app.cmd.source_settings = (open && !close).then_some(d);
+    if due {
+        list(app);
+    }
     for a in acts {
         match a {
             Act::Edit(i) => start_edit(app, i),
@@ -228,16 +363,91 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             Act::Cancel => {
                 if let Some(d) = app.cmd.source_settings.as_mut() {
                     d.edit = None;
+                    d.sign_in = None;
                 }
             }
+            Act::SignIn(i) => {
+                if let Some(d) = app.cmd.source_settings.as_mut() {
+                    d.edit = None;
+                    d.selected = Some(i);
+                    // the last application id and tenant typed stay for the next source
+                    let last = d.sign_in.take().or_else(|| d.last_sign_in.clone());
+                    d.sign_in = Some(SignInForm {
+                        row: i,
+                        device: last.as_ref().is_some_and(|f| f.device),
+                        client_id: last.as_ref().map(|f| f.client_id.clone()).unwrap_or_default(),
+                        tenant: last.as_ref().map(|f| f.tenant.clone()).unwrap_or_default(),
+                        authority: last.as_ref().map(|f| f.authority.clone()).unwrap_or_default(),
+                        remember: last.as_ref().is_none_or(|f| f.remember),
+                    });
+                }
+            }
+            Act::SignInGo => sign_in(app),
+            Act::SignOut(i) => sign_out(app, i),
         }
     }
 }
 
+/// The `kind` and source parameter of a row for `source.sign_in` / `source.sign_out`.
+fn source_params(r: &Row) -> Value {
+    match r.kind.as_str() {
+        "sqlserver" => json!({"kind": "sqlserver", "server": r.source}),
+        _ => json!({"kind": "web", "url": r.source}),
+    }
+}
+
+/// Sign in: `source.sign_in` with the form's settings (the empty ones left to the environment).
+fn sign_in(app: &mut App) {
+    let Some(d) = app.cmd.source_settings.as_mut() else {
+        return;
+    };
+    let Some(f) = d.sign_in.take() else { return };
+    let Some(r) = d.rows.as_ref().and_then(|rows| rows.get(f.row)).cloned() else {
+        return;
+    };
+    let mut p = source_params(&r);
+    p["flow"] = json!(if f.device { "device" } else { "browser" });
+    p["remember"] = json!(f.remember);
+    for (k, v) in [
+        ("client_id", &f.client_id),
+        ("tenant", &f.tenant),
+        ("authority", &f.authority),
+    ] {
+        if !v.trim().is_empty() {
+            p[k] = json!(v.trim());
+        }
+    }
+    // the form closes; its settings stay for the next Sign in…
+    d.last_sign_in = Some(f);
+    d.pending = d.pending.saturating_add(1);
+    app.run(
+        Call {
+            id: SIGN_IN,
+            params: p,
+        },
+        Then::SourceSettings(Step::SignIn),
+    );
+}
+
+/// Sign out: `source.sign_out`.
+fn sign_out(app: &mut App, i: usize) {
+    let Some(r) = app
+        .cmd
+        .source_settings
+        .as_ref()
+        .and_then(|d| d.rows.as_ref())
+        .and_then(|rows| rows.get(i))
+        .cloned()
+    else {
+        return;
+    };
+    send(app, SIGN_OUT, source_params(&r));
+}
+
 fn body(ui: &mut Ui, d: &mut Dialog, l: Lang, t: &Tokens, acts: &mut Vec<Act>, close: &mut bool) {
     ui.label(RichText::new(l.t(
-        "Manage the credentials and privacy levels of the data sources this file uses. They are kept in memory for this session only, never in the file.",
-        "Gérez les informations d'identification et les niveaux de confidentialité des sources de données de ce fichier. Ils ne sont gardés qu'en mémoire, pour cette session, jamais dans le fichier.",
+        "Manage the credentials and privacy levels of the data sources this file uses. Credentials are kept in memory for this session only, never in the file; privacy levels are saved with the file.",
+        "Gérez les informations d'identification et les niveaux de confidentialité des sources de données de ce fichier. Les informations d'identification ne sont gardées qu'en mémoire, pour cette session, jamais dans le fichier ; les niveaux de confidentialité sont enregistrés avec le fichier.",
     ))
     .color(t.text_dim));
     ui.add_space(6.0);
@@ -306,7 +516,7 @@ fn body(ui: &mut Ui, d: &mut Dialog, l: Lang, t: &Tokens, acts: &mut Vec<Act>, c
         });
     ui.add_space(6.0);
     ui.horizontal(|ui| {
-        let sel = d.selected.filter(|_| d.edit.is_none());
+        let sel = d.selected.filter(|_| d.edit.is_none() && d.sign_in.is_none());
         if widgets::primary(
             ui,
             l.t("Edit Permissions…", "Modifier les autorisations…"),
@@ -331,15 +541,54 @@ fn body(ui: &mut Ui, d: &mut Dialog, l: Lang, t: &Tokens, acts: &mut Vec<Act>, c
         {
             acts.push(Act::Clear(i));
         }
+        let row = sel.and_then(|i| rows.get(i));
+        if ui
+            .add_enabled(
+                row.is_some_and(can_sign_in),
+                egui::Button::new(l.t("Sign in…", "Se connecter…")),
+            )
+            .on_hover_text(l.t(
+                "Sign in with an organizational account (Microsoft Entra ID)",
+                "Se connecter avec un compte professionnel (Microsoft Entra ID)",
+            ))
+            .clicked()
+            && let Some(i) = sel
+        {
+            acts.push(Act::SignIn(i));
+        }
+        if ui
+            .add_enabled(
+                row.is_some_and(signed_in),
+                egui::Button::new(l.t("Sign out", "Se déconnecter")),
+            )
+            .clicked()
+            && let Some(i) = sel
+        {
+            acts.push(Act::SignOut(i));
+        }
         if d.pending > 0 {
             ui.spinner();
         }
     });
+    if let Some(s) = d
+        .selected
+        .and_then(|i| rows.get(i))
+        .and_then(|r| r.sign_in.as_ref())
+    {
+        ui.add_space(4.0);
+        sign_in_status(ui, s, d.opened.as_deref(), l, t);
+    }
     if let Some(e) = d.edit.as_mut()
         && let Some(r) = rows.get(e.row)
     {
         ui.separator();
         edit_ui(ui, e, r, l, t, acts);
+    }
+    if let Some(f) = d.sign_in.as_mut()
+        && let Some(r) = rows.get(f.row)
+    {
+        ui.separator();
+        sign_in_ui(ui, f, r, l, t, acts);
     }
     if let Some(e) = &d.error {
         ui.add_space(4.0);
@@ -353,6 +602,126 @@ fn body(ui: &mut Ui, d: &mut Dialog, l: Lang, t: &Tokens, acts: &mut Vec<Act>, c
     });
 }
 
+/// Where the selected source's sign-in stands: an icon and words, the device code to type, the
+/// page that did not open.
+fn sign_in_status(ui: &mut Ui, s: &SignInRow, opened: Option<&str>, l: Lang, t: &Tokens) {
+    let (icon, text, color) = match s.state.as_str() {
+        "signed_in" => (
+            Icon::Lock,
+            match &s.account {
+                Some(a) => format!("{} {}", l.t("Signed in as", "Connecté en tant que"), clip(a, 80)),
+                None => l.t("Signed in", "Connecté").to_string(),
+            },
+            t.text,
+        ),
+        "failed" => (
+            Icon::Lock,
+            format!(
+                "⚠ {} {}",
+                l.t("Sign-in failed:", "Échec de la connexion :"),
+                clip(s.error.as_deref().unwrap_or(""), 300)
+            ),
+            t.warn,
+        ),
+        _ => (
+            Icon::Lock,
+            match (&s.user_code, &s.verification_uri) {
+                (Some(code), Some(uri)) => format!(
+                    "{} {} {} {code}",
+                    l.t("Waiting: open", "En attente : ouvrez"),
+                    clip(uri, 100),
+                    l.t("and enter the code", "et saisissez le code"),
+                ),
+                _ => l
+                    .t(
+                        "Waiting: finish signing in in your browser.",
+                        "En attente : terminez la connexion dans votre navigateur.",
+                    )
+                    .to_string(),
+            },
+            t.text_dim,
+        ),
+    };
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+        icons::paint(ui.painter(), rect, icon, color, false);
+        ui.add(egui::Label::new(RichText::new(text).color(color)).selectable(true));
+    });
+    if s.state == "pending"
+        && s.user_code.is_none()
+        && let Some(u) = opened
+    {
+        ui.hyperlink_to(
+            l.t("Open the sign-in page again", "Rouvrir la page de connexion"),
+            u,
+        );
+    }
+}
+
+/// Sign in…: the flow, the application registered in the tenant, the tenant, remember.
+fn sign_in_ui(ui: &mut Ui, f: &mut SignInForm, r: &Row, l: Lang, t: &Tokens, acts: &mut Vec<Act>) {
+    ui.label(RichText::new(clip(&r.source, 100)).font(theme::bold(14.0)));
+    ui.label(RichText::new(l.t("Organizational account", "Compte professionnel")).font(theme::bold(13.0)));
+    ui.horizontal(|ui| {
+        ui.radio_value(&mut f.device, false, l.t("In the browser", "Dans le navigateur"));
+        ui.radio_value(
+            &mut f.device,
+            true,
+            l.t("With a device code", "Avec un code d'appareil"),
+        );
+    });
+    for (label, hint, value) in [
+        (
+            l.t("Application ID", "ID d'application"),
+            l.t(
+                "Empty: BICRAFT_SIGNIN_CLIENT_ID. The public client your organization registered for BIcraft.",
+                "Vide : BICRAFT_SIGNIN_CLIENT_ID. Le client public que votre organisation a inscrit pour BIcraft.",
+            ),
+            &mut f.client_id,
+        ),
+        (
+            l.t("Tenant", "Locataire"),
+            l.t(
+                "Empty: BICRAFT_SIGNIN_TENANT, else any organization.",
+                "Vide : BICRAFT_SIGNIN_TENANT, sinon toute organisation.",
+            ),
+            &mut f.tenant,
+        ),
+        (
+            l.t("Authority", "Autorité"),
+            l.t(
+                "Empty: BICRAFT_SIGNIN_AUTHORITY, else https://login.microsoftonline.com.",
+                "Vide : BICRAFT_SIGNIN_AUTHORITY, sinon https://login.microsoftonline.com.",
+            ),
+            &mut f.authority,
+        ),
+    ] {
+        ui.horizontal(|ui| {
+            let lb = ui.add_sized([110.0, 20.0], egui::Label::new(label));
+            ui.add(egui::TextEdit::singleline(value).char_limit(512).desired_width(330.0))
+                .labelled_by(lb.id)
+                .on_hover_text(hint);
+        });
+    }
+    ui.checkbox(
+        &mut f.remember,
+        l.t(
+            "Stay signed in (kept in this computer's credential store)",
+            "Rester connecté (gardé dans le magasin d'identifiants de cet ordinateur)",
+        ),
+    );
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        if widgets::primary(ui, l.t("Sign in", "Se connecter"), true, "").clicked() {
+            acts.push(Act::SignInGo);
+        }
+        if ui.button(l.t("Cancel", "Annuler")).clicked() {
+            acts.push(Act::Cancel);
+        }
+    });
+    let _ = t;
+}
+
 fn edit_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens, acts: &mut Vec<Act>) {
     ui.label(RichText::new(clip(&r.source, 100)).font(theme::bold(14.0)));
     ui.add_space(4.0);
@@ -363,29 +732,66 @@ fn edit_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens, acts: &mut V
             ui.horizontal(|ui| {
                 let lb = ui.add_sized(
                     [110.0, 20.0],
-                    egui::Label::new(l.t("User name", "Nom d'utilisateur")),
+                    egui::Label::new(l.t("Authentication", "Authentification")),
                 );
-                ui.add(
-                    egui::TextEdit::singleline(&mut e.sql_user)
-                        .char_limit(128)
-                        .desired_width(330.0),
-                )
-                .labelled_by(lb.id);
+                egui::ComboBox::from_id_salt("bicraft-source-settings-sql-auth")
+                    .selected_text(e.sql_auth.text(l))
+                    .width(330.0)
+                    .show_ui(ui, |ui| {
+                        for a in SqlAuth::ALL {
+                            ui.selectable_value(&mut e.sql_auth, a, a.text(l));
+                        }
+                    })
+                    .response
+                    .labelled_by(lb.id);
             });
-            ui.horizontal(|ui| {
-                let lb = ui.add_sized([110.0, 20.0], egui::Label::new(l.t("Password", "Mot de passe")));
-                ui.add(
-                    egui::TextEdit::singleline(&mut e.sql_password.0)
-                        .password(true)
-                        .char_limit(128)
-                        .desired_width(330.0),
-                )
-                .labelled_by(lb.id);
-            });
+            if e.sql_auth == SqlAuth::WindowsCurrent {
+                ui.label(
+                    RichText::new(l.t(
+                        "BIcraft logs in as you, through Windows (NTLM).",
+                        "BIcraft se connecte en votre nom, par Windows (NTLM).",
+                    ))
+                    .color(t.text_dim),
+                );
+            } else {
+                ui.horizontal(|ui| {
+                    let lb = ui.add_sized(
+                        [110.0, 20.0],
+                        egui::Label::new(if e.sql_auth == SqlAuth::WindowsAccount {
+                            l.t("User (DOMAIN\\user)", "Utilisateur (DOMAINE\\utilisateur)")
+                        } else {
+                            l.t("User name", "Nom d'utilisateur")
+                        }),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut e.sql_user)
+                            .char_limit(128)
+                            .desired_width(330.0),
+                    )
+                    .labelled_by(lb.id);
+                });
+                ui.horizontal(|ui| {
+                    let lb = ui.add_sized([110.0, 20.0], egui::Label::new(l.t("Password", "Mot de passe")));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut e.sql_password.0)
+                            .password(true)
+                            .char_limit(128)
+                            .desired_width(330.0),
+                    )
+                    .labelled_by(lb.id);
+                });
+                ui.label(
+                    RichText::new(l.t(
+                        "Empty: the credential stays as it is.",
+                        "Vide : l'identifiant reste tel quel.",
+                    ))
+                    .color(t.text_dim),
+                );
+            }
             ui.label(
                 RichText::new(l.t(
-                    "Empty: the credential stays as it is.",
-                    "Vide : l'identifiant reste tel quel.",
+                    "An organizational account (Azure SQL): use Sign in….",
+                    "Un compte professionnel (Azure SQL) : utilisez Se connecter….",
                 ))
                 .color(t.text_dim),
             );
@@ -418,8 +824,8 @@ fn edit_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens, acts: &mut V
             .labelled_by(lb.id);
     });
     ui.label(RichText::new(l.t(
-        "Recorded and shown: BIcraft does not apply privacy levels when a query combines sources.",
-        "Enregistré et affiché : BIcraft n'applique pas les niveaux de confidentialité quand une requête combine des sources.",
+        "When a query combines sources, data of an organizational source is never sent to a public source or one without a level, and data of a private source to no other source, unless the file ignores privacy levels (Options, Privacy).",
+        "Quand une requête combine des sources, les données d'une source d'organisation ne sont jamais envoyées à une source publique ou sans niveau, ni celles d'une source privée à une autre source, sauf si le fichier ignore les niveaux de confidentialité (Options, Confidentialité).",
     ))
     .color(t.text_dim));
     ui.add_space(6.0);
@@ -447,9 +853,15 @@ fn start_edit(app: &mut App, i: usize) {
             method: WebMethod::from_name(r.credential.as_deref().unwrap_or("anonymous")),
             ..WebAuth::default()
         },
+        sql_auth: if r.credential.as_deref() == Some("windows") {
+            SqlAuth::WindowsCurrent
+        } else {
+            SqlAuth::Login
+        },
         privacy: LEVELS.into_iter().find(|lv| r.privacy.as_deref() == Some(*lv)),
         ..Edit::default()
     });
+    d.sign_in = None;
 }
 
 /// The `kind` the commands take for a row.
@@ -489,7 +901,25 @@ fn save(app: &mut App) {
                 calls.push((CREDENTIALS, e.auth.take_params(&r.source)));
             }
         }
-        "sqlserver" if !e.sql_user.trim().is_empty() => {
+        "sqlserver" if e.sql_auth == SqlAuth::WindowsCurrent => {
+            calls.push((
+                CREDENTIALS,
+                json!({"kind": "sqlserver", "server": r.source, "authentication": "windows"}),
+            ));
+        }
+        "sqlserver" if e.sql_auth == SqlAuth::WindowsAccount && !e.sql_user.trim().is_empty() => {
+            calls.push((
+                CREDENTIALS,
+                json!({
+                    "kind": "sqlserver",
+                    "server": r.source,
+                    "authentication": "windows",
+                    "user": e.sql_user.trim(),
+                    "password": std::mem::take(&mut e.sql_password).0,
+                }),
+            ));
+        }
+        "sqlserver" if e.sql_auth == SqlAuth::Login && !e.sql_user.trim().is_empty() => {
             calls.push((
                 CREDENTIALS,
                 json!({
@@ -538,7 +968,9 @@ fn clear(app: &mut App, i: usize) {
     if let Some(d) = app.cmd.source_settings.as_mut() {
         d.edit = None;
     }
-    if r.credential.is_some() {
+    if signed_in(&r) {
+        send(app, SIGN_OUT, source_params(&r));
+    } else if r.credential.is_some() {
         let p = match r.kind.as_str() {
             "sqlserver" => json!({"kind": "sqlserver", "server": r.source, "clear": true}),
             _ => json!({"kind": "web", "url": r.source, "clear": true}),

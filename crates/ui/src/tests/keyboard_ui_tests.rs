@@ -902,6 +902,21 @@ fn alt_shift_1_and_9_collapse_and_expand_every_table() {
             "All tables collapsed",
             "All tables expanded",
         ),
+        // the DAX query view's Data pane, its own tree
+        (
+            "en-US",
+            Tab::Query,
+            RTab::Home,
+            "All tables collapsed",
+            "All tables expanded",
+        ),
+        (
+            "fr-FR",
+            Tab::Query,
+            RTab::Home,
+            "Toutes les tables réduites",
+            "Toutes les tables développées",
+        ),
     ] {
         let mut h = app(lang, view, rtab);
         let alt_shift = |h: &mut Harness<'_, App>, k: Key| {
@@ -922,6 +937,64 @@ fn alt_shift_1_and_9_collapse_and_expand_every_table() {
             shut < open,
             "{lang} {view:?}: Sales's columns hidden ({open} -> {shut})"
         );
+        assert_eq!(live_text(&h), collapsed, "{lang} {view:?}");
+    }
+}
+
+#[test]
+fn alt_shift_1_and_9_collapse_and_expand_every_branch_of_a_model_tab() {
+    for (lang, view, rtab, collapsed, expanded) in [
+        (
+            "en-US",
+            Tab::Query,
+            RTab::Home,
+            "All branches collapsed",
+            "All branches expanded",
+        ),
+        (
+            "fr-FR",
+            Tab::Query,
+            RTab::Home,
+            "Toutes les branches réduites",
+            "Toutes les branches développées",
+        ),
+        (
+            "en-US",
+            Tab::Model,
+            RTab::Model,
+            "All branches collapsed",
+            "All branches expanded",
+        ),
+    ] {
+        let mut h = app(lang, view, rtab);
+        if view == Tab::Model {
+            h.state_mut().model_view.explorer.tab = crate::model_explorer::Tab::Model;
+        } else {
+            // the DAX query view's Data pane: its Model tab (the right-most widget so named)
+            let tab = if lang == "fr-FR" { "Modèle" } else { "Model" };
+            let at = h
+                .get_all_by_label(tab)
+                .map(|n| n.rect())
+                .max_by(|a, b| a.min.x.total_cmp(&b.min.x))
+                .unwrap_or_else(|| panic!("no `{tab}` tab"));
+            super::canvas_ui_tests::click_with(&mut h, at.center(), Modifiers::NONE);
+        }
+        steps(&mut h, 4);
+        let alt_shift = |h: &mut Harness<'_, App>, k: Key| {
+            press(h, k, Modifiers::ALT | Modifiers::SHIFT);
+            steps(h, 3);
+        };
+        let before = rows_named(&h, "Amount");
+        alt_shift(&mut h, Key::Num9);
+        let open = rows_named(&h, "Amount");
+        assert!(
+            open > before,
+            "{lang} {view:?}: the Tables branch and Sales unrolled ({before} -> {open})"
+        );
+        assert_eq!(live_text(&h), expanded, "{lang} {view:?}");
+        alt_shift(&mut h, Key::Num1);
+        let shut = rows_named(&h, "Amount");
+        assert!(shut < open, "{lang} {view:?}: rolled up ({open} -> {shut})");
         assert_eq!(live_text(&h), collapsed, "{lang} {view:?}");
     }
 }

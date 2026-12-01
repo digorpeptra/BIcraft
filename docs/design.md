@@ -366,10 +366,15 @@ Pill states (header and status bar):
   browser follows the system's high contrast (`forced-colors: active` or `prefers-contrast:
   more`) while no theme is stored. The desktop does the same with Windows contrast themes, read
   once at start from the per-user high-contrast flags (`HKCU\Control Panel\Accessibility\HighContrast`
-  `Flags`, its "on" bit, through `windows-registry`'s safe API; `bicraft_desktop::contrast`); a
-  change while the app runs is not followed. On Linux winit and eframe expose only light and
-  dark, so the desktop does not follow a desktop environment's contrast preference (the Home
-  button instead).
+  `Flags`, its "on" bit, through `windows-registry`'s safe API; `bicraft_desktop::contrast`). On
+  Linux winit and eframe expose only light and dark, so the desktop reads the XDG desktop portal's
+  `org.freedesktop.appearance` `contrast` (1: higher contrast) over the session bus with `zbus`
+  (already linked through AccessKit); without a portal or that key it reads as off. While the
+  app runs (2026-12-01) both are read again every 2 s (`contrast::watch`, a thread that asks for
+  a repaint on a change) and the browser re-reads its media queries each frame
+  (`Shell::system_contrast`): turned on, the window goes to High contrast with the pages in high
+  contrast; turned off, back to the theme and pages it had, unless a theme was chosen meanwhile;
+  the preferences keep the user's theme (`a_contrast_change_while_running_is_followed`).
 - **Light by default**, whatever the OS says. The toggle (title row, Home tab, palette command
   "Dark mode") switches and repaints at once (`theme::apply`).
 - Kept as `"theme": "light" | "dark"` in the prefs (`crates/ui/src/prefs.rs`), saved through the

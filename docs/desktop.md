@@ -75,11 +75,13 @@ Light by default; dark from the title row's moon (or Home > Dark), kept in the s
 - **Optimize** (G60, `crates/ui/src/optimize_ui.rs`): Pause visuals (a toggle) and Refresh all
   visuals, Optimization presets (Query reduction, Interactivity, Customize… opening File ›
   Options and settings › Query reduction), and the Performance analyzer button. While paused, a
-  banner over the views offers Refresh and Resume visual queries, and each visual with pending
+  banner over the views offers Refresh and Resume visual queries, the status bar says visual
+  queries are paused (as Power BI Desktop 2.160.1151.0's does), and each visual with pending
   changes shows a strip at its top: a pause icon, the words "Pending changes" and Refresh visual
   (`visual.refresh`, also in the visual's right-click menu while paused), which evaluates that
   visual alone. A waiting visual shows no tooltip and no report-page tooltip is asked for. With
-  query reduction's Apply button on each slicer, a slicer shows Apply at its bottom right,
+  the Apply button on each slicer (Customize; the Query reduction preset leaves it off, as
+  Desktop 2.160 saves it), a slicer shows Apply at its bottom right,
   enabled while a change waits; with Apply buttons on the Filters pane, a basic card's clicks
   wait, marked "Not applied", for the card's Apply filter or for the pane's single Apply all.
 - **View › Themes** opens the gallery of BIcraft's eight built-in report themes (BIcraft, Harbor,
@@ -94,7 +96,10 @@ Light by default; dark from the title row's moon (or Home > Dark), kept in the s
   option of the window (`report_contrast` in the preferences), the file never changes. Choosing
   the High contrast app theme turns it on, Light or Dark off. When Windows contrast themes are on
   at start and no theme is stored, the window starts in High contrast with the pages in high
-  contrast ([design.md](design.md) §8); Linux has no such detection.
+  contrast ([design.md](design.md) §8); on Linux the desktop portal's contrast preference counts
+  the same, and a change of either while the app runs is followed. File › Export › Export to PDF
+  has **High-contrast colours** (checked while the pages are shown in high contrast;
+  `report.export_pdf {high_contrast}`).
 - **Right-click menus** carry the menu-placed commands: a visual (Delete visual, Sort; a click on
   the page selects the topmost visual under the pointer, with a ring, and Escape clears it), a page
   tab (below, plus Open on this page), a model table (Rename, Delete, Delete hierarchy,
@@ -407,8 +412,9 @@ Light by default; dark from the title row's moon (or Home > Dark), kept in the s
   table behind the point, `visual.records`, under the report's, page's and visual's filters,
   the slicers, measure filters and a cross-highlight from another visual; the note under the title
   names what could not be applied), with Close back to the table. Their header menus sort the
-  rows read (view state, no request; over the first rows only when the answer was cut, the menu
-  says so).
+  rows read (view state, no request); when the answer was cut, they read the source's first
+  rows in that order instead (`sort`, the whole query or all the records sorted), as the menu
+  says.
 - **Validation** (Analyze > Show validation, the status bar's view button, Info's Check the file):
   a card for the model (`✓ valid`, or `✕ N invalid objects` with their
   diagnostics) and one for the report (errors and warnings, `⚠` / `✖` per issue), from the
@@ -497,8 +503,11 @@ of the buttons a key tip presses, as their click does.
   description, and read-only when the session cannot move it; the page is a group named "Report
   page: <page name>". Not in focus mode nor on the phone canvas, which keep their own keys.
 - **Alt+Shift+1** collapses every table of the Data pane, **Alt+Shift+9** expands them all
-  (Desktop's keys), in the Report view's Data pane and the Model view's, wherever the focus is;
-  folders and hierarchies keep their state under their table. In another view, or with the Data
+  (Desktop's keys), in the Report view's Data pane, the Model view's and the DAX query view's,
+  wherever the focus is; folders and hierarchies keep their state under their table. On a Model
+  tab (the Model view's or the DAX query view's) they roll up or unroll every branch of the tree,
+  the model's row staying open, and the live region says "All branches collapsed" or "All
+  branches expanded". In another view, or with the Data
   pane closed, the status bar says there is no Data pane. The digit is read from the physical
   key, so Shift+1 typing `!` (US) or `1` (AZERTY) works alike. The registry declares no Alt+Shift
   chord; the page tabs' Alt+Shift+← / → do not use digits. Shift+? lists both.
@@ -515,7 +524,13 @@ of the buttons a key tip presses, as their click does.
 - **DAX query view**: Ctrl+Enter or F5 runs the query, Ctrl+/ comments or uncomments the selected
   lines (Shift held too, as AZERTY types `/`), Ctrl+F opens find, Ctrl+H find and replace (Enter,
   Shift+Enter the next and previous match, Esc closes it); its Data pane is a tree like the one
-  above, Enter on a column or a measure inserting its reference (`crates/ui/src/dax_query_tools.rs`).
+  above, Enter on a column or a measure inserting its reference (`crates/ui/src/dax_query_tools.rs`),
+  and its Model tab is the Model view's Model explorer tree: the model's objects grouped by kind,
+  Right / Left on a branch, Enter on a measure, a column or a calculation item inserting its
+  reference, Shift+F10 opening the object's menu, whose items run their engine commands.
+- **TMDL view**: Ctrl+Enter applies the script; Ctrl+/, Ctrl+F and Ctrl+H work as in the DAX
+  query view, whose tool bar's editing buttons it shares (Cut, Copy, Paste, Comment, Uncomment,
+  Find and replace, the command palette).
 - **Dialogs** (every window: Manage relationships, Manage security roles, Customize theme, the
   parameters form, the command palette…) are modal: Tab and Shift+Tab cycle inside the topmost
   one and the window under it takes neither the keyboard nor clicks. Opened from the keyboard, a
@@ -545,12 +560,12 @@ Shift+F10 on a Data pane table and on the selected visual, the accessible names;
 the canvas's visuals in tab order with the focused node, its name and selected state read from
 the accessibility tree, the arrows moving a focused visual, Delete removing it and Escape back to
 the page, the live region naming the section Ctrl+F6 reaches, Alt+Shift+9 and Alt+Shift+1
-expanding and collapsing every table in the Report and Model views' Data panes, in English and
+expanding and collapsing every table in the Report, Model and DAX query views' Data panes and
+every branch of a Model tab, in English and
 French with the live region's text);
 `key_tips::tests` (codes unique and prefix-free on every tab in both languages, initials first,
 two characters past 36, badge contrast), `shortcuts_list::tests`; offscreen captures `keyboard-*`
-(`apps/bicraft-desktop/src/tests/keyboard_shots.rs`). Not done: Alt+Shift+1 / 9 in the DAX
-query view's Data pane; the readers' tools on a visual (the "Reader tools" row). Not checked with Narrator, NVDA or JAWS, nor in a browser (which may
+(`apps/bicraft-desktop/src/tests/keyboard_shots.rs`). Not done: the readers' tools on a visual (the "Reader tools" row). Not checked with Narrator, NVDA or JAWS, nor in a browser (which may
 keep F6, Ctrl+F6, F10, Alt and the Menu key for itself), nor in the running desktop window
 (whether Windows' own Alt / F10 window-menu handling comes first, whether Alt+Shift switches the
 input language before the digit arrives, whether Alt+Shift+digits reach a browser page, whether winit delivers the Menu key); docs/gaps.md G84.
@@ -775,7 +790,7 @@ the page previews the rules being edited, as in Desktop; leaving the mode clears
 selection. The report-wide defaults are **Interaction settings** (`report.settings`): "cross
 filter by default" (Desktop's report option "Change default visual interaction from cross
 highlighting to cross filtering", followed by the viewer) and "Drilling filters other visuals"
-(followed by the drill since M11.19; a visual's own "Apply drill down filters to" overrides it). See docs/design.md "Edit interactions" for the drawing and
+(stored; the drill follows each visual's own "Apply drill down filters to", a visual without it keeping the drill to itself, as Desktop 2.160.1151.0 does). See docs/design.md "Edit interactions" for the drawing and
 `crates/ui/src/interactions.rs` for the code; tests in `crates/ui/src/tests/interactions_ui_tests.rs`,
 screenshots in `interactions_screenshots`.
 
@@ -793,11 +808,15 @@ the engine's, docs/view-snapshot.md "Drill, drillthrough and page tooltips"):
 - **Right click** on a visual adds, above its commands: Drill down (on the point clicked), Drill
   up, Show next level, Expand to next level; on a matrix row header Expand and Collapse >
   Selection, Entire level, All; on a point of a visual that holds a drillthrough page's field,
-  Drill through > the pages (a cross-report page is greyed with the reason). The menu also has
+  Drill through > the pages: a page of this report, or of another report as "Page (File.pbip)"
+  when the report allows cross-report drillthrough (a page of this report set as a cross-report
+  target is greyed with the reason). The menu also has
   **Keep drill state** (`view.keep_drill`): the drill and expansion are written into the report,
   as Desktop saves them.
 - **Drillthrough** opens the page filtered on the point (and the source visual's filters with
-  "Keep all filters"); its Back button (or a `Back` action button) returns.
+  "Keep all filters"); its Back button (or a `Back` action button) returns. A page of another
+  report opens that report in a tab of its own (a workspace file in the browser), filtered once
+  it is loaded; its Back opens the source report again.
 - **Matrix +/−.** With the matrix's "+/- icons" on, each row header with children has a + or −
   that expands or collapses that member.
 - **Report-page tooltips.** Resting the pointer on a point of a visual whose tooltip is a report
@@ -806,8 +825,8 @@ the engine's, docs/view-snapshot.md "Drill, drillthrough and page tooltips"):
   wide) instead of the default tooltip; leaving the point hides it.
 
 Tests: `crates/ui/src/tests/drill_ui_tests.rs` (hover icons and their clicks, drill mode, matrix
-+/−, right-click Drill through and Back, a tooltip page appearing, the same frames in both
-shells); screenshots with `--features gpu-tests` (`drill_screenshots`, `BICRAFT_DESKTOP_SHOTS`).
++/−, right-click Drill through and Back, a drillthrough to another report's page, a tooltip page
+appearing, the same frames in both shells); screenshots with `--features gpu-tests` (`drill_screenshots`, `BICRAFT_DESKTOP_SHOTS`).
 
 ### View as (2026-11-18)
 
@@ -833,6 +852,20 @@ never waits for a read or an evaluation. While visuals wait for their data (a sn
 for a bounded time), the snapshot is taken again until every visual has it. The reader state
 (slicers, selections, page) is kept across re-reads.
 
+## File › Options and settings (G63, G106)
+
+The Options page (`crates/ui/src/options_page.rs`) lists the current file's Regional settings,
+Data load, Privacy, Semantic model, Report settings, Query reduction and saving, then the global
+pages. A control that changes the file runs its command (`model.set`, `model.set_annotation`,
+`report.settings`) and reads its value back from the snapshot. Detect column types and headers
+is a window preference that Get data sends as `source.navigate {detect_types}`. Privacy opens
+the Data source settings dialog, where each source gets its privacy level (enforced by the privacy firewall, G46) and its sign-in. Options BIcraft does
+not apply (relationships on load, parallel loading, and Desktop's global pages: Power Query
+editor, DirectQuery, R and Python, security, updates, usage data, diagnostics, preview features,
+DAX query view) are listed with the reason, never as controls. The Report settings say which
+settings BIcraft's viewer applies; the others are kept for the Power BI service and Desktop
+(`docs/formats/pbir.md` "Report settings").
+
 ## Auto-recovery and autosave
 
 Unsaved edits are journaled in the per-user recovery folder (`%LOCALAPPDATA%\bicraft\recovery`,
@@ -842,7 +875,8 @@ recoverable edits; opening one shows the recovery prompt (Recover, Discard, Late
 bar shows `Recovery: N edits` while the journal holds edits. Closing a tab with "Close without
 saving" discards its journal. A file re-read after a change on disk keeps the edits it had for
 recovery. A model never saved (New model) is journaled too and listed on the start screen as
-"New model, never saved", with Recover; the view settings (visual text language, captions'
+"New model, never saved", with Recover, which opens it in a new tab of its own (no document needs
+to be open; the tab has no file until Save As); the view settings (visual text language, captions'
 culture, as-of date, the page shown) come back with the edits. File > Info > **Save
 automatically** (off by default) saves every open PBIP project (each tab on its own clock) every N
 minutes or N seconds after the last edit; PBIX and PBIT files are not offered (each save repacks
@@ -880,6 +914,9 @@ the whole file). Without a settings file (the tests' `app(lang, None)`) nothing 
 The selected visual's header has a **Focus mode** icon beside More options (⋯), and More options
 and the right-click menu start with **Spotlight**, **Show as a table** and **Sort axis**, as Power BI Desktop's
 visual header does (`crates/ui/src/focus.rs`).
+A report that hides the visual header (`report.settings {hide_visual_header}`, File › Options
+and settings › Report settings) gives a reader's window no header: neither Focus mode and More
+options nor the drill icons; the right-click menu stays.
 
 - **Focus mode** shows the visual alone, filling the canvas (8 px margin), with a *Back to
   report* button above it; the header's icon (now *Exit focus mode*) and Escape go back too. It is
@@ -934,8 +971,10 @@ every edit is an engine command, one undo step.
 - **The phone canvas** is Desktop's (maintainers' decision, 2026-11-24): portrait, 324 points
   wide and 3600 high while it is edited, scrolled, with a grid of cells 18 wide by 20 high, as
   Power BI Desktop 2.159.1231.0 draws its own (black-box observation, 2026-11-23;
-  [gaps.md](gaps.md) G72). It grows past 3600 only when visuals go further (unobserved in
-  Desktop). The zoom fits about 568 points of it in the view (BIcraft's choice). The figures are
+  [gaps.md](gaps.md) G72). It grows past 3600 only when visuals go further: Desktop
+  2.160.1151.0 keeps such a visual where its file puts it (y 3500, 300 high), its grid stopping
+  at 3600 and its scroll reaching the visual's bottom (2026-12-01); neither moves or narrows a
+  visual a file puts past the right edge. The zoom fits about 568 points of it in the view (BIcraft's choice). The figures are
   `bicraft_render::phone`'s, shared with the engine. It is drawn from a derived snapshot, as focus mode is: the page holds only the
   visuals placed on the mobile layout, at their phone place and with their phone format
   (`visuals[].mobile`, [view-snapshot.md](view-snapshot.md) "Mobile layout"), so they render and
@@ -948,9 +987,14 @@ every edit is an engine command, one undo step.
   on top of the other layers.
 - **On the phone canvas** the report canvas's gestures apply (`crate::canvas`): click and
   Ctrl+click select, a drag moves, the eight handles resize (Shift keeps the ratio), the arrows
-  nudge (Shift: 10), snapped to the other visuals' edges and to the 18 × 20 grid, its columns
-  for left and right edges and its rows for top and bottom ones (always on, as Learn says a
-  dragged visual snaps by default; Alt moves freely). Each sends one
+  nudge (Shift: 10), snapped to the other visuals' edges and centres (View › Smart guides) and,
+  with View › Snap to grid on, to the 18 × 20 grid as Power BI Desktop 2.160.1151.0 snaps its
+  phone canvas (black-box observation, 2026-12-01: input events, the canvas's DOM geometry and
+  the `mobile.json` Desktop saved): a move puts the visual's corner on the nearest grid lines
+  and keeps its size, stopping at the last grid line that keeps it inside the phone (150 wide,
+  dragged past the right edge: x 162); a resize puts the corner and the size on the nearest grid
+  lines (x 12, 150 wide, the right handle dragged 10: x 18, 162 wide); with Snap to grid off,
+  moves and resizes are free. Alt moves freely. Each sends one
   `visual.mobile {page, visuals: [{visual, x, y, width, height}]}`; the desktop layout never
   moves.
 - **Copy, paste, duplicate** (Ctrl+C, Ctrl+V, Ctrl+D and the canvas menu): `visual.copy`'s clip
@@ -964,12 +1008,29 @@ every edit is an engine command, one undo step.
   group shows on the phone; BIcraft draws every visual alone there and `visual.mobile` refuses a
   group).
 - **Auto-create and Remove all** (View › Mobile layout, beside the toggle, and the canvas
-  menu): `visual.mobile_auto {page}` lays out every shown visual by BIcraft's own rule, not
-  Desktop's (whose result is not observed): the desktop layout's reading order (top to bottom,
-  then left to right), stacked from the top with one grid row between rows, each the phone's
-  full width with its desktop ratio kept between 120 and 480 high, two cards or slicers next in
-  that order sharing a row, half the width each, 60 to 240 high; it keeps a visual's mobile
-  formatting and takes hidden visuals off. `visual.mobile_remove_all {page}` takes every visual
+  menu): `visual.mobile_auto {page}` lays out every shown visual: the desktop layout's reading
+  order (top to bottom, then left to right), stacked from the top with 8 points between rows,
+  each the phone's full width with its desktop ratio kept between 120 and 480 high, two cards
+  or slicers next in that order sharing a row, 158 wide each with 8 between, 60 to 240 high;
+  the phone's `z` and `tabOrder` are the desktop layout's; it keeps a visual's mobile
+  formatting and takes hidden visuals off. The gap, the halves, a lone card or slicer taking the
+  full width and the layers and tab order are what Power BI Desktop 2.160.1151.0's *Optimize
+  the page for mobile* wrote on three synthetic pages (2026-12-01, below); the heights are
+  BIcraft's, Desktop's follow a rule of its own.
+
+  Desktop's results (desktop size → phone place; the order is Desktop's): page 1 (cards
+  200 × 120 at (20, 20) and (240, 20), a slicer 200 × 200 at (1060, 20), a column chart 600 ×
+  300 at (20, 160), a table 400 × 300 at (640, 160)): cards (0, 0, 158, 100) and (166, 0, 158,
+  100), slicer (0, 108, 324, 324), chart (0, 440, 324, 180), table (0, 628, 324, 300). Page 2
+  (card 300 × 100 at (40, 40), card 150 × 150 at (700, 50), column chart 400 × 400 at (40, 200),
+  table 700 × 150 at (500, 220), slicer 600 × 80 at (40, 620)): (0, 0, 324, 100), (0, 108, 324,
+  324), (0, 440, 324, 324), (0, 772, 324, 150), (0, 930, 324, 80). Page 3 (line chart 1200 ×
+  300 at (40, 10), card 100 × 300 at (10, 350), table 200 × 350 at (300, 350), slicer 300 × 400
+  at (600, 320), card 200 × 100 at (1000, 600)): line (0, 0, 324, 180), slicer (0, 188, 324,
+  432), the two cards side by side (0, 628, 100, 300) and (108, 628, 216, 100), table (0, 936,
+  324, 446.4). Every `mobile.json` also has `tabOrder`, and `z` and `tabOrder` equal the
+  desktop's. With a layout already there, the Page visuals pane's *Optimize layout* changed
+  nothing in that run. `visual.mobile_remove_all {page}` takes every visual
   off the phone canvas. Each is one undo step.
 - **Remove**: Delete, the X at the selected visual's top right or the menu's *Remove from mobile
   layout* sends `visual.mobile {layout: null}`; the visual stays on the page and in Page visuals.
@@ -977,7 +1038,9 @@ every edit is an engine command, one undo step.
   the phone only; its values are the phone's (`visual.props {layout: "mobile"}`) and its edits go
   to `visual.mobile_format` (titles, axes, the tooltip page and `visual.format`'s settings
   folded in); *Clear mobile formatting* (the pane's link and the canvas menu) sends
-  `visual.mobile_format {clear: true}`. The image's scaling and the fx dialog stay the visual's.
+  `visual.mobile_format {clear: true}`, which leaves only the phone position, as Desktop
+  2.160.1151.0's Format pane eraser does (its *reset to desktop* choice saved a `mobile.json`
+  with the position alone, 2026-12-01). The image's scaling and the fx dialog stay the visual's.
 - **Narrow windows**: View › *Phone layout when narrow* (a preference, off by default) reads a
   page that has a mobile layout on its phone canvas, full width, when the report area is
   narrower than 600 points, as the Power BI mobile apps show it in portrait. Nothing is edited

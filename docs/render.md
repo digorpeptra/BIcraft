@@ -314,7 +314,8 @@ source and are not reproduced; not compared with Desktop pixel for pixel.
 
 **High contrast** (2026-11-19). `RenderOptions::high_contrast` (the app's View › High-contrast
 colours; `report.render {high_contrast: true}` and `bicraft-cli render --high-contrast` since
-2026-11-27; the report file never changes, and PDF export has no such option) maps every colour a canvas paints
+2026-11-27, `report.export_pdf {high_contrast: true}` and the HTML viewer's High contrast since
+2026-12-01; the report file never changes) maps every colour a canvas paints
 (`Rgb::high_contrast`, under a thread-local `ContrastScope`): a light neutral (relative luminance
 above 0.4, or lightness above 90 %) becomes black, a dark neutral white, and a colour with a hue
 the bright colour of its hue band (yellow, cyan, green, light red, light magenta, amber, light
@@ -322,6 +323,10 @@ blue, each at 7:1 or more on black). Text takes black where the pixels under it 
 points of the run, or the layer's known backdrop) are light, else its mapped colour when that is
 light, else white. Images keep their pixels. Series of close hues share one bright colour (two
 blues draw the same); Power BI's own high-contrast rendering was not compared.
+In a PDF the vector operations record the colours as painted (fills, strokes and text runs
+mapped as on the raster; gradients drawn flat), so the PDF and the PNG of a page agree
+(`high_contrast_reaches_the_pdf`: the page filled black, every text run at 7:1 or more on it;
+`PageInfo::fills` and `text_fills` of the PDF reader).
 
 **SVG images are sandboxed** (2026-11-06, M11.20). An SVG is parsed by usvg with its image
 resolvers replaced by ones that return nothing: an `<image>` naming a file (`C:…`, `/etc/…`,
@@ -399,8 +404,14 @@ display list; the PNG drawing is unchanged (`rendering_raster_is_unchanged_by_re
   visual's title (else its automatic title), and its labels stay paragraphs. A table visual is
   a `Table`: a `TR` of `TH` header cells (`/A << /O /Table /Scope /Column >>`), a `TR` of `TD`
   cells per row shown and for the total row; a cell's text is its own content, and a row keeps
-  its empty cells so every cell stays under its header (a matrix's spanning headers are still
-  paragraphs). The visuals' sections are in reading order: the visuals' tab order (`tabOrder`)
+  its empty cells so every cell stays under its header. A matrix is a `Table` too (2026-12-01):
+  a `TR` per column-field row whose first `TH` names the field (`/Scope /Row`) and whose other
+  `TH`s span their columns (`/ColSpan`), a `TR` of value and column headers, then a `TR` per
+  row whose first cell is a row header (`TH`, `/Scope /Row`) and the others `TD`s. Its header
+  cells have an `/ID` (listed in the structure tree root's `/IDTree`) and every cell names its
+  headers with `/Headers` (ISO 32000-1 §14.8.5.7): a value cell its column-group, value and row
+  headers, a row header the row headers of the levels above it (the stepped layout puts every
+  level in the first column, so `Headers` is what says a category is under its region). The visuals' sections are in reading order: the visuals' tab order (`tabOrder`)
   first, then the others top to bottom and left to right; the content streams stay in drawing
   order. A glyph no character of its run maps to (a ligature) reads as U+FFFD in the
   `ToUnicode` map, so every glyph drawn has text. Everything else (page and visual backgrounds,
@@ -427,8 +438,17 @@ display list; the PNG drawing is unchanged (`rendering_raster_is_unchanged_by_re
   `PdfInfo::ua_issues` and `PdfInfo::pdfa_issues` list what breaks the requirements it can see
   (identification, title shown, language, tagged content, figures' alt text, table structure
   and header scope, fonts embedded with their maps; the metadata, the output intent's profile
-  header, the file identifier). Not run through veraPDF or PAC (none is installed here), so the
-  identification is a claim of BIcraft's, not a validator's verdict.
+  header, the file identifier; a `Headers` entry that names no `TH`'s `ID`, an `ID` the
+  `IDTree` does not map).
+- **Validator run** (2026-12-01): veraPDF 1.30.4 (the open-source PDF/A and PDF/UA validator,
+  run from its own install outside the repository; not a dependency) found no failed rule on
+  BIcraft's synthetic exports: a page with a text box, a column chart and a table plus a page
+  with a two-level matrix, as PDF/UA-1 (`--flavour ua1`: 106 rules passed) and with `pdf_a` as
+  PDF/A-2b (`--flavour 2b`) and PDF/UA-1; a page with a transparent image, a faded preview
+  chart and a background image (transparency groups, soft masks), and the first page with
+  visuals placed as images (the operation cap), each as PDF/A-2b and PDF/UA-1. veraPDF checks
+  the machine-checkable requirements; PDF/UA's human checks (reading order and alt text that
+  make sense) are not covered by it.
 
 **Checking a PDF.** `bicraft_render::pdf_read::inspect` reads a PDF without other tools: the
 header, the cross-reference table (every object listed is parsed at its offset), the page tree
@@ -454,8 +474,8 @@ BIcraft's own design: no Desktop print behaviour was observed or copied.
 a column chart, then a card) is a 7.7 KB PDF; poppler's `pdftotext` (an independent reader)
 extracts its titles, labels and values. The font subsets hold the glyphs used only.
 
-**Not yet.** A run of a PDF/UA or PDF/A validator (veraPDF, PAC), a matrix tagged as a table,
-CFF faces subset (they are embedded whole), a print dialog of BIcraft's own (page setup,
+**Not yet.** A PAC run (Windows only, not installed), a validator run on exports of real
+reports, CFF faces subset (they are embedded whole), a print dialog of BIcraft's own (page setup,
 printer choice), the page background image's tiling options beyond the PNG's, CJK text without
 a CJK system font (drawn as boxes, as in the PNG; G43).
 

@@ -4,6 +4,8 @@ description = "The BIcraft desktop app: the native shell (egui/wgpu, no web engi
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+# Not on crates.io: it needs bicraft-ui, which is not published (docs/releasing.md).
+publish = false
 rust-version.workspace = true
 
 [[bin]]
@@ -40,7 +42,12 @@ arboard = { version = "3.6", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 # `--register` / `--unregister`: per-user (HKCU) entries (MIT OR Apache-2.0, safe API).
-windows-registry = "0.6"
+windows-registry = "0.100"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The desktop portal's contrast preference over the session bus (src/contrast.rs; MIT): already in
+# the Linux build through AccessKit (accesskit_unix), with its blocking API added.
+zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
 
 [dev-dependencies]
 egui_kittest = "0.37"

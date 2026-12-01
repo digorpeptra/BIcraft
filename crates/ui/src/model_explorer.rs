@@ -240,7 +240,6 @@ impl Explorer {
     /// The pane: its tabs, then the tab's tree.
     pub fn ui(&mut self, ui: &mut Ui, cx: &Cx<'_>, out: &mut Out) {
         let l = cx.l;
-        self.drawing.clear();
         ui.horizontal(|ui| {
             for (tab, text) in [
                 (Tab::Data, l.t("Data", "Données")),
@@ -252,6 +251,14 @@ impl Explorer {
             }
         });
         ui.add_space(4.0);
+        self.tree_ui(ui, cx, out);
+    }
+
+    /// The tab's search box and tree, without the tabs (the DAX query view's Data pane draws its
+    /// own tabs and shows the Model tab through this).
+    pub fn tree_ui(&mut self, ui: &mut Ui, cx: &Cx<'_>, out: &mut Out) {
+        let l = cx.l;
+        self.drawing.clear();
         let name = l.t("Search the model", "Rechercher dans le modèle");
         ui.add(
             egui::TextEdit::singleline(&mut self.query)
@@ -274,6 +281,39 @@ impl Explorer {
                 }
                 Tab::Model => self.model_ui(ui, cx, out),
             });
+    }
+
+    /// Alt+Shift+1 (`open` false) and Alt+Shift+9: on the Data tab every table rolled up or
+    /// unrolled (their hierarchies keep their state); on the Model tab every branch of the tree,
+    /// the model's own row staying open so its groups show when rolled up.
+    pub fn set_all(&mut self, open: bool, model: &Value) {
+        let tables = objects(model, "tables");
+        let table_keys = tables.iter().map(|(_, t)| format!("t:{}", s(t, "name")));
+        match self.tab {
+            Tab::Data => {
+                self.open.retain(|k| !k.starts_with("t:"));
+                if open {
+                    self.open.extend(table_keys);
+                }
+            }
+            Tab::Model if !open => self.open = ["m".to_string()].into_iter().collect(),
+            Tab::Model => {
+                let groups = [
+                    "m", "cg", "cul", "ds", "fun", "mea", "per", "rel", "rol", "exp", "tab",
+                ];
+                self.open.extend(groups.into_iter().map(str::to_string));
+                self.open.extend(table_keys);
+                for (_, t) in &tables {
+                    let name = s(t, "name");
+                    if t.get("calculation_items").is_some_and(Value::is_array) {
+                        self.open.insert(format!("cg:{name}"));
+                    }
+                    for (_, h) in objects(t, "hierarchy_levels") {
+                        self.open.insert(format!("h:{name}:{}", s(h, "name")));
+                    }
+                }
+            }
+        }
     }
 
     fn toggle(&mut self, key: &str) {
@@ -347,7 +387,7 @@ impl Explorer {
         let open = self.is_open(key);
         let selected = sel.as_ref().is_some_and(|x| cx.on(x));
         let r = row(ui, cx.l, depth, icon, text, Some(open), selected, false, false);
-        if r.clicked() {
+        if r.clicked() || crate::keyboard::tree_toggle(ui, &r, open) {
             self.toggle(key);
             if let Some(sel) = sel {
                 out.sel = Some(Some(sel));
@@ -897,8 +937,9 @@ impl Explorer {
             false,
         );
         self.drawing.push(sel.clone());
-        // a plain click opens or closes it too
-        if r.clicked() && pick(ui, out, sel) {
+        // a plain click opens or closes it too, as Right / Left on the focused row
+        let clicked = r.clicked() && pick(ui, out, sel);
+        if clicked || crate::keyboard::tree_toggle(ui, &r, open) {
             self.toggle(&key);
         }
         let l = cx.l;
@@ -995,7 +1036,7 @@ impl Explorer {
                 yes(h, "hidden"),
                 false,
             );
-            if resp.clicked() {
+            if resp.clicked() || crate::keyboard::tree_toggle(ui, &resp, hopen) {
                 self.toggle(&hkey);
                 out.sel = Some(Some(sel));
             }

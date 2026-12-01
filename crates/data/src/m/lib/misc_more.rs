@@ -380,6 +380,8 @@ fn value_type(_: &mut Interp, a: &[Value]) -> Res<Value> {
     Ok(Value::ty(match &v {
         Value::Table(t) => t.ty(),
         Value::Type(_) => MType::prim(Kind::Type),
+        Value::Function(f) => super::types::function_type(f),
+        Value::Record(r) => super::types::record_type(r),
         other => MType::prim(other.kind()),
     }))
 }

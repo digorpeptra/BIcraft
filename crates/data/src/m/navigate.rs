@@ -698,12 +698,80 @@ fn url_extension(url: &str) -> Option<String> {
     Path::new(last).extension()?.to_str().map(str::to_string)
 }
 
+/// Whether the start of a document that begins with `<` is an HTML page rather than XML.
+fn looks_like_html(head: &[u8]) -> bool {
+    let low = String::from_utf8_lossy(head).to_ascii_lowercase();
+    [
+        "<!doctype html",
+        "<html",
+        "<head",
+        "<body",
+        "<table",
+        "<meta",
+        "<title",
+    ]
+    .iter()
+    .any(|t| low.contains(t))
+}
+
+/// The tables of an HTML page with at least one row, each `Source = Web.Page(binary)` then
+/// `Data<n> = Source{n}[Data]`, named by its caption, else `Table <n>`. A page without such a
+/// table is refused.
+fn html_drafts(binary: &str, url: &str, opts: &SourceOptions) -> Result<Vec<Draft>, Error> {
+    let source = format!("Web.Page({binary})");
+    let listing = super::load_m_with(
+        &format!(
+            "Table.SelectColumns(Table.AddColumn({source}, \"Rows\", each if [Source] = \"Table\" \
+             then Table.RowCount([Data]) else 0), {{\"Caption\", \"Rows\"}})"
+        ),
+        opts,
+    )?;
+    let column = |name: &str| {
+        listing
+            .column(name)
+            .map(|c| c.values.as_slice())
+            .unwrap_or_default()
+    };
+    let mut out = Vec::new();
+    for (n, (caption, rows)) in column("Caption").iter().zip(column("Rows")).enumerate() {
+        let has_rows = match rows {
+            crate::CellValue::Int(r) => *r > 0,
+            crate::CellValue::Real(r) => *r > 0.0,
+            _ => false,
+        };
+        if !has_rows {
+            continue;
+        }
+        let name = match caption {
+            crate::CellValue::Text(t) if !t.is_empty() => t.clone(),
+            _ => format!("Table {n}"),
+        };
+        let step = format!("Data{n}");
+        out.push(Draft {
+            name,
+            kind: "Table",
+            steps: vec![
+                ("Source".to_string(), source.clone()),
+                (step, format!("Source{{{n}}}[Data]")),
+            ],
+            hidden: false,
+        });
+    }
+    if out.is_empty() {
+        return Err(Error::UnsupportedSource(format!(
+            "`{url}` is an HTML page with no table that has rows"
+        )));
+    }
+    Ok(out)
+}
+
 /// The Navigator of a web resource (Get data › Web, a basic URL; docs/formats/data-sources.md,
 /// *Web*): its bytes are read once through `Web.Contents` (the connector `opts.connectors` holds
 /// must handle it), then a JSON document lists as a JSON file does
 /// (`Json.Document(Web.Contents(…))`) and other text as a delimited text file
-/// (`Csv.Document(Web.Contents(…), …)`). An HTML or XML page is refused: bicraft does not read web
-/// pages (`Web.Page`, `Web.BrowserContents`).
+/// (`Csv.Document(Web.Contents(…), …)`), and an HTML page as its tables
+/// (`Web.Page(Web.Contents(…)){n}[Data]`, [`html_drafts`]). An XML document is refused, and
+/// pages are never run as a browser would (no `Web.BrowserContents`).
 pub fn web(url: &str, opts: &SourceOptions, nav: &NavOptions) -> Result<Vec<NavItem>, Error> {
     let (url, opts, nav) = (url.to_string(), opts.clone(), nav.clone());
     super::on_eval_thread(move || {
@@ -716,10 +784,11 @@ pub fn web(url: &str, opts: &SourceOptions, nav: &NavOptions) -> Result<Vec<NavI
         let name = url_stem(&url);
         let drafts = match first {
             Some(b'{' | b'[') => json_drafts(&binary, name, &opts)?,
+            Some(b'<') if looks_like_html(body) => html_drafts(&binary, &url, &opts)?,
             Some(b'<') => {
                 return Err(Error::UnsupportedSource(format!(
-                    "`{url}` is an HTML or XML page: bicraft reads JSON and delimited text from the web, \
-                     not web pages (Web.Page)"
+                    "`{url}` is an XML document: the web Navigator reads JSON, delimited text and the \
+                     tables of HTML pages (read XML with Xml.Tables(Web.Contents(…)) in a blank query)"
                 )));
             }
             None => return Err(Error::UnsupportedSource(format!("`{url}` returned no content"))),

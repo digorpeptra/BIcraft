@@ -169,9 +169,13 @@ pub struct Shell {
     /// The operating system asks for high contrast (the browser: `forced-colors: active` or
     /// `prefers-contrast: more`): a window without a theme preference starts in the
     /// high-contrast theme with the report pages in high contrast. The desktop sets it from
-    /// Windows' contrast themes at start (`bicraft_desktop::contrast`); on Linux it stays off
-    /// (winit and eframe expose only light and dark; View › High contrast instead).
+    /// Windows' contrast themes and, on Linux, the desktop portal's contrast preference at start
+    /// (`bicraft_desktop::contrast`).
     pub system_high_contrast: bool,
+    /// The system's high-contrast setting as it changes while the app runs: called each frame, it
+    /// gives the new setting once after a change (`None`: no change). The desktop watches the
+    /// same settings as at start (`bicraft_desktop::contrast::watch`); none: not followed.
+    pub system_contrast: Option<Box<dyn FnMut() -> Option<bool>>>,
 }
 
 impl Shell {
@@ -198,6 +202,7 @@ impl Shell {
             download: None,
             print: None,
             system_high_contrast: false,
+            system_contrast: None,
         }
     }
 }

@@ -88,12 +88,28 @@ pub(super) fn try_load(
     interp: &mut Interp,
     opts: &SourceOptions,
 ) -> Option<Result<TableData, Error>> {
+    try_load_into(main, interp, opts, None).map(|r| r.map(|(t, _)| t))
+}
+
+/// Receives the rows of a table in consecutive chunks (each a table of the same columns).
+pub type Sink<'s> = &'s mut (dyn FnMut(TableData) -> Result<(), Error> + Send);
+
+/// [`try_load`], handing the rows to `sink` region by region when there is one: the table
+/// returned then has the columns and no rows, with the row count beside it. A sink that saw
+/// rows before a `None` (the evaluator runs the query after all) must drop them. An error after
+/// some chunks (a value error found at the end) is an error of the whole load.
+pub(super) fn try_load_into(
+    main: &Expr,
+    interp: &mut Interp,
+    opts: &SourceOptions,
+    sink: Option<Sink<'_>>,
+) -> Option<Result<(TableData, usize), Error>> {
     let plan = match plan(main, interp, opts) {
         Ok(p) => p,
         Err(Outcome::Fallback) => return None,
         Err(Outcome::Fail(e)) => return Some(Err(e)),
     };
-    match load(&plan, interp, opts) {
+    match load(&plan, interp, opts, sink) {
         Ok(t) => Some(Ok(t)),
         Err(Outcome::Fallback) => None,
         Err(Outcome::Fail(e)) => Some(Err(e)),
@@ -370,6 +386,7 @@ fn general(s: &str, spec: &Spec, c: &CultureInfo, nulls: bool) -> Result<CellVal
         nullable: spec.nullable,
         facet: spec.facet,
         fields: None,
+        ext: None,
     };
     let v = match Value::store(convert::convert_to(&Value::text(s), &ty, c)) {
         Ok(v) => v,
@@ -440,8 +457,12 @@ struct Part {
 }
 
 /// The table being loaded.
-struct Loader<'p> {
+struct Loader<'p, 's> {
     plan: &'p Plan,
+    /// Where each region's rows go (`None`: kept in `cols`).
+    sink: Option<Sink<'s>>,
+    /// Chunks handed to the sink.
+    sunk: usize,
     nulls: bool,
     threads: usize,
     header: Option<Header>,
@@ -461,7 +482,7 @@ struct Header {
     width: usize,
 }
 
-impl Loader<'_> {
+impl Loader<'_, '_> {
     fn dialect(&self, max_cell: usize) -> Dialect<'_> {
         Dialect {
             quoting: self.plan.quoting,
@@ -639,7 +660,7 @@ impl Loader<'_> {
             .map_err(Outcome::from)?;
 
         let region_text: usize = parts.iter().map(|p| p.out.text_bytes).sum();
-        if !self.sized && region_records > 0 {
+        if !self.sized && region_records > 0 && self.sink.is_none() {
             // The table's size, estimated from this region, before keeping anything.
             self.sized = true;
             let consumed = end.saturating_sub(start).max(1);
@@ -679,6 +700,20 @@ impl Loader<'_> {
         }
         self.records = self.records.saturating_add(region_records);
         self.text_bytes = self.text_bytes.saturating_add(region_text);
+        if self.sink.is_some() && self.cols.iter().any(|c| !c.is_empty()) {
+            // The region's rows go to the sink; the loader keeps none of them.
+            self.budget.need(
+                self.held().saturating_add(buffers),
+                &format!("loading `{}`", self.plan.path),
+            )?;
+            let cols: Vec<Vec<CellValue>> = self.cols.iter_mut().map(std::mem::take).collect();
+            let chunk = self.table(cols)?;
+            self.text_bytes = 0;
+            self.sunk = self.sunk.saturating_add(1);
+            if let Some(sink) = self.sink.as_mut() {
+                sink(chunk).map_err(Outcome::Fail)?;
+            }
+        }
         let held: usize = self
             .cols
             .iter()
@@ -694,11 +729,35 @@ impl Loader<'_> {
         })
     }
 
-    fn finish(self) -> Result<TableData, Outcome> {
-        let Some(h) = self.header else {
+    /// Forgets what was loaded, to load the input again from its start.
+    fn restart(&mut self, limits: &crate::Limits) {
+        self.header = None;
+        self.cols = Vec::new();
+        self.rows = 0;
+        self.records = 0;
+        self.text_bytes = 0;
+        self.cell_errs = Vec::new();
+        self.coerce_errs = Vec::new();
+        self.budget = Budget::new(limits);
+        self.sized = false;
+    }
+
+    /// Bytes of the rows held.
+    fn held(&self) -> usize {
+        self.cols
+            .iter()
+            .map(|c| c.capacity().saturating_mul(csvscan::CELL_BYTES))
+            .fold(self.text_bytes, usize::saturating_add)
+    }
+
+    /// The table and its row count (with a sink, the columns without rows).
+    fn finish(mut self) -> Result<(TableData, usize), Outcome> {
+        let Some(h) = &self.header else {
             return Err(Outcome::Fallback);
         };
-        for ((name, ce), oe) in h.names.iter().zip(self.cell_errs).zip(self.coerce_errs) {
+        let cell_errs = std::mem::take(&mut self.cell_errs);
+        let coerce_errs = std::mem::take(&mut self.coerce_errs);
+        for ((name, ce), oe) in h.names.iter().zip(cell_errs).zip(coerce_errs) {
             if let Some((row, message)) = ce.or(oe) {
                 return Err(Outcome::Fail(Error::Value {
                     row,
@@ -707,6 +766,22 @@ impl Loader<'_> {
                 }));
             }
         }
+        let cols = std::mem::take(&mut self.cols);
+        let table = self.table(cols)?;
+        // A table without columns has no rows, whatever the records.
+        let rows = match (&self.sink, table.columns().is_empty()) {
+            (_, true) => 0,
+            (Some(_), false) => self.rows,
+            (None, false) => table.row_count(),
+        };
+        Ok((table, rows))
+    }
+
+    /// The columns `cols` (one per header column) as a table.
+    fn table(&self, cols: Vec<Vec<CellValue>>) -> Result<TableData, Outcome> {
+        let Some(h) = &self.header else {
+            return Err(Outcome::Fallback);
+        };
         let mut types: Vec<MType> = vec![MType::any(); h.width];
         for (name, ty) in &self.plan.ops {
             if let Some(i) = h.names.iter().position(|n| **n == **name)
@@ -729,7 +804,7 @@ impl Loader<'_> {
             .names
             .iter()
             .zip(&h.specs)
-            .zip(self.cols)
+            .zip(cols)
             .map(|((name, spec), mut values)| {
                 if values.capacity() > values.len().saturating_add(values.len() / 8).saturating_add(4096) {
                     values.shrink_to_fit();
@@ -759,7 +834,12 @@ enum Mode {
     Whole,
 }
 
-fn load(plan: &Plan, interp: &mut Interp, opts: &SourceOptions) -> Result<TableData, Outcome> {
+fn load(
+    plan: &Plan,
+    interp: &mut Interp,
+    opts: &SourceOptions,
+    mut sink: Option<Sink<'_>>,
+) -> Result<(TableData, usize), Outcome> {
     interp.tick(plan.size / 64).map_err(Outcome::from)?;
     let mut file = std::fs::File::open(&plan.full).map_err(|_| Outcome::Fallback)?;
     let mut buf: Vec<u8> = Vec::new();
@@ -786,8 +866,10 @@ fn load(plan: &Plan, interp: &mut Interp, opts: &SourceOptions) -> Result<TableD
         }
     };
     let limits = interp.limits;
-    let new_loader = || Loader {
+    let mut loader = Loader {
         plan,
+        sink: sink.take(),
+        sunk: 0,
         nulls: !opts.strict_errors,
         threads: csvscan::threads(),
         header: None,
@@ -800,7 +882,6 @@ fn load(plan: &Plan, interp: &mut Interp, opts: &SourceOptions) -> Result<TableD
         budget: Budget::new(&limits),
         sized: false,
     };
-    let mut loader = new_loader();
     if mode != Mode::Whole {
         loop {
             let (valid, region_eof) = match mode {
@@ -826,8 +907,12 @@ fn load(plan: &Plan, interp: &mut Interp, opts: &SourceOptions) -> Result<TableD
             }
             eof = read(&mut file, &mut buf, REGION)?;
         }
-        // Not text the stream can take: decode the whole file as the evaluator does.
-        loader = new_loader();
+        // Not text the stream can take: decode the whole file as the evaluator does. Rows a
+        // sink already took would come twice: the evaluator runs the query instead.
+        if loader.sunk > 0 {
+            return Err(Outcome::Fallback);
+        }
+        loader.restart(&limits);
     }
     drop(buf);
     file = std::fs::File::open(&plan.full).map_err(|_| Outcome::Fallback)?;

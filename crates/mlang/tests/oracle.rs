@@ -16,16 +16,7 @@ use serde_json::Value;
 
 /// Where the catalogue deliberately differs from Desktop's engine, and why. A listed function that
 /// matches fails the test, so the list stays exact.
-const DEVIATIONS: &[(&str, &str)] = &[
-    (
-        "Error.Record",
-        "the parameters and errorCode arguments are not evaluated yet (docs/gaps.md G108)",
-    ),
-    (
-        "Splitter.SplitTextByDelimiter",
-        "the csvStyle argument is not evaluated yet (docs/gaps.md G108)",
-    ),
-];
+const DEVIATIONS: &[(&str, &str)] = &[];
 
 fn corpus() -> Value {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/oracle/m_signatures.json");
@@ -140,7 +131,22 @@ fn the_corpus_is_well_formed() {
     }
 }
 
-/// Every catalogue function was recorded, and its counts, parameter names and types and return
+/// The `library_only` functions (in Desktop's `#shared`, not in the catalogue when recorded):
+/// required and total parameter counts by name.
+fn library_only(doc: &Value) -> BTreeMap<String, (usize, usize)> {
+    doc["library_only"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            let n = |k: &str| f[k].as_u64().unwrap() as usize;
+            (f["name"].as_str().unwrap().to_string(), (n("min"), n("max")))
+        })
+        .collect()
+}
+
+/// Every catalogue function was recorded (or, when added later, is listed in `library_only`
+/// with the same counts), and its counts, parameter names and types and return
 /// type are Desktop's, except the listed deviations.
 #[test]
 fn the_catalogue_matches_desktops_engine() {
@@ -148,10 +154,23 @@ fn the_catalogue_matches_desktops_engine() {
     let mut agree = 0;
     let mut differ = Vec::new();
     let mut deviating = Vec::new();
+    let counts_only = library_only(&corpus());
+    let mut by_counts = 0;
     for f in bicraft_mlang::functions() {
-        let want = all
-            .get(f.name)
-            .unwrap_or_else(|| panic!("{} was not recorded", f.name));
+        let Some(want) = all.get(f.name) else {
+            // added after the recording: Desktop's `#shared` listed it with its counts only
+            let got = catalogue(f);
+            match counts_only.get(f.name) {
+                Some(&(min, max)) if (got.min, got.max) == (min, max) => by_counts += 1,
+                Some(c) => differ.push(format!(
+                    "{}: counts {:?}, Desktop {c:?}",
+                    f.name,
+                    (got.min, got.max)
+                )),
+                None => differ.push(format!("{} was not recorded", f.name)),
+            }
+            continue;
+        };
         let got = catalogue(f);
         let listed = DEVIATIONS.iter().any(|(n, _)| *n == f.name);
         match (got == *want, listed) {
@@ -162,12 +181,12 @@ fn the_catalogue_matches_desktops_engine() {
         }
     }
     assert_eq!(
-        all.len(),
+        all.len() + by_counts,
         bicraft_mlang::functions().len(),
         "recorded functions not in the catalogue"
     );
     println!(
-        "M signatures: {agree} of {} catalogue functions agree with Desktop, {} listed deviations",
+        "M signatures: {agree} of {} recorded catalogue functions agree with Desktop, {} listed          deviations; {by_counts} later functions match the counts of `library_only`",
         all.len(),
         deviating.len()
     );

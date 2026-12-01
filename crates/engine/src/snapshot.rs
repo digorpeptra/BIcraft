@@ -49,7 +49,8 @@ pub struct SnapshotLimits {
     /// Rows carried in one visual's `data` (M8.2); longer results set `data.truncated`.
     pub data_rows_per_visual: usize,
     /// Largest table (in rows) the row-by-row evaluator reads: the visuals the storage engine
-    /// cannot evaluate fall back to it (`preview::grid`); the storage engine reads every row.
+    /// cannot evaluate fall back to it (`preview::grid`). By default the storage engine's own
+    /// limit: the fallback streams the rows a block at a time and caps the groups instead.
     pub data_table_rows: usize,
     /// Time one snapshot may spend computing visual data that is not cached yet; visuals left
     /// over get `data: null` and are computed by a later snapshot.
@@ -73,7 +74,7 @@ impl Default for SnapshotLimits {
             expression_chars: 20_000,
             schema_check_visuals: 100,
             data_rows_per_visual: 1000,
-            data_table_rows: 2_000_000,
+            data_table_rows: crate::preview::STORAGE_TABLE_ROWS,
             data_budget_ms: 1000,
         }
     }
@@ -273,7 +274,8 @@ fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits) -> Va
     }
     if let Some(r) = s.report.as_ref() {
         view.annotate(r, &mut snap);
-        view.annotate_drill(s.model.as_ref(), r, &mut snap);
+        let cross = crate::interact::cross::targets(s);
+        view.annotate_drill(s.model.as_ref(), r, &cross, &mut snap);
     }
     snap
 }
@@ -403,6 +405,23 @@ fn model_json(
     let mut o = Map::new();
     o.insert("name".into(), json!(m.name));
     o.insert("culture".into(), json!(m.culture));
+    // File › Options and settings: the model's settings saved with the file
+    o.insert(
+        "discourage_implicit_measures".into(),
+        json!(m.extra.get("discourageImplicitMeasures").and_then(Value::as_bool) == Some(true)),
+    );
+    // Auto date/time (`__PBI_TimeIntelligenceEnabled`: "1" on, "0" off; null when absent)
+    let auto_date = m
+        .annotations
+        .iter()
+        .find(|a| a.name == "__PBI_TimeIntelligenceEnabled")
+        .map(|a| a.value.trim() == "1");
+    o.insert("auto_date_time".into(), json!(auto_date));
+    // Options › Privacy: the file ignores the privacy levels (`source.firewall`)
+    o.insert(
+        "ignore_privacy_levels".into(),
+        json!(crate::source_settings::ignores_levels(m)),
+    );
     o.insert("tables".into(), Value::Array(tables));
     o.insert("relationships".into(), Value::Array(relationships));
     // the forms' pickers (names only)
@@ -476,6 +495,10 @@ fn table_json(
             });
             if c.extra.get("isKey").and_then(Value::as_bool) == Some(true) {
                 v["is_key"] = json!(true);
+            }
+            // the table's row label (TMSL `isDefaultLabel`), for the Properties pane
+            if c.extra.get("isDefaultLabel").and_then(Value::as_bool) == Some(true) {
+                v["is_default_label"] = json!(true);
             }
             if let Some(list) = terms(Some(&c.name)) {
                 v["synonyms"] = json!(list);

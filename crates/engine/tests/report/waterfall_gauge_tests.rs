@@ -376,6 +376,54 @@ pub(crate) fn cases() -> Vec<(&'static str, &'static str, Value, f64, f64)> {
             300.0,
             100.0,
         ),
+        // threshold ticks, the needle and the sparkline's axis (1.0.5.0)
+        (
+            "gauge_ticks_needle",
+            "gauge",
+            json!({"rows": trend(), "formats": ["", "0"],
+                   "options": {"threshold1": 50, "threshold2": 65, "threshold3": 75, "max": 100,
+                               "thresholdTicks": true, "needle": true, "trendAxis": true}}),
+            360.0,
+            300.0,
+        ),
+        (
+            "gauge_needle_left_fr_bold",
+            "gauge",
+            json!({"rows": one(json!(8), json!(60), json!(0), json!(100), three()), "lang": "fr",
+                   "options": {"needle": true, "thresholdTicks": true, "stylePreset": "bold"}}),
+            300.0,
+            180.0,
+        ),
+        (
+            "gauge_ticks_small",
+            "gauge",
+            json!({"rows": one(json!(55), Value::Null, json!(0), json!(100), three()),
+                   "options": {"thresholdTicks": true, "needle": true}}),
+            80.0,
+            70.0,
+        ),
+        (
+            "hl_gauge_needle",
+            "gauge",
+            json!({"rows": trend(), "highlights": [26, null, null, 0, null], "options": {"needle": true}}),
+            360.0,
+            300.0,
+        ),
+        (
+            "gauge_kpi_trend_axis",
+            "gauge",
+            json!({"rows": trend(), "formats": ["", "#,0.0"], "lang": "fr",
+                   "options": {"gaugeStyle": "kpi", "trendAxis": true}}),
+            320.0,
+            220.0,
+        ),
+        (
+            "gauge_bullet_trend_axis",
+            "gauge",
+            json!({"rows": trend(), "options": {"gaugeStyle": "bullet", "trendAxis": true, "threshold1": 60}}),
+            480.0,
+            200.0,
+        ),
         (
             "gauge_small",
             "gauge",
@@ -1001,7 +1049,7 @@ fn both_visuals_are_added_by_name_drawn_formatted_and_kept() {
         drawn(&mut t, &[&wf, &bridge, &gauge]);
     }
     // both are in the pack and registered with their versions
-    for (kind, version) in [("waterfall", "1.0.4.0"), ("gauge", "1.0.4.0")] {
+    for (kind, version) in [("waterfall", "1.0.4.0"), ("gauge", "1.0.5.0")] {
         let d = find(kind).unwrap();
         assert_eq!(d.version, version);
         assert!(VISUALS.iter().any(|x| x.guid == d.guid));

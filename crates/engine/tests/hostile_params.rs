@@ -26,7 +26,9 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use bicraft_engine::{COMMANDS, Command, ExternalOpener, Kind, Obj, ServerConfig, Session, TokenSource};
+use bicraft_engine::{
+    COMMANDS, Command, ExternalOpener, Kind, Obj, ServerConfig, Session, SnowflakeTokenSource, TokenSource,
+};
 use serde_json::{Map, Value, json};
 use tempdir::TempDir;
 
@@ -516,7 +518,14 @@ fn session(k: Kind3, template: &Path, tmp: &Path) -> Session {
 /// Nothing is launched and no token is ever found.
 fn harmless(s: &mut Session) {
     s.external_opener = Some(ExternalOpener(Arc::new(|_| Ok(()))));
+    // sign-ins are remembered in memory, never in the user's credential store
+    s.sign_ins = bicraft_engine::signin::SignIns::with_store(Arc::new(
+        bicraft_auth::signin_store::MemoryStore::default(),
+    ));
     s.token_source = Some(TokenSource(Arc::new(|| Err("no token in this test".into()))));
+    s.snowflake_token_source = Some(SnowflakeTokenSource(Arc::new(|| {
+        Err("no token in this test".into())
+    })));
 }
 
 /// The session still answers: the reading commands run without a panic, those that must succeed

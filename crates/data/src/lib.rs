@@ -34,7 +34,9 @@ pub mod connect;
 pub mod csv;
 mod csvscan;
 pub mod dax;
+pub mod html;
 pub mod m;
+pub mod privacy;
 pub mod store;
 mod value;
 
@@ -209,6 +211,15 @@ pub struct SourceOptions {
     /// [`Error::UnsupportedSource`]. bicraft passes 0: its local clock is UTC, as in the Power BI
     /// service.
     pub clock_local_offset_minutes: Option<i32>,
+    /// The caller stores the result's text as a model does (trailing blanks removed, values
+    /// equal up to case one value) and applies its own filters again: a grouping key or a
+    /// filter may then fold on a column the source compares exactly up to trailing spaces
+    /// ([`connect::RemoteColumn::padded_text`]), though the source treats `"a"` and `"a "` as
+    /// one value where M does not. Off (the default) for every query but DirectQuery
+    /// evaluation's.
+    pub stored_text: bool,
+    /// The data privacy firewall ([`privacy`]): off by default (levels ignored).
+    pub privacy: privacy::Privacy,
 }
 
 /// One typed column.

@@ -9,7 +9,8 @@
 //! query; the text is checked a moment after typing stops (`dax.validate_query`), the first error
 //! underlined and told under the editor, as the formula bar does.
 //!
-//! Comment, Find and replace, the Data pane and its quick queries are in
+//! Cut, Copy, Paste, Comment, Uncomment, Find and replace, the command palette button, the Data
+//! pane and its quick queries are in
 //! [`crate::dax_query_tools`].
 //!
 //! The tabs, their text and their last results are view state, kept per document
@@ -28,6 +29,7 @@ use crate::App;
 use crate::actions::Call;
 use crate::answer::{self, Grid};
 use crate::app::{Tab as View, Then};
+use crate::dax_query_tools::Pad;
 use crate::dax_text::{self, Class};
 use crate::i18n::Lang;
 use crate::icons::{self, Icon};
@@ -122,7 +124,7 @@ pub struct QueryTab {
 }
 
 /// A hash of a text.
-fn hash_of(s: &str) -> u64 {
+pub(crate) fn hash_of(s: &str) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     s.hash(&mut h);
     h.finish()
@@ -149,6 +151,8 @@ pub struct QueryView {
     /// The editor's selection (tab id, characters) as last seen while it had the keyboard, or
     /// as a tool left it: egui drops it when the editor loses the keyboard.
     pub sel: Option<(u64, std::ops::Range<usize>)>,
+    /// A Paste waiting for the clipboard (tab id, the read's slot).
+    pub paste: Option<(u64, crate::canvas::ClipSlot)>,
     /// The snapshot's `dax_queries.generation` the tabs were loaded from.
     loaded: Option<u64>,
     /// The hash of the tabs the session has, and the hash and time of the last change seen.
@@ -844,10 +848,10 @@ pub fn keys(app: &mut App, ui: &Ui) -> bool {
         run(app);
     }
     if comment {
-        crate::dax_query_tools::comment(app);
+        crate::dax_query_tools::comment(app, Pad::Dax, crate::dax_query_tools::Comments::Toggle);
     }
     if find || replace {
-        crate::dax_query_tools::open_find(app, replace);
+        crate::dax_query_tools::open_find(app, Pad::Dax, replace);
     }
     go || comment || find || replace
 }
@@ -861,8 +865,6 @@ enum Act {
     Apply(Option<String>),
     Format,
     Cancel,
-    Comment,
-    Find,
     DataPane,
     /// A Data pane field dropped at character `.0`: its reference `.1` inserted there.
     Drop(usize, String),
@@ -884,6 +886,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     app.cmd.dax_query.ensure(l);
     let now = ui.input(|i| i.time);
     tick(app, now, ui.ctx());
+    crate::dax_query_tools::poll_paste(app, Pad::Dax);
     let rect = ui.max_rect();
     let bar = Rect::from_min_size(rect.min, vec2(rect.width(), BAR_H));
     let strip = Rect::from_min_max(pos2(rect.min.x, rect.max.y - TABS_H), rect.max);
@@ -926,7 +929,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             vec2((body.width() - 24.0).max(40.0), find_h - 4.0),
         );
         let mut fui = ui.new_child(egui::UiBuilder::new().max_rect(row));
-        crate::dax_query_tools::find_row(app, &mut fui);
+        crate::dax_query_tools::find_row(app, &mut fui, Pad::Dax);
     }
     if pane_w > 0.0 {
         let pane = Rect::from_min_max(pos2(body.max.x, middle.min.y), middle.max);
@@ -951,14 +954,6 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         Act::Apply(only) => apply(app, only.as_deref()),
         Act::Format => format(app),
         Act::Cancel => cancel(app),
-        Act::Comment => crate::dax_query_tools::comment(app),
-        Act::Find => {
-            if app.cmd.dax_query.find.is_some() {
-                app.cmd.dax_query.find = None;
-            } else {
-                crate::dax_query_tools::open_find(app, false);
-            }
-        }
         Act::DataPane => {
             let d = &mut app.cmd.dax_query.data;
             d.hidden = !d.hidden;
@@ -1037,29 +1032,7 @@ fn tool_bar(app: &mut App, ui: &mut Ui, lenses: usize, act: &mut Act) {
         if r.on_hover_text(tip).clicked() && enabled {
             *act = Act::Format;
         }
-        let r = widgets::small_button(ui, Icon::Edit, l.t("Comment", "Commenter"), true, false);
-        let tip = l.t(
-            "Comment or uncomment the selected lines (Ctrl+/)",
-            "Commenter ou décommenter les lignes sélectionnées (Ctrl+/)",
-        );
-        if r.on_hover_text(tip).clicked() {
-            *act = Act::Comment;
-        }
-        let open = app.cmd.dax_query.find.is_some();
-        let r = widgets::small_button(
-            ui,
-            Icon::Search,
-            l.t("Find and replace", "Rechercher et remplacer"),
-            true,
-            open,
-        );
-        let tip = l.t(
-            "Find and replace in the query (Ctrl+F, Ctrl+H)",
-            "Rechercher et remplacer dans la requête (Ctrl+F, Ctrl+H)",
-        );
-        if r.on_hover_text(tip).clicked() {
-            *act = Act::Find;
-        }
+        crate::dax_query_tools::edit_buttons(app, ui, Pad::Dax);
         let shown = !app.cmd.dax_query.data.hidden;
         let r = widgets::small_button(ui, Icon::Table, l.t("Data pane", "Volet Données"), true, shown);
         let tip = l.t(

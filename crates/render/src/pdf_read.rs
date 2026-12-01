@@ -18,6 +18,8 @@ const MAX_STREAM: u64 = 256 << 20;
 const MAX_DEPTH: usize = 64;
 /// Most text extracted per page (characters).
 const MAX_PAGE_TEXT: usize = 2_000_000;
+/// Most fill colours noted per page (shapes and text each).
+pub const MAX_COLORS: usize = 4096;
 
 /// A PDF value.
 #[derive(Debug, Clone, PartialEq)]
@@ -91,6 +93,12 @@ pub struct PageInfo {
     pub untagged_text: String,
     /// Marked content that does not nest (an `EMC` without its start, a sequence left open).
     pub unbalanced_marks: bool,
+    /// The fill colour (`rg`, RGB from 0 to 1) of each path filled, in drawing order (forms
+    /// followed; at most [`MAX_COLORS`]).
+    pub fills: Vec<[f64; 3]>,
+    /// The fill colour of each visible text-showing operator, in drawing order (at most
+    /// [`MAX_COLORS`]).
+    pub text_fills: Vec<[f64; 3]>,
 }
 
 /// An outline entry (a bookmark), in the outline's order.
@@ -118,6 +126,12 @@ pub struct StructNode {
     pub text: String,
     /// Its `Scope` attribute (a table header cell's `Column` or `Row`).
     pub scope: Option<String>,
+    /// Its `ColSpan` attribute (the columns a table cell spans), when it has one.
+    pub col_span: Option<usize>,
+    /// Its `ID`, which other cells' `Headers` name.
+    pub id: Option<String>,
+    /// Its `Headers` attribute: the `ID`s of the header cells that head it.
+    pub headers: Vec<String>,
 }
 
 /// The ICC profile of an output intent: what its header says.
@@ -260,6 +274,15 @@ impl PdfInfo {
             }
             if n.role == "TH" && n.scope.is_none() {
                 out.push("a TH without Scope".into());
+            }
+            for h in &n.headers {
+                if !self
+                    .structure
+                    .iter()
+                    .any(|m| m.id.as_ref() == Some(h) && m.role == "TH")
+                {
+                    out.push(format!("Headers names `{h}`, which is no TH's ID"));
+                }
             }
             stack.push(n.role.as_str());
         }
@@ -833,6 +856,17 @@ struct Marks<'u> {
     /// An `EMC` without its start, or a sequence left open.
     unbalanced: bool,
     untagged: &'u mut String,
+    /// The fill colour in effect where the stream starts (a form inherits its caller's).
+    fill: [f64; 3],
+    /// Where the fill colours of shapes and text are noted.
+    colors: &'u mut Colors,
+}
+
+/// The fill colours of one page (see [`PageInfo::fills`]).
+#[derive(Default)]
+struct Colors {
+    fills: Vec<[f64; 3]>,
+    text: Vec<[f64; 3]>,
 }
 
 impl Walk<'_, '_> {
@@ -934,10 +968,11 @@ impl Walk<'_, '_> {
         let mut lx = Lexer { b: data, i: 0 };
         let mut stack: Vec<Obj> = Vec::new();
         let mut font: Option<std::rc::Rc<Decoder>> = None;
-        // the font's key, and the text render mode with the ones `q` saved
+        // the font's key, and the text render mode and fill colour with the ones `q` saved
         let mut font_key: Option<String> = None;
         let mut mode = 0i64;
-        let mut saved: Vec<i64> = Vec::new();
+        let mut fill = marks.fill;
+        let mut saved: Vec<(i64, [f64; 3])> = Vec::new();
         let mut line_y: Option<f64> = None;
         let mut guard = 0usize;
         while lx.i < data.len() {
@@ -963,6 +998,11 @@ impl Walk<'_, '_> {
             if op.is_empty() {
                 lx.i += 1;
                 continue;
+            }
+            // text shown visibly: its fill colour is noted
+            if matches!(op, b"Tj" | b"'" | b"\"" | b"TJ") && mode != 3 && marks.colors.text.len() < MAX_COLORS
+            {
+                marks.colors.text.push(fill);
             }
             // text shown visibly: its font is drawn
             if matches!(op, b"Tj" | b"'" | b"\"" | b"TJ")
@@ -992,8 +1032,18 @@ impl Walk<'_, '_> {
                 b"Tr" => {
                     mode = stack.first().and_then(Obj::num).map_or(0, |m| m as i64);
                 }
-                b"q" if saved.len() < 1024 => saved.push(mode),
-                b"Q" => mode = saved.pop().unwrap_or(0),
+                b"q" if saved.len() < 1024 => saved.push((mode, fill)),
+                b"Q" => (mode, fill) = saved.pop().unwrap_or((0, marks.fill)),
+                // the fill colour (DeviceRGB)
+                b"rg" => {
+                    let c = |i: usize| stack.get(i).and_then(Obj::num).unwrap_or(0.0);
+                    fill = [c(0), c(1), c(2)];
+                }
+                b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*"
+                    if marks.colors.fills.len() < MAX_COLORS =>
+                {
+                    marks.colors.fills.push(fill);
+                }
                 b"Tj" | b"'" | b"\"" => {
                     if let (Some(Obj::Str(s)), Some(d)) = (stack.last(), &font) {
                         let t = d.text(s);
@@ -1077,6 +1127,8 @@ impl Walk<'_, '_> {
                                     inside,
                                     unbalanced: false,
                                     untagged: &mut *marks.untagged,
+                                    fill,
+                                    colors: &mut *marks.colors,
                                 };
                                 self.content(&inner, &r, out, images, depth + 1, &mut inner_marks)?;
                                 let bad = inner_marks.unbalanced || !inner_marks.stack.is_empty();
@@ -1240,6 +1292,7 @@ pub fn inspect(bytes: &[u8]) -> Result<PdfInfo, String> {
         let mut text = String::new();
         let mut images = 0usize;
         let mut untagged = String::new();
+        let mut colors = Colors::default();
         let key = f.get(p, "StructParents")?.num().map(|k| k as i64);
         let mut marks = Marks {
             key,
@@ -1247,6 +1300,8 @@ pub fn inspect(bytes: &[u8]) -> Result<PdfInfo, String> {
             inside: false,
             unbalanced: false,
             untagged: &mut untagged,
+            fill: [0.0, 0.0, 0.0],
+            colors: &mut colors,
         };
         walk.content(&data, &res, &mut text, &mut images, 0, &mut marks)?;
         let unbalanced = marks.unbalanced || !marks.stack.is_empty();
@@ -1257,6 +1312,8 @@ pub fn inspect(bytes: &[u8]) -> Result<PdfInfo, String> {
             images,
             untagged_text: untagged,
             unbalanced_marks: unbalanced,
+            fills: colors.fills,
+            text_fills: colors.text,
         });
     }
     let lang = text_of(&f.get(&root, "Lang")?);
@@ -1443,6 +1500,27 @@ fn parent_tree(f: &File<'_>, node: &Obj, out: &mut HashMap<i64, Obj>, depth: usi
     Ok(())
 }
 
+/// The entries of the structure tree's `IDTree` (a name tree, ISO 32000-1 §7.9.6): element
+/// `ID` to the element's reference.
+fn id_tree(f: &File<'_>, node: &Obj, out: &mut HashMap<Vec<u8>, Obj>, depth: usize) -> Result<(), String> {
+    if depth > MAX_DEPTH || out.len() >= MAX_NODES {
+        return Err("IDTree too deep or too large".into());
+    }
+    if let Some(Obj::Array(a)) = node.get("Names").map(|n| f.resolve(n)).transpose()? {
+        for pair in a.chunks(2) {
+            if let [Obj::Str(k), v] = pair {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    if let Some(Obj::Array(kids)) = node.get("Kids").map(|n| f.resolve(n)).transpose()? {
+        for k in &kids {
+            id_tree(f, &f.resolve(k)?, out, depth + 1)?;
+        }
+    }
+    Ok(())
+}
+
 /// The structure tree, depth first, with the text of each element's marked content; what does
 /// not hold together goes to `issues`.
 fn structure(
@@ -1458,6 +1536,8 @@ fn structure(
     }
     let mut parents = HashMap::new();
     parent_tree(f, &f.get(root, "ParentTree")?, &mut parents, 0)?;
+    let mut ids = HashMap::new();
+    id_tree(f, &f.get(root, "IDTree")?, &mut ids, 0)?;
     let page_of = |o: &Obj| match o {
         Obj::Ref(n, _) => pages.get(n).copied(),
         _ => None,
@@ -1543,13 +1623,31 @@ fn structure(
             Some(a) => f.resolve(a)?,
             None => Obj::Null,
         };
-        let scope = match &attrs {
-            Obj::Array(a) => a
-                .iter()
-                .filter_map(|x| f.resolve(x).ok())
-                .find_map(|d| d.get("Scope").and_then(Obj::name).map(str::to_string)),
-            d => d.get("Scope").and_then(Obj::name).map(str::to_string),
+        let attr = |key: &str| -> Option<Obj> {
+            match &attrs {
+                Obj::Array(a) => a
+                    .iter()
+                    .filter_map(|x| f.resolve(x).ok())
+                    .find_map(|d| d.get(key).cloned()),
+                d => d.get(key).cloned(),
+            }
         };
+        let scope = attr("Scope").and_then(|o| o.name().map(str::to_string));
+        let col_span = attr("ColSpan")
+            .and_then(|o| o.num())
+            .filter(|n| *n >= 0.0)
+            .map(|n| n as usize);
+        let headers = match attr("Headers").map(|h| f.resolve(&h)) {
+            Some(Ok(Obj::Array(a))) => a.iter().filter_map(text_of).collect(),
+            _ => Vec::new(),
+        };
+        let elem_id = e.get("ID").and_then(text_of);
+        if let Some(i) = &elem_id {
+            let mapped = matches!((ids.get(i.as_bytes()), id), (Some(Obj::Ref(b, _)), Some(me)) if *b == me);
+            if !mapped {
+                issues.push(format!("the IDTree does not map ID `{i}` to its element"));
+            }
+        }
         out.push(StructNode {
             depth,
             role: e.get("S").and_then(Obj::name).unwrap_or("").to_string(),
@@ -1558,6 +1656,9 @@ fn structure(
             page: pg.as_ref().and_then(page_of),
             text,
             scope,
+            col_span,
+            id: elem_id,
+            headers,
         });
         for c in children.into_iter().rev() {
             todo.push((c, depth + 1));

@@ -70,6 +70,7 @@ pub fn shell_with(prefs: Option<PathBuf>, recovery: Option<PathBuf>) -> Shell {
                 template,
                 lang,
             } => local::run_new(&dir, &name, template.as_deref(), &lang, journal, link),
+            Origin::Recovered { id, lang, .. } => local::run_recovered(&id, &lang, journal, link),
             Origin::Remote(server) => remote::run(&server, link),
             // the browser's workspace tabs; the desktop opens workspace files in its server tab
             Origin::Workspace { file, .. } => link.send(bicraft_ui::source::Update::Error(format!(
@@ -93,9 +94,14 @@ pub fn shell_with(prefs: Option<PathBuf>, recovery: Option<PathBuf>) -> Shell {
             .map_err(|e| e.to_string());
         *slot.borrow_mut() = Some(text);
     }));
-    // the start screen lists what earlier sessions left unsaved
+    // the start screen lists what earlier sessions left unsaved, then the files other running
+    // instances hold unsaved edits to (which instance)
     s.recovery_list = journal.map(|cfg| {
-        Box::new(move || bicraft_engine::recovery_offers(&cfg)) as bicraft_ui::shell::RecoveryList
+        Box::new(move || {
+            let mut rows = bicraft_engine::recovery_offers(&cfg);
+            rows.extend(bicraft_engine::recovery_held(&cfg));
+            rows
+        }) as bicraft_ui::shell::RecoveryList
     });
     s
 }

@@ -145,12 +145,64 @@ fn measure_table(model: &SemanticModel, measure: &str) -> Option<String> {
     None
 }
 
-/// The detail rows expression of the visual's first measure, when it has a non-empty one.
-fn detail_expression(v: &bicraft_report::Visual, model: &SemanticModel) -> Option<String> {
-    let name = v.fields.iter().find_map(|b| match &b.field {
-        FieldRef::Measure { measure, .. } => Some(measure),
-        _ => None,
-    })?;
+/// The value field the records follow: `chosen` (the clicked mark's measure), else the
+/// visual's first measure.
+fn value_field<'a>(v: &'a bicraft_report::Visual, chosen: Option<&'a FieldRef>) -> Option<&'a FieldRef> {
+    chosen.or_else(|| {
+        v.fields
+            .iter()
+            .map(|b| &b.field)
+            .find(|f| matches!(f, FieldRef::Measure { .. }))
+    })
+}
+
+/// The value field of `p.measure`: a data column of the visual (`c`, as a point's entries
+/// count them: the fields at the visual's drill level) that holds a measure or an aggregated
+/// column, or the name of a measure the visual shows.
+fn chosen_measure(
+    v: &bicraft_report::Visual,
+    p: &Value,
+    model: &SemanticModel,
+) -> Result<Option<FieldRef>, String> {
+    let value_like = |f: &FieldRef| matches!(f, FieldRef::Measure { .. } | FieldRef::Aggregation { .. });
+    match p.get("measure") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(name)) => v
+            .fields
+            .iter()
+            .map(|b| &b.field)
+            .find(|f| matches!(f, FieldRef::Measure { measure, .. } if measure.eq_ignore_ascii_case(name)))
+            .cloned()
+            .map(Some)
+            .ok_or_else(|| format!("visual `{}` shows no measure `{name}`", v.name)),
+        Some(Value::Number(n)) => {
+            let c = n
+                .as_u64()
+                .and_then(|c| usize::try_from(c).ok())
+                .ok_or("`measure` must be a data column index or a measure's name")?;
+            let f = crate::interact::data_field(v, c, Some(model))
+                .ok_or_else(|| format!("the visual has no data column {c}"))?;
+            if !value_like(&f) {
+                return Err(format!(
+                    "data column {c} is not a measure or an aggregated column"
+                ));
+            }
+            Ok(Some(f))
+        }
+        Some(_) => Err("`measure` must be a data column index or a measure's name".into()),
+    }
+}
+
+/// The detail rows expression of the measure the records follow ([`value_field`]), when it has
+/// a non-empty one.
+fn detail_expression(
+    v: &bicraft_report::Visual,
+    model: &SemanticModel,
+    chosen: Option<&FieldRef>,
+) -> Option<String> {
+    let FieldRef::Measure { measure: name, .. } = value_field(v, chosen)? else {
+        return None;
+    };
     let m = model
         .tables
         .iter()
@@ -170,8 +222,14 @@ fn detail_expression(v: &bicraft_report::Visual, model: &SemanticModel) -> Optio
     (!text.is_empty()).then(|| text.to_string())
 }
 
-/// The table whose rows the visual summarizes.
-fn fact_table(v: &bicraft_report::Visual, model: &SemanticModel) -> Option<String> {
+/// The table whose rows the visual summarizes: that of `chosen` (the clicked mark's measure or
+/// aggregated column) when given, else of the visual's first measure, else of its first
+/// aggregated column, else of its first column.
+fn fact_table(
+    v: &bicraft_report::Visual,
+    model: &SemanticModel,
+    chosen: Option<&FieldRef>,
+) -> Option<String> {
     let home = |measure: &str, table: &str| {
         measure_table(model, measure)
             .or_else(|| {
@@ -183,36 +241,52 @@ fn fact_table(v: &bicraft_report::Visual, model: &SemanticModel) -> Option<Strin
             })
             .or_else(|| (!table.is_empty()).then(|| table.to_string()))
     };
-    let fields = || v.fields.iter().map(|b| &b.field);
-    fields()
-        .find_map(|f| match f {
+    let fields = || chosen.into_iter().chain(v.fields.iter().map(|b| &b.field));
+    let own = match chosen {
+        Some(FieldRef::Measure { table, measure }) => home(measure, table),
+        Some(FieldRef::Aggregation { table, .. }) => Some(table.clone()),
+        _ => None,
+    };
+    own.or_else(|| {
+        fields().find_map(|f| match f {
             FieldRef::Measure { table, measure } => home(measure, table),
             _ => None,
         })
-        .or_else(|| {
-            fields().find_map(|f| match f {
-                FieldRef::Aggregation { table, .. } => Some(table.clone()),
-                _ => None,
-            })
+    })
+    .or_else(|| {
+        fields().find_map(|f| match f {
+            FieldRef::Aggregation { table, .. } => Some(table.clone()),
+            _ => None,
         })
-        .or_else(|| {
-            fields().find_map(|f| match f {
-                FieldRef::Column { table, .. } => Some(table.clone()),
-                _ => None,
-            })
+    })
+    .or_else(|| {
+        fields().find_map(|f| match f {
+            FieldRef::Column { table, .. } => Some(table.clone()),
+            _ => None,
         })
-        .and_then(|t| {
-            model
-                .tables
-                .iter()
-                .find(|x| x.name.eq_ignore_ascii_case(&t))
-                .map(|x| x.name.clone())
-        })
+    })
+    .and_then(|t| {
+        model
+            .tables
+            .iter()
+            .find(|x| x.name.eq_ignore_ascii_case(&t))
+            .map(|x| x.name.clone())
+    })
 }
 
 /// `visual.records`; see the module docs.
 pub(crate) fn visual_records(s: &Session, p: &Value) -> Result<Value, String> {
-    allow(p, &["page", "visual", "point", "points", "limit"])?;
+    records_in(s, &s.interactions, p)
+}
+
+/// See records under a reader state of its own (`view.interact {action: "records"}`: a
+/// viewer's state over a shared session).
+pub(crate) fn records_in(s: &Session, view: &crate::Interactions, p: &Value) -> Result<Value, String> {
+    allow(
+        p,
+        &["page", "visual", "point", "points", "measure", "limit", "sort"],
+    )?;
+    let sort = crate::query_preview::sort_param(p)?;
     let limit = match p.get("limit") {
         None | Some(Value::Null) => DEFAULT_LIMIT,
         Some(v) => v
@@ -222,7 +296,7 @@ pub(crate) fn visual_records(s: &Session, p: &Value) -> Result<Value, String> {
     };
     let base = s.report.as_ref().ok_or("no report is open")?;
     // the reader's state (slicer selections, cross-filters), as the visual shows it
-    let effective = s.interactions.effective(base);
+    let effective = view.effective(base);
     let report = effective.as_ref().map_or(base, |e| &e.data);
     let model = s.model.as_ref().ok_or("no model is open (file.open first)")?;
     let (page, v) = crate::interact::find_visual(report, p)?;
@@ -253,7 +327,8 @@ pub(crate) fn visual_records(s: &Session, p: &Value) -> Result<Value, String> {
         }
     }
     let point = points.first().cloned().unwrap_or_default();
-    let table = fact_table(v, model).ok_or_else(|| {
+    let chosen = chosen_measure(v, p, model)?;
+    let table = fact_table(v, model, chosen.as_ref()).ok_or_else(|| {
         format!(
             "visual `{}` summarizes no table of the model: it has no records to show",
             v.name
@@ -289,7 +364,7 @@ pub(crate) fn visual_records(s: &Session, p: &Value) -> Result<Value, String> {
     });
     let source = highlighted
         .as_ref()
-        .and_then(|_| s.interactions.selection_source(&page.name).map(str::to_string));
+        .and_then(|_| view.selection_source(&page.name).map(str::to_string));
     let (freport, fpage, fvisual) = highlighted.unwrap_or((report, page, v));
     let groups = grouping_columns(v, model);
     let scope = crate::preview::records::RecordScope {
@@ -355,7 +430,7 @@ pub(crate) fn visual_records(s: &Session, p: &Value) -> Result<Value, String> {
     let mut detail_rows = false;
     let mut query = String::new();
     let mut r = Err(String::new());
-    if let Some(expr) = detail_expression(v, model) {
+    if let Some(expr) = detail_expression(v, model, chosen.as_ref()) {
         let q = wrap(expr);
         match crate::preview::dax_evaluate(s, &json!({"query": q, "max_rows": limit})) {
             Ok(x) => {
@@ -398,7 +473,28 @@ pub(crate) fn visual_records(s: &Session, p: &Value) -> Result<Value, String> {
             r = Ok(v);
         }
     }
-    let r = r?;
+    let mut r = r?;
+    // sorted over all the records before the row limit: the query again, ORDER BY that column
+    if let Some((column, desc)) = &sort {
+        let names: Vec<String> = r
+            .pointer("/results/0/columns")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c.get("name").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        let key = names
+            .iter()
+            .find(|n| short_name(n).eq_ignore_ascii_case(column))
+            .map(|n| match n.strip_suffix(']').and_then(|x| x.rsplit_once('[')) {
+                Some((t, c)) if !t.is_empty() => column_ref(t, &c.replace("]]", "]")),
+                _ => format!("[{}]", n.replace(']', "]]")),
+            })
+            .ok_or_else(|| format!("the records have no column `{column}` to sort on"))?;
+        let q = format!("{query} ORDER BY {key} {}", if *desc { "DESC" } else { "ASC" });
+        r = crate::preview::dax_evaluate(s, &json!({"query": q, "max_rows": limit}))?;
+        query = q;
+    }
     let res = r.pointer("/results/0").ok_or("the evaluator returned no table")?;
     let cols: Vec<String> = res
         .get("columns")
@@ -407,18 +503,12 @@ pub(crate) fn visual_records(s: &Session, p: &Value) -> Result<Value, String> {
         .flatten()
         .filter_map(|c| c.get("name").and_then(Value::as_str).map(str::to_string))
         .collect();
-    // `Table[Column]` as the Data view names a column: `Column`
-    let short = |n: &str| -> String {
-        n.strip_suffix(']')
-            .and_then(|x| x.rsplit_once('[').map(|(_, c)| c.replace("]]", "]")))
-            .unwrap_or_else(|| n.to_string())
-    };
     let types: Vec<Value> = res
         .get("columns")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .map(|c| json!({"name": short(c.get("name").and_then(Value::as_str).unwrap_or("")), "data_type": c.get("type")}))
+        .map(|c| json!({"name": short_name(c.get("name").and_then(Value::as_str).unwrap_or("")), "data_type": c.get("type")}))
         .collect();
     let rows: Vec<Value> = res
         .get("rows")
@@ -438,6 +528,13 @@ pub(crate) fn visual_records(s: &Session, p: &Value) -> Result<Value, String> {
         "visual": v.name,
         "table": table,
         "detail_rows": detail_rows,
+        "measure": match value_field(v, chosen.as_ref()) {
+            Some(FieldRef::Measure { measure, .. }) => json!(measure),
+            Some(FieldRef::Aggregation { table, column, function }) => {
+                json!(format!("{function}({})", column_ref(table, column)))
+            }
+            _ => Value::Null,
+        },
         "point": point.iter().map(|pv| json!({"table": pv.table, "column": pv.column, "value": pv.value})).collect::<Vec<_>>(),
         "points": points.len(),
         "query": query,
@@ -449,7 +546,15 @@ pub(crate) fn visual_records(s: &Session, p: &Value) -> Result<Value, String> {
         "filters": ctx.args,
         "not_applied": ctx.not_applied,
         "cross_highlight": source,
+        "sort": sort.map(|(column, desc)| json!({"column": column, "descending": desc})),
     }))
+}
+
+/// `Table[Column]` as the Data view names a column: `Column`.
+fn short_name(n: &str) -> String {
+    n.strip_suffix(']')
+        .and_then(|x| x.rsplit_once('[').map(|(_, c)| c.replace("]]", "]")))
+        .unwrap_or_else(|| n.to_string())
 }
 
 /// The visual's grouping columns (its columns outside the tooltips), as the model names them.

@@ -7,8 +7,10 @@
 //! functions (Databricks: `DatabricksMultiCloud.Catalogs`, `Databricks.Catalogs`) over a
 //! navigation tree (catalogs → schemas → tables) and answers the queries the evaluator folds into
 //! a [`RemoteQuery`]: a column selection, a row filter in M semantics ([`Pred`]), a sort (when
-//! the source says it can, [`Source::folds_sort`]) and a row limit. Everything else runs locally
-//! in the evaluator over the fetched rows.
+//! the source says it can, [`Source::folds_sort`]), a row limit, a grouping with sums,
+//! counts, minimums and maximums ([`Grouping`], when [`Source::folds_group`]), or left joins
+//! with tables of the same connection ([`Join`], when [`Source::folds_join`]). Everything else
+//! runs locally in the evaluator over the fetched rows.
 //!
 //! A connector function may also return a binary value instead ([`Connector::returns_binary`]:
 //! `Web.Contents`), which the evaluator's own readers (`Json.Document`, `Csv.Document`, …) then
@@ -67,6 +69,15 @@ pub trait Source {
     fn fetch(&mut self, query: &RemoteQuery, max_rows: usize) -> Result<RemoteRows, ConnectError>;
     /// Whether [`RemoteQuery::sort`] may be set (the evaluator folds `Table.Sort` only then).
     fn folds_sort(&self) -> bool {
+        false
+    }
+    /// Whether [`RemoteQuery::group`] may be set (the evaluator folds `Table.Group` only then).
+    fn folds_group(&self) -> bool {
+        false
+    }
+    /// Whether [`RemoteQuery::joins`] may be set: the evaluator folds a left outer join of two
+    /// tables of the same connector call (same function, same arguments) only then.
+    fn folds_join(&self) -> bool {
         false
     }
     /// Whether the connector call itself is a table (a native query, `Sql.Database(…, [Query =
@@ -191,6 +202,11 @@ pub struct RemoteColumn {
     /// of the values M sees): false for text with a non-binary collation, single-precision
     /// floats and the like. Filters are folded only on such columns.
     pub comparable: bool,
+    /// Text the source compares exactly except that trailing spaces are ignored (`'a' = 'a '`,
+    /// SQL's padded comparison under a binary collation), so not [`Self::comparable`]. Such a
+    /// column groups and filters only for a caller that stores text as a model does
+    /// ([`crate::SourceOptions::stored_text`]).
+    pub padded_text: bool,
 }
 
 /// A value of a remote row.
@@ -315,6 +331,12 @@ pub enum Pred {
     NotNull(String),
     /// Every predicate holds.
     And(Vec<Pred>),
+    /// `List.Contains({values}, [column])`: the cell equals one of `values` (none is null, so a
+    /// null cell never matches; at least one value).
+    In {
+        column: String,
+        values: Vec<Literal>,
+    },
 }
 
 /// A key of a folded `Table.Sort`: a column and whether it sorts descending. Nulls come first
@@ -329,6 +351,15 @@ pub struct SortKey {
 /// root), only `columns` (in that order; `None`: all, in table order), the rows where every
 /// `filter` holds, ordered by `sort` (empty: the source's order; set only when
 /// [`Source::folds_sort`]), at most `limit` rows (taken after the sort).
+///
+/// With `group` (set only when [`Source::folds_group`], and then with no `sort` and no
+/// `limit`), the rows where every `filter` holds are grouped instead: one row per group, the
+/// key columns then the aggregates, in order; `columns` only says which columns the grouping may
+/// read.
+///
+/// With `joins` (set only when [`Source::folds_join`], and then with no `sort` and no `limit`),
+/// each join adds columns to the rows of `table` before `filter` and `group` apply, which may
+/// then name the added columns; `columns` still lists the columns of `table` the rows keep.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RemoteQuery {
     pub table: Vec<String>,
@@ -336,6 +367,64 @@ pub struct RemoteQuery {
     pub filter: Vec<Pred>,
     pub sort: Vec<SortKey>,
     pub limit: Option<u64>,
+    pub group: Option<Grouping>,
+    pub joins: Vec<Join>,
+}
+
+/// A table of the same connection joined to the rows so far, in **M semantics** a
+/// `Table.NestedJoin(…, JoinKind.LeftOuter)` expanded by `Table.ExpandTableColumn`: each row
+/// is kept once per row of `table` (where its `filter` holds) whose `keys` equal the row's, or
+/// once with nulls in the added columns when none does. `filter` holds a `NotNull` of every
+/// right key, so a null key never matches (as in SQL; M would match two nulls).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Join {
+    pub table: Vec<String>,
+    /// Conditions on the joined table's rows, by its own column names.
+    pub filter: Vec<Pred>,
+    /// The key pairs: a column of the rows so far, a column of `table`, and the name the SQL
+    /// gives that right key (unique among every column the query sees, never an output).
+    pub keys: Vec<JoinKey>,
+    /// The columns the join adds: (column of `table`, its name in the rows), names unique.
+    pub columns: Vec<(String, String)>,
+}
+
+/// One key pair of a [`Join`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinKey {
+    pub left: String,
+    pub right: String,
+    pub alias: String,
+}
+
+/// A folded `Table.Group` (global groups, no comparer): the rows grouped by the values of
+/// `keys` (nulls form a group of their own; with no key, one group of every row, and no row
+/// at all when there is none), each group giving `aggregates`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Grouping {
+    pub keys: Vec<String>,
+    pub aggregates: Vec<Aggregate>,
+}
+
+/// One aggregate of a [`Grouping`]: the output column `name` and what it computes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Aggregate {
+    pub name: String,
+    pub function: AggFn,
+}
+
+/// An aggregate in **M semantics** (the `each …` function of `Table.Group` it stands for).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AggFn {
+    /// `List.Sum([c])`: the sum of the non-null values, null when there is none.
+    Sum(String),
+    /// `List.Min([c])`: the smallest non-null value, null when there is none.
+    Min(String),
+    /// `List.Max([c])`.
+    Max(String),
+    /// `List.NonNullCount([c])`: the non-null values.
+    Count(String),
+    /// `Table.RowCount(_)`: the rows.
+    Rows,
 }
 
 /// How a connector call failed.

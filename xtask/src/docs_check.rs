@@ -18,7 +18,9 @@
 //! (`cargo xtask commands-ui --check`).
 //!
 //! **Licence copies.** Each file under `licenses/` (shipped in the container image) equals the
-//! licence file next to the vendored material it covers (`dist::BUNDLED_LICENSES`).
+//! licence file next to the vendored material it covers (`dist::BUNDLED_LICENSES`). Each file
+//! under `crates/engine/about/` (embedded by `about.licenses`, kept inside the crate so the
+//! published `bicraft-engine` builds) equals the file at the same path from the repository root.
 
 use std::path::{Path, PathBuf};
 
@@ -54,6 +56,7 @@ pub fn cmd() -> Result<(), String> {
     collect(&root, &mut files);
     files.sort();
     let mut problems = licence_copies(&root);
+    problems.extend(engine_about_copies(&root));
     problems.extend(crate::parity::check(&root));
     problems.extend(crate::commands_ui::check(&root));
     for f in &files {
@@ -82,7 +85,7 @@ pub fn cmd() -> Result<(), String> {
     Err(format!(
         "{} problem(s): a timing, ratio or speed comparison next to Power BI Desktop \
          (docs/interoperability.md; remove it, or mark a false positive with `<!-- {ALLOW} -->`), \
-         or a stale copy under licenses/, parity summary (`cargo xtask parity`) or command \
+         or a stale copy under licenses/ or crates/engine/about/, parity summary (`cargo xtask parity`) or command \
          placement table (`cargo xtask commands-ui`)",
         problems.len()
     ))
@@ -102,6 +105,51 @@ fn licence_copies(root: &Path) -> Vec<String> {
         }
     }
     out
+}
+
+/// The folder of `bicraft-engine` that holds its copies of the licence files it embeds.
+const ENGINE_ABOUT: &str = "crates/engine/about";
+
+/// Differences between the files under `crates/engine/about/` and the repository files they copy
+/// (`about/LICENSE-MIT` copies `LICENSE-MIT`, `about/licenses/…` copies `licenses/…`).
+fn engine_about_copies(root: &Path) -> Vec<String> {
+    let dir = root.join(ENGINE_ABOUT);
+    let mut files = Vec::new();
+    collect_all(&dir, &mut files);
+    if files.is_empty() {
+        return vec![format!("{ENGINE_ABOUT}: no licence copies found")];
+    }
+    let mut out = Vec::new();
+    for f in files {
+        let Ok(rel) = f.strip_prefix(&dir) else {
+            continue;
+        };
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        match (std::fs::read(&f), std::fs::read(root.join(&rel))) {
+            (Ok(a), Ok(b)) if a == b => {}
+            (Ok(_), Ok(_)) => out.push(format!(
+                "{ENGINE_ABOUT}/{rel}: differs from {rel} (copy it again)"
+            )),
+            (Err(e), _) => out.push(format!("{ENGINE_ABOUT}/{rel}: {e}")),
+            (_, Err(e)) => out.push(format!("{rel}: {e} ({ENGINE_ABOUT}/{rel} copies it)")),
+        }
+    }
+    out
+}
+
+/// Every file under `dir`, recursively.
+fn collect_all(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            collect_all(&p, out);
+        } else {
+            out.push(p);
+        }
+    }
 }
 
 fn collect(dir: &Path, out: &mut Vec<PathBuf>) {

@@ -27,6 +27,9 @@ use super::{Ctx, PreviewCache, PreviewLimits, State, general, memory};
 use crate::Session;
 use crate::interact::ViewAs;
 
+/// Largest table (in rows) View as reads to apply a role's filters.
+const RLS_TABLE_ROWS: usize = 2_000_000;
+
 /// The rows each secured table keeps under one View as state.
 #[derive(Debug, Default)]
 pub(super) struct Security {
@@ -285,8 +288,8 @@ fn compute(s: &Session, main: &mut State, v: &ViewAs) -> Security {
     }
     let limits = PreviewLimits {
         rows_per_visual: 0,
-        table_rows: crate::SnapshotLimits::default().data_table_rows,
-        fallback_rows: crate::SnapshotLimits::default().data_table_rows,
+        table_rows: RLS_TABLE_ROWS,
+        fallback_rows: RLS_TABLE_ROWS,
         budget: general::rls::MAX_TOTAL,
         now: super::filters::clock(s),
         utc_offset: super::filters::utc_offset(s),

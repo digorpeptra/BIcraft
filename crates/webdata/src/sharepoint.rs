@@ -12,7 +12,9 @@
 //! - `SharePoint.Contents(url, options)`: the same columns for the folders and files of the
 //!   site's root folder, a folder's `Content` being its own contents table (read when used);
 //! - `SharePoint.Tables(url, options)`: one row per list of the site (`Id`, `Title`, `Items`),
-//!   `Items` the list's items (read when used, every page), columns of type `any`.
+//!   `Items` the list's items (read when used, every page), columns of type `any`; with
+//!   `ViewMode = "Default"` the default view's columns, lookup and person columns as the text
+//!   they display ([`display`]).
 //!
 //! Options: `ApiVersion` (14, 15 or `"Auto"`), `Implementation` (null or `"2.0"`), `ViewMode`
 //! (`"All"` or `"Default"`, implementation 2.0), `DisableAppendNoteColumns`. BIcraft always uses
@@ -391,6 +393,7 @@ fn file_columns(content: RemoteType) -> Vec<RemoteColumn> {
         name: name.into(),
         ty,
         comparable: false,
+        padded_text: false,
     };
     vec![
         col("Content", content),
@@ -578,6 +581,38 @@ fn json_value(v: &Value, depth: usize) -> RemoteValue {
     }
 }
 
+/// Field types whose value is another item, shown in a view by one of its fields.
+const LOOKUP_TYPES: &[&str] = &["Lookup", "LookupMulti", "User", "UserMulti"];
+/// Most columns of a view read.
+const MAX_VIEW_FIELDS: usize = 4096;
+
+/// The display value of a lookup or person column, as a view shows it: the field `shown` of
+/// the item it points to; several items (a multiple-value column) joined with `; `; null when
+/// it points to none.
+pub fn display(v: &Value, shown: &str) -> RemoteValue {
+    let one = |x: &Value| -> Option<String> {
+        match x.get(shown)? {
+            Value::String(s) => Some(s.clone()),
+            Value::Null => None,
+            other => Some(other.to_string()),
+        }
+    };
+    let many = v
+        .as_array()
+        .or_else(|| v.get("results").and_then(Value::as_array));
+    match many {
+        Some(list) => {
+            let texts: Vec<String> = list.iter().filter_map(one).collect();
+            if texts.is_empty() {
+                RemoteValue::Null
+            } else {
+                RemoteValue::Text(texts.join("; "))
+            }
+        }
+        None => one(v).map_or(RemoteValue::Null, RemoteValue::Text),
+    }
+}
+
 /// Properties of an item that are protocol metadata, not columns.
 fn skipped(key: &str) -> bool {
     key.starts_with("odata.") || key.starts_with("@odata") || key == "__metadata" || key.contains("@odata.")
@@ -591,16 +626,42 @@ impl LazyRows for ListItems {
             http::encode(&self.id)
         );
         let mut select = String::new();
+        // the view's lookup and person columns: (column, the field shown)
+        let mut lookups: Vec<(String, String)> = Vec::new();
         if self.default_view {
             let doc = self.site.get(&format!("{list}/DefaultView/ViewFields"))?;
             let fields: Vec<String> = items(&doc, Some("Items"))
                 .into_iter()
                 .flatten()
                 .filter_map(Value::as_str)
-                .map(http::encode)
+                .take(MAX_VIEW_FIELDS)
+                .map(str::to_string)
                 .collect();
             if !fields.is_empty() {
-                select = format!("&$select={}", fields.join(","));
+                let doc = self.site.get(&format!(
+                    "{list}/fields?$select=InternalName,TypeAsString,LookupField"
+                ))?;
+                let defs = items(&doc, None).cloned().unwrap_or_default();
+                let mut picked = Vec::with_capacity(fields.len());
+                for f in &fields {
+                    let def = defs.iter().find(|d| text(d, "InternalName") == f.as_str());
+                    let kind = def.map_or("", |d| text(d, "TypeAsString"));
+                    if LOOKUP_TYPES.contains(&kind) {
+                        let shown = def
+                            .map(|d| text(d, "LookupField"))
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("Title");
+                        picked.push(format!("{}/{}", http::encode(f), http::encode(shown)));
+                        lookups.push((f.clone(), shown.to_string()));
+                    } else {
+                        picked.push(http::encode(f));
+                    }
+                }
+                select = format!("&$select={}", picked.join(","));
+                if !lookups.is_empty() {
+                    let expand: Vec<String> = lookups.iter().map(|(f, _)| http::encode(f)).collect();
+                    select.push_str(&format!("&$expand={}", expand.join(",")));
+                }
             }
         }
         let all = self
@@ -627,7 +688,11 @@ impl LazyRows for ListItems {
             .map(|item| {
                 names
                     .iter()
-                    .map(|n| item.get(n).map_or(RemoteValue::Null, |v| json_value(v, 0)))
+                    .map(|n| match (item.get(n), lookups.iter().find(|(f, _)| f == n)) {
+                        (None, _) => RemoteValue::Null,
+                        (Some(v), Some((_, shown))) => display(v, shown),
+                        (Some(v), None) => json_value(v, 0),
+                    })
                     .collect()
             })
             .collect();
@@ -638,6 +703,7 @@ impl LazyRows for ListItems {
                     name,
                     ty: RemoteType::Any,
                     comparable: false,
+                    padded_text: false,
                 })
                 .collect(),
             rows,
@@ -670,6 +736,7 @@ fn lists(site: &Arc<Site>, default_view: bool) -> Result<RemoteRows, ConnectErro
         name: name.into(),
         ty,
         comparable: false,
+        padded_text: false,
     };
     Ok(RemoteRows {
         columns: vec![
@@ -822,6 +889,17 @@ mod tests {
 
     #[test]
     fn values() {
+        use serde_json::json;
+        let t = |s: &str| RemoteValue::Text(s.into());
+        assert_eq!(display(&json!({"Title": "Ann", "Id": 3}), "Title"), t("Ann"));
+        assert_eq!(display(&json!({"Id": 3}), "Id"), t("3"));
+        assert_eq!(display(&json!(null), "Title"), RemoteValue::Null);
+        assert_eq!(
+            display(&json!([{"Label": "a"}, {"Label": null}, {"Label": "b"}]), "Label"),
+            t("a; b")
+        );
+        assert_eq!(display(&json!({"results": [{"Label": "x"}]}), "Label"), t("x"));
+        assert_eq!(display(&json!([]), "Label"), RemoteValue::Null);
         assert_eq!(
             datetime("2024-01-15T09:30:05Z"),
             RemoteValue::DateTime {

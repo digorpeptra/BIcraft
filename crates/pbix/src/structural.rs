@@ -24,14 +24,15 @@ use std::collections::{HashMap, HashSet};
 use bicraft_metadata as md;
 use bicraft_metadata::{MetaRow, MetaValue, MetadataTables};
 use bicraft_model::{Column, DataType, Relationship, SemanticModel, Table};
-use bicraft_vertipaq::encode::{EncodeOptions, EncodingRequest, ValueParams};
+use bicraft_vertipaq::encode::{DEFAULT_SEGMENT_ROWS, EncodeOptions, EncodingRequest, ValueParams};
 use bicraft_vertipaq::system::{
     AttributeHierarchy, AttributeHierarchyOptions, Collation, TextStorage, UserHierarchyLevel,
     build_attribute_hierarchy_with, build_user_hierarchy,
 };
 use bicraft_vertipaq::{
-    CellValue, ColumnEncoding, Dictionary, EncodingKind, LogicalType, StorageType, build_relationship_index,
-    decode_data_ids, encode_column, encode_row_number, ids_to_values, parse_dictionary, parse_idfmeta,
+    CellValue, CodedColumn, ColumnEncoding, Dictionary, EncodingKind, LogicalType, StorageType,
+    build_relationship_index, decode_data_ids, encode_coded, encode_row_number, ids_to_values,
+    parse_dictionary, parse_idfmeta,
 };
 use serde::Serialize;
 
@@ -39,14 +40,27 @@ use crate::{DataModelLimits, Error, decompress_data_model, metadata_error};
 
 pub use bicraft_vertipaq::CellValue as Cell;
 
-/// Most rows of one table written by a structural save.
-pub const MAX_ROWS: usize = 1 << 24;
+/// Most rows of one table written by a structural save: the format's limit
+/// ([`bicraft_vertipaq::MAX_TABLE_ROWS`]). The memory a table takes is bounded by the caller's
+/// memory limit and by the decode limits, not by this count.
+pub const MAX_ROWS: usize = bicraft_vertipaq::MAX_TABLE_ROWS as usize;
 
-/// Values of one column of a new (or replaced) table, one per row.
+/// Values of one column of a new (or replaced) table, one per row, held as distinct values and
+/// row codes ([`CodedColumn`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColumnValues {
     pub name: String,
-    pub values: Vec<CellValue>,
+    pub values: CodedColumn,
+}
+
+impl ColumnValues {
+    /// A column from one value per row.
+    pub fn new(name: impl Into<String>, values: Vec<CellValue>) -> Result<Self, Error> {
+        Ok(ColumnValues {
+            name: name.into(),
+            values: CodedColumn::from_values(values).map_err(|e| structural(e.to_string()))?,
+        })
+    }
 }
 
 /// Values of every column of a new or replaced table (the row-number column excluded).
@@ -61,7 +75,7 @@ pub struct TableValues {
 pub struct NewColumnValues {
     pub table: String,
     pub column: String,
-    pub values: Vec<CellValue>,
+    pub values: CodedColumn,
 }
 
 /// The data a structural write needs: see [`Changes::tables_needing_data`] and
@@ -132,6 +146,8 @@ pub struct DataModelEditor {
     info: bicraft_xpress9::DataModelInfo,
     abf: Vec<u8>,
     base: SemanticModel,
+    /// Rows per segment of the columns written ([`DataModelEditor::with_segment_rows`]).
+    segment_rows: u64,
 }
 
 fn eq(a: &str, b: &str) -> bool {
@@ -343,7 +359,22 @@ impl DataModelEditor {
             let sqlitedb = parsed.metadata_sqlitedb().ok_or(Error::NoMetadata)?;
             md::read_sqlitedb(sqlitedb)?
         };
-        Ok(Self { info, abf, base })
+        Ok(Self {
+            info,
+            abf,
+            base,
+            segment_rows: DEFAULT_SEGMENT_ROWS,
+        })
+    }
+
+    /// Rows per segment of the columns this editor writes: 2^20 by default, as Power BI Desktop
+    /// writes them. A smaller size lets tests cover segment boundaries without millions of rows;
+    /// 0 keeps the default.
+    pub fn with_segment_rows(mut self, rows: u64) -> Self {
+        if rows > 0 {
+            self.segment_rows = rows;
+        }
+        self
     }
 
     /// The stored model.
@@ -477,6 +508,7 @@ impl DataModelEditor {
                 collation: Collation::for_culture(culture),
                 keys: TextStorage::for_culture(culture, false),
                 cache: HashMap::new(),
+                segment_rows: self.segment_rows,
             };
             enc.check_data(&changes)?;
             let renames = md::Renames {
@@ -971,7 +1003,7 @@ struct End {
     /// Distinct (data id, value) of the column.
     entries: Vec<(u32, CellValue)>,
     /// Value of each row.
-    rows: Vec<CellValue>,
+    rows: CodedColumn,
 }
 
 struct Encoder<'e> {
@@ -984,6 +1016,8 @@ struct Encoder<'e> {
     keys: TextStorage,
     /// Encoded new columns by lower-cased (table, column), shared between stages.
     cache: HashMap<(String, String), Encoded>,
+    /// Rows per segment.
+    segment_rows: u64,
 }
 
 fn logical_type(t: DataType) -> Option<LogicalType> {
@@ -1112,15 +1146,30 @@ impl<'e> Encoder<'e> {
     }
 
     /// The values of a new or replaced table's column, or of a new column.
-    fn values_of(&self, table: &str, column: &str) -> Option<&'e [CellValue]> {
+    fn values_of(&self, table: &str, column: &str) -> Option<&'e CodedColumn> {
         let data: &'e StructuralData = self.data;
         if let Some(t) = table_values(data, table) {
-            return find(&t.columns, column, |c| &c.name).map(|c| c.values.as_slice());
+            return find(&t.columns, column, |c| &c.name).map(|c| &c.values);
         }
         data.columns
             .iter()
             .find(|c| eq(&c.table, table) && eq(&c.column, column))
-            .map(|c| c.values.as_slice())
+            .map(|c| &c.values)
+    }
+
+    /// `values` as the engine stores them: text canonicalized per [`Self::text_storage`] (one
+    /// spelling per equivalent value, the first one seen; imported values lose trailing blanks).
+    fn stored_text(
+        &self,
+        table: &str,
+        c: &Column,
+        values: &CodedColumn,
+    ) -> Result<Option<CodedColumn>, bicraft_vertipaq::Error> {
+        if logical_type(c.data_type) != Some(LogicalType::String) {
+            return Ok(None);
+        }
+        let storage = self.text_storage(table, c);
+        values.map_distinct(|d| storage.canonicalize(d)).map(Some)
     }
 
     /// A new column of a table of several partitions (incremental refresh policy ranges, hybrid
@@ -1132,7 +1181,7 @@ impl<'e> Encoder<'e> {
         &self,
         table: &str,
         c: &Column,
-        values: &[CellValue],
+        values: &CodedColumn,
         counts: &[u64],
         e: &Encoded,
     ) -> Result<(md::ColumnStorageData, Vec<md::PartitionSegments>), Error> {
@@ -1146,13 +1195,8 @@ impl<'e> Encoder<'e> {
                 values.len()
             )));
         }
-        let canonical;
-        let values = if logical == LogicalType::String {
-            canonical = self.text_storage(table, c).canonicalize(values);
-            canonical.as_slice()
-        } else {
-            values
-        };
+        let canonical = self.stored_text(table, c, values).map_err(|e| fail(&e))?;
+        let values = canonical.as_ref().unwrap_or(values);
         let d = &e.storage.dictionary;
         let encoding = if d.kind == 1 {
             EncodingRequest::Hash
@@ -1177,6 +1221,7 @@ impl<'e> Encoder<'e> {
             segment_base_id: if c.expression.is_some() { 0 } else { 1 },
             max_rows: MAX_ROWS as u64,
             build_hidx: false,
+            segment_rows: self.segment_rows,
             ..EncodeOptions::default()
         };
         let mut parts = Vec::with_capacity(counts.len());
@@ -1186,10 +1231,11 @@ impl<'e> Encoder<'e> {
             let n = usize::try_from(n).map_err(|_| fail(&"partition too large"))?;
             let end = at.checked_add(n).ok_or_else(|| fail(&"partition too large"))?;
             let slice = values
-                .get(at..end)
+                .range(at, end)
                 .ok_or_else(|| fail(&"partition rows out of range"))?;
             at = end;
-            let p = encode_column(slice, logical, &options).map_err(|e| fail(&e))?;
+            let p = encode_coded(&slice, logical, &options).map_err(|e| fail(&e))?;
+            drop(slice);
             // The seed holds every value: a partition with values sees the whole dictionary.
             if d.kind == 1 && p.stats.distinct_values > 0 && i64::from(p.stats.last_id) != d.last_id {
                 return Err(fail(&"internal check failed: a partition's dictionary differs"));
@@ -1218,7 +1264,7 @@ impl<'e> Encoder<'e> {
         &mut self,
         table: &str,
         c: &Column,
-        values: &[CellValue],
+        values: &CodedColumn,
         store: &Store<'_>,
     ) -> Result<Encoded, Error> {
         let key = (table.to_lowercase(), c.name.to_lowercase());
@@ -1236,18 +1282,14 @@ impl<'e> Encoder<'e> {
             },
             segment_base_id: if c.expression.is_some() { 0 } else { 1 },
             max_rows: MAX_ROWS as u64,
+            segment_rows: self.segment_rows,
             ..EncodeOptions::default()
         };
         // Text as the engine stores it: one dictionary entry per equivalent string (the first one
         // seen), so "a" after "A" reads back as "A"; imported values lose trailing blanks.
-        let canonical;
-        let values = if logical == LogicalType::String {
-            canonical = self.text_storage(table, c).canonicalize(values);
-            canonical.as_slice()
-        } else {
-            values
-        };
-        let enc = encode_column(values, logical, &options).map_err(|e| fail(&e))?;
+        let canonical = self.stored_text(table, c, values).map_err(|e| fail(&e))?;
+        let values = canonical.as_ref().unwrap_or(values);
+        let enc = encode_coded(values, logical, &options).map_err(|e| fail(&e))?;
         let s = &enc.stats;
         // Read the written column back: the data ids every row got.
         let meta = parse_idfmeta(&enc.idfmeta).map_err(|e| fail(&e))?;
@@ -1267,8 +1309,7 @@ impl<'e> Encoder<'e> {
         .with_logical_type(Some(logical));
         let entries = distinct_entries(&ids, dictionary.as_ref(), encoding).map_err(|e| fail(&e))?;
         // Round trip: the stored values must be the given ones.
-        let back = ids_to_values(&ids, dictionary.as_ref(), encoding).map_err(|e| fail(&e))?;
-        if back.len() != values.len() || back.iter().zip(values).any(|(a, b)| !same_cell(a, b)) {
+        if !decodes_to(&ids, dictionary.as_ref(), encoding, values).map_err(|e| fail(&e))? {
             return Err(fail(
                 &"internal check failed: the encoded column does not decode to its values",
             ));
@@ -1350,12 +1391,15 @@ impl<'e> Encoder<'e> {
         ids: &[u32],
         store: &Store<'_>,
     ) -> Result<Vec<(u32, CellValue)>, Error> {
-        let values: Vec<CellValue> = match self.values_of(table, by) {
-            Some(v) => v.to_vec(),
+        let stored;
+        let values = match self.values_of(table, by) {
+            Some(v) => v,
             None => {
                 let s = store.column(table, by).map_err(structural)?;
-                ids_to_values(&s.ids, s.dictionary.as_ref(), s.encoding)
-                    .map_err(|e| structural(format!("'{table}'[{by}]: {e}")))?
+                let v = ids_to_values(&s.ids, s.dictionary.as_ref(), s.encoding)
+                    .map_err(|e| structural(format!("'{table}'[{by}]: {e}")))?;
+                stored = CodedColumn::from_values(v).map_err(|e| structural(e.to_string()))?;
+                &stored
             }
         };
         if values.len() != ids.len() {
@@ -1367,9 +1411,9 @@ impl<'e> Encoder<'e> {
         }
         let mut seen = HashSet::new();
         let mut out = Vec::new();
-        for (id, v) in ids.iter().zip(values) {
+        for (id, v) in ids.iter().zip(values.iter()) {
             if seen.insert(*id) {
-                out.push((*id, v));
+                out.push((*id, v.clone()));
             }
         }
         Ok(out)
@@ -1384,14 +1428,20 @@ impl<'e> Encoder<'e> {
                 .and_then(|t| find(&t.columns, column, |x| &x.name))
                 .ok_or_else(|| structural(format!("column '{table}'[{column}] not found")))?;
             let e = self.encode(table, c, values, store)?;
+            let storage = self.text_storage(table, c);
+            let rows = values
+                .map_distinct(|d| storage.canonicalize(d))
+                .map_err(|e| structural(format!("'{table}'[{column}]: {e}")))?;
             return Ok(End {
                 entries: e.entries,
-                rows: self.text_storage(table, c).canonicalize(values),
+                rows,
             });
         }
         let s = store.column(table, column).map_err(structural)?;
         let fail = |e: bicraft_vertipaq::Error| structural(format!("'{table}'[{column}]: {e}"));
-        let rows = ids_to_values(&s.ids, s.dictionary.as_ref(), s.encoding).map_err(fail)?;
+        let rows =
+            CodedColumn::from_values(ids_to_values(&s.ids, s.dictionary.as_ref(), s.encoding).map_err(fail)?)
+                .map_err(fail)?;
         let entries = match (&s.dictionary, s.encoding.kind) {
             (Some(d), EncodingKind::Hash) => {
                 let n = u32::try_from(d.len()).map_err(|_| structural("dictionary too large"))?;
@@ -1405,6 +1455,15 @@ impl<'e> Encoder<'e> {
             _ => distinct_entries(&s.ids, s.dictionary.as_ref(), s.encoding).map_err(fail)?,
         };
         Ok(End { entries, rows })
+    }
+
+    /// Options of a table's row-number column.
+    fn row_number_options(&self) -> EncodeOptions {
+        EncodeOptions {
+            max_rows: MAX_ROWS as u64,
+            segment_rows: self.segment_rows,
+            ..EncodeOptions::default()
+        }
     }
 
     /// The encoded data of one stage.
@@ -1424,7 +1483,8 @@ impl<'e> Encoder<'e> {
             };
             let rows = v.columns.first().map_or(0, |c| c.values.len());
             let counts = self.partition_counts(t, rows)?;
-            let rn = encode_row_number(rows as u64, &EncodeOptions::default())
+            let rn_options = self.row_number_options();
+            let rn = encode_row_number(rows as u64, &rn_options)
                 .map_err(|e| structural(format!("table '{name}': {e}")))?;
             let mut segment_map = md::SegmentMap::partition(
                 to_i64(rows as u64),
@@ -1436,7 +1496,7 @@ impl<'e> Encoder<'e> {
             let mut parts: Vec<md::EncodedPartition> = Vec::with_capacity(counts.len());
             let (mut first, mut segments, mut rle) = (0u64, 0u64, 0u64);
             for &n in &counts {
-                let p = bicraft_vertipaq::encode::encode_row_number_from(first, n, &EncodeOptions::default())
+                let p = bicraft_vertipaq::encode::encode_row_number_from(first, n, &rn_options)
                     .map_err(|e| structural(format!("table '{name}': {e}")))?;
                 first = first.saturating_add(n);
                 segments = segments.saturating_add(p.stats.segment_count());
@@ -1468,7 +1528,7 @@ impl<'e> Encoder<'e> {
             let mut columns = Vec::new();
             for c in t.columns.iter().filter(|c| !is_row_number(c)) {
                 let values = find(&v.columns, &c.name, |x| &x.name)
-                    .map(|x| x.values.as_slice())
+                    .map(|x| &x.values)
                     .ok_or_else(|| {
                         structural(format!("column '{name}'[{}]: no data was supplied", c.name))
                     })?;
@@ -1637,7 +1697,7 @@ impl<'e> Encoder<'e> {
         let from = self.end(&r.from_table, &r.from_column, store)?;
         let to = self.end(&r.to_table, &r.to_column, store)?;
         let unique = |end: &End, t: &str, c: &str, side: &str| {
-            check_unique(&end.rows, &self.keys)
+            check_unique(&end.rows.to_vec(), &self.keys)
                 .map_err(|e| structural(format!("{object}: the {side} side '{t}'[{c}] {e}")))
         };
         unique(&to, &r.to_table, &r.to_column, "\"one\"")?;
@@ -1645,7 +1705,7 @@ impl<'e> Encoder<'e> {
             unique(&from, &r.from_table, &r.from_column, "from (one-to-one)")?;
         }
         let index = |a: &End, b: &End, keys: &TextStorage| -> Result<(md::SystemTableData, bool), Error> {
-            let index = build_relationship_index(&a.entries, &b.rows, keys)
+            let index = build_relationship_index(&a.entries, &b.rows.to_vec(), keys)
                 .map_err(|e| structural(format!("{object}: {e}")))?;
             let table = system_table(&index.table).map_err(|e| structural(format!("{object}: {e}")))?;
             // A blank from value has no match either: Desktop then shows the blank row too.
@@ -1676,6 +1736,42 @@ fn distinct_entries(
     let distinct: Vec<u32> = ids.iter().copied().filter(|id| seen.insert(*id)).collect();
     let values = ids_to_values(&distinct, dictionary, encoding)?;
     Ok(distinct.into_iter().zip(values).collect())
+}
+
+/// Whether the data ids `ids` (one per row) decode to `values`: one id per distinct value, and
+/// that id's value the same as stored ([`same_cell`]) as the distinct value.
+fn decodes_to(
+    ids: &[u32],
+    dictionary: Option<&Dictionary>,
+    encoding: ColumnEncoding,
+    values: &CodedColumn,
+) -> Result<bool, bicraft_vertipaq::Error> {
+    if ids.len() != values.len() {
+        return Ok(false);
+    }
+    const UNSEEN: u32 = u32::MAX;
+    let mut id_of: Vec<u32> = vec![UNSEEN; values.distinct().len()];
+    for (&id, &code) in ids.iter().zip(values.codes()) {
+        let Some(slot) = id_of.get_mut(code as usize) else {
+            return Ok(false);
+        };
+        if *slot == UNSEEN {
+            *slot = id;
+        } else if *slot != id {
+            return Ok(false);
+        }
+    }
+    let (codes, seen): (Vec<usize>, Vec<u32>) = id_of
+        .iter()
+        .enumerate()
+        .filter(|(_, id)| **id != UNSEEN)
+        .map(|(c, id)| (c, *id))
+        .unzip();
+    let back = ids_to_values(&seen, dictionary, encoding)?;
+    Ok(codes
+        .iter()
+        .zip(&back)
+        .all(|(&c, b)| values.distinct().get(c).is_some_and(|v| same_cell(b, v))))
 }
 
 /// Equal as stored: numbers by value (an integer stored in a double column reads back as a
@@ -1904,6 +2000,7 @@ fn date_text(x: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bicraft_vertipaq::encode_column;
 
     #[test]
     fn hierarchy_value_text() {

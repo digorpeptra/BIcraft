@@ -1,9 +1,15 @@
 [package]
 name = "bicraft-report"
-description = "L1: the in-memory report (pages, visuals, resources) shared by PBIR and legacy layouts"
+description = "In-memory Power BI report (pages, visuals, resources) shared by PBIR and the legacy layout; part of BIcraft"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
+keywords = ["power-bi", "report", "pbir"]
+categories = ["data-structures"]
 
 [dependencies]
 serde.workspace = true

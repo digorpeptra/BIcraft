@@ -1,9 +1,15 @@
 [package]
 name = "bicraft-abf"
-description = "L0: Analysis Services backup (ABF) container reader and writer"
+description = "Reader and writer of Analysis Services backup (ABF) containers, the data model inside PBIX files; part of BIcraft"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
+keywords = ["power-bi", "pbix", "abf", "analysis-services"]
+categories = ["parser-implementations"]
 
 [dependencies]
 thiserror.workspace = true

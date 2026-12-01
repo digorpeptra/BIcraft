@@ -354,3 +354,107 @@ pub fn read_script(text: &str) -> Result<Script, Error> {
     let model = crate::read_documents(&[(FILE.to_string(), rewritten)])?;
     Ok(Script { entries, model })
 }
+
+/// The object a script entry declares, as [`script`] writes it (`None` for one it does not).
+fn entry_objects(e: &ScriptEntry) -> Result<Vec<Scripted>, String> {
+    let name = || {
+        e.name
+            .clone()
+            .ok_or_else(|| format!("line {}: `{}` has no name", e.line, e.kind))
+    };
+    if e.is_ref {
+        if e.kind != "table" {
+            return Err(format!(
+                "line {}: only `ref table` can be laid out (`ref {}` is not)",
+                e.line, e.kind
+            ));
+        }
+        let table = name()?;
+        let mut out = Vec::new();
+        for m in &e.members {
+            let Some(n) = m.name.clone() else { continue };
+            let t = table.clone();
+            out.push(match m.kind.as_str() {
+                "column" => Scripted::Column { table: t, name: n },
+                "measure" => Scripted::Measure { table: t, name: n },
+                "hierarchy" => Scripted::Hierarchy { table: t, name: n },
+                "partition" => Scripted::Partition { table: t, name: n },
+                other => {
+                    return Err(format!(
+                        "line {}: a `{other}` under `ref table` cannot be laid out",
+                        m.line
+                    ));
+                }
+            });
+        }
+        return Ok(out);
+    }
+    Ok(vec![match e.kind.as_str() {
+        "table" => Scripted::Table(name()?),
+        "relationship" => Scripted::Relationship(name()?),
+        "expression" => Scripted::Expression(name()?),
+        "role" => Scripted::Role(name()?),
+        "function" => Scripted::Function(name()?),
+        "perspective" => Scripted::Perspective(name()?),
+        "cultureinfo" => Scripted::Culture(name()?),
+        "database" | "model" => Scripted::Model,
+        other => {
+            return Err(format!("line {}: a `{other}` entry cannot be laid out", e.line));
+        }
+    }])
+}
+
+/// One entry of [`outline`]: (kind, name, ref, its members' kinds and names).
+type Outlined = (String, Option<String>, bool, Vec<(String, Option<String>)>);
+
+/// What a script declares, for comparing two readings of it, sorted.
+fn outline(s: &Script) -> Vec<Outlined> {
+    let mut v: Vec<_> = s
+        .entries
+        .iter()
+        .map(|e| {
+            let mut members: Vec<_> = e
+                .members
+                .iter()
+                .map(|m| (m.kind.clone(), m.name.clone()))
+                .collect();
+            members.sort();
+            (e.kind.clone(), e.name.clone(), e.is_ref, members)
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+/// Lays a TMDL script out anew, as [`script`] writes one (the TMDL view's Format): each object
+/// the script declares is written back from what it reads to, tabs for indentation, one blank
+/// line between objects, properties in the writer's order. A script whose model is the whole
+/// model (a `database` or `model` entry) is written as Script model writes one. The result is
+/// read again and must declare the same objects with the same definitions, so formatting never
+/// changes what Apply does; else, and for a script that does not parse, an error and nothing to
+/// write.
+pub fn format_script(text: &str) -> Result<String, String> {
+    let read = read_script(text).map_err(|e| e.to_string())?;
+    // a script holding the database or the model is the whole model (Script model's), written
+    // once with every object it holds (model annotations and the `ref table` query order too)
+    let whole = read
+        .entries
+        .iter()
+        .any(|e| !e.is_ref && matches!(e.kind.as_str(), "database" | "model"));
+    let mut objects = Vec::new();
+    if whole {
+        objects.push(Scripted::Model);
+    } else {
+        for e in &read.entries {
+            objects.extend(entry_objects(e)?);
+        }
+    }
+    let out = script(&read.model, &objects)?;
+    let again = read_script(&out).map_err(|e| format!("the laid-out script does not read back: {e}"))?;
+    if again.model != read.model || outline(&again) != outline(&read) {
+        return Err(
+            "this script cannot be laid out without changing what it declares; nothing was changed".into(),
+        );
+    }
+    Ok(out)
+}

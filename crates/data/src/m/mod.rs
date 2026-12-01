@@ -22,6 +22,8 @@ mod decimal;
 pub mod entered;
 mod eval;
 mod fastcsv;
+pub use fastcsv::Sink;
+mod firewall;
 pub mod folding;
 mod format;
 mod json;
@@ -78,6 +80,59 @@ pub fn load_m_with(expression: &str, opts: &SourceOptions) -> Result<TableData, 
     let expr = expression.to_string();
     let opts = opts.clone();
     on_eval_thread(move || evaluate(&expr, &opts))
+}
+
+/// What [`load_m_chunked`] did with a query's rows.
+#[derive(Debug)]
+pub enum Chunked {
+    /// The rows went to the sink in chunks (the CSV fast path, region by region): the table's
+    /// columns without rows, and how many rows the chunks held.
+    Streamed { columns: TableData, rows: usize },
+    /// The query was evaluated whole: its table. Any chunk the sink received before is void.
+    Whole(TableData),
+}
+
+/// [`load_m_with`] that hands the rows to `sink` in chunks of consecutive rows (one table of
+/// the same columns each) when the query takes the CSV fast path
+/// (`docs/formats/data-sources.md`, *Fast CSV loading*), so a large file is never held whole;
+/// other queries are evaluated whole. The result, errors included, is [`load_m_with`]'s: an
+/// error found after some chunks (a value error, a limit) fails the whole load, and the caller
+/// drops what its sink kept. An error the sink returns stops the load.
+pub fn load_m_chunked(
+    expression: &str,
+    opts: &SourceOptions,
+    sink: fastcsv::Sink<'_>,
+) -> Result<Chunked, Error> {
+    opts.limits.check_bytes(expression.len(), "M expression")?;
+    for (name, e) in &opts.shared {
+        opts.limits
+            .check_bytes(e.len(), &format!("M expression `{name}`"))?;
+    }
+    let opts = opts.clone();
+    std::thread::scope(|scope| {
+        let handle = std::thread::Builder::new()
+            .name("bicraft-m".into())
+            .stack_size(EVAL_STACK)
+            .spawn_scoped(scope, move || {
+                let (main, shared) = parsed(expression, &opts)?;
+                let mut interp = eval::Interp::new(&opts, shared.clone());
+                if let Some(r) = fastcsv::try_load_into(&main, &mut interp, &opts, Some(sink)) {
+                    let (columns, rows) = r?;
+                    return Ok(Chunked::Streamed { columns, rows });
+                }
+                drop(interp);
+                let t = evaluate_parsed(&main, shared, &opts)?;
+                to_table_data(&t, !opts.strict_errors).map(Chunked::Whole)
+            });
+        match handle {
+            Ok(h) => h
+                .join()
+                .unwrap_or_else(|_| Err(Error::LimitExceeded("M evaluation aborted".into()))),
+            Err(e) => Err(Error::LimitExceeded(format!(
+                "could not start the M evaluation thread: {e}"
+            ))),
+        }
+    })
 }
 
 /// [`load_m_with`], also counting each column's error values (loaded as blanks, whatever
@@ -351,11 +406,23 @@ mod tests_desktop;
 #[cfg(test)]
 mod tests_fastcsv;
 #[cfg(test)]
+mod tests_firewall;
+#[cfg(test)]
 mod tests_format;
 #[cfg(test)]
 mod tests_library;
 #[cfg(test)]
+mod tests_library_lot3;
+#[cfg(test)]
+mod tests_library_lot4;
+#[cfg(test)]
+mod tests_library_more;
+#[cfg(test)]
+mod tests_library_types;
+#[cfg(test)]
 mod tests_navigate;
+#[cfg(test)]
+mod tests_prefix;
 #[cfg(test)]
 mod tests_safety;
 #[cfg(test)]
@@ -366,3 +433,5 @@ mod tests_sources;
 mod tests_steps;
 #[cfg(test)]
 mod tests_transform_more;
+#[cfg(test)]
+mod tests_web_page;

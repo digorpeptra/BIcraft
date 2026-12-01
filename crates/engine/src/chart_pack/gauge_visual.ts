@@ -92,6 +92,9 @@ export class Visual extends PackVisual implements IVisual {
                 compareTo: choice(dv, "gauge", "compareTo", COMPARE),
                 lowerIsBetter: objectValue(dv, "gauge", "lowerIsBetter", false),
                 showTrend: objectValue(dv, "gauge", "showTrend", true),
+                thresholdTicks: objectValue(dv, "gauge", "ticks", false),
+                needle: objectValue(dv, "gauge", "needle", false),
+                trendAxis: objectValue(dv, "gauge", "trendAxis", false),
                 min: objectValue(dv, "range", "min", NaN),
                 max: objectValue(dv, "range", "max", NaN),
                 target: objectValue(dv, "range", "target", NaN),
@@ -155,6 +158,9 @@ export class Visual extends PackVisual implements IVisual {
                 dropdown("gauge", "compareTo", fr ? "Comparer à" : "Compare with", choice(dv, "gauge", "compareTo", COMPARE), items(COMPARE)),
                 toggle("gauge", "lowerIsBetter", fr ? "Plus bas est mieux" : "Lower is better", objectValue(dv, "gauge", "lowerIsBetter", false)),
                 toggle("gauge", "showTrend", fr ? "Afficher la tendance" : "Show the trend", objectValue(dv, "gauge", "showTrend", true)),
+                toggle("gauge", "ticks", fr ? "Graduations des seuils" : "Threshold ticks", objectValue(dv, "gauge", "ticks", false)),
+                toggle("gauge", "needle", fr ? "Aiguille" : "Needle", objectValue(dv, "gauge", "needle", false)),
+                toggle("gauge", "trendAxis", fr ? "Axe de la tendance" : "Trend axis", objectValue(dv, "gauge", "trendAxis", false)),
             ]),
         ]);
         const range = card("range", fr ? "Échelle" : "Range", [

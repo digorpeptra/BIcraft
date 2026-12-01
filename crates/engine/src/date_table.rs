@@ -8,6 +8,10 @@
 //! says so in `data_checked`; without data the table is marked unchecked, with a note.
 //!
 //! Leaving the `Time` category clears the key column (Desktop's "Mark as date table" off).
+//!
+//! The key column of another table (the Properties pane's Key column) needs unique, non-blank
+//! values only. The row label (`row_label`) is the column TMSL and TMDL mark `isDefaultLabel`,
+//! one per table.
 
 use bicraft_model::{DataType, SemanticModel, Table};
 use bicraft_vertipaq::CellValue;
@@ -33,6 +37,8 @@ pub(crate) struct Plan {
     pub notes: Vec<String>,
     /// The column checked against data (`None`: not checked).
     pub data_checked: Option<String>,
+    /// The row label (`isDefaultLabel`), by its model spelling (`Some(None)`: clear it).
+    pub row_label: Option<Option<String>>,
 }
 
 fn is_key(c: &bicraft_model::Column) -> bool {
@@ -49,8 +55,9 @@ pub(crate) fn data_category(t: &Table) -> Option<&str> {
 pub(crate) fn plan(s: &Session, p: &Value, table: &str) -> Result<Plan, String> {
     let category = crate::params::change_str(p, "data_category")?;
     let key = crate::params::change_str(p, "key_column")?;
+    let label = crate::params::change_str(p, "row_label")?;
     let mut plan = Plan::default();
-    if category.is_none() && key.is_none() {
+    if category.is_none() && key.is_none() && label.is_none() {
         return Ok(plan);
     }
     let m = model(s)?;
@@ -58,6 +65,20 @@ pub(crate) fn plan(s: &Session, p: &Value, table: &str) -> Result<Plan, String> 
         .tables
         .get(table_index(m, table)?)
         .ok_or("internal: table index out of range")?;
+    plan.row_label = match &label {
+        Some(Some(l)) => Some(Some(
+            t.columns
+                .iter()
+                .find(|c| !c.is_row_number() && c.name.eq_ignore_ascii_case(l))
+                .map(|c| c.name.clone())
+                .ok_or_else(|| format!("table `{}` has no column `{l}` for the row label", t.name))?,
+        )),
+        Some(None) => Some(None),
+        None => None,
+    };
+    if category.is_none() && key.is_none() {
+        return Ok(plan);
+    }
     if let Some(Some(c)) = &category
         && c.chars().any(char::is_control)
     {
@@ -130,6 +151,32 @@ pub(crate) fn plan(s: &Session, p: &Value, table: &str) -> Result<Plan, String> 
         plan.key_column = Some(Some(k.clone()));
     } else {
         let was_time = data_category(t).is_some_and(|c| c.eq_ignore_ascii_case(TIME));
+        // The key column of any other table (the Properties pane's Key column): unique and not
+        // blank, as `column.set {is_key}` checks.
+        if let Some(Some(k)) = &key_name {
+            let column = dax_column(&t.name, k);
+            match crate::preview::column_values(s, &t.name, k, MAX_CHECK_ROWS) {
+                Ok(Some(values)) => {
+                    let conflicts = crate::model_props::key_conflicts(&values);
+                    if !conflicts.is_empty() {
+                        return Err(format!(
+                            "{column} cannot be the key column of `{}`: its values must be unique and \
+                             not blank: {}. Nothing was changed",
+                            t.name,
+                            conflicts.join("; ")
+                        ));
+                    }
+                    plan.data_checked = Some(column);
+                }
+                Ok(None) => plan.notes.push(format!(
+                    "the values of {column} were not checked (no data in the session): a key column \
+                     needs unique, non-blank values"
+                )),
+                Err(e) => plan.notes.push(format!(
+                    "the values of {column} could not be read to check them: {e}"
+                )),
+            }
+        }
         plan.key_column = match key_name {
             Some(k) => Some(k),
             // Leaving the date-table category clears the date key, as Desktop's "Mark as date
@@ -142,10 +189,27 @@ pub(crate) fn plan(s: &Session, p: &Value, table: &str) -> Result<Plan, String> 
     Ok(plan)
 }
 
+/// The table's row label: its column marked `isDefaultLabel`.
+pub(crate) fn row_label(t: &Table) -> Option<&str> {
+    t.columns
+        .iter()
+        .find(|c| !c.is_row_number() && c.extra.get("isDefaultLabel").and_then(Value::as_bool) == Some(true))
+        .map(|c| c.name.as_str())
+}
+
 /// Applies a [`plan`] to the table (inside the edit).
 pub(crate) fn apply(m: &mut SemanticModel, table: &str, plan: &Plan) -> Result<(), String> {
     let i = table_index(m, table)?;
     let t = m.tables.get_mut(i).ok_or("internal: table index out of range")?;
+    if let Some(l) = &plan.row_label {
+        for c in &mut t.columns {
+            if !c.is_row_number() && l.as_deref().is_some_and(|l| c.name == l) {
+                c.extra.insert("isDefaultLabel".into(), Value::Bool(true));
+            } else {
+                c.extra.shift_remove("isDefaultLabel");
+            }
+        }
+    }
     if let Some(c) = &plan.data_category {
         match c {
             Some(c) => {

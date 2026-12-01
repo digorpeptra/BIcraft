@@ -96,7 +96,7 @@ impl Probing {
         let given_root = crate::datasrc::data_root_param(p)?;
         let root = crate::datasrc::effective_root(&given_root, s.data_root.as_deref());
         let allow_list = crate::refresh::string_list(p, "allow_connectors")?.unwrap_or_default();
-        let (connectors, _dbx) = crate::refresh::connectors(s, &allow_list, false)?;
+        let (connectors, _logs) = crate::refresh::connectors(s, &allow_list, false)?;
         Ok(Self {
             kind,
             name,

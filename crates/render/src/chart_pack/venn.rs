@@ -1,5 +1,5 @@
-//! BIcraft Venn (docs/formats/chart-pack.md "Venn diagram"): two or three sets read from an
-//! item and set membership table, drawn as fixed overlapping circles (the layout does not depend
+//! BIcraft Venn (docs/formats/chart-pack.md "Venn diagram"): two to four sets read from an
+//! item and set membership table, drawn as fixed overlapping circles, or four ellipses (the layout does not depend
 //! on the counts, so it never moves; two sets can be drawn area-proportional) with the count of
 //! items in each region. The Rust twin of
 //! `crates/engine/src/chart_pack/venn.ts`.
@@ -9,14 +9,23 @@ use std::collections::{HashMap, HashSet};
 use serde_json::{Value, json};
 
 use super::{
-    Out, PAD, cell_label, cell_text, is_fr, legend, look_of, opt_bool, opt_color, opt_num, options_of,
+    Out, PAD, cell_label, cell_text, is_fr, legend, look_of, opt_bool, opt_color, opt_num, options_of, poly,
     rows_of, text,
 };
-use crate::spec::fmt_fixed;
+use crate::spec::{Prim, fmt_fixed, r2};
+
+/// A polyline (a four-set ellipse's edge).
+fn path_p(points: &[(f64, f64)], stroke: &str, width: f64) -> Prim {
+    Prim::Path {
+        points: points.iter().map(|(x, y)| (r2(*x), r2(*y))).collect(),
+        stroke: stroke.to_string(),
+        width: r2(width),
+    }
+}
 
 /// Most membership rows read.
 pub const MAX_ROWS: usize = 5000;
-/// Most distinct sets counted (three are drawn).
+/// Most distinct sets counted (four are drawn).
 pub const MAX_SETS: usize = 50;
 
 struct VennSet {
@@ -57,6 +66,55 @@ pub fn apart(a: f64, b: f64, ab: f64) -> f64 {
     (lo + hi) / 2.0
 }
 
+/// The four-set layout (BIcraft's own, docs/formats/chart-pack.md "Venn diagram"): four equal
+/// ellipses of semi-axes [`ELLIPSE_A`] and [`ELLIPSE_B`] at 45°, the first and last centred at
+/// (∓[`ELLIPSE_U`], [`ELLIPSE_V`]) leaning in, the middle two crossed at the origin, y down.
+pub const ELLIPSE_A: f64 = 1.43;
+pub const ELLIPSE_B: f64 = 0.68;
+pub const ELLIPSE_U: f64 = 0.33;
+pub const ELLIPSE_V: f64 = 0.38;
+
+/// Each four-set ellipse's centre and lean (+1: its long axis down to the right).
+pub const ELLIPSES: [(f64, f64, f64); 4] = [
+    (-ELLIPSE_U, ELLIPSE_V, 1.0),
+    (0.0, 0.0, 1.0),
+    (0.0, 0.0, -1.0),
+    (ELLIPSE_U, ELLIPSE_V, -1.0),
+];
+
+/// The count's point of each of the fifteen regions of four sets (index: the mask of its sets,
+/// bit j for drawn set j), in the ellipses' units: a point deep inside the region (found once on
+/// a fine grid as the point farthest from every edge).
+pub const REGION_POINTS: [(f64, f64); 16] = [
+    (0.0, 0.0),
+    (-1.12, -0.01),
+    (-0.44, -0.8),
+    (-0.8, -0.42),
+    (0.44, -0.8),
+    (-0.8, 0.41),
+    (0.0, -0.56),
+    (-0.42, -0.18),
+    (1.12, -0.01),
+    (0.0, 1.13),
+    (0.8, 0.41),
+    (0.45, 0.79),
+    (0.8, -0.42),
+    (-0.45, 0.79),
+    (0.42, -0.18),
+    (0.0, 0.35),
+];
+
+/// Whether point (`x`, `y`), in the ellipses' units, is inside four-set ellipse `j`.
+pub fn in_ellipse(j: usize, x: f64, y: f64) -> bool {
+    let Some(&(ex, ey, s)) = ELLIPSES.get(j) else {
+        return false;
+    };
+    let (dx, dy) = (x - ex, y - ey);
+    let r = std::f64::consts::FRAC_1_SQRT_2;
+    let (u, v) = ((dx + s * dy) * r, (dy - s * dx) * r);
+    (u * u) / (ELLIPSE_A * ELLIPSE_A) + (v * v) / (ELLIPSE_B * ELLIPSE_B) <= 1.0
+}
+
 /// Lays out `{rows: [[item, set]], options, lang}` in a `w`×`h` visual.
 pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let o = options_of(input);
@@ -65,6 +123,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         opt_color(o, "color1", &lk.color(0)),
         opt_color(o, "color2", &lk.color(1)),
         opt_color(o, "color3", &lk.color(2)),
+        opt_color(o, "color4", &lk.color(3)),
     ];
     let show_counts = opt_bool(o, "showCounts", true);
     let proportional = opt_bool(o, "proportional", false);
@@ -101,13 +160,13 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     if sets.is_empty() {
         return out;
     }
-    // the three largest sets (ties: the first seen), in the order they were seen
+    // the four largest sets (ties: the first seen), in the order they were seen
     let mut ranked: Vec<usize> = (0..sets.len()).collect();
     ranked.sort_by(|a, b| {
         let n = |i: &usize| sets.get(*i).map_or(0, |s| s.items.len());
         n(b).cmp(&n(a)).then(a.cmp(b))
     });
-    let mut drawn: Vec<usize> = ranked.into_iter().take(3).collect();
+    let mut drawn: Vec<usize> = ranked.into_iter().take(4).collect();
     drawn.sort_unstable();
     let more = sets.len() - drawn.len();
     let k = drawn.len();
@@ -119,7 +178,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             }
         }
     }
-    let mut counts = [0usize; 8];
+    let mut counts = [0usize; 16];
     for m in masks.values() {
         if let Some(c) = counts.get_mut(*m) {
             *c += 1;
@@ -154,8 +213,31 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let mut rs: Vec<f64> = Vec::new();
     let mut cs: Vec<(f64, f64)> = Vec::new();
     // region label points by mask (bit j: drawn set j)
-    let mut at: [Option<(f64, f64)>; 8] = [None; 8];
+    let mut at: [Option<(f64, f64)>; 16] = [None; 16];
+    // four sets: the ellipses scaled to fit the area, centred
+    let mut ellipses: Vec<Vec<(f64, f64)>> = Vec::new();
     match k {
+        4 => {
+            let e = ((ELLIPSE_A * ELLIPSE_A + ELLIPSE_B * ELLIPSE_B) / 2.0).sqrt();
+            let f = (aw / (2.0 * (ELLIPSE_U + e))).min(ah / (ELLIPSE_V + 2.0 * e));
+            let to = |x: f64, y: f64| (cx + x * f, cy + (y - ELLIPSE_V / 2.0) * f);
+            let r = std::f64::consts::FRAC_1_SQRT_2;
+            for &(ex, ey, s) in &ELLIPSES {
+                let pts: Vec<(f64, f64)> = (0..72)
+                    .map(|i| {
+                        let t = std::f64::consts::PI * f64::from(i) / 36.0;
+                        let (u, v) = (ELLIPSE_A * t.cos(), ELLIPSE_B * t.sin());
+                        to(ex + (u - s * v) * r, ey + (s * u + v) * r)
+                    })
+                    .collect();
+                ellipses.push(pts);
+            }
+            for (m, p) in REGION_POINTS.iter().enumerate().skip(1) {
+                if let Some(slot) = at.get_mut(m) {
+                    *slot = Some(to(p.0, p.1));
+                }
+            }
+        }
         1 => {
             rs.push(aw.min(ah) / 2.0);
             cs.push((cx, cy));
@@ -228,6 +310,21 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         let Some(s) = sets.get(d) else { continue };
         out.hit(s.first as i64, json!({"set": j, "n": s.items.len()}));
         out.prims.push(lk.blob(c.0, c.1, r, color, 0.35));
+    }
+    for (j, pts) in ellipses.iter().enumerate() {
+        let (Some(&d), Some(color)) = (drawn.get(j), colors.get(j)) else {
+            continue;
+        };
+        let Some(s) = sets.get(d) else { continue };
+        out.hit(s.first as i64, json!({"set": j, "n": s.items.len()}));
+        let m = lk.minimal();
+        out.prims.push(poly(pts, color, if m { 0.35 } else { 0.28 }));
+        if !m {
+            let mut edge = pts.clone();
+            edge.extend(pts.first().copied());
+            out.prims
+                .push(path_p(&edge, color, if lk.bold() { 2.0 } else { 1.5 }));
+        }
     }
     if show_counts {
         for (m, p) in at.iter().enumerate().skip(1) {

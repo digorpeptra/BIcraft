@@ -35,8 +35,13 @@ whose column carries `ParameterMetadata` without a kind, which is how Desktop wr
 (below, "Desktop answers"). In the app the track is a slider in the accessibility tree, named
 after the column with the value shown; a drag, a click on the track, or the arrow keys (Home,
 End) pick one of the column's values (at most 1,000), sent as `view.interact` `slicer_set` with
-that one value, so the measure follows (`crates/ui/src/value_slider.rs`). The value box is
-not an input yet, and the drawing's sizes are the range slicer's, not measured on Desktop's.
+that one value, so the measure follows (`crates/ui/src/value_slider.rs`). The value box is an
+input (since 2026-11-30), named "<column>, value" in the accessibility tree: a click or the focus
+on it opens it for typing, Enter takes a number from the parameter's minimum to its maximum on
+one of its steps (the renderer gives the ends and the smallest gap between the values read; a
+decimal comma reads as a point) and sends it through the same `slicer_set`, Escape or leaving
+the box puts the shown value back; a value refused stays in the box with the reason in the
+status line. The drawing's sizes are the range slicer's, not measured on Desktop's.
 
 ## Field parameter
 

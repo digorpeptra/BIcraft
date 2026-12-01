@@ -1,0 +1,87 @@
+//! File › Options and settings › Privacy (`privacy_options.rs`) through the accessibility tree
+//! (egui_kittest, no GPU), over an engine session: the choice runs `source.firewall` and the
+//! page reads the file's value back from the snapshot, in English and French.
+
+use std::path::Path;
+
+use bicraft_engine::Session;
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
+use serde_json::{Value, json};
+
+use super::backstage_tests::{engine_shell, steps};
+use super::harness;
+use crate::App;
+use crate::shell::Caps;
+
+fn session() -> Session {
+    let mut s = Session::new();
+    s.execute("model.new", &json!({"name": "Shop"})).unwrap();
+    s.dirty = false;
+    s
+}
+
+fn app(lang: &str) -> Harness<'static, App> {
+    let mut app = App::new(lang, engine_shell(Caps::DESKTOP, session)).with_sync_render();
+    app.open_path(Path::new("m.pbip"));
+    let mut h = harness(app, (1400.0, 900.0));
+    steps(&mut h, 6);
+    h
+}
+
+fn ignored(h: &Harness<'_, App>) -> Value {
+    h.state()
+        .loaded
+        .as_ref()
+        .and_then(|l| l.snap.pointer("/model/ignore_privacy_levels"))
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+fn sent(h: &Harness<'_, App>) -> Vec<Value> {
+    h.state()
+        .sent
+        .iter()
+        .filter(|c| c.id == "source.firewall")
+        .map(|c| c.params.clone())
+        .collect()
+}
+
+#[test]
+fn the_privacy_choice_runs_its_command_and_reads_back() {
+    for (lang, file, options, ignore, combine) in [
+        (
+            "en-US",
+            "File",
+            "Options and settings",
+            "Ignore the privacy levels: data of any source may be sent to another source",
+            "Combine data according to each source's privacy level",
+        ),
+        (
+            "fr-FR",
+            "Fichier",
+            "Options et paramètres",
+            "Ignorer les niveaux de confidentialité : les données d'une source peuvent être envoyées à une autre source",
+            "Combiner les données selon le niveau de confidentialité de chaque source",
+        ),
+    ] {
+        let mut h = app(lang);
+        h.get_by_label(file).click();
+        steps(&mut h, 3);
+        h.get_by_label(options).click();
+        steps(&mut h, 3);
+        assert_eq!(ignored(&h), json!(false), "{lang}");
+        h.get_by_label(ignore).click();
+        steps(&mut h, 6);
+        assert_eq!(sent(&h), vec![json!({"ignore_privacy_levels": true})], "{lang}");
+        assert_eq!(
+            ignored(&h),
+            json!(true),
+            "{lang}: the snapshot reads the file's value"
+        );
+        h.get_by_label(combine).click();
+        steps(&mut h, 6);
+        assert_eq!(ignored(&h), json!(false), "{lang}");
+        assert_eq!(sent(&h).len(), 2, "{lang}");
+    }
+}

@@ -348,6 +348,21 @@ pub(crate) fn cases() -> Vec<(&'static str, &'static str, Value, f64, f64)> {
             300.0,
             300.0,
         ),
+        // four sets as ellipses (G109, 1.3.6.0)
+        (
+            "venn_four",
+            "venn",
+            json!({"rows": venn5, "options": {"stylePreset": "minimal"}}),
+            420.0,
+            300.0,
+        ),
+        (
+            "venn_four_bold_fr",
+            "venn",
+            json!({"rows": venn5, "lang": "fr", "options": {"stylePreset": "bold", "color4": "#2E7D32"}}),
+            360.0,
+            360.0,
+        ),
         ("mekko_basic", "mekko", json!({"rows": mekko}), 480.0, 300.0),
         // series colours (G109, 2026-11-24): the first and third set, the second the theme's
         // second colour, an invalid one ignored
@@ -429,6 +444,28 @@ pub(crate) fn cases() -> Vec<(&'static str, &'static str, Value, f64, f64)> {
             json!({"rows": winter, "options": {"monthsOnly": true, "sundayFirst": true}}),
             420.0,
             260.0,
+        ),
+        // week ranges and fiscal years (G109, 1.3.5.0)
+        (
+            "calendar_weeks",
+            "calendar",
+            json!({"rows": spring, "options": {"weeksOnly": true, "stylePreset": "minimal"}}),
+            420.0,
+            140.0,
+        ),
+        (
+            "calendar_fiscal",
+            "calendar",
+            json!({"rows": winter, "options": {"fiscalStart": 7}}),
+            900.0,
+            200.0,
+        ),
+        (
+            "calendar_fiscal_weeks_fr",
+            "calendar",
+            json!({"rows": winter, "lang": "fr", "options": {"fiscalStart": 10, "weeksOnly": true, "sundayFirst": true, "stylePreset": "minimal"}}),
+            700.0,
+            200.0,
         ),
         // BIcraft's look (docs/formats/visual-look.md): presets, switches and the theme
         (

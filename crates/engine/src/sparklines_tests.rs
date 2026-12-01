@@ -277,6 +277,9 @@ fn a_table_sparkline_has_each_rows_points_in_x_order() {
     assert_eq!(d["columns"][2]["sparkline"]["chart_type"], "column");
     assert_eq!(d["columns"][2]["sparkline"]["color"], "#118DFF");
     assert_eq!(d["columns"][2]["sparkline"]["markers"], 18.0);
+    // the names a point's tooltip shows
+    assert_eq!(d["columns"][2]["x_name"], "Month");
+    assert_eq!(d["columns"][2]["y_name"], "Sum of Amount");
     assert_eq!(
         row(&d, "Bike")[2],
         json!({"sparkline": [[1, 100], [2, 50], [3, 25]]}),
@@ -324,6 +327,53 @@ fn a_matrix_sparkline_follows_its_rows_and_columns() {
         json!({"page": "Main", "visual": m, "y": "[Total]", "summarization": "Average", "x": "Sales[Region]"}),
     );
     assert!(e.contains("not summarized"), "{e}");
+}
+
+/// A text X axis whose column has a model sort-by column (a month name sorted by the month
+/// number) puts its points in that column's order, not alphabetically, in the rows and the
+/// total; a column without one still sorts by its values.
+#[test]
+fn the_x_axis_follows_its_sort_by_column() {
+    let mut s = shop();
+    run(
+        &mut s,
+        "column.add",
+        json!({"table": "Sales", "name": "MonthName", "data_type": "string",
+               "expression": "SWITCH(Sales[Month], 1, \"Jan\", 2, \"Feb\", 3, \"Mar\")",
+               "sort_by_column": "Month"}),
+    );
+    let t = table(&mut s);
+    run(
+        &mut s,
+        "visual.add_sparkline",
+        json!({"page": "Main", "visual": t, "y": "Sales[Amount]", "x": "Sales[MonthName]"}),
+    );
+    let d = data(&s, &t);
+    assert_eq!(
+        row(&d, "Bike")[2],
+        json!({"sparkline": [["Jan", 100], ["Feb", 50], ["Mar", 25]]}),
+        "{d}"
+    );
+    let total = d["totals"][2]["sparkline"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let xs: Vec<&Value> = total.iter().map(|p| &p[0]).collect();
+    assert_eq!(xs, [&json!("Jan"), &json!("Feb"), &json!("Mar")], "{d}");
+    // the sort-by column is not shown: two columns of values and the sparkline
+    assert_eq!(d["columns"].as_array().map(Vec::len), Some(3), "{d}");
+    // without the sort-by column, the names sort as text
+    run(
+        &mut s,
+        "column.set",
+        json!({"table": "Sales", "name": "MonthName", "sort_by_column": null}),
+    );
+    let d = data(&s, &t);
+    assert_eq!(
+        row(&d, "Bike")[2],
+        json!({"sparkline": [["Feb", 50], ["Jan", 100], ["Mar", 25]]}),
+        "{d}"
+    );
 }
 
 /// Desktop 2.159.1231.0 draws a sparkline in a table's and a matrix's Total row

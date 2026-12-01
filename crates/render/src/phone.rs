@@ -5,9 +5,10 @@
 //! those pixels. The engine (`visual.mobile {snap: true}`) and the app's phone canvas
 //! (`crates/ui/src/mobile.rs`) snap with [`snap_rect`]; the app draws the canvas this wide.
 //!
-//! Not observed, so not used: how Desktop rounds a position onto the grid (BIcraft takes the
-//! nearest line), whether its canvas grows past 3600 (BIcraft's grows with its visuals) and
-//! whether it keeps a visual inside the width (BIcraft does when snapping).
+//! [`snap_rect`] is how Desktop 2.160.1151.0 resizes on its grid (black-box observation,
+//! 2026-12-01): the corner and the size on the nearest grid lines, inside the width. Desktop
+//! keeps a visual its file puts past 3600 or past the right edge where it is (BIcraft's canvas
+//! grows with its visuals).
 
 /// The phone canvas's width.
 pub const WIDTH: f64 = 324.0;

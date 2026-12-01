@@ -656,7 +656,8 @@ Automatic aggregations derived from the report (G32): small pre-grouped copies o
 chosen from what the report's visuals ask, that answer the storage engine's grouped scans in
 place of the fact when they can do so exactly. Like Power BI's user-defined aggregations, but
 derived, built and checked by BIcraft itself, with no table added to the model and nothing
-written to any file.
+written to the user's files (they are kept between sessions in a cache folder of BIcraft's own,
+see "Kept between sessions").
 
 ### Derivation (`crates/engine/src/aggs_derive.rs`)
 
@@ -670,9 +671,11 @@ each visual of each page:
   their dependency closure (measures referenced by measures, to a depth of 32). In a measure's
   DAX:
   - a column under an aggregation function (`SUM`, `AVERAGE`, `MIN`, `MAX`, `COUNT`, `COUNTA`,
-    `COUNTBLANK`, `DISTINCTCOUNT`, …) is a **value column** of its table, which becomes a
-    **fact**; `COUNTROWS(T)` makes `T` a fact; `DISTINCTCOUNT(T[c])` also makes `c` a grain
-    column (a distinct count is only derivable when the column is in the grain);
+    `COUNTBLANK`, …) is a **value column** of its table, which becomes a **fact**;
+    `COUNTROWS(T)` makes `T` a fact; `DISTINCTCOUNT(T[c])` (and a PBIR `Count`) makes `c` a
+    **distinct column** of its table, and so does `COUNTROWS(SUMMARIZECOLUMNS(T[c], "n", …))`
+    (possibly under `CALCULATETABLE` filters, which are read as grain columns): the storage
+    engine counts the distinct values of `c` there;
   - a row iterator over a table (`SUMX(T, …)`, `AVERAGEX`, `MINX`, `MAXX`, `COUNTX`,
     `FILTER(T, …)`) makes `T` a fact; its own columns read in the body are value columns, columns
     of other tables (`RELATED`) and its `FILTER` predicate's columns are grain columns;
@@ -696,7 +699,14 @@ the codes of the grain columns reached through it (`Ventes[ProduitKey]` → (`Ca
 the class the code itself. An **aggregation** is a grain (for each grain fact column, its class
 map) plus, per row (one non-empty combination of classes): the fact's rows, and for each value
 column its non-blank count, its exact sum (Currency and whole-number columns whose sums the
-storage engine computes exactly) and its lowest and highest value.
+storage engine computes exactly; kept in 64 bits when every sum fits, and the count of the
+values summed kept only when it differs from the non-blank count) and its lowest and highest
+value; for each distinct column, a **bitmap of the column's codes** met in the row's rows.
+
+A distinct column of the fact is not part of a visual's grain: the visual's grain is what it
+groups and filters on, and the distinct count is answered by the bitmaps of an aggregation at
+that grain (a distinct column of another table, `DISTINCTCOUNT(Produit[Categorie])`, joins the
+grain as before).
 
 ### Selection: the size rule
 
@@ -706,7 +716,19 @@ storage engine computes exactly) and its lowest and highest value.
   combinations of independent uniform keys); its exact size is known once built.
 - **Each aggregation: at most N / 10 rows** (at least ten times smaller than the fact), and at
   most 2^24 combinations of classes (it is built by one dense grouped scan per statistic).
-- **All aggregations of a fact: at most N / 4 rows together, and at most 8 of them.**
+- **All aggregations of a fact: at most N / 4 rows together, and at most 8 of them**, and at
+  most **1 GiB** of estimated memory (a quarter of the session's memory budget under one,
+  `docs/beyond-ram.md`): a candidate's bytes are its estimated rows times 4 bytes per grain
+  column, 8 for the row count and 24 per value column. The background job and
+  `dax.aggregations {build}` therefore build the same plan, which the job's 1 GiB stop no longer
+  cuts short.
+- **Distinct counts.** After that choice, the needs of the visuals that count the distinct
+  values of a fact column are grouped by grain; a grain whose distinct columns are not already
+  in the grain of a chosen aggregation gets an aggregation of its own with their bitmaps
+  (`'Magasin'[Region] (distinct 'Ventes'[ClientKey])`), when its bitmaps take at most half a byte
+  per fact row (estimated rows × the column's codes / 8), all of them at most one byte per fact
+  row and what is left of the memory budget, at most 8 such aggregations, and its dense build
+  scan fits the storage engine's state cap.
 - Candidates: every visual's grain, the union of every pair of them and the union of all.
   Greedy choice (Harinarayan, Rajaraman and Ullman, SIGMOD 1996): at each step the candidate of
   largest benefit, the benefit being the sum over the visuals it covers of the rows saved (rows
@@ -730,8 +752,10 @@ Every grouped scan of the storage engine (`compute_with`: the cached aggregation
 2. each grouping column maps from a grain fact column through a code table that is **constant on
    each class**;
 3. the aggregation is derivable: `COUNTROWS`, `COUNT`, `COUNTBLANK`, `MIN`, `MAX`, `SUM` and
-   `AVERAGE` (exact sum and count: not real-number columns); `DISTINCTCOUNT` only of a grain fact
-   column whose class is its code; never `MEDIAN`, `STDEV`, `VAR`;
+   `AVERAGE` (exact sum and count: not real-number columns); `DISTINCTCOUNT` of a grain fact
+   column whose class is its code, or of a distinct column of the aggregation (the bitmaps of
+   the rows selected, per group, are OR-ed: the codes met in a union of rows are the union of
+   the codes met in its parts); never `MEDIAN`, `STDEV`, `VAR`;
 4. its columns are the columns the aggregation was built from (same model column, same
    dictionary, same data generation).
 
@@ -761,13 +785,19 @@ statistics (faster).
   arrives waits for at most one scan of the job). Queries keep scanning the fact until the job is
   done; the next query then installs its result (a non-blocking check) and uses it. A job is
   cancelled as soon as its key is out of date (new data, model or report: its result is dropped,
-  never installed). After `model.refresh`, the first query over the new data starts the job.
+  never installed). After `model.refresh`, the job starts once the refresh's answer is sent
+(below), or else with the first query over the new data.
   `dax.aggregations {"build": true}` plans and builds them at once in the foreground (the bench
   and the tests).
 - Data: those the session reads (PBIX `DataModel`, PBIP `cache.abf`, BIcraft's own snapshot).
-- **Never written**: not into `cache.abf`, the PBIX, the project or `.pbi/bicraft-data.bin` (its
-  format has no versioned section to carry them, and a new version would make older snapshots
-  unreadable). They live in the session's memory, as the decoded columns do.
+- **Never written into the user's files**: not into `cache.abf`, the PBIX, the project or
+  `.pbi/bicraft-data.bin` (its format has no versioned section to carry them, and a new version
+  would make older snapshots unreadable). They live in the session's memory, as the decoded
+  columns do, and are **kept between sessions** in BIcraft's own cache folder (below).
+- **Built eagerly after a refresh.** Once `model.refresh` succeeds and its answer is sent, a
+  background job starts for every fact the report needs (its rows counted by the job), without
+  waiting for a query to want them; like every job it works only while the session is idle.
+  `BICRAFT_AGG_EAGER=0` turns this off.
 - **Keyed by** the data's generation, the model's hash and the hash of the report's derived
   requirements: new data (a refresh, a new `cache.abf`), any model edit (a measure, a column, a
   relationship) drops them all, and they are derived again. A **report edit** that changes what
@@ -799,12 +829,43 @@ statistics (faster).
   commands), before and after, the four cells are within run-to-run noise (about ±5 %); the
   synchronization the report commands triggered costs about 0.1 ms in all (`background_work_is_free_without_aggregations`
   counts locks, synchronizations and model hashes).
+### Kept between sessions (`crates/engine/src/preview_eval_aggs_disk.rs`, 2026-12-01)
+
+The aggregations a session builds for a fact are written to one file of a per-user cache
+folder: `BICRAFT_AGG_CACHE` (`off` or `0`: nothing kept), else `%LOCALAPPDATA%\bicraft\aggregations`
+on Windows and `$XDG_CACHE_HOME/bicraft/aggregations` (else `~/.cache/bicraft/aggregations`)
+elsewhere. A later session over the same data reads them back instead of building them: the
+background job (or `dax.aggregations {build}`) plans as usual, then takes from the file every
+aggregation the plan selects (same grain, value and distinct columns, as a report change does
+within a session), and builds only the others; the file is written again when it built any.
+
+- **The file's name is its key**: a hash of the **data's identity** (the size and CRC-32 of the
+  PBIX's `DataModel` part, the ZIP's own for a part left in the file and computed once
+  otherwise; or the paths, sizes and modification times of a project's `cache.abf` and data
+  snapshot), the **model's structure** (tables and their partitions, columns with their types,
+  expressions and sources, relationships with their activity, direction and cardinalities:
+  not measures, formats or report objects, which hold no data), the fact and BIcraft's version.
+  New data, another structure or another version of BIcraft find no file and build them again.
+  Data without an identity (no source file, tables loaded from their partitions, rows given in
+  memory) is never kept.
+- **Read as hostile input**: every count is checked against the bytes left before anything is
+  allocated, every column must exist in the model with the dictionary size it was built with,
+  every class, key and code must be in range, each aggregation's rows must add up to the
+  fact's, and a CRC-32 of the whole file must match. A file that does not match is deleted and
+  the aggregations are built again.
+- Written whole to a temporary name, then renamed; the folder is kept under 8 GiB
+  (`BICRAFT_AGG_CACHE_MAX_MB`) by deleting the least recently used files (a file read is marked
+  used), with temporary files older than a day.
+
 ### Measured
 
 On the engine bench (`docs/benchmarks.md`, "With and without report-derived aggregations"), with
 a bench report of one page per query: 8 aggregations per size, 14–18 % of the fact's rows; the
 cold median is about twice as fast with them at 1 M and about nine times as fast at 100 M, start
-and warm unchanged, 22/22 identical. Tests: `aggregations_*` in `preview_eval_aggs_tests.rs` (derivation,
+and warm unchanged, 22/22 identical. Since 2026-12-01 (`docs/benchmarks.md`, "Distinct counts,
+compact and kept aggregations"): the distinct counts of Q07 and Q18 are answered too (every
+scan of the bench report), the aggregations take half the memory, and a second session reads
+them back instead of building them. Tests: `aggregations_*` in `preview_eval_aggs_tests.rs` (derivation,
 exactness on the bench's shapes, random differential test against the fact cold and warm, one
 invalidation test per change, the background job, on / off, aggregations kept across report
 changes in the foreground and by the job) and the real-file trial
@@ -880,6 +941,31 @@ were not run under that load.
   2.4 ms (×3.4 faster), the key read 7.9 → 6.3 ms, the selection 15.2 → 9.1 ms (×1.7 faster),
   Q17 warm 44.1 → 35.2 ms (median, ×1.25 faster; rounds 44.1/55.0/39.0 → 33.3/44.2/35.2 ms).
   The 100 M tier was not run (the machine was shared).
+
+## Writing large tables (2026-12-01)
+
+A structural save (`table.import` into a PBIX) and a PBIX refresh used to load each table as one
+`CellValue` per cell (24 bytes plus its text) and hand the whole table to the VertiPaq encoder.
+They now keep each column as a
+[`CodedColumn`](../crates/vertipaq/src/coded.rs): its distinct values in first-occurrence order
+(code 0 is blank) and a 4-byte code per row, built as the rows arrive. Values are told apart
+exactly (reals by their bits, each kind apart), so a column reads back cell for cell.
+
+- **Streaming.** A CSV file read by the fast path (`docs/formats/data-sources.md`, *Fast CSV
+  loading*) is handed over one region (64 MiB) at a time (`bicraft_data::load_m_chunked`); each
+  region's columns are typed, coded and appended, and the region's rows are dropped. Other
+  sources (other M, DAX, workbooks) are evaluated whole, then coded.
+- **Encoding from codes.** `encode_coded` assigns the data ids per distinct value (in
+  first-occurrence order, the order a row-by-row pass gives) and maps the codes to them, so the
+  output bytes are those of `encode_column` over the same rows. Text canonicalization and
+  redaction map the distinct values only. A partition is a range of codes, re-coded.
+- **Memory.** The rows reserved against `BICRAFT_MEMORY_LIMIT` are the coded columns' heap (codes,
+  distinct values, their text) and the encoder's data ids (4 bytes a cell). Measured in
+  `docs/benchmarks.md` (*Tables over 16.7 M rows*): about half the peak at 30 M rows.
+- **Rows.** At most 1,999,999,997 rows a table (`bicraft_vertipaq::MAX_TABLE_ROWS`: a column holds
+  at most that many distinct values, and the row-number column has one per row); the system
+  tables and the row-number column follow. The M step budget of these loads scales with that
+  cap; memory is bounded by the memory limit and the loader's budget.
 
 ## Tests
 

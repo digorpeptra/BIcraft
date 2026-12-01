@@ -21,7 +21,7 @@ use std::io::Write as _;
 
 use tiny_skia::{PathSegment, Pixmap, Transform};
 
-use crate::canvas::{LayerBody, Op, Part, Rgb, TextOp};
+use crate::canvas::{CellTag, LayerBody, Op, Part, Rgb, TextOp};
 use crate::fonts::FontBook;
 use crate::ttf_subset::{self, FaceInfo};
 
@@ -91,6 +91,9 @@ struct Elem {
     /// without one keep their drawing order, before the others).
     order: Option<(f32, f32, f32)>,
     kids: Vec<Kid>,
+    /// A table cell's relation to the headers, with its table's element (cell keys are unique
+    /// within a table).
+    cell: Option<(usize, CellTag)>,
 }
 
 enum Kid {
@@ -349,6 +352,7 @@ impl<'a> Doc<'a> {
             page: self.mark.as_ref().map(|m| m.page),
             order: None,
             kids: Vec::new(),
+            cell: None,
         });
         self.elems.get_mut(parent)?.kids.push(Kid::Elem(i));
         Some(i)
@@ -694,17 +698,26 @@ impl<'a> Doc<'a> {
             ),
             Part::Table => ("Table", None, None, None, None),
             Part::Row if top.role == "Table" => ("TR", None, None, None, None),
-            Part::HeadCell if top.role == "TR" => ("TH", None, None, None, None),
-            Part::Cell if top.role == "TR" => ("TD", None, None, None, None),
-            Part::Row | Part::HeadCell | Part::Cell => {
+            Part::HeadCell(_) if top.role == "TR" => ("TH", None, None, None, None),
+            Part::Cell(_) if top.role == "TR" => ("TD", None, None, None, None),
+            Part::Row | Part::HeadCell(_) | Part::Cell(_) => {
                 self.stack.push(pass);
                 return;
             }
         };
         match self.elem(role, top.elem, title, None) {
             Some(elem) => {
+                let table = self
+                    .stack
+                    .iter()
+                    .rev()
+                    .find(|f| f.role == "Table")
+                    .map(|f| f.elem);
                 if let Some(e) = self.elems.get_mut(elem) {
                     e.order = order;
+                    if let (Part::HeadCell(t) | Part::Cell(t), Some(table)) = (part, table) {
+                        e.cell = Some((table, t.clone()));
+                    }
                 }
                 if let Some(t) = self.stack.last_mut() {
                     t.para = None;
@@ -1191,6 +1204,7 @@ impl<'a> Writer<'a> {
             page: None,
             order: None,
             kids: Vec::new(),
+            cell: None,
         });
         Writer {
             d,
@@ -1328,6 +1342,20 @@ impl<'a> Writer<'a> {
                 });
             }
         }
+        // the IDs of the header cells other cells name: (table, key) to ID, for the kept ones
+        let mut ids: BTreeMap<(usize, usize), String> = BTreeMap::new();
+        let mut own_id: BTreeMap<usize, String> = BTreeMap::new();
+        let mut id_tree: Vec<(String, usize)> = Vec::new();
+        for (i, e) in d.elems.iter().enumerate() {
+            if let Some((table, CellTag { key: Some(k), .. })) = &e.cell
+                && keep.get(i).copied().unwrap_or(false)
+            {
+                let id = format!("T{table}.{k}");
+                ids.insert((*table, *k), id.clone());
+                own_id.insert(e.id, id.clone());
+                id_tree.push((id, e.id));
+            }
+        }
         let mut bodies: Vec<(usize, Vec<u8>)> = Vec::new();
         for e in &d.elems {
             let parent = e.parent.and_then(|p| d.elems.get(p)).map_or(root, |p| p.id);
@@ -1335,9 +1363,33 @@ impl<'a> Writer<'a> {
             if let Some(pg) = e.page {
                 let _ = write!(b, " /Pg {pg} 0 R");
             }
-            // a column header heads the cells under it (ISO 32000-1 §14.8.5.7)
+            // a column header heads the cells under it, a row header the cells of its row; a
+            // cell may span columns and name its headers (ISO 32000-1 §14.8.5.7)
+            let tag = e.cell.as_ref().map(|(_, t)| t);
+            let mut attrs = String::new();
             if e.role == "TH" {
-                b.push_str(" /A << /O /Table /Scope /Column >>");
+                let row = tag.is_some_and(|t| t.row_scope);
+                attrs.push_str(if row { " /Scope /Row" } else { " /Scope /Column" });
+            }
+            if let Some(t) = tag {
+                if t.col_span > 1 {
+                    let _ = write!(attrs, " /ColSpan {}", t.col_span);
+                }
+                let heads: Vec<String> = t
+                    .headers
+                    .iter()
+                    .filter_map(|h| e.cell.as_ref().and_then(|(table, _)| ids.get(&(*table, *h))))
+                    .map(|id| format!("({id})"))
+                    .collect();
+                if !heads.is_empty() {
+                    let _ = write!(attrs, " /Headers [{}]", heads.join(" "));
+                }
+            }
+            if !attrs.is_empty() {
+                let _ = write!(b, " /A << /O /Table{attrs} >>");
+            }
+            if let Some(id) = own_id.get(&e.id) {
+                let _ = write!(b, " /ID ({id})");
             }
             if let Some(t) = &e.title {
                 let _ = write!(b, " /T {}", text_string(t));
@@ -1386,12 +1438,26 @@ impl<'a> Writer<'a> {
             let _ = write!(nums, "{key} {arr} 0 R ");
         }
         let tree = d.add(format!("<< /Nums [{nums}] >>").into_bytes());
+        // the IDTree: a name tree of one node, its keys in byte order (ISO 32000-1 §7.9.6)
+        let id_tree_ref = if id_tree.is_empty() {
+            String::new()
+        } else {
+            id_tree.sort();
+            let mut names = String::new();
+            for (id, obj) in &id_tree {
+                let _ = write!(names, "({id}) {obj} 0 R ");
+            }
+            format!(
+                " /IDTree {} 0 R",
+                d.add(format!("<< /Names [{names}] >>").into_bytes())
+            )
+        };
         let doc = d.elems.first().map_or(0, |e| e.id);
         d.set(
             root,
             format!(
-                "<< /Type /StructTreeRoot /K [{doc} 0 R] /ParentTree {tree} 0 R /ParentTreeNextKey {} >>",
-                d.next_key
+                "<< /Type /StructTreeRoot /K [{doc} 0 R] /ParentTree {tree} 0 R /ParentTreeNextKey {}{} >>",
+                d.next_key, id_tree_ref
             )
             .into_bytes(),
         );

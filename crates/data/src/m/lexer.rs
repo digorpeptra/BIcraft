@@ -140,7 +140,8 @@ impl Lexer<'_> {
                     s.push(c);
                     self.bump();
                 }
-                Some('.') if self.peek2().is_some_and(|c| c.is_alphabetic() || c == '_') => {
+                // a dotted part may start with a digit (`BinaryFormat.7BitEncodedSignedInteger`)
+                Some('.') if self.peek2().is_some_and(|c| c.is_alphanumeric() || c == '_') => {
                     s.push('.');
                     self.bump();
                 }

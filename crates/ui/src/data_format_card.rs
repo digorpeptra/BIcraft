@@ -24,19 +24,98 @@ pub const TYPES: &[(&str, &str, &str)] = &[
     ("custom", "Custom", "Personnalisé"),
 ];
 
-/// The currency symbols offered (the renderer draws each of them).
-pub const SYMBOLS: &[&str] = &["$", "€", "£", "¥", "₹", "CHF"];
+/// The currencies offered: (symbol, EN, FR), BIcraft's own list of widely used currencies. The
+/// command writes `$` and `€` in the three-section forms Desktop's card writes, another single
+/// sign before the number (`£#,0.00`) and a longer symbol quoted with a space (`"CHF "#,0.00`),
+/// which the renderer draws as written (the VB `FORMAT` literal rules).
+pub const SYMBOLS: &[(&str, &str, &str)] = &[
+    ("$", "US dollar", "Dollar américain"),
+    ("€", "Euro", "Euro"),
+    ("£", "Pound sterling", "Livre sterling"),
+    ("¥", "Yen or yuan", "Yen ou yuan"),
+    ("₹", "Indian rupee", "Roupie indienne"),
+    ("CHF", "Swiss franc", "Franc suisse"),
+    ("C$", "Canadian dollar", "Dollar canadien"),
+    ("A$", "Australian dollar", "Dollar australien"),
+    ("NZ$", "New Zealand dollar", "Dollar néo-zélandais"),
+    ("HK$", "Hong Kong dollar", "Dollar de Hong Kong"),
+    ("S$", "Singapore dollar", "Dollar de Singapour"),
+    ("R$", "Brazilian real", "Réal brésilien"),
+    ("MX$", "Mexican peso", "Peso mexicain"),
+    ("₩", "South Korean won", "Won sud-coréen"),
+    ("₺", "Turkish lira", "Livre turque"),
+    ("₪", "Israeli shekel", "Shekel israélien"),
+    ("₱", "Philippine peso", "Peso philippin"),
+    ("฿", "Thai baht", "Baht thaïlandais"),
+    ("₫", "Vietnamese dong", "Dong vietnamien"),
+    ("₦", "Nigerian naira", "Naira nigérian"),
+    ("R", "South African rand", "Rand sud-africain"),
+    ("kr", "Krona or krone", "Couronne scandinave"),
+    ("zł", "Polish zloty", "Zloty polonais"),
+    ("Kč", "Czech koruna", "Couronne tchèque"),
+    ("Ft", "Hungarian forint", "Forint hongrois"),
+    ("lei", "Romanian leu", "Leu roumain"),
+    ("Rp", "Indonesian rupiah", "Roupie indonésienne"),
+    ("RM", "Malaysian ringgit", "Ringgit malaisien"),
+    ("AED", "UAE dirham", "Dirham des Émirats"),
+    ("SAR", "Saudi riyal", "Riyal saoudien"),
+];
 
-/// Date formats offered (format string, EN, FR).
+/// Date and time formats offered (format string, EN, FR): the named formats of the DAX `FORMAT`
+/// function, then custom date and time format strings built from its documented letters
+/// (Microsoft Learn, "FORMAT", pre-defined and custom date and time formats); BIcraft's own
+/// choice. The command writes Short Date, Long Date, General Date, Long Time and Short Time as
+/// `d`, `D`, `G`, `T`, `t`, the others as written.
 pub const DATES: &[(&str, &str, &str)] = &[
     ("Short Date", "Short date", "Date courte"),
     ("Long Date", "Long date", "Date longue"),
     ("General Date", "Date and time", "Date et heure"),
+    ("Long Time", "Long time", "Heure longue"),
+    ("Short Time", "Short time", "Heure courte"),
     ("yyyy-MM-dd", "yyyy-MM-dd", "aaaa-MM-jj"),
     ("dd/MM/yyyy", "dd/MM/yyyy", "jj/MM/aaaa"),
     ("MM/dd/yyyy", "MM/dd/yyyy", "MM/jj/aaaa"),
+    ("dd.MM.yyyy", "dd.MM.yyyy", "jj.MM.aaaa"),
+    ("d MMMM yyyy", "Day, month and year", "Jour, mois et année"),
+    ("MMMM d, yyyy", "Month, day and year", "Mois, jour et année"),
+    (
+        "dddd d MMMM yyyy",
+        "Weekday, day, month and year",
+        "Jour de la semaine, jour, mois et année",
+    ),
+    ("dd-MMM-yyyy", "dd-MMM-yyyy", "jj-MMM-aaaa"),
+    ("MMM d", "Short month and day", "Mois abrégé et jour"),
     ("MMMM yyyy", "Month and year", "Mois et année"),
+    ("MMM yyyy", "Short month and year", "Mois abrégé et année"),
+    ("\"Q\"q yyyy", "Quarter and year", "Trimestre et année"),
+    ("yyyy", "Year", "Année"),
+    (
+        "yyyy-MM-dd HH:mm:ss",
+        "yyyy-MM-dd HH:mm:ss",
+        "aaaa-MM-jj HH:mm:ss",
+    ),
+    ("dd/MM/yyyy HH:mm", "dd/MM/yyyy HH:mm", "jj/MM/aaaa HH:mm"),
+    (
+        "MM/dd/yyyy hh:mm AM/PM",
+        "MM/dd/yyyy hh:mm AM/PM",
+        "MM/jj/aaaa hh:mm AM/PM",
+    ),
+    ("HH:mm", "HH:mm", "HH:mm"),
+    ("HH:mm:ss", "HH:mm:ss", "HH:mm:ss"),
+    ("hh:mm AM/PM", "hh:mm AM/PM", "hh:mm AM/PM"),
 ];
+
+/// How the command writes `symbol` before a number (`currency_format` in the engine's
+/// `sparklines.rs`): `$` escaped, another single sign as is, a longer symbol or a letter quoted
+/// with a space.
+fn symbol_prefix(symbol: &str) -> String {
+    let mut chars = symbol.chars();
+    match (chars.next(), chars.next()) {
+        (Some('$'), None) => "\\$".to_string(),
+        (Some(c), None) if !c.is_ascii_alphanumeric() && c != '"' && c != '\\' => c.to_string(),
+        _ => format!("\"{} \"", symbol.replace('"', "")),
+    }
+}
 
 /// The card's choices for one field.
 #[derive(Debug, Clone, PartialEq)]
@@ -79,6 +158,8 @@ pub fn read(of: &str, f: Option<&str>) -> Draft {
     let date_name = match f {
         "d" => Some("Short Date"),
         "D" => Some("Long Date"),
+        "T" => Some("Long Time"),
+        "t" => Some("Short Time"),
         _ => DATES.iter().find(|(x, ..)| *x == f).map(|(x, ..)| *x),
     };
     // a three-section format (Desktop's currencies and percentages) is read by its first section
@@ -104,13 +185,8 @@ pub fn read(of: &str, f: Option<&str>) -> Draft {
         d.kind = if f.contains('.') { "decimal" } else { "whole" };
         d.decimals = decimals(f);
         d.thousands = f.starts_with("#,");
-    } else if let Some((sym, core)) = SYMBOLS.iter().find_map(|s| {
-        let text = match *s {
-            "$" => "\\$".to_string(),
-            "CHF" => "\"CHF \"".to_string(),
-            other => other.to_string(),
-        };
-        f.strip_prefix(text.as_str())
+    } else if let Some((sym, core)) = SYMBOLS.iter().find_map(|(s, ..)| {
+        f.strip_prefix(symbol_prefix(s).as_str())
             // Desktop's euro: `#,0.00 "€"`
             .or_else(|| f.strip_suffix(&format!(" \"{s}\"")))
             .map(|core| (*s, core))
@@ -260,9 +336,11 @@ pub fn ui(ui: &mut Ui, l: Lang, v: &Value, visual: &str, st: &Result<(), String>
         if d.kind == "currency" {
             egui::ComboBox::from_label(l.t("Currency symbol", "Symbole monétaire"))
                 .selected_text(d.symbol.clone())
+                .height(320.0)
                 .show_ui(ui, |ui| {
-                    for s in SYMBOLS {
-                        ui.selectable_value(&mut d.symbol, (*s).to_string(), *s);
+                    for (s, en, fr) in SYMBOLS {
+                        let text = format!("{s}  {}", l.t(en, fr));
+                        ui.selectable_value(&mut d.symbol, (*s).to_string(), text);
                     }
                 });
         }
@@ -274,6 +352,7 @@ pub fn ui(ui: &mut Ui, l: Lang, v: &Value, visual: &str, st: &Result<(), String>
                 .to_string();
             egui::ComboBox::from_label(l.t("Date format", "Format de date"))
                 .selected_text(shown)
+                .height(320.0)
                 .show_ui(ui, |ui| {
                     for (k, en, fr) in DATES {
                         ui.selectable_value(&mut d.date, (*k).to_string(), l.t(en, fr));
@@ -366,5 +445,92 @@ mod tests {
             json!({"role": "Values", "index": 1, "type": "currency", "decimals": 2, "thousands": true, "currency_symbol": "€"})
         );
         assert_eq!(params(&c, "Values", 0)["format"], "0.0 \"u\"");
+    }
+
+    /// Every currency and date format the card lists is written by the engine's
+    /// `visual.set_data_format`, draws a value by the VB `FORMAT` rules the renderer uses, and
+    /// reads back to the same choice.
+    #[test]
+    fn every_listed_currency_and_date_round_trips() {
+        let mut s = bicraft_engine::Session::new();
+        let sales = r#"#table({"Product", "Day", "Amount"}, {{"Bike", #date(2026, 3, 1), 1234.5}})"#;
+        for (id, p) in [
+            ("model.new", json!({"name": "Shop"})),
+            (
+                "table.add",
+                json!({"name": "Sales", "partition": {"source_type": "m", "expression": sales}}),
+            ),
+            (
+                "column.add",
+                json!({"table": "Sales", "name": "Product", "data_type": "string"}),
+            ),
+            (
+                "column.add",
+                json!({"table": "Sales", "name": "Day", "data_type": "dateTime"}),
+            ),
+            (
+                "column.add",
+                json!({"table": "Sales", "name": "Amount", "data_type": "double"}),
+            ),
+            ("report.new", json!({})),
+            ("page.add", json!({"display_name": "Main"})),
+        ] {
+            s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+        }
+        let r = s
+            .execute(
+                "visual.add",
+                &json!({"page": "Main", "visual_type": "tableEx", "x": 0, "y": 0, "width": 400,
+                        "height": 240, "fields": [
+                            {"role": "Values", "field": "Sales[Day]"},
+                            {"role": "Values", "field": "Sum(Sales[Amount])"}]}),
+            )
+            .unwrap();
+        let visual = r["visual"].as_str().unwrap().to_string();
+        let loc = bicraft_locale::Locale::en_us();
+        let mut write = |index: usize, d: &Draft| -> String {
+            let mut p = params(d, "Values", index);
+            p["page"] = json!("Main");
+            p["visual"] = json!(visual);
+            let r = s
+                .execute("visual.set_data_format", &p)
+                .unwrap_or_else(|e| panic!("{p}: {e}"));
+            r["format"].as_str().unwrap_or_default().to_string()
+        };
+        for (sym, ..) in SYMBOLS {
+            let mut d = read("x", None);
+            d.kind = "currency";
+            d.symbol = (*sym).to_string();
+            let f = write(1, &d);
+            let back = read("x", Some(f.as_str()));
+            assert_eq!((back.kind, back.symbol.as_str()), ("currency", *sym), "{f}");
+            let drawn = bicraft_locale::vb::format(bicraft_locale::vb::Value::Number(1234.5), &f, loc)
+                .unwrap_or_default();
+            assert!(
+                drawn.contains(sym) && drawn.contains("1,234.50"),
+                "{sym}: {f} drew {drawn}"
+            );
+        }
+        for (date, ..) in DATES {
+            let mut d = read("x", None);
+            d.kind = "date";
+            d.date = (*date).to_string();
+            let f = write(0, &d);
+            let back = read("x", Some(f.as_str()));
+            // `G`, General Date as Desktop writes it, reads back as General (Desktop writes `G` for
+            // both)
+            if *date != "General Date" {
+                assert_eq!((back.kind, back.date.as_str()), ("date", *date), "{f}");
+            }
+            // 2026-03-01 14:05 as an OLE serial
+            let x = 46082.0 + (14.0 * 60.0 + 5.0) / 1440.0;
+            let drawn = bicraft_locale::vb::format(bicraft_locale::vb::Value::Date(x), &f, loc)
+                .or_else(|| bicraft_locale::vb::format_date(x, &f, loc))
+                .unwrap_or_default();
+            // the one-letter codes are drawn as their named formats by the renderer, not by VB
+            if f.chars().count() > 1 {
+                assert!(!drawn.is_empty() && drawn != f, "{date}: {f} drew {drawn:?}");
+            }
+        }
     }
 }

@@ -21,6 +21,9 @@ use super::super::{Agg, ColId, Engine, FCtx, Fail, TabId};
 use super::{Acc, Entry, Lut, MAX_ENTRY_BYTES, PredSet, scan};
 use crate::aggs_derive::{Derivation, derive};
 
+#[path = "preview_eval_aggs_disk.rs"]
+pub(in crate::preview) mod disk;
+
 /// Facts with fewer rows get no aggregation.
 const MIN_FACT_ROWS: usize = 100_000;
 /// An aggregation has at most the fact's rows divided by this.
@@ -49,6 +52,15 @@ pub(crate) fn set_test_aggregations(on: Option<bool>, min_rows: Option<usize>, l
     TEST_ON.with(|c| c.set(on));
     TEST_MIN_ROWS.with(|c| c.set(min_rows));
     TEST_LOOSE.with(|c| c.set(loose));
+}
+
+/// (most bytes of the distinct-count bitmaps of one aggregation, of all of them) for a fact of `n`
+/// rows: half a byte and one byte per fact row (the fact's own key column takes several).
+fn distinct_caps(n: usize) -> (usize, usize) {
+    if TEST_LOOSE.with(std::cell::Cell::get) {
+        return (usize::MAX / 4, usize::MAX / 2);
+    }
+    (n / 2, n)
 }
 
 /// (most rows of one aggregation, of all of them) for a fact of `n` rows.
@@ -148,11 +160,86 @@ pub(in crate::preview) struct ValAgg {
     label: String,
     data: Arc<ColData>,
     nonblank: Vec<u64>,
-    /// Exact sums: (Currency, sums, values counted).
-    sums: Option<(bool, Vec<i128>, Vec<u64>)>,
+    /// Exact sums (Currency and whole-number columns).
+    sums: Option<Sums>,
     /// Codes of the lowest and highest non-blank values (0: none).
     min: Vec<u32>,
     max: Vec<u32>,
+}
+
+/// One column of the fact whose distinct values an aggregation keeps: per aggregation row, a
+/// bitmap of the column's codes met in its rows.
+pub(in crate::preview) struct DistAgg {
+    col: ColId,
+    label: String,
+    data: Arc<ColData>,
+    /// Words of one row's bitmap (the column's codes / 64, rounded up).
+    words: usize,
+    /// Rows × `words`.
+    bits: Vec<u64>,
+}
+
+/// The exact sums of one aggregated column, per aggregation row.
+pub(in crate::preview) struct Sums {
+    /// Currency (1/10 000 units), else whole numbers.
+    currency: bool,
+    sums: SumVals,
+    /// Values counted per row; `None`: the same as the row's non-blank values (the usual case).
+    counts: Option<Vec<u64>>,
+}
+
+/// Sums kept in 64 bits when every one fits (most do), else in 128.
+pub(in crate::preview) enum SumVals {
+    Narrow(Vec<i64>),
+    Wide(Vec<i128>),
+}
+
+impl SumVals {
+    fn from_wide(v: Vec<i128>) -> SumVals {
+        if v.iter().all(|x| i64::try_from(*x).is_ok()) {
+            SumVals::Narrow(v.iter().map(|x| i64::try_from(*x).unwrap_or(0)).collect())
+        } else {
+            SumVals::Wide(v)
+        }
+    }
+
+    fn get(&self, r: usize) -> Option<i128> {
+        match self {
+            SumVals::Narrow(v) => v.get(r).map(|x| i128::from(*x)),
+            SumVals::Wide(v) => v.get(r).copied(),
+        }
+    }
+
+    fn row_bytes(&self) -> usize {
+        match self {
+            SumVals::Narrow(_) => 8,
+            SumVals::Wide(_) => 16,
+        }
+    }
+}
+
+impl Sums {
+    /// From a scan's sums and counts per row; the counts are dropped when they are the non-blank
+    /// counts.
+    fn new(currency: bool, sums: Vec<i128>, counts: Vec<u64>, nonblank: &[u64]) -> Sums {
+        Sums {
+            currency,
+            sums: SumVals::from_wide(sums),
+            counts: (counts != nonblank).then_some(counts),
+        }
+    }
+
+    /// Values counted in row `r`.
+    fn count(&self, r: usize, nonblank: &[u64]) -> u64 {
+        match &self.counts {
+            Some(c) => c.get(r).copied().unwrap_or(0),
+            None => nonblank.get(r).copied().unwrap_or(0),
+        }
+    }
+
+    fn row_bytes(&self) -> usize {
+        self.sums.row_bytes() + self.counts.as_ref().map_or(0, |_| 8)
+    }
 }
 
 /// One aggregation, built.
@@ -162,6 +249,7 @@ pub(in crate::preview) struct AggTable {
     keys: Vec<Vec<u32>>,
     count: Vec<u64>,
     values: Vec<ValAgg>,
+    distinct: Vec<DistAgg>,
     from: String,
     build_ms: f64,
     /// Unique within the process: the same id is the same table (kept across report changes).
@@ -182,7 +270,12 @@ impl AggTable {
             + self
                 .values
                 .iter()
-                .map(|v| 16 + v.sums.as_ref().map_or(0, |_| 24))
+                .map(|v| 16 + v.sums.as_ref().map_or(0, Sums::row_bytes))
+                .sum::<usize>()
+            + self
+                .distinct
+                .iter()
+                .map(|x| x.words.saturating_mul(8))
                 .sum::<usize>();
         self.rows().saturating_mul(per_row)
     }
@@ -196,6 +289,9 @@ pub(in crate::preview) struct Slot {
     grain: Vec<Grain>,
     values: BTreeSet<ColId>,
     value_labels: Vec<String>,
+    /// Columns of the fact whose distinct values it keeps per row (a bitmap of codes).
+    distinct: BTreeSet<ColId>,
+    distinct_labels: Vec<String>,
     estimate: f64,
     covers: usize,
     table: Option<Arc<AggTable>>,
@@ -232,8 +328,9 @@ impl FactAggs {
 }
 
 /// What makes a built aggregation reusable for a new plan of the same model and data (the
-/// [`AggState`] holding it is dropped when either changes): (fact, grain, aggregated columns).
-type ReuseKey = (String, GrainSet, BTreeSet<ColId>);
+/// [`AggState`] holding it is dropped when either changes): (fact, grain, aggregated columns,
+/// columns of distinct counts).
+type ReuseKey = (String, GrainSet, BTreeSet<ColId>, BTreeSet<ColId>);
 
 /// The session's aggregations: for one model, data generation and report derivation.
 #[derive(Default)]
@@ -351,6 +448,7 @@ impl AggState {
                         "classes": g.classes,
                     })).collect::<Vec<_>>(),
                     "values": s.value_labels,
+                    "distinct": s.distinct_labels,
                     "estimate": s.estimate.round(),
                     "covers": s.covers,
                     "built": s.table.is_some(),
@@ -393,6 +491,8 @@ type GrainSet = BTreeMap<ColId, BTreeSet<ColId>>;
 struct Need {
     grain: GrainSet,
     values: BTreeSet<ColId>,
+    /// Columns of the fact whose distinct values it counts.
+    distinct: BTreeSet<ColId>,
 }
 
 /// A class map: (code → class, classes).
@@ -540,15 +640,25 @@ impl Engine<'_, '_> {
                 .filter(|(_, s, tab)| {
                     covers(&s.set, &slot.set)
                         && slot.values.iter().all(|v| tab.values.iter().any(|x| x.col == *v))
+                        && slot
+                            .distinct
+                            .iter()
+                            .all(|v| tab.distinct.iter().any(|x| x.col == *v))
                 })
                 .min_by_key(|(_, _, tab)| tab.rows())
                 .map(|(j, _, tab)| (j, Arc::clone(tab)));
-            (slot.grain.clone(), slot.values.clone(), slot.set.clone(), source)
+            (
+                slot.grain.clone(),
+                (slot.values.clone(), slot.distinct.clone()),
+                slot.set.clone(),
+                source,
+            )
         };
         let _ = set;
+        let (values, distinct) = values;
         let (built, ms) = self.own_budget(|eng| match &source {
-            Some((_, src)) => eng.fold_agg(src, grain, &values),
-            None => eng.scan_agg(t, n, grain, &values),
+            Some((_, src)) => eng.fold_agg(src, grain, &values, &distinct),
+            None => eng.scan_agg(t, n, grain, &values, &distinct),
         });
         let (cap_one, _) = caps(n);
         let outcome = match built {
@@ -600,9 +710,20 @@ impl Engine<'_, '_> {
         for f in facts {
             let Some(t) = self.table_id(&f) else { continue };
             let n = self.rows(t)?;
+            if !self.aggs_on(n) {
+                continue;
+            }
             let Some(key) = self.fact_plan(t, n)? else {
                 continue;
             };
+            // what an earlier session kept on disk fills the slots not built yet
+            let kept_file = self.kept_file(&key);
+            if let Some(path) = &kept_file {
+                let pool = self.load_kept(path, n, &key);
+                if let Some(fact) = self.ctx.st.aggs.as_mut().and_then(|a| a.facts.get_mut(&key)) {
+                    adopt(fact, &key, pool);
+                }
+            }
             let count = self
                 .ctx
                 .st
@@ -610,12 +731,99 @@ impl Engine<'_, '_> {
                 .as_ref()
                 .and_then(|a| a.facts.get(&key))
                 .map_or(0, |f| f.slots.len());
+            let built_before = self.built_count(&key);
             // the finest first, so that the coarser ones fold its rows
             for i in (0..count).rev() {
                 self.slot_table(&key, i, t, n, true)?;
             }
+            if let Some(path) = &kept_file
+                && (self.built_count(&key) > built_before || !path.exists())
+            {
+                self.save_kept(path, &key, n);
+            }
         }
         Ok(())
+    }
+
+    /// Aggregations built for the plan of fact `key` (not kept from an earlier one).
+    fn built_count(&self, key: &str) -> usize {
+        self.ctx
+            .st
+            .aggs
+            .as_ref()
+            .and_then(|a| a.facts.get(key))
+            .map_or(0, |f| f.built)
+    }
+
+    /// A model column's (table, column) names.
+    fn names_of(&self, c: ColId) -> Option<disk::Names> {
+        let i = self.cols.get(c)?;
+        let t = self.tabs.get(i.table)?;
+        Some((t.name.clone(), i.name.clone()))
+    }
+
+    /// The file that keeps the aggregations of fact `lower` between sessions; `None` when they
+    /// are not kept (no cache folder, or the data has no identity: see
+    /// [`super::super::super::data_identity`]).
+    fn kept_file(&mut self, lower: &str) -> Option<std::path::PathBuf> {
+        let dir = disk::dir()?;
+        let data = super::super::super::data_identity(self.ctx.s, &mut *self.ctx.st)?;
+        let shape = structure_hash(self.ctx.s.model.as_ref()?);
+        Some(disk::file(&dir, data, shape, lower))
+    }
+
+    /// The aggregations kept at `path` for fact `lower` (`n` rows), as a reuse pool.
+    fn load_kept(
+        &mut self,
+        path: &std::path::Path,
+        n: usize,
+        lower: &str,
+    ) -> BTreeMap<ReuseKey, Arc<AggTable>> {
+        let mut resolve = |t: &str, c: &str| -> Option<(ColId, Arc<ColData>)> {
+            let id = self.col_id(t, c)?;
+            let d = self.col(id).ok()?;
+            Some((id, d))
+        };
+        let Some(tables) = disk::load(path, n, &mut resolve) else {
+            return BTreeMap::new();
+        };
+        tables
+            .into_iter()
+            .map(|((_, set, values, distinct), mut t)| {
+                t.id = NEXT_TABLE_ID.fetch_add(1, Ordering::Relaxed);
+                t.from = format!("{} (kept on disk)", t.from.trim_end_matches(" (kept on disk)"));
+                ((lower.to_string(), set, values, distinct), Arc::new(t))
+            })
+            .collect()
+    }
+
+    /// Writes the built aggregations of fact `key` (`n` rows) to `path`; a failure only means
+    /// they are built again by the next session.
+    fn save_kept(&self, path: &std::path::Path, key: &str, n: usize) {
+        let Some(fact) = self.ctx.st.aggs.as_ref().and_then(|a| a.facts.get(key)) else {
+            return;
+        };
+        let keys: Vec<(ReuseKey, Arc<AggTable>)> = fact
+            .slots
+            .iter()
+            .filter_map(|s| {
+                let t = s.table.as_ref()?;
+                Some((
+                    (
+                        key.to_string(),
+                        s.set.clone(),
+                        s.values.clone(),
+                        s.distinct.clone(),
+                    ),
+                    Arc::clone(t),
+                ))
+            })
+            .collect();
+        if keys.is_empty() {
+            return;
+        }
+        let tables: Vec<(&ReuseKey, &AggTable)> = keys.iter().map(|(k, t)| (k, &**t)).collect();
+        let _ = disk::save(path, n, &tables, &|c| self.names_of(c));
     }
 
     /// The class map of fact column `f` by grain columns `xs` (reached through `f`).
@@ -674,9 +882,21 @@ impl Engine<'_, '_> {
             let mut need = Need {
                 grain: GrainSet::new(),
                 values: BTreeSet::new(),
+                distinct: BTreeSet::new(),
             };
             let mut ok = true;
-            for (tab, col) in &v.grain {
+            // a distinct count of a fact column: a bitmap per row; of another table's column, a
+            // grain column (the code of a class that is the code itself)
+            let mut grain_cols: Vec<&(String, String)> = v.grain.iter().collect();
+            for x in &v.distinct {
+                match self.col_id(&x.0, &x.1) {
+                    Some(c) if x.0.eq_ignore_ascii_case(tname) => {
+                        need.distinct.insert(c);
+                    }
+                    _ => grain_cols.push(x),
+                }
+            }
+            for (tab, col) in grain_cols {
                 let Some(x) = self.col_id(tab, col) else { continue };
                 if !reach.get(self.col_table(x)?).copied().unwrap_or(false) {
                     continue;
@@ -732,6 +952,7 @@ impl Engine<'_, '_> {
                 kept.push(Need {
                     grain: g,
                     values: need.values,
+                    distinct: need.distinct,
                 });
             }
         }
@@ -784,14 +1005,29 @@ impl Engine<'_, '_> {
                 sized.push((g, est, name));
             }
         }
-        // 4. greedy choice by benefit (HRU)
+        // 4. greedy choice by benefit (HRU), within the rows and the bytes of the budget
+        let row_bytes: Vec<f64> = sized
+            .iter()
+            .map(|(g, _, _)| {
+                let values: BTreeSet<ColId> = kept
+                    .iter()
+                    .filter(|k| covers(g, &k.grain))
+                    .flat_map(|k| k.values.iter().copied())
+                    .collect();
+                // class keys, the row count, per value its count, lowest, highest and a sum
+                (g.len() * 4 + 8 + values.len() * 24) as f64
+            })
+            .collect();
+        let byte_budget = self.agg_byte_budget() as f64;
         let mut chosen: Vec<usize> = Vec::new();
         let mut total = 0.0;
+        let mut total_bytes = 0.0;
         let budget = cap_all as f64;
         while chosen.len() < MAX_AGGS {
             let mut best: Option<(f64, usize)> = None;
             for (i, (g, est, name)) in sized.iter().enumerate() {
-                if chosen.contains(&i) || total + est > budget {
+                let bytes = est * row_bytes.get(i).copied().unwrap_or(0.0);
+                if chosen.contains(&i) || total + est > budget || total_bytes + bytes > byte_budget {
                     continue;
                 }
                 let mut benefit = 0.0;
@@ -824,7 +1060,9 @@ impl Engine<'_, '_> {
                 }
             }
             let Some((_, i)) = best else { break };
-            total += sized.get(i).map_or(0.0, |s| s.1);
+            let est = sized.get(i).map_or(0.0, |s| s.1);
+            total += est;
+            total_bytes += est * row_bytes.get(i).copied().unwrap_or(0.0);
             chosen.push(i);
         }
         // 5. the plan, smallest first (the planner tries them in that order); each is built on
@@ -835,17 +1073,93 @@ impl Engine<'_, '_> {
             let e = |i: &usize| sized.get(*i).map_or(0.0, |s| s.1);
             e(a).total_cmp(&e(b))
         });
-        let mut slots = Vec::new();
-        for i in chosen {
-            let Some((g, est, name)) = sized.get(i).cloned() else {
+        // (grain, estimated rows, name, values, distinct columns, visuals covered)
+        type Planned = (GrainSet, f64, String, BTreeSet<ColId>, BTreeSet<ColId>, usize);
+        let mut plans: Vec<Planned> = Vec::new();
+        for i in &chosen {
+            let Some((g, est, name)) = sized.get(*i).cloned() else {
                 continue;
             };
             let covered: Vec<&Need> = kept.iter().filter(|k| covers(&g, &k.grain)).collect();
             let values: BTreeSet<ColId> = covered
                 .iter()
-                .filter(|k| !k.grain.is_empty() || Some(i) == smallest)
+                .filter(|k| !k.grain.is_empty() || Some(*i) == smallest)
                 .flat_map(|k| k.values.iter().copied())
                 .collect();
+            plans.push((g, est, name, values, BTreeSet::new(), covered.len()));
+        }
+        // 6. distinct counts of the fact's columns under the visuals' grains: per grain, a bitmap
+        // of the codes met per row, unless a chosen aggregation has the column in its grain (its
+        // classes then are the codes)
+        let mut wished: BTreeMap<GrainSet, (BTreeSet<ColId>, usize)> = BTreeMap::new();
+        for k in &kept {
+            let open: BTreeSet<ColId> = k
+                .distinct
+                .iter()
+                .copied()
+                .filter(|c| {
+                    let with = union(&k.grain, &GrainSet::from([(*c, BTreeSet::from([*c]))]));
+                    !plans.iter().any(|p| covers(&p.0, &with))
+                })
+                .collect();
+            if open.is_empty() {
+                continue;
+            }
+            let e = wished.entry(k.grain.clone()).or_default();
+            e.0.extend(open);
+            e.1 += 1;
+        }
+        let (cap_bytes_one, cap_bytes_all) = distinct_caps(n);
+        let cap_bytes_all = cap_bytes_all.min((byte_budget - total_bytes).max(0.0) as usize);
+        let mut distinct_bytes = 0usize;
+        let mut distinct_slots = 0usize;
+        for (g, (cols, covers_n)) in wished {
+            if distinct_slots >= MAX_AGGS {
+                break;
+            }
+            let mut p = 1usize;
+            let mut fits = true;
+            for (f, xs) in &g {
+                let key = (*f, xs.iter().copied().collect::<Vec<_>>());
+                if !classes.contains_key(&key) {
+                    let m = self.class_map(t, *f, xs)?;
+                    classes.insert(key.clone(), m);
+                }
+                match classes.get(&key) {
+                    Some(Some((_, k))) => match p.checked_mul((*k).max(1)) {
+                        Some(x) if x <= MAX_DENSE => p = x,
+                        _ => fits = false,
+                    },
+                    _ => fits = false,
+                }
+            }
+            if !fits {
+                continue;
+            }
+            let est = estimate(p as f64, rows);
+            let mut keep = BTreeSet::new();
+            let mut bytes = 0usize;
+            for c in cols {
+                let words = self.col(c)?.values.len().max(1).div_ceil(64);
+                // the dense scan that builds it holds one bitmap per combination of classes
+                let dense = p.saturating_mul(words).saturating_mul(8);
+                let b = (est.ceil() as usize).saturating_mul(words).saturating_mul(8);
+                if dense <= MAX_ENTRY_BYTES && bytes.saturating_add(b) <= cap_bytes_one {
+                    bytes = bytes.saturating_add(b);
+                    keep.insert(c);
+                }
+            }
+            if keep.is_empty() || distinct_bytes.saturating_add(bytes) > cap_bytes_all {
+                continue;
+            }
+            distinct_bytes = distinct_bytes.saturating_add(bytes);
+            distinct_slots += 1;
+            let labels: Vec<String> = keep.iter().map(|c| self.col_name(*c)).collect();
+            let name = format!("{} (distinct {})", self.grain_name(&g), labels.join(", "));
+            plans.push((g, est, name, BTreeSet::new(), keep, covers_n));
+        }
+        let mut slots = Vec::new();
+        for (g, est, name, values, distinct, covered) in plans {
             let mut grain = Vec::with_capacity(g.len());
             for (f, xs) in &g {
                 let key = (*f, xs.iter().copied().collect::<Vec<_>>());
@@ -876,10 +1190,12 @@ impl Engine<'_, '_> {
                 name,
                 value_labels: values.iter().map(|c| self.col_name(*c)).collect(),
                 values,
+                distinct_labels: distinct.iter().map(|c| self.col_name(*c)).collect(),
+                distinct,
                 set: g,
                 grain,
                 estimate: est,
-                covers: covered.len(),
+                covers: covered,
                 table: None,
                 failed: None,
                 reused: false,
@@ -888,6 +1204,19 @@ impl Engine<'_, '_> {
         slots.sort_by(|a, b| a.estimate.total_cmp(&b.estimate));
         out.slots = slots;
         Ok(out)
+    }
+
+    /// Most bytes of the aggregations of one fact: 1 GiB, and a quarter of the session's memory
+    /// budget under one (`docs/beyond-ram.md`); no limit for the tests on small facts.
+    fn agg_byte_budget(&self) -> usize {
+        if TEST_LOOSE.with(std::cell::Cell::get) {
+            return usize::MAX / 2;
+        }
+        self.ctx
+            .st
+            .memory
+            .budget()
+            .map_or(MAX_JOB_BYTES, |b| (b / 4).min(MAX_JOB_BYTES))
     }
 
     fn grain_name(&self, g: &GrainSet) -> String {
@@ -916,6 +1245,7 @@ impl Engine<'_, '_> {
         n: usize,
         grain: Vec<Grain>,
         values: &BTreeSet<ColId>,
+        distinct: &BTreeSet<ColId>,
     ) -> Result<Option<AggTable>, Fail> {
         let keys: Vec<(ColId, Arc<Lut>)> = grain
             .iter()
@@ -989,7 +1319,7 @@ impl Engine<'_, '_> {
             }
             .map(|(cur, s, k)| {
                 let s2: Vec<i128> = groups.iter().map(|g| s.get(*g).copied().unwrap_or(0)).collect();
-                (cur, s2, pick(&k))
+                Sums::new(cur, s2, pick(&k), &nonblank)
             });
             gate()?;
             let (min, max) = match self.scan_entry(Agg::Min, *c, &d, n, PredSet::all(n), &keys)? {
@@ -1024,11 +1354,40 @@ impl Engine<'_, '_> {
                 max,
             });
         }
+        let mut dists = Vec::new();
+        for c in distinct {
+            let d = self.col(*c)?;
+            gate()?;
+            let Some(Entry {
+                acc: Acc::Distinct(s),
+                ..
+            }) = self.scan_entry(Agg::Distinct, *c, &d, n, PredSet::all(n), &keys)?
+            else {
+                return Ok(None);
+            };
+            let words = s.words();
+            let mut bits = Vec::with_capacity(groups.len().saturating_mul(words));
+            for g in &groups {
+                let at = g.saturating_mul(words);
+                match s.bits.get(at..at.saturating_add(words)) {
+                    Some(w) => bits.extend_from_slice(w),
+                    None => return Ok(None),
+                }
+            }
+            dists.push(DistAgg {
+                col: *c,
+                label: self.col_name(*c),
+                data: d,
+                words,
+                bits,
+            });
+        }
         Ok(Some(AggTable {
             grain,
             keys: keys_out,
             count,
             values: vals,
+            distinct: dists,
             from: String::new(),
             build_ms: 0.0,
             id: 0,
@@ -1041,6 +1400,7 @@ impl Engine<'_, '_> {
         src: &AggTable,
         grain: Vec<Grain>,
         values: &BTreeSet<ColId>,
+        distinct: &BTreeSet<ColId>,
     ) -> Result<Option<AggTable>, Fail> {
         gate()?;
         // for each target grain column: the source grain column and its class → target class
@@ -1102,19 +1462,19 @@ impl Engine<'_, '_> {
             let mut sums = sv
                 .sums
                 .as_ref()
-                .map(|(cur, _, _)| (*cur, vec![0i128; rows], vec![0u64; rows]));
+                .map(|x| (x.currency, vec![0i128; rows], vec![0u64; rows]));
             let mut min = vec![0u32; rows];
             let mut max = vec![0u32; rows];
             for (r, id) in row_of.iter().enumerate() {
                 if let (Some(a), Some(b)) = (nonblank.get_mut(*id), sv.nonblank.get(r)) {
                     *a = a.saturating_add(*b);
                 }
-                if let (Some((_, ts, tk)), Some((_, ss, sk))) = (sums.as_mut(), sv.sums.as_ref()) {
-                    if let (Some(a), Some(b)) = (ts.get_mut(*id), ss.get(r)) {
-                        *a = a.saturating_add(*b);
+                if let (Some((_, ts, tk)), Some(ss)) = (sums.as_mut(), sv.sums.as_ref()) {
+                    if let (Some(a), Some(b)) = (ts.get_mut(*id), ss.sums.get(r)) {
+                        *a = a.saturating_add(b);
                     }
-                    if let (Some(a), Some(b)) = (tk.get_mut(*id), sk.get(r)) {
-                        *a = a.saturating_add(*b);
+                    if let Some(a) = tk.get_mut(*id) {
+                        *a = a.saturating_add(ss.count(r, &sv.nonblank));
                     }
                 }
                 let (lo, hi) = (
@@ -1134,6 +1494,7 @@ impl Engine<'_, '_> {
                     *m = hi;
                 }
             }
+            let sums = sums.map(|(cur, s, k)| Sums::new(cur, s, k, &nonblank));
             vals.push(ValAgg {
                 label: sv.label.clone(),
                 col: *c,
@@ -1144,11 +1505,39 @@ impl Engine<'_, '_> {
                 max,
             });
         }
+        let mut dists = Vec::new();
+        for c in distinct {
+            let Some(sd) = src.distinct.iter().find(|v| v.col == *c) else {
+                return Ok(None);
+            };
+            let w = sd.words;
+            let mut bits = vec![0u64; rows.saturating_mul(w)];
+            for (r, id) in row_of.iter().enumerate() {
+                let (Some(from), Some(to)) = (
+                    sd.bits
+                        .get(r.saturating_mul(w)..r.saturating_add(1).saturating_mul(w)),
+                    bits.get_mut(id.saturating_mul(w)..id.saturating_add(1).saturating_mul(w)),
+                ) else {
+                    return Ok(None);
+                };
+                for (t, f) in to.iter_mut().zip(from) {
+                    *t |= *f;
+                }
+            }
+            dists.push(DistAgg {
+                col: *c,
+                label: sd.label.clone(),
+                data: Arc::clone(&sd.data),
+                words: w,
+                bits,
+            });
+        }
         Ok(Some(AggTable {
             grain,
             keys,
             count,
             values: vals,
+            distinct: dists,
             from: String::new(),
             build_ms: 0.0,
             id: 0,
@@ -1217,7 +1606,7 @@ impl Engine<'_, '_> {
                 .filter(|(_, s)| key_cols.iter().all(|x| has(s, *x)))
                 .filter(|(_, s)| match agg {
                     Agg::CountRows => true,
-                    Agg::Distinct | Agg::DistinctNoBlank => has(s, c),
+                    Agg::Distinct | Agg::DistinctNoBlank => has(s, c) || s.distinct.contains(&c),
                     _ => s.values.contains(&c),
                 })
                 .map(|(i, _)| i)
@@ -1265,6 +1654,11 @@ impl Engine<'_, '_> {
             .values
             .iter()
             .find(|v| v.col == c && v.data.values.len() == d.values.len());
+        // the column's bitmaps of distinct codes per row
+        let bitmaps = a
+            .distinct
+            .iter()
+            .find(|v| v.col == c && v.data.values.len() == d.values.len());
         let distinct_grain = match agg {
             Agg::CountRows => None,
             Agg::Sum | Agg::Avg => {
@@ -1281,6 +1675,8 @@ impl Engine<'_, '_> {
             }
             Agg::Distinct | Agg::DistinctNoBlank => match grain_of(c, d) {
                 Some(i) if a.grain.get(i).is_some_and(|g| g.code_of.is_some()) => Some(i),
+                // or the bitmaps of the codes met per row
+                _ if bitmaps.is_some() => None,
                 _ => return Ok(None),
             },
             _ => return Ok(None),
@@ -1404,22 +1800,22 @@ impl Engine<'_, '_> {
                 Acc::Blanks(b)
             }
             Agg::Sum | Agg::Avg => {
-                let Some((cur, sums, counts)) = val.and_then(|v| v.sums.as_ref()) else {
+                let Some((v, sums)) = val.and_then(|v| v.sums.as_ref().map(|x| (v, x))) else {
                     return Ok(None);
                 };
                 let mut s = vec![0i128; groups];
                 let mut k = vec![0u64; groups];
                 for r in 0..rows {
                     if let Some(g) = group_of_row(r) {
-                        if let (Some(a), Some(b)) = (s.get_mut(g), sums.get(r)) {
-                            *a = a.saturating_add(*b);
+                        if let (Some(a), Some(b)) = (s.get_mut(g), sums.sums.get(r)) {
+                            *a = a.saturating_add(b);
                         }
-                        if let (Some(a), Some(b)) = (k.get_mut(g), counts.get(r)) {
-                            *a = a.wrapping_add(*b);
+                        if let Some(a) = k.get_mut(g) {
+                            *a = a.wrapping_add(sums.count(r, &v.nonblank));
                         }
                     }
                 }
-                if *cur {
+                if sums.currency {
                     Acc::Cur { sums: s, counts: k }
                 } else {
                     Acc::Int { sums: s, counts: k }
@@ -1448,6 +1844,31 @@ impl Engine<'_, '_> {
                     }
                 }
                 Acc::Ranks { min, max, seen }
+            }
+            Agg::Distinct | Agg::DistinctNoBlank if distinct_grain.is_none() => {
+                let Some(bm) = bitmaps else { return Ok(None) };
+                let Some(mut s) = scan::Distinct::new(groups, d.values.len(), MAX_ENTRY_BYTES) else {
+                    return Ok(None);
+                };
+                let w = s.words();
+                if w != bm.words {
+                    return Ok(None);
+                }
+                for r in 0..rows {
+                    if let Some(g) = group_of_row(r)
+                        && let (Some(to), Some(from)) = (
+                            s.bits
+                                .get_mut(g.saturating_mul(w)..g.saturating_add(1).saturating_mul(w)),
+                            bm.bits
+                                .get(r.saturating_mul(w)..r.saturating_add(1).saturating_mul(w)),
+                        )
+                    {
+                        for (t, f) in to.iter_mut().zip(from) {
+                            *t |= *f;
+                        }
+                    }
+                }
+                Acc::Distinct(s)
             }
             Agg::Distinct | Agg::DistinctNoBlank => {
                 let Some(i) = distinct_grain else { return Ok(None) };
@@ -1539,6 +1960,8 @@ struct JobIn {
     config: AggConfig,
     /// The aggregations of this fact built for an earlier report ([`adopt`]).
     reuse: BTreeMap<ReuseKey, Arc<AggTable>>,
+    /// The file that keeps them between sessions (read before building, written after).
+    kept: Option<std::path::PathBuf>,
     cancel: Arc<AtomicBool>,
     activity: Arc<Activity>,
     /// The session's memory budget setting (`docs/beyond-ram.md`): the job's own columns and its
@@ -1597,10 +2020,32 @@ fn run_job(i: JobIn) -> Option<JobOut> {
         };
         let mut eng = Engine::new(&mut ctx);
         let t = eng.table_id(&i.table)?;
-        let (planned, ms) = eng.own_budget(|e| e.plan_fact(t, i.rows, &i.table, &i.derivation));
+        // a fact started eagerly (after a refresh) counts its rows here
+        let rows = if i.rows == 0 { eng.rows(t).ok()? } else { i.rows };
+        if rows < min_fact_rows(&i.config) {
+            let fact = FactAggs {
+                table: i.table.clone(),
+                rows,
+                notes: vec!["under the size floor".into()],
+                ..FactAggs::default()
+            };
+            return Some((fact, Vec::new()));
+        }
+        let (planned, ms) = eng.own_budget(|e| e.plan_fact(t, rows, &i.table, &i.derivation));
         let mut fact = planned.ok()?;
         fact.plan_ms = ms;
-        adopt(&mut fact, &lower, i.reuse);
+        let mut pool = i.reuse;
+        // the plan read only stored data (tables loaded from their partitions have no identity)
+        let kept = i
+            .kept
+            .as_ref()
+            .filter(|_| eng.ctx.st.literal.is_empty() || cfg!(test));
+        if let Some(path) = kept {
+            for (k, v) in eng.load_kept(path, rows, &lower) {
+                pool.entry(k).or_insert(v);
+            }
+        }
+        adopt(&mut fact, &lower, pool);
         let count = fact.slots.len();
         let mut state = AggState {
             key: i.key,
@@ -1611,13 +2056,8 @@ fn run_job(i: JobIn) -> Option<JobOut> {
         state.facts.insert(lower.clone(), fact);
         eng.ctx.st.aggs = Some(state);
         let mut bytes = 0usize;
-        // under a memory budget, at most a quarter of it
-        let max_bytes = eng
-            .ctx
-            .st
-            .memory
-            .budget()
-            .map_or(MAX_JOB_BYTES, |b| (b / 4).min(MAX_JOB_BYTES));
+        // planned within it; checked again against the tables as built
+        let max_bytes = eng.agg_byte_budget();
         for k in (0..count).rev() {
             if i.cancel.load(Ordering::Relaxed) {
                 return None;
@@ -1635,9 +2075,15 @@ fn run_job(i: JobIn) -> Option<JobOut> {
                 }
                 continue;
             }
-            if let Ok(Some(tab)) = eng.slot_table(&lower, k, t, i.rows, true) {
+            if let Ok(Some(tab)) = eng.slot_table(&lower, k, t, rows, true) {
                 bytes = bytes.saturating_add(tab.bytes());
             }
+        }
+        if let Some(path) = kept
+            && !i.cancel.load(Ordering::Relaxed)
+            && (eng.built_count(&lower) > 0 || !path.exists())
+        {
+            eng.save_kept(path, &lower, rows);
         }
     }
     if i.cancel.load(Ordering::Relaxed) {
@@ -1747,6 +2193,36 @@ impl Engine<'_, '_> {
             }
         }
     }
+}
+
+/// What of the model the aggregations depend on, for those kept between sessions: the tables
+/// (names, partitions), their columns (names, types, expressions, sources) and the
+/// relationships (columns, activity, direction, cardinalities). Measures, formats and names of
+/// objects that hold no data change nothing: aggregations are data. Each kept column is also
+/// checked against the dictionary it was built with when it is read back.
+fn structure_hash(m: &bicraft_model::SemanticModel) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for t in &m.tables {
+        t.name.hash(&mut h);
+        for p in &t.partitions {
+            p.source_type.hash(&mut h);
+            p.expression.hash(&mut h);
+        }
+        for c in &t.columns {
+            c.name.hash(&mut h);
+            format!("{:?}", c.data_type).hash(&mut h);
+            c.expression.hash(&mut h);
+            c.source_column.hash(&mut h);
+        }
+        0xffu8.hash(&mut h);
+    }
+    for r in &m.relationships {
+        (&r.from_table, &r.from_column, &r.to_table, &r.to_column).hash(&mut h);
+        (r.is_active, &r.cross_filtering_behavior).hash(&mut h);
+        (&r.from_cardinality, &r.to_cardinality).hash(&mut h);
+    }
+    h.finish()
 }
 
 /// Quiet time after the session's last evaluation before a background job works.
@@ -1885,10 +2361,23 @@ pub(in crate::preview) fn refresh_derivation(s: &crate::Session, st: &mut State)
 /// session changed since the report was last read): read before the session is synchronized.
 pub(in crate::preview) fn jobs_due(s: &crate::Session, st: &State) -> bool {
     enabled(&st.aggs_config)
-        && st
-            .aggs
-            .as_ref()
-            .is_some_and(|a| !a.wanted.is_empty() || a.revision != Some(s.revision))
+        && (s.preview.eager_pending()
+            || st
+                .aggs
+                .as_ref()
+                .is_some_and(|a| !a.wanted.is_empty() || a.revision != Some(s.revision)))
+}
+
+/// Aggregations built eagerly after `model.refresh` (`BICRAFT_AGG_EAGER`: on unless `0` / `off`
+/// / `false`): their jobs start once the refresh's answer is sent and work while the session is
+/// idle, as every job does.
+fn eager_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !bicraft_env::var("BICRAFT_AGG_EAGER")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "0" | "off" | "false" | "OFF" | "FALSE"))
+    })
 }
 
 pub(in crate::preview) fn start_jobs(s: &crate::Session, st: &mut State) {
@@ -1899,6 +2388,14 @@ pub(in crate::preview) fn start_jobs(s: &crate::Session, st: &mut State) {
     let Some(state) = st.aggs.as_mut() else {
         return;
     };
+    // after a refresh: every fact the report needs, its rows counted by the job
+    if s.preview.take_eager() && eager_on() {
+        for v in &state.derivation.visuals {
+            for f in &v.facts {
+                state.wanted.entry(f.to_lowercase()).or_insert(0);
+            }
+        }
+    }
     let wanted = std::mem::take(&mut state.wanted);
     if wanted.is_empty() {
         return;
@@ -1907,6 +2404,13 @@ pub(in crate::preview) fn start_jobs(s: &crate::Session, st: &mut State) {
         return;
     };
     let model_hash = st.model_hash(s);
+    let kept_dir = disk::dir();
+    let identity = if kept_dir.is_some() {
+        super::super::super::data_identity(s, st)
+    } else {
+        None
+    };
+    let shape = structure_hash(model);
     for (lower, rows) in wanted {
         let Some(state) = st.aggs.as_ref() else { return };
         if state.facts.contains_key(&lower) || state.jobs.contains_key(&lower) {
@@ -1926,7 +2430,7 @@ pub(in crate::preview) fn start_jobs(s: &crate::Session, st: &mut State) {
         let reuse: BTreeMap<ReuseKey, Arc<AggTable>> = state
             .reuse
             .iter()
-            .filter(|((f, _, _), _)| *f == lower)
+            .filter(|((f, _, _, _), _)| *f == lower)
             .map(|(k, t)| (k.clone(), Arc::clone(t)))
             .collect();
         let input = JobIn {
@@ -1951,6 +2455,10 @@ pub(in crate::preview) fn start_jobs(s: &crate::Session, st: &mut State) {
                 ..st.aggs_config
             },
             reuse,
+            kept: kept_dir
+                .as_deref()
+                .zip(identity)
+                .map(|(d, id)| disk::file(d, id, shape, &lower)),
             cancel: Arc::clone(&cancel),
             activity: Arc::clone(&st.activity),
             memory: st.memory.setting,
@@ -1995,11 +2503,12 @@ fn harvest(a: &mut AggState, d: &Derivation) {
         }
         for slot in fact.slots {
             if let Some(t) = slot.table {
-                a.reuse.insert((lower.clone(), slot.set, slot.values), t);
+                a.reuse
+                    .insert((lower.clone(), slot.set, slot.values, slot.distinct), t);
             }
         }
     }
-    a.reuse.retain(|(f, _, _), _| needed.contains(f));
+    a.reuse.retain(|(f, _, _, _), _| needed.contains(f));
 }
 
 /// The pool entries of fact `lower`, taken out of `reuse` (for a new plan of it).
@@ -2009,7 +2518,7 @@ fn take_reuse(
 ) -> BTreeMap<ReuseKey, Arc<AggTable>> {
     let (mine, rest): (BTreeMap<_, _>, BTreeMap<_, _>) = std::mem::take(reuse)
         .into_iter()
-        .partition(|((f, _, _), _)| f == lower);
+        .partition(|((f, _, _, _), _)| f == lower);
     *reuse = rest;
     mine
 }
@@ -2022,13 +2531,19 @@ fn adopt(fact: &mut FactAggs, lower: &str, mut pool: BTreeMap<ReuseKey, Arc<AggT
     if pool.is_empty() {
         return;
     }
-    let mut key: ReuseKey = (lower.to_string(), GrainSet::new(), BTreeSet::new());
+    let mut key: ReuseKey = (
+        lower.to_string(),
+        GrainSet::new(),
+        BTreeSet::new(),
+        BTreeSet::new(),
+    );
     for slot in &mut fact.slots {
         if slot.table.is_some() || slot.failed.is_some() {
             continue;
         }
         key.1 = slot.set.clone();
         key.2 = slot.values.clone();
+        key.3 = slot.distinct.clone();
         if let Some(t) = pool.remove(&key) {
             slot.table = Some(t);
             slot.reused = true;

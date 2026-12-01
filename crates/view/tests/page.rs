@@ -753,7 +753,8 @@ fn expanded_matrices_follow_the_renderer() {
         "if (opt.bottom && rowSub(p.length)) stack.push([p, true]);",
         "{ t: rowLabel(d), bold: true, ind: d }",
         "const bold = d < deepest",
-        "kind === 'shut' || (!opt.bottom && rowSub(d)) ? cellsOf(p, bold) : blankCells()",
+        "const filled = kind === 'shut' || (!opt.bottom && rowSub(d));",
+        "filled ? cellsOf(p, bold) : blankCells()",
         "nr && rowSub(0) && (engine || (nTop > 1 && anyAdd))",
         "return gridTable(box, ctx, heads, body, total, tops, true, lay);",
     ] {
@@ -804,6 +805,145 @@ fn matrix_plus_minus_buttons_follow_the_renderer() {
         "(c.btn ? matrixButton(P, c, x + pad + (c.ind || 0) * STEP_INDENT, y, hh, px, color) : 0)"
     ));
     assert!(g.contains("(c.btn ? px * 1.3 : 0)"));
+}
+
+#[test]
+fn drill_header_icons_follow_the_app() {
+    // crates/ui/src/drill.rs: a drillable visual's header icons (drill up, drill mode, go to the
+    // next level, expand all down one level) send the app's view.interact actions, are buttons
+    // a keyboard reaches with a screen-reader label, greyed from the snapshot's drill state
+    let js = script();
+    let d = function(js, "drillHead");
+    for needle in [
+        "const on = action === 'drill_mode' && dr.mode === true, enabled = !can || dr[can] === true",
+        "h('button', { type: 'button', class: 'dhb', title: label, 'aria-label': label, 'aria-pressed': action === 'drill_mode' && !sel ? String(on) : null, disabled: enabled ? null : ''",
+        "return Object.assign({ action: send, page: pk, visual: name }, role ? { role } : {});",
+        "if (e.key === 'Enter' || e.key === ' ') e.stopPropagation();",
+        "b.focus();",
+    ] {
+        assert!(d.contains(needle), "drillHead lacks {needle}");
+    }
+    for (action, can) in [
+        ("drill_up", "'can_up'"),
+        ("drill_mode", "null"),
+        ("drill_next", "'can_down'"),
+        ("drill_expand", "'can_down'"),
+    ] {
+        assert!(
+            js.contains(&format!("['{action}', {can}, [")),
+            "no header icon for {action}"
+        );
+    }
+    let labels = function(js, "drillLabel");
+    for label in [
+        "'Drill up'",
+        "'Turn drill mode on'",
+        "'Go to the next level'",
+        "'Expand all down one level'",
+    ] {
+        assert!(labels.contains(label), "no label {label}");
+    }
+    // shown on hover and on keyboard focus, only to a reader of a drillable visual
+    assert!(js.contains("if (ixOn() && isObj(v.drill)) box.append(drillHead(v, pk));"));
+    assert!(PAGE.contains(".vis:hover > .dh, .vis:focus-within > .dh { opacity: 1; pointer-events: auto; }"));
+}
+
+#[test]
+fn the_header_drills_the_selection_and_a_matrix_chooses_rows_or_columns() {
+    // crates/ui/src/drill.rs `header`: drill mode off and one point selected, the drill-mode icon
+    // sends drill_down without a point (the engine drills the selected point); a matrix with
+    // hierarchies on Rows and Columns (the snapshot's drill.roles) has a "Drill on" button whose
+    // role every icon sends
+    let js = script();
+    let d = function(js, "drillHead");
+    for needle in [
+        "const sel = dr.mode !== true && dr.can_down === true && oneSelected(v) != null;",
+        "const send = action === 'drill_mode' && sel ? 'drill_down' : action;",
+        "'Drill down on the selected point'",
+        "T('Explorer sur', 'Drill on')",
+        "DRILL_ROLE.set(pk + '/' + name, nextRole(v, role));",
+    ] {
+        assert!(d.contains(needle), "drillHead lacks {needle}");
+    }
+    let on = function(js, "drillOn");
+    assert!(on.contains("const d = obj(v.drill), roles = arr(d.roles).filter(isObj);"));
+    assert!(on.contains("return { role: str(r.role), dr: Object.assign({}, d, r) };"));
+    assert!(function(js, "oneSelected").contains("pts.length === 1"));
+    // the header leaves room for the More options (⋯) button at the right
+    assert!(PAGE.contains(".dh { position: absolute; top: 2px; right: 30px;"));
+}
+
+#[test]
+fn a_data_points_menu_follows_the_app() {
+    // crates/ui/src/drill.rs `menu`: right-click (or Shift+F10 / the context-menu key on a
+    // focused visual, for its selected point) opens Drill down, Drill up, Show next level, Expand
+    // to next level, a matrix's Expand / Collapse, Drill through to each page the point reaches,
+    // Show as a table and See records, each a view.interact action
+    let js = script();
+    let m = function(js, "ctxMenu");
+    for needle in [
+        "action: 'drill_down', point",
+        "action: 'drill_up'",
+        "action: 'drill_next'",
+        "action: 'drill_expand'",
+        "['matrix_expand', T('Développer', 'Expand')], ['matrix_collapse', T('Réduire', 'Collapse')]",
+        "Object.assign({ action, path }, base)",
+        "Object.assign({ action, level }, base)",
+        "Object.assign({ action, all: true }, base)",
+        "action: 'drillthrough', point, target: t.page",
+        "other ? { report: t.report } : {}",
+        "action: 'show_table'",
+        "action: 'records', point",
+        "role: 'menuitem', tabindex: '-1'",
+        "'aria-disabled': ok ? null : 'true'",
+        "role: 'menu', 'aria-label'",
+        "if (first) first.focus();",
+    ] {
+        assert!(m.contains(needle), "ctxMenu lacks {needle}");
+    }
+    // the drillthrough pages are those the point holds a field of, as the app filters them
+    assert!(m.contains("filter(t => arr(t.columns).some(c => cs.includes(c)))"));
+    // the keyboard: arrows, Home, End, Escape back to the visual
+    let k = function(js, "ctxKeys");
+    for key in ["'ArrowDown'", "'ArrowUp'", "'Home'", "'End'", "'Escape'"] {
+        assert!(k.contains(key), "ctxKeys lacks {key}");
+    }
+    assert!(
+        js.contains("if (!(e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) || !ixOn()) return;")
+    );
+    assert!(js.contains("ctxMenu(r.left + 8, r.top + 24, box.dataset.ixp, v, oneSelected(v), null, box);"));
+    // a point's hit carries its point; a matrix member's +/- its path
+    assert!(function(js, "ptAct").contains("act.ixPoint = { page: pk, visual: name, point: wide };"));
+    assert!(function(js, "matrixButton").contains("go.ixPath = c.btn.path;"));
+    // a cross-report drillthrough: followed by `view`, else a message naming the report
+    let dt = function(js, "drillThrough");
+    assert!(dt.contains("isObj(res.followed)"));
+    assert!(dt.contains("'This viewer shows one report: open '"));
+    // See records: a labelled modal dialog, Escape closes it
+    let rec = function(js, "seeRecords");
+    assert!(rec.contains("role: 'dialog', 'aria-modal': 'true', 'aria-label': title"));
+    assert!(rec.contains("if (e.key === 'Escape')"));
+}
+
+#[test]
+fn report_page_tooltips_are_drawn_by_the_server_and_kept_per_point() {
+    // crates/ui/src/drill.rs `tooltip`: after a dwell the engine evaluates the tooltip page under
+    // the point (view.interact tooltip); the server draws it (GET api/drawn/<page>) and the image
+    // shows under the pointer; each point's drawing is kept until the state or the file changes
+    let js = script();
+    let ask = function(js, "tipAsk");
+    assert!(ask.contains("ixSend({ action: 'tooltip', page: pk, visual: name, point }"));
+    assert!(ask.contains("fetch('api/drawn/' + index + VQ"));
+    assert!(ask.contains("TT.cache.set(key, d);"));
+    assert!(js.contains("const kept = TT.cache.get(key);"));
+    assert!(js.contains("ixSend({ action: 'tooltip', page: p, visual: '', point: null }"));
+    let valid = function(js, "tipValid");
+    assert!(valid.contains("if (TT.rev !== rev || (TT.seq != null && seq > TT.seq)) { TT.cache.clear();"));
+    // named for screen readers, the default tooltip hidden under it
+    let show = function(js, "tipShow");
+    assert!(show.contains("role: 'tooltip'"));
+    assert!(show.contains("alt: text"));
+    assert!(show.contains("if (def) def.style.display = 'none';"));
 }
 
 #[test]
@@ -921,4 +1061,53 @@ fn server_mode_uses_relative_urls_a_private_view_and_a_download_link() {
         s.matches("h('a', { class: 'obtn', id: 'download', href,").count(),
         1
     );
+}
+
+#[test]
+fn exports_go_through_the_interaction_route_and_the_download_route() {
+    let js = script();
+    // only with interactions, never in server mode (the commands write into the workspace there)
+    assert!(js.contains("const exportOn = () => !!IX_TOKEN && !DOWNLOAD;"));
+    let menu = function(js, "dataMenu");
+    for want in [
+        "'export_data'",
+        "'underlying'",
+        "'current_layout'",
+        "AllowSummarizedAndUnderlying",
+        "'None'",
+    ] {
+        assert!(menu.contains(want), "{want} not in dataMenu");
+    }
+    assert!(function(js, "pdfMenu").contains("'export_pdf'"));
+    // the file comes from the download route only, fetched with the page's token
+    let export = function(js, "ixExport");
+    assert!(export.contains(r"/^api\/download\/[0-9a-f]{32}$/"), "{export}");
+    assert!(export.contains("'X-Bicraft-Token': IX_TOKEN"));
+    assert!(export.contains("URL.createObjectURL(blob)"));
+    // the More options button is labelled and does not select the visual
+    let shell = function(js, "visualShell");
+    assert!(shell.contains("'aria-label'") && shell.contains("e.stopPropagation(); dataMenu"));
+    // on a drillable visual, one header row: the drill icons, then More options (no overlap)
+    let rendered = function(js, "renderedBox");
+    assert!(rendered.contains("if (dhb && more) box.append(h('div', { class: 'vh' }, dhb, more));"));
+    assert!(PAGE.contains(".vh > .dh, .vh > .vmore { position: static; }"));
+}
+
+#[test]
+fn panels_scatter_waterfall_and_matrix_points_follow_the_renderer() {
+    // G29, as `bicraft_render::hits`: a small-multiple panel's points are widened back to the
+    // visual's columns with the panel's value, and the panel highlights its own rows
+    let js = script();
+    assert!(function(js, "ptWide").contains("concat([{ c: p.c, v: p.v }])"));
+    assert!(function(js, "ptAct").contains("wide = ptWide(point)"));
+    assert!(function(js, "ptSel").contains("point = ptWide(point)"));
+    let sm = function(js, "smallMultiples");
+    assert!(sm.contains("IXB.panel = { c: ci, v: g.value }"));
+    assert!(sm.contains("filter((_, i) => i !== ci)) : null"));
+    assert!(!js.contains("IXB.off"));
+    // scatter points, waterfall steps and matrix value cells are data points
+    assert!(function(js, "scatterChart").contains("g.append(ixMark(svg('circle'"));
+    assert!(function(js, "waterfallChart").contains("ixMark(bar, v, cdPoint(cd, i, null)"));
+    assert!(function(js, "matrixBody").contains("lay.cellHits = cellHits"));
+    assert!(function(js, "gridTable").contains("for (const [i, pt, tip] of lay.cellHits[kk] || [])"));
 }

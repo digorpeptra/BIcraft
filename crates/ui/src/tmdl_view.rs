@@ -4,9 +4,14 @@
 //! (`tmdl.script`: the script fills the tab shown when it is empty, else a new tab), and Apply
 //! (`tmdl.apply`: the script's `createOrReplace`, one undo step). A failed Apply says why with
 //! the script's line and column, and Go to puts the cursor there; nothing is applied then.
+//! The tool bar also has the DAX query view's editing tools (Cut, Copy, Paste, Comment and
+//! Ctrl+/, Uncomment, Find and replace with Ctrl+F and Ctrl+H, the command palette;
+//! [`crate::dax_query_tools::edit_buttons`]), and Format (`tmdl.format`: the tab's script laid out
+//! anew by the TMDL writer, as Script writes one; a script that does not parse gets its error and
+//! Go to, as Apply's).
 //!
 //! The tabs and their text are pure view state, kept per document ([`crate::ribbon::DocUi`]);
-//! only Script and Apply reach the engine.
+//! only Script, Apply and Format reach the engine.
 
 use egui::text::{CCursor, CCursorRange};
 use egui::{CornerRadius, Id, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
@@ -24,6 +29,8 @@ use crate::widgets;
 pub const SCRIPT: &str = "tmdl.script";
 /// Apply.
 pub const APPLY: &str = "tmdl.apply";
+/// Format.
+pub const FORMAT: &str = "tmdl.format";
 /// Most script tabs of one document.
 pub const MAX_TABS: usize = 64;
 /// Longest tab name, in characters.
@@ -31,6 +38,8 @@ const MAX_NAME: usize = 100;
 /// Height of the tab strip and of the tool bar.
 const TABS_H: f32 = 32.0;
 const BAR_H: f32 = 40.0;
+/// Height of the find row.
+const FIND_H: f32 = 34.0;
 
 /// What an answer is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +48,8 @@ pub enum Step {
     Script,
     /// Apply of the tab (by id).
     Apply(u64),
+    /// Format of the tab (by id) whose text had this hash.
+    Format(u64, u64),
 }
 
 /// The answer of the last Apply.
@@ -72,6 +83,16 @@ pub struct TmdlView {
     pub focus: bool,
     /// Put the editor's cursor at this character on the next frame.
     goto: Option<usize>,
+    /// The find and replace row, when open ([`crate::dax_query_tools`], shared with the DAX
+    /// query view).
+    pub find: Option<crate::dax_query_tools::Find>,
+    /// A character the editor scrolls into view on the next frame (a find match).
+    pub reveal: Option<usize>,
+    /// The editor's selection (tab id, characters) as last seen while it had the keyboard, or
+    /// as a tool left it.
+    pub sel: Option<(u64, std::ops::Range<usize>)>,
+    /// A Paste waiting for the clipboard (tab id, the read's slot).
+    pub paste: Option<(u64, crate::canvas::ClipSlot)>,
 }
 
 impl TmdlView {
@@ -220,6 +241,11 @@ pub fn intercept(app: &mut App, id: &str, params: &Value) -> bool {
             apply(app);
             true
         }
+        FORMAT if params.get("script").is_none() => {
+            app.show_tab(View::Tmdl);
+            format(app);
+            true
+        }
         _ => false,
     }
 }
@@ -256,7 +282,35 @@ pub fn apply(app: &mut App) {
     }
 }
 
-/// The answer of a Script or an Apply.
+/// Format: the tab shown laid out anew (`tmdl.format`); nothing for an empty script.
+pub fn format(app: &mut App) {
+    let l = app.lang;
+    app.cmd.tmdl.ensure(l);
+    let v = &mut app.cmd.tmdl;
+    let Some(tab) = v.tabs.get_mut(v.active) else {
+        return;
+    };
+    if tab.text.trim().is_empty() {
+        app.status = l
+            .t(
+                "Script objects or write a TMDL script first.",
+                "Scriptez d'abord des objets ou écrivez un script TMDL.",
+            )
+            .to_string();
+        return;
+    }
+    let (id, script) = (tab.id, tab.text.clone());
+    let h = crate::dax_query::hash_of(&script);
+    app.run(
+        Call {
+            id: FORMAT,
+            params: json!({"script": script}),
+        },
+        Then::Tmdl(Step::Format(id, h)),
+    );
+}
+
+/// The answer of a Script, an Apply or a Format.
 pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
     let l = app.lang;
     match step {
@@ -271,6 +325,32 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
             }
             Err(e) => app.status = crate::app::clip(&e, 300),
         },
+        Step::Format(id, h) => {
+            let Some(t) = app.cmd.tmdl.by_id(id) else {
+                return;
+            };
+            match r {
+                Ok(v) => {
+                    // a text typed meanwhile wins
+                    if crate::dax_query::hash_of(&t.text) == h
+                        && let Some(text) = v.get("script").and_then(Value::as_str)
+                    {
+                        if text != t.text {
+                            t.text = text.to_string();
+                        }
+                        t.note = None;
+                        app.status = l.t("Script formatted.", "Script mis en forme.").to_string();
+                    }
+                }
+                Err(e) => {
+                    t.note = Some(Note {
+                        ok: false,
+                        at: position(&e),
+                        text: crate::app::clip(&e, 2000),
+                    });
+                }
+            }
+        }
         Step::Apply(id) => {
             let note = match r {
                 Ok(v) => Note {
@@ -324,11 +404,27 @@ pub fn keys(app: &mut App, ui: &Ui) -> bool {
     if app.tab != View::Tmdl || app.form.is_some() || app.palette.is_some() || app.confirm.is_some() {
         return false;
     }
-    let hit = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
+    use crate::dax_query_tools::{Comments, Pad};
+    use egui::{Key, Modifiers};
+    let (hit, comment, find, replace) = ui.input_mut(|i| {
+        (
+            i.consume_key(Modifiers::COMMAND, Key::Enter),
+            // with Shift held too (egui matches logically), as AZERTY types `/`
+            i.consume_key(Modifiers::COMMAND, Key::Slash),
+            i.consume_key(Modifiers::COMMAND, Key::F),
+            i.consume_key(Modifiers::COMMAND, Key::H),
+        )
+    });
     if hit {
         apply(app);
     }
-    hit
+    if comment {
+        crate::dax_query_tools::comment(app, Pad::Tmdl, Comments::Toggle);
+    }
+    if find || replace {
+        crate::dax_query_tools::open_find(app, Pad::Tmdl, replace);
+    }
+    hit || comment || find || replace
 }
 
 // --- drawing --------------------------------------------------------------------------------
@@ -339,6 +435,7 @@ enum Act {
     Apply,
     ScriptModel,
     Copy,
+    Format,
 }
 
 /// The view: the tool bar, the editor, the last Apply's answer, the tab strip.
@@ -346,6 +443,8 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let l = app.lang;
     let t = Tokens::of(app.prefs.theme);
     app.cmd.tmdl.ensure(l);
+    crate::dax_query_tools::poll_paste(app, crate::dax_query_tools::Pad::Tmdl);
+    let find_h = if app.cmd.tmdl.find.is_some() { FIND_H } else { 0.0 };
     let rect = ui.max_rect();
     let bar = Rect::from_min_size(rect.min, vec2(rect.width(), BAR_H));
     let strip = Rect::from_min_max(pos2(rect.min.x, rect.max.y - TABS_H), rect.max);
@@ -355,10 +454,10 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         0.0
     };
     let editor = Rect::from_min_max(
-        pos2(rect.min.x + 12.0, bar.max.y + 8.0),
+        pos2(rect.min.x + 12.0, bar.max.y + 8.0 + find_h),
         pos2(
             (rect.max.x - 12.0).max(rect.min.x + 52.0),
-            (strip.min.y - 8.0 - note_h).max(bar.max.y + 48.0),
+            (strip.min.y - 8.0 - note_h).max(bar.max.y + 48.0 + find_h),
         ),
     );
     let mut act = Act::None;
@@ -367,6 +466,14 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         .hline(bar.x_range(), bar.max.y - 0.5, Stroke::new(1.0, t.separator));
     let mut bui = ui.new_child(egui::UiBuilder::new().max_rect(bar.shrink2(vec2(12.0, 6.0))));
     tool_bar(app, &mut bui, &mut act);
+    if find_h > 0.0 {
+        let row = Rect::from_min_size(
+            pos2(rect.min.x + 12.0, bar.max.y + 4.0),
+            vec2((rect.width() - 24.0).max(40.0), find_h - 4.0),
+        );
+        let mut fui = ui.new_child(egui::UiBuilder::new().max_rect(row));
+        crate::dax_query_tools::find_row(app, &mut fui, crate::dax_query_tools::Pad::Tmdl);
+    }
     let mut eui = ui.new_child(egui::UiBuilder::new().max_rect(editor));
     editor_ui(app, &mut eui, editor);
     if note_h > 0.0 {
@@ -385,6 +492,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     match act {
         Act::None => {}
         Act::Apply => apply(app),
+        Act::Format => format(app),
         Act::ScriptModel => crate::ribbon::invoke(app, SCRIPT, json!({})),
         Act::Copy => {
             if let Some(q) = app.cmd.tmdl.active_tab() {
@@ -395,12 +503,13 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     }
 }
 
-/// Apply, Script model, Copy, and the applying mark.
+/// Apply, Script model, Copy, Format, and the applying mark.
 fn tool_bar(app: &mut App, ui: &mut Ui, act: &mut Act) {
     let l = app.lang;
     let t = Tokens::of(app.prefs.theme);
     let apply_ok = crate::ribbon::state(app, APPLY);
     let script_ok = crate::ribbon::state(app, SCRIPT);
+    let format_ok = crate::ribbon::state(app, FORMAT);
     let empty = app.cmd.tmdl.active_tab().is_none_or(|q| q.text.trim().is_empty());
     let applying = app.cmd.tmdl.active_tab().is_some_and(|q| q.applying);
     ui.horizontal_centered(|ui| {
@@ -449,6 +558,21 @@ fn tool_bar(app: &mut App, ui: &mut Ui, act: &mut Act) {
         {
             *act = Act::Copy;
         }
+        let can = format_ok.is_ok() && !empty;
+        let r = widgets::small_button(ui, Icon::Format, l.t("Format", "Mettre en forme"), can, false);
+        let tip = match &format_ok {
+            Err(e) => e.clone(),
+            Ok(()) => l
+                .t(
+                    "Lay the script out anew, as Script TMDL writes one",
+                    "Remettre le script en forme, comme Scripter TMDL l'écrit",
+                )
+                .to_string(),
+        };
+        if r.on_hover_text(tip).clicked() && can {
+            *act = Act::Format;
+        }
+        crate::dax_query_tools::edit_buttons(app, ui, crate::dax_query_tools::Pad::Tmdl);
         if applying {
             ui.spinner();
             ui.label(RichText::new(l.t("Applying…", "Application…")).color(t.text_dim));
@@ -457,6 +581,42 @@ fn tool_bar(app: &mut App, ui: &mut Ui, act: &mut Act) {
 }
 
 /// The editor of the tab shown, in the code font.
+/// The editor's id for tab `tab_id`.
+pub fn editor_id(tab_id: u64) -> Id {
+    Id::unique(("bicraft-tmdl-editor", tab_id))
+}
+
+/// The text of `text` in the code font, the find row's matches marked.
+fn marked_job(text: &str, t: &Tokens, wrap: f32, marks: &[crate::formula::Mark]) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = wrap;
+    let plain = egui::TextFormat {
+        font_id: crate::formula::mono(),
+        color: t.text,
+        ..Default::default()
+    };
+    let mut from = 0;
+    for m in marks {
+        let (Some(before), Some(hit)) = (text.get(from..m.range.start), text.get(m.range.clone())) else {
+            continue;
+        };
+        job.append(before, 0.0, plain.clone());
+        job.append(
+            hit,
+            0.0,
+            egui::TextFormat {
+                background: m.background,
+                underline: Stroke::new(1.0, m.line),
+                ..plain.clone()
+            },
+        );
+        from = m.range.end;
+    }
+    job.append(text.get(from..).unwrap_or(""), 0.0, plain);
+    job
+}
+
+/// The editor of the tab shown, in the code font; the find row's matches marked.
 fn editor_ui(app: &mut App, ui: &mut Ui, rect: Rect) {
     let l = app.lang;
     let t = Tokens::of(app.prefs.theme);
@@ -465,14 +625,27 @@ fn editor_ui(app: &mut App, ui: &mut Ui, rect: Rect) {
     let Some(tab_id) = v.active_tab().map(|q| q.id) else {
         return;
     };
-    let id = Id::unique(("bicraft-tmdl-editor", tab_id));
-    if v.focus {
+    let id = editor_id(tab_id);
+    // a click elsewhere (a tool bar button) takes the focus in its own frame: the editor takes it
+    // back on the next one, with the selection a tool left or the one it had
+    let clicking = ctx.input(|i| i.pointer.any_pressed() || i.pointer.any_released());
+    if v.focus && clicking {
+        ctx.request_repaint();
+    } else if v.focus {
         ctx.memory_mut(|m| m.request_focus(id));
         v.focus = false;
+        if let Some((_, r)) = v.sel.clone().filter(|(t, _)| *t == tab_id) {
+            crate::dax_query_tools::select(&ctx, id, r);
+        }
     }
     let goto = v.goto.take();
+    let reveal = v.reveal.take();
     let focused = ctx.memory(|m| m.has_focus(id));
-    let Some(tab) = v.tabs.get_mut(v.active) else {
+    let find = v.find.clone().filter(|f| !f.needle.is_empty());
+    let TmdlView {
+        tabs, active, sel, ..
+    } = v;
+    let Some(tab) = tabs.get_mut(*active) else {
         return;
     };
     egui::Frame::NONE
@@ -487,7 +660,13 @@ fn editor_ui(app: &mut App, ui: &mut Ui, rect: Rect) {
                 .max_height(rect.height() - 14.0)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    let o = egui::TextEdit::multiline(&mut tab.text)
+                    let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
+                        let s = buf.as_str();
+                        let tk = Tokens::get(ui.ctx());
+                        let marks = crate::dax_query_tools::marks(find.as_ref(), s, &tk);
+                        ui.fonts_mut(|f| f.layout_job(marked_job(s, &tk, wrap, &marks)))
+                    };
+                    let mut edit = egui::TextEdit::multiline(&mut tab.text)
                         .id(id)
                         .font(crate::formula::mono())
                         .code_editor()
@@ -497,15 +676,28 @@ fn editor_ui(app: &mut App, ui: &mut Ui, rect: Rect) {
                         .hint_text(l.t(
                             "Script TMDL from the Data pane or the Model explorer, or write createOrReplace and the objects under it",
                             "Scriptez du TMDL depuis le volet Données ou l'Explorateur de modèle, ou écrivez createOrReplace et les objets dessous",
-                        ))
-                        .show(ui);
+                        ));
+                    // the plain editor unless matches are to be marked
+                    if find.is_some() {
+                        edit = edit.layouter(&mut layouter);
+                    }
+                    let o = edit.show(ui);
                     o.response.response.widget_info(|| {
                         egui::WidgetInfo::labeled(egui::Role::TextInput, true, l.t("TMDL script", "Script TMDL"))
                     });
+                    if focused && let Some(r) = o.cursor_range {
+                        let (a, b) = (r.secondary.index.0, r.primary.index.0);
+                        *sel = Some((tab_id, a.min(b)..a.max(b)));
+                    }
                     if let Some(c) = goto {
                         let mut st = o.state.clone();
                         st.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(c))));
                         st.store(ui.ctx(), id);
+                        *sel = Some((tab_id, c..c));
+                    }
+                    if let Some(c) = reveal {
+                        let at = o.galley.pos_from_cursor(CCursor::new(c));
+                        ui.scroll_to_rect(at.translate(o.galley_pos.to_vec2()).expand(8.0), None);
                     }
                 });
         });

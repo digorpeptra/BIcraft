@@ -914,7 +914,7 @@ fn source_data(s: &Session, model: &SemanticModel) -> Result<Option<Data>, Strin
 /// the database and model object names (a project names them after itself), the
 /// engine-internal `RowNumber-…` columns (TMDL leaves them out) and the spelling of property
 /// names that differ only by letter case between serializations. None of it is user metadata.
-fn align_with_cache(model: &SemanticModel, cached: &SemanticModel) -> SemanticModel {
+pub(crate) fn align_with_cache(model: &SemanticModel, cached: &SemanticModel) -> SemanticModel {
     let mut out = model.clone();
     out.name.clone_from(&cached.name);
     match cached.extra.get("name") {

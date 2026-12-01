@@ -529,6 +529,132 @@ fn points_over_several_tables_and_slicers_together() {
     assert_eq!(rows(&s, &table).len(), 1);
 }
 
+/// Sales(Product, Region, Amount) many-to-one Product(Product, Category) and Region(Region,
+/// Country): two dimensions. Wheels & FR = 1100 (Bike 100, Car 1000), Wheels & DE = 50.5,
+/// Toys & DE = 5, Toys & FR = 3.
+fn two_dimensions() -> Session {
+    let mut s = Session::new();
+    let sales = r#"#table({"Product", "Region", "Amount"}, {{"Bike", "Paris", 100}, {"Bike", "Berlin", 50.5}, {"Car", "Paris", 1000}, {"Ball", "Berlin", 5}, {"Ball", "Paris", 3}})"#;
+    let product =
+        r#"#table({"Product", "Category"}, {{"Bike", "Wheels"}, {"Car", "Wheels"}, {"Ball", "Toys"}})"#;
+    let region = r#"#table({"Region", "Country"}, {{"Paris", "FR"}, {"Berlin", "DE"}})"#;
+    let steps = [
+        ("model.new", json!({"name": "Shop"})),
+        (
+            "table.add",
+            json!({"name": "Sales", "partition": {"source_type": "m", "expression": sales}}),
+        ),
+        (
+            "table.add",
+            json!({"name": "Product", "partition": {"source_type": "m", "expression": product}}),
+        ),
+        (
+            "table.add",
+            json!({"name": "Region", "partition": {"source_type": "m", "expression": region}}),
+        ),
+        (
+            "column.add",
+            json!({"table": "Sales", "name": "Product", "data_type": "string"}),
+        ),
+        (
+            "column.add",
+            json!({"table": "Sales", "name": "Region", "data_type": "string"}),
+        ),
+        (
+            "column.add",
+            json!({"table": "Sales", "name": "Amount", "data_type": "double"}),
+        ),
+        (
+            "column.add",
+            json!({"table": "Product", "name": "Product", "data_type": "string"}),
+        ),
+        (
+            "column.add",
+            json!({"table": "Product", "name": "Category", "data_type": "string"}),
+        ),
+        (
+            "column.add",
+            json!({"table": "Region", "name": "Region", "data_type": "string"}),
+        ),
+        (
+            "column.add",
+            json!({"table": "Region", "name": "Country", "data_type": "string"}),
+        ),
+        (
+            "measure.add",
+            json!({"table": "Sales", "name": "Total", "expression": "SUM(Sales[Amount])"}),
+        ),
+        (
+            "relationship.add",
+            json!({"from": "Sales[Product]", "to": "Product[Product]"}),
+        ),
+        (
+            "relationship.add",
+            json!({"from": "Sales[Region]", "to": "Region[Region]"}),
+        ),
+        ("report.new", json!({})),
+        ("page.add", json!({"display_name": "Main"})),
+    ];
+    for (id, p) in steps {
+        run(&mut s, id, p);
+    }
+    s
+}
+
+#[test]
+fn points_over_several_tables_select_exactly_the_clicked_points() {
+    // G29: Ctrl+click (Wheels, FR) then (Toys, DE) in a matrix whose fields come from two
+    // tables: the card and the chart see those two points only, not every combination of
+    // {Wheels, Toys} x {FR, DE} (1158.5)
+    let mut s = two_dimensions();
+    let main = page_name(&s, "Main");
+    let matrix = add_visual(
+        &mut s,
+        "Main",
+        "pivotTable",
+        json!([{"role": "Rows", "field": "Product[Category]"}, {"role": "Columns", "field": "Region[Country]"},
+               {"role": "Values", "field": "[Total]"}]),
+    );
+    let card = add_visual(
+        &mut s,
+        "Main",
+        "card",
+        json!([{"role": "Values", "field": "[Total]"}]),
+    );
+    let chart = add_visual(
+        &mut s,
+        "Main",
+        "clusteredColumnChart",
+        json!([{"role": "Category", "field": "Product[Category]"}, {"role": "Y", "field": "[Total]"}]),
+    );
+    let all = rows(&s, &chart);
+    act(
+        &mut s,
+        json!({"action": "select", "page": main, "visual": matrix,
+               "point": [{"c": 0, "v": "Wheels"}, {"c": 1, "v": "FR"}]}),
+    );
+    assert_eq!(rows(&s, &card), vec![json!([1100])]);
+    act(
+        &mut s,
+        json!({"action": "select", "page": main, "visual": matrix, "ctrl": true,
+               "point": [{"c": 0, "v": "Toys"}, {"c": 1, "v": "DE"}]}),
+    );
+    assert_eq!(rows(&s, &card), vec![json!([1105])]);
+    // the chart highlights each category's part of the two points, never more than its total
+    let snap = s.snapshot();
+    let v = visual_json(&snap, &chart);
+    assert_eq!(v["interaction"]["mode"], "highlight");
+    assert!(v["data"]["note"].is_null(), "{}", v["data"]);
+    assert_eq!(rows_of(&snap, &chart), all);
+    let hl = v["data"]["highlights"].as_array().cloned().unwrap();
+    for (r, h) in all.iter().zip(&hl) {
+        let (full, part) = (r[1].as_f64().unwrap(), h[1].as_f64().unwrap());
+        assert!(part <= full, "{r} {h}");
+        let want = if r[0] == "Wheels" { 1100.0 } else { 5.0 };
+        assert_eq!(part, want, "{r}");
+    }
+}
+
 #[test]
 fn apply_and_clear_all_slicers_buttons() {
     let mut s = shop();

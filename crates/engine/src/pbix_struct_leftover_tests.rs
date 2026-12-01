@@ -169,11 +169,17 @@ fn import_table_without_x(dir: &TempDir, keys: &[i64]) -> std::path::PathBuf {
             columns: vec![
                 ColumnValues {
                     name: "K".into(),
-                    values: keys.iter().map(|&k| CellValue::Int(k)).collect(),
+                    values: bicraft_vertipaq::CodedColumn::from_values(
+                        keys.iter().map(|&k| CellValue::Int(k)).collect(),
+                    )
+                    .unwrap(),
                 },
                 ColumnValues {
                     name: "L".into(),
-                    values: keys.iter().map(|&k| label(k)).collect(),
+                    values: bicraft_vertipaq::CodedColumn::from_values(
+                        keys.iter().map(|&k| label(k)).collect(),
+                    )
+                    .unwrap(),
                 },
             ],
         }],
@@ -303,11 +309,15 @@ fn tables_of_several_partitions_are_written_per_partition() {
             columns: vec![
                 ColumnValues {
                     name: "K".into(),
-                    values: (1..=5).map(CellValue::Int).collect(),
+                    values: bicraft_vertipaq::CodedColumn::from_values((1..=5).map(CellValue::Int).collect())
+                        .unwrap(),
                 },
                 ColumnValues {
                     name: "S".into(),
-                    values: ["a", "b", "a", "c", "d"].into_iter().map(text).collect(),
+                    values: bicraft_vertipaq::CodedColumn::from_values(
+                        ["a", "b", "a", "c", "d"].into_iter().map(text).collect(),
+                    )
+                    .unwrap(),
                 },
             ],
         }],

@@ -1,9 +1,11 @@
-//! Fuzz smoke test: mutated OData `$metadata` documents, entity-set pages, property values and
-//! `Web.Contents` URLs must give `Err` or values, never a panic, a hang or an unbounded
+//! Fuzz smoke test: mutated OData `$metadata` documents, entity-set pages (JSON light, verbose
+//! JSON, Atom XML), property values, `Web.Contents` URLs and HTML pages (`Web.Page`'s tables,
+//! `Html.Table`'s selectors) must give `Err` or values, never a panic, a hang or an unbounded
 //! allocation. Mirrors the `odata_payloads` cargo-fuzz target (docs/fuzzing.md).
 
+use bicraft_data::html;
 use bicraft_webdata::csdl::{self, Property};
-use bicraft_webdata::{fake, http, odata};
+use bicraft_webdata::{fake, http, legacy, odata};
 
 /// A column of every M type the connector reads.
 fn columns() -> Vec<Property> {
@@ -35,10 +37,26 @@ fn columns() -> Vec<Property> {
 }
 
 /// Every reader over one input (shared logic with the fuzz target): the `$metadata` parser, the
-/// URL checks, the value readers, an entity-set page.
+/// URL checks, the value readers, an entity-set page in each format, an HTML page's tables and
+/// selectors.
 fn exercise(data: &[u8]) {
+    let _ = legacy::from_atom(data, "http://h/s/X");
     if let Ok(text) = std::str::from_utf8(data) {
         let _ = csdl::parse(text);
+        let limits = html::Limits {
+            max_nodes: 100_000,
+            max_cells: 1_000_000,
+            ..html::Limits::default()
+        };
+        if let Ok(doc) = html::parse(text, &limits) {
+            let mut budget = 2_000_000u64;
+            for t in doc.table_nodes() {
+                let _ = doc.table(t, &limits, &mut budget);
+            }
+            if let Ok(s) = html::Selector::parse(text.get(..text.len().min(200)).unwrap_or("td")) {
+                let _ = doc.select(0, &s, &mut budget);
+            }
+        }
         if http::check_url(text).is_ok() {
             let _ = http::join_path(text, text);
             let _ = http::with_query(text, &[(text.to_string(), text.to_string())]);
@@ -61,6 +79,10 @@ fn seeds() -> Vec<Vec<u8>> {
             "bin":"AQID_w=="},{"s":null}],"@odata.nextLink":"X?$skiptoken=2"}"#
             .to_vec(),
         b"https://h.example.com/a/b?c=d e#f".to_vec(),
+        fake::SHOP_TABLES_PAGE.as_bytes().to_vec(),
+        br#"<feed xml:base="http://h/s/" xmlns="http://www.w3.org/2005/Atom" xmlns:d="http://schemas.microsoft.com/ado/2007/08/dataservices" xmlns:m="http://schemas.microsoft.com/ado/2007/08/dataservices/metadata"><link rel="self" href="X"/><entry><content><m:properties><d:i32 m:type="Edm.Int32">7</d:i32><d:b m:type="Edm.Boolean">true</d:b><d:s m:null="true"/></m:properties></content></entry><link rel="next" href="X?$skiptoken=2"/></feed>"#.to_vec(),
+        br#"{"d":{"results":[{"__metadata":{},"i64":"5","t":"/Date(-86400000)/","m":"1.5"}],"__next":"http://h/s/X?$skiptoken=1"}}"#.to_vec(),
+        b"TABLE > * > TR > :nth-child(2n+1), a[href^='x'] ~ span.k#i".to_vec(),
         br#"<edmx:Edmx><edmx:DataServices><Schema Namespace="N" Alias="a"><EntityType Name="T" BaseType="a.T"><Property Name="P" Type="a.T"/></EntityType><TypeDefinition Name="D" UnderlyingType="a.D"/><EntityContainer><EntitySet Name="S" EntityType="a.T"/></EntityContainer></Schema></edmx:DataServices></edmx:Edmx>"#.to_vec(),
     ]
 }
@@ -85,7 +107,16 @@ fn odata_payloads() {
         b"\"INF\"",
         b"9223372036854775808",
         b"[[[[[[[[",
+        b"<m:properties>",
+        b"<entry>",
+        b" m:null=\"true\"",
+        b"{\"d\":{\"results\":[",
+        b"<table><tr><td>",
+        b" colspan=1000 rowspan=0>",
+        b"&#x10FFFF;&eacute",
+        b":nth-last-of-type(-n+3)",
     ];
+
     smoke::run("odata_payloads", &seeds, dict, 20000, exercise);
 }
 

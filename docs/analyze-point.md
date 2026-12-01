@@ -11,25 +11,63 @@ ranking can differ from Desktop's. The answer says so in its `estimate` field.
   point** (French: *Analyser ce point*). The entry shows only when the right click landed on a data
   point. The answer window lists the ranked fields as a grid (sortable, copy as TSV) with the
   point, the change or the value and the skipped fields. From the palette or the visual's More options menu,
-  the command opens its form, where `kind`, `fields` and `top` can be set.
+  the command opens its form, where `kind`, `fields`, `measure`, `pairs`, `bins` and `top` can be
+  set. **Add the explanation as a visual** (French: *Ajouter l'explication en visuel*), in the
+  same right-click menu, adds the best explanation to the page (see below).
 - **MCP and CLI**: `run_command {id: "visual.analyze", params: {page, visual, point, kind?,
-  fields?, top?}}`. `point` is what the renderer's hit map gives a click, as `view.interact`
-  `select` takes it (`[{c, v}]`). The command is read-only, allowed in server mode and to readers.
+  fields?, measure?, pairs?, bins?, top?}}`. `point` is what the renderer's hit map gives a click,
+  as `view.interact` `select` takes it (`[{c, v}]`). The command is read-only, allowed in server
+  mode and to readers.
 
 ## What is compared
 
-The measure is the visual's first measure or aggregated column outside its tooltips. Every number
-comes from grouped queries through BIcraft's preview evaluator. The report's, the page's and the
-visual's filters apply, as do the reader's slicer selections and the model's relationships, so a
-column of a related table is a candidate like a column of the fact table. The point's other
-columns (a legend value) stay fixed.
+The measure is `measure` when given (any measure or aggregated column of the model), else the
+visual's first measure or aggregated column outside its tooltips. Every number comes from
+grouped queries through BIcraft's preview evaluator. The report's, the page's and the visual's
+filters apply, as do the reader's slicer selections and the model's relationships, so a column of
+a related table is a candidate like a column of the fact table. The point's other columns (a
+legend value) stay fixed.
 
-Candidates are the columns named in `fields`, or by default every visible column of the model
-except the point's columns, the measure's own column and decimal columns (amounts rather than
-categories). A field with more than 100 values under the points, fewer than two values, or one
-whose every value shows the whole measure (it does not filter it, for example a table with no
-relationship to the measure's) is skipped and listed in `skipped` with the reason. So is a field
-past the first 40 or past the 60-second budget.
+Candidates are the fields named in `fields` (columns, and measures), or by default every visible
+column of the model except the point's columns and the columns the measure reads (an
+aggregation's column, or the `Table[Column]` references of a measure's DAX: they explain the
+measure by definition), plus the visual's other values (tooltips included). A field with more
+than 100 values under the points, fewer than two values, or one whose every value shows the
+whole measure (it does not filter it, for example a table with no relationship to the measure's)
+is skipped and listed in `skipped` with the reason. So is a field past the first 40 or past the
+60-second budget. Each candidate says what it is in `kind`: `column`, `binned`, `pair` or
+`measure`, with its field or fields in `fields`.
+
+### Numeric columns in bins (`bins`)
+
+A decimal column, and a whole-number column with more than 100 values under the points, is cut
+into `bins` equal ranges (default 5; 2 to 20; `bins: 0` turns this off and leaves decimal columns
+out, as before). The ranges go from the column's smallest to its largest value under the visual's
+filters. The measure of each range is evaluated with that range as one more filter on the visual
+(at least the lower edge and below the upper edge; the last range includes its upper edge), so a
+measure that does not add up (an average, a distinct count) is still right. Each range is one
+member, named `low – high`; the candidate's `bins` gives the count of ranges used and the two
+ends. Blank values are in no range. A column the visual already filters is not cut (skipped with
+the reason).
+
+### Pairs of columns (`pairs`)
+
+With `pairs: true`, after the single fields, the four best columns scored as categories (not
+ranges) are paired, each pair scored as one field whose members are pairs of values
+(`member: [a, b]`). The joint split of two fields is at least as uneven as either of them, so
+pairs are only computed on request and should be read beside their single fields.
+
+### Other measures
+
+A measure candidate is scored on the same points, not split by members:
+
+- for a change, by how far it moved between the previous point and the point: its change over
+  the sum of its two values' sizes, from 0 to 1 (`measure_current`, `measure_previous`,
+  `measure_change`, and `same_direction` as the analyzed measure). A measure that did not move is
+  skipped;
+- for a distribution, by how far its ratio to the analyzed measure at the point is from that
+  ratio's mean over the other points: their difference over the sum of their sizes, from 0 to 1
+  (`ratio_at_point`, `ratio_elsewhere`).
 
 ### Increase or decrease (`kind: "change"`)
 
@@ -57,11 +95,33 @@ negative values has no shares and is skipped.
 
 ## Answer
 
-`{page, visual, kind, measure, point, change | value and other_points, candidates: [{field,
-score, member, members, …}], found, considered, skipped: [{field, reason}], estimate}`, best
-candidate first, at most `top` (default 10). A point that cannot be analyzed is an error with
-the reason, never an empty success. That covers no point, no measure, a change asked on a
-categorical axis, the first point, and no other point to compare with.
+`{page, visual, kind, measure, axis, point, change | value and other_points, candidates: [{field,
+fields, kind, score, member, members, bins?, …}], found, considered, skipped: [{field, reason}],
+bins, pairs, estimate}`, best candidate first, at most `top` (default 10). A point that cannot be
+analyzed is an error with the reason, never an empty success. That covers no point, no measure, a
+change asked on a categorical axis, the first point, and no other point to compare with.
+
+## Add the explanation as a visual
+
+`visual.add_analysis {page, visual, point, kind?, fields?, measure?, pairs?, bins?, rank?, x?, y?,
+width?, height?}` runs the same analysis and adds one explanation to the analyzed visual's page as
+a new visual, in one edit (one `edit.undo` step). `rank` picks the explanation (1 is the best);
+without it, the best one a visual can show. The chart is BIcraft's own choice, not Desktop's:
+
+- **a change**: a clustered column chart of the field (category) by the axis (legend), filtered
+  to the previous point and the point, so each value's two columns show its change;
+- **a distribution**: a 100% stacked column chart of the axis with the field as the legend, so the
+  point's split stands beside the other points';
+- **another measure**: a clustered column chart of the analyzed measure and that measure by the
+  axis (filtered to the two points for a change);
+- **a pair**: as its first field, filtered to its second field's member.
+
+The point's other columns (a legend value) filter the new visual to their values. Its title is
+`measure · field · previous → point` for a change and `measure · field · axis` for a distribution.
+It goes to the first free spot of the page unless `x` and `y` are given, at 480 × 300 unless
+`width` and `height` are. A field grouped into bins has no field of the model that shows its
+ranges, so a rank naming one is refused and nothing is added. The command changes the report:
+refused to readers, allowed in server mode.
 
 ## Explain an anomaly
 
@@ -101,9 +161,11 @@ estimate}`. `anomalies` lists the axis values the detection flags, at most 100.
 
 ## Not done
 
-- The answer is a list, not a visual added to the page.
-- Only the visual's first measure is analyzed. Measures as candidates, combinations of two
-  fields and numeric columns grouped into bins are not considered.
-- No comparison with Desktop's own results, for a point or an anomaly. An anomaly's
+- No comparison with Desktop's own results, for a point or an anomaly (rankings, the charts
+  Desktop adds, whether it bins numbers or pairs fields the same way). An anomaly's
   explanations are not kept in the report (Desktop's Explain by fields are not modelled), and a
   left click on its marker selects the point as on any line.
+- A field grouped into bins cannot be added as a visual (no model field shows its ranges);
+  `visual.explain_anomaly` takes columns only, without bins, pairs or measures.
+- A date axis's values are passed to the added visual's filter as the analysis gives them; only
+  number and text axes are covered by tests.

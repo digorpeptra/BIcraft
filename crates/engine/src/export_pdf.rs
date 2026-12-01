@@ -155,6 +155,7 @@ pub(crate) fn report_export_pdf(s: &Session, p: &Value) -> Result<Value, String>
             "as_of",
             "pdf_ua",
             "pdf_a",
+            "high_contrast",
         ],
     )?;
     let conf = bicraft_render::PdfConformance {
@@ -209,6 +210,7 @@ pub(crate) fn report_export_pdf(s: &Session, p: &Value) -> Result<Value, String>
         dirs.extend(std::env::split_paths(&env));
     }
     let system = opt_bool(p, "system_fonts")?.unwrap_or(true);
+    let high_contrast = opt_bool(p, "high_contrast")?.unwrap_or(false);
     let report = s
         .report
         .as_ref()
@@ -254,6 +256,7 @@ pub(crate) fn report_export_pdf(s: &Session, p: &Value) -> Result<Value, String>
         scale,
         system_fonts: system,
         culture: format_culture,
+        high_contrast,
         ..RenderOptions::default()
     };
     let doc = bicraft_render::render_pdf_as(&snap, &picked, &assets, &fonts, &opts, &title, conf)

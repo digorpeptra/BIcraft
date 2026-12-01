@@ -67,6 +67,17 @@ pub fn visible_to_readers(app: &App) -> bool {
         .unwrap_or(true)
 }
 
+/// Whether the Filters pane has its search box: the report's "Enable search for the Filters
+/// pane" (`report.settings.filter_pane_search` in the snapshot, `disableFilterPaneSearch`; on
+/// when absent). Off, the pane has no search box, for the author and the readers alike.
+pub fn search_enabled(app: &App) -> bool {
+    app.loaded
+        .as_ref()
+        .and_then(|l| l.snap.pointer("/report/settings/filter_pane_search"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}
+
 /// Whether the window is a reader's and the report hides the Filters pane from readers: then the
 /// pane and its rail icon are not shown.
 pub fn hidden_from_reader(app: &App) -> bool {
@@ -988,7 +999,12 @@ pub fn pane(app: &mut App, ui: &mut Ui) {
         return;
     }
     ui.add_space(4.0);
-    // Desktop's Filters pane has a search box under its title, over the cards
+    // Desktop's Filters pane has a search box under its title, over the cards, unless the report
+    // turns it off
+    let search = search_enabled(app);
+    if !search {
+        app.filters.find.clear();
+    }
     let mut find = egui::TextEdit::singleline(&mut app.filters.find)
         .hint_text(
             egui::RichText::new(l.t("Search", "Rechercher")).color(
@@ -1010,10 +1026,12 @@ pub fn pane(app: &mut App, ui: &mut Ui) {
     if let Some(c) = style.pane.foreground {
         find = find.text_color(c);
     }
-    let name = l.t("Search the filters", "Rechercher dans les filtres");
-    ui.add(find)
-        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, name));
-    ui.add_space(4.0);
+    if search {
+        let name = l.t("Search the filters", "Rechercher dans les filtres");
+        ui.add(find)
+            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, name));
+        ui.add_space(4.0);
+    }
     let Some(snap) = app.loaded.as_ref().map(|x| x.snap.clone()) else {
         return;
     };

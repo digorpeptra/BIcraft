@@ -676,6 +676,16 @@ impl FCtx {
             memo: RefCell::new(HashMap::new()),
         }
     }
+
+    /// The filters on table `t` alone, none reaching it through a relationship.
+    fn on_table(&self, t: TabId) -> FCtx {
+        FCtx {
+            filters: self.filters.iter().filter(|f| f.table == t).cloned().collect(),
+            rels: Vec::new(),
+            applied: self.applied,
+            memo: RefCell::new(HashMap::new()),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2292,8 +2302,19 @@ impl<'c, 'a> Engine<'c, 'a> {
     /// a variation `T[c].[v]`, the variation table's column.
     fn resolve_col(&mut self, e: &Expr, table: Option<&str>, name: &str, rc: &[RowB]) -> Result<ColId, Fail> {
         let addr = e as *const Expr as usize;
-        if let Some(c) = self.refs.get(&addr) {
-            return Ok(*c);
+        // an address can be reused by another expression built later (arguments made anew):
+        // the cached column counts only when its name and table are still the ones written
+        if let Some(c) = self.refs.get(&addr).copied()
+            && self.cols.get(c).is_some_and(|i| {
+                i.name.eq_ignore_ascii_case(name)
+                    && table.is_none_or(|t| {
+                        self.tabs
+                            .get(i.table)
+                            .is_some_and(|ti| ti.name.eq_ignore_ascii_case(t))
+                    })
+            })
+        {
+            return Ok(c);
         }
         if let Expr::Column {
             variation: Some(v), ..
@@ -4699,8 +4720,11 @@ pub(super) fn out_v(o: &Out) -> V {
 impl Engine<'_, '_> {
     /// The candidate rows of a visual or `SUMMARIZECOLUMNS` (codes of `groups`): the existing
     /// combinations of each table's group columns among the rows visible in `fc` (plus the
-    /// table's blank row when visible), crossed between tables.
-    fn combos(&mut self, fc: &FCtx, groups: &[ColId]) -> Result<Combos, Fail> {
+    /// table's blank row when visible), crossed between tables. With `own_table`, a table's
+    /// rows are narrowed only by the filters on its own columns, as the engine builds the
+    /// candidates of `SUMMARIZECOLUMNS` (Desktop 2.160: a filter on `Region` does not narrow
+    /// `Sales[Product]`).
+    fn combos(&mut self, fc: &FCtx, groups: &[ColId], own_table: bool) -> Result<Combos, Fail> {
         let mut by_table: Vec<(TabId, Vec<usize>)> = Vec::new();
         for (gi, c) in groups.iter().enumerate() {
             let t = self.col_table(*c)?;
@@ -4713,6 +4737,8 @@ impl Engine<'_, '_> {
         candidates.push(&[]);
         for (t, gis) in &by_table {
             let cols: Vec<ColId> = gis.iter().filter_map(|g| groups.get(*g).copied()).collect();
+            let own = own_table.then(|| fc.on_table(*t));
+            let fc = own.as_ref().unwrap_or(fc);
             let tuples = match self.store.is_some() {
                 true => self.combos_storage(fc, *t, &cols)?,
                 false => None,
@@ -4822,9 +4848,9 @@ impl Engine<'_, '_> {
         Ok(out)
     }
 
-    /// The filter-context filter of a condition over columns of one table (`Err`: why it is
-    /// not applied).
-    fn cond_filter(&mut self, c: &Cond) -> Result<Result<Filter, String>, Fail> {
+    /// The filter-context filters of a condition over columns (`Err`: why it is not applied):
+    /// one filter on their table, or [`Self::cross_filters`] when they come from several.
+    fn cond_filter(&mut self, c: &Cond) -> Result<Result<Vec<Filter>, String>, Fail> {
         let ops = c.operands();
         let mut cols: Vec<ColId> = Vec::new();
         for o in &ops {
@@ -4840,14 +4866,14 @@ impl Engine<'_, '_> {
             return Ok(Err("a condition without a column".into()));
         };
         let t = self.col_table(first)?;
-        for x in &cols {
-            if self.col_table(*x)? != t {
-                return Ok(Err("a condition over columns of several tables".into()));
-            }
-        }
         let Some(cc) = CCond::compile(c, &|o| ops.iter().position(|x| *x == o)) else {
             return internal();
         };
+        for x in &cols {
+            if self.col_table(*x)? != t {
+                return self.cross_filters(&cc, &cols);
+            }
+        }
         if cols.len() == 1 {
             let d = self.col(first)?;
             self.tick(d.values.len())?;
@@ -4856,11 +4882,11 @@ impl Engine<'_, '_> {
                 .iter()
                 .map(|x| cc.holds(std::slice::from_ref(&V::of_cell(x))))
                 .collect();
-            return Ok(Ok(Filter {
+            return Ok(Ok(vec![Filter {
                 table: t,
                 cols: Arc::new(cols),
                 kind: FKind::Codes(Arc::new(allowed)),
-            }));
+            }]));
         }
         let datas = cols.iter().map(|x| self.col(*x)).collect::<Result<Vec<_>, _>>()?;
         let n = self.rows(t)?;
@@ -4880,11 +4906,133 @@ impl Engine<'_, '_> {
             })
             .collect();
         m.push(cc.holds(&vec![V::Blank; cols.len()]));
-        Ok(Ok(Filter {
+        Ok(Ok(vec![Filter {
             table: t,
             cols: Arc::new(cols),
             kind: FKind::Rows(Arc::new(m)),
-        }))
+        }]))
+    }
+
+    /// A condition over columns of several tables (a data-point selection's whole tuples,
+    /// docs/view-snapshot.md "Interactions"): applied on each table whose active many-to-one
+    /// relationships reach every one of those tables (its expanded table holds all the columns,
+    /// where DAX applies a filter table over columns of several tables), its rows kept when
+    /// their related values meet the condition. A table that reaches another such table is left
+    /// out: the filter flows to it from that one. `Err` when no table reaches them all.
+    fn cross_filters(&mut self, cc: &CCond, cols: &[ColId]) -> Result<Result<Vec<Filter>, String>, Fail> {
+        let mut need: Vec<TabId> = Vec::new();
+        for c in cols {
+            let t = self.col_table(*c)?;
+            if !need.contains(&t) {
+                need.push(t);
+            }
+        }
+        let reaches = |e: &Self, from: TabId, to: &[TabId]| {
+            let ex = e.expanded(from);
+            to.iter().all(|t| ex.iter().any(|(x, _)| x == t))
+        };
+        let homes: Vec<TabId> = (0..self.tabs.len())
+            .filter(|t| reaches(self, *t, &need))
+            .collect();
+        let homes: Vec<TabId> = homes
+            .iter()
+            .copied()
+            .filter(|h| !homes.iter().any(|o| o != h && reaches(self, *h, &[*o])))
+            .collect();
+        if homes.is_empty() {
+            return Ok(Err(
+                "a condition over columns of several tables that no table's relationships reach together"
+                    .into(),
+            ));
+        }
+        let mut out = Vec::new();
+        for h in homes {
+            let n = self.rows(h)?;
+            self.tick(n.saturating_mul(cols.len()))?;
+            let mut values: Vec<Vec<V>> = Vec::with_capacity(cols.len());
+            for c in cols {
+                values.push(self.values_from(h, *c, n)?);
+            }
+            let mut m: Vec<bool> = (0..n)
+                .map(|row| {
+                    let vals: Vec<V> = values
+                        .iter()
+                        .map(|v| v.get(row).cloned().unwrap_or(V::Blank))
+                        .collect();
+                    cc.holds(&vals)
+                })
+                .collect();
+            m.push(cc.holds(&vec![V::Blank; cols.len()]));
+            out.push(Filter {
+                table: h,
+                cols: Arc::new(self.table_cols(h)),
+                kind: FKind::Rows(Arc::new(m)),
+            });
+        }
+        Ok(Ok(out))
+    }
+
+    /// The value of column `c` on the row related (many-to-one) to each of the `n` rows of
+    /// `home` (blank where no row is related): [`Self::related_value`] for a whole table, each
+    /// relationship's key map followed once.
+    fn values_from(&mut self, home: TabId, c: ColId, n: usize) -> Result<Vec<V>, Fail> {
+        let target = self.col_table(c)?;
+        let path = self.expanded(home);
+        let Some(pos) = path.iter().position(|(t, _)| *t == target) else {
+            return Ok(vec![V::Blank; n]);
+        };
+        let mut hops = Vec::new();
+        let mut at = pos;
+        while let Some((_, Some((r, from)))) = path.get(at) {
+            hops.push(*r);
+            match path.iter().position(|(t, _)| t == from) {
+                Some(p) => at = p,
+                None => break,
+            }
+        }
+        hops.reverse();
+        let mut cur: Vec<Option<u32>> = (0..n).map(|r| u32::try_from(r).ok()).collect();
+        for r in hops {
+            let Some(rel) = self.rels.get(r) else {
+                return internal();
+            };
+            let (fc, tc) = (rel.from, rel.to);
+            let fd = self.col(fc)?;
+            let map = self.rel_map(r, true)?;
+            let td = self.col(tc)?;
+            // the first row holding each key code
+            let first: Arc<Vec<u32>> = match td.rows_of_codes() {
+                Some(f) => f,
+                None => {
+                    let mut f = vec![NONE; td.values.len()];
+                    for (row, code) in td.codes.iter().enumerate() {
+                        if let (Some(s), Ok(row)) = (f.get_mut(*code as usize), u32::try_from(row))
+                            && *s == NONE
+                        {
+                            *s = row;
+                        }
+                    }
+                    Arc::new(f)
+                }
+            };
+            self.tick(n.saturating_add(td.codes.len()))?;
+            for x in &mut cur {
+                *x = x.and_then(|rw| {
+                    let code = fd.codes.get(rw as usize)?;
+                    let t = map.get(code as usize).copied().filter(|m| *m != NONE)?;
+                    first.get(t as usize).copied().filter(|r| *r != NONE)
+                });
+            }
+        }
+        let d = self.col(c)?;
+        Ok(cur
+            .iter()
+            .map(|rw| {
+                rw.and_then(|rw| d.codes.get(rw as usize))
+                    .and_then(|code| d.values.get(code as usize))
+                    .map_or(V::Blank, V::of_cell)
+            })
+            .collect())
     }
 
     /// The value of a measure or aggregation operand in `fc`.
@@ -4980,7 +5128,7 @@ impl Engine<'_, '_> {
         for it in items {
             if let Item::Cond(c) = it {
                 match self.cond_filter(c)? {
-                    Ok(f) => fc.filters.push(f),
+                    Ok(f) => fc.filters.extend(f),
                     Err(e) => ignored.push(e),
                 }
             }
@@ -5142,7 +5290,7 @@ pub(super) fn evaluate(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>) -> Result<G
     // candidate rows: existing combinations per table among the rows the outer filters leave,
     // crossed between tables
     let groups = eng.group_cols.clone();
-    let candidates = eng.combos(&base, &groups)?;
+    let candidates = eng.combos(&base, &groups, false)?;
 
     let has_values = fields.iter().take(shown).any(|f| !matches!(f, Field::Group(_)));
     let env = Env::new();

@@ -207,20 +207,26 @@ impl Calendar {
         })
     }
 
-    /// The columns of the table a calendar function returns: the primary columns, then the
-    /// time-related columns unless `fixed`.
+    /// The columns of the table a calendar function returns: the primary columns from the
+    /// finest unit to the coarsest (the engine's order: Date, Week, Month, Quarter, Year), then
+    /// the time-related columns unless `fixed`.
     fn result_cols(&self, fixed: bool) -> Vec<ColId> {
+        let rank = |u: &str| UNIT_ORDER.iter().position(|x| *x == u).unwrap_or(0);
+        let mut primary: Vec<(usize, ColId)> = self
+            .groups
+            .iter()
+            .filter_map(|(u, cols)| Some((rank(u.as_deref()?), *cols.first()?)))
+            .collect();
+        primary.sort_by_key(|p| std::cmp::Reverse(p.0));
         let mut out: Vec<ColId> = Vec::new();
-        for (u, cols) in &self.groups {
-            let add: Vec<ColId> = match u {
-                Some(_) => cols.first().copied().into_iter().collect(),
-                None if !fixed => cols.clone(),
-                None => Vec::new(),
-            };
-            for c in add {
-                if !out.contains(&c) {
-                    out.push(c);
-                }
+        let related = self
+            .groups
+            .iter()
+            .filter(|(u, _)| u.is_none() && !fixed)
+            .flat_map(|(_, cols)| cols.iter().copied());
+        for c in primary.into_iter().map(|(_, c)| c).chain(related) {
+            if !out.contains(&c) {
+                out.push(c);
             }
         }
         out
@@ -342,7 +348,7 @@ fn finer_units(unit: &str) -> &'static [&'static str] {
 }
 
 /// Where the run of items `s..=e` (0-based, of `n_src` items) lands among `n_dst` items (see
-/// `DATEADD` in the module docs).
+/// `DATEADD` in the module docs), once per item: two items can land on the same one.
 fn map_run(s: usize, e: usize, n_src: usize, n_dst: usize, ext: Extension, trunc: Truncation) -> Vec<usize> {
     let (Some(last_src), Some(last_dst)) = (n_src.checked_sub(1), n_dst.checked_sub(1)) else {
         return Vec::new();
@@ -350,21 +356,22 @@ fn map_run(s: usize, e: usize, n_src: usize, n_dst: usize, ext: Extension, trunc
     if s == 0 && e == last_src {
         // the whole period: the whole target period
         (0..=last_dst).collect()
-    } else if e == last_src && ext == Extension::EndAligned {
-        let len = e.saturating_sub(s);
-        (last_dst.saturating_sub(len)..=last_dst).collect()
     } else if e == last_src && ext == Extension::Extending && n_dst > n_src {
         (s..=last_dst).collect()
     } else {
-        let mut out: Vec<usize> = (s..=e)
+        // each item keeps its index; ENDALIGNED moves the period's last item to the target's
+        // last one (the engine: February 25–28 a month on is March 25, 26, 27 and 31)
+        (s..=e)
+            .map(|i| match ext {
+                Extension::EndAligned if i == last_src => last_dst,
+                _ => i,
+            })
             .filter_map(|i| match (i <= last_dst, trunc) {
                 (true, _) => Some(i),
                 (false, Truncation::Anchored) => Some(last_dst),
                 (false, Truncation::Blanks) => None,
             })
-            .collect();
-        out.dedup();
-        out
+            .collect()
     }
 }
 
@@ -459,8 +466,8 @@ fn shift(
             }
         }
     }
+    // once per shifted position: the engine keeps a position two positions land on twice
     out.sort_unstable();
-    out.dedup();
     out
 }
 
@@ -730,8 +737,12 @@ impl Engine<'_, '_> {
             .map(|(_, p)| *p))
     }
 
-    /// The table a calendar function returns: the calendar's rows at the positions `picked`, as
-    /// its primary columns (and time-related ones unless `fixed`).
+    /// The table a calendar function returns: every row of the calendar's table at the
+    /// positions `picked`, as its primary columns (and time-related ones unless `fixed`), once
+    /// per time a position is picked, in the calendar's order. Rows are not made distinct: the
+    /// engine returns one row per row of the table (`DATESYTD` of a calendar without a Date
+    /// category has a row per day of its months) and per shifted position (`DATEADD` of March 30
+    /// and 31 to April has April 30 twice).
     fn cal_result(
         &mut self,
         cal: &Calendar,
@@ -743,10 +754,10 @@ impl Engine<'_, '_> {
         if cols.is_empty() {
             return dax_error(format!("the calendar '{}' has no category", cal.name));
         }
-        let mut on = vec![false; rows.count];
+        let mut times = vec![0usize; rows.count];
         for p in picked {
-            if let Some(slot) = on.get_mut(*p as usize) {
-                *slot = true;
+            if let Some(slot) = times.get_mut(*p as usize) {
+                *slot = slot.saturating_add(1);
             }
         }
         let mut datas = Vec::with_capacity(cols.len());
@@ -754,32 +765,30 @@ impl Engine<'_, '_> {
             datas.push(self.col(*c)?);
         }
         self.tick(rows.ord.len().saturating_mul(cols.len()))?;
-        let mut seen: HashSet<Vec<u32>> = HashSet::new();
-        let mut out: Vec<Vec<V>> = Vec::new();
-        let mut order: Vec<(u32, usize)> = Vec::new();
-        for (r, pos) in rows.ord.iter().enumerate() {
-            if !on.get(*pos as usize).copied().unwrap_or(false) {
-                continue;
-            }
-            let key: Vec<u32> = datas.iter().map(|d| d.codes.get(r).unwrap_or(0)).collect();
-            if !seen.insert(key.clone()) {
-                continue;
-            }
-            let vals = datas
+        // the rows at picked positions, in the calendar's order (then the table's)
+        let mut at: Vec<(u32, usize)> = rows
+            .ord
+            .iter()
+            .enumerate()
+            .filter(|(_, pos)| times.get(**pos as usize).is_some_and(|t| *t > 0))
+            .map(|(r, pos)| (*pos, r))
+            .collect();
+        at.sort_unstable();
+        let total = at.iter().fold(0usize, |n, (pos, _)| {
+            n.saturating_add(times.get(*pos as usize).copied().unwrap_or(0))
+        });
+        self.tick(total.saturating_mul(cols.len()))?;
+        let mut sorted: Vec<Vec<V>> = Vec::with_capacity(total);
+        for (pos, r) in at {
+            let vals: Vec<V> = datas
                 .iter()
-                .zip(&key)
-                .map(|(d, code)| d.values.get(*code as usize).map_or(V::Blank, V::of_cell))
+                .map(|d| {
+                    let code = d.codes.get(r).unwrap_or(0);
+                    d.values.get(code as usize).map_or(V::Blank, V::of_cell)
+                })
                 .collect();
-            order.push((*pos, out.len()));
-            out.push(vals);
-        }
-        // in the calendar's order
-        order.sort_by_key(|(p, i)| (*p, *i));
-        let mut sorted: Vec<Vec<V>> = Vec::with_capacity(out.len());
-        let mut slots: Vec<Option<Vec<V>>> = out.into_iter().map(Some).collect();
-        for (_, i) in order {
-            if let Some(v) = slots.get_mut(i).and_then(Option::take) {
-                sorted.push(v);
+            for _ in 0..times.get(pos as usize).copied().unwrap_or(0) {
+                sorted.push(vals.clone());
             }
         }
         Ok(Tab::tuples(cols.into_iter().map(TCol::of).collect(), sorted))
@@ -810,6 +819,15 @@ impl Engine<'_, '_> {
                 _ => format!("{f}() takes at most {max_args} arguments with a calendar"),
             });
         }
+        let date_less = cal.primary("date").is_none();
+        if date_less
+            && (up.starts_with("STARTOF")
+                || up.starts_with("ENDOF")
+                || matches!(up, "FIRSTDATE" | "LASTDATE"))
+        {
+            // the engine refuses them over a calendar without a Date category (Desktop 2.160)
+            return dax_error(format!("{f}(): the calendar '{}' has no Date category", cal.name));
+        }
         let rows = self.cal_rows(cal)?;
         let picked: Vec<u32> = match up {
             "DATESBETWEEN" => {
@@ -837,14 +855,20 @@ impl Engine<'_, '_> {
                 };
                 let keys = self.period_keys(cal, unit, f)?;
                 let per = self.periods(&rows, &keys)?;
-                match self.cal_day(cal, &rows, &start, f)? {
-                    None => Vec::new(),
-                    Some(_) if k == 0 => Vec::new(),
+                let last = u32::try_from(rows.count.saturating_sub(1)).unwrap_or(u32::MAX);
+                // the engine: a blank start is the calendar's first day; a start the calendar
+                // does not have (also a date with a time) filters nothing, every day is returned
+                let day = match start {
+                    V::Blank => (rows.count > 0).then_some(0),
+                    _ => self.cal_day(cal, &rows, &start, f)?,
+                };
+                match day {
+                    _ if k == 0 || rows.count == 0 => Vec::new(),
+                    None => (0..=last).collect(),
                     Some(st) => {
                         let bound = shift(&per, &[], &[st], k, ext, Truncation::Anchored)
                             .last()
                             .copied();
-                        let last = u32::try_from(rows.count.saturating_sub(1)).unwrap_or(u32::MAX);
                         if k < 0 {
                             // (boundary, start]
                             let lo = bound.map_or(0, |b| b.saturating_add(1));
@@ -896,6 +920,24 @@ impl Engine<'_, '_> {
                                 ));
                             }
                         };
+                        if date_less {
+                            // positions are periods of the calendar's finest unit: shifting them
+                            // by a coarser unit needs the category that numbers them within it
+                            // (Month of Year for a year); the engine refuses a month-grain
+                            // calendar without Month of Quarter shifted by quarters
+                            let finest = ["week", "month", "quarter", "year"]
+                                .into_iter()
+                                .find(|u| cal.keys(unit_sets(u)).is_some());
+                            if let Some(pu) = finest
+                                && pu != unit
+                                && cal.primary(&format!("{pu}of{unit}")).is_none()
+                            {
+                                return dax_error(format!(
+                                    "{f}(): the calendar '{}' has no Date category and no {pu} of {unit} category",
+                                    cal.name
+                                ));
+                            }
+                        }
                         let keys = self.period_keys(cal, unit, f)?;
                         let per = self.periods(&rows, &keys)?;
                         let levels = self.shift_levels(cal, &rows, unit)?;

@@ -50,7 +50,7 @@ fn table(name: &str, tag: u32, columns: Vec<Column>) -> Table {
 fn values(name: &str, v: Vec<Cell>) -> ColumnValues {
     ColumnValues {
         name: name.into(),
-        values: v,
+        values: bicraft_vertipaq::CodedColumn::from_values(v).unwrap(),
     }
 }
 
@@ -237,7 +237,7 @@ fn synthetic_pbix_structural_refusals() {
     let e = ed.write(&m, &StructuralData::default()).unwrap_err().to_string();
     assert!(e.contains("no data was supplied"), "{e}");
     let mut bad = data(vec![Cell::Int(1)]);
-    bad.tables[1].columns[0].values = vec![text("x")];
+    bad.tables[1].columns[0].values = bicraft_vertipaq::CodedColumn::from_values(vec![text("x")]).unwrap();
     assert!(ed.write(&m, &bad).is_err());
     // One-to-many (the "one" side first) is refused; many-to-many is written.
     m.relationships[0].from_cardinality = Some("one".into());
@@ -713,4 +713,112 @@ fn synthetic_pbix_table_of_several_partitions() {
             .unwrap(),
         (0..5).map(Cell::Int).collect::<Vec<_>>()
     );
+}
+
+/// `SegmentMapStorage` rows of a package: (`RecordCount`, `SegmentCount`, `Type`).
+fn segment_maps(pkg: &Package) -> Vec<(i64, i64, i64)> {
+    let (rows, _) = storage(pkg, "SegmentMapStorage", "(none)");
+    rows.iter()
+        .map(|r| {
+            (
+                int_of(r, "RecordCount"),
+                int_of(r, "SegmentCount"),
+                int_of(r, "Type"),
+            )
+        })
+        .collect()
+}
+
+/// G50: tables of several segments, with the segment size lowered so the boundaries are cheap to
+/// reach: a table that fills its segments exactly, one with a short last segment, runs of equal
+/// values and blanks across the boundaries, and a table of two partitions whose first one is one
+/// full segment. Every value and row number reads back, with one segment-map row per segment
+/// count.
+#[test]
+fn synthetic_pbix_tables_of_several_segments() {
+    use bicraft_pbix::structural::PartitionRows;
+    const SEGMENT: u64 = 1000;
+    let pkg = bicraft_pbix::synthetic::pbix(&bicraft_pbix::synthetic::storage_database().unwrap()).unwrap();
+    let mut m = read_model(&pkg).unwrap();
+    let columns = |tag: u32| {
+        vec![
+            col("K", DataType::Int64, tag),
+            col("S", DataType::String, tag + 1),
+            col("A", DataType::Double, tag + 2),
+        ]
+    };
+    let rows_of = |n: i64| {
+        vec![
+            values("K", (0..n).map(Cell::Int).collect()),
+            values("S", (0..n).map(|i| text(&format!("s{}", i / 700))).collect()),
+            values(
+                "A",
+                (0..n)
+                    .map(|i| {
+                        if i % 997 == 0 || (999..=1001).contains(&i) {
+                            Cell::Null
+                        } else {
+                            Cell::Real((i % 13) as f64 / 4.0)
+                        }
+                    })
+                    .collect(),
+            ),
+        ]
+    };
+    // Exactly two segments, three with a short last one, and two partitions (1000 + 1501).
+    let sizes = [("Exact", 2000i64), ("Short", 2501), ("Parts", 2501)];
+    for (k, (name, _)) in sizes.iter().enumerate() {
+        let mut t = table(name, 20 + k as u32, columns(200 + 10 * k as u32));
+        if *name == "Parts" {
+            let mut p2 = t.partitions[0].clone();
+            p2.name = "Parts2".into();
+            p2.expression = Some("#table({}, {}) // Parts2".into());
+            t.partitions.push(p2);
+        }
+        m.tables.push(t);
+    }
+    let data = StructuralData {
+        tables: sizes
+            .iter()
+            .map(|(name, n)| TableValues {
+                name: (*name).into(),
+                columns: rows_of(*n),
+            })
+            .collect(),
+        columns: vec![],
+    };
+    let parts = [PartitionRows {
+        table: "Parts".into(),
+        rows: vec![1000, 1501],
+    }];
+    let bytes = editor(&pkg)
+        .with_segment_rows(SEGMENT)
+        .write_partitioned(&m, &data, &parts, Some(NOW))
+        .unwrap();
+    let mut p = pkg.clone();
+    p.put(DATA_MODEL, bytes, true);
+    let back = read_model(&p).unwrap();
+    assert!(editor(&p).changes(&back).is_empty());
+    let e = editor(&p);
+    for (name, n) in sizes {
+        assert_eq!(e.row_count(name).unwrap(), Some(n as u64), "{name}");
+        for c in rows_of(n) {
+            assert_eq!(
+                e.column_values(name, &c.name).unwrap(),
+                c.values,
+                "{name}[{}]",
+                c.name
+            );
+        }
+        assert_eq!(
+            e.column_values(name, bicraft_metadata::ROW_NUMBER_NAME).unwrap(),
+            (0..n).map(Cell::Int).collect::<Vec<_>>(),
+            "{name}"
+        );
+    }
+    let maps = segment_maps(&p);
+    // One partition: 2 and 3 segments (type 1); the two partitions: 1 + 2 segments.
+    for want in [(2000, 2, 1), (2501, 3, 1), (1000, 1, 3), (1501, 2, 1)] {
+        assert!(maps.contains(&want), "{want:?} not in {maps:?}");
+    }
 }

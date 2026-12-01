@@ -38,7 +38,9 @@ impl ToolResult {
         }
     }
 
-    /// The text shown to the model: the message for plain errors, else the pretty JSON.
+    /// The text shown to the model: the message for plain errors, else the compact JSON (the
+    /// same bytes as the structured content: a large result is not written, sent and read a
+    /// third time over as indentation).
     pub fn text(&self) -> String {
         if self.is_error
             && let Some(Value::String(m)) = self.structured.get("error")
@@ -46,7 +48,7 @@ impl ToolResult {
         {
             return m.clone();
         }
-        serde_json::to_string_pretty(&self.structured).unwrap_or_default()
+        serde_json::to_string(&self.structured).unwrap_or_default()
     }
 
     /// [`ToolResult::to_value`] without copying the structured result (it is moved in).
@@ -67,14 +69,16 @@ impl ToolResult {
 
     /// The JSON-RPC response line `{"jsonrpc":"2.0","id":…,"result":…}` carrying this result,
     /// byte for byte what serializing `{"jsonrpc", "id", "result": into_value()}` gives, written
-    /// straight from the structured result: no copy of it, and its pretty text escaped as it is
-    /// produced instead of being built as a string first. `None` when that is not possible
-    /// (a result with image blocks): the caller builds the value.
+    /// straight from the structured result: no copy of it, serialized once (its text is the same
+    /// bytes, escaped in one pass). `None` when that is not possible (a result with image
+    /// blocks): the caller builds the value.
     pub fn response_line(&self, id: &Value) -> Option<String> {
         if self.structured.get("pages").is_some() {
             return None;
         }
-        let mut out: Vec<u8> = Vec::new();
+        let compact = serde_json::to_vec(&self.structured).ok()?;
+        // the escaped text is at least as long as the compact form
+        let mut out: Vec<u8> = Vec::with_capacity(compact.len().saturating_mul(2).saturating_add(128));
         out.extend_from_slice(br#"{"jsonrpc":"2.0","id":"#);
         serde_json::to_writer(&mut out, id).ok()?;
         out.extend_from_slice(br#","result":{"content":[{"type":"text","text":"#);
@@ -82,12 +86,12 @@ impl ToolResult {
             Some(m) => serde_json::to_writer(&mut out, m).ok()?,
             None => {
                 out.push(b'"');
-                serde_json::to_writer_pretty(Escaped(&mut out), &self.structured).ok()?;
+                std::io::Write::write_all(&mut Escaped(&mut out), &compact).ok()?;
                 out.push(b'"');
             }
         }
         out.extend_from_slice(br#"}],"structuredContent":"#);
-        serde_json::to_writer(&mut out, &self.structured).ok()?;
+        out.extend_from_slice(&compact);
         out.extend_from_slice(if self.is_error {
             br#","isError":true}}"#
         } else {
@@ -119,7 +123,7 @@ impl ToolResult {
                 "isError": self.is_error,
             });
         }
-        let text = serde_json::to_string_pretty(&structured).unwrap_or_default();
+        let text = serde_json::to_string(&structured).unwrap_or_default();
         let mut content = vec![json!({"type": "text", "text": text})];
         content.extend(images);
         json!({"content": content, "structuredContent": structured, "isError": self.is_error})
@@ -723,7 +727,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "description": "Refresh the open PBIP project's import tables with bicraft itself, into its own data snapshot <Name>.SemanticModel/.pbi/bicraft-data.bin (never .pbi/cache.abf): M queries in bicraft's Power Query evaluator, external connectors only when allowed (Databricks through the SQL Statement Execution API of the warehouse in the query's HTTP path; column selections, simple filters and row limits fold into the SQL), then calculated tables and columns in its DAX evaluator. The Databricks token is read by the server from its environment variable BICRAFT_DATABRICKS_TOKEN, set by the user; never pass a token in a parameter. Nothing is written unless every import table loads. evaluate_dax_query and render_page then read the refreshed data. Returns {path, refreshed_at, tables: [{table, origin, rows, statements: [{sql, rows, ms}]}], kept, skipped, not_computed, warnings}.",
             "inputSchema": schema(json!({
                 "tables": {"type": "array", "items": {"type": "string"}, "description": "Tables to refresh (default every table); the other tables of the previous snapshot are kept"},
-                "allow_connectors": {"type": "array", "items": {"type": "string", "enum": ["databricks", "sqlserver", "web", "odata"]}, "description": "External connectors bicraft may run (default none: a query that reads one fails)"},
+                "allow_connectors": {"type": "array", "items": {"type": "string", "enum": ["databricks", "snowflake", "sqlserver", "web", "odata"]}, "description": "External connectors bicraft may run (default none: a query that reads one fails)"},
                 "external_links": boolean("Databricks: fetch large results through presigned cloud-storage links (default false: inline results, network only to the workspace host)"),
                 "data_root": string("The only folder File.Contents / Folder.* may read"),
             }), &[]),

@@ -251,6 +251,7 @@ fn reasons_and_places_in_french() {
         Need::Report,
         Need::NoReport,
         Need::Data,
+        Need::Stats,
         Need::Undo,
         Need::Redo,
     ] {

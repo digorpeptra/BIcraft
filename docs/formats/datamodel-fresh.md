@@ -236,4 +236,41 @@ changed (a 41st product, new prices, more rows) and `bicraft-cli refresh` run.
   last 562,816), each sorted so the column is run-length encoded, which BIcraft's statistics
   read the same way. Which part of BIcraft's multi-segment output the check refuses is not known
   yet (G50).
-- Not checked: the RLS role through View as, Model view's refresh time, Excel sources.
+- Not checked then: the RLS role, the refresh time, Excel sources (checked below).
+
+**Outcome, Power BI Desktop 2.160.1151.0 (Store edition, 2026-12-01): RLS and an Excel source.**
+The model of `crates/engine/src/refresh_pbix_tests.rs` without its `Notes` and `Big Sales` tables:
+Product from a CSV file (3 rows), Sales from a sheet of an `.xlsx` workbook (3 rows), a calculated
+column `Sales[Qty] * RELATED(Product[Price])`, a measure, the role `Cheap`
+(`Product[Price] < 2`). Built by `bicraft-cli run` (`file.open` with `data_root`, then
+`file.save_as`); the sources then changed (a new product on the one side, a changed price, three
+more Excel rows) and `bicraft-cli refresh shop.pbix --data-root DIR` run. Desktop opened the file
+without a message, and its engine, queried through its local connection (ADOMD, a public client),
+answered:
+
+- **Pass, the new data**: 4 products, 6 sales rows, total 17.85 and the new product's 5.6, the
+  same as `bicraft-cli dax-query` on the file.
+- **Pass, RLS**: with the role set on the connection (`Roles=Cheap`, the connection's public
+  role property), 3 products, 5 sales rows and 15.35, the values the role's filter gives by
+  hand. The View as dialog itself was driven on another file the same day (below).- **Pass, refresh state**: both partitions Ready (`State` 1 in `TMSCHEMA_PARTITIONS`) with
+  BIcraft's refresh time.
+- **Pass, Desktop's own refresh from the Excel source**: after a further row was added to the
+  workbook, a full refresh of the database through the same connection (TMSL) succeeded and gave
+  7 rows and 32.85 (30.35 under `Cheap`). The file was closed without saving.
+
+**Outcome, Power BI Desktop 2.160.1151.0 (Store edition, 2026-12-01): a table over 16,777,216
+rows, and the View as dialog.**
+
+- **Pass, 20,000,000 rows in one table.** `cargo xtask engine-bench gen --rows 20000000` then
+  `bicraft-cli run --file build.json` (the bench's star schema, `Ventes` from one CSV file into one
+  partition, data encoded by BIcraft). Desktop opened the PBIX without a message; its engine,
+  queried through its local connection (ADOMD), gave `COUNTROWS(Ventes)` 20,000,000,
+  `SUM(Ventes[Montant])` 24,402,262,892.33, `SUM(Ventes[Quantite])` 110,016,408, 1,999,928
+  distinct customers, the latest date 2025-12-31 and the same row count and sum for each of the 8
+  regions as `bicraft-cli dax-query` on the file; the report's multi-row card showed the same
+  three totals.
+- **Pass, View as.** A PBIX built by `bicraft-cli run` with the role `ToysOnly`
+  (`Sales[Category] = "Toys"`) over an M `#table`: Modeling › View as lists None, Other user and
+  `ToysOnly`; with `ToysOnly` checked Desktop shows a banner naming the role, the column chart
+  shows Toys (12) only and the card 12.00, the values BIcraft's `view.interact view_as` gives;
+  back to None the totals return ([drill-desktop.md](drill-desktop.md)).

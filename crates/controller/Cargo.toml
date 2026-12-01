@@ -1,9 +1,13 @@
 [package]
 name = "bicraft-controller"
-description = "L6: the workspace controller of a Kubernetes deployment (BicraftWorkspace reconciler, gateway with wake on request and idle scale to zero, admin API)"
+description = "Kubernetes workspace controller for BIcraft servers: reconciler, gateway with wake on request and idle scale to zero, admin API"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
 
 [dependencies]
 bicraft-auth.workspace = true

@@ -1,0 +1,152 @@
+//! `Table.FirstN` with a literal count evaluates only the first rows of the steps that allow it
+//! (`eval/prefix.rs`): the same rows as the whole evaluation cut afterwards, and less work.
+
+use super::*;
+use crate::tempdir::TempDir;
+
+/// Rows of the generated CSV file.
+const CSV_ROWS: usize = 20_000;
+
+fn csv_file(dir: &TempDir) -> String {
+    let mut text = String::from("Id,Name,Amount,Group\r\n");
+    for i in 1..=CSV_ROWS {
+        // empty groups for Table.FillDown, a quoted name with the delimiter now and then
+        let group = if i % 3 == 0 {
+            String::new()
+        } else {
+            format!("G{}", i % 7)
+        };
+        let name = if i % 11 == 0 {
+            format!("\"N, {i}\"")
+        } else {
+            format!("N{i}")
+        };
+        text.push_str(&format!("{i},{name},{}.{},{group}\r\n", i % 97, i % 10));
+    }
+    let path = dir.join("rows.csv");
+    std::fs::write(&path, text).unwrap();
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn options(dir: &TempDir) -> SourceOptions {
+    SourceOptions {
+        file_roots: vec![dir.to_path_buf()],
+        culture: Some("en-US".into()),
+        ..SourceOptions::default()
+    }
+}
+
+/// The first `n` rows of `q` against the whole of `q` cut to `n` rows (`Table.Buffer` is
+/// evaluated whole).
+fn same_first_rows(q: &str, n: usize, opts: &SourceOptions) {
+    let first = load_m_with(&format!("Table.FirstN({q}, {n})"), opts);
+    let whole = load_m_with(&format!("Table.FirstN(Table.Buffer({q}), {n})"), opts);
+    match (&first, &whole) {
+        (Ok(a), Ok(b)) => {
+            assert_eq!(a, b, "{q} (first {n})");
+        }
+        _ => panic!("first rows {first:?}\nwhole {whole:?}\n{q} (first {n})"),
+    }
+}
+
+#[test]
+fn the_first_rows_are_those_of_the_whole_evaluation() {
+    let dir = TempDir::new("prefix-same");
+    let path = csv_file(&dir);
+    let opts = options(&dir);
+    let source = format!(
+        "Csv.Document(File.Contents(\"{path}\"), [Delimiter = \",\", Columns = 4, Encoding = 65001, QuoteStyle = QuoteStyle.Csv])"
+    );
+    let typed = format!(
+        "Table.TransformColumnTypes(Table.PromoteHeaders({source}, [PromoteAllScalars = true]), \
+         {{{{\"Id\", Int64.Type}}, {{\"Amount\", type number}}}})"
+    );
+    let steps = |last: &str| format!("let Source = {typed}, Step = {last} in Step");
+    let queries = [
+        source.clone(),
+        format!("Csv.Document(File.Contents(\"{path}\"), [Delimiter = \",\", Encoding = 65001])"),
+        typed.clone(),
+        steps("Table.AddColumn(Source, \"Twice\", each [Amount] * 2, type number)"),
+        // a step whose function reads the whole of an earlier step
+        steps("Table.AddColumn(Source, \"Rows\", each Table.RowCount(Source))"),
+        steps("Table.SelectRows(Source, each [Amount] > 50)"),
+        steps("Table.SelectRows(Source, each Number.Mod([Id], 1000) = 0)"),
+        steps("Table.SelectRows(Source, each [Id] > 19990)"),
+        steps("Table.SelectRows(Source, each [Id] < 0)"),
+        steps("Table.Skip(Source, 5)"),
+        steps("Table.RemoveFirstN(Source)"),
+        steps("Table.FirstN(Source, 3)"),
+        steps("Table.FillDown(Source, {\"Group\"})"),
+        steps("Table.AddIndexColumn(Source, \"Index\", 10, 2)"),
+        steps("Table.RenameColumns(Table.RemoveColumns(Source, {\"Name\"}), {{\"Group\", \"G\"}})"),
+        steps("Table.ReplaceValue(Source, \"\", \"none\", Replacer.ReplaceValue, {\"Group\"})"),
+        steps("Table.TransformColumns(Source, {{\"Name\", Text.Upper}})"),
+        steps("Table.Sort(Source, {{\"Amount\", Order.Descending}, {\"Id\", Order.Ascending}})"),
+        steps("Table.Group(Source, {\"Group\"}, {{\"Rows\", each Table.RowCount(_), Int64.Type}})"),
+        steps(
+            "Table.SelectRows(Table.AddColumn(Table.Skip(Source, 2), \"X\", each [Id] * 3), each [X] > 30)",
+        ),
+        // generated as the UI speed test's table is
+        "let n = List.Numbers(1, 5000), t = Table.FromColumns({n, List.Transform(n, each \
+         \"P\" & Text.From(Number.Mod(_ * 7, 50))), List.Transform(n, each Number.Mod(_, 9))}, \
+         {\"Id\", \"Product\", \"Qty\"}) in t"
+            .to_string(),
+        // lists of different lengths: the shorter ones are padded with nulls
+        "Table.FromColumns({List.Numbers(1, 3), List.Numbers(1, 2000, 2)})".to_string(),
+    ];
+    for q in &queries {
+        for n in [0, 1, 7, 1000, 25_000] {
+            same_first_rows(q, n, &opts);
+        }
+    }
+}
+
+#[test]
+fn a_filter_reads_every_row_when_the_first_ones_do_not_give_enough() {
+    let opts = SourceOptions::default();
+    // the rows kept are past the first two tries (8,192 and 131,072 rows)
+    let q = "Table.SelectRows(Table.FromColumns({List.Numbers(1, 200000)}, {\"Id\"}), each [Id] > 199990)";
+    same_first_rows(q, 5, &opts);
+    let t = load_m_with(&format!("Table.FirstN({q}, 5)"), &opts).unwrap();
+    assert_eq!(t.columns().first().map(|c| c.values.len()), Some(5));
+}
+
+#[test]
+fn shared_queries_are_read_for_their_first_rows_too() {
+    let opts = SourceOptions {
+        shared: vec![(
+            "Base".into(),
+            "Table.FromColumns({List.Numbers(1, 3000)}, {\"Id\"})".into(),
+        )],
+        ..SourceOptions::default()
+    };
+    same_first_rows("Table.AddColumn(Base, \"Next\", each [Id] + 1)", 10, &opts);
+}
+
+/// The guard: under a work budget the whole query exceeds, its first rows still load (the
+/// steps pulled only those rows through).
+#[test]
+fn the_first_rows_do_not_pull_every_row_through_the_steps() {
+    let dir = TempDir::new("prefix-work");
+    let path = csv_file(&dir);
+    let mut opts = options(&dir);
+    opts.limits.max_steps = 20_000;
+    let q = format!(
+        "let Source = Csv.Document(File.Contents(\"{path}\"), [Delimiter = \",\", Columns = 4, \
+         Encoding = 65001, QuoteStyle = QuoteStyle.None]), Promoted = Table.PromoteHeaders(Source, \
+         [PromoteAllScalars = true]), Typed = Table.TransformColumnTypes(Promoted, {{{{\"Id\", \
+         Int64.Type}}}}), Added = Table.AddColumn(Typed, \"X\", each [Id] * 2) in Added"
+    );
+    // the whole query is over the budget: each of its 20,000 rows costs work in every step
+    let whole = load_m_with(&format!("Table.FirstN(Table.Buffer({q}), 100)"), &opts);
+    assert!(matches!(whole, Err(Error::LimitExceeded(_))), "{whole:?}");
+    let first = load_m_with(&format!("Table.FirstN({q}, 100)"), &opts).unwrap();
+    assert_eq!(first.columns().first().map(|c| c.values.len()), Some(100));
+
+    let generated = "let n = List.Numbers(1, 1000000), t = Table.FromColumns({n, List.Transform(n, \
+                     each _ * 2)}, {\"A\", \"B\"}) in Table.AddColumn(t, \"C\", each [A] + [B])";
+    let whole = load_m_with(&format!("Table.FirstN(Table.Buffer({generated}), 100)"), &opts);
+    assert!(matches!(whole, Err(Error::LimitExceeded(_))), "{whole:?}");
+    let first = load_m_with(&format!("Table.FirstN({generated}, 100)"), &opts).unwrap();
+    assert_eq!(first.columns().first().map(|c| c.values.len()), Some(100));
+}

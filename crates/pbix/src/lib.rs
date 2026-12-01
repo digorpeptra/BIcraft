@@ -638,6 +638,7 @@ pub fn read_report(pkg: &Package) -> Result<Report, Error> {
 
 pub mod fresh;
 pub mod large;
+pub mod mashup;
 pub mod pbiviz;
 pub mod storage;
 pub mod structural;

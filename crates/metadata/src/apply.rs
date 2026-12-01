@@ -949,9 +949,9 @@ impl<'a> Differ<'a> {
             self.unsupported(object, "lineageTag changed");
         }
         let allowed: &[&str] = if table_column {
-            &["isNameInferred", "isKey"]
+            &["isNameInferred", "isKey", "isDefaultLabel"]
         } else {
-            &["isKey"]
+            &["isKey", "isDefaultLabel"]
         };
         if self.extra_split(spec::COLUMN_CHILDREN, &o.extra, &c.extra, object, allowed) {
             self.update_nested(
@@ -992,6 +992,11 @@ impl<'a> Differ<'a> {
         let key = |x: &Column| x.extra.get("isKey").and_then(Value::as_bool) == Some(true);
         if key(o) != key(c) {
             set(self, "IsKey", flag(key(c)))?;
+        }
+        // `isDefaultLabel`: the table's row label (metadata only).
+        let label = |x: &Column| x.extra.get("isDefaultLabel").and_then(Value::as_bool) == Some(true);
+        if label(o) != label(c) {
+            set(self, "IsDefaultLabel", flag(label(c)))?;
         }
         if o.description != c.description {
             set(self, "Description", text(c.description.as_deref()))?;

@@ -53,17 +53,18 @@ exceptions = [
 ]
 
 [licenses.private]
-# Workspace crates that are never published (xtask) carry no licence field.
+# Workspace crates are never published (`publish = false`); their own licence fields are not checked.
 ignore = true
 
 [bans]
 # Two major versions of one crate build twice; worth knowing, not worth failing on (they come
 # with the GUI and platform stacks).
 multiple-versions = "warn"
-# The workspace's own path dependencies carry no version (`bicraft-opc.workspace = true`), which
-# cargo-deny counts as wildcards for crates that could be published; the sources check below
-# keeps everything else on crates.io, where every dependency names a version.
-wildcards = "allow"
+# Every workspace crate is `publish = false`, so its versionless path dependencies
+# (`bicraft-opc.workspace = true`) are allowed as wildcards; any other wildcard is refused, and
+# the sources check below keeps everything else on crates.io.
+wildcards = "deny"
+allow-wildcard-paths = true
 highlight = "all"
 deny = []
 skip = []

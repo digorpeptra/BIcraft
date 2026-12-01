@@ -14,7 +14,12 @@
 //! An authenticated [`Identity`] then needs a grant in the [`acl::Acl`] for the workspace.
 //! Nothing here logs or returns a token or a secret.
 //!
-//! L0: no workspace dependency, no async runtime (discovery and JWKS use a blocking client).
+//! It also holds the client side of OAuth 2.0 the data source connectors sign in with
+//! ([`signin`]: authorization code with PKCE in the browser, device code, refresh) and where
+//! those sign-ins are remembered ([`signin_store`]; docs/sign-in.md).
+//!
+//! L0: no workspace dependency but `bicraft-env`, no async runtime (discovery, JWKS and the
+//! token endpoints use a blocking client).
 
 pub mod acl;
 pub mod b64;
@@ -22,7 +27,12 @@ pub mod jwk;
 pub mod jwt;
 pub mod oidc;
 pub mod proxy;
+pub mod signin;
+pub mod signin_store;
 pub mod tokens;
+
+#[cfg(feature = "fake-provider")]
+pub mod fake_provider;
 
 use std::net::IpAddr;
 use std::path::Path;

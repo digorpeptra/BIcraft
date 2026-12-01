@@ -476,7 +476,7 @@ impl ServerConfig {
     }
 
     /// A path as messages show it: relative to the root when it is under it.
-    fn shown(&self, path: &Path) -> String {
+    pub(crate) fn shown(&self, path: &Path) -> String {
         path.strip_prefix(&self.root)
             .or_else(|_| path.strip_prefix(&self.canonical))
             .map_or_else(|_| path.display().to_string(), |p| p.display().to_string())

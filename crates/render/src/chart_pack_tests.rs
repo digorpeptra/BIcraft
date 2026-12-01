@@ -181,7 +181,7 @@ fn org_cycles_and_duplicates_still_draw_every_node_once() {
 }
 
 #[test]
-fn venn_counts_each_region_and_keeps_the_three_largest_sets() {
+fn venn_counts_each_region_and_keeps_the_four_largest_sets() {
     let rows = json!([
         ["1", "A"],
         ["2", "A"],
@@ -192,6 +192,8 @@ fn venn_counts_each_region_and_keeps_the_three_largest_sets() {
         ["3", "C"],
         ["1", "C"],
         ["9", "D"],
+        ["9", "E"],
+        ["8", "D"],
         ["1", "A"]
     ]);
     let out = layout("venn", &json!({"rows": rows}), 400.0, 300.0);
@@ -201,10 +203,27 @@ fn venn_counts_each_region_and_keeps_the_three_largest_sets() {
         .filter(|h| h.get("region").is_some())
         .map(|h| (h["region"].as_u64().unwrap(), h["n"].as_u64().unwrap()))
         .collect();
-    // A = {1,2,3}, B = {3,4}, C = {5,3,1}: A only {2}, B only {4}, C only {5}, A and C {1}, all {3}
+    // A = {1,2,3}, B = {3,4}, C = {5,3,1}, D = {9,8} (E = {9} not drawn): A only {2}, B only {4},
+    // C only {5}, A and C {1}, A, B and C {3}, D only {8,9}
     assert_eq!(
         regions,
-        vec![(1, 1), (2, 1), (3, 0), (4, 1), (5, 1), (6, 0), (7, 1)]
+        vec![
+            (1, 1),
+            (2, 1),
+            (3, 0),
+            (4, 1),
+            (5, 1),
+            (6, 0),
+            (7, 1),
+            (8, 2),
+            (9, 0),
+            (10, 0),
+            (11, 0),
+            (12, 0),
+            (13, 0),
+            (14, 0),
+            (15, 0)
+        ]
     );
     let texts: Vec<String> = out
         .prims
@@ -224,6 +243,106 @@ fn venn_counts_each_region_and_keeps_the_three_largest_sets() {
     assert_eq!(
         circles(json!([["1", "A"], ["2", "B"], ["3", "C"]])),
         circles(json!([["1", "A"], ["1", "B"], ["1", "C"], ["2", "A"]]))
+    );
+}
+
+/// Whether (`x`, `y`) is inside the polygon (even-odd rule).
+fn in_polygon(pts: &[(f64, f64)], x: f64, y: f64) -> bool {
+    let mut inside = false;
+    let n = pts.len();
+    for i in 0..n {
+        let (a, b) = (pts[i], pts[(i + n - 1) % n]);
+        if (a.1 > y) != (b.1 > y) && x < (b.0 - a.0) * (y - a.1) / (b.1 - a.1) + a.0 {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
+/// Four sets are four ellipses with all fifteen regions: each region's count is written inside
+/// exactly the ellipses of its sets (in the layout's units and on the drawn polygons), inside the
+/// visual, and the ellipses never depend on the counts.
+#[test]
+fn venn_four_sets_draw_every_region_with_its_count_inside_it() {
+    use super::venn::{REGION_POINTS, in_ellipse};
+    for (m, p) in REGION_POINTS.iter().enumerate().skip(1) {
+        let mask = (0..4)
+            .filter(|j| in_ellipse(*j, p.0, p.1))
+            .fold(0, |a, j| a | (1 << j));
+        assert_eq!(mask, m, "region {m}'s point {p:?} is in {mask}");
+    }
+    let rows = json!([
+        ["a", "P"],
+        ["b", "Q"],
+        ["c", "R"],
+        ["d", "S"],
+        ["e", "P"],
+        ["e", "Q"],
+        ["e", "R"],
+        ["e", "S"]
+    ]);
+    for (w, h) in [(400.0, 300.0), (300.0, 400.0), (600.0, 220.0), (160.0, 140.0)] {
+        for preset in ["minimal", "modern", "bold"] {
+            let at = format!("{w}x{h} {preset}");
+            let input = json!({"rows": rows, "options": {"stylePreset": preset}});
+            let out = layout("venn", &input, w, h);
+            let ellipses: Vec<Vec<(f64, f64)>> = out
+                .hits
+                .iter()
+                .filter(|x| x.get("set").is_some())
+                .filter_map(|x| match out.prims.get(x["prim"].as_u64()? as usize) {
+                    Some(Prim::Poly { points, .. }) => Some(points.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(ellipses.len(), 4, "{at}");
+            let counts: Vec<(u64, (f64, f64))> = out
+                .hits
+                .iter()
+                .filter_map(|x| {
+                    let m = x.get("region")?.as_u64()?;
+                    match out.prims.get(x["prim"].as_u64()? as usize)? {
+                        Prim::Text { x, y, .. } => Some((m, (*x, *y))),
+                        _ => None,
+                    }
+                })
+                .collect();
+            assert_eq!(counts.len(), 15, "{at}");
+            for (m, (x, y)) in counts {
+                assert!(
+                    (0.0..=w).contains(&x) && (0.0..=h).contains(&y),
+                    "{at}: {m} at {x},{y}"
+                );
+                let mask = (0..4)
+                    .filter(|j| in_polygon(&ellipses[*j], x, y))
+                    .fold(0, |a, j| a | (1 << j));
+                assert_eq!(mask, m, "{at}: region {m}'s count is drawn in {mask}");
+            }
+            for e in &ellipses {
+                for (x, y) in e {
+                    assert!(
+                        (0.0..=w).contains(x) && (0.0..=h).contains(y),
+                        "{at}: {x},{y} outside"
+                    );
+                }
+            }
+        }
+    }
+    let polys = |rows: Value| {
+        prims("venn", json!({"rows": rows}), 400.0, 300.0)
+            .into_iter()
+            .filter(|p| p["t"] == "poly")
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        polys(json!([["1", "A"], ["2", "B"], ["3", "C"], ["4", "D"]])),
+        polys(json!([
+            ["1", "A"],
+            ["1", "B"],
+            ["1", "C"],
+            ["1", "D"],
+            ["2", "A"]
+        ]))
     );
 }
 
@@ -393,6 +512,95 @@ fn calendar_months_only_and_sunday_first() {
     let sunday = first_y(json!({"monthsOnly": true, "sundayFirst": true, "showLegend": false}));
     let c = num(&months[1], "y") - num(&months[0], "y");
     assert!((sunday - monday - c).abs() < 0.02, "{monday} {sunday} {c}");
+}
+
+#[test]
+fn calendar_week_ranges_and_fiscal_years() {
+    // 2024-03-13 (a Wednesday) to 2024-03-20: two weeks drawn, Monday or Sunday first
+    let rows: Vec<Value> = (2..10)
+        .map(|i| {
+            let (y, m, d) = crate::spec::civil_from_days(19_793 + i);
+            json!([format!("{y:04}-{m:02}-{d:02}"), 1])
+        })
+        .collect();
+    let cells = |o: Value| {
+        prims("calendar", json!({"rows": rows, "options": o}), 600.0, 160.0)
+            .into_iter()
+            .filter(|p| p["t"] == "rect" && num(p, "w") != 10.0)
+            .count()
+    };
+    assert_eq!(cells(json!({"weeksOnly": true, "showLegend": false})), 14);
+    assert_eq!(
+        cells(json!({"weeksOnly": true, "sundayFirst": true, "showLegend": false})),
+        14
+    );
+    // the weeks are narrower than the months
+    assert_eq!(
+        cells(json!({"weeksOnly": true, "monthsOnly": true, "showLegend": false})),
+        14
+    );
+    // a fiscal year from July: 2023-07-01 to 2024-06-30 is one year, FY2024, from July
+    assert_eq!(
+        calendar::year_of(crate::spec::days_from_civil(2023, 7, 1), 7),
+        2024
+    );
+    assert_eq!(
+        calendar::year_of(crate::spec::days_from_civil(2023, 6, 30), 7),
+        2023
+    );
+    assert_eq!(
+        calendar::year_start(2024, 7),
+        crate::spec::days_from_civil(2023, 7, 1)
+    );
+    let fy = json!([["2023-07-01", 1], ["2024-06-30", 2]]);
+    for (preset, lang, name) in [
+        ("minimal", "en", "FY2024"),
+        ("modern", "en", "FY2024"),
+        ("modern", "fr", "Ex. 2024"),
+    ] {
+        let at = format!("{preset} {lang}");
+        let draw = |o: Value| {
+            prims(
+                "calendar",
+                json!({"rows": fy, "lang": lang, "options": o}),
+                900.0,
+                300.0,
+            )
+        };
+        let mut o = json!({"showLegend": false, "fiscalStart": 7, "stylePreset": preset});
+        let p = draw(o.clone());
+        let days = p.iter().filter(|p| p["t"] == "rect" && num(p, "w") > 0.0).count();
+        assert_eq!(days, 366, "{at}");
+        let texts: Vec<&str> = p.iter().filter_map(|p| p["text"].as_str()).collect();
+        assert!(
+            texts.contains(&name) && !texts.contains(&"2023"),
+            "{at}: {texts:?}"
+        );
+        let (jul, jan) = if lang == "fr" {
+            ("juil.", "janv.")
+        } else {
+            ("Jul", "Jan")
+        };
+        let pos = |s: &str| texts.iter().position(|t| *t == s);
+        assert!(pos(jul) < pos(jan) && pos(jan).is_some(), "{at}: {texts:?}");
+        // every text whole inside the visual
+        for t in p.iter().filter(|p| p["t"] == "text") {
+            let w = t["text"].as_str().unwrap().chars().count() as f64 * num(t, "size") * 0.55;
+            let x0 = match t["anchor"].as_str() {
+                Some("end") => num(t, "x") - w,
+                Some("middle") => num(t, "x") - w / 2.0,
+                _ => num(t, "x"),
+            };
+            assert!(x0 >= 0.0 && x0 + w <= 900.0, "{at}: {t}");
+        }
+        // calendar years: two blocks
+        o["fiscalStart"] = json!(1);
+        let days = draw(o)
+            .iter()
+            .filter(|p| p["t"] == "rect" && num(p, "w") > 0.0)
+            .count();
+        assert_eq!(days, 365 + 366, "{at}");
+    }
 }
 
 #[test]

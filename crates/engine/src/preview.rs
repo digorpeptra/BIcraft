@@ -82,6 +82,9 @@ pub(crate) mod perf;
 #[path = "preview_rows.rs"]
 pub(crate) mod rows;
 
+#[path = "preview_dq.rs"]
+mod dq;
+
 pub(crate) use general::query::{DATA_UNAVAILABLE, dax_evaluate};
 pub(crate) use general::structural::StructEval;
 
@@ -173,6 +176,9 @@ pub struct PreviewCache {
     /// The session has aggregations (planned, built, wanted or being built): a new revision
     /// makes background work pending (the report is derived again off the query path).
     has_aggs: AtomicBool,
+    /// `model.refresh` ran: background work starts the aggregation jobs of every fact the report
+    /// needs, without waiting for a query to want them.
+    eager: AtomicBool,
     /// What forks start from, and their merge-backs waiting for the main state (`preview_fork.rs`).
     seed: Mutex<Option<Arc<fork::Seed>>>,
     seeded_cv: std::sync::Condvar,
@@ -201,6 +207,8 @@ pub struct PreviewCache {
     shown: Mutex<HashMap<(String, String), Value>>,
     /// The measure-bound values (`report_bound`) each visual last showed, likewise.
     shown_bound: Mutex<HashMap<(String, String), Value>>,
+    /// Rows read from DirectQuery tables' sources (`preview_dq.rs`), by table and query.
+    dq: Mutex<dq::Cache>,
     /// Tests: times background work took the lock.
     #[cfg(test)]
     background_locks: std::sync::atomic::AtomicU64,
@@ -315,6 +323,14 @@ impl PreviewCache {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Forgets the rows read from DirectQuery sources (`view.set_direct_query`, `model.refresh`).
+    pub(crate) fn dq_clear(&self) {
+        self.dq
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
     /// Background work has something to do.
     pub(crate) fn set_pending(&self) {
         self.pending.store(true, Ordering::Release);
@@ -323,6 +339,24 @@ impl PreviewCache {
     /// The session has aggregations: they follow its revisions (see [`PreviewCache::revised`]).
     fn set_has_aggs(&self) {
         self.has_aggs.store(true, Ordering::Release);
+    }
+
+    /// `model.refresh` succeeded: the report's aggregations are built eagerly over the new data
+    /// (when the session is idle, as every aggregation job).
+    pub(crate) fn refreshed(&self) {
+        self.eager.store(true, Ordering::Release);
+        self.set_has_aggs();
+        self.set_pending();
+    }
+
+    /// A refresh asked for eager aggregations, not started yet.
+    fn eager_pending(&self) -> bool {
+        self.eager.load(Ordering::Acquire)
+    }
+
+    /// Takes the eager request of a refresh.
+    fn take_eager(&self) -> bool {
+        self.eager.swap(false, Ordering::AcqRel)
     }
 
     /// The session changed (a new revision): background work is pending only when it has
@@ -344,6 +378,8 @@ struct State {
     revision: Option<u64>,
     /// Fingerprint of the source's stored data (DataModel / cache.abf).
     source_fp: Option<u64>,
+    /// [`data_identity`] of the data of `source_fp`: (source fingerprint, identity).
+    identity: Option<(u64, u64)>,
     /// Bumped whenever the stored data changes.
     generation: u64,
     /// The opened backup: `None` until first needed.
@@ -421,6 +457,15 @@ struct State {
     /// What `USERPRINCIPALNAME()` and `USERNAME()` return (`None`: they are not evaluated): set
     /// under View as.
     user: Option<String>,
+    /// The DirectQuery tables read from their sources since the last reset (`preview_dq.rs`), by
+    /// lower-cased name.
+    dq_used: std::collections::BTreeSet<String>,
+    /// Whether each DirectQuery table can be read from its source (`direct_query::runnable`), by
+    /// lower-cased name: dropped with the loaded tables.
+    dq_ok: HashMap<String, Result<(), String>>,
+    /// The model a visual is evaluated against instead of the session's: a DirectQuery table
+    /// read as the groups its source sent back (`preview_dq_agg.rs`), on a state of its own.
+    dq_model: Option<Arc<SemanticModel>>,
 }
 
 fn hash_of(parts: &[&[u8]]) -> u64 {
@@ -915,11 +960,52 @@ fn source_fingerprint(s: &Session) -> u64 {
     }
 }
 
+/// The identity of the session's stored data, for what is kept between sessions (report-derived
+/// aggregations, `preview_eval_aggs_disk.rs`): the size and CRC-32 of the PBIX's `DataModel`
+/// part (the ZIP's own for a part left in the file, computed once otherwise), or the paths,
+/// sizes and modification times of a project's `cache.abf` and data snapshot. `None` when the
+/// data has none: no source, or tables loaded from their partitions or given rows in memory.
+fn data_identity(s: &Session, st: &mut State) -> Option<u64> {
+    #[cfg(test)]
+    if let Some(id) = general::storage::aggs::disk::test_identity() {
+        return Some(id);
+    }
+    if !st.literal.is_empty() || !st.provided_rows.is_empty() {
+        return None;
+    }
+    let fp = st.source_fp.filter(|f| *f != 0)?;
+    if let Some((k, id)) = st.identity
+        && k == fp
+    {
+        return Some(id);
+    }
+    let id = match &s.source {
+        Some(Source::Package { package, .. }) => {
+            let part = package.get(bicraft_pbix::DATA_MODEL)?;
+            let (size, crc) = match &part.deferred {
+                Some(d) => (d.size, d.crc32),
+                None => {
+                    let mut h = crc32fast::Hasher::new();
+                    h.update(&part.data);
+                    (part.data.len() as u64, h.finalize())
+                }
+            };
+            hash_of(&[b"datamodel", &size.to_le_bytes(), &crc.to_le_bytes()])
+        }
+        Some(Source::Project { .. }) => fp,
+        _ => return None,
+    };
+    st.identity = Some((fp, id));
+    Some(id)
+}
+
 /// Fingerprint of the data root, the model's culture and expressions and every table's
 /// partitions (an M query may reference another table's query).
 fn literal_inputs(s: &Session) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     s.data_root.hash(&mut h);
+    // DirectQuery tables are read again when the session's settings change or a refresh ran
+    s.direct_query.hash(&mut h);
     if let Some(m) = &s.model {
         m.culture.hash(&mut h);
         m.extra
@@ -977,6 +1063,7 @@ impl State {
         if self.literal_inputs != Some(inputs) {
             self.literal_inputs = Some(inputs);
             self.literal.clear();
+            self.dq_ok.clear();
             self.rows_kept.clear();
             self.generation = self.generation.wrapping_add(1);
             self.rel_indexes.clear();
@@ -1477,8 +1564,10 @@ pub(crate) fn report_data(
 /// `report` as a flat table of its fields in their order, under its filters, at most `rows`
 /// rows (`truncated` and `total_rows` say what was left out). Summarized: the visual's own
 /// aggregations, every level of a hierarchy (not only the one drilled to). Underlying: each
-/// aggregated column grouped instead of aggregated, so a row per distinct combination of the
-/// columns, with the visual's measures evaluated on it.
+/// aggregated column grouped instead of aggregated, then flattened as Microsoft Learn's "Export
+/// data from visualizations" describes the underlying export (BIcraft's reading, [`flatten`]):
+/// a row per distinct combination of those columns (rows of a table that are equal in every
+/// visible column are one row), with the measures evaluated on it.
 pub(crate) fn export_rows(
     s: &Session,
     report: &Report,
@@ -1507,6 +1596,9 @@ pub(crate) fn export_rows(
             fields.push(f);
         }
     }
+    if underlying && let Some(m) = s.model.as_ref() {
+        flatten(m, v, &mut fields);
+    }
     flat.fields = fields;
     let now = filters::clock(s);
     let limits = PreviewLimits {
@@ -1523,6 +1615,77 @@ pub(crate) fn export_rows(
         Ok(d) => d,
         Err(_) => status("error", "internal error while computing the export"),
     }
+}
+
+/// Most fields an underlying export reads.
+const MAX_EXPORT_FIELDS: usize = 1_000;
+
+/// The underlying export's other fields ([`export_rows`]): after the visual's own, the visible
+/// columns of every table holding one of its aggregated columns or measures (not the engine's
+/// row-number columns), and the visible measures of every table holding one of its measures.
+fn flatten(m: &SemanticModel, v: &Visual, fields: &mut Vec<bicraft_report::FieldBinding>) {
+    let mut homes: Vec<(&str, bool)> = Vec::new();
+    for f in &v.fields {
+        let (table, measure) = match &f.field {
+            FieldRef::Aggregation { table, .. } => (table.as_str(), false),
+            FieldRef::Measure { table, .. } => (table.as_str(), true),
+            _ => continue,
+        };
+        match homes.iter_mut().find(|h| h.0.eq_ignore_ascii_case(table)) {
+            Some(h) => h.1 |= measure,
+            None => homes.push((table, measure)),
+        }
+    }
+    let push = |fields: &mut Vec<bicraft_report::FieldBinding>, field: FieldRef| {
+        if fields.len() < MAX_EXPORT_FIELDS && !fields.iter().any(|x| same_field(&x.field, &field)) {
+            fields.push(bicraft_report::FieldBinding {
+                display_name: None,
+                show_as: None,
+                role: "Values".into(),
+                field,
+            });
+        }
+    };
+    for (home, measures) in homes {
+        let Some(t) = m.tables.iter().find(|t| t.name.eq_ignore_ascii_case(home)) else {
+            continue;
+        };
+        for c in &t.columns {
+            let row_number = c.extra.get("type").and_then(Value::as_str) == Some("rowNumber");
+            if !c.is_hidden && !row_number {
+                push(
+                    fields,
+                    FieldRef::Column {
+                        table: t.name.clone(),
+                        column: c.name.clone(),
+                    },
+                );
+            }
+        }
+        if measures {
+            for ms in t.measures.iter().filter(|ms| !ms.is_hidden) {
+                push(
+                    fields,
+                    FieldRef::Measure {
+                        table: t.name.clone(),
+                        measure: ms.name.clone(),
+                    },
+                );
+            }
+        }
+    }
+}
+
+/// The filters that apply to visual `v` of `page` of `report`, in words: the "Applied filters"
+/// row of `visual.export_data`'s workbooks.
+pub(crate) fn applied_filters(
+    s: &Session,
+    report: &Report,
+    page: &bicraft_report::Page,
+    v: &Visual,
+) -> Vec<String> {
+    let applied = filters::collect(report, page, v, filters::clock(s));
+    filters::describe(&applied.items)
 }
 
 /// The data `v` would show on page `page` of the session's report, as the snapshot gives a
@@ -1802,13 +1965,31 @@ fn add_extra(v: &Visual, extra: &mut Vec<FieldRef>, f: FieldRef) {
     }
 }
 
+/// The data of visual `v` under `applied`: [`compute_visual`], with what DirectQuery tables
+/// it read from their sources (`preview_dq.rs`).
+fn compute(s: &Session, st: &mut State, v: &Visual, applied: &Applied, limits: &PreviewLimits) -> Value {
+    dq::compute(s, st, v, applied, limits)
+}
+
 /// [`compute_inner`], failed when a column segment could not be read meanwhile (lot 3: an answer
 /// is never computed from a failed read).
-fn compute(s: &Session, st: &mut State, v: &Visual, applied: &Applied, limits: &PreviewLimits) -> Value {
+fn compute_visual(
+    s: &Session,
+    st: &mut State,
+    v: &Visual,
+    applied: &Applied,
+    limits: &PreviewLimits,
+) -> Value {
     // sparklines: the visual without them, then each one's points per row
     if let Some(sp) = sparks::split(v) {
-        let mut d = compute(s, st, &sp.base, applied, limits);
-        sparks::apply(&sp, &mut d, &mut |sv| compute(s, st, sv, applied, limits));
+        let mut d = compute_visual(s, st, &sp.base, applied, limits);
+        let sort_by = |f: &FieldRef| sparks::sort_by_column(s.model.as_ref()?, f);
+        sparks::apply(
+            &sp,
+            &mut d,
+            &mut |sv| compute_visual(s, st, sv, applied, limits),
+            &sort_by,
+        );
         sparks::apply_formats(v, &mut d);
         return d;
     }
@@ -1855,7 +2036,8 @@ fn compute_inner(
     limits: &PreviewLimits,
     calcs: Option<&viscalc::Split>,
 ) -> Value {
-    let Some(model) = s.model.as_ref() else {
+    let over = st.dq_model.clone();
+    let Some(model) = over.as_deref().or(s.model.as_ref()) else {
         return status("unavailable", "the session has no model");
     };
     if let Some(t) = v.visual_type.as_deref()
@@ -2137,13 +2319,29 @@ impl Ctx<'_> {
     /// The table's data from the backup (`None`: the backup does not hold it, or bicraft's own
     /// snapshot is the data to read).
     fn stored(&mut self, table: &str) -> Result<Option<Arc<VertipaqStore>>, Miss> {
-        // a DirectQuery table holds no imported rows: BIcraft does not query sources live
+        // a DirectQuery table holds no imported rows: read from its source when the session
+        // allows its connector (`preview_dq.rs`, through `literal`), else not evaluated
         if let Some(t) = model_table(self.model, table)
             && crate::storage_mode::is_direct_query(self.model, t)
         {
-            return Err(Miss::Unavailable(crate::storage_mode::direct_query_reason(
-                &t.name,
-            )));
+            let lower = t.name.to_lowercase();
+            let ok = match self.st.dq_ok.get(&lower) {
+                Some(r) => r.clone(),
+                None => {
+                    let r = crate::direct_query::runnable(self.s, t);
+                    self.st.dq_ok.insert(lower, r.clone());
+                    r
+                }
+            };
+            return match ok {
+                Ok(()) => {
+                    self.st.dq_used.insert(t.name.to_lowercase());
+                    Ok(None)
+                }
+                Err(why) => Err(Miss::Unavailable(crate::storage_mode::direct_query_reason(
+                    &t.name, &why,
+                ))),
+            };
         }
         if self.own().is_some() {
             return Ok(None);
@@ -2180,6 +2378,12 @@ impl Ctx<'_> {
         // an error under a cap below the storage engine's is not kept: it may be that cap's, and
         // the storage engine reads the table whole
         let keep_errors = self.limits.table_rows >= STORAGE_TABLE_ROWS;
+        // a DirectQuery table the session may query: its rows from the source (`preview_dq.rs`)
+        if crate::storage_mode::is_direct_query(self.model, t) {
+            let data = dq::table(self.s, self.model, t, &[]).map(|f| Arc::clone(&f.data));
+            self.st.literal.insert(lower, (key, data.clone()));
+            return data;
+        }
         if let Some(own) = self.own()
             && let Some(stored) = own.fresh(self.model, t)
         {
@@ -3344,25 +3548,105 @@ const HIDDEN: u32 = u32::MAX;
 const MAX_DENSE_KEYS: usize = 1 << 20;
 /// A slot of no group yet (a group number is at most `u32::MAX - 1`).
 const NO_GROUP: u32 = u32::MAX;
+/// Rows [`Eval::table_groups`] and [`Eval::leaf_values`] read at a time (small in tests, so the
+/// tests' tables cross many blocks).
+#[cfg(not(test))]
+const GROUP_BLOCK: usize = 1 << 16;
+#[cfg(test)]
+const GROUP_BLOCK: usize = 1000;
+/// Most groups the row-by-row evaluator makes for one visual: what it keeps per group (the
+/// key, the values of each cell, the row shown) is what grows with the data, not the rows
+/// read, which are streamed a block at a time (fewer in tests, over the general evaluator's
+/// 20,000).
+#[cfg(not(test))]
+const MAX_FALLBACK_GROUPS: usize = 2_000_000;
+#[cfg(test)]
+const MAX_FALLBACK_GROUPS: usize = 50_000;
+/// How the error of a visual over [`MAX_FALLBACK_GROUPS`] ends.
+const GROUP_CAP: &str = "groups (preview limit)";
+
+/// How a row of a grouped table reaches a grouping column's code ([`Eval::reach`]).
+struct Reach {
+    /// Each relationship hop: its key column on the many side, and the row of the next table
+    /// each of that column's codes leads to (`u32::MAX`: none).
+    hops: Vec<(Arc<ColData>, Vec<u32>)>,
+    /// The grouping column.
+    data: Arc<ColData>,
+}
+
+impl Reach {
+    /// The grouping column's codes of rows `start..start + out.len()`.
+    fn fill(&self, start: usize, out: &mut [u32], buf: &mut Vec<u32>) {
+        let len = out.len();
+        let Some((first, rest)) = self.hops.split_first() else {
+            let codes = self.data.codes.col();
+            for (o, c) in out.iter_mut().zip(codes.block(start, len, buf)) {
+                *o = *c;
+            }
+            return;
+        };
+        let (from, target) = first;
+        if from.codes.len() >= start.saturating_add(len) {
+            let codes = from.codes.col();
+            for (o, c) in out.iter_mut().zip(codes.block(start, len, buf)) {
+                *o = target.get(*c as usize).copied().unwrap_or(u32::MAX);
+            }
+        } else {
+            for (i, o) in out.iter_mut().enumerate() {
+                *o = from
+                    .codes
+                    .get(start.saturating_add(i))
+                    .and_then(|c| target.get(c as usize))
+                    .copied()
+                    .unwrap_or(u32::MAX);
+            }
+        }
+        for (from, target) in rest {
+            for o in out.iter_mut() {
+                *o = from
+                    .codes
+                    .get(*o as usize)
+                    .and_then(|c| target.get(c as usize))
+                    .copied()
+                    .unwrap_or(u32::MAX);
+            }
+        }
+        for o in out.iter_mut() {
+            *o = self.data.codes.get(*o as usize).unwrap_or(0);
+        }
+    }
+}
 
 impl Eval<'_, '_> {
-    /// Group-column codes of each row of `table`.
-    fn codes_for(&mut self, table: &str, g: usize) -> Result<Vec<u32>, Fail> {
+    /// How a row of `table` reaches grouping column `g`'s code: the column itself, or through the
+    /// relationships' hops, each as (the hop's key column, the row its codes lead to).
+    fn reach(&mut self, table: &str, g: usize, rows: usize) -> Result<Reach, Fail> {
         let Some(group) = self.groups.get(g) else {
-            return Ok(Vec::new());
+            return Err(Fail::Miss(Miss::Error(format!(
+                "columns of '{table}' have different lengths"
+            ))));
         };
         let (gtable, gcol, gdata) = (group.table.clone(), group.column.clone(), Arc::clone(&group.data));
         if gtable.eq_ignore_ascii_case(table) {
-            return Ok(gdata.codes.plain().to_vec());
+            if gdata.codes.len() != rows {
+                return Err(Fail::Miss(Miss::Error(format!(
+                    "columns of '{table}' have different lengths"
+                ))));
+            }
+            return Ok(Reach {
+                hops: Vec::new(),
+                data: gdata,
+            });
         }
         let Some(hops) = path(&self.edges, table, &gtable) else {
             return unsupported(format!(
                 "no many-to-one relationship path from '{table}' to '{gtable}' (grouping by '{gtable}'[{gcol}])"
             ));
         };
-        let rows = self.ctx.rows(table)?;
-        // row of `table` → row of the current hop's table (u32::MAX: no match)
-        let mut map: Vec<u32> = (0..u32::try_from(rows).unwrap_or(u32::MAX)).collect();
+        let mut reach = Reach {
+            hops: Vec::with_capacity(hops.len()),
+            data: gdata,
+        };
         for h in hops {
             let Some((ft, fc, tt, tc)) = self.edges.get(h).cloned() else {
                 continue;
@@ -3391,19 +3675,9 @@ impl Eval<'_, '_> {
                         .unwrap_or(u32::MAX)
                 })
                 .collect();
-            for m in &mut map {
-                *m = from
-                    .codes
-                    .get(*m as usize)
-                    .and_then(|c| target_of_code.get(c as usize))
-                    .copied()
-                    .unwrap_or(u32::MAX);
-            }
+            reach.hops.push((from, target_of_code));
         }
-        Ok(map
-            .iter()
-            .map(|r| gdata.codes.get(*r as usize).unwrap_or(0))
-            .collect())
+        Ok(reach)
     }
 
     fn table_groups(&mut self, table: &str) -> Result<Arc<TableGroups>, Fail> {
@@ -3412,19 +3686,12 @@ impl Eval<'_, '_> {
             return Ok(Arc::clone(t));
         }
         let rows = self.ctx.rows(table)?;
-        let mut keys_by_row: Vec<u128> = vec![0; rows];
+        // each grouping column's place in the mixed-radix key
+        let mut reaches = Vec::with_capacity(self.groups.len());
         let mut radix: u128 = 1;
         for g in 0..self.groups.len() {
-            let codes = self.codes_for(table, g)?;
-            if codes.len() != rows {
-                return Err(Fail::Miss(Miss::Error(format!(
-                    "columns of '{table}' have different lengths"
-                ))));
-            }
+            reaches.push((self.reach(table, g, rows)?, radix));
             let card = self.groups.get(g).map_or(1, |gr| gr.data.values.len().max(1)) as u128;
-            for (k, c) in keys_by_row.iter_mut().zip(&codes) {
-                *k = k.saturating_add(u128::from(*c).saturating_mul(radix));
-            }
             radix = radix
                 .checked_mul(card)
                 .ok_or_else(|| Fail::Unsupported("too many grouping columns".into()))?;
@@ -3440,31 +3707,56 @@ impl Eval<'_, '_> {
         let mut index: HashMap<u128, u32> = HashMap::new();
         let mut keys = Vec::new();
         let mut row_group = Vec::with_capacity(rows);
-        for (row, k) in keys_by_row.into_iter().enumerate() {
-            if mask
-                .as_ref()
-                .is_some_and(|m| !m.get(row).copied().unwrap_or(false))
-            {
-                row_group.push(HIDDEN);
-                continue;
-            }
-            let next = u32::try_from(keys.len()).unwrap_or(u32::MAX - 1);
-            let slot = dense
-                .as_mut()
-                .and_then(|d| usize::try_from(k).ok().and_then(|i| d.get_mut(i)));
-            let gi = match slot {
-                Some(s) => {
-                    if *s == NO_GROUP {
-                        *s = next;
-                    }
-                    *s
-                }
-                None => *index.entry(k).or_insert(next),
+        // the rows a block at a time: the keys of one block are kept, not one per row
+        let mut block_keys = vec![0u128; GROUP_BLOCK.min(rows)];
+        let mut codes = vec![0u32; GROUP_BLOCK.min(rows)];
+        let mut buf = Vec::new();
+        let mut start = 0usize;
+        while start < rows {
+            let len = GROUP_BLOCK.min(rows - start);
+            let (Some(bk), Some(cs)) = (block_keys.get_mut(..len), codes.get_mut(..len)) else {
+                break;
             };
-            if gi == next {
-                keys.push(k);
+            bk.fill(0);
+            for (reach, radix) in &reaches {
+                reach.fill(start, cs, &mut buf);
+                for (k, c) in bk.iter_mut().zip(cs.iter()) {
+                    *k = k.saturating_add(u128::from(*c).saturating_mul(*radix));
+                }
             }
-            row_group.push(gi);
+            for (i, &k) in bk.iter().enumerate() {
+                let row = start + i;
+                if mask
+                    .as_ref()
+                    .is_some_and(|m| !m.get(row).copied().unwrap_or(false))
+                {
+                    row_group.push(HIDDEN);
+                    continue;
+                }
+                let next = u32::try_from(keys.len()).unwrap_or(u32::MAX - 1);
+                let slot = dense
+                    .as_mut()
+                    .and_then(|d| usize::try_from(k).ok().and_then(|i| d.get_mut(i)));
+                let gi = match slot {
+                    Some(s) => {
+                        if *s == NO_GROUP {
+                            *s = next;
+                        }
+                        *s
+                    }
+                    None => *index.entry(k).or_insert(next),
+                };
+                if gi == next {
+                    keys.push(k);
+                    if keys.len() > MAX_FALLBACK_GROUPS {
+                        return Err(Fail::Miss(Miss::Error(format!(
+                            "'{table}' has more than {MAX_FALLBACK_GROUPS} {GROUP_CAP}"
+                        ))));
+                    }
+                }
+                row_group.push(gi);
+            }
+            start += len;
         }
         let t = Arc::new(TableGroups { row_group, keys });
         self.table_groups.insert(lower, Arc::clone(&t));
@@ -3490,10 +3782,26 @@ impl Eval<'_, '_> {
         }
         let view = col.as_deref().map(|c| ColView::new(c, leaf.agg));
         let mut accs: Vec<Acc> = (0..tg.keys.len()).map(|_| Acc::new(leaf.agg)).collect();
-        for (row, gi) in tg.row_group.iter().enumerate() {
-            let code = col.as_ref().and_then(|c| c.codes.get(row)).unwrap_or(1);
-            if let Some(acc) = accs.get_mut(*gi as usize) {
-                add(acc, leaf.agg, view.as_ref(), code);
+        // a block of codes at a time: a compressed column is not unpacked whole
+        let mut buf = Vec::new();
+        for (b, groups) in tg.row_group.chunks(GROUP_BLOCK).enumerate() {
+            match &col {
+                Some(c) => {
+                    let codes = c.codes.col();
+                    let codes = codes.block(b.saturating_mul(GROUP_BLOCK), groups.len(), &mut buf);
+                    for (gi, code) in groups.iter().zip(codes) {
+                        if let Some(acc) = accs.get_mut(*gi as usize) {
+                            add(acc, leaf.agg, view.as_ref(), *code);
+                        }
+                    }
+                }
+                None => {
+                    for gi in groups {
+                        if let Some(acc) = accs.get_mut(*gi as usize) {
+                            add(acc, leaf.agg, view.as_ref(), 1);
+                        }
+                    }
+                }
             }
         }
         let kind = leaf_kind(leaf.agg, view.as_ref());
@@ -3870,7 +4178,9 @@ fn grid(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>) -> Result<Grid, Fail> {
         (_, Ok(g)) => Ok(g),
         // what the row-by-row evaluator says of the data, as before it came second
         (Fail::Miss(_), Err(Fail::Miss(m))) => Err(Fail::Miss(m)),
-        (Fail::Unsupported(r), Err(Fail::Miss(Miss::Error(m)))) if m.ends_with(ROW_CAP) => {
+        (Fail::Unsupported(r), Err(Fail::Miss(Miss::Error(m))))
+            if m.ends_with(ROW_CAP) || m.ends_with(GROUP_CAP) =>
+        {
             unsupported(format!("{r}; the row-by-row evaluator could not either: {m}"))
         }
         (Fail::Unsupported(_), Err(Fail::Miss(m))) => Err(Fail::Miss(m)),

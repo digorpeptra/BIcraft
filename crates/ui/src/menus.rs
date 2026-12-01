@@ -24,6 +24,7 @@ pub const VISUAL: &[&str] = &[
     "visual.export_data",
     "visual.records",
     "visual.analyze",
+    "visual.add_analysis",
     "visual.explain_anomaly",
     "visual.group_points",
     "textbox.set",
@@ -182,9 +183,9 @@ pub fn on_page(app: &mut App, ui: &Ui, resp: &Response, rect: Rect, zoom: f32) {
             .then(|| egui::pos2((pos.x - rect.min.x) / zoom, (pos.y - rect.min.y) / zoom))
             .filter(|p| p.x.is_finite() && p.y.is_finite());
         // the data point under the right click, for See records
-        (app.cmd.point, app.cmd.points) = match crate::data_view::point_at(app, pos) {
-            Some((point, points)) => (Some(point), points),
-            None => (None, None),
+        (app.cmd.point, app.cmd.points, app.cmd.measure) = match crate::data_view::point_at(app, pos) {
+            Some((point, points, measure)) => (Some(point), points, measure),
+            None => (None, None, None),
         };
     }
     // a selection on another page (the page changed) is dropped
@@ -236,13 +237,14 @@ pub fn on_page(app: &mut App, ui: &Ui, resp: &Response, rect: Rect, zoom: f32) {
             .filter(|id| *id != "visual.expand" || matrix)
             // Analyze only on a data point
             .filter(|id| *id != "visual.analyze" || point)
+            .filter(|id| *id != "visual.add_analysis" || point)
             .filter(|id| *id != "visual.explain_anomaly" || anomaly)
             // Group data on a data point (the selection, else the point right-clicked)
             .filter(|id| *id != "visual.group_points" || point)
             .collect();
         run_items_at(app, ui, &ids);
     });
-    if app.cmd.visual.is_some() {
+    if app.cmd.visual.is_some() && !header_hidden(app) {
         header(app, ui, rect, zoom);
     }
     crate::export_dialog::show(app, ui.ctx());
@@ -287,6 +289,19 @@ fn visual_menu(app: &mut App, ui: &mut Ui, visual: &str) {
     run_items(app, ui, &ids);
 }
 
+/// Whether the window is a reader's and the report hides the visual header in reading view
+/// (`report.settings {hide_visual_header}`, `hideVisualContainerHeader`): then neither the header's
+/// buttons nor its drill icons are drawn; the right-click menu stays, as in the Power BI service.
+pub fn header_hidden(app: &App) -> bool {
+    app.access.as_deref() == Some("reader")
+        && app
+            .loaded
+            .as_ref()
+            .and_then(|l| l.snap.pointer("/report/settings/hide_visual_header"))
+            .and_then(Value::as_bool)
+            == Some(true)
+}
+
 /// The selected visual's header: a focus mode button and a More options button (⋯) at its top
 /// right, opening the visual's menu, as Power BI's visual header does.
 fn header(app: &mut App, ui: &Ui, rect: Rect, zoom: f32) {
@@ -316,14 +331,25 @@ fn header(app: &mut App, ui: &Ui, rect: Rect, zoom: f32) {
             egui::Align2::LEFT_TOP,
         )
     } else {
-        let drillable = crate::rich::snap_visual(app, &sel.page, &sel.visual)
-            .is_some_and(|v| v.get("drill").is_some_and(Value::is_object));
-        let right = if drillable {
-            crate::drill::icon_rects(screen)
+        let drill = crate::rich::snap_visual(app, &sel.page, &sel.visual)
+            .and_then(|v| v.get("drill").filter(|d| d.is_object()).cloned());
+        let roles = drill
+            .as_ref()
+            .and_then(|d| d.get("roles"))
+            .and_then(Value::as_array)
+            .is_some_and(|r| r.len() > 1);
+        let right = if drill.is_some() {
+            let icons = crate::drill::icon_rects(screen)
                 .iter()
                 .map(|(_, r)| r.left())
-                .fold(screen.right(), f32::min)
-                - 2.0
+                .fold(screen.right(), f32::min);
+            // and the "Drill on" button of a matrix with hierarchies on Rows and Columns
+            let left = if roles {
+                icons.min(crate::drill::role_rect(screen).left())
+            } else {
+                icons
+            };
+            left - 2.0
         } else {
             screen.right() - 2.0
         };

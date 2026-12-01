@@ -6,7 +6,8 @@
 //! It understands the statements `bicraft-databricks` writes: `SHOW CATALOGS`, `SHOW SCHEMAS
 //! IN`, the `information_schema.tables` listing, `SELECT * … LIMIT 0`, and `SELECT <columns> FROM
 //! <table> [WHERE …] [LIMIT n]` (a `WHERE` clause is answered from [`Warehouse::filtered`], keyed
-//! by the clause text and its parameter values). Every request is recorded.
+//! by the clause text and its parameter values), also grouped (`… GROUP BY <keys>` or `… HAVING
+//! COUNT(*) > 0`, with `SUM`, `MIN`, `MAX` and `COUNT` computed from the rows). Every request is recorded.
 #![allow(dead_code)]
 
 use std::collections::HashMap;
@@ -470,6 +471,14 @@ fn run_sql(
             limit = tail[i + 7..].trim().parse::<usize>().ok();
             tail = &tail[..i];
         }
+        let mut group: Option<Vec<String>> = None;
+        if let Some(i) = tail.find(" GROUP BY ") {
+            group = Some(tail[i + 10..].split(", ").map(ident_path).collect());
+            tail = &tail[..i];
+        } else if let Some(i) = tail.find(" HAVING COUNT(*) > 0") {
+            group = Some(Vec::new());
+            tail = &tail[..i];
+        }
         let mut keep: Vec<usize> = (0..t.rows.len()).collect();
         if let Some(w) = tail.strip_prefix(" WHERE ") {
             let key = format!("{w}|{}", params.join("|"));
@@ -489,6 +498,43 @@ fn run_sql(
         }
         if let Some(n) = limit {
             keep.truncate(n);
+        }
+        if let Some(keys) = group {
+            let rows: Vec<&Vec<Value>> = keep.iter().filter_map(|&r| t.rows.get(r)).collect();
+            type C = (String, String, String);
+            let typed = |f: &str, c: Option<&C>, x: &[f64]| -> (C, Value) {
+                let x = x.first().copied().unwrap_or(0.0);
+                let col = |a: &str, b: &str| (String::new(), a.to_string(), b.to_string());
+                match (f, c) {
+                    ("SUM", Some((_, ty, text))) if ty == "DECIMAL" => {
+                        let s: usize = text
+                            .split(',')
+                            .nth(1)
+                            .and_then(|s| s.trim_end_matches(')').trim().parse().ok())
+                            .unwrap_or(0);
+                        (
+                            col("DECIMAL", &format!("decimal(38,{s})")),
+                            json!(format!("{x:.s$}")),
+                        )
+                    }
+                    ("SUM", Some((_, ty, _))) if ty == "DOUBLE" || ty == "FLOAT" => {
+                        (col("DOUBLE", "double"), json!(format!("{x}")))
+                    }
+                    _ => (col("LONG", "bigint"), json!(format!("{}", x as i64))),
+                }
+            };
+            return match fake_grouped(
+                cols,
+                &keys,
+                &t.columns,
+                &|c: &C| c.0.clone(),
+                rows,
+                &typed,
+                &rename,
+            ) {
+                Ok((c, r)) => (c, r, None),
+                Err(e) => (vec![], vec![], Some(("UNRESOLVED_COLUMN".into(), e))),
+            };
         }
         let idx: Vec<usize> = if cols == "*" {
             (0..t.columns.len()).collect()
@@ -612,4 +658,124 @@ fn statement_json(id: &str, s: &mut Stmt, wh: &Warehouse, base: &str) -> String 
         v["result"] = json!({"chunk_index": 0, "row_offset": 0, "row_count": 0});
     }
     v.to_string()
+}
+
+/// A number of a cell (the API sends numbers as text).
+fn fake_number(v: &Value) -> Option<f64> {
+    match v {
+        Value::String(s) => s.parse().ok(),
+        Value::Number(n) => n.as_f64(),
+        _ => None,
+    }
+}
+
+/// One select item of a grouped statement: a key column, or `FUNC(arg) AS alias`.
+fn fake_item(item: &str) -> (Option<(String, String)>, String) {
+    match item.split_once(" AS ") {
+        Some((call, alias)) => {
+            let (f, arg) = call.split_once('(').unwrap_or((call, ""));
+            let arg = arg.strip_suffix(')').unwrap_or(arg);
+            (Some((f.to_string(), arg.to_string())), ident_path(alias))
+        }
+        None => (None, ident_path(item)),
+    }
+}
+
+/// The column and the value of an aggregate (function, source column, the values' numbers).
+type FakeTyped<C> = dyn Fn(&str, Option<&C>, &[f64]) -> (C, Value);
+/// Columns and rows of a grouped answer.
+type FakeGrouped<C> = (Vec<C>, Vec<Vec<Value>>);
+
+/// The fake's `GROUP BY`: `kept` rows of a table grouped by the `keys` (groups in order of first
+/// appearance), the select `items` computed per group; with no key, no group for no row.
+fn fake_grouped<C: Clone>(
+    items: &str,
+    keys: &[String],
+    columns: &[C],
+    name_of: &dyn Fn(&C) -> String,
+    rows: Vec<&Vec<Value>>,
+    typed: &FakeTyped<C>,
+    set_name: &dyn Fn(&mut C, &str),
+) -> Result<FakeGrouped<C>, String> {
+    let at = |n: &str| {
+        columns
+            .iter()
+            .position(|c| name_of(c).eq_ignore_ascii_case(n))
+            .ok_or_else(|| format!("unknown column {n}"))
+    };
+    let key_ix: Vec<usize> = keys.iter().map(|k| at(k)).collect::<Result<_, _>>()?;
+    let mut groups: Vec<(Vec<Value>, Vec<&Vec<Value>>)> = Vec::new();
+    for r in rows {
+        let key: Vec<Value> = key_ix.iter().map(|&i| r[i].clone()).collect();
+        match groups.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, m)) => m.push(r),
+            None => groups.push((key, vec![r])),
+        }
+    }
+    let parsed: Vec<(Option<(String, String)>, String)> = items.split(", ").map(fake_item).collect();
+    let mut out_cols: Vec<C> = Vec::new();
+    let mut out_rows: Vec<Vec<Value>> = vec![Vec::new(); groups.len()];
+    for (call, name) in &parsed {
+        match call {
+            None => {
+                let i = at(name)?;
+                out_cols.push(columns[i].clone());
+                for (row, (_, m)) in out_rows.iter_mut().zip(&groups) {
+                    row.push(m[0][i].clone());
+                }
+            }
+            Some((f, arg)) => {
+                let src = if arg == "*" {
+                    None
+                } else {
+                    Some(at(&ident_path(arg))?)
+                };
+                let mut col_type = None;
+                for (row, (_, m)) in out_rows.iter_mut().zip(&groups) {
+                    let values: Vec<&Value> = match src {
+                        Some(i) => m.iter().map(|r| &r[i]).filter(|v| !v.is_null()).collect(),
+                        None => m.iter().map(|_| &Value::Bool(true)).collect(),
+                    };
+                    let nums: Vec<f64> = values.iter().filter_map(|v| fake_number(v)).collect();
+                    let (c, v) = match f.as_str() {
+                        "COUNT" => typed("COUNT", None, &[values.len() as f64]),
+                        "SUM" if values.is_empty() => {
+                            let (c, _) = typed("SUM", src.map(|i| &columns[i]), &[0.0]);
+                            (c, Value::Null)
+                        }
+                        "SUM" => typed("SUM", src.map(|i| &columns[i]), &[nums.iter().sum()]),
+                        "MIN" | "MAX" => {
+                            let c = src.map(|i| columns[i].clone()).ok_or("MIN(*)")?;
+                            let mut vs: Vec<&Value> = values.clone();
+                            vs.sort_by(|a, b| match (fake_number(a), fake_number(b)) {
+                                (Some(x), Some(y)) => x.partial_cmp(&y).unwrap(),
+                                _ => a.as_str().cmp(&b.as_str()),
+                            });
+                            let pick = if f == "MAX" { vs.last() } else { vs.first() };
+                            (c, pick.map(|v| (*v).clone()).unwrap_or(Value::Null))
+                        }
+                        other => return Err(format!("fake cannot compute {other}")),
+                    };
+                    col_type = Some(c);
+                    row.push(v);
+                }
+                let c = match col_type {
+                    Some(c) => c,
+                    None => match f.as_str() {
+                        "COUNT" => typed("COUNT", None, &[0.0]).0,
+                        "SUM" => typed("SUM", src.map(|i| &columns[i]), &[0.0]).0,
+                        _ => src.map(|i| columns[i].clone()).ok_or("MIN(*)")?,
+                    },
+                };
+                let mut c = c;
+                set_name(&mut c, name);
+                out_cols.push(c);
+            }
+        }
+    }
+    Ok((out_cols, out_rows))
+}
+
+fn rename(c: &mut (String, String, String), name: &str) {
+    c.0 = name.to_string();
 }

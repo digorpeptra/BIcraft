@@ -675,6 +675,12 @@ fn column_json(t: &TableStats, c: &ColumnStats, segments: bool) -> Value {
 }
 
 pub(crate) fn storage_stats(s: &Session, params: &Value) -> Result<Value, String> {
+    // a new model read from a .vpax file: the statistics the file records
+    if s.source.is_none()
+        && let Some(st) = &s.vpax_statistics
+    {
+        return crate::readers::vpax_storage_stats(st, params);
+    }
     allow(params, &["table", "columns", "segments", "row_number"])?;
     let only = opt_str(params, "table")?;
     let with_columns = opt_bool(params, "columns")?.unwrap_or(true);

@@ -349,8 +349,8 @@ Writing needs editor access (the only level stage 1 grants).
 |---|---|
 | `GET /w/<id>/files/` (or a folder path) | 200 JSON `{path, entries: [{path, type, size, modified}], truncated}`: `type` is `file`, `dir`, `link` or `other`; recursive, sorted, at most 10 000 entries and 32 levels; links are listed, never followed; `.bicraft-tmp/` is hidden |
 | `GET` / `HEAD /w/<id>/files/<file>` | 200, streamed in 64 KiB chunks; `Content-Type` by extension (`application/json` for `.json`/`.bim`/`.pbir`/`.pbism`/`.pbip`/`.platform`, text for `.tmdl`/`.csv`/`.m`/`.dax`, opaque bytes for `.pbix`/`.pbit`/`.abf`), `Content-Length`, `Content-Disposition: attachment` with an ASCII and an RFC 8187 UTF-8 name, `Content-Security-Policy: sandbox`, `Cache-Control: no-store` |
-| `PUT /w/<id>/files/<file>` | 201 `{path, size, replaced: false, session_closed}`, or 200 when replacing |
-| `POST /w/<id>/files/[<folder>]` with `Content-Type: application/zip` | 201 `{path, files, dirs, bytes, replaced, session_closed}`: the archive extracted into the folder (created when missing) |
+| `PUT /w/<id>/files/<file>` | 201 `{path, size, replaced: false, session_closed, merged}`, or 200 when replacing |
+| `POST /w/<id>/files/[<folder>]` with `Content-Type: application/zip` | 201 `{path, files, dirs, bytes, replaced, session_closed, merged}`: the archive extracted into the folder (created when missing) |
 | `DELETE /w/<id>/files/<path>` | 204; a non-empty folder needs `Depth: infinity` (409 otherwise); the workspace folder itself 405 |
 
 Rules:
@@ -390,10 +390,15 @@ Rules:
   under one server-wide lock and the workspace's session lock, so it never interleaves with a
   tool call (it waits up to 30 s for a running call, then 503 `Retry-After: 5`). When it would
   replace or remove a file the session has open (the PBIX, `model.bim`, the `.pbip` file or a file
-  inside the open project's item folders, or a folder holding one): **409 if the session holds
-  unsaved changes** (save them, or reopen the file to discard them); otherwise the session is
-  closed (`session_closed: true`) and the next tool call reopens the file, now the new bytes (a
-  deleted file is not reopened). Other files of the workspace can be written while a model is
+  inside the open project's item folders, or a folder holding one), the workspace's session or a
+  browser tab's document view: a clean session is closed (`session_closed: true`) and the next
+  tool call reopens the file, now the new bytes (a deleted file is not reopened). A session with
+  **unsaved changes merges**: the upload becomes its base and its edits replay on top from its
+  recovery journal, stopping at the first that fails; the answer's `merged` reports how far each
+  got, and edits that did not apply stay offered for recovery ([recovery.md](recovery.md),
+  "Rebasing onto a new file"). **409** when it cannot merge (no `--recovery-dir`, a journal
+  holding a recovery copy), with `X-Bicraft-Merge: F`, and for a deletion: save the changes, or
+  reopen the file to discard them. Other files of the workspace can be written while a model is
   open. Downloads do not take the lock: they stream the file as it is on disk (a session's
   unsaved changes are not in it).
 
