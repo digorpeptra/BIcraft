@@ -383,6 +383,11 @@ fn shell() -> Shell {
             0
         }
     }));
+    // the browser's time zone: `getTimezoneOffset` is UTC minus local time, in minutes
+    s.local_offset = Some(Box::new(|ms: i64| {
+        let off = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(ms as f64)).get_timezone_offset();
+        (off.is_finite() && off.abs() <= 24.0 * 60.0).then(|| -(off.round() as i32))
+    }));
     // Paste (the button and the menu): the async clipboard API; refused or unavailable, the
     // app uses its in-app clipboard (Ctrl+V reads the page's paste event instead)
     s.read_clipboard = Some(Box::new(|slot: bicraft_ui::canvas::ClipSlot| {

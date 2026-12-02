@@ -36,8 +36,8 @@ pub(crate) const DEF: Def = Def {
     guid: "bicraftGaugeKpi9E1A3C5B7D2F4E6A8C0B1D3F",
     name: "bicraftGaugeKpi",
     display_name: "BIcraft Gauge / KPI+",
-    version: "1.0.5.0",
-    description: "A gauge or KPI: one value against free colour bands, a target and up to three thresholds, as a radial arc, a linear bullet or a KPI card with its variance and a trend sparkline (BIcraft, docs/formats/chart-pack.md)",
+    version: "1.0.9.0",
+    description: "A gauge or KPI: one value against free colour bands, a target and up to three thresholds, as a radial arc, a linear bullet or a KPI card with its variance and a trend sparkline, one per category as small multiples (BIcraft, docs/formats/chart-pack.md)",
     roles: &[
         Role {
             name: "trend",
@@ -58,6 +58,12 @@ pub(crate) const DEF: Def = Def {
         measure("threshold2", "Second threshold"),
         measure("threshold3", "Third threshold"),
         measure("previous", "Previous value"),
+        Role {
+            name: "multiples",
+            kind: "Grouping",
+            display: "Small multiples",
+            required: false,
+        },
     ],
     objects: &[
         super::STYLE,
@@ -144,6 +150,7 @@ pub(crate) const DEF: Def = Def {
             ],
         },
     ],
+    text: &["labels"],
     visual_ts: include_str!("gauge_visual.ts"),
     layout_ts: ("gauge.ts", include_str!("gauge.ts")),
     categorical,
@@ -152,7 +159,7 @@ pub(crate) const DEF: Def = Def {
 fn categorical() -> Value {
     json!({
         "categories": {
-            "select": [{"bind": {"to": "trend"}}],
+            "select": [{"bind": {"to": "multiples"}}, {"bind": {"to": "trend"}}],
             "dataReductionAlgorithm": {"top": {"count": bicraft_render::chart_pack::gauge::MAX_ROWS}}
         },
         "values": {"select": [

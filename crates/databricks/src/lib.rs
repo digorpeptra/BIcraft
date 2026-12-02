@@ -36,7 +36,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-pub use api::Executed;
+pub use api::{Executed, read_answer};
 use bicraft_data::connect::{
     Arg, ConnectError, ConnectErrorKind, Connector, NavEntry, RemoteColumn, RemoteQuery, RemoteRows, Source,
 };
@@ -428,35 +428,7 @@ impl Source for DbxSource {
         if q.table.len() != 3 {
             return Err(unsupported("a Databricks table is catalog.schema.table"));
         }
-        let a = self.client.run(&sql::select(q), max_rows)?;
-        let width = a.columns.len();
-        let mut rows = Vec::with_capacity(a.rows.len());
-        for (ri, r) in a.rows.into_iter().enumerate() {
-            if r.len() != width {
-                return Err(ConnectError::new(
-                    ConnectErrorKind::Network,
-                    format!(
-                        "Databricks: row {} has {} values for {width} columns",
-                        ri + 1,
-                        r.len()
-                    ),
-                ));
-            }
-            let mut out = Vec::with_capacity(width);
-            for (v, c) in r.iter().zip(&a.columns) {
-                out.push(types::value(v, c.ty).map_err(|e| {
-                    ConnectError::new(
-                        ConnectErrorKind::DataSource,
-                        format!("Databricks: column `{}`, row {}: {e}", c.name, ri + 1),
-                    )
-                })?);
-            }
-            rows.push(out);
-        }
-        Ok(RemoteRows {
-            columns: a.columns,
-            rows,
-        })
+        api::typed_rows(self.client.run(&sql::select(q), max_rows)?)
     }
 
     fn native(&mut self, q: &RemoteQuery) -> Result<Option<String>, ConnectError> {

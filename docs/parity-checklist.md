@@ -66,38 +66,38 @@ Open P0 authoring items: Refresh from databases and online services (SQL Server,
 
 | Surface | Items | Done | Partial | Missing | Done share | Weighted parity |
 |---|---|---|---|---|---|---|
-| `bicraft-cli render` (PNG) | 33 | 25 | 4 | 4 | 76% | 89% (P0 100%, P1 85%, P2 55%) |
-| Web viewer (`bicraft-cli view`, page.html) | 56 | 28 | 5 | 23 | 50% | 64% (P0 90%, P1 41%, P2 25%) |
-| BIcraft app (egui, desktop and browser) | 56 | 47 | 6 | 3 | 84% | 92% (P0 100%, P1 86%, P2 79%) |
+| `bicraft-cli render` (PNG) | 33 | 25 | 5 | 3 | 76% | 90% (P0 100%, P1 85%, P2 60%) |
+| Web viewer (`bicraft-cli view`, page.html) | 56 | 30 | 6 | 20 | 54% | 68% (P0 90%, P1 50%, P2 29%) |
+| BIcraft app (egui, desktop and browser) | 56 | 47 | 7 | 2 | 84% | 93% (P0 100%, P1 86%, P2 82%) |
 
 | Area | render | web | app |
 |---|---|---|---|
-| Visuals | 90% | 78% | 90% |
+| Visuals | 91% | 78% | 91% |
 | Page | 100% | 89% | 100% |
 | Data | 90% | 90% | 90% |
 | Interactions | 100% | 57% | 91% |
 | Navigation | – | 100% | 100% |
-| Reader tools | 0% | 12% | 94% |
-| Export | 100% | 0% | 100% |
+| Reader tools | 0% | 16% | 94% |
+| Export | 100% | 80% | 100% |
 
 Open P0 viewer items in the app: none.
 
-**Desktop UI inventory** (93 groups, 538 controls read in Desktop, 28 of them out of scope): of the 510 in-scope controls, 239 sit in groups BIcraft has done, 267 partial, 4 missing; **coverage 73%** (done 1, partial 0.5, weighted by controls).
+**Desktop UI inventory** (183 groups, 1615 controls read in Desktop, 127 of them out of scope): of the 1488 in-scope controls, 610 sit in groups BIcraft has done, 686 partial, 192 missing; **coverage 64%** (done 1, partial 0.5, weighted by controls).
 
 | Surface | Groups | Controls | Done | Partial | Missing | Out of scope | Coverage |
 |---|---|---|---|---|---|---|---|
-| Report ribbon | 29 | 96 | 46 | 28 | 1 | 21 | 80% |
+| Report ribbon | 39 | 182 | 96 | 60 | 1 | 25 | 80% |
 | Visual tabs | 7 | 18 | 18 | 0 | 0 | 0 | 100% |
-| Table view | 5 | 54 | 33 | 21 | 0 | 0 | 81% |
-| Model view | 4 | 38 | 10 | 25 | 3 | 0 | 59% |
-| DAX query view | 2 | 16 | 16 | 0 | 0 | 0 | 100% |
-| TMDL view | 2 | 14 | 7 | 7 | 0 | 0 | 75% |
+| Table view | 6 | 69 | 33 | 36 | 0 | 0 | 74% |
+| Model view | 11 | 96 | 19 | 71 | 6 | 0 | 57% |
+| DAX query view | 4 | 34 | 19 | 15 | 0 | 0 | 78% |
+| TMDL view | 3 | 21 | 14 | 7 | 0 | 0 | 83% |
 | Chrome | 4 | 21 | 19 | 0 | 0 | 2 | 100% |
-| File view | 8 | 32 | 6 | 23 | 0 | 3 | 60% |
-| Panes | 7 | 82 | 37 | 45 | 0 | 0 | 73% |
-| Menus | 3 | 29 | 0 | 29 | 0 | 0 | 50% |
-| Dialogs | 4 | 44 | 11 | 33 | 0 | 0 | 62% |
-| Power Query | 18 | 94 | 36 | 56 | 0 | 2 | 70% |
+| Menus | 8 | 87 | 0 | 87 | 0 | 0 | 50% |
+| File view | 9 | 36 | 4 | 29 | 0 | 3 | 56% |
+| Panes | 29 | 420 | 296 | 109 | 0 | 15 | 87% |
+| Dialogs | 41 | 480 | 56 | 170 | 185 | 69 | 34% |
+| Power Query | 22 | 151 | 36 | 102 | 0 | 13 | 63% |
 <!-- /SUMMARY -->
 
 ## Authoring rows
@@ -114,7 +114,7 @@ command reached only through a form is **P**.
 |---|---|---|---|---|---|
 | Tables | Add, rename, remove a table (relationships, roles and DAX follow) | P0 | D | `table.add`, `table.rename`, `table.remove` | yes (ribbon, menu, form) |
 | Tables | Enter data or import a table from CSV, an M query or a DAX literal | P0 | D | `table.import`, `table.set_data` | yes (ribbon Get data, form) |
-| Tables | Get data: source gallery and Navigator (Excel, Text/CSV, JSON, Folder, SQL Server database, Web, OData feed; preview, check items, load) | P0 | D | `source.navigate`, `source.load`, `query.preview` | yes (Home › Get data, Navigator) |
+| Tables | Get data: source gallery and Navigator (Excel, Text/CSV, JSON, Parquet, Folder, SQL Server database, Web, OData feed; preview, check items, load) | P0 | D | `source.navigate`, `source.load`, `query.preview` | yes (Home › Get data, Navigator) |
 | Tables | Enter data and Edit data as an editable typed grid | P1 | D | `table.enter_data`, `table.entered_data` | yes (Home › Enter data, Data pane menu Edit data) |
 | Tables | Calculated tables | P1 | D | `table.import {dax}`, `partition.set` | yes (formula bar) |
 | Tables | Table properties: description, hidden, mark as date table | P1 | D | `table.set` | yes (ribbon, form; Data pane Hide) |
@@ -127,7 +127,7 @@ command reached only through a form is **P**.
 | Measures | Add, edit, rename, move, remove measures (DAX checked, references follow) | P0 | D | `measure.add`, `measure.set`, `measure.rename`, `measure.move`, `measure.remove` | yes (formula bar, ribbon, menu) |
 | Measures | Static and dynamic format strings | P1 | D | `measure.set {format_string, format_string_definition}` | yes (ribbon, form) |
 | Measures | Quick measures | P2 | D | `measure.quick` (27 calculations: per category, filtered value and differences, sales from new customers, YTD (fiscal year end too)/QTD/MTD, YoY/QoQ/MoM, rolling average, running total, totals for a category, arithmetic, correlation coefficient, star rating, concatenated list; BIcraft's own DAX templates, G76) | yes (Home › Quick measure, Data pane menu New quick measure, Quick measures dialog) |
-| Measures | DAX user-defined functions | P2 | D | `function.add`, `function.set` (expression, or parameters with type, subtype and pass mode plus a body; description, hidden), `function.rename` (calls follow), `function.remove` (refused while called); definitions validated as `DEFINE FUNCTION`, call sites checked by the binder (arity, scalar or table arguments); measures and queries that call one are evaluated (val eager, expr lazy); TMDL, TMSL and PBIX round trips; `objects.import {functions}` ([formats/dax-udf.md](formats/dax-udf.md), G97) | yes (Model explorer Functions node: New, Edit with the DAX editor form, Rename, Delete, Script TMDL)|
+| Measures | DAX user-defined functions | P2 | D | `function.add`, `function.set` (expression, or parameters with type, subtype and pass mode plus a body; description, hidden), `function.rename` (calls follow, report-level measures too), `function.remove` (refused while called), `model.validate` lists a function that stops validating, Update model saves a `DEFINE FUNCTION` (`dax.apply_define {functions}`); definitions validated as `DEFINE FUNCTION`, call sites checked by the binder (arity, scalar or table arguments); measures and queries that call one are evaluated (val eager, expr lazy); TMDL, TMSL and PBIX round trips; `objects.import {functions}` ([formats/dax-udf.md](formats/dax-udf.md), G97) | yes (Model explorer Functions node: New, Edit with the DAX editor form, Rename, Delete, Script TMDL)|
 | Hierarchies | User hierarchies and levels | P1 | D | `hierarchy.add`, `hierarchy.set`, `hierarchy.remove` | yes (ribbon, menu, form) |
 | Relationships | Create, edit, delete (cardinality, cross filter, active, security filter) | P0 | D | `relationship.add`, `relationship.set`, `relationship.remove`, `relationship.list` | yes (ribbon, menu, form) |
 | Relationships | Saved model diagram layouts | P2 | D | `diagram.move`, `diagram.add`, `diagram.rename`, `diagram.remove` (layout tabs saved in `diagramLayout.json` / the PBIX `DiagramLayout` part; a table rename follows; no "add related tables", no removal of one table from a layout) | yes (drag a card, layout tabs and their menu) |
@@ -161,10 +161,10 @@ command reached only through a form is **P**.
 | Data | Data source settings: paths, servers, parameters per environment | P1 | D | `sources.list`, `sources.rebase`, `env.apply`, `env.check` | yes (ribbon, form) |
 | Data | Privacy levels and stored credentials per source | P2 | P | `source.credentials` (SQL Server login; web sources: anonymous, Basic, Web API key, bearer token per URL prefix; session memory only, never in a file or log); `source.privacy` sets None / Public / Organizational / Private per source, saved with the model, and the M evaluator enforces them (the privacy firewall, `Formula.Firewall` errors; `source.firewall` ignores them for the file); `source.settings` lists sources, credential kinds and levels; not compared with Desktop; Databricks reads its token from the environment | yes (Home › Data source settings, Edit Permissions, Clear Permissions; Get data's Authentication; File › Options and settings › Privacy) |
 | Views | DAX query view: write, check and run queries | P1 | D | `dax.validate_query`, `dax.evaluate`, `dax.apply_define` | yes (DAX query view, ribbon, form, result grid) |
-| Views | TMDL view: script objects, edit, apply | P2 | D | `tmdl.script {objects}` (createOrReplace, members under `ref table`), `tmdl.apply {script}` (objects replaced with all their descendants, one undo step; a parse, `ref` or DAX error changes nothing and says `line L, column C`); no Preview diff, Problems pane or `TMDLScripts` folder ([formats/tmdl-view.md](formats/tmdl-view.md), G98) | yes (TMDL view: script tabs, Apply, Script model, Copy, Go to the error; Script TMDL on the Data pane and Model explorer menus; the palette) |
+| Views | TMDL view: script objects, edit, apply | P2 | D | `tmdl.script {objects}` (createOrReplace, members under `ref table`), `tmdl.apply {script}` (objects replaced with all their descendants, one undo step; a parse, `ref` or DAX error changes nothing and says `line L, column C`; KPIs, annotations, levels and calculation items under `ref` members applied alone; renames by lineage tag), `tmdl.check` (Problems and Preview), `tmdl.scripts`/`tmdl.set_scripts` (tabs saved in `TMDLScripts/`) ([formats/tmdl-view.md](formats/tmdl-view.md), G98) | yes (TMDL view: script tabs, Apply, Script model, Copy, Go to the error, Preview, Problems pane, syntax colours; Script TMDL on the Data pane and Model explorer menus; the palette) |
 | Views | Data view: browse a table's rows | P1 | D | `table.rows` (paged, sort and filter as view state, calculated columns computed); Column tools through `column.set` | yes (Data view: virtualized grid, header menus, Column tools, copy as TSV) |
 | Views | Model view and properties pane | P1 | D | `model.get`, `diagram.move`, `relationship.*`, `table.set`, `column.set`, `measure.set` (the diagram is editable, the Properties pane edits the selected object) | yes (Model view, Properties pane) |
-| Views | Optimize ribbon (Pause visuals, Refresh visuals, optimization presets) | P2 | D | `report.pause_visuals` (`settings.pauseQueries`), `report.refresh_visuals`, `visual.refresh`, `report.query_reduction` (`slowDataSourceSettings`; default cross-highlighting off, a slicer's own Apply button and the Filters pane's Apply buttons honoured) (G60) | yes (Optimize tab, paused banner, a visual's pending-changes strip, File › Options › Query reduction) |
+| Views | Optimize ribbon (Pause visuals, Refresh visuals, optimization presets) | P2 | D | `report.pause_visuals` (`settings.pauseQueries`), `report.refresh_visuals`, `visual.refresh`, `report.query_reduction` (`slowDataSourceSettings`; default cross-highlighting off, a slicer's own Apply button and the Filters pane's Apply buttons honoured), `report.add_apply_all_slicers` (G60) | yes (Optimize tab, paused banner, a visual's pending-changes strip, File › Options › Query reduction) |
 | Views | Performance analyzer | P2 | D | `perf.start`, `perf.stop`, `perf.clear`, `perf.refresh`, `perf.results`, `perf.render`, `perf.export` (BIcraft's own times: evaluation, render, copy query) | yes (Analyze › Performance analyzer pane) |
 | Editing | Undo and redo | P0 | D | `edit.undo`, `edit.redo`, `edit.history` | yes (ribbon, Ctrl+Z, Ctrl+Y) |
 | Editing | DAX errors and warnings while editing | P0 | D | `dax.validate`, `model.validate` | yes (formula bar live check, Analyze) |
@@ -231,7 +231,7 @@ command reached only through a form is **P**.
 | Interactions | Drill: hierarchies on axes, saved expand state | P2 | D | `visual.bind`, `visual.bind_hierarchy` (hierarchy levels); `view.keep_drill` writes the reader's drill and expansion as Desktop saves them, `visual.expand` edits a matrix's expansion directly (documented, not measured) | yes (Build pane, Visual menu) |
 | Themes | Custom theme JSON: install, export, remove | P1 | D | `theme.set`, `theme.import`, `theme.export`, `theme.remove`, `theme.get` | yes (ribbon, form) |
 | Themes | Customize the theme: colours, text classes, visual styles | P1 | D | `theme.set_colors`, `theme.set_text_classes`, `theme.set_visual_style`, `theme.customize` (all in one step) | yes (ribbon, form) |
-| Themes | Built-in theme gallery | P2 | D | `theme.set {builtin}`: BIcraft's own eight themes (contrast-checked; not Power BI's), installed as a custom theme; Browse for themes (`theme.import`), Customize current theme (the Customize theme dialog, `theme.customize`), Save current theme | yes (View › Themes gallery with swatches) |
+| Themes | Built-in theme gallery | P2 | D | `theme.set {builtin}`: BIcraft's own eight themes (contrast-checked; not Power BI's), installed as a custom theme; Browse for themes (`theme.import`), Customize current theme (the Customize theme dialog, `theme.customize`), Save current theme | yes (Design › Themes gallery with swatches) |
 | Report | Report-level measures | P2 | D | `report_measure.add`, `report_measure.set`, `report_measure.remove`, `report_measure.list` | yes (ribbon, form) |
 | Report | Report settings (persistent filters, personalization, cross-report drillthrough) | P2 | D | `report.settings {default_interaction, drill_filters_other_visuals, export_data, persistent_filters, personalize_visuals, cross_report_drillthrough, filter_pane_visible, allow_change_filter_types, hide_visual_header, filter_pane_search, …}` (PBIR and legacy layout; every `ExplorationSettings` key has a parameter); the viewer applies the interactions, export data, the Filters pane's visibility, search and filter types and the visual header; persistent filters, personalize visuals and cross-report drillthrough are written, not acted on (G63) | yes (File › Options and settings; the Filters pane's eye; Visual tab Interaction settings) |
 | Report UI | Data, Build and Filters panes with drag and drop | P0 | D | the commands of the Visuals and Filters rows | yes (panes) |
@@ -246,16 +246,16 @@ command reached only through a form is **P**.
 | Report UI | Sync slicers pane | P1 | D | `slicer.set_sync`, `slicer.sync_list` | yes (Sync slicers pane) |
 | Report UI | Visual header in editing: more options, focus mode, sort, show as table | P1 | D | More options (⋯) and right-click menu: `visual.export_data`, Delete, Sort axis (`visual.set_sort`), Focus mode and Show as a table (`view.interact` focus / show_table); the Focus icon in the header | yes (header, menu, Esc) |
 | Report UI | Mobile layout view (phone canvas, drag visuals onto it) | P2 | D | `visual.mobile`, `visual.mobile_format`, `visual.props` `layout` | yes (View › Mobile layout, Page visuals pane, drag, handles, Delete, X, Format pane; G72) |
-| Report UI | Customize theme dialog | P1 | D | `theme.customize` (one undo step): the dialog of Microsoft Learn's Customize current theme, read from the snapshot's theme: Name and colors (name, theme colours with More colours, sentiment, divergent; Advanced: structural colours), Text (General, Title, Cards and KPIs, Tab headers: family, size, colour), Visuals (background, border, header, tooltips), Page (wallpaper, page background), Filter pane (pane, available and applied cards); not compared with Desktop's dialog run (G73) | yes (View › Themes › Customize current theme, ribbon, palette) |
+| Report UI | Customize theme dialog | P1 | D | `theme.customize` (one undo step): the dialog of Microsoft Learn's Customize current theme, read from the snapshot's theme: Name and colors (name, theme colours with More colours, sentiment, divergent; Advanced: structural colours), Text (General, Title, Cards and KPIs, Tab headers: family, size, colour), Visuals (background, border, header, tooltips), Page (wallpaper, page background), Filter pane (pane, available and applied cards); not compared with Desktop's dialog run (G73) | yes (Design › Themes › Customize current theme, ribbon, palette) |
 | Report UI | View options: gridlines, snap to grid, lock objects, zoom slider, page thumbnails | P2 | D | `page.set_display_option` (View › Page view: Fit to page, Fit to width, Actual size, saved as the page's `displayOption`, PBIR and legacy layout); Gridlines, Snap to grid (moves and resizes) and Lock objects (no move, resize or nudge; selection and menus kept) as window preferences, independent, as Microsoft Learn describes them (the report schema has no property for them); the status bar's zoom: Fit page, Fit width, Actual size, Zoom out, the slider (10–400 %), Zoom in, the percentage; page thumbnails: none, Learn describes none in Desktop, whose pages are tabs below the canvas (the page tabs); Smart guides (on by default) turns snapping to the other visuals and the page, and the guides, off; the grid is drawn under the visuals | yes (View › Page view menu, View › Gridlines, Snap to grid, Smart guides, Lock objects; status bar) |
 | Model UI | Diagram: drag cards, drag a column onto another to create a relationship | P1 | D | `diagram.move`, `relationship.add`; double-click `relationship.set`, Delete `relationship.remove` | yes (Model view) |
 | Model UI | Model explorer: the semantic model's tree (calculation groups and items, cultures, measures, perspectives, relationships, roles, shared expressions, tables), its menus, calculation items ordered by drag | P2 | P | `calculation_item.set {ordinal}`, `calculation_group.*`, `role.*`, `culture.*`, `expression.*`, `relationship.*`, renames and removals; perspectives listed only, no hierarchies, functions or data sources nodes, no search | yes (Model view, Data / Model pane) |
 | Model UI | Properties pane: edit one or several selected objects in place | P1 | D | `model.set_properties` (Ctrl+click in the diagram, Ctrl or Shift+click in the Data pane; the shared properties, mixed values blank, one change on all in one undo step: description, display folder, is hidden, format, data category, summarize by, sort by column, storage mode), synonyms of one object (Q&A schema), one object or relationship through `table.set`, `column.set`, `measure.set`, `relationship.set` and renames, a table's key column and row label (`table.set`); left: Is featured table (removed from Desktop in June 2026) | yes (Properties pane) |
 | Model UI | Manage relationships dialog with a data preview | P1 | D | `relationship.list` (the list: active box, from, to, cardinality, cross filter), `relationship.add` / `relationship.set` with `check: true` (the review as columns are picked: suggested cardinality and direction from the data, duplicates on the one side, no unique side, many-to-many warning, made inactive when ambiguous), `new_from` / `new_to`, `assume_referential_integrity`, `security_filtering`; `table.rows` for the previews; `relationship.remove`, `relationship.autodetect` | yes (Modeling › Manage relationships, New, Edit, Delete, Autodetect; a double click on a line) |
 | Model UI | Manage roles dialog: tables, DAX filter editor, check | P1 | D | Manage security roles (2026-11-20): roles (New, Rename `role.rename`, Delete), Select tables (filtered and hidden marked), Filter data in the default editor (column / condition / value rows, And / Or, written as DAX) or the DAX editor (colours, completion), Check `role.check_filter` (errors and warnings listed, nothing saved), Revert, Save `role.set_filter`; Hide table and columns (`role.set_permission`) | yes (Model explorer, Roles menu › Manage roles, dialog) |
-| Model UI | DAX query view as a view: query tabs, editor, results grid, update the model from DEFINE | P1 | D | the DAX query view (`crates/ui/src/dax_query.rs`): query tabs per document (new, rename, duplicate, close; view state), the DAX editor with the formula bar's colours, Run / Ctrl+Enter / F5 through `dax.evaluate`, the results grid with its row count and errors inline; `dax.apply_define` (Update model: Add new measure / Overwrite measure per DEFINE MEASURE, Update model with changes for all, one undo step); the Data pane with insert-on-click and quick queries, Comment (Ctrl+/), Find and replace (`crates/ui/src/dax_query_tools.rs`); Define all measures and Define with references (`dax.define_query`), hierarchies and calculation items, fields dragged into the editor, lenses on their own line; the Data pane's Model tab (the model's objects grouped by kind, their menus running their commands); left in G81 (queries not saved into a PBIX) | yes (status bar view switcher, Analyze › Run DAX query and Update model, the tool bar's Update model with changes, the lenses) |
+| Model UI | DAX query view as a view: query tabs, editor, results grid, update the model from DEFINE | P1 | D | the DAX query view (`crates/ui/src/dax_query.rs`): query tabs per document (new, rename, duplicate, close; view state), the DAX editor with the formula bar's colours, Run / Ctrl+Enter / F5 through `dax.evaluate`, the results grid with its row count and errors inline; `dax.apply_define` (Update model: Add new measure / Overwrite measure per DEFINE MEASURE, Update model with changes for all, one undo step); the Data pane with insert-on-click and quick queries, Comment (Ctrl+/), Find and replace (`crates/ui/src/dax_query_tools.rs`); Define all measures and Define with references (`dax.define_query`), hierarchies and calculation items, fields dragged into the editor, lenses on their own line; the Data pane's Model tab (the model's objects grouped by kind, their menus running their commands); left in G81 (queries not saved into a PBIX) | yes (the view rail, Analyze › Run DAX query and Update model, the tool bar's Update model with changes, the lenses) |
 | Model UI | Editing tools of the DAX query and TMDL editors: format, comment and uncomment, find and replace (their ribbon's Formatting and Editing groups) | P2 | D | both editors' tool bars (`crates/ui/src/dax_query_tools.rs`, view state as typing): Cut, Copy, Paste (the shell's clipboard reader), Comment, Uncomment, Ctrl+/, Find and replace (Ctrl+F, Ctrl+H, match case, whole word, the matches marked), the command palette; Format through `dax.format` in the DAX query view and `tmdl.format` in the TMDL view (BIcraft's TMDL writer's layout) | yes (the DAX query view's and the TMDL view's tool bars) |
-| Accessibility | App keyboard navigation and screen readers (chrome, panes, dialogs) | P1 | D | view state (`crates/ui/src/keyboard.rs`, 2026-11-20): Ctrl+F6 / Ctrl+Shift+F6 between the window's sections (ribbon, formula bar, view, each pane, page tabs, status bar), F6 to the Selection pane, Tab / Shift+Tab inside a section, arrows between controls, Right / Left to unroll and roll the Data pane's tables, Enter / Space; dialogs modal (Tab trapped, Escape closes, the focus returns to the opener); a 2 px focus ring at 4.5:1 in every theme; every control of the views and dialogs named in the AccessKit tree (EN, FR); left in G84 (Alt key tips, Shift+?, Shift+F10, not run with a real screen reader); visuals on the canvas: the Reader tools row | yes (shell) |
+| Accessibility | App keyboard navigation and screen readers (chrome, panes, dialogs) | P1 | D | view state (`crates/ui/src/keyboard.rs`, 2026-11-20): Ctrl+F6 / Ctrl+Shift+F6 between the window's sections (ribbon, view rail, formula bar, view, each pane, page tabs, status bar), F6 to the Selection pane, Tab / Shift+Tab inside a section, arrows between controls, Right / Left to unroll and roll the Data pane's tables, Enter / Space; dialogs modal (Tab trapped, Escape closes, the focus returns to the opener); a 2 px focus ring at 4.5:1 in every theme; every control of the views and dialogs named in the AccessKit tree (EN, FR); left in G84 (Alt key tips, Shift+?, Shift+F10, not run with a real screen reader); visuals on the canvas: the Reader tools row | yes (shell) |
 | Accessibility | High-contrast mode in the app and for reports | P2 | D | view state, no file change: the high-contrast UI theme (7:1 text tokens; the browser follows the system's `forced-colors` / `prefers-contrast`, the desktop does not detect Windows contrast themes) and report pages drawn with a high-contrast palette | yes (Home › High contrast, View › High-contrast colours) |
 | Localisation | App UI languages (Desktop ships 40+) | P2 | P | English and French chrome; report text in 59 cultures (M10) | yes (shell) |
 | Tools | External tools: launch DAX Studio or Tabular Editor on the open model (local XMLA port) | P2 | M | — (BIcraft exposes CLI and MCP, not an XMLA endpoint) | no |
@@ -290,7 +290,7 @@ M11.19, G51) follow Microsoft Learn's pages: **documented, not measured** in Des
 | Visuals | Decomposition tree | P2 | D | M | D |
 | Visuals | Key influencers | P2 | P | M | P |
 | Visuals | Q&A and smart narrative | P2 | M | M | M |
-| Visuals | Gantt chart (preview) | P2 | M | M | M |
+| Visuals | Gantt chart (preview) | P2 | P | M | P |
 | Visuals | Custom visuals (.pbiviz) | P1 | P | M | P |
 | Visuals | Python and R visuals | P2 | O | O | O |
 | Visuals | Power Apps, Power Automate, paginated report and metrics visuals (service) | P2 | O | O | O |
@@ -328,9 +328,9 @@ M11.19, G51) follow Microsoft Learn's pages: **documented, not measured** in Des
 | Reader tools | Visual header: more options, drill icons | P1 | – | M | D |
 | Reader tools | Mobile (phone) layout | P2 | M | M | D |
 | Reader tools | Keyboard navigation and screen readers on visuals | P1 | – | P | P |
-| Reader tools | High-contrast rendering | P2 | M | M | D |
-| Export | Export to PDF | P1 | D | M | D |
-| Export | Export a visual's data (CSV, Excel) | P1 | – | M | D |
+| Reader tools | High-contrast rendering | P2 | M | P | D |
+| Export | Export to PDF | P1 | D | D | D |
+| Export | Export a visual's data (CSV, Excel) | P1 | – | D | D |
 | Export | Print | P2 | – | M | D |
 | Out of scope | Export to PowerPoint, Analyze in Excel (service) | P2 | O | O | O |
 | Out of scope | Comments, subscriptions, alerts, personal bookmarks (service) | P2 | O | O | O |
@@ -339,125 +339,344 @@ M11.19, G51) follow Microsoft Learn's pages: **documented, not measured** in Des
 
 ## Desktop UI inventory
 
-ROADMAP M11.28 and M11.29. Power BI Desktop **2.159.1231.0** (Microsoft Store edition, French UI)
-read as a black box on **2026-11-23**, on a synthetic one-table report written by `bicraft-cli run`:
-the web views driven with input events only (DevTools `Input.dispatchMouseEvent` and
-`dispatchKeyEvent`) and read from what they render (the accessibility tree, the rendered
-elements' labels and text, screenshots); the native windows (Options, Get data, the Power Query
-editor) read from window captures and the Windows accessibility tree and driven with mouse
-messages. No script, network payload or binary of Desktop was read (AGENTS.md §1). The captures
-stay outside the repository (§2); only this list is kept, in our own words.
+ROADMAP M11.28 and M11.29. Power BI Desktop **2.160.1151.0** (Microsoft Store edition, November
+2026, French UI) read as a black box on **2026-12-02**, replacing the 2.159.1231.0 reading of
+2026-11-23. Most groups were read on a synthetic multi-table report written by `bicraft-cli run`
+(a marked date table, three dimension tables and a fact table, three relationships, six measures,
+eleven pages with one visual of each type); a real local report, copied and opened read-only in
+an instance of our own, was used only for surfaces the synthetic file cannot show (a display
+folder's menu), and neither it nor anything from it is kept. The web views were driven with input
+events only (DevTools `Input.dispatchMouseEvent` and `dispatchKeyEvent`) and read from what they
+render (the accessibility tree, the rendered elements' boxes, labels and text, screenshots); the
+native windows (Options, Get data, About, the Power Query editor) were read from window captures
+and driven with mouse, wheel and key messages posted to the window under the point. No script,
+network payload or binary of Desktop was read (AGENTS.md §1). The captures stay outside the
+repository (§2); only this list is kept, in our own words.
 
-One row per ribbon group, pane, menu or dialog. **Controls** is the number of labelled controls
-counted in that group (**measured**; a split button counts once, a gallery's items each).
-**Status** is BIcraft's for the group as a whole, a judgement against the rows above: **D** every
-control has a done row and a button, **P** some do, **M** none, **O** out of scope (service,
-sign-in, links to Microsoft's sites). Not reached: the Manage relationships dialog (disabled with
-a single table), the contextual tabs of other visual types, the Format pane cards of visual types
-other than the clustered column chart, the inside of each Options section, the Get data list past
-its first page, the Power Query editor's Help tab and the right end of its Home tab.
+One row per ribbon group, pane, menu, dialog or Options page. **Controls** is the number of
+labelled controls counted in that group (**measured**; a split button counts once, a gallery's or
+a list's items each; the Options pages and the Get data list were counted on window captures,
+±1 a page and ±3 in Get data's long list). **Status** is BIcraft's for the group as a whole, a
+judgement against the rows above and a search of `crates/ui` and `crates/engine/src/commands.rs`:
+**D** every in-scope control has a done row and a button, **P** some do, **M** none, **O** out of
+scope (a closed service, sign-in, links to Microsoft's sites, Desktop's own internals). "(new in
+2.160)" marks a control the 2.159 reading did not show on a surface it reached; "(first read)"
+marks a surface first reached on 2026-12-02. The last cell holds the checklist row, then the
+**service** the controls need in Desktop (**none**: works from the file alone; **closed**: a
+proprietary online service, named by family; **open**: a service on open standards; **user's
+own**: the user's own data source), then **where BIcraft puts its equivalent** (a ribbon tab ›
+group, a context menu, the Power Query editor's own ribbon, the palette) and whether that is
+**placed** (where a Desktop user looks for it) or **misplaced**, and, for a P or M group, the
+[gap](gaps.md) that tracks what is missing; the reorganisation is proposed in
+[Desktop UI placement](#desktop-ui-placement).
 
-| Surface | Group and its controls | Controls | Status | Checklist row |
+Not reached on 2.160: the Format cards of the map, filled map and Azure map visuals (map visuals
+are off in Options and need a closed map service), of the R and Python visuals (no scripting
+installed) and of the narrative visual (it would not take a selection); the Sync slicers pane with
+a slicer selected; the column properties of the model view; the drillthrough and tooltip page
+settings of the Format page pane; the DAX query view's quick queries submenu; the calendar editor
+of the enhanced time intelligence (a preview feature left off); the paginated report dialog; the
+third and later scroll pages of the longest Options pages (counted approximately); the inside of
+Publish, Share and sign-in (they need an account).
+
+| Surface | Group and its controls | Controls | Status | Checklist row · service · BIcraft place |
 |---|---|---|---|---|
-| Report ribbon | Home › Clipboard: paste, cut, copy, format painter | 4 | D | Copy, cut, paste; Format painter |
-| Report ribbon | Home › Data: get data, Excel workbook, OneLake catalog, SQL Server, enter data, Dataverse, recent sources | 7 | P | Get data; Enter data; OneLake and Dataverse out of scope |
-| Report ribbon | Home › Queries: transform data (editor, data source settings), refresh | 2 | D | Power Query editor; Refresh |
-| Report ribbon | Home › Insert: new visual, text box, more visuals | 3 | D | Add visuals; Text boxes; Custom visuals |
-| Report ribbon | Home › Calculations: new visual calculation, new measure, quick measure | 3 | P | Visual calculations (P); Measures; Quick measures |
-| Report ribbon | Home › Sensitivity, Share, Copilot: sensitivity label, publish, prepare data for AI, Copilot | 4 | O | Out of scope |
-| Report ribbon | Insert › Pages: new page | 1 | D | Pages |
-| Report ribbon | Insert › Visuals: new visual, more visuals, visual type menu | 3 | D | Add visuals |
-| Report ribbon | Insert › AI visuals: key influencers, decomposition tree, narrative | 3 | P | AI visuals (P) |
-| Report ribbon | Insert › Power Platform: paginated report, Power Apps, Power Automate | 3 | O | Out of scope |
-| Report ribbon | Insert › Elements: text box, buttons, shapes, image | 4 | D | Text boxes; Buttons, shapes, images |
-| Report ribbon | Insert › Sparklines: add a sparkline | 1 | P | Sparklines (P) |
-| Report ribbon | Modeling › Relationships: manage relationships | 1 | D | Manage relationships dialog |
-| Report ribbon | Modeling › Calculations: new visual calculation, new calculation group, new measure, quick measure, new column, new table | 6 | P | Visual calculations (P); the rest done |
-| Report ribbon | Modeling › Calendars: mark as date table | 1 | D | Table properties |
-| Report ribbon | Modeling › Page refresh: change detection | 1 | O | Automatic page refresh (DirectQuery) |
-| Report ribbon | Modeling › Parameters: new parameter (numeric range, fields) | 1 | D | Field and what-if parameters |
-| Report ribbon | Modeling › Security: manage roles, view as | 2 | D | Roles; View as a role |
-| Report ribbon | Modeling › Q&A: Q&A setup, language, linguistic schema | 3 | P | Q&A linguistic schema (P) |
-| Report ribbon | Design › Themes: current theme, reset to default, four gallery themes, themes menu, online theme gallery, customize, save current theme, import theme | 11 | D | Themes rows (the online gallery out of scope) |
-| Report ribbon | Design › Customize page: page size, page background, wallpaper | 3 | D | Page size; Page background |
-| Report ribbon | Design › Help: how to make a theme (link) | 1 | O | Link |
-| Report ribbon | View › Scale to fit: page view | 1 | D | View options |
-| Report ribbon | View › Mobile: mobile layout | 1 | D | Mobile layout view |
-| Report ribbon | View › Page options: gridlines, snap to grid, lock objects | 3 | D | View options |
-| Report ribbon | View › Show panes: filters, bookmarks, selection, performance analyzer, sync slicers | 5 | D | Panes rows; Performance analyzer |
-| Report ribbon | Optimize: pause visuals, refresh visuals, optimization presets, performance analyzer, apply-all-slicers button | 5 | P | Optimize ribbon (G60: the Apply buttons are not shown) |
-| Report ribbon | Help: about, guided learning, training videos, documentation, support, blog, community, developers, submit an idea, external tools, samples, consulting services | 12 | O | Links |
-| Report ribbon | External tools: the registered tools (one installed here) | 1 | M | External tools |
-| Visual tabs | Format › Interactions: edit interactions, drill filters apply to | 2 | D | Edit interactions; Report settings |
-| Visual tabs | Format › Arrange: bring forward, send backward, layer menu, selection, align, group | 6 | D | Layer order and alignment; Group |
-| Visual tabs | Data and drill › Show: visual table, data point table | 2 | D | Show as a table, see records |
-| Visual tabs | Data and drill › Interactions: drill filters apply to | 1 | D | Report settings |
-| Visual tabs | Data and drill › Drill actions: drill to next level, expand next level, drill up, drill down, drillthrough | 5 | D | Drill; Drillthrough |
-| Visual tabs | Data and drill › Data groups: groups | 1 | D | Groups and bins |
-| Visual tabs | Data and drill › AI: find anomalies | 1 | D | Analytics lines (anomaly detection, BIcraft's estimate) |
-| Table view | Home ribbon: clipboard (3), data (7), queries (2), relationships, calculations (4), security (2), sensitivity, publish | 21 | P | As the report view's Home and Modeling groups |
-| Table view | Table tools: name, manage relationships, new measure, quick measure, new column, new table, mark as date table | 7 | D | Tables; Measures; Columns |
-| Table view | Column tools: name, data type, format, currency, decimal places, percent, thousands separator, summarization, data category, sort by column, data groups, manage relationships, new column | 13 | D | Columns rows |
-| Table view | Measure tools: name, home table, format, currency, decimal places, percent, thousands separator, data category, new measure, quick measure | 10 | D | Measures rows |
-| Table view | Grid: rows with column filters and sort, formula bar, table status line | 3 | D | Data view |
-| Model view | Home ribbon: clipboard (3), data (7), queries (2), relationships, calculations (measure, column, table, calculation group), parameters, security (2), Q&A (3), sensitivity, publish | 25 | P | As the report view's Home and Modeling groups |
-| Model view | Diagram: table cards with columns and measures, layout tabs (all tables, new layout), zoom out, zoom in, reset layout, fit to page | 7 | D | Diagram; Saved layouts |
-| Model view | Properties pane with no selection: database in card headers, related fields when a card is collapsed, pin related fields | 3 | M | Model view and properties pane |
-| Model view | Data pane: Tables and Model tabs, search | 3 | D | Model explorer |
-| DAX query view | Ribbon: cut, copy, paste, format, comment, uncomment, find, replace, command palette, Copilot | 10 | D | Editors' tools (P); Copilot out of scope |
-| DAX query view | Editor: run, query tabs, new query, results pane, Data pane with Tables and Model tabs, zoom | 6 | D | DAX query view |
-| TMDL view | Ribbon: cut, copy, paste, format, find, replace, command palette | 7 | P | Editors' tools (P: Format left) |
-| TMDL view | Editor: apply, preview the changes, problems pane, output pane, script tabs, new script, semantic model tree (cultures, expressions, functions, calculation groups, measures, perspectives, relationships, roles, tables) | 7 | D | TMDL view |
-| Chrome | View switcher: report, table, model, DAX query, TMDL | 5 | D | Views |
-| Chrome | Title bar: save, undo, redo, settings, light and dark theme | 5 | D | Undo and redo; Save |
-| Chrome | Title bar: share, sign in | 2 | O | Out of scope |
-| Chrome | Page tabs and status bar: page tabs, new page, previous and next pages, desktop and mobile layout, zoom out, zoom in, zoom level, fit to page | 9 | D | Pages; View options; Mobile layout |
-| File view | Home: blank report, recommended, recent files, shared with me, keyword filter, filter menu | 6 | P | New blank file; shared files out of scope |
-| File view | Open, save, save as | 3 | D | Files rows |
-| File view | Share, publish, sign in | 3 | O | Out of scope |
-| File view | Get data list: Excel workbook, Power BI semantic models, dataflows, SQL Server, Analysis Services, Text/CSV, web, OData feed, blank query, template apps, more | 11 | P | Get data; Refresh from databases (P) |
-| File view | Import: Power BI template, visual from a file, visual from AppSource, Excel workbook contents | 4 | P | Open; Custom visuals; AppSource out of scope; Power Pivot import (P) |
-| File view | Export: Power BI template, PDF | 2 | D | Save as a template; Export to PDF |
-| File view | Options and settings: options, data source settings | 2 | P | Options dialog (P); Data source settings |
-| File view | About | 1 | D | Licences page |
-| Panes | Visualizations › Build: 43 built-in visual types, all visual types, get more visuals | 45 | P | Visuals rows (AI visuals, Gantt P; service visuals out of scope) |
-| Panes | Visualizations › wells of a column chart: X axis, Y axis, legend, small multiples, tooltips, drillthrough fields, cross-report, keep all filters | 8 | D | Bind fields; Drillthrough pages |
-| Panes | Format › Visual cards of a column chart: X axis, Y axis, legend, small multiples, gridlines, zoom slider, columns, data labels, plot area background | 9 | D | Format pane |
-| Panes | Format › General cards: properties, title, effects, data format, header icons, tooltips, alt text | 7 | D | Format pane; Data format card |
-| Panes | Analytics: constant line, min, max, average, median, percentile, error bars | 7 | D | Analytics pane |
-| Panes | Filters: search, on this visual, on this page, on all pages | 4 | D | Filters rows |
-| Panes | Data: search, table tree | 2 | D | Data pane |
-| Menus | A visual's context menu: copy, show as table, analyze, group, summarize, new visual calculation, set up a verified answer | 7 | P | Analyze (P, BIcraft's own ranking); Summarize and verified answers out of scope |
-| Menus | A visual's More options: export data, show as table, remove, spotlight, sort by, new visual calculation, set up a verified answer | 7 | P | Visual header; verified answers out of scope |
-| Menus | A table's menu in the Data pane: select, new measure, new column, new quick measure, edit query, incremental refresh, manage aggregations, rename, delete from model, hide, mark as date table, view hidden, show all, collapse all, expand all | 15 | P | User-defined aggregations (M); the rest done |
-| Dialogs | Options › Global: data load, Power Query editor, DirectQuery, R scripting, Python scripting, security, privacy, regional settings, updates, usage data, diagnostics, preview features, save and recover, report settings, Copilot | 15 | P | Options dialog (P) |
-| Dialogs | Options › Current file: data load, regional settings, privacy, auto recovery, semantic model settings, query reduction, report settings | 7 | P | Options dialog (P: regional settings, auto recovery, query reduction and report settings) |
-| Dialogs | Get data: search, eight categories (all, file, database, Microsoft Fabric, Power Platform, Azure, online services, other), certified connectors, template apps | 11 | P | Get data; Refresh from databases (P) |
-| Dialogs | Manage security roles: roles, new, tables, rules, switch to the DAX editor, clear, delete, group, ungroup, save, close | 11 | D | Manage roles dialog |
-| Power Query | Home › Close and New query: close and apply, new source, recent sources, enter data | 4 | D | Power Query editor; Get data |
-| Power Query | Home › Data sources and Parameters: data source settings, manage parameters | 2 | D | Data source settings; Power Query parameters |
-| Power Query | Home › Output data: export the query's results | 1 | D | Export a query's results |
-| Power Query | Home › Query: refresh preview, properties, advanced editor, manage | 4 | D | Power Query editor; Advanced editor |
-| Power Query | Home › Manage columns, Reduce rows, Sort: choose columns, remove columns, keep rows, remove rows, sort ascending, sort descending | 6 | D | Editor's other transforms (keep and remove rows) |
-| Power Query | Home › Transform: split column, group by, data type, use first row as headers, replace values | 5 | D | Power Query editor |
-| Power Query | Home › Combine: merge queries, append queries, combine files | 3 | P | Editor's other transforms (combine files) |
-| Power Query | Transform › Table: group by, use first row as headers, transpose, reverse rows, count rows | 5 | P | Editor's other transforms |
-| Power Query | Transform › Any column: data type, detect data type, rename, replace values, fill, pivot, unpivot, move, convert to list | 9 | P | Editor's other transforms |
-| Power Query | Transform › Text column: split column, format, merge columns, extract, parse | 5 | P | Editor's other transforms (Parse › JSON and Parse › XML done) |
-| Power Query | Transform › Number column: statistics, standard, scientific, trigonometry, rounding, information | 6 | D | Editor's other transforms |
-| Power Query | Transform › Date and time column: date, time, duration | 3 | D | Editor's other transforms |
-| Power Query | Transform › Scripts: run an R script, run a Python script | 2 | O | Python and R (BIcraft never runs scripts) |
-| Power Query | Add column › General: column from examples, custom column, invoke a custom function, conditional column, index column, duplicate column | 6 | P | Editor's other transforms (column from examples, invoke a custom function left) |
-| Power Query | Add column › From text, from number, from date and time: format, merge, extract, parse; statistics, standard, scientific, trigonometry, rounding, information; date, time, duration | 13 | P | Editor's other transforms (Parse › XML and the Standard menu over several columns left) |
-| Power Query | View: query settings, formula bar, monospaced, show whitespace, column quality, column distribution, column profile, always allow parameters, go to column, advanced editor, query dependencies | 11 | P | Data profiling; Query dependencies; Advanced editor |
-| Power Query | Tools: diagnose step, start diagnostics, stop diagnostics, diagnostic options | 4 | P | Query diagnostics |
-| Power Query | Panes: queries list, formula bar, data grid with column type icons, query settings (name, all properties, applied steps), status bar | 5 | D | Power Query editor |
+| Report ribbon | Home › Clipboard: paste, cut, copy, format painter | 4 | D | Copy, cut, paste; Format painter · none · Home › Clipboard, copy and cut also in the visual menu (placed) |
+| Report ribbon | Home › Data: get data, Excel workbook, OneLake catalog, SQL Server, enter data, Dataverse, recent sources | 7 | P | Get data; Enter data · user's own; OneLake catalog closed (Microsoft cloud/Fabric), Dataverse closed (Power Platform) · Home › Data (placed) · G58 |
+| Report ribbon | Home › Get data menu (first read): the common sources of the File view's list, More, and the switch to the new Power Query experience (new in 2.160) | 13 | P | Get data · user's own; Fabric items closed (Microsoft cloud/Fabric) · Home › Data › Get data (placed) · G58 |
+| Report ribbon | Home › Queries: transform data, refresh | 2 | D | Power Query editor; Refresh · none · Home › Queries (placed) |
+| Report ribbon | Home › Transform data menu (first read): transform data, data source settings, edit parameters, edit variables | 4 | P | Data source settings; Power Query parameters (variables are a Fabric item) · none; variables closed (Microsoft cloud/Fabric) · Home › Queries; parameters only inside the Power Query editor (misplaced) · G67, G127 |
+| Report ribbon | Home › Refresh menu (first read): refresh schema and data, schema only, data only | 3 | P | Refresh (one refresh, schema and data) · user's own · Home › Queries (placed) · G130 |
+| Report ribbon | Home › Insert: new visual, text box, more visuals | 3 | D | Add visuals; Text boxes; Custom visuals · none · Report › Visuals, Insert › Elements and Visuals (placed) |
+| Report ribbon | Home › Calculations: new visual calculation, new measure, quick measure | 3 | P | Visual calculations (P); Measures; Quick measures · none · Home › Calculations, the visual menu (placed) · G71 |
+| Report ribbon | Home › Sensitivity, Share, Copilot: sensitivity label, publish, prepare data for AI, Copilot | 4 | O | Out of scope · closed (Microsoft cloud/Fabric, sign-in/tenant, Copilot/AI service) · none |
+| Report ribbon | Insert › Pages: new page | 1 | D | Pages · none · Insert › Pages, Report › Pages and the page tabs' + (placed) |
+| Report ribbon | Insert › Visuals: new visual, more visuals, visual type menu | 3 | D | Add visuals · none · Report › Visuals, the Visual tab's Type (placed) |
+| Report ribbon | Insert › More visuals menu (first read): from the visual store, from a file | 2 | D | Custom visuals; the store out of scope · closed for the store (visual store), none for a file · Insert › Visuals (placed) |
+| Report ribbon | Insert › AI visuals: key influencers, decomposition tree, narrative | 3 | P | AI visuals (P) · none (BIcraft's own estimates); the narrative's summary closed (Copilot/AI service) · the Visual tab's Type (misplaced: no AI visuals group) · G33, G34 |
+| Report ribbon | Insert › Power Platform: paginated report, Power Apps, Power Automate | 3 | O | Out of scope · closed (Power Platform, Microsoft cloud/Fabric) · none |
+| Report ribbon | Insert › Elements: text box, buttons, shapes, image | 4 | D | Text boxes; Buttons, shapes, images · none · Insert › Elements (placed) |
+| Report ribbon | Insert › Buttons menu (first read): ten button kinds, and Navigator (page, bookmark) | 12 | D | Buttons, shapes, images · none · Insert › Elements › Buttons (placed) |
+| Report ribbon | Insert › Shapes menu (first read): six rectangles, twelve basic shapes, five arrows | 23 | D | Buttons, shapes, images · none · Insert › Elements › Shapes (placed) |
+| Report ribbon | Insert › Sparklines: add a sparkline | 1 | P | Sparklines (P) · none · Insert › Sparklines (placed) · G106 |
+| Report ribbon | Modeling › Relationships: manage relationships | 1 | D | Manage relationships dialog · none · Model › Relationships (placed) |
+| Report ribbon | Modeling › Calculations: new visual calculation, new calculation group, new measure, quick measure, new column, new table | 6 | P | Visual calculations (P); the rest done · none · Model › Calculations and Calculation groups, Home › Calculations, the Table tab (placed) · G71 |
+| Report ribbon | Modeling › Calendars: mark as date table | 1 | D | Table properties · none · Modeling › Calendars, Table tab › Properties (placed) |
+| Report ribbon | Modeling › Page refresh: change detection | 1 | O | Automatic page refresh (DirectQuery) · user's own · none |
+| Report ribbon | Modeling › Parameters: new parameter, its menu (numeric range, fields) | 3 | D | Field and what-if parameters · none · Model › Parameters (placed) |
+| Report ribbon | Modeling › Security: manage roles, view as | 2 | D | Roles; View as a role · none · Model › Security (placed) |
+| Report ribbon | Modeling › Q&A: Q&A setup, language, linguistic schema | 3 | P | Q&A linguistic schema (P); Q&A retires in February 2027 (Desktop's banner) · none · no Q&A group (misplaced) · G131 |
+| Report ribbon | Modeling › Q&A menus (first read): English, Spanish (preview); three linguistic schema items | 5 | P | Q&A linguistic schema (P) · none · no Q&A group (misplaced) · G131 |
+| Report ribbon | Design › Themes: current theme, reset to default, four gallery themes, themes menu, online theme gallery, customize, save current theme, import theme | 11 | D | Themes rows (the online gallery out of scope) · none; the gallery closed (visual store) · Design › Themes (placed) |
+| Report ribbon | Design › Themes menu (first read): twelve named themes, among them Innovate, Soft dark, Tide and Copilot default (new in 2.160); the older colour themes now palettes | 12 | P | Themes rows: BIcraft offers its own eight themes, Desktop's named themes are Microsoft's · none · Design › Themes › Themes (placed) · G73 |
+| Report ribbon | Design › Customize page: page size, page background, wallpaper | 3 | D | Page size; Page background · none · Design › Customize page › Page format (placed) |
+| Report ribbon | Design › Help: how to make a theme (link) | 1 | O | Link · closed (Microsoft's site) · none |
+| Report ribbon | View › Scale to fit: page view menu (fit to page, fit to width, actual size) | 3 | D | View options · none · View › Page view (placed) |
+| Report ribbon | View › Mobile: mobile layout | 1 | D | Mobile layout view · none · View › Mobile layout (placed) |
+| Report ribbon | View › Page options: gridlines, snap to grid, lock objects | 3 | D | View options · none · View tab and the canvas (placed) |
+| Report ribbon | View › Show panes: filters, bookmarks, selection, performance analyzer, sync slicers | 5 | D | Panes rows; Performance analyzer · none · the window's pane switches (placed) |
+| Report ribbon | Optimize: pause visuals, refresh visuals, optimization presets, performance analyzer, apply-all-slicers button | 5 | D | Optimize ribbon (G60) · none · Optimize (placed) |
+| Report ribbon | Optimize › Optimization presets menu (first read): query reduction, interactivity, customize, learn more | 4 | D | Optimize ribbon (G60); the link out of scope · none · Optimize › Optimization presets (placed) |
+| Report ribbon | Help: about, guided learning, training videos, documentation, support, blog, community, developers, submit an idea, external tools, samples, consulting services | 12 | O | Links · closed (Microsoft's sites) · none |
+| Report ribbon | Help › Samples menu (first read): four sample downloads | 4 | O | Out of scope · closed (Microsoft's samples online) · none |
+| Report ribbon | External tools: the registered tools (one installed here) | 1 | M | External tools · none · none · G132 |
+| Visual tabs | Format › Interactions: edit interactions, drill filters apply to (the same two tabs on every visual type and element, re-checked) | 2 | D | Edit interactions; Report settings · none · Visual tab › Interactions (placed) |
+| Visual tabs | Format › Arrange: bring forward, send backward, layer menu, selection, align, group | 6 | D | Layer order and alignment; Group · none · Visual tab › Arrange (placed) |
+| Visual tabs | Data and drill › Show: visual table, data point table | 2 | D | Show as a table, see records · none · the visual menu (placed) |
+| Visual tabs | Data and drill › Interactions: drill filters apply to | 1 | D | Report settings · none · Visual tab › Interactions (placed) |
+| Visual tabs | Data and drill › Drill actions: drill to next level, expand next level, drill up, drill down, drillthrough | 5 | D | Drill; Drillthrough · none · the visual header and menu (placed) |
+| Visual tabs | Data and drill › Data groups: groups | 1 | D | Groups and bins · none · Table tab › Groups, the visual menu (placed) |
+| Visual tabs | Data and drill › AI: find anomalies | 1 | D | Analytics lines (anomaly detection, BIcraft's own estimate) · none (Desktop's runs locally too) · Visual tab › Analytics (placed) |
+| Table view | Home ribbon: clipboard (3), data (7), queries (2), relationships, calculations (4), security (2), sensitivity, publish | 21 | P | As the report view's Home and Modeling groups · as those groups · Home and Model tabs (placed) · G58, G71 |
+| Table view | Table tools: name, manage relationships, new measure, quick measure, new column, new table, mark as date table (re-checked, the same) | 7 | D | Tables; Measures; Columns · none · Table tab (placed) |
+| Table view | Column tools: name, data type, format, currency, decimal places, percent, thousands separator, summarization, data category, sort by column, data groups, manage relationships, new column (re-checked, the same) | 13 | D | Columns rows · none · Table tab › Columns, the column's properties (placed) |
+| Table view | Measure tools: name, home table, format, currency, decimal places, percent, thousands separator, data category, new measure, quick measure | 10 | D | Measures rows · none · Measure tab (placed) |
+| Table view | Grid: rows with column filters and sort, formula bar, table status line | 3 | D | Data view · none · the Data view (placed) |
+| Table view | A column header's menu (first read): sort ascending, sort descending, clear sort, clear filter, clear all filters, copy, new measure, new column, refresh data, edit query, rename, delete, hide, show all, new group | 15 | P | Data view; Columns rows · none · the Data view's header and the model object menu (placed; some only on the Table tab) · G128 |
+| Model view | Home ribbon: clipboard (3), data (7), queries (2), relationships, calculations (measure, column, table, calculation group), parameters, security (2), Q&A (3), sensitivity, publish | 25 | P | As the report view's Home and Modeling groups · as those groups · Home and Model tabs (placed) · G58, G71 |
+| Model view | Home › Cards (new in 2.160): three card display options | 3 | M | Model view and properties pane · none · none · G128 |
+| Model view | Diagram: table cards with columns and measures, layout tabs (all tables, new layout), zoom out, zoom in, reset layout, fit to page | 7 | D | Diagram; Saved layouts · none · the diagram, Model › Layouts (placed) |
+| Model view | Properties pane with no selection: database in card headers, related fields when a card is collapsed, pin related fields | 3 | M | Model view and properties pane · none · none · G61 |
+| Model view | Properties of a table (first read): name, description, synonyms, row label, key column, is hidden, storage mode | 7 | D | Table properties (`table.set`: row label and key column too; synonyms through `model.set_properties`) · none · Table tab › Properties (placed) |
+| Model view | A table card's menu (first read): new measure, new column, add related tables, select columns, select measures, hide in report view, is hidden, rename, delete, refresh data, edit query, manage relationships, incremental refresh, manage aggregations, mark as date table, collapse, expand | 17 | P | Model view; User-defined aggregations (M) · none · the model object menu (placed) · G61, G128 |
+| Model view | A column's menu (first read) | 12 | P | Columns rows · none · the model object menu (placed) · G61 |
+| Model view | A measure's menu (first read) | 9 | P | Measures rows · none · the model object menu (placed) · G61 |
+| Model view | A relationship line's menu (first read): delete, properties | 2 | D | Manage relationships dialog · none · the model object menu (placed) |
+| Model view | The canvas menu (first read): add related tables, refresh data, three card options, and three more layout items | 8 | P | Diagram · none · the diagram (placed) · G61 |
+| Model view | Data pane: Tables and Model tabs, search | 3 | D | Model explorer · none · the model explorer (placed) |
+| DAX query view | Ribbon: cut, copy, paste, format, comment, uncomment, find, replace, command palette, Copilot | 10 | D | Editors' tools; Copilot out of scope · none; Copilot closed (Copilot/AI service) · the DAX query editor's own bar (placed) |
+| DAX query view | Editor: run, query tabs, new query, results pane, Data pane with Tables and Model tabs, zoom | 6 | D | DAX query view · none · the DAX query editor (placed) |
+| DAX query view | Editor: update the model with the changes and their count (new in 2.160); a query tab's menu (new, rename) | 3 | D | DAX query view (`dax.apply_define`) · none · the DAX query editor; also Analyze › DAX (placed) |
+| DAX query view | A table's menu in its Data pane (first read), quick queries among them | 15 | P | DAX query view (quick queries left) · none · none (misplaced: no Data pane menu in the DAX editor) · G81 |
+| TMDL view | Ribbon: cut, copy, paste, format, find, replace, command palette | 7 | D | Editors' tools · none · the TMDL editor's own bar, Model › TMDL (placed) |
+| TMDL view | Editor: apply, preview the changes, problems pane, output pane, script tabs, new script, semantic model tree (cultures, expressions, functions, calculation groups, measures, perspectives, relationships, roles, tables) | 7 | D | TMDL view · none · the TMDL editor, Model › TMDL (placed) |
+| TMDL view | The tree's menu (first read): script TMDL to, show all, collapse all, expand all; a script tab's menu: new, rename, close to the right | 7 | P | TMDL view · none · palette (`tmdl.script`, `tmdl.scripts`) (misplaced: the tree's menu) · G98 |
+| Chrome | View switcher: report, table, model, DAX query, TMDL | 5 | D | Views · none · the view switcher (placed) |
+| Chrome | Title bar: save, undo, redo, settings, light and dark theme | 5 | D | Undo and redo; Save · none · title bar, Home › Undo (placed) |
+| Chrome | Title bar: share, sign in | 2 | O | Out of scope · closed (sign-in/tenant) · none |
+| Chrome | Page tabs and status bar: page tabs, new page, previous and next pages, desktop and mobile layout, zoom out, zoom in, zoom level, fit to page | 9 | D | Pages; View options; Mobile layout · none · page tabs and status bar (placed) |
+| Menus | A page tab's menu (first read): set as landing page, duplicate, rename, delete, hide, move to | 6 | P | Pages (hide, show, duplicate, move done; set as landing page left) · none · the page tab menu (placed) · G129 |
+| File view | Home: blank report, recommended, recent files, shared with me, keyword filter, filter menu | 6 | P | New blank file; shared files out of scope · none; shared with me closed (sign-in/tenant) · File (placed) · G132 |
+| File view | Open (first read): recent, browse this device, OneDrive, SharePoint, files and folders tabs, pin | 6 | P | Files rows · none; OneDrive and SharePoint closed (Microsoft cloud/Fabric) · File › Open (placed) · G132 |
+| File view | Save, save as | 2 | D | Files rows · none · File (placed) |
+| File view | Share, publish, sign in | 3 | O | Out of scope · closed (Microsoft cloud/Fabric, sign-in/tenant) · none |
+| File view | Get data list: Excel workbook, Power BI semantic models, dataflows, SQL Server, Analysis Services, Text/CSV, web, OData feed, blank query, template apps, more | 11 | P | Get data; Refresh from databases (P) · user's own; semantic models, dataflows and template apps closed (Microsoft cloud/Fabric) · Home › Data › Get data (misplaced: not in File) · G58 |
+| File view | Import: Power BI template, visual from a file, visual from the visual store, Excel workbook contents | 4 | P | Open; Custom visuals; the store out of scope; Power Pivot import (P) · none; the store closed (visual store) · File › Import, Insert › Visuals (placed) · G58, G80, G100 |
+| File view | Export: PDF (export as a template no longer shown in 2.160) | 1 | D | Export to PDF · none · File › Export (placed) |
+| File view | Options and settings: options, data source settings | 2 | P | Options dialog (P); Data source settings · none · File › Options, Home › Queries (placed) · G106 |
+| File view | About | 1 | D | Licences page · none · File › About (placed) |
+| Panes | Visualizations › Build: about 44 visual types (new or changed: goals (preview), Gantt (preview), image, ArcGIS, Power Apps, Power Automate, paginated report; the Q&A visual and the multi-row card left the gallery), all visual types, get more visuals | 46 | P | Visuals rows (AI visuals, Gantt P; service visuals out of scope) · none; ArcGIS, Power Apps, Power Automate, paginated report and goals closed · Build pane gallery, Visual tab › Type (placed) · G33, G34, G99 |
+| Panes | Visualizations › Theme tab (new in 2.160): update the theme from this visual, theme settings, colours, text, visual properties, page, filter pane, filter cards | 8 | P | Themes rows (customize the current theme) · none · Design › Themes › Customize (misplaced: a pane tab) · G128 |
+| Panes | Visualizations › Format page (first read): page information, canvas settings, canvas background, wallpaper | 4 | D | Page size; Page background; Page information · none · the Format pane with no visual, Report › Pages › Page format (placed) |
+| Panes | Visualizations › wells of a column chart: X axis, Y axis, legend, small multiples, tooltips, drillthrough fields, cross-report, keep all filters | 8 | D | Bind fields; Drillthrough pages · none · Build pane (placed) |
+| Panes | Format › Style presets card (new in 2.160), on every visual | 1 | P | Format pane (the object is written as any other; no named presets offered) · none · Format pane (placed) · G128 |
+| Panes | Format › General cards: properties, title, effects, data format, header icons, tooltips, alt text (table and matrix add action buttons) | 8 | D | Format pane; Data format card · none · Format pane (placed) |
+| Panes | Format › Visual cards of a column or bar chart (six kinds, 10 to 12 cards): X axis, Y axis, legend, small multiples, gridlines, zoom slider, columns or bars, data labels, plot area background, among them | 12 | D | Format pane · none · Format pane (placed) |
+| Panes | Format › Visual cards of a line, area, stacked area and ribbon chart (first read; 14, 14, 15 and 12 cards) | 55 | D | Format pane · none · Format pane (placed) |
+| Panes | Format › Visual cards of the two line and column combos (first read; 15 and 16 cards) | 31 | D | Format pane · none · Format pane (placed) |
+| Panes | Format › Visual cards of pie, donut, funnel, treemap, waterfall and scatter (first read; 5, 6, 5, 6, 9 and 9 cards) | 40 | D | Format pane · none · Format pane (placed) |
+| Panes | Format › Visual cards of card, multi-row card, KPI and gauge (first read; 3, 4, 5 and 6 cards) | 18 | D | Format pane · none · Format pane (placed) |
+| Panes | Format › Visual cards of the new card (first read) | 10 | P | Format pane (from the public catalog, not compared with Desktop) · none · Format pane (placed) · G106 |
+| Panes | Format › Visual cards of goals (scorecard, first read) | 7 | O | Out of scope · closed (Microsoft cloud/Fabric) · none |
+| Panes | Format › Visual cards of table and matrix (first read; 12 cards each) | 24 | D | Format pane; Conditional formatting · none · Format pane (placed) |
+| Panes | Format › Visual cards of slicer and date slicer (first read; 5 cards each) | 10 | D | Format pane; Slicers · none · Format pane (placed) |
+| Panes | Format › Visual cards of button, list and input slicers (first read; 9, 13 and 6 cards) | 28 | P | Format pane (from the public catalog, not compared with Desktop) · none · Format pane (placed) · G106 |
+| Panes | Format › Visual cards of key influencers and decomposition tree (first read; 4 and 8 cards) | 12 | P | AI visuals (P) · none · Format pane (placed) · G33, G34 |
+| Panes | Format › Visual cards of shape map (first read) | 4 | P | Maps (P: Desktop's built-in maps are Microsoft's; BIcraft's own world map) · closed for the built-in maps (map tiles/geocoding) · Format pane (placed) · G92 |
+| Panes | Format › Visual cards of the Q&A visual and the paginated report visual (first read; 4 cards each) | 8 | O | Out of scope · closed (Copilot/AI service for Q&A in the service, Microsoft cloud/Fabric) · none |
+| Panes | Format › Visual cards of page navigator, bookmark navigator, image, shape and button (first read; 3, 3, 1, 5 and 5 cards) | 17 | D | Buttons, shapes, images · none · Format pane (placed) |
+| Panes | Analytics of a column chart: constant line, min, max, average, median, percentile, error bars | 7 | D | Analytics pane · none · Analytics pane (placed) |
+| Panes | Analytics of a line chart (first read): those of a column chart and find anomalies | 8 | D | Analytics pane · none (BIcraft's own anomaly estimate) · Analytics pane (placed) |
+| Panes | Analytics of a scatter chart (first read): trend, constant X and Y, min, max, average, median, percentile, symmetry shading, ratio line | 10 | D | Analytics pane · none · Analytics pane (placed) |
+| Panes | Filters: search, on this visual, on this page, on all pages | 4 | D | Filters rows · none · Filters pane (placed) |
+| Panes | Data: search, table tree | 2 | D | Data pane · none · Data pane (placed) |
+| Panes | Selection (first read): up, down, show, hide, layer order and tab order tabs | 6 | D | Selection pane · none · Selection pane (placed) |
+| Panes | Bookmarks (first read): add, view | 2 | D | Bookmarks · none · Bookmarks pane, View › Bookmarks (placed) |
+| Panes | Performance analyzer (first read): start recording, refresh visuals, stop | 3 | D | Performance analyzer · none · Performance analyzer pane (placed) |
+| Panes | Quick measure (first read): 27 calculations in six categories | 27 | D | Quick measures (27 kinds) · none; the Copilot hint closed · Home › Calculations › Quick measure (placed) |
+| Menus | A visual's context menu: copy, show as table, analyze, group, summarize, new visual calculation, set up a verified answer | 7 | P | Analyze (P, BIcraft's own ranking); Summarize and verified answers out of scope · none; summarize and verified answers closed (Copilot/AI service) · the visual menu (placed) · G62 |
+| Menus | A visual's More options: export data, show as table, remove, spotlight, sort by, new visual calculation, set up a verified answer | 7 | P | Visual header; verified answers out of scope · none; verified answers closed (Copilot/AI service) · the visual menu (placed) · G47 |
+| Menus | A table's menu in the Data pane: select, new measure, new column, new quick measure, edit query, refresh data, manage relationships, incremental refresh, manage aggregations, rename, delete from model, hide, mark as date table, view hidden, show all, collapse all, expand all | 17 | P | User-defined aggregations (M); the rest done · none · the model object menu (placed) · G128 |
+| Menus | A column's menu in the Data pane (first read), create hierarchy and new group among them | 16 | P | Columns rows; Hierarchies; Groups and bins · none · the model object menu, create hierarchy and new group among its items, also on the Table tab (placed) |
+| Menus | A measure's menu in the Data pane (first read) | 14 | P | Measures rows · none · the model object menu, the Measure tab (placed) · G127 |
+| Menus | A calculated table's menu in the Data pane (first read) | 13 | P | Tables · none · the model object menu (placed) · G127 |
+| Menus | A display folder's menu in the Data pane (first read, seen in a real local report) | 7 | P | Display folders · none · the model object menu (placed) · G128 |
+| Dialogs | Manage relationships (first read): new, autodetect, edit, delete, filter by cardinality and direction, four sortable columns each with its menu, select all, a check box and a menu (edit, delete, make active or inactive) per row, close | 15 | P | Manage relationships dialog (no filter or column sort) · none · Model › Relationships (placed) · G128 |
+| Dialogs | New or edit relationship (first read): back, the from table and its preview, the to table and its preview, cardinality, cross filter direction, make active, assume referential integrity, save, cancel | 11 | D | Manage relationships dialog · none · Model › Relationships › New (placed) |
+| Dialogs | Manage security roles: roles, new, tables, rules, switch to the DAX editor, clear, delete, group, ungroup, save, close | 11 | D | Manage roles dialog · none · Model › Security (placed) |
+| Dialogs | Q&A setup (first read): get started, synonyms, relationships, teach Q&A, review questions, suggest questions | 6 | P | Q&A linguistic schema (P) · none in Desktop; reviewing questions closed (Microsoft cloud/Fabric) · none (misplaced: no Q&A group) · G131 |
+| Dialogs | Numeric range parameter (first read): name, data type, minimum, maximum, increment, default, add a slicer, create, cancel | 9 | D | Field and what-if parameters · none · Model › Parameters › Numeric range (placed) |
+| Dialogs | Fields parameter (first read): name, search, field tree, add a slicer | 4 | D | Field and what-if parameters · none · Model › Parameters › Fields (placed) |
+| Dialogs | Manage aggregations (first read): aggregation table, precedence, summarization per column, detail table, detail column, clear, apply all, cancel | 8 | M | User-defined aggregations (M) · none · none · G128 |
+| Dialogs | Incremental refresh (first read): table, on or off (off until RangeStart and RangeEnd exist), apply, cancel | 4 | D | Incremental refresh policy · none · the model object menu (placed) |
+| Dialogs | Mark as date table (first read): on or off, date column, save, cancel | 4 | D | Table properties · none · Modeling › Calendars, Table tab › Properties (placed) |
+| Dialogs | New calculation group (first read): the prompt about discouraging implicit measures; an item's name, formula and dynamic format string | 4 | D | Calculation groups · none · Model › Calculation groups (placed) |
+| Dialogs | Mobile layout (first read): page visuals pane, optimize the layout, filter page visuals, clear visuals, optimize the page for mobile | 5 | P | Mobile layout view · none · View › Mobile layout (placed) · G72 |
+| Dialogs | About (first read): version, copy diagnostics, privacy statement | 3 | P | Licences page · none; the statement a link to Microsoft's site · File › About (placed) · G132 |
+| Dialogs | Options › Global: data load, Power Query editor, DirectQuery, R scripting, Python scripting, security, privacy, regional settings, updates, usage data, diagnostics, preview features, save and recover, report settings, Copilot | 15 | P | Options dialog (P) · none · File › Options (placed) · G106 |
+| Dialogs | Options › Global › Data load (first read): type detection (3), background data (3), parallel loading (2), auto date/time, value filter behaviour independent in new files (new in 2.160), data cache (3), Q&A cache (3), folded artifacts cache | 17 | P | Options dialog (P: auto date/time and type detection; caches are Desktop's own) · none · File › Options (placed) · G106 |
+| Dialogs | Options › Global › Power Query editor (first read): query settings pane, formula bar, monospaced, show whitespace, always allow parameters, M IntelliSense | 6 | P | Power Query editor (its View tab) · none · Power Query editor › View (misplaced: not in Options) · G128 |
+| Dialogs | Options › Global › DirectQuery (first read): SAP HANA as relational | 1 | M | DirectQuery · user's own · none · G21 |
+| Dialogs | Options › Global › R scripting and Python scripting (first read): home folders, IDE, detected installs | 9 | O | Python and R (BIcraft never runs scripts) · none · none |
+| Dialogs | Options › Global › Security (first read): native query approval, certificate revocation (3), web preview warning, data extensions (2), desktop bridge for external tools (new in 2.160), custom visual warning, ArcGIS, map visuals, authentication browser, protection rights cache, new connection experience, approved AD FS services | 15 | P | Options dialog (P: native query approval and data extensions are BIcraft's own allow lists) · none; ArcGIS and map visuals closed (map tiles/geocoding), AD FS and protection closed (sign-in/tenant) · File › Options (placed) · G106 |
+| Dialogs | Options › Global › Privacy (first read): always combine, combine by each file's levels, always ignore | 3 | P | Privacy levels (recorded, not applied) · none · File › Options (placed) · G106 |
+| Dialogs | Options › Global › Regional settings (first read): application language, model language, query step names, DAX separators | 4 | P | Localisation rows · none · File › Options, View › Language (placed) · G106 |
+| Dialogs | Options › Global › Updates and Usage data (first read) | 2 | O | Out of scope · closed (Microsoft's update and telemetry services) · none |
+| Dialogs | Options › Global › Diagnostics (first read): tracing, bypass the geocoding cache, crash dumps, open the traces folder, clear traces, collect diagnostics, version, query diagnostics options | 9 | O | Desktop's own traces (BIcraft's query diagnostics have their own row) · none; geocoding closed (map tiles/geocoding) · none |
+| Dialogs | Options › Global › Preview features (first read): 27 switches, among them enhanced DAX time intelligence (calendars), user-context-aware calculated columns, reloading external changes to a PBIP, the new Power Query experience, Gantt, exporting queries from the editor, an Outlook connector | 27 | O | Desktop's own switches; the features have their own rows · none · none |
+| Dialogs | Options › Global › Save and recover (first read): auto-recovery, its interval and folder, save automatically, recovery files | 8 | P | Auto-recovery (G56); Save automatically · none · File › Options (placed) · G128 |
+| Dialogs | Options › Global › Report settings (first read): smart guides, page alignment (2), expand the format pane's subcategories, start screen, appearance, copy object names on right-click | 7 | P | Options dialog (P) · none · File › Options, the window settings (placed) · G128 |
+| Dialogs | Options › Global › Copilot (first read) | 1 | O | Out of scope · closed (Copilot/AI service) · none |
+| Dialogs | Options › Current file: data load, regional settings, privacy, auto recovery, semantic model settings, query reduction, report settings | 7 | P | Options dialog (P) · none · File › Options (placed) · G106 |
+| Dialogs | Options › Current file › Data load (first read): type detection, relationships on load (3), auto date/time, background data, parallel loading (3 and a custom value), Q&A (2) | 12 | P | Options dialog (P: auto date/time, type detection; relationships on load listed, not applied) · none · File › Options (placed) · G106 |
+| Dialogs | Options › Current file › Regional settings (first read): import locale, default locale for format strings and its display units none by default (new in 2.160) | 3 | P | Localisation rows (the model culture done; the locale and display units none written by `report.settings`, their effect on the drawing not compared with Desktop) · none · File › Options (placed) · G106 |
+| Dialogs | Options › Current file › Privacy, Auto recovery, Semantic model settings (first read): privacy levels (2), auto recovery, SAP variables, prevent DirectQuery connections | 5 | P | Privacy levels; Semantic model options · none · File › Options (placed) · G106 |
+| Dialogs | Options › Current file › Query reduction (first read) | 5 | D | Query reduction · none · File › Options, Optimize (placed) |
+| Dialogs | Options › Current file › Report settings (first read): persistent filters, hide the visual header, modern header, cross-filter by default, export data (3), filter type change, filter search, cross-report drillthrough, personalize, develop a visual, auto-scaled tooltips (preview), default summaries, query limit simulation, field parameters keep the hierarchy level | 16 | P | Report settings (G63: every key written, the field parameter levels and query limit among them; personalize closed) · none; personalize closed (Microsoft cloud/Fabric) · File › Options (placed) · G63 |
+| Dialogs | Get data: search, eight categories (all, file, database, Microsoft Fabric, Power Platform, Azure, online services, other), certified connectors, template apps, connect, cancel | 13 | P | Get data; Refresh from databases (P) · user's own; Fabric, Power Platform and template apps closed · Home › Data › Get data (placed) · G58 |
+| Dialogs | Get data › files BIcraft reads (first read): Excel workbook, Text/CSV, XML, JSON, Parquet, folder, SharePoint folder | 7 | P | Get data (XML read from M, with no Get data entry) · user's own · Home › Data › Get data (placed) · G58 |
+| Dialogs | Get data › files BIcraft does not read (first read): PDF | 1 | M | Get data · user's own · none · G21 |
+| Dialogs | Get data › databases BIcraft runs (first read): SQL Server, PostgreSQL, Snowflake | 3 | P | Refresh from databases (Snowflake runs from M, with no Get data entry) · user's own · Home › Data › Get data (placed) · G58 |
+| Dialogs | Get data › other databases (first read): Access, Analysis Services, Oracle, Db2, Informix, Netezza, MySQL, Sybase, Teradata, SAP HANA, two SAP BW, Redshift, Impala, two BigQuery, Vertica, Essbase, AtScale | 19 | M | Refresh from databases · user's own · none · G21 |
+| Dialogs | Get data › Microsoft Fabric (first read): semantic models, dataflows, datamarts, warehouses, lakehouses, KQL databases, SQL databases, warehouse snapshots | 8 | O | Out of scope · closed (Microsoft cloud/Fabric) · none |
+| Dialogs | Get data › Azure (first read): SQL database, Synapse, Analysis Services, Database for PostgreSQL, Blob and Table storage, Cosmos DB, Data Explorer, Data Lake Storage, HDInsight and the like | 13 | O | Out of scope · closed (Azure services) · none |
+| Dialogs | Get data › web sources BIcraft runs (first read): web, OData feed, SharePoint list, blank query | 4 | D | Get data; web and OData · open (a plain URL) or user's own · Home › Data › Get data (placed) |
+| Dialogs | Get data › the other online services and the alphabetical list of third-party connectors (first read; ODBC and OLE DB among them, Databricks run from M) | 156 | M | Get data; G21 · user's own, open (ODBC, OLE DB) or closed (Microsoft's online services) · none · G21 |
+| Power Query | Home › Close and New query: close and apply, new source, recent sources, enter data | 4 | D | Power Query editor; Get data · none · Power Query editor › Home (placed) |
+| Power Query | Home › Data sources and Parameters: data source settings, manage parameters | 2 | D | Data source settings; Power Query parameters · none · Power Query editor › Home (placed) |
+| Power Query | Home › Output data: export the query's results | 1 | D | Export a query's results · none · Power Query editor › Home (placed) |
+| Power Query | Home › Query: refresh preview, properties, advanced editor, manage | 4 | D | Power Query editor; Advanced editor · none · Power Query editor › Home (placed) |
+| Power Query | Home › Manage columns, Reduce rows, Sort: choose columns, remove columns, keep rows, remove rows, sort ascending, sort descending | 6 | D | Editor's other transforms (keep and remove rows) · none · Power Query editor › Home (placed) |
+| Power Query | Home › Transform: split column, group by, data type, use first row as headers, replace values | 5 | D | Power Query editor · none · Power Query editor › Home (placed) |
+| Power Query | Home › Combine: merge queries, append queries, combine files (the right end of the tab, re-checked: nothing after it) | 3 | P | Editor's other transforms (combine files) · none · Power Query editor › Home (placed) · G67 |
+| Power Query | Transform › Table: group by, use first row as headers, transpose, reverse rows, count rows | 5 | P | Editor's other transforms · none · Power Query editor › Transform (placed) · G67 |
+| Power Query | Transform › Any column: data type, detect data type, rename, replace values, fill, pivot, unpivot, move, convert to list | 9 | P | Editor's other transforms · none · Power Query editor › Transform (placed) · G67 |
+| Power Query | Transform › Text column: split column, format, merge columns, extract, parse | 5 | P | Editor's other transforms (Parse › JSON and Parse › XML done) · none · Power Query editor › Transform (placed) · G67 |
+| Power Query | Transform › Number column: statistics, standard, scientific, trigonometry, rounding, information | 6 | D | Editor's other transforms · none · Power Query editor › Transform (placed) |
+| Power Query | Transform › Date and time column: date, time, duration | 3 | D | Editor's other transforms · none · Power Query editor › Transform (placed) |
+| Power Query | Transform › Scripts: run an R script, run a Python script | 2 | O | Python and R (BIcraft never runs scripts) · none · none |
+| Power Query | Add column › General: column from examples, custom column, invoke a custom function, conditional column, index column, duplicate column | 6 | P | Editor's other transforms (column from examples, invoke a custom function left) · none · Power Query editor › Add column (placed) · G67 |
+| Power Query | Add column › From text, from number, from date and time: format, merge, extract, parse; statistics, standard, scientific, trigonometry, rounding, information; date, time, duration | 13 | P | Editor's other transforms (Parse › XML and the Standard menu over several columns left) · none · Power Query editor › Add column (placed) · G67 |
+| Power Query | View: query settings, formula bar, monospaced, show whitespace, column quality, column distribution, column profile, always allow parameters, go to column, advanced editor, query dependencies | 11 | P | Data profiling; Query dependencies; Advanced editor · none · Power Query editor › View (placed) · G67 |
+| Power Query | Tools: diagnose step, start diagnostics, stop diagnostics, diagnostic options | 4 | P | Query diagnostics · none · Power Query editor › Tools (diagnose step) and the step menu (placed) · G67 |
+| Power Query | Help (first read): guided learning, documentation, training videos, support, about; blog, community, developers, samples, community galleries, submit an idea | 11 | O | Links · closed (Microsoft's sites) · none |
+| Power Query | Panes: queries list, formula bar, data grid with column type icons, query settings (name, all properties, applied steps), status bar | 5 | D | Power Query editor · none · Power Query editor (placed) |
+| Power Query | A query's menu in the queries list (first read): copy, paste, delete, rename, enable load, include in report refresh, duplicate, reference, move to group, move up, move down, create function, convert to parameter, advanced editor, properties | 15 | P | Power Query editor; query groups · none · the queries list and its menu (placed) · G67, G130 |
+| Power Query | A column header's menu (first read): copy, remove, remove other columns, duplicate, add column from examples, remove duplicates, remove errors, change type, transform, replace values, replace errors, group by, fill, unpivot columns, unpivot other columns, unpivot only selected columns, rename, move, drill down, add as new query | 20 | P | Editor's other transforms · none · the editor's column header menu (placed) · G67 |
+| Power Query | An applied step's menu (first read): edit settings, rename, delete, delete until end, insert step after, move before, move after, extract previous, view native query, diagnose, properties | 11 | P | Power Query editor · none · the step menu; native query and diagnose also on the editor's Tools tab (placed) · G67 |
 
+**Service summary (2026-12-02, measured from the rows above).** Of the 1615 controls read,
+1114 sit in groups that need **no service** (the Table and Model views' Home ribbons, 46, counted
+with them); 88 in groups that only exist through a **closed** service, all O; 35 in groups on the
+**user's own** sources and 4 on an **open** one; 374 in groups that mix (most of them the Get data
+list's 156 other connectors, the Data pane's and visuals' menus with a Copilot entry, and
+Security's map and sign-in options). The controls tied to a **closed** service are the Copilot entries (Home, DAX query view, Options, the visual menu's
+summarize and verified answer), sign-in, share and publish, the Fabric, Azure and Microsoft
+online-service connectors, OneLake and Dataverse, the visual store, the Power Platform visuals and
+goals, the map visuals' tiles and geocoding, the samples and every help link; all are **O**, and
+BIcraft does not reach for any of them. Where Desktop ties a feature that BIcraft covers to a
+closed or Desktop-internal service, BIcraft avoids the service:
+
+- **Anomalies, Analyze and key influencers**: BIcraft's own local estimates (no AI service).
+- **Maps**: a shape map draws BIcraft's own bundled Natural Earth world map; map, filled map and
+  Azure map draw bubbles and country outlines offline. Place names need geocoding, which BIcraft
+  does not do: an equivalent would need an offline gazetteer or an open geocoder (OSM-style).
+- **Themes**: BIcraft's eight built-in themes are its own; the online theme gallery stays O.
+- **Custom visuals**: a `.pbiviz` file imports offline; the visual store stays O.
+- **Q&A**: the linguistic schema is a file part BIcraft keeps; answering questions is not done,
+  and Desktop retires Q&A in February 2027.
+
+The **open** services are a plain URL (web, OData) and ODBC or OLE DB; the **user's own**
+sources are the databases and files.
+
+## Desktop UI placement
+
+Where BIcraft's ribbon tabs put what Desktop users look for (docs/commands-ui.md). Read on `main`
+at 0911d13d (321 commands, 191 on ribbon tabs, 53 in menus, 79 in the palette only; the Data tab
+held 31), then reorganised by G127 on 2026-12-02: the counts are now 323 commands, 153 on ribbon
+tabs (File included), 55 in context menus, 14 in the Power Query editor window and 101 in the palette only
+(**measured** from docs/commands-ui.md on `feat/g127-ribbon`). The rule: every command stays
+reachable, the palette included; only actions a user looks for get a visible button, at the place
+a Desktop user would look ("Interoperability first" in [gaps.md](gaps.md): a placement difference
+changes no file or result).
+
+**BIcraft's tabs and the Desktop surfaces they correspond to.**
+
+- **File**: Desktop's File view (open, save, export, import, options, about); compare, convert,
+  redact and the text form are BIcraft's own.
+- **Home**: Desktop's Home (Clipboard, Data, Queries, Calculations); placed. Home › Queries holds
+  Transform data (the Power Query editor), Data source settings, Change sources (`sources.rebase`,
+  Desktop's Transform data menu) and Refresh.
+- **Insert**: Desktop's Insert (Pages, Visuals, Elements, Sparklines): New page is drawn first, as
+  in Desktop (its registry place stays Report › Pages); the visual project tools (scaffold, build,
+  pack) are BIcraft's own.
+- **Report**: no Desktop tab. Pages, the Filters pane's report and page filters, report measures
+  (Desktop's Modeling on a thin report), and BIcraft's own Spec tools.
+- **Modeling** (registry `model`): Desktop's Modeling tab (Relationships, Calculations, Calendars'
+  Mark as date table, Parameters, Security), the Model view's layouts, the TMDL view's apply and
+  preview; translations and perspectives are BIcraft's own surfaces (Desktop has none).
+- **Design**: Desktop's Design tab: Themes (the gallery, browse, save, reset, colours, text
+  classes, visual styles, customize) and Customize page (Page format: size, background,
+  wallpaper).
+- **Analyze**: BIcraft's own (storage, VPAX, best practices, usage, tests), Desktop's DAX query
+  view (run, update the model) and the performance analyzer, and last **BIcraft deployment**: the
+  stored data file (`file.set_cache_abf`) and the environment profiles (`env.apply`, `env.check`),
+  BIcraft's own.
+- **View**: Desktop's View (page view, mobile, bookmarks); language, as-of date and DirectQuery
+  preview are BIcraft's own.
+- **Optimize**: Desktop's Optimize; placed.
+- **Visual, Table, Measure (contextual)**: Desktop's Format and Data/Drill contextual tabs, Table
+  tools and Column tools, Measure tools; placed. In the Data view the Table tab appears with the
+  table shown (its Table tools) and adds the Column tools when a column is selected.
+- **The Data tab is gone.** The view rail shows the Data view; Home and the Table tab are its
+  ribbon, as in Desktop.
+
+**What landed (G127, 2026-12-02).** Each command that was on a ribbon tab is one of three kinds:
+
+- **(a)** a user action Desktop users look for: on the ribbon or in a menu, at Desktop's place;
+- **(b)** already done by an interaction in the UI: the palette only. `m.complete`,
+  `m.signature`, `m.hover` (the M editor completes, shows signatures and names as you type,
+  `crates/ui/src/m_box.rs`), `m.validate` (the editor checks M when a step is applied),
+  `query.edit_step` (the step's gear and rename), `query.preview` (the editor's and the Data
+  view's previews), `dax.validate`, `dax.validate_query` (the formula bar and the DAX query
+  editor check as you type). Each interaction was checked in the UI before the move.
+- **(c)** an agent or automation primitive: the palette only. `query.steps`, `query.apply_step`,
+  `expression.add`, `expression.set`, `table.set_data`, `sources.list`, `env.list`,
+  `report_measure.list`, `translation.list`, `theme.get`, `visual.fix_query_refs`,
+  `report.rebind`, `report.remove_reference`. `partition.set`, listed here by the proposal, went
+  to the table's menu with the other partition commands instead.
+
+Kind (a), moved to Desktop's place:
+
+- **The Power Query editor window** (the registry's `query_editor` place, its own ribbon and
+  menus; out of the main ribbon): `m.format` (Format next to the formula bar and in the Advanced
+  editor), `query.new` (the queries list's New query, Duplicate, Reference), `query.export`
+  (Home › Export results), `query.profile` and `query.dependencies` (View), `query.native` and
+  `query.diagnose` (a new **Tools** tab on the selected step, and the step's menu),
+  `query.rename`, `query.set_group`, `query.set_load`, `query_group.add`, `query_group.rename`,
+  `query_group.remove`, `query_group.order` (the queries list, its menus and drag and drop).
+- **Home › Queries**: `sources.rebase` (Change sources), beside Data source settings.
+- **A table's menu** (Data pane, model diagram): `partition.add`, `partition.set`,
+  `partition.remove` (BIcraft's own: Desktop shows no partitions).
+- **A column's menu** (Data pane): create hierarchy (`hierarchy.add`) and new group
+  (`column.group`), also on the Table tab.
+- **Modeling › Calendars**: Mark as date table (`table.set`'s form with the date category), also
+  on the Table tab › Properties.
+- **Design**: `theme.*` (from View) and `page.format` (from Report › Pages).
+- **Analyze › BIcraft deployment**: `file.set_cache_abf`, `env.apply`, `env.check` (from the
+  Data tab), labelled as BIcraft's own.
+
+**Left** (G127, P3): Edit parameters in Home's Transform data menu (parameters are edited in the
+Power Query editor only), and the measure's and calculated table's menus of the Data pane, whose
+items the 2.160 reading marked partial.
 
 ## Revision history
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-02 | minor | Viewer rows that had stayed behind the code: Gantt chart (G99) partial for `bicraft-cli render` and the app, which draw it since 2026-11-23 (task list, bars, milestones, progress, date axis, tooltips and cross-filtering; not compared with Desktop), still not drawn by the HTML viewer; the HTML viewer's Export to PDF and Export data done (G53, 2026-12-01) and its high contrast partial (on `bicraft-cli view`, not on `bicraft-cli serve`, G73) |
+| 2026-12-02 | minor | G127: the ribbon reorganised to Desktop's places: the Data tab removed (the Power Query commands in the editor's own ribbon, queries list and a new Tools tab; partitions on a table's menu; BIcraft's stored data and environments on Analyze › BIcraft deployment), a Design tab (themes, page format), Mark as date table on Modeling › Calendars, New page on Insert, create hierarchy and new group on a column's menu; 21 commands run by an interaction or meant for agents moved to the palette only; the placement rows updated |
+| 2026-12-02 | major | M11.28, M11.29: Desktop 2.160.1151.0 (Store) read as a black box on a synthetic multi-table report: the Desktop UI inventory rewritten (Manage relationships, every visual type's Format cards, the inside of each Options page, the whole Get data list, the Power Query editor's Help tab and menus, the right-click menus and dialogs first read), with the service each group needs and where BIcraft places it; the Desktop UI placement section and its proposed reorganisation (G127) |
 | 2026-12-01 | minor | G106: the TMDL view's Format (`tmdl.format`), Options' Data load, Privacy, Semantic model and global pages (the options BIcraft does not apply listed with the reason), the Data format card's currency (30) and date (24) lists; G63: every report `settings` key has a parameter, the viewer hides a reader's visual header and the Filters pane's search box when the report says so |
 | 2026-11-30 | minor | G106: Power Query Statistics (Transform and Add column) and Parse › JSON, the DAX query and TMDL editors' shared editing tools (cut, copy, paste, comment, uncomment, find and replace, command palette), Options › Regional settings (the model culture) and Save automatically on the Options page; the editors' tools row partial, the Transform › Number column and DAX query view ribbon inventory rows done |
 | 2026-11-23 | minor | G106: the Data format card done (`visual.set_data_format`, the projection's visual-scoped `format`), sparklines partial (`visual.add_sparkline`, `visual.edit_sparkline`, evaluated per row and drawn in the cell; the queryRef spelling and marker bits not checked against Desktop); the Insert › Sparklines and General cards inventory rows follow |

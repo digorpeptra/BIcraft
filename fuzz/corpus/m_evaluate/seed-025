@@ -1,0 +1,1 @@
+Text.Length(Text.Repeat("x", 1000000000))

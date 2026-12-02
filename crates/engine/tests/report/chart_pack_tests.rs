@@ -46,6 +46,25 @@ fn org_rows() -> Value {
     ])
 }
 
+/// The organization chart's rows with an image cell: pictures inside the URL, a web address, a
+/// blank, a label starting with an accented letter.
+fn org_images() -> Value {
+    let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAHnOcQAAAAABJRU5ErkJggg==";
+    let mut rows = org_rows().as_array().unwrap().clone();
+    for (i, r) in rows.iter_mut().enumerate() {
+        let image = match i % 4 {
+            0 => json!(png),
+            1 => json!("https://example.com/p.png"),
+            2 => Value::Null,
+            _ => json!(""),
+        };
+        r.as_array_mut().unwrap().push(image);
+    }
+    rows[2][2] = json!("émile Borel");
+    rows[2][4] = json!(png);
+    Value::Array(rows)
+}
+
 fn day(z: i64) -> String {
     // 2024-01-01 is day 19723
     let (y, m, d) = civil(z);
@@ -83,7 +102,105 @@ fn highlighted(rows: &Value, k: usize, part: &dyn Fn(usize, f64) -> Option<f64>)
 }
 
 /// The cases: a kind, an input and a size.
+/// The text cards' settings (`{part: {key: value}}`, G119) every text case sets: larger, coloured
+/// and styled text, labels and the Y axis in thousands.
+pub(crate) fn text_set() -> Value {
+    json!({
+        "labels": {"size": 13, "color": "#C00000", "bold": true, "italic": true, "family": "Georgia", "units": 1000, "decimals": 1},
+        "x": {"size": 12, "color": "#336699", "underline": true},
+        "xTitle": {"size": 13, "color": "#663399"},
+        "y": {"size": 13, "units": 1000, "decimals": 2, "family": "Courier New"},
+        "yTitle": {"show": false},
+        "legend": {"size": 14, "color": "#008000", "italic": true}
+    })
+}
+
+/// Every text element hidden by its card's switch (G119).
+pub(crate) fn text_hidden() -> Value {
+    json!({
+        "labels": {"show": false},
+        "x": {"show": false},
+        "xTitle": {"show": false},
+        "y": {"show": false},
+        "yTitle": {"show": false},
+        "legend": {"show": false}
+    })
+}
+
 pub(crate) fn cases() -> Vec<(&'static str, &'static str, Value, f64, f64)> {
+    let mut all = base_cases();
+    let fr = french_cases(&all);
+    all.extend(fr);
+    all
+}
+
+/// French copies of the cases that write numbers, and French cases of their own: every number
+/// takes French marks (`1 400`, `40,50`, `12,5 %`, `R² = 0,99`) in both drawers.
+fn french_cases(
+    base: &[(&'static str, &'static str, Value, f64, f64)],
+) -> Vec<(&'static str, &'static str, Value, f64, f64)> {
+    let mut out = Vec::new();
+    for (name, from, options) in [
+        ("org_basic_fr", "org_basic", Value::Null),
+        ("mekko_basic_fr", "mekko_basic", Value::Null),
+        ("scatter_box_quadrants_fr", "scatter_box_quadrants", Value::Null),
+        ("scatter_trend_labels_fr", "scatter_trend_labels", Value::Null),
+        (
+            "scatter_histograms_trend_fr",
+            "scatter_histograms_trend",
+            Value::Null,
+        ),
+        (
+            "line_numeric_axis_fr",
+            "line_numeric_axis",
+            json!({"labelMode": "all", "threshold": true, "thresholdValue": 170.5}),
+        ),
+    ] {
+        if let Some((_, kind, input, w, h)) = base.iter().find(|c| c.0 == from) {
+            let mut input = input.clone();
+            input["lang"] = json!("fr");
+            if !options.is_null() {
+                input["options"] = options;
+            }
+            out.push((name, *kind, input, *w, *h));
+        }
+    }
+    // a numeric id without a label, and values with decimals and thousands
+    out.push((
+        "org_numeric_fr",
+        "org",
+        json!({"rows": [[1.5, null, null, 1200.5], [2, 1.5, "Two", 30]], "lang": "fr"}),
+        420.0,
+        260.0,
+    ));
+    // the legend's lowest and highest values with decimals and thousands
+    let year: Vec<Value> = (0..366)
+        .filter(|i| i % 3 != 1)
+        .map(|i| json!([day(19_723 + i), ((i * 17) % 41) as f64 * 100.5 + 0.25]))
+        .collect();
+    out.push((
+        "calendar_year_fr",
+        "calendar",
+        json!({"rows": year, "lang": "fr"}),
+        900.0,
+        200.0,
+    ));
+    // more than a thousand items in one region
+    let venn: Vec<Value> = (0..1500)
+        .map(|i| json!([format!("i{i}"), "A"]))
+        .chain((1400..1600).map(|i| json!([format!("i{i}"), "B"])))
+        .collect();
+    out.push((
+        "venn_large_fr",
+        "venn",
+        json!({"rows": venn, "lang": "fr"}),
+        480.0,
+        320.0,
+    ));
+    out
+}
+
+fn base_cases() -> Vec<(&'static str, &'static str, Value, f64, f64)> {
     let mut wide = vec![json!(["root", null, "Root", 1])];
     for i in 0..40 {
         wide.push(json!([format!("n{i}"), "root", format!("Node number {i}"), i]));
@@ -200,6 +317,64 @@ pub(crate) fn cases() -> Vec<(&'static str, &'static str, Value, f64, f64)> {
         ["C", "Y", 1]
     ]);
     vec![
+        // the text cards (G119): sizes, colours, fonts, units, legend at the bottom
+        ("text_org", "org", json!({"rows": org_rows(), "text": text_set()}), 640.0, 320.0),
+        (
+            "text_venn",
+            "venn",
+            json!({"rows": venn3.clone(), "text": text_set(), "options": {"legendPosition": "Bottom"}}),
+            400.0,
+            300.0,
+        ),
+        (
+            "text_venn_hidden",
+            "venn",
+            json!({"rows": venn3.clone(), "text": text_hidden()}),
+            400.0,
+            300.0,
+        ),
+        (
+            "text_mekko",
+            "mekko",
+            json!({"rows": mekko.clone(), "text": text_set(), "options": {"legendPosition": "Bottom"}}),
+            480.0,
+            300.0,
+        ),
+        (
+            "text_mekko_hidden",
+            "mekko",
+            json!({"rows": mekko.clone(), "text": text_hidden()}),
+            480.0,
+            300.0,
+        ),
+        (
+            "text_calendar",
+            "calendar",
+            json!({"rows": spring.clone(), "text": text_set()}),
+            420.0,
+            180.0,
+        ),
+        (
+            "text_calendar_minimal",
+            "calendar",
+            json!({"rows": spring.clone(), "text": text_set(), "options": {"stylePreset": "minimal"}}),
+            420.0,
+            180.0,
+        ),
+        (
+            "text_calendar_hidden",
+            "calendar",
+            json!({"rows": spring.clone(), "text": text_hidden()}),
+            420.0,
+            180.0,
+        ),
+        (
+            "text_sankey",
+            "sankey",
+            json!({"rows": sankey.clone(), "text": text_set()}),
+            640.0,
+            320.0,
+        ),
         // highlighted by another visual's selection: parts over dimmed marks, dimmed nodes
         (
             "hl_mekko",
@@ -295,10 +470,41 @@ pub(crate) fn cases() -> Vec<(&'static str, &'static str, Value, f64, f64)> {
             420.0,
             300.0,
         ),
+        // images (G109, 2026-12-02): a node with an image cell gets an avatar, its texts beside it
+        (
+            "org_images",
+            "org",
+            json!({"rows": org_images()}),
+            760.0,
+            340.0,
+        ),
+        (
+            "org_images_bold_ltr",
+            "org",
+            json!({"rows": org_images(), "options": {"leftToRight": true, "stylePreset": "bold"}}),
+            600.0,
+            400.0,
+        ),
         ("org_wide", "org", json!({"rows": wide}), 420.0, 200.0),
         ("org_numeric_ids", "org", json!({"rows": numeric}), 300.0, 260.0),
         ("org_tiny", "org", json!({"rows": org_rows()}), 30.0, 20.0),
         ("venn_three", "venn", json!({"rows": venn3}), 400.0, 300.0),
+        // five sets or more: the combination matrix (G109, 2026-12-02)
+        ("venn_matrix", "venn", json!({"rows": venn5}), 400.0, 260.0),
+        (
+            "venn_matrix_many_fr",
+            "venn",
+            json!({"rows": venn_many(), "lang": "fr", "options": {"stylePreset": "minimal", "color2": "#112233"}}),
+            300.0,
+            200.0,
+        ),
+        (
+            "venn_matrix_bold",
+            "venn",
+            json!({"rows": venn_many(), "options": {"stylePreset": "bold", "showCounts": false}}),
+            520.0,
+            300.0,
+        ),
         (
             "venn_two",
             "venn",
@@ -337,7 +543,7 @@ pub(crate) fn cases() -> Vec<(&'static str, &'static str, Value, f64, f64)> {
         (
             "venn_more_fr",
             "venn",
-            json!({"rows": venn5, "lang": "fr", "options": {"showCounts": true, "fontSize": 14}}),
+            json!({"rows": venn5.clone(), "lang": "fr", "options": {"showCounts": true, "fontSize": 14, "manySets": "largest"}}),
             420.0,
             260.0,
         ),
@@ -352,14 +558,14 @@ pub(crate) fn cases() -> Vec<(&'static str, &'static str, Value, f64, f64)> {
         (
             "venn_four",
             "venn",
-            json!({"rows": venn5, "options": {"stylePreset": "minimal"}}),
+            json!({"rows": venn5.clone(), "options": {"stylePreset": "minimal", "manySets": "largest"}}),
             420.0,
             300.0,
         ),
         (
             "venn_four_bold_fr",
             "venn",
-            json!({"rows": venn5, "lang": "fr", "options": {"stylePreset": "bold", "color4": "#2E7D32"}}),
+            json!({"rows": venn5.clone(), "lang": "fr", "options": {"stylePreset": "bold", "color4": "#2E7D32", "manySets": "largest"}}),
             360.0,
             360.0,
         ),
@@ -581,6 +787,22 @@ pub(crate) fn cases() -> Vec<(&'static str, &'static str, Value, f64, f64)> {
             260.0,
         ),
         ("sankey_basic", "sankey", json!({"rows": sankey}), 640.0, 320.0),
+        // multi-level paths (G113, 2026-12-02): region, then the steps (channel, partner), then
+        // product; a row without a step links its source to its destination
+        (
+            "sankey_steps",
+            "sankey",
+            json!({"rows": sankey_steps(), "formats": ["", "", "", "", ""]}),
+            560.0,
+            280.0,
+        ),
+        (
+            "sankey_steps_fr",
+            "sankey",
+            json!({"rows": sankey_steps(), "lang": "fr", "options": {"linkColor": "destination", "stylePreset": "minimal"}}),
+            420.0,
+            240.0,
+        ),
         (
             "sankey_cycle_fr",
             "sankey",
@@ -602,6 +824,16 @@ pub(crate) fn cases() -> Vec<(&'static str, &'static str, Value, f64, f64)> {
             json!({"rows": sankey.clone(), "options": {"nodeColor1": "#112233", "nodeColor4": "#C00000", "nodeColor13": "#00FF00"}}),
             500.0,
             260.0,
+        ),
+        // node colours by value (the format pane's per-node colours, G113): past the twelfth
+        // node, over a colour by place, numbers as their text
+        (
+            "sankey_named_colors",
+            "sankey",
+            json!({"rows": (1..=15).map(|i| json!([format!("S{i}"), if i % 2 == 0 { json!(7) } else { json!("Out") }, i])).collect::<Vec<_>>(),
+                "options": {"nodeColor1": "#112233", "nodeColors": [["S14", "#00aa00"], ["S1", "#C00000"], [7, "#0000FF"], ["S14", "#FF0000"], ["S2", "red"]]}}),
+            420.0,
+            420.0,
         ),
         (
             "sankey_fixed_no_labels",
@@ -680,8 +912,28 @@ fn scatter_cases() -> Vec<(&'static str, &'static str, Value, f64, f64)> {
     let rows = scatter_rows(40);
     let dense = scatter_rows(600);
     let with = |o: Value| json!({"rows": rows.clone(), "names": SCATTER_NAMES, "options": o});
+    let text =
+        |o: Value, t: Value| json!({"rows": rows.clone(), "names": SCATTER_NAMES, "options": o, "text": t});
     vec![
         ("scatter_basic", "scatter", with(json!({})), 520.0, 340.0),
+        // the text cards and axis ranges (G119)
+        (
+            "text_scatter",
+            "scatter",
+            text(
+                json!({"legendPosition": "Bottom", "xStart": 0, "xEnd": 120, "yStart": -40, "yEnd": 100}),
+                text_set(),
+            ),
+            520.0,
+            340.0,
+        ),
+        (
+            "text_scatter_hidden",
+            "scatter",
+            text(json!({"labelMode": "top"}), text_hidden()),
+            520.0,
+            340.0,
+        ),
         (
             "scatter_border_only",
             "scatter",
@@ -892,8 +1144,28 @@ fn line_cases() -> Vec<(&'static str, &'static str, Value, f64, f64)> {
             ]
         })
         .collect();
+    let text =
+        |o: Value, t: Value| json!({"rows": rows.clone(), "formats": fmts.clone(), "options": o, "text": t});
     vec![
         ("line_dates", "linearea", with(json!({})), 560.0, 320.0),
+        // the text cards, legend at the bottom and a fixed value axis (G119)
+        (
+            "text_linearea",
+            "linearea",
+            text(
+                json!({"legendPosition": "Bottom", "yStart": 0, "yEnd": 400, "labelMode": "minmax"}),
+                text_set(),
+            ),
+            560.0,
+            320.0,
+        ),
+        (
+            "text_linearea_hidden",
+            "linearea",
+            text(json!({}), text_hidden()),
+            560.0,
+            320.0,
+        ),
         (
             "line_area",
             "linearea",
@@ -1035,7 +1307,7 @@ fn line_cases() -> Vec<(&'static str, &'static str, Value, f64, f64)> {
             560.0,
             320.0,
         ),
-        // stacked lines with a gap, a fall and a second measure left out, in French
+        // stacked lines with a gap, a fall and the second measure on each layer, in French
         (
             "line_stacked_lines_fr",
             "linearea",
@@ -1046,6 +1318,55 @@ fn line_cases() -> Vec<(&'static str, &'static str, Value, f64, f64)> {
             ], "lang": "fr", "options": {"stacked": true, "markers": true, "labelMode": "all"}}),
             480.0,
             280.0,
+        ),
+        // stacked to 100 %, areas and labels, a highlight, in French (G116)
+        (
+            "line_percent_fr",
+            "linearea",
+            {
+                let mut v = highlighted(&json!(rows.clone()), 2, &|i, y| (i % 4 == 1).then_some(y * 0.5));
+                v["lang"] = json!("fr");
+                v["options"] = json!({"area": true, "stacked": true, "percent": true, "labelMode": "minmax",
+                                      "threshold": true, "thresholdValue": 50});
+                v
+            },
+            560.0,
+            320.0,
+        ),
+        // stacked lines keep their band between the two values (G116)
+        (
+            "line_stacked_band",
+            "linearea",
+            json!({"rows": [
+                ["2024-01-01", "A", 10, 12], ["2024-02-01", "A", 12, 9], ["2024-03-01", "A", 9, 11],
+                ["2024-01-01", "B", 5, 4], ["2024-02-01", "B", 6, 8], ["2024-03-01", "B", 7, 5]
+            ], "options": {"stacked": true, "bandUp": "#1C8FCC"}}),
+            480.0,
+            280.0,
+        ),
+        // three thresholds and three colour rules, one of each left off (G116)
+        (
+            "line_rules_thresholds",
+            "linearea",
+            with(
+                json!({"threshold": true, "thresholdValue": 200, "threshold2": true, "thresholdValue2": 120,
+                        "thresholdSide2": "below", "thresholdColor2": "#7030a0", "threshold3": false, "thresholdValue3": 150,
+                        "colorRule": "above", "ruleValue": 190, "colorRule2": "below", "ruleValue2": 130,
+                        "thresholdColor3": "#abcdef", "ruleColor2": "#00a3a3", "colorRule3": "above", "ruleValue3": 160,
+                        "labelMode": "none"}),
+            ),
+            560.0,
+            320.0,
+        ),
+        // a colour per series from the format pane, the legend and the line ends with them (G116)
+        (
+            "line_series_colors",
+            "linearea",
+            with(
+                json!({"seriesColor1": "#112233", "seriesColor2": "#c00000", "seriesColor3": "#00ff00", "endLabels": false}),
+            ),
+            560.0,
+            320.0,
         ),
         (
             "hl_linearea",
@@ -1195,6 +1516,71 @@ fn the_rust_layouts_match_the_golden_file() {
     }
 }
 
+/// The texts of a layout's primitives (`text` fields, at any depth) that write a number with
+/// English marks: a point between digits (`0.015`) or a comma grouping thousands (`1,490`).
+/// A French layout writes neither (`0,015`, `1 490` with a no-break space).
+pub(crate) fn english_marks(layout: &Value) -> Vec<String> {
+    fn english(s: &str) -> bool {
+        let c: Vec<char> = s.chars().collect();
+        for i in 1..c.len().saturating_sub(1) {
+            if !(c[i - 1].is_ascii_digit() && c[i + 1].is_ascii_digit()) {
+                continue;
+            }
+            if c[i] == '.' {
+                return true;
+            }
+            if c[i] == ',' {
+                // a grouping comma: 1 to 3 digits before (not a lone 0), exactly 3 after
+                let before = c[..i].iter().rev().take_while(|x| x.is_ascii_digit()).count();
+                let after = c[i + 1..].iter().take_while(|x| x.is_ascii_digit()).count();
+                if before <= 3 && after == 3 && !(before == 1 && c[i - 1] == '0') {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    fn walk(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::Object(m) => {
+                for (k, x) in m {
+                    match x {
+                        Value::String(s) if k == "text" && english(s) => out.push(s.clone()),
+                        _ => walk(x, out),
+                    }
+                }
+            }
+            Value::Array(l) => l.iter().for_each(|x| walk(x, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    // a chart pack layout `{prims, hits}`, or a BIcraft visual's list of primitives
+    walk(layout.get("prims").unwrap_or(layout), &mut out);
+    out
+}
+
+/// Every number a French layout writes takes French marks (docs/formats/chart-pack.md).
+#[test]
+fn french_layouts_write_french_marks() {
+    let mut errors = Vec::new();
+    for (name, kind, input, w, h) in cases() {
+        if input["lang"] == "fr" {
+            for t in english_marks(&chart_pack::layout(kind, &input, w, h).json()) {
+                errors.push(format!("{name}: {t:?}"));
+            }
+        }
+    }
+    assert!(
+        errors.is_empty(),
+        "{}",
+        errors.join(
+            "
+"
+        )
+    );
+}
+
 /// Every text the layouts write stays inside the visual (estimated width, as both drawers
 /// estimate it).
 #[test]
@@ -1233,6 +1619,43 @@ fn prims(name: &str) -> Vec<Value> {
     case(name).prims.iter().map(|p| p.json()).collect()
 }
 
+/// The text cards reach every visual of the pack (G119): each text case draws text in the
+/// cards' colours, and a case hiding every element draws fewer texts than without the cards.
+#[test]
+fn the_text_cards_reach_every_visual() {
+    let inks = ["#C00000", "#336699", "#663399", "#008000"];
+    let texts = |kind: &str, input: &Value, w: f64, h: f64| -> Vec<Value> {
+        chart_pack::layout(kind, input, w, h)
+            .prims
+            .iter()
+            .map(|p| p.json())
+            .filter(|p| p["t"] == "text")
+            .collect()
+    };
+    let mut kinds = std::collections::BTreeSet::new();
+    let all = cases().into_iter().chain(crate::waterfall_gauge_tests::cases());
+    for (name, kind, input, w, h) in all.filter(|c| c.0.starts_with("text_")) {
+        let mut plain = input.clone();
+        plain.as_object_mut().unwrap().remove("text");
+        let (with, without) = (texts(kind, &input, w, h), texts(kind, &plain, w, h));
+        if name.ends_with("_hidden") {
+            assert!(
+                with.len() < without.len(),
+                "{name}: {} texts, {} without the cards",
+                with.len(),
+                without.len()
+            );
+        } else {
+            let inked = with
+                .iter()
+                .any(|p| inks.contains(&p["fill"].as_str().unwrap_or("")));
+            assert!(inked, "{name}: no text in the cards' colours");
+            kinds.insert(kind);
+        }
+    }
+    assert_eq!(kinds.len(), VISUALS.len(), "{kinds:?}");
+}
+
 /// Scatter+'s R² text keeps clear of the point labels (G115).
 #[test]
 fn the_trend_text_keeps_clear_of_the_point_labels() {
@@ -1265,6 +1688,121 @@ fn the_trend_text_keeps_clear_of_the_point_labels() {
     }
 }
 
+/// Rows of a Venn diagram of ten sets: item i is in set j when `(i × (j + 3)) mod 7 < 3`.
+fn venn_many() -> Value {
+    let mut rows = Vec::new();
+    for j in 0..10 {
+        for i in 0..24 {
+            if (i * (j + 3)) % 7 < 3 {
+                rows.push(json!([format!("i{i}"), format!("Set {j}")]));
+            }
+        }
+    }
+    Value::Array(rows)
+}
+
+/// Five sets or more draw a combination matrix (G109): a bar per combination of sets that holds
+/// items, largest first, each counting the items in exactly those sets; a row per set with its
+/// size; the eight largest sets, the others named in a note.
+#[test]
+fn venn_of_five_sets_or_more_draws_a_combination_matrix() {
+    let out = case("venn_matrix");
+    let regions: Vec<(u64, u64)> = out
+        .hits
+        .iter()
+        .filter(|h| h.get("region").is_some())
+        .map(|h| (h["region"].as_u64().unwrap(), h["n"].as_u64().unwrap()))
+        .collect();
+    // S1 {a,b}, S2 {c,a}, S3 {d,a,b}, S4 {e}, S5 {f,g}: f and g only in S5, then one item each
+    // in S2 only, S3 only, S1 and S3, S1 S2 and S3, S4 only (each region's bar, then its count)
+    let bars: Vec<(u64, u64)> = regions.iter().step_by(2).copied().collect();
+    assert_eq!(
+        bars,
+        vec![(16, 2), (2, 1), (4, 1), (5, 1), (7, 1), (8, 1)],
+        "{regions:?}"
+    );
+    let sets = out.hits.iter().filter(|h| h.get("set").is_some()).count();
+    assert_eq!(sets, 5);
+    // a dot for each set in each combination, no ellipse or circle of a set
+    let circles = out.prims.iter().filter(|p| p.json()["t"] == "circle").count();
+    assert_eq!(circles, 6 * 5);
+    assert!(!out.prims.iter().any(|p| p.json()["t"] == "poly"));
+    // ten sets: eight drawn, two named in the note
+    let many = case("venn_matrix_many_fr");
+    assert_eq!(many.hits.iter().filter(|h| h.get("set").is_some()).count(), 8);
+    let texts: Vec<String> = many
+        .prims
+        .iter()
+        .map(|p| p.json())
+        .filter(|p| p["t"] == "text")
+        .map(|p| p["text"].as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.starts_with("2 autres ensembles non dessinés")),
+        "{texts:?}"
+    );
+}
+
+/// Rows of a Sankey with steps: source, destination, weight, then up to four steps.
+fn sankey_steps() -> Value {
+    json!([
+        ["North", "Bikes", 40, "Online"],
+        ["North", "Helmets", 15, "Online"],
+        ["North", "Bikes", 25, "Stores"],
+        ["South", "Bikes", 30, "Stores", null],
+        ["South", "Helmets", 10, null],
+        ["South", "Bikes", 20, "Online", "Partners"],
+        ["South", "Bikes", 5, "", "Partners"]
+    ])
+}
+
+/// A Sankey row with steps runs from its source through each step to its destination, its
+/// weight on every link of the path (G113): no link goes straight from a source to a
+/// destination it reaches through a step, and the nodes stand in four columns.
+#[test]
+fn sankey_steps_trace_each_row_through_its_steps() {
+    let out = case("sankey_steps");
+    let link = |s: &str, t: &str| {
+        out.hits
+            .iter()
+            .filter(|h| h.get("link").is_some() && h["source"] == s && h["target"] == t)
+            .map(|h| h["value"].as_f64().unwrap())
+            .next()
+    };
+    for (s, t, v) in [
+        ("North", "Online", 55.0),
+        ("Online", "Bikes", 40.0),
+        ("Online", "Helmets", 15.0),
+        ("Stores", "Bikes", 55.0),
+        ("South", "Helmets", 10.0),
+        ("South", "Online", 20.0),
+        ("Online", "Partners", 20.0),
+        ("Partners", "Bikes", 25.0),
+        ("South", "Partners", 5.0),
+    ] {
+        assert_eq!(link(s, t), Some(v), "{s} -> {t}");
+    }
+    assert_eq!(link("North", "Bikes"), None);
+    assert_eq!(link("South", "Bikes"), None);
+    // four columns: the regions, the channels, the partner, the products
+    let mut xs: Vec<i64> = out
+        .hits
+        .iter()
+        .filter(|h| h.get("node").is_some())
+        .map(|h| {
+            out.prims[h["prim"].as_u64().unwrap() as usize].json()["x"]
+                .as_f64()
+                .unwrap()
+                .round() as i64
+        })
+        .collect();
+    xs.sort_unstable();
+    xs.dedup();
+    assert_eq!(xs.len(), 4, "{xs:?}");
+}
+
 /// The Sankey's node colour options colour their nodes and the links coloured by them (G113):
 /// Coal is the first node seen, Heating the fourth; a 13th colour is not read.
 #[test]
@@ -1278,6 +1816,73 @@ fn sankey_node_colour_options_colour_nodes_and_their_links() {
     let from_coal: Vec<&Value> = out.hits.iter().filter(|h| h["source"] == "Coal").collect();
     assert_eq!(from_coal.len(), 2);
     assert!(from_coal.iter().all(|h| fill(&h["prim"]) == "#112233"));
+}
+
+/// The Sankey's node colours by value colour any node, past the twelfth too, over a colour by
+/// place; the first colour given for a node is kept, a colour that is not `#RRGGBB` is not (G113).
+#[test]
+fn sankey_node_colours_by_value_colour_any_node() {
+    let out = case("sankey_named_colors");
+    let fill = |prim: &Value| out.prims[prim.as_u64().unwrap() as usize].json()["fill"].clone();
+    let node = |name: &str| {
+        out.hits
+            .iter()
+            .find(|h| h.get("node").is_some() && h["name"] == name)
+            .unwrap()
+    };
+    let place = |name: &str| node(name)["node"].as_u64().unwrap();
+    assert!(place("S14") >= 12, "S14 is past the twelfth node");
+    assert_eq!(fill(&node("S14")["prim"]), "#00AA00");
+    assert_eq!(fill(&node("S1")["prim"]), "#C00000");
+    assert_eq!(fill(&node("7")["prim"]), "#0000FF");
+    assert_ne!(fill(&node("S2")["prim"]), "red");
+    // a link coloured by its source follows the source's colour
+    let from = out.hits.iter().find(|h| h["source"] == "S14").unwrap();
+    assert_eq!(fill(&from["prim"]), "#00AA00");
+}
+
+/// An organization chart node with an image cell gets an avatar (a circle and the label's first
+/// letter, capitalised) at its box's left, named in its hit, and its label moves right of it; a
+/// node without one keeps its label centred (G109).
+#[test]
+fn org_nodes_with_images_get_an_avatar_beside_their_label() {
+    for name in ["org_images", "org_images_bold_ltr"] {
+        let out = case(name);
+        let prims: Vec<Value> = out.prims.iter().map(|p| p.json()).collect();
+        let node = |id: &str| {
+            out.hits
+                .iter()
+                .find(|h| h["id"] == id && h.get("toggle").is_none())
+                .unwrap()
+        };
+        // ceo (a picture), cto (a web address), cfo (a picture, "émile Borel"): avatars
+        for (id, letter) in [("ceo", "A"), ("cto", "G"), ("cfo", "É")] {
+            let h = node(id);
+            let a = h["avatar"]
+                .as_u64()
+                .unwrap_or_else(|| panic!("{name}: {id} has no avatar: {h}")) as usize;
+            let (c, t) = (&prims[a], &prims[a + 1]);
+            assert_eq!(c["t"], "circle", "{name}: {id}");
+            assert_eq!(t["text"], letter, "{name}: {id}");
+            let b = &prims[h["prim"].as_u64().unwrap() as usize];
+            let (bx, bw) = (b["x"].as_f64().unwrap(), b["w"].as_f64().unwrap());
+            let (cx, r) = (c["cx"].as_f64().unwrap(), c["r"].as_f64().unwrap());
+            assert!(
+                cx - r > bx && cx < bx + bw / 2.0,
+                "{name}: {id}: the avatar sits in the box's left half"
+            );
+            // the label is right of the avatar
+            let label = prims[a + 2..].iter().find(|p| p["t"] == "text").unwrap();
+            assert!(
+                label["x"].as_f64().unwrap() > bx + bw / 2.0,
+                "{name}: {id}: {label}"
+            );
+        }
+        // coo (an empty text) and fin1 (a blank): no avatar, the label at the box's centre
+        for id in ["coo", "fin1"] {
+            assert!(node(id).get("avatar").is_none(), "{name}: {id}");
+        }
+    }
 }
 
 /// Stacked Line / Area+ series stand on the ones before them, their areas down to the series
@@ -1312,10 +1917,11 @@ fn stacked_series_stand_on_the_ones_before_them() {
         labels.contains(&"5".to_string()) && !labels.contains(&"15".to_string()),
         "{labels:?}"
     );
-    // stacked areas: South's area runs down along North's line
+    // stacked areas: South's area runs down along North's line (the bands between the two
+    // values left aside)
     let polys: Vec<Value> = prims("line_stacked_area")
         .into_iter()
-        .filter(|p| p["t"] == "poly")
+        .filter(|p| p["t"] == "poly" && p["fill"] != "#0E9F84" && p["fill"] != "#E23D4F")
         .collect();
     assert_eq!(polys.len(), 2, "{polys:?}");
     let pts = |p: &Value| p["points"].as_array().unwrap().clone();
@@ -1324,6 +1930,102 @@ fn stacked_series_stand_on_the_ones_before_them() {
     let mut under: Vec<Value> = south[n..].to_vec();
     under.reverse();
     assert_eq!(under, north[..n].to_vec());
+}
+
+/// The strokes and fills of a case's primitives.
+fn inks(name: &str) -> Vec<String> {
+    prims(name)
+        .iter()
+        .flat_map(|p| [p["stroke"].as_str(), p["fill"].as_str()])
+        .flatten()
+        .map(str::to_string)
+        .collect()
+}
+
+/// Line / Area+ stacked to 100 %: at every date the last series' top is the 100 % tick, and the
+/// ticks and labels are written in percent (G116).
+#[test]
+fn stacked_to_100_percent_series_fill_the_axis() {
+    let out = case("line_percent_fr");
+    let all: Vec<Value> = out.prims.iter().map(|p| p.json()).collect();
+    let tops: Vec<f64> = out
+        .hits
+        .iter()
+        .filter(|h| h["series"] == 1 && h.get("point").is_some())
+        .map(|h| all[h["prim"].as_u64().unwrap() as usize]["cy"].as_f64().unwrap())
+        .collect();
+    assert_eq!(tops.len(), 24, "{tops:?}");
+    let tick = all
+        .iter()
+        .find(|p| p["t"] == "text" && p["text"] == "100 %")
+        .unwrap_or_else(|| panic!("no 100 % tick: {all:?}"));
+    let at = tick["y"].as_f64().unwrap();
+    assert!(tops.iter().all(|y| (y - at).abs() < 0.02), "{at} {tops:?}");
+    let labels: Vec<&str> = all
+        .iter()
+        .filter(|p| p["t"] == "text" && p["weight"].as_f64().is_some_and(|w| w >= 600.0))
+        .filter_map(|p| p["text"].as_str())
+        .filter(|t| t.starts_with(|c: char| c.is_ascii_digit() || c == '-'))
+        .collect();
+    assert!(
+        !labels.is_empty() && labels.iter().all(|l| l.ends_with(" %")),
+        "{labels:?}"
+    );
+}
+
+/// Stacked Line / Area+ series keep the band between their two values, on their own layer (G116).
+#[test]
+fn stacked_series_keep_their_band() {
+    let out = case("line_stacked_band");
+    let all: Vec<Value> = out.prims.iter().map(|p| p.json()).collect();
+    let bands: Vec<&Value> = all
+        .iter()
+        .filter(|p| p["t"] == "poly" && (p["fill"] == "#1C8FCC" || p["fill"] == "#E23D4F"))
+        .collect();
+    assert!(bands.iter().any(|p| p["fill"] == "#1C8FCC"), "{all:?}");
+    assert!(bands.iter().any(|p| p["fill"] == "#E23D4F"), "{all:?}");
+    // B's January top (5 on A's 10) is a corner of a band
+    let h = out
+        .hits
+        .iter()
+        .find(|h| h["series"] == 1 && h["point"] == 0)
+        .unwrap();
+    let m = &all[h["prim"].as_u64().unwrap() as usize];
+    let (x, y) = (m["cx"].as_f64().unwrap(), m["cy"].as_f64().unwrap());
+    let corner =
+        bands.iter().any(|p| {
+            p["points"].as_array().unwrap().iter().any(|q| {
+                (q[0].as_f64().unwrap() - x).abs() < 0.02 && (q[1].as_f64().unwrap() - y).abs() < 0.02
+            })
+        });
+    assert!(corner, "({x}, {y}) is no band's corner: {bands:?}");
+}
+
+/// Line / Area+ takes up to three thresholds and three colour rules, each in its own colour
+/// (G116); a threshold left off draws nothing.
+#[test]
+fn several_thresholds_and_rules_each_draw() {
+    let all = inks("line_rules_thresholds");
+    for c in ["#E23D4F", "#00A3A3", "#1C8FCC", "#7030A0"] {
+        assert!(all.iter().any(|x| x == c), "{c} missing: {all:?}");
+    }
+    assert!(!all.iter().any(|x| x == "#ABCDEF"), "{all:?}");
+    // the second threshold shades below itself
+    assert!(
+        prims("line_rules_thresholds")
+            .iter()
+            .any(|p| p["t"] == "poly" && p["fill"] == "#7030A0"),
+        "no shading of the second threshold"
+    );
+}
+
+/// Line / Area+ series take their own colours from the format pane, beyond the palette (G116).
+#[test]
+fn series_take_their_own_colours() {
+    let all = inks("line_series_colors");
+    assert!(all.iter().any(|x| x == "#112233"), "{all:?}");
+    assert!(all.iter().any(|x| x == "#C00000"), "{all:?}");
+    assert!(!all.iter().any(|x| x == "#00FF00"), "{all:?}");
 }
 
 /// The size of the narrow Sankey case (a visual as narrow as one reported drawn with a ribbon
@@ -1943,7 +2645,8 @@ fn the_packaged_visuals_run_under_node() {
             "rects": 5, "targets": 4, "role": "listbox", "label": "Label: B, Id: b, Parent: a, Value: 2",
             "tip": ["show", 4], "selected": ["b|a|B"], "dimmed": 3, "menu": "b|a|B",
             "toggle": ["button", "true", "Collapse A"], "persisted": "[\"a\"]", "after_toggle": 2,
-            "contrast": "#FFFF00", "cards": ["nodes", "tree", "style"]
+            "contrast": "#FFFF00", "cards": ["nodes", "tree", "labels", "style"],
+            "images": [["data:image/png;base64,iVBORw0KGgo=", "circle(50%)", "true"]], "avatars": 3
         },
         "venn": {
             "landing": "BIcraft Venn|Add fields to Item and Set to draw this visual.",
@@ -1951,21 +2654,21 @@ fn the_packaged_visuals_run_under_node() {
             "rects": 3, "targets": 5, "role": "listbox", "label": "Set: Q, Items: 2",
             "tip": ["show", 2], "selected": ["2|Q", "3|Q"], "dimmed": 4, "menu": "2|Q",
             "region": "Region: P ∩ Q, Items: 1",
-            "contrast": "#FFFF00", "cards": ["sets", "labels", "style"]
+            "contrast": "#FFFF00", "cards": ["sets", "labels", "legend", "style"]
         },
         "mekko": {
             "landing": "BIcraft Marimekko|Add fields to Category and Value to draw this visual.",
             "missing": "Ajoutez des champs dans Valeur pour dessiner ce visuel.",
             "rects": 6, "targets": 3, "role": "listbox", "label": "Region: N, Kind: y, Amount: 3.0, Share of the category: 75.0%",
             "tip": ["show", 4], "selected": ["N|y"], "dimmed": 2, "menu": "N|y",
-            "contrast": "#FFFF00", "cards": ["colors", "labels", "legend", "columns", "style"]
+            "contrast": "#FFFF00", "cards": ["colors", "labels", "legend", "columns", "categoryAxis", "valueAxis", "style"]
         },
         "calendar": {
             "landing": "BIcraft Calendar Heatmap|Add fields to Date and Value to draw this visual.",
             "missing": "Ajoutez des champs dans Valeur pour dessiner ce visuel.",
             "rects": 372, "targets": 2, "role": "listbox", "label": "Day: 2024-01-03, Count: 9",
             "tip": ["show", 2], "selected": ["2024-01-03"], "dimmed": 1, "menu": "2024-01-03",
-            "contrast": "#FFFF00", "cards": ["colors", "legend", "range", "style"]
+            "contrast": "#FFFF00", "cards": ["colors", "legend", "range", "categoryAxis", "style"]
         },
         "sankey": {
             "landing": "BIcraft Sankey|Add fields to Source, Destination and Weight to draw this visual.",
@@ -1973,6 +2676,7 @@ fn the_packaged_visuals_run_under_node() {
             "rects": 4, "targets": 6, "role": "listbox", "label": "Node: b, Incoming: 1, Outgoing: 3",
             "tip": ["show", 3], "selected": ["a|b", "b|c"], "dimmed": 3, "menu": "a|b",
             "link": ["From: a, To: b, Flow: 1", 34], "link_selected": ["a|b"],
+            "swatches": [["a", "sourceFill", "a|b"], ["b", "destinationFill", "a|b"], ["c", "destinationFill", "a|c"]],
             "contrast": "#FFFF00", "cards": ["nodes", "colors", "links", "labels", "style"]
         },
         "scatter": {
@@ -1983,7 +2687,7 @@ fn the_packaged_visuals_run_under_node() {
             // labels on the selected points: none before, the clicked point's after
             "labels": [0, ["q"]], "cells": 3,
             "contrast": "#FFFF00",
-            "cards": ["markers", "density", "marginals", "trend", "quadrants", "labels", "legend", "style"]
+            "cards": ["markers", "density", "marginals", "trend", "quadrants", "labels", "legend", "valueAxis", "categoryAxis", "style"]
         },
         "linearea": {
             "landing": "BIcraft Line / Area+|Add fields to Axis and Value to draw this visual.",
@@ -1991,7 +2695,7 @@ fn the_packaged_visuals_run_under_node() {
             "targets": 3, "role": "listbox", "label": "Day: 2024-01-02, Sales: 7",
             "tip": ["show", 2], "selected": ["2024-01-02"], "dimmed": 2, "menu": "2024-01-02",
             "lines": 1, "contrast": "#FFFF00",
-            "cards": ["lines", "area", "band", "threshold", "rule", "forecast", "labels", "axes", "legend", "style"]
+            "cards": ["lines", "seriesColors", "area", "band", "threshold", "threshold2", "threshold3", "rule", "rule2", "rule3", "forecast", "labels", "axes", "legend", "valueAxis", "categoryAxis", "style"]
         }
     });
     let mut errors = Vec::new();
@@ -2003,6 +2707,21 @@ fn the_packaged_visuals_run_under_node() {
                 errors.push(format!("{k}.{key}: got {}, want {v}", got[k][key]));
             }
         }
+    }
+    // the Sankey's colours Power BI gives a row colour the node at the property's place, in the
+    // drawing and in the format pane's swatches (G113)
+    let fills = got["sankey"]["node_fills"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    for want in [json!(["Node: b", "#00AA00"]), json!(["Node: c", "#0000FF"])] {
+        if !fills.contains(&want) {
+            errors.push(format!("sankey: {want} not in the drawn nodes {fills:?}"));
+        }
+    }
+    let swatches = &got["sankey"]["pane_after"];
+    if swatches[1] != "#00AA00" || swatches[2] != "#0000FF" {
+        errors.push(format!("sankey: swatches {swatches}"));
     }
     // the labels take the look's text size when the format pane sets none (Modern: names 12 px,
     // values 11 px), as `report.render` draws them; Power BI Desktop 2.159.1231.0 drew the
@@ -2053,7 +2772,7 @@ function fire(target, type, extra) {
   while (n && !e.stopped) { (n.listeners[type] || []).forEach(function (f) { f(e); }); n = n.parentNode; }
   return e;
 }
-function fakeId(k) { return { k: k, equals: function (o) { return !!o && o.k === k; } }; }
+function fakeId(k) { return { k: k, equals: function (o) { return !!o && o.k === k; }, getSelector: function () { return { data: [k] }; } }; }
 function makeHost(locale, contrast) {
   var h = { locale: locale, log: [], persisted: null, sel: [] };
   // as Power BI Desktop 2.159.1231.0 does (seen 2026-11-24), the identity of row i is the row's:
@@ -2061,7 +2780,7 @@ function makeHost(locale, contrast) {
   function text(x) { return x instanceof Date ? x.getFullYear() + "-" + String(x.getMonth() + 1).padStart(2, "0") + "-" + String(x.getDate()).padStart(2, "0") : String(x); }
   h.createSelectionIdBuilder = function () {
     var parts = [];
-    var b = { withCategory: function (c, i) { parts = (h.cats || [c]).map(function (k) { return text(k.values[i]); }); return b; }, createSelectionId: function () { return fakeId(parts.join("|")); } };
+    var b = { withCategory: function (c, i) { parts = (h.cats || [c]).map(function (k) { return text(k.values[i]); }); return b; }, withMeasure: function (q) { parts = parts.concat(["measure:" + q]); return b; }, createSelectionId: function () { return fakeId(parts.join("|")); } };
     return b;
   };
   h.createSelectionManager = function () {
@@ -2069,12 +2788,12 @@ function makeHost(locale, contrast) {
       clear: function () { h.sel = []; return { then: function () {} }; }, getSelectionIds: function () { return h.sel.slice(); },
       registerOnSelectCallback: function () {}, showContextMenu: function (id) { h.log.push(["menu", id.k]); } };
   };
-  h.tooltipService = { enabled: function () { return true; }, show: function (o) { h.log.push(["show", o.dataItems.length]); }, move: function () {}, hide: function () {} };
+  h.tooltipService = { enabled: function () { return true; }, show: function (o) { h.log.push(["show", o.dataItems.length]); h.items = o.dataItems; }, move: function () {}, hide: function () {} };
   h.persistProperties = function (c) { h.persisted = c.merge[0].properties.toggled; };
   if (contrast) { h.colorPalette = { isHighContrast: true, foreground: { value: "#FFFF00" }, background: { value: "#000000" }, foregroundSelected: { value: "#00FFFF" } }; }
   return h;
 }
-function col(name, role, values, format) { var r = {}; r[role] = true; return { source: { displayName: name, roles: r, format: format || "" }, values: values }; }
+function col(name, role, values, format) { var r = {}; r[role] = true; return { source: { displayName: name, queryName: "T." + name, roles: r, format: format || "" }, values: values }; }
 function dataView(cats, vals, objects) {
   var cols = cats.concat(vals).map(function (c) { return c.source; });
   return { metadata: { columns: cols, objects: objects || {} }, categorical: { categories: cats, values: vals } };
@@ -2135,6 +2854,17 @@ Object.keys(CASES).forEach(function (kind) {
     r.link = [link.attrs["aria-label"], link.attrs.points.split(" ").length];
     fire(link, "click");
     r.link_selected = host.sel.map(function (s) { return s.k; });
+    // the format pane: a swatch per node with its first row's identity and its place's property;
+    // a colour Power BI gives a row colours the node at that place (G113)
+    var sw = v.getFormattingModel().cards.filter(function (k) { return k.uid === "colors"; })[0].groups[0].slices;
+    r.swatches = sw.map(function (x) { var d = x.control.properties.descriptor; return [x.displayName, d.propertyName, d.selector.data[0]]; });
+    var nEl = new El("div"); var nh = makeHost("en-US"); nh.cats = c.cats;
+    var nv = PLUGINS[kind].create({ element: nEl, host: nh });
+    var ncats = c.cats.map(function (k) { return { source: k.source, values: k.values }; });
+    ncats[1].objects = [{ colors: { destinationFill: { solid: { color: "#00aa00" } } } }, null, { colors: { destinationFill: { solid: { color: "#0000FF" } } } }];
+    nv.update({ dataViews: [dataView(ncats, c.vals, { style: { preset: "minimal" } })], viewport: { width: 600, height: 300 } });
+    r.node_fills = nEl.all("svg")[0].all("rect").filter(function (e) { return e.attrs.tabindex === "0"; }).map(function (e) { return [e.attrs["aria-label"].split(",")[0], e.attrs.fill]; });
+    r.pane_after = nv.getFormattingModel().cards.filter(function (k) { return k.uid === "colors"; })[0].groups[0].slices.map(function (x) { return x.control.properties.value.value; });
   }
   if (kind === "scatter") {
     // labels on the selected points: a click redraws the visual with the point's label
@@ -2159,6 +2889,17 @@ Object.keys(CASES).forEach(function (kind) {
     fire(btn, "click");
     r.persisted = host.persisted;
     r.after_toggle = element.all("svg")[0].all("rect").length;
+    // images (G109): a picture inside the URL is drawn over its node's avatar; a web address and
+    // an SVG picture are not, their nodes keep the placeholder
+    var png = "data:image/png;base64,iVBORw0KGgo=";
+    var iEl = new El("div"); var ih = makeHost("en-US");
+    var icats = c.cats.concat([col("Photo", "image", [png, "https://example.com/b.png", "data:image/svg+xml;base64,PHN2Zz4=", null])]);
+    ih.cats = icats;
+    var iv = PLUGINS[kind].create({ element: iEl, host: ih });
+    iv.update({ dataViews: [dataView(icats, c.vals)], viewport: { width: 600, height: 300 } });
+    var isvg = iEl.all("svg")[0];
+    r.images = isvg.all("image").map(function (e) { return [e.attrs.href, e.attrs["clip-path"], e.attrs["aria-hidden"]]; });
+    r.avatars = isvg.all("circle").filter(function (e) { return e.attrs.role !== "button"; }).length;
   }
   var hcEl = new El("div"); var hc = PLUGINS[kind].create({ element: hcEl, host: makeHost("en-US", true) });
   hc.update({ dataViews: [dataView(c.cats, c.vals)], viewport: { width: 600, height: 300 } });
@@ -2466,6 +3207,43 @@ fn format_options_reach_the_layout_and_survive_round_trips() {
     }
 }
 
+/// A Sankey node's own colour saved in the report (a `colors` entry whose selector names the
+/// node's value, under the property of its place) reaches the layout as `nodeColors` and the
+/// renderer draws it (G113).
+#[test]
+fn sankey_node_colours_saved_with_a_selector_reach_the_snapshot() {
+    let mut s = session();
+    let p = page(&s);
+    let sankey = add(
+        &mut s,
+        "sankey",
+        0.0,
+        json!([{"role": "source", "field": "M[Grp]"}, {"role": "destination", "field": "M[Item]"}, {"role": "weight", "field": "[Total]"}]),
+    );
+    run(
+        &mut s,
+        "visual.series",
+        json!({"page": p, "visual": sankey, "series": [
+            {"target": "M[Grp]=Q", "objects": [{"object": "colors", "property": "sourceFill", "value": {"color": "#00AA00"}}]},
+            {"target": "M[Item]=i2", "objects": [{"object": "colors", "property": "destinationFill", "value": {"color": "#0000FF"}}]},
+            // a place whose field does not give the value: not read
+            {"target": "M[Item]=i3", "objects": [{"object": "colors", "property": "sourceFill", "value": {"color": "#FF0000"}}]}
+        ]}),
+    );
+    assert_eq!(
+        snap_visual(&s, &sankey)["chart_pack"]["options"]["nodeColors"],
+        json!([["Q", "#00AA00"], ["i2", "#0000FF"]])
+    );
+    let r = rendered(&mut s);
+    let v = r["pages"][0]["visuals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["name"] == sankey)
+        .unwrap();
+    assert_eq!(v["status"], "drawn", "{v}");
+}
+
 #[test]
 fn install_refuses_unknown_names_and_reports_without_a_report() {
     let mut s = Session::new();
@@ -2475,4 +3253,43 @@ fn install_refuses_unknown_names_and_reports_without_a_report() {
     let e = install(&mut s, "chord").unwrap_err();
     assert!(e.contains("org, venn, mekko, calendar, sankey"), "{e}");
     assert!(s.report.as_ref().unwrap().resources.is_empty());
+}
+
+/// A colour picked from the theme's swatches in Power BI Desktop's format pane is saved as a
+/// `ThemeDataColor` (seen in Desktop 2.160.1151.0, 2026-12-02): a Sankey node's own colour under
+/// a selector of the row's identity (an `And` of every category column, repeated once per
+/// column) and a text card's colour read as the theme's colour, as Desktop draws them.
+#[test]
+fn colours_desktop_saves_from_the_theme_reach_the_layout() {
+    let mut s = session();
+    let sankey = add(
+        &mut s,
+        "sankey",
+        0.0,
+        json!([{"role": "source", "field": "M[Grp]"}, {"role": "destination", "field": "M[Item]"}, {"role": "weight", "field": "[Total]"}]),
+    );
+    let eq = |col: &str, lit: &str| {
+        json!({"Comparison": {"ComparisonKind": 0,
+            "Left": {"Column": {"Expression": {"SourceRef": {"Entity": "M"}}, "Property": col}},
+            "Right": {"Literal": {"Value": lit}}}})
+    };
+    let row = json!({"And": {"Left": eq("Grp", "'P'"), "Right": eq("Item", "'i1'")}});
+    let theme =
+        |id: i64| json!({"solid": {"color": {"expr": {"ThemeDataColor": {"ColorId": id, "Percent": 0}}}}});
+    let objects = json!({
+        "colors": [{"properties": {"sourceFill": theme(4), "destinationFill": theme(1)},
+                    "selector": {"data": [{"scopeId": row}, {"scopeId": row}]}}],
+        "labels": [{"properties": {"color": theme(5)}}]
+    });
+    let r = s.report.as_mut().unwrap();
+    let v = r.pages[0].visuals.iter_mut().find(|v| v.name == sankey).unwrap();
+    v.visual_extra.insert("objects".into(), objects);
+    let cp = snap_visual(&s, &sankey)["chart_pack"].clone();
+    // Desktop's theme for a report BIcraft writes: foreground #000000, third data colour #FD625E,
+    // fourth #F2C80F (its swatches' names)
+    assert_eq!(
+        cp["options"]["nodeColors"],
+        json!([["P", "#FD625E"], ["i1", "#000000"]])
+    );
+    assert_eq!(cp["text"]["labels"]["color"], "#F2C80F");
 }

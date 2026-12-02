@@ -1,0 +1,1 @@
+List.Count(List.Generate(() => 0, each true, each _ + 1))

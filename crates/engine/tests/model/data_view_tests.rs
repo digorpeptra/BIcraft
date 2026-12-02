@@ -661,15 +661,83 @@ fn a_condition_not_applied_is_named() {
         "column.add",
         json!({"table": "Region", "name": "Name", "data_type": "string"}),
     );
-    // over Product and a table the records' table cannot reach
-    let cond =
-        json!({"Or": {"Left": cmp("p", "Category", 0, "'Toys'"), "Right": cmp("r", "Name", 0, "'North'")}});
-    set_visual_filter(&mut s, &visual, &[("p", "Product"), ("r", "Region")], cond);
+    // a measure and a column of a table the records' table cannot reach
+    let total = json!({"Comparison": {"ComparisonKind": 1,
+        "Left": {"Measure": {"Expression": {"SourceRef": {"Source": "s"}}, "Property": "Total"}},
+        "Right": {"Literal": {"Value": "75D"}}}});
+    let cond = json!({"Or": {"Left": total, "Right": cmp("r", "Name", 0, "'North'")}});
+    set_visual_filter(&mut s, &visual, &[("s", "Sales"), ("r", "Region")], cond);
     let v = run(&mut s, "visual.records", json!({"page": page, "visual": visual}));
     let reasons = v["not_applied"].as_array().unwrap();
     assert_eq!(reasons.len(), 1, "{v}");
     let r = reasons[0].as_str().unwrap();
     assert!(r.contains("'Region'[Name] = \"North\""), "{r}");
+}
+
+/// A condition over a table `RELATED` cannot reach, under `||` or `NOT`, keeps the records'
+/// rows for which some values of that table's columns meet it, as the visual evaluator filters
+/// each table by the part of the condition over the columns it reaches (docs/gaps.md G49).
+#[test]
+fn a_condition_over_a_table_related_cannot_reach_applies_under_or_and_not() {
+    let (mut s, page, visual) = star();
+    let region = r#"#table(type table [Name = text], {{"North"}, {"South"}})"#;
+    run(
+        &mut s,
+        "table.add",
+        json!({"name": "Region", "partition": {"source_type": "m", "expression": region}}),
+    );
+    run(
+        &mut s,
+        "column.add",
+        json!({"table": "Region", "name": "Name", "data_type": "string"}),
+    );
+    let card = run(
+        &mut s,
+        "visual.add",
+        json!({"page": page, "visual_type": "card", "x": 0, "y": 320, "width": 200, "height": 100,
+               "fields": [{"role": "Values", "field": "[Total]"}]}),
+    )["visual"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let from = [("p", "Product"), ("r", "Region")];
+    let toys = cmp("p", "Category", 0, "'Toys'");
+    let total_of = |s: &mut Session| -> f64 {
+        let snap = s.snapshot();
+        let v = snap["report"]["pages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|p| p["visuals"].as_array().unwrap())
+            .find(|x| x["name"] == card.as_str())
+            .unwrap()
+            .clone();
+        assert!(v["data"]["note"].is_null(), "{}", v["data"]);
+        v["data"]["rows"][0][0].as_f64().unwrap_or(0.0)
+    };
+    // Toys || no region of that name: the Toys rows (10, 30, 40)
+    for target in [&visual, &card] {
+        set_visual_filter(
+            &mut s,
+            target,
+            &from,
+            json!({"Or": {"Left": toys.clone(), "Right": cmp("r", "Name", 0, "'Nowhere'")}}),
+        );
+    }
+    let v = run(&mut s, "visual.records", json!({"page": page, "visual": visual}));
+    assert_eq!(v["not_applied"], json!([]), "{v}");
+    assert_eq!(amounts(&v), [10.0, 30.0, 40.0], "{v}");
+    assert_eq!(total_of(&mut s), 80.0);
+    // NOT(Toys || North): the rows some region (South) lets through, the Games rows (20, 50)
+    let neither =
+        json!({"Not": {"Expression": {"Or": {"Left": toys, "Right": cmp("r", "Name", 0, "'North'")}}}});
+    for target in [&visual, &card] {
+        set_visual_filter(&mut s, target, &from, neither.clone());
+    }
+    let v = run(&mut s, "visual.records", json!({"page": page, "visual": visual}));
+    assert_eq!(v["not_applied"], json!([]), "{v}");
+    assert_eq!(amounts(&v), [20.0, 50.0], "{v}");
+    assert_eq!(total_of(&mut s), 70.0);
 }
 
 /// A measure filter on a visual without grouping columns (a card) keeps the card's records

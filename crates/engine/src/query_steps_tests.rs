@@ -834,3 +834,390 @@ fn close_and_apply_reloads_a_table_of_several_partitions() {
     assert!(err.contains("different columns"), "{err}");
     assert_eq!(s.model, before);
 }
+
+#[test]
+fn a_french_editor_names_its_steps_in_french() {
+    let mut s = session();
+    let promote = json!({"name": "Sales", "step": {"kind": "change_type", "columns": [{"column": "Qty", "type": "whole"}]}});
+    let mut fr = promote.clone();
+    fr["ui_language"] = json!("fr-FR");
+    let v = run(&mut s, "query.apply_step", fr.clone());
+    assert_eq!(v["step"], "Type modifié");
+    // a second one gets a number, as the English names do
+    let mut again = fr;
+    again["expression"] = v["expression"].clone();
+    again.as_object_mut().unwrap().remove("name");
+    assert_eq!(run(&mut s, "query.apply_step", again)["step"], "Type modifié1");
+    // without a language (or another one), the English names
+    assert_eq!(
+        run(&mut s, "query.apply_step", promote.clone())["step"],
+        "Changed Type"
+    );
+    let mut de = promote;
+    de["ui_language"] = json!("de-DE");
+    assert_eq!(run(&mut s, "query.apply_step", de)["step"], "Changed Type");
+}
+
+#[test]
+fn close_and_apply_writes_the_groups_moves_and_loads_in_one_undo_step() {
+    let mut s = session();
+    let before = s.model.clone();
+    let out = run(
+        &mut s,
+        "query.apply",
+        json!({
+            "queries": [{"name": "Lookup", "expression": "#table({\"K\"}, {{1}})"}],
+            "groups": [{"op": "add", "folder": "Staging"}, {"op": "add", "folder": "Old"},
+                       {"op": "rename", "folder": "Old", "new_folder": "Archive"}],
+            "moves": [{"name": "Sales", "group": "Staging"}, {"name": "Lookup", "group": "Archive"}],
+            "loads": [{"name": "Cities", "load": true}, {"name": "Lookup", "load": false}]
+        }),
+    );
+    assert_eq!(
+        (
+            out["groups"].as_u64(),
+            out["moves"].as_u64(),
+            out["loads"].as_u64()
+        ),
+        (Some(3), Some(2), Some(2))
+    );
+    let v = run(&mut s, "query.list", json!({}));
+    assert_eq!(folders(&v), ["Staging", "Archive"]);
+    assert_eq!(listed(&v, "Sales")["group"], "Staging");
+    assert_eq!(listed(&v, "Cities")["load"], true);
+    // a new query not loaded: a shared query, in its group, no table
+    assert_eq!(listed(&v, "Lookup")["load"], false);
+    assert_eq!(listed(&v, "Lookup")["group"], "Archive");
+    assert!(columns(&s, "Lookup").is_empty());
+    assert_eq!(columns(&s, "Cities"), ["City", "Country"]);
+    // one undo step brings everything back
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.model, before);
+    // all or nothing: a failing move leaves the groups as they were
+    let e = s
+        .execute(
+            "query.apply",
+            &json!({"groups": [{"op": "add", "folder": "Staging"}],
+                    "moves": [{"name": "Nope", "group": "Staging"}]}),
+        )
+        .unwrap_err();
+    assert!(e.contains("Nope"), "{e}");
+    assert_eq!(s.model, before);
+    for bad in [
+        json!({"groups": [{"op": "move", "folder": "A"}]}),
+        json!({"groups": [{"op": "rename", "folder": "A"}]}),
+        json!({"moves": [{"name": "Sales"}]}),
+        json!({"loads": [{"name": "Sales"}]}),
+        json!({"loads": [{"name": "Sales", "load": true}, {"name": "sales", "load": false}]}),
+        json!({"groups": "Staging"}),
+    ] {
+        assert!(s.execute("query.apply", &bad).is_err(), "{bad}");
+    }
+}
+
+/// A table loaded by a query filtered on RangeStart and RangeEnd (the model's parameters: 2025),
+/// with two incremental refresh range partitions (2023, 2024) and the policy keeping the query.
+fn ranged() -> (Session, String) {
+    let q = "let\n    Source = #table(type table [D = datetime, Qty = Int64.Type], {{#datetime(2023, 6, 1, 0, 0, 0), 1}, {#datetime(2024, 6, 1, 0, 0, 0), 2}, {#datetime(2025, 6, 1, 0, 0, 0), 4}}),\n    Kept = Table.SelectRows(Source, each [D] >= RangeStart and [D] < RangeEnd)\nin\n    Kept";
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Shop"}));
+    for (name, y) in [("RangeStart", 2025), ("RangeEnd", 2026)] {
+        run(
+            &mut s,
+            "expression.add",
+            json!({"name": name, "expression": format!("#datetime({y}, 1, 1, 0, 0, 0) meta [IsParameterQuery=true, Type=\"DateTime\", IsParameterQueryRequired=true]")}),
+        );
+    }
+    run(&mut s, "table.import", json!({"name": "Sales", "m": q}));
+    let t = s
+        .model
+        .as_mut()
+        .and_then(|m| m.tables.iter_mut().find(|t| t.name == "Sales"))
+        .unwrap();
+    for (name, start, end) in [
+        ("2023", "2023-01-01", "2024-01-01T00:00:00"),
+        ("2024", "2024-01-01T00:00:00", "2025-01-01"),
+    ] {
+        let mut p = bicraft_model::Partition {
+            name: name.into(),
+            source_type: "policyRange".into(),
+            ..Default::default()
+        };
+        p.source_extra.insert("start".into(), json!(start));
+        p.source_extra.insert("end".into(), json!(end));
+        p.source_extra.insert("granularity".into(), json!("year"));
+        t.partitions.push(p);
+    }
+    t.extra.insert(
+        "refreshPolicy".into(),
+        json!({"policyType": "basic", "sourceExpression": q}),
+    );
+    (s, q.to_string())
+}
+
+#[test]
+fn close_and_apply_reloads_incremental_refresh_ranges_over_their_dates() {
+    let (mut s, q) = ranged();
+    let edited = q.replace("each [D] >=", "each [Qty] > 0 and [D] >=");
+    let out = run(
+        &mut s,
+        "query.apply",
+        json!({"queries": [{"name": "Sales", "expression": edited}]}),
+    );
+    assert_eq!(out["queries"][0]["reloaded"], true, "{out}");
+    assert_eq!(
+        out["queries"][0]["rows"], 3,
+        "one row per range (2023, 2024) and the 2025 one of the M partition: {out}"
+    );
+    let t = s
+        .model
+        .as_ref()
+        .unwrap()
+        .tables
+        .iter()
+        .find(|t| t.name == "Sales")
+        .unwrap();
+    assert_eq!(t.partitions.len(), 3, "the ranges are kept");
+    assert_eq!(t.extra["refreshPolicy"]["sourceExpression"], json!(edited));
+}
+
+#[test]
+fn close_and_apply_refuses_to_reload_a_table_with_a_dax_partition() {
+    let mut s = session();
+    let t = s
+        .model
+        .as_mut()
+        .and_then(|m| m.tables.iter_mut().find(|t| t.name == "Sales"))
+        .unwrap();
+    t.partitions.push(bicraft_model::Partition {
+        name: "Calc".into(),
+        source_type: "calculated".into(),
+        expression: Some("ROW(\"Product\", \"Cup\")".into()),
+        ..Default::default()
+    });
+    let before = s.model.clone();
+    let m = SALES.replace("each [Qty] > 0)", "each [Qty] > 1)");
+    let e = s
+        .execute(
+            "query.apply",
+            &json!({"queries": [{"name": "Sales", "expression": m}]}),
+        )
+        .unwrap_err();
+    assert!(e.contains("cannot reload"), "{e}");
+    assert!(e.contains("`Calc`") && e.contains("DAX"), "{e}");
+    assert_eq!(s.model, before);
+    // the text alone is still written with refresh off
+    run(
+        &mut s,
+        "query.apply",
+        json!({"queries": [{"name": "Sales", "expression": m}], "refresh": false}),
+    );
+    assert_eq!(partition_text(&s, "Sales"), m);
+}
+
+#[test]
+fn expand_offers_the_nested_columns_read_from_the_data() {
+    let mut s = session();
+    let merged = run(
+        &mut s,
+        "query.apply_step",
+        json!({"name": "Sales", "step": {"kind": "merge", "other": "Cities", "keys": ["City"], "other_keys": ["City"]}}),
+    );
+    let m = merged["expression"].as_str().unwrap().to_string();
+    let v = run(
+        &mut s,
+        "query.expand_columns",
+        json!({"expression": m, "column": "Cities"}),
+    );
+    assert_eq!(v["columns"], json!(["City", "Country"]), "{v}");
+    assert_eq!(v["kind"], "table");
+    assert_eq!(v["complete"], true);
+    // a column of records: the fields of every record, in the order first seen
+    let rec = "let\n    Source = #table({\"Id\", \"R\"}, {{1, [a = 1, b = 2]}, {2, [b = 3, c = 4]}, {3, null}})\nin\n    Source";
+    let v = run(
+        &mut s,
+        "query.expand_columns",
+        json!({"expression": rec, "column": "R"}),
+    );
+    assert_eq!(v["columns"], json!(["a", "b", "c"]), "{v}");
+    assert_eq!(v["kind"], "record");
+    // the first value only: the list may be incomplete
+    let v = run(
+        &mut s,
+        "query.expand_columns",
+        json!({"expression": rec, "column": "R", "limit": 1}),
+    );
+    assert_eq!(v["columns"], json!(["a", "b"]), "{v}");
+    assert_eq!(v["complete"], false);
+    // expanded as records, then previewed
+    let e = run(
+        &mut s,
+        "query.apply_step",
+        json!({"expression": rec, "step": {"kind": "expand", "column": "R", "columns": ["a", "c"], "record": true}}),
+    );
+    let p = run(&mut s, "query.preview", json!({"expression": e["expression"]}));
+    let names: Vec<&str> = p["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["Id", "R.a", "R.c"], "{p}");
+    // the step reads back for the settings gear
+    let steps = e["steps"].as_array().unwrap();
+    assert_eq!(
+        steps.last().unwrap()["settings"],
+        json!({"kind": "expand", "column": "R", "columns": ["a", "c"], "prefix": true, "record": true})
+    );
+    assert_eq!(p["rows"][1], json!([2, null, 4]));
+    // plain values offer nothing; a missing column is said
+    let v = run(
+        &mut s,
+        "query.expand_columns",
+        json!({"expression": rec, "column": "Id"}),
+    );
+    assert_eq!(v["kind"], "none");
+    assert_eq!(v["columns"], json!([]));
+    let e = s
+        .execute(
+            "query.expand_columns",
+            &json!({"expression": rec, "column": "Nope"}),
+        )
+        .unwrap_err();
+    assert!(e.contains("no column `Nope`"), "{e}");
+}
+
+/// The `PBI_QueryGroupOrder` annotation of group `folder`.
+fn group_order(s: &Session, folder: &str) -> Option<String> {
+    let g = s.model.as_ref()?.extra.get("queryGroups")?.as_array()?;
+    let g = g.iter().find(|g| g["folder"] == folder)?;
+    g.get("annotations")?
+        .as_array()?
+        .iter()
+        .find(|a| a["name"] == "PBI_QueryGroupOrder")
+        .and_then(|a| a["value"].as_str())
+        .map(str::to_string)
+}
+
+#[test]
+fn query_groups_keep_the_order_they_are_given() {
+    let mut s = session();
+    for f in ["A", "B", "C", r"B\X", r"B\Y"] {
+        run(&mut s, "query_group.add", json!({"folder": f}));
+    }
+    // a subgroup is listed under its parent
+    let v = run(&mut s, "query.list", json!({}));
+    assert_eq!(folders(&v), ["A", "B", r"B\X", r"B\Y", "C"]);
+    run(&mut s, "query_group.order", json!({"folder": "C", "position": 0}));
+    let v = run(&mut s, "query.list", json!({}));
+    assert_eq!(folders(&v), ["C", "A", "B", r"B\X", r"B\Y"]);
+    assert_eq!(group_order(&s, "C").as_deref(), Some("0"));
+    assert_eq!(group_order(&s, "B").as_deref(), Some("2"));
+    // among its siblings only; a position past the end is the last
+    run(
+        &mut s,
+        "query_group.order",
+        json!({"folder": r"b\x", "position": 9}),
+    );
+    let v = run(&mut s, "query.list", json!({}));
+    assert_eq!(folders(&v), ["C", "A", "B", r"B\Y", r"B\X"]);
+    // one undo step
+    run(&mut s, "edit.undo", json!({}));
+    let v = run(&mut s, "query.list", json!({}));
+    assert_eq!(folders(&v), ["C", "A", "B", r"B\X", r"B\Y"]);
+    // kept through a PBIP
+    let dir = crate::tempdir::TempDir::new("engine-query-group-order");
+    let path = dir.join("Shop.pbip");
+    run(&mut s, "file.save_as", json!({"path": path}));
+    let mut back = Session::new();
+    run(&mut back, "file.open", json!({"path": path}));
+    let v = run(&mut back, "query.list", json!({}));
+    assert_eq!(folders(&v), ["C", "A", "B", r"B\X", r"B\Y"]);
+    // Close & Apply writes an order the editor held
+    let out = run(
+        &mut back,
+        "query.apply",
+        json!({"groups": [{"op": "order", "folder": "A", "position": 0}]}),
+    );
+    assert_eq!(out["groups"], 1);
+    let v = run(&mut back, "query.list", json!({}));
+    assert_eq!(folders(&v), ["A", "C", "B", r"B\X", r"B\Y"]);
+    for bad in [
+        json!({"folder": "Nope", "position": 0}),
+        json!({"folder": "A"}),
+        json!({"folder": "A", "position": -1}),
+        json!({"folder": "A", "position": "first"}),
+    ] {
+        assert!(s.execute("query_group.order", &bad).is_err(), "{bad}");
+    }
+    assert!(
+        s.execute(
+            "query.apply",
+            &json!({"groups": [{"op": "order", "folder": "A"}]})
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn close_and_apply_recalculates_the_calculated_tables_that_read_a_reloaded_table() {
+    let mut s = session();
+    run(
+        &mut s,
+        "table.import",
+        json!({"name": "Big", "dax": "FILTER(Sales, Sales[Qty] > 1)"}),
+    );
+    run(
+        &mut s,
+        "table.import",
+        json!({"name": "Other", "dax": "ROW(\"N\", 1)"}),
+    );
+    // a PBIX keeps the calculated tables' rows
+    let dir = crate::tempdir::TempDir::new("engine-query-apply-calculated");
+    let path = dir.join("Shop.pbix");
+    run(&mut s, "file.save_as", json!({"path": path}));
+    let mut s = Session::new();
+    run(&mut s, "file.open", json!({"path": path}));
+    let rows = |s: &mut Session, t: &str| {
+        run(s, "table.rows", json!({"table": t}))["rows"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    assert_eq!(rows(&mut s, "Big"), 2);
+    let m = SALES.replace("each [Qty] > 0)", "each [Qty] > 5)");
+    let before = s.model.clone();
+    let out = run(
+        &mut s,
+        "query.apply",
+        json!({"queries": [{"name": "Sales", "expression": m}]}),
+    );
+    // one undo step
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.model, before);
+    run(&mut s, "edit.redo", json!({}));
+    // the rows are written with the file
+    let saved = dir.join("Shop2.pbix");
+    run(&mut s, "file.save_as", json!({"path": saved}));
+    let mut back = Session::new();
+    run(&mut back, "file.open", json!({"path": saved}));
+    assert_eq!(rows(&mut back, "Sales"), 1);
+    assert_eq!(rows(&mut back, "Big"), 1, "{out}");
+    let big = out["queries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|q| q["name"] == "Big")
+        .unwrap_or_else(|| panic!("{out}"));
+    assert_eq!(big["source"], "calculated");
+    assert_eq!(big["recalculated"], true);
+    // a calculated table that reads no reloaded table is left as it is
+    assert!(
+        !out["queries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|q| q["name"] == "Other"),
+        "{out}"
+    );
+}

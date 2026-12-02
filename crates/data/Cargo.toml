@@ -16,6 +16,8 @@ bicraft-locale.workspace = true
 bicraft-mem.workspace = true
 bicraft-model.workspace = true
 bicraft-opc.workspace = true
+# `Parquet.Document` (`m::lib::parquet`)
+bicraft-parquet.workspace = true
 bicraft-vertipaq.workspace = true
 # Raw DEFLATE for Desktop's "Enter data" tables (`Binary.Decompress`); already in the
 # dependency tree through `zip`/`flate2`.
@@ -29,6 +31,10 @@ thiserror.workspace = true
 # `Xml.Tables` and `Xml.Document` (`m::lib::xmldoc`): no DTD, a node cap; already in the
 # dependency tree through `bicraft-engine` and `bicraft-webdata`
 roxmltree = "0.21"
+
+[dev-dependencies]
+# the fuzz smoke test reads BICRAFT_FUZZ_* (tests/fuzz_smoke.rs)
+bicraft-env.workspace = true
 
 [lints]
 workspace = true

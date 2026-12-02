@@ -35,7 +35,7 @@ pub fn run(t: Target, archive: &Path, out: &Path, top: &str, version: &str) -> R
 
 fn checks(t: Target, archive: &Path, scratch: &Path, top: &str, version: &str) -> Result<(), String> {
     let mut tar = Command::new(tar_program());
-    tar.arg(if t == Target::Linux { "-xzf" } else { "-xf" })
+    tar.arg(if t == Target::Windows { "-xf" } else { "-xzf" })
         .arg(archive)
         .arg("-C")
         .arg(scratch);
@@ -93,7 +93,7 @@ fn checks(t: Target, archive: &Path, scratch: &Path, top: &str, version: &str) -
     // 4. MCP handshake over stdio.
     mcp(&cli, version)?;
 
-    // 5. The install script, into a scratch folder (a prefix on Linux).
+    // 5. The install script, into a scratch folder (a prefix on Linux and macOS).
     let dest = scratch.join("installed");
     let mut c = match t {
         Target::Windows => {
@@ -110,7 +110,7 @@ fn checks(t: Target, archive: &Path, scratch: &Path, top: &str, version: &str) -
             .arg(&dest);
             c
         }
-        Target::Linux => {
+        Target::Linux | Target::MacArm64 | Target::MacX64 => {
             let mut c = Command::new("sh");
             c.arg(dir.join("install.sh")).arg(&dest);
             c
@@ -145,6 +145,13 @@ fn checks(t: Target, archive: &Path, scratch: &Path, top: &str, version: &str) -
             "share/bicraft/visuals/README.md".to_owned(),
         ] {
             if !dest.join(&f).is_file() {
+                return Err(format!("smoke: the install script did not install {f}"));
+            }
+        }
+    }
+    if matches!(t, Target::MacArm64 | Target::MacX64) {
+        for f in ["share/doc/bicraft/README.md", "share/bicraft/visuals/README.md"] {
+            if !dest.join(f).is_file() {
                 return Err(format!("smoke: the install script did not install {f}"));
             }
         }

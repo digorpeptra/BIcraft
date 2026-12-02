@@ -292,13 +292,30 @@ pub(crate) fn visual_fields(
     page: &Page,
     v: &Visual,
     images: Option<&ReportImages>,
+    theme: Option<&Theme>,
 ) {
+    // BIcraft's visuals read colours as literals: a colour Desktop saved from the theme's
+    // swatches (`ThemeDataColor`) is read as the theme's colour, as Desktop draws it
+    let own_visual = v
+        .visual_type
+        .as_deref()
+        .is_some_and(|t| t.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("bicraft")));
+    let themed = own_visual
+        .then(|| v.visual_extra.get("objects"))
+        .flatten()
+        .and_then(|objects| theme::literal_theme_colors(objects, theme))
+        .map(|objects| {
+            let mut c = v.clone();
+            c.visual_extra.insert("objects".into(), objects);
+            c
+        });
+    let own = themed.as_ref().unwrap_or(v);
     // the BIcraft Spec visual: its spec, drawn by the renderer (docs/formats/spec-visual.md)
-    crate::spec_visual::snapshot_fields(o, v);
+    crate::spec_visual::snapshot_fields(o, own);
     // BIcraft's chart pack: its layout's kind and options (docs/formats/chart-pack.md)
-    crate::chart_pack::snapshot_fields(o, v);
+    crate::chart_pack::snapshot_fields(o, own);
     // BIcraft's own chart visuals: their kind and options (docs/formats/bicraft-visuals.md)
-    crate::bvis::snapshot_fields(o, v);
+    crate::bvis::snapshot_fields(o, own);
     // a custom visual: drawn as a labelled placeholder with its own icon and name
     if let (Some(ty), Some(i)) = (v.visual_type.as_deref(), images)
         && let Some(c) = i.custom.iter().find(|c| c.name.eq_ignore_ascii_case(ty))

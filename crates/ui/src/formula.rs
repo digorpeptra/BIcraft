@@ -1029,6 +1029,19 @@ pub(crate) fn job_marked(
     wrap: f32,
     marks: &[Mark],
 ) -> LayoutJob {
+    job_pieces(text, dax_text::pieces(text), t, underline, wrap, marks)
+}
+
+/// [`job_marked`] for a text already cut into coloured pieces (`pieces` cover the text in
+/// order; the TMDL view's colours).
+pub(crate) fn job_pieces(
+    text: &str,
+    pieces: Vec<(Range<usize>, Class)>,
+    t: &Tokens,
+    underline: Option<Range<usize>>,
+    wrap: f32,
+    marks: &[Mark],
+) -> LayoutJob {
     let mut job = LayoutJob::default();
     job.wrap.max_width = wrap;
     let font = mono();
@@ -1063,7 +1076,7 @@ pub(crate) fn job_marked(
         .chain(marks.iter().map(|m| &m.range))
         .flat_map(|r| [r.start, r.end])
         .collect();
-    for (r, c) in dax_text::pieces(text) {
+    for (r, c) in pieces {
         // operators, names and white space share the text colour
         let c = if c == Class::Operator { Class::Plain } else { c };
         let mut cuts = vec![r.start, r.end];

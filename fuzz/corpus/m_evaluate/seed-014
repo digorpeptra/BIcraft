@@ -1,0 +1,1 @@
+try error [Reason = "Custom.Error", Message = "boom"] otherwise 0

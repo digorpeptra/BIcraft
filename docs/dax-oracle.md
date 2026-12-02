@@ -21,6 +21,8 @@ the public tests need neither Windows nor the engine.
 | `crates/engine/tests/calc_tables/expected.json` | The columns and rows the engine stores for the calculated tables of `probes.json` (G21) |
 | `crates/engine/tests/dax_queries/expected.json`, `crates/engine/tests/dax_coverage/expected.json` | The engine's results for the `dax.evaluate` query corpora (M9.4; see *Query results* below) |
 | `crates/engine/tests/dax_leftovers/` | The engine's results for the 2026-11-25 evaluator cases: calendars, `ADDMISSINGITEMS` subtotals, `TOPNSKIP`, `FORMAT` letters (G30; see *Leftovers and calendars* below) |
+| `crates/engine/tests/dax_rls/` | The engine's results under row-level security roles (G65; see *Row-level security* below) |
+| `crates/engine/tests/visual_calculations/` | The engine's results for visual calculations (G71; see *Visual calculations* below) |
 
 `cargo test -p bicraft-dax --test oracle -- --nocapture` prints the figures and the
 disagreements. With `BICRAFT_ORACLE_REPORT=<file>` it also writes them as a Markdown table (the one
@@ -556,7 +558,8 @@ balances and unquoted letters in `FORMAT` number formats.
 |---|---|
 | `crates/engine/tests/dax_leftovers/calendar.bim` | Synthetic model, ours: the calendars model of `dax_calendar_tests.rs` (a `Cal` table with Gregorian calendars with and without time-related columns, a fiscal one and a Year–Month–Quarter one without a Date category; a `Biz` table with its own calendar; a `Stock` fact) |
 | `crates/engine/tests/dax_leftovers/weekly.bim` | Synthetic model, ours: the week-balance model of `dax_leftovers_tests.rs` |
-| `crates/engine/tests/dax_leftovers/queries.json` | 510 queries, ours: every query of `dax_calendar_tests.rs` and `dax_leftovers_tests.rs` (`cal-`, `week-`, `win-`; `win` runs on `tests/window_functions/model.bim`) and probes of the rules left open (`cpx-`, `dip-`, `ymq-`, `greg-`, `ami-`, `rus-`, `tns-`, `sc-`, `fmt-`; and on 2026-12-01 `sc-own-`, `rus-sc-`, `fmt-lead-`) |
+| `crates/engine/tests/dax_leftovers/bidi.bim` | Synthetic model, ours: `tests/window_functions/model.bim` with its `Sales`–`Region` relationship filtering both ways |
+| `crates/engine/tests/dax_leftovers/queries.json` | 957 queries, ours: every query of `dax_calendar_tests.rs` and `dax_leftovers_tests.rs` (`cal-`, `week-`, `win-`; `win` runs on `tests/window_functions/model.bim`) and probes of the rules left open (`cpx-`, `dip-`, `ymq-`, `greg-`, `ami-`, `rus-`, `tns-`, `sc-`, `fmt-`; on 2026-12-01 `sc-own-`, `rus-sc-`, `fmt-lead-`; on 2026-12-02 `iss-`, `iss2-`, `cnt-`, `fmd-`, `rusf-`, `bidi-`, `uni-`; later on 2026-12-02 `rlc-`, `smp-`, `scr-`, `nv-`) |
 | `crates/engine/tests/dax_leftovers/expected.json` | The engine's columns and rows per query, or `error` (Power BI Desktop 2.160.1151.0, locale 1033) |
 | `leftovers_oracle_matches_the_engine` in `crates/engine/tests/model/dax_query_tests.rs` | Opens each model with `file.open`, runs each query with `dax.evaluate` and compares as above (runs on Linux) |
 
@@ -570,6 +573,55 @@ known differences (`rus-sc-r10`: `ISSUBTOTAL` in `SUMMARIZECOLUMNS` is an engine
 refusal or different value. The recording changed BIcraft where it disagreed; the
 rules are in [formats/dax-functions.md](formats/dax-functions.md) ("Checked against the engine
 on 2026-12-01"). Engine messages are never committed.
+
+On 2026-12-02 248 more queries were recorded on the same engine: where `ISSUBTOTAL` is valid
+(`iss-`, `iss2-`), `FORMAT` literals among the fraction digits (`fmd-`), `ROLLUPADDISSUBTOTAL`
+with filter tables and `ROLLUPGROUP` in `SUMMARIZECOLUMNS` (`rusf-`), row counts over
+`SUMMARIZE` (`cnt-`) and `SUMMARIZECOLUMNS` over a both-direction relationship and the
+one-direction controls (`bidi-`, `uni-`). BIcraft was changed to follow them (both earlier known
+differences are fixed): **748 / 758 agree**, none refused, 10 known differences, all one engine
+behaviour not understood (counting the rows of a `SUMMARIZE` with `ROLLUP` inside an expression,
+`ROLLUP_COUNT` in the test).
+
+On 2026-12-02 199 more queries were recorded (`rlc-`: counting and iterating `SUMMARIZE` with
+`ROLLUP` and `ROLLUPGROUP` under every reader; `smp-`: `SAMPLE` without an order key; `scr-`:
+`ROLLUP` in `SUMMARIZECOLUMNS`; `nv-`: `NONVISUAL`). BIcraft was changed to follow them:
+**957 / 957 agree**, none refused, no known difference.
+
+## Row-level security: `tests/dax_rls` (G65, 2026-12-02)
+
+The engine's results under View as roles: each query runs on a connection with the roles named
+in the entry (`roles`), so the role filters, their spread through relationships, one-to-one
+relationships and the blank row are compared.
+
+| File | What it is |
+|---|---|
+| `crates/engine/tests/dax_rls/rls.bim`, `rls_i2.bim`, `rls_sr.bim` | Synthetic models, ours: `Region`, `Product`, `Sales` (with a region and a product that match no row), `Info` and `Info2` one-to-one with `Region`, and about twenty roles (filters on a dimension, on the facts, keeping or dropping blanks, reading another table, `none` permission); three variants because the engine refuses some combinations in one model |
+| `crates/engine/tests/dax_rls/expected.json` | 510 queries, ours, each with its model, roles and the engine's columns and rows, or `error` (Power BI Desktop 2.160.1151.0, locale 1033) |
+| `rls_oracle_matches_the_engine` in `crates/engine/tests/model/dax_query_tests.rs` | Opens each model, applies the roles with `view.interact` `view_as` and runs each query with `dax.evaluate` (runs on Linux) |
+
+Result on 2026-12-02: **443 / 510 agree** at first; after the one-to-one blank row was fixed
+(branch `fix/g65-g30-rest`), **501 / 510 agree**, 9 known differences (two roles narrowing a
+dimension from their facts both ways, `rlssr-SalesBig+CatX`); after the several-roles blank row
+was followed (branch `fix/g65-two-roles`), **510 / 510 agree**, no known difference. Further
+probes of role combinations on `rls_sr.bim` with three roles of ours added (the same filter
+twice, a `none` role) are checked by `rls_several_roles_keep_a_blank_row_only_for_a_blank_key`
+with the engine's values. What the recording changed is in
+[view-snapshot.md](view-snapshot.md) ("View as").
+
+## Visual calculations: `tests/visual_calculations` (G71, 2026-12-02)
+
+| File | What it is |
+|---|---|
+| `crates/engine/tests/visual_calculations/shop.bim` | Synthetic model, ours: `Sales` (product, region, amount) and `Product` (category) |
+| `crates/engine/tests/visual_calculations/expected.json` | A table (18 calculations) and a matrix (14 calculations), each as the engine's visual-calculation query (`TABLE … WITH VISUAL SHAPE`, its axes, totals and densified cells) and the rows it returned (Power BI Desktop 2.160.1151.0) |
+| `calculations_match_the_engine` in `crates/engine/src/preview_viscalc_tests.rs` | Builds the same visuals with `visual.calculation.add`, evaluates them and compares every data, subtotal and total cell with the engine's row of the same keys; engine rows the visual does not show (densified cells, collapsed levels) are counted, not compared |
+
+The query form follows SQLBI's public description of the queries Desktop sends for visual
+calculations. Result on 2026-12-02: **240 cells agree**, none differ; 6 engine cells are not
+shown by the visuals (densified or collapsed-level cells). Before the recording changed BIcraft,
+232 agreed and 11 differed (`RANK` and `ROWNUMBER` on totals, densified cells in a walk, cells of
+collapsed levels).
 
 ## Signature corpus (M11.40, 2026-11-23)
 
@@ -742,6 +794,32 @@ Measured on the recording:
   `Value.Firewall`, `Value.NativeQuery`, `Diagnostics.*`, `Table.FilterWithDataTable`,
   `Table.WithErrorContext`, and file readers (`Html.Table`, `Pdf.Tables`, `Parquet.*`,
   `Access.Database`, `Excel.CurrentWorkbook`, `RData.FromBinary`).
+
+- 2026-12-02 (G108, fifth lot): 24 more functions from `library_only`
+  ([formats/data-sources.md](formats/data-sources.md) "Added in G108"): `RowExpression.From`,
+  `RowExpression.Column`, `ItemExpression.From`, `Value.Expression` (with the constants
+  `RowExpression.Row` and `ItemExpression.Item`), `Geography.FromWellKnownText`,
+  `Geography.ToWellKnownText`, `GeographyPoint.From`, the three `Geometry` twins,
+  `Text.InferNumberType`, `Binary.InferContentType`, `Function.ScalarVector`,
+  `Function.IsDataSource`, `Function.InvokeWithErrorContext`, `Action.WithErrorContext`,
+  `Table.WithErrorContext`, `Table.ReplaceRelationshipIdentity`, `Value.Versions`,
+  `Module.Versions`, `Diagnostics.ActivityId`, `Diagnostics.CorrelationId`, and
+  `Comparer.Ordinal` and `Comparer.OrdinalIgnoreCase`, which move from the catalogue's constants
+  to its functions with the counts `#shared` gave. The test now finds 174 later functions with
+  those counts (150 on `main` before this lot; the fourth lot reported 148) and still 416 of 416 recorded functions in agreement. Measured on the
+  corpus by name (the `library_only` names without a catalogue function): 358 still missing,
+  382 before by the same count (the fourth lot reported 384). Outside the connectors, a script
+  of ours that keeps the missing names whose namespace `bicraft-data`'s catalogue documents and
+  that `files::external` does not treat as connectors finds 22 (38 on `main` before this lot by
+  the same script; the fourth lot's script found 39): `Access.Database`, `AdobeAnalytics.Cubes`,
+  `Embedded.Value`, `Excel.CurrentWorkbook`, `Excel.ShapeTable`, `Identity.From`,
+  `Identity.IsMemberOf`, `IdentityProvider.Default`, `List.ConformToPageReader`,
+  `Parquet.Document`, `Parquet.Metadata`, `Pdf.Tables`, `Progress.DataSourceProgress`,
+  `RData.FromBinary`, `Table.ClearDown`, `Table.ConformToPageReader`,
+  `Table.FilterWithDataTable`, `Tables.GetRelationships`, `Value.Alternates`, `Value.Firewall`,
+  `Value.NativeQuery`, `Value.ResourceExpression`. Outside that rule and the connectors are
+  also left `Arrow.*`, `SqlExpression.*`, `AccessControlEntry.ConditionToIdentities`,
+  `DirectQueryCapabilities.From`, `Python.Execute` and `R.Execute`.
 
 The probe query also showed that BIcraft's M parser refused `type type` (the primitive type of
 types); fixed, with the regression test `type_type_is_the_primitive_type_of_types`.

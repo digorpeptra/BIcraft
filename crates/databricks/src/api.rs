@@ -18,7 +18,7 @@ use std::io::Read as _;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use bicraft_data::connect::{ConnectError, ConnectErrorKind, RemoteColumn};
+use bicraft_data::connect::{ConnectError, ConnectErrorKind, RemoteColumn, RemoteRows};
 use serde_json::{Value, json};
 
 use crate::sql::Statement;
@@ -326,45 +326,21 @@ impl Client {
                 }
             }
         }
-        let manifest = resp.get("manifest").cloned().unwrap_or(Value::Null);
-        if manifest.get("truncated").and_then(Value::as_bool) == Some(true) {
-            return Err(ConnectError::new(
-                ConnectErrorKind::Limit,
-                format!(
-                    "Databricks {}: the result was truncated (the inline result limit); allow external \
-                     links for large tables",
-                    self.host
-                ),
-            ));
-        }
-        let columns = manifest_columns(&manifest)?;
-        let mut rows: Vec<Vec<Value>> = Vec::new();
-        let mut chunk = resp.get("result").cloned().unwrap_or(Value::Null);
-        let mut chunks = 0usize;
-        loop {
-            chunks = chunks.saturating_add(1);
-            if chunks > MAX_CHUNKS {
-                return Err(net(format!("Databricks {}: too many result chunks", self.host)));
-            }
-            self.collect(&chunk, &mut rows, max_rows)?;
-            // Inline results name the next chunk on the result; external links on each link.
-            let next = chunk.get("next_chunk_index").and_then(Value::as_u64).or_else(|| {
-                chunk
-                    .get("external_links")
-                    .and_then(Value::as_array)
-                    .and_then(|l| l.last())
-                    .and_then(|l| l.get("next_chunk_index"))
-                    .and_then(Value::as_u64)
-            });
-            let Some(next) = next else {
-                break;
-            };
-            chunk = self.call(
-                Method::Get,
-                &format!("/api/2.0/sql/statements/{id}/result/chunks/{next}"),
-                None,
-            )?;
-        }
+        let columns = result_columns(&self.host, &resp)?;
+        let first = resp.get("result").cloned().unwrap_or(Value::Null);
+        let rows = collect_chunks(
+            &self.host,
+            first,
+            max_rows,
+            |next| {
+                self.call(
+                    Method::Get,
+                    &format!("/api/2.0/sql/statements/{id}/result/chunks/{next}"),
+                    None,
+                )
+            },
+            |link| self.external(link),
+        )?;
         if let Ok(mut log) = self.log.lock() {
             let params: Vec<String> = st
                 .parameters
@@ -390,43 +366,6 @@ impl Client {
             });
         }
         Ok(Answer { columns, rows })
-    }
-
-    /// The rows of one result chunk: inline `data_array`, or the files of `external_links`.
-    fn collect(
-        &self,
-        chunk: &Value,
-        rows: &mut Vec<Vec<Value>>,
-        max_rows: usize,
-    ) -> Result<(), ConnectError> {
-        let push = |arr: &[Value], rows: &mut Vec<Vec<Value>>| -> Result<(), ConnectError> {
-            for r in arr {
-                let Value::Array(cells) = r else {
-                    return Err(net(format!(
-                        "Databricks {}: a result row is not an array",
-                        self.host
-                    )));
-                };
-                if rows.len() >= max_rows {
-                    return Err(ConnectError::new(
-                        ConnectErrorKind::Limit,
-                        format!("Databricks {}: more than {max_rows} rows", self.host),
-                    ));
-                }
-                rows.push(cells.clone());
-            }
-            Ok(())
-        };
-        if let Some(Value::Array(data)) = chunk.get("data_array") {
-            push(data, rows)?;
-        }
-        if let Some(Value::Array(links)) = chunk.get("external_links") {
-            for l in links {
-                let data = self.external(l)?;
-                push(&data, rows)?;
-            }
-        }
-        Ok(())
     }
 
     /// A presigned result file: HTTPS only, never with the token.
@@ -475,13 +414,166 @@ impl Client {
         if !(200..300).contains(&status) {
             return Err(net(format!("Databricks external link {shown}: HTTP {status}")));
         }
-        match serde_json::from_slice(&bytes) {
-            Ok(Value::Array(rows)) => Ok(rows),
-            _ => Err(net(format!(
-                "Databricks external link {shown}: not a JSON array of rows"
-            ))),
-        }
+        link_rows(shown, &bytes)
     }
+}
+
+/// The rows of a presigned result file (a JSON array of rows); `shown` names it in errors.
+fn link_rows(shown: &str, bytes: &[u8]) -> Result<Vec<Value>, ConnectError> {
+    match serde_json::from_slice(bytes) {
+        Ok(Value::Array(rows)) => Ok(rows),
+        _ => Err(net(format!(
+            "Databricks external link {shown}: not a JSON array of rows"
+        ))),
+    }
+}
+
+/// The columns of a `SUCCEEDED` statement answer; a truncated result is an error.
+fn result_columns(host: &str, resp: &Value) -> Result<Vec<RemoteColumn>, ConnectError> {
+    let manifest = resp.get("manifest").cloned().unwrap_or(Value::Null);
+    if manifest.get("truncated").and_then(Value::as_bool) == Some(true) {
+        return Err(ConnectError::new(
+            ConnectErrorKind::Limit,
+            format!(
+                "Databricks {host}: the result was truncated (the inline result limit); allow external \
+                 links for large tables"
+            ),
+        ));
+    }
+    manifest_columns(&manifest)
+}
+
+/// The rows of a result from its first chunk on: each chunk's inline `data_array` and the rows of
+/// its `external_links` (each read by `external`), then the chunk `next_chunk(n)` returns while
+/// one is named; at most `max_rows` rows.
+fn collect_chunks(
+    host: &str,
+    first: Value,
+    max_rows: usize,
+    mut next_chunk: impl FnMut(u64) -> Result<Value, ConnectError>,
+    mut external: impl FnMut(&Value) -> Result<Vec<Value>, ConnectError>,
+) -> Result<Vec<Vec<Value>>, ConnectError> {
+    let push = |arr: &[Value], rows: &mut Vec<Vec<Value>>| -> Result<(), ConnectError> {
+        for r in arr {
+            let Value::Array(cells) = r else {
+                return Err(net(format!("Databricks {host}: a result row is not an array")));
+            };
+            if rows.len() >= max_rows {
+                return Err(ConnectError::new(
+                    ConnectErrorKind::Limit,
+                    format!("Databricks {host}: more than {max_rows} rows"),
+                ));
+            }
+            rows.push(cells.clone());
+        }
+        Ok(())
+    };
+    let mut rows: Vec<Vec<Value>> = Vec::new();
+    let mut chunk = first;
+    let mut chunks = 0usize;
+    loop {
+        chunks = chunks.saturating_add(1);
+        if chunks > MAX_CHUNKS {
+            return Err(net(format!("Databricks {host}: too many result chunks")));
+        }
+        if let Some(Value::Array(data)) = chunk.get("data_array") {
+            push(data, &mut rows)?;
+        }
+        if let Some(Value::Array(links)) = chunk.get("external_links") {
+            for l in links {
+                let data = external(l)?;
+                push(&data, &mut rows)?;
+            }
+        }
+        // Inline results name the next chunk on the result; external links on each link.
+        let next = chunk.get("next_chunk_index").and_then(Value::as_u64).or_else(|| {
+            chunk
+                .get("external_links")
+                .and_then(Value::as_array)
+                .and_then(|l| l.last())
+                .and_then(|l| l.get("next_chunk_index"))
+                .and_then(Value::as_u64)
+        });
+        let Some(next) = next else {
+            break;
+        };
+        chunk = next_chunk(next)?;
+    }
+    Ok(rows)
+}
+
+/// The rows of `a` as M values, one per column.
+pub(crate) fn typed_rows(a: Answer) -> Result<RemoteRows, ConnectError> {
+    let width = a.columns.len();
+    let mut rows = Vec::with_capacity(a.rows.len());
+    for (ri, r) in a.rows.into_iter().enumerate() {
+        if r.len() != width {
+            return Err(ConnectError::new(
+                ConnectErrorKind::Network,
+                format!(
+                    "Databricks: row {} has {} values for {width} columns",
+                    ri + 1,
+                    r.len()
+                ),
+            ));
+        }
+        let mut out = Vec::with_capacity(width);
+        for (v, c) in r.iter().zip(&a.columns) {
+            out.push(types::value(v, c.ty).map_err(|e| {
+                ConnectError::new(
+                    ConnectErrorKind::DataSource,
+                    format!("Databricks: column `{}`, row {}: {e}", c.name, ri + 1),
+                )
+            })?);
+        }
+        rows.push(out);
+    }
+    Ok(RemoteRows {
+        columns: a.columns,
+        rows,
+    })
+}
+
+/// Reads a statement's answer from response bodies, as a query reads it but with no network:
+/// `bodies[0]` is the `SUCCEEDED` statement answer; each further chunk and each external link's
+/// file takes the next body, in the order the query asks for them; at most `max_rows` rows,
+/// typed. For hostile-input tests (the `databricks_answers` fuzz target and the crate's smoke
+/// test).
+#[doc(hidden)]
+pub fn read_answer(bodies: &[&[u8]], max_rows: usize) -> Result<RemoteRows, ConnectError> {
+    let next = std::cell::Cell::new(0usize);
+    let body = || -> Result<&[u8], ConnectError> {
+        let n = next.get();
+        next.set(n.saturating_add(1));
+        bodies
+            .get(n)
+            .copied()
+            .ok_or_else(|| net(format!("Databricks: no response {n}")))
+    };
+    let json = |bytes: &[u8]| -> Result<Value, ConnectError> {
+        serde_json::from_slice(bytes).map_err(|_| net("Databricks: a response is not JSON"))
+    };
+    let resp = json(body()?)?;
+    let state = resp
+        .pointer("/status/state")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if state != "SUCCEEDED" {
+        return Err(net(format!(
+            "Databricks: the statement is in state `{}`",
+            state.chars().take(20).collect::<String>()
+        )));
+    }
+    let columns = result_columns("test", &resp)?;
+    let first = resp.get("result").cloned().unwrap_or(Value::Null);
+    let rows = collect_chunks(
+        "test",
+        first,
+        max_rows,
+        |_| json(body()?),
+        |_| link_rows("test", body()?),
+    )?;
+    typed_rows(Answer { columns, rows })
 }
 
 /// The columns of a result manifest, in position order.

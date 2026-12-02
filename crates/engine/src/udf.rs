@@ -266,6 +266,69 @@ pub(crate) fn function_add(s: &mut Session, p: &Value) -> Result<Value, String> 
     })
 }
 
+/// What [`put_function`] would do to `m`: `added`, `updated` or `unchanged`.
+pub(crate) fn put_action(m: &bicraft_model::SemanticModel, name: &str, expression: &str) -> &'static str {
+    match functions(m)
+        .iter()
+        .find(|f| name_of(f).eq_ignore_ascii_case(name))
+    {
+        None => "added",
+        Some(f) => {
+            let same = f
+                .get("expression")
+                .and_then(udf::expression_text)
+                .is_some_and(|x| x.trim() == expression.trim());
+            if same { "unchanged" } else { "updated" }
+        }
+    }
+}
+
+/// Adds the function `name` with `expression`, or replaces the expression of the model's
+/// function of that name (its other properties kept), for `dax.apply_define`'s `DEFINE
+/// FUNCTION`; the definition is checked by `e`. Recursion is refused; a new function raises the
+/// compatibility level like `function.add`.
+pub(crate) fn put_function(
+    m: &mut bicraft_model::SemanticModel,
+    e: &mut Edit,
+    name: &str,
+    expression: &str,
+) -> Result<(), String> {
+    check_function_name(name)?;
+    if m.tables.is_empty() {
+        return Err("user-defined functions need a model with at least one table".into());
+    }
+    no_cycle(m, name, expression)?;
+    let stored = match position(m, name) {
+        Ok(i) => {
+            let f = m
+                .extra
+                .get_mut("functions")
+                .and_then(|f| f.get_mut(i))
+                .and_then(Value::as_object_mut)
+                .ok_or("internal: function index out of range")?;
+            f.insert("expression".into(), json!(expression));
+            f.get("name").and_then(Value::as_str).unwrap_or(name).to_string()
+        }
+        Err(_) => {
+            raise_level(m, &mut e.notes);
+            let mut f = Map::new();
+            f.insert("name".into(), json!(name));
+            f.insert("expression".into(), json!(expression));
+            f.insert("lineageTag".into(), json!(edit::new_guid()));
+            match m.extra.get_mut("functions") {
+                Some(Value::Array(a)) => a.push(Value::Object(f)),
+                _ => {
+                    m.extra
+                        .insert("functions".into(), Value::Array(vec![Value::Object(f)]));
+                }
+            }
+            name.to_string()
+        }
+    };
+    e.check_function(&stored, expression);
+    Ok(())
+}
+
 /// `function.set {name, expression? | parameters? / body?, description?, hidden?, force?}`.
 pub(crate) fn function_set(s: &mut Session, p: &Value) -> Result<Value, String> {
     allow(
@@ -346,9 +409,13 @@ pub(crate) fn function_rename(s: &mut Session, p: &Value) -> Result<Value, Strin
     let name = str_param(p, "name")?;
     let new_name = str_param(p, "new_name")?;
     check_function_name(new_name)?;
-    apply(s, p, |m| {
+    let old = {
+        let m = model(s)?;
         let i = position(m, name)?;
-        let old = functions(m).get(i).map(name_of).unwrap_or(name).to_string();
+        functions(m).get(i).map(name_of).unwrap_or(name).to_string()
+    };
+    let mut out = apply(s, p, |m| {
+        let i = position(m, name)?;
         if let Some(j) = functions(m)
             .iter()
             .position(|f| name_of(f).eq_ignore_ascii_case(new_name))
@@ -367,7 +434,28 @@ pub(crate) fn function_rename(s: &mut Session, p: &Value) -> Result<Value, Strin
             .ok_or("internal: function index out of range")?;
         f.insert("name".into(), json!(new_name));
         Ok(Edit::new(json!({"function": new_name, "renamed": old, "calls_rewritten": rewritten})).breaking())
-    })
+    })?;
+    // the report-level measures' calls follow, in the same undo step (the session's history
+    // keeps the report with the model)
+    let (pending, mut listed) = match s.report.as_ref() {
+        Some(r) => crate::report_measures::rename_function_calls(r, &old, new_name),
+        None => (None, Vec::new()),
+    };
+    if let (Some(pending), Some(r)) = (pending, s.report.as_mut()) {
+        match crate::report_measures::commit_doc(r, pending) {
+            Ok(()) => s.report_dirty = true,
+            Err(e) => {
+                listed.clear();
+                if let Some(Value::Array(w)) = out.get_mut("warnings") {
+                    w.push(json!(format!("the report-level measures were not updated: {e}")));
+                }
+            }
+        }
+    }
+    if let Some(o) = out.as_object_mut() {
+        o.insert("report_calls_rewritten".into(), Value::Array(listed));
+    }
+    Ok(out)
 }
 
 /// `text` with the model's user-defined function calls expanded, for the evaluator

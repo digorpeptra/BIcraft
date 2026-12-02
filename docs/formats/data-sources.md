@@ -138,7 +138,7 @@ the ones Desktop generates for local data.
 | `clock_utc_ms` | `None` | What `DateTimeZone.UtcNow()` / `FixedUtcNow()` return (ms since 1899-12-30 UTC); `None`: unsupported. |
 | `clock_local_offset_minutes` | `None` | Local time minus UTC (minutes) for `DateTime.LocalNow()`, `DateTimeZone.LocalNow()` and their `Fixed` forms, with `clock_utc_ms`; `None`: unsupported. The engine passes the process's local clock at the evaluation's instant (below, "Clock"). |
 | `strict_errors` | `false` | When set, a cell holding an M error is `Error::Value { row, column }`. By default it loads as a blank, as Desktop does whether or not the model sets `returnErrorValuesAsNull`. |
-| `privacy` | off | The data privacy firewall: `enforce`, the levels set (`SourceLevel {kind, source, level}`) and the query name its errors show (*Privacy levels and the firewall*). |
+| `privacy` | off | The data privacy firewall (the engine always turns it on unless the user confirmed a file's option to ignore the levels): `enforce`, the levels set (`SourceLevel {kind, source, level}`) and the query name its errors show (*Privacy levels and the firewall*). |
 
 `load_partition_opts(&Partition, &[Column], &SourceOptions)` is `load_partition` with options.
 `load_partition` and `load_partition_with` keep their signatures and allow no file access.
@@ -178,7 +178,8 @@ Not supported, each an `UnsupportedSource`:
 - conversions to `datetimezone` that need the machine's time zone
 - every connector (`Sql.Database`, `Web.Contents`, `SharePoint.*`, …), except
   `DatabricksMultiCloud.Catalogs` / `Databricks.Catalogs` when the Databricks connector is allowed
-  and `Sql.Database` / `Sql.Databases` when the SQL Server one is ([tds.md](tds.md)), `Web.Contents`
+  and `Sql.Database` / `Sql.Databases` when the SQL Server one is ([tds.md](tds.md)), `PostgreSQL.Database`
+  when the PostgreSQL one is, `MySQL.Database` when the MySQL one is ([mysql.md](mysql.md)), `Web.Contents`
   when the Web one is and `OData.Feed` when the OData one is ([odata.md](odata.md)), and
   `SharePoint.Files` / `SharePoint.Contents` / `SharePoint.Tables` when the SharePoint one is
   ([sharepoint.md](sharepoint.md))
@@ -388,8 +389,8 @@ addressable range clamp.
 
 Each function follows its Microsoft Learn reference page (same URL scheme as above); the tests
 (`crates/data/src/m/tests_library_more.rs`, `tests_library_types.rs` for the 2026-11-30 lot,
-`tests_library_lot3.rs` for the third lot, also of 2026-11-30, and `tests_library_lot4.rs` for the
-fourth lot, of 2026-12-01) evaluate
+`tests_library_lot3.rs` for the third lot, also of 2026-11-30, `tests_library_lot4.rs` for the
+fourth lot, of 2026-12-01, and `tests_library_lot5.rs` for the fifth lot, of 2026-12-02) evaluate
 the pages' examples and the edge cases below.
 Their parameter counts are those Desktop 2.159.1231.0 listed for them in `#shared` (the
 `library_only` list of `crates/mlang/tests/oracle/m_signatures.json`); their parameter names and
@@ -425,6 +426,10 @@ compared with Desktop.
 | Views (fourth lot) | `Table.ViewError(record)`, `Value.ViewError` and `Binary.ViewError` give the record marked so that an error raised from it in a view's handler is raised instead of making the view fall back to its table (a record changed afterwards loses the mark). `Binary.View(binary, handlers)` is evaluated at once like `Table.View`: the bytes `GetStream` gives (a binary), else the binary's; without a binary `GetStream` is required; a failing handler falls back to the binary; the other handlers (`GetLength`, …) are never called (the reference's example is a test). `Value.ViewFunction` and `Binary.ViewFunction` are the function itself, as `Table.ViewFunction` is. Desktop's `#shared` has no `Value.View` |
 | Fuzzy clusters (fourth lot) | `Table.AddFuzzyClusterColumn(table, column, newColumn, options)`: a last column holding each row's representative value: the column's values are grouped as `Table.FuzzyGroup` groups keys (the same options and similarity, with `Threshold`, `IgnoreCase`, `IgnoreSpace`, `TransformationTable`), and a group's representative is its most frequent value as written (the first on a tie); null stays null; a value that is not a text is an error. `SimilarityColumnName` adds each value's similarity to its representative (null for null). The reference's example is a test |
 | Traits, environment (fourth lot) | The reference marks `Value.Lineage` and `Value.Traits` for internal use and describes no result: BIcraft keeps no lineage or traits, so `Value.Lineage` gives null and `Value.Traits` an empty table (no column, no row). `Value.VersionIdentity` gives null (no value has versions). BIcraft's evaluation environment defines no variables: `Variable.Value(name)` is an error naming it, `Variable.ValueOrDefault(name, default)` the default (null when omitted). `Function.InvokeAfter(function, delay)` calls the function at once: an evaluation never waits on a query's timers (a negative delay is an error) |
+| Expression trees (fifth lot, 2026-12-02) | `RowExpression.From(function)` and `ItemExpression.From(function)` give the tree of a one-parameter function's body as records with a `Kind` field: the parameter is `RowExpression.Row` / `ItemExpression.Item` (both `[Kind = "Identifier", Name = "_"]`, our reading), `x[c]` is `FieldAccess` (`Expression`, `MemberName`; `RowExpression.Column(c)` builds it), `x{k}` `ElementAccess` (`Collection`, `Key`), a call `Invocation` (`Function`, `Arguments`), `not`, `-`, `+` `Unary` (`Operator` `Not`, `Negative`, `Positive`; `Expression`), the binary operators `Binary` (`Operator` `Equals`, `NotEquals`, `LessThan`, `LessThanOrEquals`, `GreaterThan`, `GreaterThanOrEquals`, `And`, `Or`, `Add`, `Subtract`, `Multiply`, `Divide`, `Concatenate`, `Coalesce`; `Left`, `Right`), `if` `If` (`Condition`, `TrueCase`, `FalseCase`). A part that does not use the parameter is evaluated in the function's environment and becomes `[Kind = "Constant", Value = …]` (a library function or another step is a constant). A part that uses the parameter in anything else (`let`, a list or record, `try`, an optional access `[c]?`), a library function, or a function of another arity is an error; trees deeper than 256 levels too. `Value.Expression(value)`: BIcraft keeps no expression behind a value, so a `Constant` node holding it. Operator names and the parameter node are our reading |
+| Well-Known Text (fifth lot) | `Geography.FromWellKnownText`, `Geometry.FromWellKnownText` read OGC Well-Known Text (shape names and `EMPTY` in any case, an optional `Z`, `M` or `ZM` tag, without a tag a third number is `Z` and a fourth `M`; an optional `SRID=n;` prefix becomes a last `SRID` field) into records: `Kind` (`POINT`, `LINESTRING`, `POLYGON`, `MULTIPOINT`, `MULTILINESTRING`, `MULTIPOLYGON`, `GEOMETRYCOLLECTION`), a point's `Longitude`/`Latitude` (geography) or `X`/`Y` (geometry) then `Z`, `M`; `Points` (a line string), `Rings` (a polygon, each ring a line string), `Components` (the others; a multipoint's points written with or without parentheses). `ToWellKnownText(record, omitSRID)` writes them back (`POINT (1 2)`, `POLYGON ((…), (…))`, `MULTIPOINT ((1 2), (3 4))`, an `M` tag when the first point has `M` but no `Z`, `SRID=n;` first when the record has `SRID` and `omitSRID` is not true; coordinates in their shortest form). `GeographyPoint.From(longitude, latitude, z, m, srid)` and `GeometryPoint.From(x, y, z, m, srid)` build a point (`Z`, `M`, `SRID` only when given). Null gives null; a malformed text is a `DataFormat.Error`; non-finite coordinates, an `SRID` that is not a whole number, a record without its fields and collections nested over 64 levels are errors. Spacing, the `SRID` prefix and the fields' order are our reading |
+| Inference (fifth lot) | `Text.InferNumberType(text, culture)`: `Percentage.Type` for a trailing `%`, `Int64.Type` for a whole number written without the culture's decimal separator or an exponent that fits 64 bits, else `Double.Type`; text that is not a number in the culture is a `DataFormat.Error`. `Binary.InferContentType(binary)`: `[Content.Type]` from the first 64 KB: the leading bytes of PDF, the Open Packaging packages (spreadsheet, document, presentation, else `application/zip`), compound files (`application/x-ole-storage`), PNG, JPEG, GIF, gzip, Parquet and SQLite; else text (a UTF-8 or UTF-16 byte order mark, or valid UTF-8 without NUL) with `Content.Encoding` (65001, 1200, 1201): `text/html` (a doctype or `<html` first), `text/xml` (another `<` first), `application/json` (an object or list that parses), `text/csv` when the first 50 non-empty lines all split into the same number of fields (at least two) at a comma, semicolon, tab or vertical bar (double quotes enclose fields), with `Csv.PotentialDelimiter` (a table of `PotentialDelimiter` and `ColumnCount`, most columns first), else `text/plain`; other bytes are `application/octet-stream`. The rules, the table's columns and the MIME names are BIcraft's own; fixed-width text (`Csv.PotentialPositionalDelimiter`) is not detected |
+| Functions, host (fifth lot) | `Function.ScalarVector(scalarFunctionType, vectorFunction)`: a function of the scalar type (`Value.Type` gives it, its argument count is checked) that passes the vector function a one-row table of its arguments (a column per parameter, named and typed as the type says) and gives the one item of the list it returns (another count or a non-list is an error). BIcraft never batches the calls of a column, which gives the same results when the vector function gives each row its own result, as the reference requires. `Function.IsDataSource(function)`: true for `File.Contents`, `Folder.Contents`, `Folder.Files`, an allowed connector's function and the connector namespaces BIcraft never opens, false otherwise. The reference marks the next ones for internal use and describes no result: `Function.InvokeWithErrorContext(function, context)` calls the function without arguments, `Action.WithErrorContext(action, context)` gives the action, `Table.WithErrorContext(table, context)` and `Table.ReplaceRelationshipIdentity(table, identity)` give the table (BIcraft keeps no error context or relationship identity), `Value.Versions(value)` an empty table and `Module.Versions()` an empty record (no versions, no extension module). `Diagnostics.ActivityId()` and `Diagnostics.CorrelationId()`: two different GUID-shaped texts of BIcraft's own, the same for every call of an evaluation, drawn from the caller's clock; null without it. `Comparer.Ordinal` and `Comparer.OrdinalIgnoreCase` are catalogue functions now (two parameters, a number back), as `#shared` lists them, and behave as before. The context and identity parameters are typed `any`, our reading |
 | Web pages (G69, 2026-12-01) | `Web.Page(html)` and `Html.Table(html, columnNameSelectorPairs, options)` read a text or a binary value (UTF-8 unless a byte order mark says otherwise) with BIcraft's own tolerant HTML reader (`crates/data/src/html.rs`, written from the public HTML and CSS Selectors standards: not a conforming HTML5 parser). It closes what pages leave open (paragraphs, list items, table sections, rows and cells; a row straight in a table goes into an implied `tbody`, as browsers do), skips comments, `script` and `style` content, and decodes numeric character references and the common named ones (markup, spaces and punctuation, Latin-1; an unknown name stays as written). `Web.Page` gives one row per `table` element in page order (nested tables too), columns `Caption` (the `caption` text, null when none), `Source` (`Table`), `ClassName` and `Id` (the attributes, null when absent), `Data` (the table), then one row `Document` (`Caption` and `Source` both `Document`) whose `Data` is the page as a tree: rows `Kind`, `Name`, `Children`, `Text`, an element's attributes first (`Attribute`, its name, its value in `Text`), then its child elements (`Element`, the upper-case tag name, their own rows in `Children`) and texts (`Text`; text that is only white space left out). A table's rows are its header section, its bodies and loose rows, then its footer, as a page shows them; `rowspan` and `colspan` repeat the cell's text in every place it covers (a `rowspan` stops at the end of its section, `0` reaches it; `colspan` at most 1000); the header rows are the `thead`'s, else the leading rows made only of `th` cells; a column is named by its header texts joined with a space (repeats from spans once), `Column<n>` when none, `_1`, `_2`… added to a repeated name; a cell's text has its white space runs made one space and a `br` a line break; a row shorter than the table ends with nulls. `Html.Table`: a column per `{name, selector}` or `{name, selector, transform}`; a column's value is the matched element's text, or what `transform` gives for the record `[TextContent, Attributes]` (`Attributes` a record of the element's attributes). With the option `RowSelector`, a row per element it matches, each column taking its first match from that element up to the next row's start (so the public reference's example, a name in the row element and a title just after it, reads as the reference shows); without it, each column lists its matches in page order and shorter columns end with nulls. Selectors: type (case-insensitive), `*`, `#id`, `.class`, `[attr]`, `[attr=v]`, `~=`, `^=`, `$=`, `*=`, `|=`, `:nth-child()`, `:nth-last-child()`, `:nth-of-type()`, `:nth-last-of-type()` (`an+b`, `odd`, `even`), `:first-child`, `:last-child`, `:only-child`, `:first-of-type`, `:last-of-type`, comma lists, and the descendant, `>`, `+`, `~` combinators; anything else is an `Expression.Error`. The reference's two examples are tests. Bounds of ours: 16 nodes per allowed row (at most 4 million), elements nested at most 256 deep (deeper ones kept flat), a table's grid at most 16 million cells and the evaluation's column cap, a cell's text cut at the cell size cap, and the work of texts, tables and selector matching counted against the evaluation's steps (a cap error beyond). `Web.BrowserContents` (a page run as a browser would, scripts included) is not provided |
 
 ### Desktop's "Enter data"
@@ -475,6 +480,8 @@ follow Power Query's usual English names, not checked against a Desktop capture)
 | JSON | a list: the file; a record: the record and each list or record field | `Json.Document(File.Contents(p))`, then `Table.FromRecords` (records) or `Table.FromList` (other values), `Record.ToTable` |
 | Folder | the file list, and `<folder> (combined)` when it holds CSV files | `Folder.Files(p)` then `Table.SelectColumns` (without `Content`); the combined item `Table.Combine` of the `.csv` files read as the first one |
 | SQL Server database (`server`, `database`, `query?`) | each user table and view, or the SQL statement's result | `Sql.Database(server, database)`, `Source{[Schema=…,Item=…]}[Data]`; with a statement `Sql.Database(server, database, [Query=…])` ([tds.md](tds.md)) |
+| PostgreSQL database (`server`, `database`, `query?`) | each table, view, materialized view and foreign table the user may read, or the SQL statement's result | `PostgreSQL.Database(server, database)`, `Source{[Schema=…,Item=…]}[Data]`; with a statement `PostgreSQL.Database(server, database, [Query=…])` (*PostgreSQL* below) |
+| MySQL database (`server`, `database`, `query?`) | each table and view the user may read in every database but the system ones, or the SQL statement's result | `MySQL.Database(server, database)`, `Source{[Schema=…,Item=…]}[Data]`; with a statement `MySQL.Database(server, database, [Query=…])` ([mysql.md](mysql.md)) |
 | Web (`url`, Desktop's *From Web*, Basic) | as a JSON file (the content starts with `{` or `[`), as an HTML page (it starts with `<` and has an `html`, `head`, `body`, `table`, `meta` or `title` tag or an HTML doctype near its start: each table that has rows, named by its caption, else `Table <n>`, its position in `Web.Page`'s result; a page with none is refused), or as a text file (anything else); an XML document is refused | `Json.Document(Web.Contents(url))`, `Web.Page(Web.Contents(url))` then `Data<n> = Source{n}[Data]`, or `Csv.Document(Web.Contents(url),[…])`, the rest as for files; a JSON or text item is named after the URL's last path segment ([odata.md](odata.md), *Web.Contents*). Desktop's own web Navigator may write another shape (it has also used `Web.BrowserContents` and `Html.Table`); not compared |
 | OData feed (`url`) | each entity set of the service document (`Kind` `Table`); a feed URL that is an entity set: that table | `OData.Feed(url, null, [Implementation="2.0"])`, `Source{[Name=…,Signature="table"]}[Data]` in a step `<Name>_table` ([odata.md](odata.md)) |
 | SharePoint folder (`url`, a site) | the site's files as a folder: `Combine` and `Load` items, as for a local folder | `SharePoint.Files(url, [ApiVersion = 15])`, the rest as for a folder ([sharepoint.md](sharepoint.md)) |
@@ -648,7 +655,8 @@ numbers. Nesting and the number of values are capped.
 
 ### Privacy levels and the firewall
 
-Status: implemented 2026-12-01 (G46). `bicraft_data::privacy` (the levels and the options,
+Status: implemented 2026-12-01 (G46); levels kept per user and sources without a level refused
+2026-12-02. `bicraft_data::privacy` (the levels and the options,
 `SourceOptions::privacy`), `crates/data/src/m/firewall.rs` (the evaluator's side),
 `crates/engine/src/source_settings.rs` (`source.privacy`, `source.firewall`, `source.settings`).
 
@@ -659,7 +667,8 @@ query and the step). Everything else below is BIcraft's own reading; nothing was
 Desktop.
 
 **Levels.** A data source is a web URL (`Web.Contents`, `OData.Feed`, `SharePoint.*`: kind
-`web`), a SQL Server server (`Sql.Database`, `Sql.Databases`: `sqlserver`) or a file or folder
+`web`), a SQL Server server (`Sql.Database`, `Sql.Databases`: `sqlserver`), a PostgreSQL server
+(`PostgreSQL.Database`: `postgresql`), a MySQL server (`MySQL.Database`: `mysql`) or a file or folder
 path (`File.Contents`, `Folder.Files`, `Folder.Contents`: `file`); other connectors are sources
 of their own kind named by their first text argument, which no command sets a level for yet. A
 level set for a URL or a folder covers what is below it (whole path segments; the longest set
@@ -667,30 +676,37 @@ prefix wins); servers match by name, case-insensitively.
 
 | Data of a source at… | may be sent to another source at… |
 |---|---|
-| no level, or None | any level |
+| no level | none, until the user sets one |
+| None | any level |
 | Public | any level |
 | Organizational | Organizational or Private |
 | Private | none |
 
 Learn gives the last three rows. It does not say what None means for a source that receives
-data, nor what Desktop does with a source that has no level (it asks for one): BIcraft lets the
-data of such a source go anywhere and treats it as public when it receives data, so a file
-nobody set levels for evaluates as before, and an organizational or private value never reaches
-it. The same source (the same key) always may.
+data: BIcraft treats it as public. Desktop asks for the level of a source that has none before
+combining it; BIcraft stops instead, with a `Formula.Firewall` error that names the sources
+without a level and says to set them (`source.privacy`, Home › Data source settings). A source
+without a level is keyed by its place: a URL's scheme and host, a path's drive, share
+(`//server/share`) or root, a server's name; requests to one place count as one source, and a
+level set for that key covers them all. The same source (the same key) always may.
 
-**Where they are kept.** Learn does not say where Desktop keeps the levels (it shows them in
-*Data source settings*, per user), so BIcraft saves them with the model, in its own model
-annotation `BIcraft_PrivacyLevels` (a JSON array of `{kind, source, level}`, sources
-normalized); every save format keeps model annotations, and Desktop ignores this one. The
-per-file option *ignore the privacy levels* is the model's `dataAccessOptions.fastCombine`
-(TMSL/TMDL `dataAccessOptions`), true when ignored. Both are model edits, undone with
-`edit.undo` and journaled. The firewall runs for every M evaluation of the model (`table.import`,
-`source.load`, `query.preview`, `model.refresh`, the PBIX save that materializes data, DirectQuery
-reads) when at least one level is set and the file does not ignore them; otherwise nothing
-changes. The Navigator's own listing of one source runs without it.
+**Where they are kept.** Desktop shows the levels in *Data source settings*, per user. In BIcraft
+they are the user's too: the session keeps them in memory (`source.privacy`, not journaled), never
+in the file, and the desktop app keeps them in its settings file in the user's settings folder
+(`desktop.json`, `privacy`) and sets them again in each local session. A level written in a file
+is never read. The per-file option *ignore the privacy levels* is the model's
+`dataAccessOptions.fastCombine` (TMSL/TMDL `dataAccessOptions`), true when ignored, written by
+`source.firewall` (a model edit, undone with `edit.undo` and journaled). Found in an opened file,
+it applies only once the user confirms it in the session (`source.firewall
+{ignore_privacy_levels: true}`, File › Options and settings › Privacy); until then
+`source.settings` reports `file_ignores_privacy_levels` with a note and the levels are enforced.
+Opening a file or starting a new model forgets the confirmation. The firewall runs for every M
+evaluation of the model (`table.import`, `source.load`, `query.preview`, `model.refresh`, the PBIX
+save that materializes data, DirectQuery reads) unless the levels are ignored. The Navigator's
+own listing of one source runs without it.
 
 **Partitions.** Each step the evaluator evaluates (a `let` binding, a record field, a shared
-query) is a partition. It records the organizational and private sources it read itself and
+query) is a partition. It records the organizational, private and unset sources it read itself and
 those whose data reached it from the steps and queries it referenced (also when their values are
 reused from the cache), and hands both on to its referrer. A connector value (a navigation table,
 a remote table still to fetch) remembers what its requests may carry: what the step that called
@@ -700,10 +716,15 @@ source) carries what both tables' own queries would; a nested join left unexpand
 tables' queries as the row path does, each checked with what it carries itself.
 
 **Requests.** Before a request is sent (`File.Contents`, a folder listing, `Web.Contents`, a
-navigation listing or key lookup, a remote table's query), every protected source whose data it
-may carry must be allowed to send to the request's source; otherwise nothing is sent and the
-evaluation stops (`try` cannot catch it) with `Error::Evaluation { reason: "Formula.Firewall" }`
-and one of the two messages Learn shows, with the query and the step:
+navigation listing or key lookup, a remote table's query), every followed source (protected, or
+without a level) whose data it may carry must be allowed to send to the request's source;
+otherwise nothing is sent and the evaluation stops (`try` cannot catch it) with
+`Error::Evaluation { reason: "Formula.Firewall" }`. When the source has no level, the message is
+BIcraft's own: *Query 'Q' (step 'S') combines data sources, and information about data privacy is
+required: web https://host has no privacy level. Set the privacy level of each source
+(source.privacy, or Home › Data source settings), then try again.* (both sources named when
+neither has a level). Otherwise it is one of the two messages Learn shows, with the query and the
+step:
 
 - *Query 'Q' (step 'S') is accessing data sources that have privacy levels which cannot be used
   together. Please rebuild this data combination.* when the step read the other source itself;
@@ -724,8 +745,8 @@ remote table read at the end of a query is named after the last of its own steps
 
 Metadata reads of a table already named (its columns) are not checked again: they carry nothing
 new. Lazy contents a source listed (a folder's files, a SharePoint file) are read without a
-check, as part of the listing. One evaluation follows at most 64 protected sources (more is a
-limit error).
+check, as part of the listing. One evaluation follows at most 64 protected or unset sources
+(more is a limit error).
 
 ### Static checks without evaluation (`m::analyze`, M9.7)
 
@@ -864,7 +885,9 @@ Status: implemented 2026-10-23 (G21). Six families: **Databricks**, **SQL Server
 [odata.md](odata.md)), and **SharePoint** (`SharePoint.Files`, `SharePoint.Contents`,
 `SharePoint.Tables`, 2026-11-20: `crates/webdata`, described in [sharepoint.md](sharepoint.md),
 with the web credentials and privacy levels), and **Snowflake** (`Snowflake.Databases`,
-2026-11-30: `crates/snowflake`, *Snowflake* below). A connector function may return a binary value instead of a navigation
+2026-11-30: `crates/snowflake`, *Snowflake* below), and **PostgreSQL** (`PostgreSQL.Database`,
+2026-12-02: `crates/postgres`, *PostgreSQL* below), and **MySQL** (`MySQL.Database`, 2026-12-02:
+`crates/mysql`, [mysql.md](mysql.md)). A connector function may return a binary value instead of a navigation
 root (`Connector::returns_binary` and `contents`: `Web.Contents`), which the evaluator's own
 readers then read.
 
@@ -892,9 +915,9 @@ so only for `model.refresh {allow_connectors: ["databricks"]}` (CLI `bicraft-cli
   for the session ([model-objects.md](model-objects.md) "DirectQuery evaluation");
 - without registration a connector function is `Error::ExternalSource`;
 - registering one family does not enable another (`Sql.Database` needs `"sqlserver"`,
-  `Snowflake.Databases` needs `"snowflake"`).
+  `Snowflake.Databases` needs `"snowflake"`, `PostgreSQL.Database` needs `"postgresql"`, `MySQL.Database` needs `"mysql"`).
 
-`query.preview`, `source.navigate` (SQL Server, Web, OData), `source.load` and `table.import` take the same
+`query.preview`, `source.navigate` (SQL Server, PostgreSQL, MySQL, Web, OData), `source.load` and `table.import` take the same
 `allow_connectors` list since lot 11; `table.import` and `source.load` then read only the
 columns (`Table.FirstN(query, 0)`), the rows come with `model.refresh`.
 
@@ -942,9 +965,9 @@ are compared). While a remote table has not been fetched:
 | `Table.RemoveColumns(t, names)` | the column list | same; the names exist (from `columns`) |
 | `Table.FirstN(t, n)` | `LIMIT n` | `n` a whole number (not a condition) |
 | `Table.SelectRows(t, each …)` | the filter | no limit before it; the function has one parameter and its body is a conjunction (`and`) of comparisons and lists below |
-| `Table.Sort(t, keys)` | the sort (`RemoteQuery::sort`; a later sort's keys first) | only for a source whose `folds_sort` is true (SQL Server, OData), no limit before it, every key a visible column the source compares as M does, and not text |
-| `Table.Group(t, keys, {{name, each F}, …})` | the grouping (`RemoteQuery::group`: `SELECT keys, aggregates … GROUP BY keys`; without keys `HAVING COUNT(*) > 0`, so no row for no rows, as M) | only for a source whose `folds_group` is true (Snowflake, Databricks, SQL Server; added 2026-12-01), no sort or limit before it, `GroupKind.Global` and no comparer; every key a visible column the source compares as M does (text of a binary collation, logical, numbers, date); each aggregate a two-item `{name, each F}` (no type) where `F` is the library's `List.Sum([c])` (numbers), `List.Min([c])` / `List.Max([c])` (numbers, dates; comparable), `List.NonNullCount([c])` or `Table.RowCount(_)`. Nothing folds after it. The aggregates take the source's types (M gives them none) and a sum of fractions the source's order of additions; the groups come in the source's order. SQL Server sums `tinyint`/`smallint`/`int` as `bigint` and counts with `COUNT_BIG` |
-| `Table.NestedJoin(l, lkeys, r, rkeys, name, JoinKind.LeftOuter)` then `Table.ExpandTableColumn(…, name, columns, newNames)` | a left join (`RemoteQuery::joins`: `LEFT JOIN (SELECT rkey AS alias, column AS newName … FROM r WHERE …) AS bicraft_joinN ON lkey = alias`) | only for a source whose `folds_join` is true (Snowflake, Databricks, SQL Server; added 2026-12-01); `r` a remote table of the same connection (the same connector function with the same arguments) only selected and filtered, its filter holding `[key] <> null` for each right key (M's join matches two nulls, SQL's does not); no sort or limit on either side; each key pair a group key (above) of the same type or both numbers. After the join only filters and a grouping fold. A nested join that is not expanded, or any other kind, runs locally (the right table fetched on its own) |
+| `Table.Sort(t, keys)` | the sort (`RemoteQuery::sort`; a later sort's keys first) | only for a source whose `folds_sort` is true (SQL Server, PostgreSQL, MySQL, OData), no limit before it, every key a visible column the source compares as M does, and not text |
+| `Table.Group(t, keys, {{name, each F}, …})` | the grouping (`RemoteQuery::group`: `SELECT keys, aggregates … GROUP BY keys`; without keys `HAVING COUNT(*) > 0`, so no row for no rows, as M) | only for a source whose `folds_group` is true (Snowflake, Databricks, SQL Server, PostgreSQL, MySQL; added 2026-12-01), no sort or limit before it, `GroupKind.Global` and no comparer; every key a visible column the source compares as M does (text of a binary collation, logical, numbers, date); each aggregate a two-item `{name, each F}` (no type) where `F` is the library's `List.Sum([c])` (numbers), `List.Min([c])` / `List.Max([c])` (numbers, dates; comparable), `List.NonNullCount([c])` or `Table.RowCount(_)`. Nothing folds after it. The aggregates take the source's types (M gives them none) and a sum of fractions the source's order of additions; the groups come in the source's order. SQL Server sums `tinyint`/`smallint`/`int` as `bigint` and counts with `COUNT_BIG` |
+| `Table.NestedJoin(l, lkeys, r, rkeys, name, JoinKind.LeftOuter)` then `Table.ExpandTableColumn(…, name, columns, newNames)` | a left join (`RemoteQuery::joins`: `LEFT JOIN (SELECT rkey AS alias, column AS newName … FROM r WHERE …) AS bicraft_joinN ON lkey = alias`) | only for a source whose `folds_join` is true (Snowflake, Databricks, SQL Server, PostgreSQL, MySQL; added 2026-12-01); `r` a remote table of the same connection (the same connector function with the same arguments) only selected and filtered, its filter holding `[key] <> null` for each right key (M's join matches two nulls, SQL's does not); no sort or limit on either side; each key pair a group key (above) of the same type or both numbers. After the join only filters and a grouping fold. A nested join that is not expanded, or any other kind, runs locally (the right table fetched on its own) |
 
 A comparison is `[column] op constant` or `constant op [column]`, `op` one of `=`, `<>`, `<`,
 `<=`, `>`, `>=`. The constant is evaluated once in the function's environment (literals,
@@ -962,7 +985,7 @@ the source must compare it as M does (`comparable`):
 A list is `List.Contains({c1, c2, …}, [column])` (the library function itself; 1 to 1 000
 constants, none `null`, each a valid `=` constant above): it folds into `column IN (…)` (OData:
 `(column eq c1 or column eq c2 …)`), every value a bound parameter (Snowflake, Databricks) or an
-escaped `N'…'` literal (SQL Server).
+escaped `N'…'` literal (SQL Server) or `'…'` literal (PostgreSQL), or a `_utf8mb4 X'…'` literal (MySQL; text never folds there, [mysql.md](mysql.md)).
 
 **DirectQuery's stored texts** (`SourceOptions::stored_text`, set only by the DirectQuery
 evaluation, model-objects.md): a SQL Server text column of a `BIN` or `BIN2` collation (read from
@@ -1210,6 +1233,126 @@ column types above, a listing and two folded filters with bindings.
 the host check, never tried); multi-partition and gzip answers from a real account (only the
 fake); `timestamp_*`, `time`, `binary` and semi-structured values from a real account; the type
 mapping against Desktop's connector; `Value.NativeQuery`; sort folding.
+
+### PostgreSQL
+
+Status: implemented 2026-12-02 (G21), `crates/postgres` (layer L3, like `crates/sqlserver`),
+allowed by `allow_connectors: ["postgresql"]` (CLI `--allow-connector postgresql`). Sources: the
+PostgreSQL documentation, chapter *Frontend/Backend Protocol* (*Message Flow*, *Message Formats*,
+*SASL Authentication*, *SSL Session Encryption*), the data types chapter (the text and binary forms
+of each type), and the system catalogs `pg_class` and `pg_namespace`; RFC 5802 and RFC 7677
+(SCRAM-SHA-256); Microsoft Learn's Power Query *PostgreSQL database* connector page for the
+function, its options and what the Navigator shows; the Power Query M reference. Tested against
+an in-process fake server, and once against a real PostgreSQL server (below).
+
+`PostgreSQL.Database(server, database [, options])`, the function Desktop writes:
+
+- **Server**: `host`, `host:port`, `[v6]:port` or a bare IPv6 address; port 5432 by default.
+  The credential and privacy key is `host:port` in lower case.
+- **Options**: `Query` (a SQL statement whose result is the table), `CommandTimeout` (a
+  duration); `CreateNavigationProperties` and `NavigationPropertyNameGenerator` are accepted and
+  not used; any other option is an error.
+
+**Navigation.** One listing query over `pg_class` and `pg_namespace`: ordinary and partitioned
+tables, foreign tables (`Kind = "Table"`), views and materialized views (`"View"`), not
+partitions (`relispartition`, so PostgreSQL 10 or later), not in `information_schema` or a
+`pg_*` schema, only those the user may `SELECT` (`has_table_privilege`). Each row has `Name`
+(`schema.item`), `Schema` and `Item`, the fields Desktop's navigation step reads:
+`Source{[Schema="public",Item="orders"]}[Data]`. The Get data Navigator writes that shape
+(`source.navigate {kind: "postgresql", server, database, query?}`). A table's columns come from
+describing `SELECT * FROM "schema"."item" LIMIT 0` (no rows read).
+
+**Protocol.** Protocol 3.0 over TCP. TLS by default: an `SSLRequest`, then rustls (TLS 1.2 or
+1.3) checking the server's certificate against the Mozilla roots of `webpki-roots` plus
+`BICRAFT_POSTGRESQL_CA_FILE` (PEM); `BICRAFT_POSTGRESQL_TRUST_SERVER_CERTIFICATE=1` accepts any
+certificate (tests, self-signed servers), `BICRAFT_POSTGRESQL_ENCRYPT=0` connects without TLS. A
+server that refuses TLS is an error unless encryption is off. The startup sends `user`,
+`database`, `client_encoding=UTF8`, `DateStyle=ISO, MDY`, `bytea_output=hex`,
+`extra_float_digits=3` and `application_name=bicraft`; a server that does not report
+`client_encoding` UTF8 is refused. Sign-in: trust, SCRAM-SHA-256 (without channel binding; the
+server's signature is checked; at most 10 000 000 iterations), md5, and a cleartext password only
+over TLS. Kerberos, GSSAPI, SSPI and certificate sign-in are not supported. Navigation and
+`[Query=…]` statements run as simple queries (text values, the first result set); folded
+`SELECT`s as extended queries (`Parse`, `Describe`, then `Bind` asking for the binary form of
+every type below except `interval` and unknown types, `Execute` with a row cap). A server error
+is the M error `PostgreSQL: <SQLSTATE>: <message>` (a `DataSource.Error`; class `28` is a
+credentials error), catchable with `try`.
+
+**Hostile answers.** A message is at most 512 MiB and a value 256 MiB; every length is checked
+before it is used; a result over the evaluator's `max_rows` is an error (`Execute` asks for one
+row more and the suspended portal is closed); an answer out of order, a truncated message or an
+unknown message type ends the connection with an error; after anything but a server error the
+connection is dropped, never reused. The fuzz smoke test `pg_messages` ([fuzzing.md](../fuzzing.md))
+runs truncated, flipped and random messages through the parser and the decoders.
+
+**Types** (by type OID; text and binary forms decode to the same value):
+
+| PostgreSQL | M type | Folded comparisons |
+|---|---|---|
+| `boolean` | `logical` | `=`/`<>` |
+| `smallint`, `integer`, `bigint`, `oid` | `Int16.Type`, `Int32.Type`, `Int64.Type` | all |
+| `real` | `Single.Type` | none (single precision) |
+| `double precision` | `Double.Type` | all |
+| `numeric` | `Decimal.Type` (the exact text, `NaN` and infinities kept) | all |
+| `text`, `varchar` | `text` | `=`/`<>`, under `COLLATE "C"` (byte equality, as M) |
+| `character(n)` | `text` (padded) | none, except as a DirectQuery stored text |
+| `date` | `date` | all (`make_date(y, m, d)`) |
+| `time` | `time` | none |
+| `timestamp` | `datetime` | none |
+| `timestamptz` | `datetimezone`, in UTC | none |
+| `bytea` | `binary` | none |
+| `uuid`, `json`, `jsonb`, `name`, `interval`, arrays, enums, others | `text` (the server's text form; `uuid` and `jsonb` read from binary give the same text) | none |
+
+The mapping follows the values; it was **not compared with Desktop's own PostgreSQL connector**.
+
+**SQL and folding.** Selection, removal, filters, lists (`IN`), `Table.FirstN` (`LIMIT n`),
+sorts (`ASC NULLS FIRST`, `DESC NULLS LAST`, M's order of nulls), groups (integer sums as
+`CAST(SUM(x) AS bigint)`, `COUNT`) and left joins fold, with the rules of *Query folding*.
+DirectQuery tables read through the same folding (a visual's filters, and its `GROUP BY` for
+simple aggregates).
+Identifiers are in double quotes (doubled inside); constants are literals: text `'…'` (or
+`E'…'` when it holds a backslash, so the text is the same whatever
+`standard_conforming_strings` says; a NUL character is refused), `TRUE`/`FALSE`, whole numbers,
+`make_date`. View native query shows that `SELECT`, or the `[Query=…]` text as written.
+`Value.NativeQuery` is not supported. A text column with a non-deterministic collation would
+group and join by that collation (only filters force `COLLATE "C"`); such collations must be
+created on purpose and were not tried.
+
+**Credentials.** `source.credentials {kind: "postgresql", server, user, password}` (or `clear`)
+keeps a user name and password per server in the session's memory only; without one,
+`BICRAFT_POSTGRESQL_USER` and `BICRAFT_POSTGRESQL_PASSWORD`. The password is never written,
+logged, returned, shown in `Debug` or put in an error. `source.settings` lists the server with
+the credential kind `database`; `source.privacy {kind: "postgresql"}` sets its level, and the
+firewall treats it as a source of kind `postgresql` named by its server text as written.
+
+**Tested.** Unit tests (messages, SCRAM with RFC 7677's vector, md5, numerics, dates, SQL), 8
+tests against the fake server (Desktop's navigation shape loaded with binary values, one folded
+`SELECT` for the common steps, navigation and `[Query=…]`, every sign-in method, refused
+sign-ins and connections, server errors as M errors, row caps and hostile answers), the fuzz
+smoke test, 3 engine tests (credentials, Navigator, preview, load, refresh, folding
+indicators, native query, privacy, refusals), one DirectQuery test (grouped visuals give the
+values of the rows) and one Get data UI test. The opt-in live test `real_server_opt_in` in
+`crates/postgres/tests/fake_pg.rs` runs when `BICRAFT_POSTGRESQL_TEST_SERVER` is set (with
+`BICRAFT_POSTGRESQL_USER`, `BICRAFT_POSTGRESQL_PASSWORD`, optionally
+`BICRAFT_POSTGRESQL_TEST_DATABASE`, default `postgres`, and the TLS variables above): it creates
+and drops `public.bicraft_live_types`, compares the text and binary decoding of every type above,
+and runs folded M. Run once on 2026-12-02 against PostgreSQL 18.6 (Ubuntu's package, a local test cluster with
+its self-signed certificate, `BICRAFT_POSTGRESQL_TRUST_SERVER_CERTIFICATE=1`): TLS, SCRAM-SHA-256
+sign-in, 23 columns of the types above equal in text and binary form, a folded filter on an
+integer, a non-ASCII text and a date, passed.
+
+**Not tested or not done.** SASLprep of passwords (a non-ASCII password the server normalises
+may not match), channel binding (`SCRAM-SHA-256-PLUS`), Kerberos, GSSAPI, certificate sign-in,
+connection options beyond the variables above, `Value.NativeQuery`, `PostgreSQL.Database`
+without a database, error texts and the type mapping against Desktop's connector, navigation on
+servers older than PostgreSQL 10.
+
+### MySQL
+
+Status: implemented 2026-12-02 (G21), `crates/mysql` (layer L3), allowed by
+`allow_connectors: ["mysql"]` (CLI `--allow-connector mysql`). `MySQL.Database(server, database
+[, options])` over MySQL's client/server protocol with TLS: its options, navigation, sign-in
+methods, type mapping, folding, credentials and tests are in [mysql.md](mysql.md).
 
 ## Refresh by BIcraft (`model.refresh`, `crates/engine/src/refresh.rs`)
 

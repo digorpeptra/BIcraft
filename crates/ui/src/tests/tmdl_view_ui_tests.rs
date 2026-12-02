@@ -2,7 +2,8 @@
 //! (egui_kittest, no GPU): the status bar's way in, Script model in the view, the Model
 //! explorer and the Data pane (`tmdl.script`: the empty tab is filled, else a new tab opens),
 //! Apply (`tmdl.apply`) changing the model, an error with its line and column and Go to, the
-//! script tabs; the Functions node with its New, Edit, Rename and Delete items
+//! script tabs, the Problems and Preview panes (`tmdl.check`), the tabs handed to the session
+//! (`tmdl.set_scripts`); the Functions node with its New, Edit, Rename and Delete items
 //! (`function.*`); in English and French.
 
 use bicraft_engine::Session;
@@ -446,4 +447,118 @@ fn format_speaks_french() {
     settle(&mut h);
     assert!(texts(&h)[0].1.contains("\n\tref table Sales\n"));
     assert_eq!(h.state().status, "Script mis en forme.");
+}
+
+/// Steps until `cond` holds, at most `n` frames.
+fn wait_for(h: &mut Harness<'_, App>, n: usize, cond: impl Fn(&App) -> bool) -> bool {
+    for _ in 0..n {
+        if cond(h.state()) {
+            steps(h, 4);
+            return true;
+        }
+        h.step();
+    }
+    cond(h.state())
+}
+
+fn checked(app: &App) -> bool {
+    app.cmd
+        .tmdl
+        .active_tab()
+        .is_some_and(|t| t.current_check().is_some())
+}
+
+/// G98: a pause after typing checks the script (`tmdl.check`); the tool bar counts the problems,
+/// the Problems pane lists them and a click puts the cursor on the line.
+#[test]
+fn problems_pane_lists_the_scripts_problems_and_goes_to_the_line() {
+    let mut h = view("en-US", session);
+    let text = "createOrReplace\n\tref table Sales\n\t\tmeasure Bad = SUM(Nope[X])\n";
+    set_text(&mut h, text);
+    assert!(
+        wait_for(&mut h, 200, checked),
+        "the text is checked after a pause"
+    );
+    assert_eq!(last_sent(&h, "tmdl.check"), Some(json!({"script": text})));
+    click(&mut h, "Problems (1)");
+    steps(&mut h, 4);
+    let row = h.get_by_label_contains("Error: Line 3, column").rect();
+    h.hover_at(row.center());
+    h.step();
+    for pressed in [true, false] {
+        h.event(Event::PointerButton {
+            pos: row.center(),
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+        h.step();
+    }
+    steps(&mut h, 4);
+    let id = h.state().cmd.tmdl.active_tab().unwrap().id;
+    let state = egui::TextEdit::load_state(&h.ctx, crate::tmdl_view::editor_id(id)).unwrap();
+    let at = state.cursor.char_range().unwrap().primary.index.0;
+    let line_start = text.find("\t\tmeasure Bad").unwrap();
+    assert!(
+        at >= line_start && at < text.len(),
+        "the cursor is on line 3: {at}"
+    );
+    // a valid script: no problems
+    set_text(
+        &mut h,
+        "createOrReplace\n\tref table Sales\n\t\tmeasure Good = 1\n",
+    );
+    assert!(wait_for(&mut h, 200, checked));
+    assert!(h.query_all_by_label("Problems (0)").count() > 0);
+    h.get_by_label("No problems found.");
+}
+
+/// G98: Preview shows what Apply would change (a replaced measure's old and new lines) and
+/// changes nothing; in French too.
+#[test]
+fn preview_shows_the_changes_before_apply() {
+    for (lang, button, title) in [
+        ("en-US", "Preview", "Replaced measure Sales[Total]"),
+        ("fr-FR", "Aperçu", "Remplacé measure Sales[Total]"),
+    ] {
+        let mut h = view(lang, session);
+        set_text(
+            &mut h,
+            "createOrReplace\n\tref table Sales\n\t\tmeasure Total = SUM(Sales[Amount]) * 2\n",
+        );
+        click(&mut h, button);
+        assert!(wait_for(&mut h, 200, checked), "{lang}");
+        steps(&mut h, 4);
+        h.get_by_label(title);
+        assert!(
+            h.query_all_by_label_contains("+ ").count() > 0,
+            "{lang}: the new lines are listed"
+        );
+        assert!(
+            h.query_all_by_label_contains("- ").count() > 0,
+            "{lang}: the old lines are listed"
+        );
+        assert_eq!(
+            measure(&h, "Total").as_deref(),
+            Some("SUM(Sales[Amount])"),
+            "Preview applies nothing"
+        );
+    }
+}
+
+/// G98: the tabs reach the session (`tmdl.set_scripts`) a moment after they change.
+#[test]
+fn script_tabs_are_handed_to_the_session() {
+    let mut h = view("en-US", session);
+    // the Model ribbon's TMDL group shows while the view is
+    h.get_by_label("Preview TMDL script");
+    set_text(&mut h, "createOrReplace\n");
+    assert!(
+        wait_for(&mut h, 300, |a| a.loaded.as_ref().is_some_and(
+            |l| l.snap["tmdl_scripts"]["tabs"][0]["text"] == "createOrReplace\n"
+        )),
+        "the snapshot holds the tab"
+    );
+    let p = last_sent(&h, "tmdl.set_scripts").unwrap();
+    assert_eq!(p["tabs"][0]["name"], "Script 1");
 }

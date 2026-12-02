@@ -969,9 +969,25 @@ fn aggregations_are_kept_between_sessions() {
         rows: 3_000,
         ..big_spec()
     };
+    // with rows per code (a real-number column of few values, `MEDIAN`) and a distinct count
+    // over the rows where a summed column is not blank
     let session = |sp: &Spec| {
         let mut s = model(sp, 31);
+        super::super::inject_table(&s, "Ventes", sp.rows as usize, fact_rows_few_reals(sp, 31));
         add_report(&mut s);
+        add_spread_report(&mut s);
+        s.execute(
+            "measure.add",
+            &json!({"table": "Ventes", "name": "Clients payants",
+                "expression": "COUNTROWS(SUMMARIZECOLUMNS(Ventes[ClientKey], \"n\", [Poids total]))"}),
+        )
+        .unwrap();
+        s.execute(
+            "visual.add",
+            &json!({"page": "Spread", "visual_type": "tableEx", "x": 0, "y": 400, "width": 200, "height": 100,
+                "fields": [{"role": "Values", "field": "Magasin[Region]"}, {"role": "Values", "field": "[Clients payants]"}]}),
+        )
+        .unwrap();
         s
     };
     let report = |s: &mut Session| {
@@ -984,6 +1000,8 @@ fn aggregations_are_kept_between_sessions() {
     let qs = [
         Q,
         "EVALUATE SUMMARIZECOLUMNS(Magasin[Region], \"d\", [Nb clients]) ORDER BY Magasin[Region]",
+        "EVALUATE SUMMARIZECOLUMNS(Magasin[Region], \"m\", [Poids med], \"p\", [Poids total]) ORDER BY Magasin[Region]",
+        "EVALUATE SUMMARIZECOLUMNS(Magasin[Region], \"d\", [Clients payants]) ORDER BY Magasin[Region]",
     ];
     let answers = |s: &mut Session| -> Vec<Value> {
         qs.iter()
@@ -1010,6 +1028,11 @@ fn aggregations_are_kept_between_sessions() {
     let h = hits(&mut s2);
     assert_eq!(answers(&mut s2), want);
     assert!(hits(&mut s2) > h, "answered from the kept aggregations");
+    let kept = aggs(&mut s2).to_string();
+    assert!(
+        kept.contains("\"histograms\":[\"'Ventes'[Poids]") && kept.contains("where 'Ventes'[Poids]"),
+        "rows per code and conditioned bitmaps read back: {kept}"
+    );
     // a damaged byte: dropped, built again, written again
     let f = files.first().unwrap().clone();
     let mut bytes = std::fs::read(&f).unwrap();
@@ -1091,5 +1114,276 @@ fn aggregations_build_eagerly_after_a_refresh() {
         assert!(jobs_left > 0 || hits(&mut s) > 0, "{}", aggs(&mut s));
     }
     assert!(answered, "{}", aggs(&mut s));
+    set_test_aggregations(None, None, false);
+}
+
+/// Distinct counts reached through a measure: `COUNTROWS(SUMMARIZECOLUMNS(T[g], "n", [M]))` in a
+/// measure the query (or a visual) shows, grouped and filtered on other tables. When `[M]` sums a
+/// column with blank values, the groups whose sum is blank are not counted: the bitmaps kept over
+/// the rows where that column is not blank answer it. Identical to the fact, and answered by the
+/// aggregations.
+#[test]
+fn aggregations_count_distinct_values_through_a_measure() {
+    // (10,000 customers: both bitmaps of the grain fit the size rule, half a byte per fact row)
+    let sp = Spec {
+        rows: 150_000,
+        customers: 10_000,
+        ..big_spec()
+    };
+    let mut s = model(&sp, 43);
+    add_report(&mut s);
+    let run =
+        |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+    for (name, dax) in [
+        (
+            "Clients actifs",
+            "COUNTROWS(CALCULATETABLE(SUMMARIZECOLUMNS(Ventes[ClientKey], \"n\", [Lignes]), Calendrier[Annee] = 2022))",
+        ),
+        // `[CA]` sums `Montant`, which has blank values
+        (
+            "Clients payants",
+            "COUNTROWS(SUMMARIZECOLUMNS(Ventes[ClientKey], \"n\", [CA]))",
+        ),
+    ] {
+        run(
+            &mut s,
+            "measure.add",
+            json!({"table": "Ventes", "name": name, "expression": dax}),
+        );
+    }
+    run(&mut s, "page.add", json!({"display_name": "Clients"}));
+    run(
+        &mut s,
+        "visual.add",
+        json!({"page": "Clients", "visual_type": "tableEx", "x": 0, "y": 0, "width": 200, "height": 100,
+            "fields": [{"role": "Values", "field": "Magasin[Region]"},
+                {"role": "Values", "field": "[Clients actifs]"},
+                {"role": "Values", "field": "[Clients payants]"}]}),
+    );
+    for q in [
+        "EVALUATE ROW(\"d\", [Clients actifs])",
+        "EVALUATE ROW(\"d\", [Clients payants])",
+        "EVALUATE SUMMARIZECOLUMNS(Magasin[Region], \"d\", [Clients actifs]) ORDER BY Magasin[Region]",
+        "EVALUATE SUMMARIZECOLUMNS(Magasin[Region], \"d\", [Clients payants]) ORDER BY Magasin[Region]",
+        "DEFINE VAR f = TREATAS({\"R1\", \"R3\"}, Magasin[Region]) EVALUATE ROW(\"d\", CALCULATE([Clients payants], f))",
+    ] {
+        s.execute("dax.clear_cache", &json!({})).unwrap();
+        set_test_aggregations(Some(false), Some(0), false);
+        let off = evaluate(&mut s, q, true);
+        set_test_aggregations(Some(true), Some(0), false);
+        build_now(&mut s);
+        s.execute("dax.clear_cache", &json!({})).unwrap();
+        let before = hits(&mut s);
+        let on = evaluate(&mut s, q, true);
+        assert!(off.is_ok(), "{q}: {off:?}");
+        assert_eq!(on, off, "distinct count through a measure: {q}");
+        assert!(
+            hits(&mut s) > before,
+            "not answered by an aggregation: {q}
+{}",
+            aggs(&mut s)
+        );
+    }
+    let a = aggs(&mut s);
+    assert!(a.to_string().contains("where 'Ventes'[Montant]"), "{a}");
+    set_test_aggregations(None, None, false);
+}
+
+/// Fact rows whose `Poids` is a real number of few values (some negative, some blank): the
+/// storage engine sums it from a histogram per group, which the aggregations can rebuild.
+fn fact_rows_few_reals(sp: &Spec, seed: u64) -> Vec<(String, super::super::store::ColData)> {
+    let mut rows = fact_rows(sp, seed);
+    let mut r = Rng(seed ^ 0x5EED);
+    let poids: Vec<CellValue> = (0..sp.rows)
+        .map(|_| {
+            if r.below(8) == 0 {
+                CellValue::Null
+            } else {
+                CellValue::Real((r.below(37) as f64 - 11.0) / 7.0 + 1.0e-3)
+            }
+        })
+        .collect();
+    let quantite: Vec<CellValue> = (0..sp.rows)
+        .map(|_| {
+            if r.below(10) == 0 {
+                CellValue::Null
+            } else {
+                CellValue::Int(r.below(13) as i64 - 3)
+            }
+        })
+        .collect();
+    for (name, c) in rows.iter_mut() {
+        if name == "Poids" {
+            *c = packed(col(poids.clone()), 4096);
+        }
+        if name == "Quantite" {
+            *c = packed(col(quantite.clone()), 4096);
+        }
+    }
+    rows
+}
+
+/// Adds the spread measures and a visual that shows them.
+fn add_spread_report(s: &mut Session) {
+    let run =
+        |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+    for (name, dax) in [
+        ("Poids med", "MEDIAN(Ventes[Poids])"),
+        ("Poids sd", "STDEV.S(Ventes[Poids])"),
+        ("Poids var", "VAR.P(Ventes[Poids])"),
+        ("Qte med", "MEDIAN(Ventes[Quantite])"),
+        ("Qte sdp", "STDEV.P(Ventes[Quantite])"),
+        ("Qte var", "VAR.S(Ventes[Quantite])"),
+        ("Poids moyen", "AVERAGE(Ventes[Poids])"),
+    ] {
+        run(
+            s,
+            "measure.add",
+            json!({"table": "Ventes", "name": name, "expression": dax}),
+        );
+    }
+    run(s, "page.add", json!({"display_name": "Spread"}));
+    let fields: Vec<Value> = [
+        "Magasin[Region]",
+        "Produit[Categorie]",
+        "Calendrier[Annee]",
+        "[Poids total]",
+        "[Poids moyen]",
+        "[Poids med]",
+        "[Poids sd]",
+        "[Poids var]",
+        "[Qte med]",
+        "[Qte sdp]",
+        "[Qte var]",
+    ]
+    .iter()
+    .map(|f| json!({"role": "Values", "field": f}))
+    .collect();
+    run(
+        s,
+        "visual.add",
+        json!({"page": "Spread", "visual_type": "tableEx", "x": 0, "y": 0, "width": 400, "height": 300,
+            "fields": fields}),
+    );
+}
+
+/// Real-number sums and averages, `MEDIAN`, `STDEV.S/P` and `VAR.S/P` are answered from the rows
+/// per code an aggregation keeps per row, with exactly the scan's results (the same histogram
+/// per group, so the same bits): random groupings and filters over random data, cold and warm.
+#[test]
+fn aggregations_answer_real_sums_and_spread_as_the_fact() {
+    const GROUPS: &[&str] = &["Magasin[Region]", "Produit[Categorie]", "Calendrier[Annee]"];
+    const ITEMS: &[&str] = &[
+        "[Poids total]",
+        "[Poids moyen]",
+        "[Poids med]",
+        "[Poids sd]",
+        "[Poids var]",
+        "[Qte med]",
+        "[Qte sdp]",
+        "[Qte var]",
+        "SUM(Ventes[Poids])",
+        "STDEV.P(Ventes[Poids])",
+        "VAR.S(Ventes[Quantite])",
+    ];
+    let mut answered = 0u64;
+    let mut done = 0usize;
+    for seed in [101u64, 102, 103] {
+        let mut r = Rng(seed);
+        let sp = Spec {
+            rows: 20_000 + r.below(20_000),
+            ..spec(&mut r)
+        };
+        let mut s = model(&sp, seed);
+        super::super::inject_table(&s, "Ventes", sp.rows as usize, fact_rows_few_reals(&sp, seed));
+        add_report(&mut s);
+        add_spread_report(&mut s);
+        for _ in 0..12 {
+            let mut groups: Vec<&str> = GROUPS.iter().copied().filter(|_| r.below(2) == 0).collect();
+            if groups.is_empty() && r.below(2) == 0 {
+                groups.push(GROUPS[r.below(GROUPS.len() as u64) as usize]);
+            }
+            let mut items: Vec<String> = Vec::new();
+            for _ in 0..1 + r.below(3) {
+                let it = ITEMS[r.below(ITEMS.len() as u64) as usize];
+                items.push(format!("\"i{}\", {it}", items.len()));
+            }
+            let filter = match r.below(4) {
+                0 => Some(format!(
+                    "TREATAS({{\"R{}\", \"R{}\"}}, Magasin[Region])",
+                    1 + r.below(4),
+                    1 + r.below(4)
+                )),
+                1 => Some(format!("TREATAS({{{}}}, Calendrier[Annee])", 2021 + r.below(2))),
+                _ => None,
+            };
+            let q = if groups.is_empty() {
+                let row = items.join(", ");
+                match &filter {
+                    Some(f) => format!(
+                        "EVALUATE ROW(\"x\", CALCULATE({}, {f}))",
+                        ITEMS[r.below(ITEMS.len() as u64) as usize]
+                    ),
+                    None => format!("EVALUATE ROW({row})"),
+                }
+            } else {
+                let mut args: Vec<String> = groups.iter().map(|g| g.to_string()).collect();
+                if let Some(f) = &filter {
+                    args.push(f.clone());
+                }
+                args.extend(items.iter().cloned());
+                format!(
+                    "EVALUATE SUMMARIZECOLUMNS({}) ORDER BY {}",
+                    args.join(", "),
+                    groups.join(", ")
+                )
+            };
+            let before = hits(&mut s);
+            assert_same(&mut s, &q, &format!("seed {seed}"));
+            answered += hits(&mut s).saturating_sub(before);
+            done += 1;
+        }
+        let a = aggs(&mut s);
+        assert!(
+            a.to_string().contains("\"histograms\":[\""),
+            "no rows per code kept: {a}"
+        );
+    }
+    set_test_aggregations(None, None, false);
+    assert!(
+        answered as usize * 2 >= done,
+        "too few scans answered by aggregations: {answered} of {done} queries"
+    );
+}
+
+/// A real-number column of many values keeps no rows per code (they would be as many as the
+/// fact's rows): its sums stay on the fact, identical.
+#[test]
+fn aggregations_leave_sums_of_many_real_values_to_the_fact() {
+    let sp = Spec {
+        rows: 20_000,
+        ..big_spec()
+    };
+    let mut s = model(&sp, 57);
+    add_report(&mut s);
+    add_spread_report(&mut s);
+    for q in [
+        "EVALUATE SUMMARIZECOLUMNS(Magasin[Region], \"p\", [Poids total], \"m\", [Poids med]) ORDER BY Magasin[Region]",
+        "EVALUATE ROW(\"p\", [Poids total], \"s\", [Poids sd])",
+    ] {
+        assert_same(&mut s, q, "many reals");
+    }
+    let a = aggs(&mut s);
+    let hists: Vec<Value> = a["facts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|f| f["aggregations"].as_array().cloned().unwrap_or_default())
+        .map(|x| x["histograms"].clone())
+        .collect();
+    assert!(
+        hists.iter().all(|h| !h.to_string().contains("Poids")),
+        "rows per code kept for a column of many values: {a}"
+    );
     set_test_aggregations(None, None, false);
 }

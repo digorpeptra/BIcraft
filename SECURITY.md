@@ -2,7 +2,8 @@
 
 BIcraft reads files from anyone and, with `bicraft-cli serve`, answers requests from a network. We
 treat both as hostile ([AGENTS.md](AGENTS.md) §3), and we want to hear about every way around
-that.
+that. [docs/threat-model.md](docs/threat-model.md) says which threats BIcraft handles, how,
+and what it leaves out.
 
 ## Reporting a vulnerability
 

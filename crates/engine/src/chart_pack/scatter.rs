@@ -18,7 +18,7 @@ pub(crate) const DEF: Def = Def {
     guid: "bicraftScatterPlus4E8A2C6F0B3D5A7C9E1F",
     name: "bicraftScatterPlus",
     display_name: "BIcraft Scatter+",
-    version: "1.0.4.0",
+    version: "1.0.7.0",
     description: "A scatter chart that draws every point up to 10,000, switches to a density view when dense, with marginal distributions, a trend line, quadrants and point labels (BIcraft, docs/formats/chart-pack.md)",
     roles: &[
         Role {
@@ -152,9 +152,54 @@ pub(crate) const DEF: Def = Def {
         Object {
             name: "legend",
             display: "Legend",
-            props: &[prop("show", "Show", PropKind::Bool, "showLegend")],
+            props: &[
+                prop("show", "Show", PropKind::Bool, "showLegend"),
+                prop(
+                    "position",
+                    "Position",
+                    PropKind::Enum(&[("Top", "Top"), ("Bottom", "Bottom")]),
+                    "legendPosition",
+                ),
+            ],
+        },
+        Object {
+            name: "valueAxis",
+            display: "Y axis",
+            props: &[
+                Prop {
+                    name: "start",
+                    display: "Start",
+                    kind: PropKind::Numeric,
+                    key: "yStart",
+                },
+                Prop {
+                    name: "end",
+                    display: "End",
+                    kind: PropKind::Numeric,
+                    key: "yEnd",
+                },
+            ],
+        },
+        Object {
+            name: "categoryAxis",
+            display: "X axis",
+            props: &[
+                Prop {
+                    name: "start",
+                    display: "Start",
+                    kind: PropKind::Numeric,
+                    key: "xStart",
+                },
+                Prop {
+                    name: "end",
+                    display: "End",
+                    kind: PropKind::Numeric,
+                    key: "xEnd",
+                },
+            ],
         },
     ],
+    text: &["labels", "x", "xTitle", "y", "yTitle", "legend"],
     visual_ts: include_str!("scatter_visual.ts"),
     layout_ts: ("scatter.ts", include_str!("scatter.ts")),
     categorical,

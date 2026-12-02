@@ -85,6 +85,7 @@ pub fn shell_with(prefs: Option<PathBuf>, recovery: Option<PathBuf>) -> Shell {
     s.upload = Some(Box::new(upload));
     s.pick_data = Some(Box::new(pick_data));
     s.now = Some(Box::new(now));
+    s.local_offset = Some(Box::new(bicraft_locale::calendar::machine_offset_minutes));
     s.prefs = prefs.map(|p| Box::new(prefs::FileStore(p)) as Box<dyn PrefsStore>);
     s.server_token = bicraft_env::var("BICRAFT_SERVER_TOKEN").unwrap_or_default();
     // the Paste button: the OS clipboard's text (Ctrl+V reads the window's paste event)

@@ -402,6 +402,9 @@ pub(crate) enum Native {
     /// A measure of BIcraft's cube view (`lib::cube`): called with a table of facts, the sum of the
     /// column's numbers.
     CubeMeasure(Rc<str>),
+    /// `Function.ScalarVector(type, vectorFunction)`: a function of that type that calls
+    /// `vectorFunction` with a one-row table of its arguments (`lib::host`).
+    ScalarVector(Rc<MType>, Value),
 }
 
 /// A function value.

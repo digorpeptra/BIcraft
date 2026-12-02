@@ -13,13 +13,22 @@ const fn prop(name: &'static str, display: &'static str, kind: PropKind, key: &'
     }
 }
 
+/// A threshold's shaded side.
+const SIDES: &[(&str, &str)] = &[("above", "Above"), ("below", "Below")];
+/// A colour rule's modes.
+const RULE_MODES: &[(&str, &str)] = &[
+    ("none", "None"),
+    ("above", "Above a value"),
+    ("below", "Below a value"),
+];
+
 pub(crate) const DEF: Def = Def {
     kind: "linearea",
     guid: "bicraftLineAreaPlus9D2B6F4A8C0E3B5D7F1A",
     name: "bicraftLineAreaPlus",
     display_name: "BIcraft Line / Area+",
-    version: "1.0.5.0",
-    description: "Lines or areas on a continuous date axis with a band between two measures, threshold shading, labels on the last or extreme points, colours by rule, a dashed forecast and series named at the line ends (BIcraft, docs/formats/chart-pack.md)",
+    version: "1.0.9.0",
+    description: "Lines or areas on a continuous date axis, stacked or stacked to 100 %, with a band between two measures, shading beyond up to three thresholds, labels on the last or extreme points, colours by series or by up to three rules, a dashed forecast and series named at the line ends (BIcraft, docs/formats/chart-pack.md)",
     roles: &[
         Role {
             name: "axis",
@@ -66,6 +75,25 @@ pub(crate) const DEF: Def = Def {
                 prop("fill", "Color", PropKind::Fill, "areaFill"),
                 prop("opacity", "Opacity (%)", PropKind::Numeric, "areaOpacity"),
                 prop("stacked", "Stack the series", PropKind::Bool, "stacked"),
+                prop("percent", "Stack to 100 %", PropKind::Bool, "percent"),
+            ],
+        },
+        Object {
+            name: "seriesColors",
+            display: "Series colors",
+            props: &[
+                prop("series1", "Series 1", PropKind::Fill, "seriesColor1"),
+                prop("series2", "Series 2", PropKind::Fill, "seriesColor2"),
+                prop("series3", "Series 3", PropKind::Fill, "seriesColor3"),
+                prop("series4", "Series 4", PropKind::Fill, "seriesColor4"),
+                prop("series5", "Series 5", PropKind::Fill, "seriesColor5"),
+                prop("series6", "Series 6", PropKind::Fill, "seriesColor6"),
+                prop("series7", "Series 7", PropKind::Fill, "seriesColor7"),
+                prop("series8", "Series 8", PropKind::Fill, "seriesColor8"),
+                prop("series9", "Series 9", PropKind::Fill, "seriesColor9"),
+                prop("series10", "Series 10", PropKind::Fill, "seriesColor10"),
+                prop("series11", "Series 11", PropKind::Fill, "seriesColor11"),
+                prop("series12", "Series 12", PropKind::Fill, "seriesColor12"),
             ],
         },
         Object {
@@ -84,31 +112,55 @@ pub(crate) const DEF: Def = Def {
             props: &[
                 prop("show", "Show", PropKind::Bool, "threshold"),
                 prop("value", "Value", PropKind::Numeric, "thresholdValue"),
-                prop(
-                    "side",
-                    "Shade",
-                    PropKind::Enum(&[("above", "Above"), ("below", "Below")]),
-                    "thresholdSide",
-                ),
+                prop("side", "Shade", PropKind::Enum(SIDES), "thresholdSide"),
                 prop("color", "Color", PropKind::Fill, "thresholdColor"),
+            ],
+        },
+        Object {
+            name: "threshold2",
+            display: "Second threshold",
+            props: &[
+                prop("show", "Show", PropKind::Bool, "threshold2"),
+                prop("value", "Value", PropKind::Numeric, "thresholdValue2"),
+                prop("side", "Shade", PropKind::Enum(SIDES), "thresholdSide2"),
+                prop("color", "Color", PropKind::Fill, "thresholdColor2"),
+            ],
+        },
+        Object {
+            name: "threshold3",
+            display: "Third threshold",
+            props: &[
+                prop("show", "Show", PropKind::Bool, "threshold3"),
+                prop("value", "Value", PropKind::Numeric, "thresholdValue3"),
+                prop("side", "Shade", PropKind::Enum(SIDES), "thresholdSide3"),
+                prop("color", "Color", PropKind::Fill, "thresholdColor3"),
             ],
         },
         Object {
             name: "rule",
             display: "Color rule",
             props: &[
-                prop(
-                    "mode",
-                    "Mode",
-                    PropKind::Enum(&[
-                        ("none", "None"),
-                        ("above", "Above a value"),
-                        ("below", "Below a value"),
-                    ]),
-                    "colorRule",
-                ),
+                prop("mode", "Mode", PropKind::Enum(RULE_MODES), "colorRule"),
                 prop("value", "Value", PropKind::Numeric, "ruleValue"),
                 prop("color", "Color", PropKind::Fill, "ruleColor"),
+            ],
+        },
+        Object {
+            name: "rule2",
+            display: "Second color rule",
+            props: &[
+                prop("mode", "Mode", PropKind::Enum(RULE_MODES), "colorRule2"),
+                prop("value", "Value", PropKind::Numeric, "ruleValue2"),
+                prop("color", "Color", PropKind::Fill, "ruleColor2"),
+            ],
+        },
+        Object {
+            name: "rule3",
+            display: "Third color rule",
+            props: &[
+                prop("mode", "Mode", PropKind::Enum(RULE_MODES), "colorRule3"),
+                prop("value", "Value", PropKind::Numeric, "ruleValue3"),
+                prop("color", "Color", PropKind::Fill, "ruleColor3"),
             ],
         },
         Object {
@@ -161,9 +213,36 @@ pub(crate) const DEF: Def = Def {
         Object {
             name: "legend",
             display: "Legend",
-            props: &[prop("show", "Show", PropKind::Bool, "showLegend")],
+            props: &[
+                prop("show", "Show", PropKind::Bool, "showLegend"),
+                prop(
+                    "position",
+                    "Position",
+                    PropKind::Enum(&[("Top", "Top"), ("Bottom", "Bottom")]),
+                    "legendPosition",
+                ),
+            ],
+        },
+        Object {
+            name: "valueAxis",
+            display: "Y axis",
+            props: &[
+                Prop {
+                    name: "start",
+                    display: "Start",
+                    kind: PropKind::Numeric,
+                    key: "yStart",
+                },
+                Prop {
+                    name: "end",
+                    display: "End",
+                    kind: PropKind::Numeric,
+                    key: "yEnd",
+                },
+            ],
         },
     ],
+    text: &["labels", "x", "y", "legend"],
     visual_ts: include_str!("linearea_visual.ts"),
     layout_ts: ("linearea.ts", include_str!("linearea.ts")),
     categorical,

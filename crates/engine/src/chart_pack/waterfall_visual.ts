@@ -1,18 +1,21 @@
 // BIcraft Waterfall+ (docs/formats/chart-pack.md "Waterfall+"): the `IVisual` class. The roles
 // category, group, subtotal, target and values (up to eight measures); ./waterfall lays out the
-// steps, subtotals, total and target. A step selects its row (with one measure); subtotals, the
-// total and the target show their tooltip.
+// steps, subtotals, total and target. A step selects its row; with several measures, its measure
+// (`withMeasure`), and broken down by category, its row and its measure. Subtotals, the total and
+// the target show their tooltip.
 "use strict";
 
 import powerbi from "powerbi-visuals-api";
 import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructorOptions;
 import IVisual = powerbi.extensibility.visual.IVisual;
 import { Point, PackVisual, RoleColumn, cellOf, formatsOf, idOf, roleColumn, rowsOf, tipLine } from "./base";
-import { Hit, Out } from "./kit";
-import { MAX_MEASURES, MAX_ROWS, layoutWaterfall, pctText, signed } from "./waterfall";
+import { Hit, Out, optNum } from "./kit";
+import { Look } from "./runtime/style";
+import { TextShown } from "./runtime/textsettings";
+import { MAX_MEASURES, MAX_ROWS, fmtNum, layoutWaterfall, pctText, signed } from "./waterfall";
 import { objectValue } from "./runtime/data";
 import { formatValue } from "./runtime/format";
-import { Slice, card, color, group, model, number, toggle, withLook } from "./runtime/formatting";
+import { Slice, card, color, group, number, toggle } from "./runtime/formatting";
 import { pick } from "./runtime/strings";
 import { TooltipItem } from "./runtime/tooltips";
 
@@ -83,6 +86,32 @@ function roleColumns(dv: any, role: string): RoleColumn[] {
     return out;
 }
 
+/**
+ * A step's identity with several measures: the categories of its row (a step broken down by
+ * category, `row` >= 0) and its measure, by the measure column's query name.
+ */
+function measureId(host: any, cols: (RoleColumn | null)[], row: number, m: RoleColumn | undefined): any {
+    const src = m && m.source ? m.source.source : null;
+    const q = src && typeof src.queryName === "string" ? src.queryName : "";
+    if (!host || typeof host.createSelectionIdBuilder !== "function" || q === "") {
+        return undefined;
+    }
+    try {
+        let b = host.createSelectionIdBuilder();
+        if (typeof b.withMeasure !== "function") {
+            return undefined;
+        }
+        for (const c of row >= 0 ? cols : []) {
+            if (c) {
+                b = b.withCategory(c.source, row);
+            }
+        }
+        return b.withMeasure(q).createSelectionId();
+    } catch (e) {
+        return undefined;
+    }
+}
+
 export class Visual extends PackVisual implements IVisual {
     private cols: (RoleColumn | null)[] = [];
     private measures: RoleColumn[] = [];
@@ -112,6 +141,7 @@ export class Visual extends PackVisual implements IVisual {
                 showTotal: objectValue(dv, "waterfall", "showTotal", true),
                 subtotalEvery: objectValue(dv, "waterfall", "subtotalEvery", 0),
                 showConnectors: objectValue(dv, "waterfall", "connectors", true),
+                breakdown: objectValue(dv, "waterfall", "breakdown", false),
                 colorBy: choice(dv, "colors", "colorBy", COLOR_BY),
                 increaseFill: objectValue(dv, "colors", "increase", ""),
                 decreaseFill: objectValue(dv, "colors", "decrease", ""),
@@ -121,6 +151,8 @@ export class Visual extends PackVisual implements IVisual {
                 ruleBelow: objectValue(dv, "colors", "ruleBelow", ""),
                 labelMode: choice(dv, "labels", "mode", LABELS),
                 fontSize: objectValue(dv, "labels", "fontSize", NaN),
+                yStart: objectValue(dv, "valueAxis", "start", NaN),
+                yEnd: objectValue(dv, "valueAxis", "end", NaN),
                 targetFill: objectValue(dv, "target", "fill", ""),
             },
         };
@@ -145,7 +177,10 @@ export class Visual extends PackVisual implements IVisual {
         const [category, groupCol, subtotal, target] = this.cols;
         const m = typeof hit.measure === "number" && hit.measure < this.measures.length ? this.measures[hit.measure] : this.measures[0];
         const f = m ? m.format : "";
-        const value = (v: number) => formatValue(v, f, this.locale);
+        // without a format string, as the labels write numbers (`1 490` in French; the runtime's
+        // general format wrote `1490` in Desktop 2.160.1151.0, 2026-12-02)
+        const lang = this.locale.toLowerCase().startsWith("fr") ? "fr" : "en";
+        const value = (v: number) => (f.trim() === "" && isFinite(v) ? fmtNum(v, "", lang) : formatValue(v, f, this.locale));
         const name = m && m.name !== "" ? m.name : pick(this.locale, VALUE);
         let tip: TooltipItem[] = [];
         if (hit.kind === "step") {
@@ -174,7 +209,24 @@ export class Visual extends PackVisual implements IVisual {
             tip.push({ displayName: "Total", value: value(hit.total) });
             tip.push({ displayName: pick(this.locale, VARIANCE), value: s });
         }
-        return { id: hit.row >= 0 ? idOf(this.host, [category, groupCol, subtotal], hit.row) : undefined, tip };
+        const keys = [category, groupCol, subtotal];
+        let id: any = undefined;
+        if (hit.kind === "step" && this.measures.length > 1) {
+            id = measureId(this.host, keys, hit.row, m);
+        } else if (hit.row >= 0) {
+            id = idOf(this.host, keys, hit.row);
+        }
+        return { id, tip };
+    }
+
+    protected textShown(text: any, k: Look): { [part: string]: TextShown } {
+        const input = this.input(this.dataView);
+        const o = (input && input.options) || {};
+        return {
+            labels: this.shownText(text, "labels", optNum(o, "fontSize", 8, 20, k.value), k.label, o.labelMode !== "none"),
+            x: this.shownText(text, "x", k.tick, k.text, true),
+            y: this.shownText(text, "y", k.tick, k.text, true),
+        };
     }
 
     public getFormattingModel(): powerbi.visuals.FormattingModel {
@@ -187,6 +239,7 @@ export class Visual extends PackVisual implements IVisual {
                 toggle("waterfall", "showTotal", fr ? "Afficher le total" : "Show the total", objectValue(dv, "waterfall", "showTotal", true)),
                 number("waterfall", "subtotalEvery", fr ? "Sous-total toutes les N étapes (0 : aucun)" : "Subtotal every N steps (0: none)", objectValue(dv, "waterfall", "subtotalEvery", 0), 0, 100),
                 toggle("waterfall", "connectors", fr ? "Connecteurs" : "Connectors", objectValue(dv, "waterfall", "connectors", true)),
+                toggle("waterfall", "breakdown", fr ? "Détailler chaque mesure par catégorie" : "Break each measure down by category", objectValue(dv, "waterfall", "breakdown", false)),
             ]),
         ]);
         const colors = card("colors", fr ? "Couleurs" : "Colors", [
@@ -209,7 +262,8 @@ export class Visual extends PackVisual implements IVisual {
         const target = card("target", fr ? "Cible" : "Target", [
             group("target_group", fr ? "Cible" : "Target", [color("target", "fill", fr ? "Couleur de la cible" : "Target color", objectValue(dv, "target", "fill", this.look().label))]),
         ]);
-        return model(withLook([waterfall, colors, labels, target], this.locale, this.look(), this.paletteOption())) as any;
+        const valueAxis = card("valueAxis", fr ? "Axe Y" : "Y axis", [group("valueAxis_range", fr ? "Plage" : "Range", this.rangeRows("valueAxis"))]);
+        return this.pane([waterfall, colors, labels, target, valueAxis]) as any;
     }
 }
 

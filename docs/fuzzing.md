@@ -24,6 +24,7 @@ other.
 | `xpress9_decompress` | xpress9 | `decompress` (output capped at 4 MiB) | u32 LE expected length, then the stream |
 | `xpress9_datamodel` | xpress9 | `inspect_datamodel`, `datamodel::detect_layout`, `decompress_datamodel` (cap 16 MiB) | `DataModel` part |
 | `xpress8_decompress` | xpress8 | `decompress_chunked` (cap 1 MiB) and `decompress_block` (first byte × 64 bytes) | chunked file |
+| `parquet_read` | parquet | `read` with small caps (100,000 rows, 64 columns, 1 MiB metadata, 4 MiB pages, 64 KiB values) | Parquet file |
 | `powerpivot_workbook` | powerpivot | `read_workbook` and `read_backup` with small caps (4 MiB files, 1 MiB XML, 65,536 cells) | `.xlsx` package or `item.data` backup |
 | `abf_parse` | abf | `Abf::parse`, every accessor, `to_writer().finish()`, which must parse again with the same file count | ABF bytes |
 | `sqlite_database` | sqlite | `Database::from_bytes`, `column_names` and every row of every table (and `sqlite_master`) | SQLite image |
@@ -42,7 +43,12 @@ other.
 | `dax_query` | dax | `parse_query`, `validate_query` with and without a model | text (lossy UTF-8) |
 | `mcp_handle` | mcp | `handle` on a fresh `Server`, one JSON-RPC message per line (≤ 64); every reply must be JSON | lines |
 | `tds_tokens` | sqlserver | `Tokens::next_token` until the end or an error (rows decoded against their `COLMETADATA`) | a TDS token stream |
+| `pg_messages` | postgres | `proto::read_message` and `Backend::parse` over the stream, each `DataRow` value decoded by `types::decode` in text and binary form against the last row description, SASL continue messages through a SCRAM exchange | a PostgreSQL backend message stream |
+| `mysql_packets` | mysql | `proto::read_packet` over the stream (sequence ids from the first packet), the first packet read by `parse_handshake`, each by `parse_err`, `status`, `parse_column` and `parse_row` against the columns read so far, each value decoded by `types::decode` as its column's kind and as every other kind | a MySQL server packet stream |
 | `odata_payloads` | webdata | `csdl::parse` (`$metadata`), the URL checks, `odata::date` / `time` / `base64`, `odata::page_rows` against a column of every type (JSON light, verbose JSON, Atom), `legacy::from_atom`, the HTML reader (`bicraft_data::html`: parse, every table, a selector from the input) | text or bytes |
+| `m_evaluate` | data | `m::load_m` (parsing and evaluation together, no file access, no connector) on the text as a query and as the one cell of a `#table`, which forces a value the query would leave unread; the default `Limits` but a 5 s wall-clock cap (the smoke test: 2 million units of work, 1 s); the error `load_m` makes of a panic on its evaluation thread is a finding | M text (lossy UTF-8) |
+| `snowflake_answers` | snowflake | `read_answer`: each body through `decode_body` (gzip by its magic, 1 MiB cap), the statement's answer through `parse_result`, partitions through `parse_partition`, the row caps (10 000 rows), every cell through the type readers | three frames: the HTTP 200 answer, partitions 1 and 2 |
+| `databricks_answers` | databricks | `read_answer`: the `SUCCEEDED` answer's manifest (`truncated`, columns), the chunk loop the connector runs (inline `data_array`, `external_links` read as files, `next_chunk_index`), the row caps (10 000 rows), every cell through the type readers | four frames, taken in the order the connector asks for them: the answer, then each chunk or link file |
 
 Encodings (implemented in `fuzz/src/lib.rs` and in each smoke test's `smoke` module):
 
@@ -90,7 +96,12 @@ takes longer than **3 s** in a debug build (`-slow.bin`), or makes no progress f
 | pbix | pbix_package, pbix_parts, pbiviz_read | 3 000 + 3 000 + 3 000 | 3 s (pbiviz_read: 0.05 s) |
 | engine | import_readers | 3 000 | 0.3 s |
 | sqlserver | tds_tokens | 20 000 | 0.1 s |
+| postgres | pg_messages | 20 000 | 1.8 s |
+| mysql | mysql_packets | 20 000 | 0.2 s |
 | webdata | odata_payloads | 20 000 | 1 s (estimated) |
+| data | m_evaluate | 3 000 (each evaluated twice) | 2 s |
+| snowflake | snowflake_answers | 50 000 | 0.3 s |
+| databricks | databricks_answers | 50 000 | 0.3 s |
 
 Environment variables:
 
@@ -104,7 +115,7 @@ Environment variables:
   BICRAFT_FUZZ_SEED_DIR="$PWD/fuzz/corpus" BICRAFT_FUZZ_SMOKE_ITERS=0 cargo test --test fuzz_smoke \
     -p bicraft-opc -p bicraft-xpress9 -p bicraft-abf -p bicraft-sqlite -p bicraft-vertipaq \
     -p bicraft-metadata -p bicraft-tmsl -p bicraft-tmdl -p bicraft-pbir -p bicraft-layout \
-    -p bicraft-dax -p bicraft-mcp -p bicraft-pbix -p bicraft-sqlserver -p bicraft-webdata
+    -p bicraft-dax -p bicraft-mcp -p bicraft-pbix -p bicraft-sqlserver -p bicraft-webdata     -p bicraft-data -p bicraft-snowflake -p bicraft-databricks
   ```
 
 ## Seeds
@@ -129,12 +140,15 @@ rustup toolchain install nightly --profile minimal
 cargo install cargo-fuzz --locked
 ```
 
-`fuzz/` is its own workspace (excluded from the root one), so `cargo xtask ci` never builds it. Build outside
+`fuzz/` is its own workspace (excluded from the root one), so `cargo xtask ci` never builds it with
+libFuzzer; its `fuzz` step only checks on stable that every target compiles and that `fuzz/Cargo.lock`
+matches (`cargo check --manifest-path fuzz/Cargo.toml --all-targets --locked`, docs/ci.md). After a
+version bump, refresh the lock with `cargo update -w --manifest-path fuzz/Cargo.toml`. Build outside
 the checkout (on a Linux-side target dir):
 
 ```bash
 cd fuzz   # from the repository root
-cargo +nightly fuzz build --target-dir ~/target/bicraft-fuzz        # all 22 targets, ~2.5 min
+cargo +nightly fuzz build --target-dir ~/target/bicraft-fuzz        # all 34 targets
 cargo +nightly fuzz list
 ```
 
@@ -200,6 +214,7 @@ and deserve longer campaigns.
 | F3 | (probe) xpress9 / pbix | memory amplification within the cap | see below | `crates/pbix/src/lib.rs`, `MAX_DATA_MODEL_BYTES` | fixed (M7.3) |
 | F4 | (code reading) opc | no aggregate cap | — | `crates/opc/src/package.rs`, `Package::read` | fixed (M7.3) |
 | F5 | tmdl_read (smoke, 100 000 inputs) | round trip (not a crash) | smoke input #42697 (`BICRAFT_FUZZ_SMOKE_ITERS=100000`) | `crates/tmdl/src/write.rs`, `Emitter::prop` / `classify` | fixed (2026-11-04) |
+| F6 | snowflake_answers (smoke, seeds) | wrong refusal (not a crash) | the seed partition with `-62135596800.000000000` (0001-01-01) | `crates/snowflake/src/types.rs`, `millis` | fixed (2026-12-02) |
 
 **F1: TMDL writer emits a fence the reader cannot close.** The reader accepts an indented multi-line
 expression containing a line that is just ```` ``` ````. When the writer fences that expression (because it
@@ -276,6 +291,18 @@ unknown key that is no keyword (only TMSL can bring one) is dropped rather than 
 unreadable. The reader now takes `ref = x` and `ref: x` as a property named `ref` instead of a
 broken reference. Regression test `json_keys_that_are_not_keywords_read_back`
 (`crates/tmdl/tests/round_trip.rs`).
+
+**F6: Snowflake timestamps outside 1677–2262 were refused.** Writing the `snowflake_answers`
+seeds, a partition holding the first instant M can hold, `-62135596800.000000000` (0001-01-01, in
+the SQL API's seconds-since-the-epoch form), failed to read: `unexpected DateTime value`. The
+reader counted the instant in nanoseconds, and an i64 of nanoseconds covers only 1677-09-21 to
+2262-04-11, so every `TIMESTAMP_NTZ`, `TIMESTAMP_LTZ` or `TIMESTAMP_TZ` value outside those years
+failed the query, though M dates reach 0001 to 9999.
+
+*Fixed 2026-12-02.* `millis` counts in milliseconds, with a flag for a fraction left below the
+millisecond (still rounded toward the earlier instant). Regression test
+`timestamps_cover_the_m_date_range` (`crates/snowflake/src/types.rs`), seen red first. The
+Databricks reader parses `YYYY-MM-DD` text into days and milliseconds and never had the limit.
 
 ## Where things live
 

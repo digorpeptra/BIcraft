@@ -170,7 +170,6 @@ fn hostile_and_empty_params_are_errors() {
     let mut s = session();
     let o = tmp("bad.pdf").display().to_string();
     for p in [
-        json!({}),
         json!({"out": ""}),
         json!({"out": "   "}),
         json!({"out": std::env::temp_dir().display().to_string()}),
@@ -190,6 +189,7 @@ fn hostile_and_empty_params_are_errors() {
     }
     let mut empty = Session::new();
     assert!(empty.execute("report.export_pdf", &json!({"out": o})).is_err());
+    assert!(empty.execute("report.export_pdf", &json!({})).is_err());
     assert_eq!(range("2-", 3), Some(vec![1, 2]));
     assert_eq!(range("1,3", 3), Some(vec![0, 2]));
     assert_eq!(range("3-2", 3), None);

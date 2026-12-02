@@ -44,6 +44,8 @@ pub(crate) struct Request {
     pub wanted: Option<Vec<String>>,
     pub root: Option<PathBuf>,
     pub connectors: Connectors,
+    /// The user's privacy levels (`Session::privacy`).
+    pub privacy: crate::source_settings::UserPrivacy,
     pub connector_names: Vec<String>,
     pub logs: crate::refresh::StatementLogs,
     pub clock: i64,
@@ -380,6 +382,7 @@ pub(crate) fn refresh(s: &mut Session, req: Request) -> Result<Value, String> {
     let ld = Load {
         root: req.root.as_deref(),
         connectors: req.connectors.clone(),
+        privacy: req.privacy.clone(),
         clock: Some(req.clock),
         offset_minutes: req.offset_minutes,
         stored: plan.stored.clone(),

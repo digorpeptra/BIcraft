@@ -27,9 +27,9 @@ every `bicraft-cli` binary. The layout exists twice, in `crates/render/src/spec.
 |---|---|
 | guid (visual type) | `bicraftSpecVisual7F3A9C2E5B1D4E6F8A0C2B4D` |
 | display name | BIcraft Spec |
-| version | 1.5.1.0 (raised with every change of its TypeScript, of the runtime it bundles or of its package icon; 1.4.1.0 changed only the icon, G111; 1.5.0.0 adds the text cards, a series for every bound measure and numbers in the report's language, G119; 1.5.1.0, 2026-11-27, only the runtime's scaling commas after the decimals) |
-| data roles | `category` (Grouping, at most 1) and `values` (Measure, at most 16) |
-| data view | categorical: categories from `category` (top 1,000), values bound to `values` |
+| version | 1.7.0.0 (raised with every change of its TypeScript, of the runtime it bundles or of its package icon; 1.4.1.0 changed only the icon, G111; 1.5.0.0 adds the text cards, a series for every bound measure and numbers in the report's language, G119; 1.5.1.0, 2026-11-27, only the runtime's scaling commas after the decimals; 1.5.2.0, 2026-12-02, only the runtime it bundles, whose text cards now join a visual's own cards, G119; 1.6.0.0, 2026-12-02, stacked bars and sorted bands, G105; 1.7.0.0, 2026-12-02, small multiples, the right axis, 100 % stacks and sorting by the stack, G105) |
+| data roles | `category` (Grouping, at most 1), `values` (Measure, at most 16) and, since 1.7.0.0, `facet` (Grouping, at most 1; Small multiples, Petits multiples) |
+| data view | categorical: categories from `category` and `facet` (one `select`, top 1,000 rows), values bound to `values`; the visual finds each categories column by its role |
 | format objects | `spec`, property `json` (text): the spec; since 1.5.0.0 the text cards `labels`, `categoryAxis`, `valueAxis`, `legend` ("Text" below); `style` (the look) |
 | sources | `src/visual.ts` (the `IVisual` class: data view in, SVG out), `src/spec.ts` (parsing and layout), `src/runtime/*.ts` (BIcraft's visual runtime, [community-visuals.md](../community-visuals.md) "Runtime"), `style/visual.css` (with the runtime's styles) |
 | capabilities | also `privileges: []`, `tooltips` (default, canvas), `supportsLandingPage`, `supportsEmptyDataView`, `supportsKeyboardFocus`; `supportsHighlight` since 1.4.0.0 |
@@ -70,8 +70,10 @@ Unknown keys are refused, with their place (`marks[1].colour: unknown key`). Top
 | `padding` | 0–64 px around the chart | 8 |
 | `palette` | 1–32 colours `#RRGGBB` | the report theme's data colours, else BIcraft's palette ([visual-look.md](visual-look.md)); under the Minimal preset without a theme the earlier eight (`#1F6F8B`, `#E07A1F`, `#5A9E3A`, `#C23B5A`, `#7A5BA8`, `#2E9C9C`, `#B08A1E`, `#6B6B6B`) |
 | `style` | `preset` `modern` \| `minimal` \| `bold`, `palette` `theme` \| `bicraft`, `rounded`, `gradient`, `shadow`, `animation` ([visual-look.md](visual-look.md)) | Modern: rounded bars from their baseline, gradients, ringed points, bold value labels, the entry animation |
-| `x` | axis object: `scale` `band` \| `linear` \| `time`, `axis`, `title`, `grid`, `min`, `max`, `zero`, `padding` (band, 0–0.9) | band, axis, no grid, no zero, padding 0.2 |
+| `x` | axis object: `scale` `band` \| `linear` \| `time`, `axis`, `title`, `grid`, `min`, `max`, `zero`, `padding` (band, 0–0.9), `sort` (band, "Sorting" below) | band, axis, no grid, no zero, padding 0.2, the data view's order |
 | `y` | axis object: `scale` `linear`, `axis`, `title`, `grid`, `min`, `max`, `zero` | axis, grid, zero |
+| `y2` | the right axis ("Right axis" below), keys as `y` | axis, no grid, zero |
+| `facet` | `columns` 1–12, `scales` `shared` \| `independent` ("Small multiples" below) | about a square grid, shared |
 | `legend` | `true` / `false` | shown when a mark has a `name` (else the categories of a mark coloured by category) |
 | `text` | the text settings of `labels`, `x`, `y`, `xTitle`, `yTitle`, `legend` ("Text" below) | the look's sizes and inks |
 | `marks` | 1–16 marks, drawn in order | |
@@ -82,12 +84,13 @@ A mark:
 |---|---|---|
 | `type` | `bar`, `line`, `point`, `area`, `text`, `rule`, `rect` | |
 | `name` | text (the legend) | |
-| `x`, `y`, `x2`, `y2` | a field, or `{"field": …}`, or `{"value": number \| text}` | `x`: `category`, `y`: `value` (a rule: none) |
+| `x`, `y`, `x2`, `y2` | a field, or `{"field": …}`, or `{"value": number \| text}`; `y` also takes `"axis": "left" \| "right"` | `x`: `category`, `y`: `value` (a rule: none); the left axis |
 | `color` | `#RRGGBB`, `{"field": "category"}` (the palette), `{"field": "value.N", "range": [c0, c1]}` | the palette's colour at the mark's index |
 | `size` | a number (point radius, line or rule width, text size) or `{"field": "value.N", "range": [a, b]}` | point 4, line 2, rule 1, text 11 |
 | `label` | a field written at each value (bar, line, area, point); the text of a `text` mark | |
 | `opacity` | 0–1 | 1 (area 0.35) |
 | `decimals` | 0–6, the label's decimals | none for whole numbers, else 2 |
+| `stack` | `true`: a bar stacked on the stacked bars before it ("Stacked bars" below); `"percent"`: in a 100 % stack | `false` |
 
 Fields: `category` (the `category` role's value), `value` (the first field of `values`),
 `value.N` (the field at index N of `values`, N from 0 to 15).
@@ -95,7 +98,11 @@ Fields: `category` (the `category` role's value), `value` (the first field of `v
 Rules checked by both parsers: `y` and `y2` are measures or numbers; on a band x scale, x is
 `category` or a category's text; a measure on x needs the linear scale; text on a time scale is an
 ISO date (`2024-01-31`, optionally `T13:45[:10[.5]]`, a zone suffix ignored); bars need the band
-scale; a rect on a linear or time scale needs `x2`; a rule has `x` (vertical) or `y` (horizontal),
+scale; a rect on a linear or time scale needs `x2`; only bars stack, and a stacked bar's `y` is
+a measure with no `y2`, on the left axis; every stacked bar of a spec stacks the same way (`true`
+or `"percent"`); beside a 100 % stack, a mark that reads a measure on y is on the right axis; a
+spec with `y2` has a mark on the right axis; only the x axis sorts, and only on a band scale; a
+sort by `stack` needs a stacked bar; a rule has `x` (vertical) or `y` (horizontal),
 not both; a text mark has a `label`. Texts are at most 200 characters, without control
 characters; numbers stay within ±10¹⁵.
 
@@ -131,6 +138,81 @@ the visual's pixels, rounded half up to hundredths):
 
 Category values: text, numbers, or dates (a `Date` from Power BI is read on its own clock; in
 BIcraft a date column's values). The order is the data view's.
+
+## Stacked bars
+
+Since 1.6.0.0 (2026-12-02, G105) a bar mark with `"stack": true` is stacked: in each band, the
+stacked bars share one slot (the slot of the first; a bar without `stack` keeps a slot of its own
+beside them, as grouped bars do) and each one starts where the stacked bars before it, in the
+marks' order, end on its side: positive values pile up from 0, negative values down from 0, a
+missing value adds nothing. The y domain holds every segment's end, so the tallest stack fits.
+Only the outermost segment of each side keeps the look's rounded end (inner segments are square,
+`rx` absent); a value label sits in the middle of its segment. Highlighting draws a segment's
+highlighted part from the segment's start over the dimmed segment, as for a bar from zero. When a
+plain stacked bar is repeated for every bound measure ("Series"), the repeats are stacked too,
+which is a stacked column chart of the measures.
+
+## 100 % stacks
+
+Since 1.7.0.0 (2026-12-02, G105) `"stack": "percent"` stacks bars as shares: at each row a
+segment's length is its value divided by the sum of the sizes (absolute values) of the row's
+stacked values, times 100, so positive and negative segments together span 100 and every row's
+stack is as tall (a row whose stacked values are all 0 draws flat segments). The left axis is then
+in percent: its ticks carry `%` (French: a no-break space and `%`), its display units are not
+applied, and a mark that reads a measure on y beside the stack must be on the right axis (a rule
+or a text at a number stays on the left, a number read as a share). Value labels still write their
+field's value, and tooltips the row's values. A highlighted segment draws the highlighted share of
+its value over the dimmed segment.
+
+## Right axis
+
+Since 1.7.0.0 a mark whose `y` is `{"field": "value.N", "axis": "right"}` (or `{"value": 3, "axis":
+"right"}`) is drawn on a second linear scale, the right axis, configured by the top-level `y2`
+(`axis`, `title`, `grid`, `min`, `max`, `zero`; the mark's `y2` baseline is read on that scale
+too). Its domain holds the right marks' values as the left domain holds the left marks'; its tick
+labels start 4 px right of the plot (`text.y` sets their font, units and decimals), its title is
+written top to bottom on the right edge (`text.yTitle` sets its font; `yTitle.show: false` hides
+both titles, `y.show` both axes), and its gridlines are drawn only with `y2.grid: true`. The plot
+gives up `36 × y.size / 11` px on the right for the ticks and 14 px for the title. Stacked bars
+stay on the left axis.
+
+## Small multiples
+
+Since 1.7.0.0 a field in the `facet` role (Small multiples / Petits multiples) splits the visual
+into a grid of panels, one per value in the order the values first come in the data view (at most
+36; a line above the grid says how many are left out: "4 of 40 small multiples not drawn: at most
+36", French "4 petit(s) multiple(s) sur 40 non dessiné(s) : au plus 36"). The spec's optional
+`facet` key sets the grid: `columns` (1–12; by default the smallest whole number at least the square
+root of the panel count) and `scales`:
+
+- `shared` (default): every panel shows every category (each once, in the data's order; a sorted
+  band orders them by the field's sum over the panels, or by the stacks' totals) and the same y,
+  right and x domains, computed over all panels, so panels compare;
+- `independent`: each panel lays out only its own rows (sorted within the panel) with domains of
+  its own.
+
+The notice line and the legend are drawn once above the grid (the legend of a mark coloured by
+category lists the shared categories). Each panel takes `(width − padding) / columns` by the
+remaining height over the rows, is laid out as the spec with half the padding, so panels are a
+padding apart, and is titled with its value (number in the report's culture, a date as
+`YYYY-MM-DD`) centred on a 14 px row at the look's name size; each draws its own axes, card and
+labels. Data points keep their data row for selection and tooltips; the visual's selection id is
+then the category and the small multiple's value, and the tooltip adds the small multiple's line.
+Without a field in `facet` the spec draws as one chart (a spec's `facet` key is then unused). With
+independent scales a colour by category follows each panel's own rows.
+
+## Sorting
+
+Since 1.6.0.0 `x.sort` orders a band scale's rows: `{"field": "category" | "value" | "value.N",
+"order": "ascending" | "descending"}` (order ascending by default); since 1.7.0.0 `"field":
+"stack"` sorts by the sum of the stacked bars' values at each row (as drawn, after "Series" below
+repeats a stacked bar for every measure), rows without a stacked value last. By a measure, rows without a
+value come last in both orders; by the category, numbers and dates come before texts, texts are
+compared by Unicode code point (so `Apple` comes before `apple`), and descending reverses the
+whole order. Equal keys keep the data view's order. Every mark, band label and legend by category
+follows the new order; the data points the layout reports keep their data view row, so
+selection, tooltips and highlighting still name the right row. A linear or time scale places rows
+by their value and refuses `sort`.
 
 ## Series
 
@@ -271,12 +353,26 @@ BIcraft's renderer draws the visual unselected.
 ## Checks
 
 - `crates/render/src/spec_tests.rs`: parsing, refusals with their place, hostile sizes, the
-  number and date formatting.
+  number and date formatting; stacked segments in one slot, starting where the one below ends
+  and rounded only at the outer end; a sorted band's order with its points keeping their data row.
 - `crates/engine/tests/report/spec_visual_tests.rs`: 22 cases (17 layouts, 5 refused specs) until
   1.4.1.0; 1.5.0.0 adds three series cases (two named measures as clustered bars, three as lines,
   the notice of a spec that cannot repeat), four text cases (big labels with units and a family,
   titles and a French legend, everything hidden, big text on a 90 × 70 visual that still draws)
-  and three refused text settings.
+  and three refused text settings; 1.6.0.0 adds three stacked cases (stacks with negative values
+  and a line, repeated series stacked under Bold, a stack beside a grouped bar under a
+  highlight), three sorted cases (by value descending with a missing value, by mixed categories,
+  a stack sorted by category descending under a highlight) and five refused specs; 1.7.0.0 adds
+  five small-multiple cases (shared with a line and a missing panel row, one column of
+  independent sorted panels in French under a highlight, three columns sorted by the stack over
+  date, text and number panels, 40 panels with the notice and a right axis, a time scale shared),
+  two right-axis cases (a combo with titles, a right grid and a rule in French; text settings
+  with automatic units and a right baseline), two 100 % stack cases (with a negative, a missing and
+  an all-zero row and a line on the right; a repeated series under Bold in French under a
+  highlight), a sort by the stack's total and twelve refused specs. Unit tests
+  `small_multiples_draw_a_panel_per_facet_value`, `a_mark_on_the_right_axis_has_its_own_scale`,
+  `a_percent_stack_fills_every_row_alike`, `sorting_by_the_stack_orders_rows_by_their_total`,
+  `small_multiples_axes_and_percent_stacks_are_checked`.
   Three label dates with their category's format string (since 1.1.3.0).
   The Rust layout is held to `spec_golden.json` (`BICRAFT_BLESS=1` rewrites it); the visual's
   `spec.ts`, compiled by `bicraft_tsbuild`, runs under Node when Node is on the PATH and must give
@@ -346,3 +442,23 @@ were seen in Desktop 2.159.1231.0 that day ([community-visuals.md](../community-
 Runtime, "Seen in Desktop"); its landing page and high contrast were not checked there. The same
 run measured the visual's frame under Desktop's classic title at (5, 21), the visual's size less
 10 × 26 px; the renderer now lays the spec out there (it was 4 px lower).
+
+### 1.7.0.0 in Desktop (2026-12-02)
+
+Power BI Desktop 2.160.1151.0 (Store edition, French UI), 2026-12-02, from a PBIX `bicraft` wrote
+(synthetic `#table` data: six categories, three regions, two measures), driven by input events
+and read through the WebView2 DevTools port (DOM text and ARIA of the report and of the visuals'
+sandbox frames, screenshots). Four Spec visuals: bars faceted by region (shared scales), a bar and
+a line on the right axis, a 100 % stack and stacked bars sorted by the stack's total, descending,
+with labels.
+
+- **Drawing.** Each drew the same panels, marks, ticks and labels as `bicraft-cli render --lang
+  fr-FR`: the grid of titled panels over the same categories and domains, the right axis's
+  ticks right of the plot, the percent axis, the stacked bars in descending total order.
+- **Small multiples.** Desktop hands the category and the facet field as the two grouping roles
+  of one categorical `select`, as the visual expects. A click on the bar of `e` in the `South`
+  panel filters the page's table to the one row (e, South) and highlights the other Spec
+  visuals; its tooltip lists the category, both measures and the region.
+- **Format pane.** Spécification, Étiquettes de données, Axe X, Axe Y, Légende, Style.
+
+No difference found. High contrast and the landing page were not checked.

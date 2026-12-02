@@ -9,8 +9,8 @@ pub(crate) const DEF: Def = Def {
     guid: "bicraftWaterfallPlus3C5E7A9B1D2F4A6C8E0B",
     name: "bicraftWaterfallPlus",
     display_name: "BIcraft Waterfall+",
-    version: "1.0.4.0",
-    description: "A waterfall: a running total step by step with subtotals, a total and a target, vertical or horizontal, coloured by sign, category or rule; several measures become the steps (BIcraft, docs/formats/chart-pack.md)",
+    version: "1.0.8.0",
+    description: "A waterfall: a running total step by step with subtotals, a total and a target, vertical or horizontal, coloured by sign, category or rule; several measures become the steps, each broken down by category or not (BIcraft, docs/formats/chart-pack.md)",
     roles: &[
         Role {
             name: "category",
@@ -72,6 +72,12 @@ pub(crate) const DEF: Def = Def {
                     display: "Connectors",
                     kind: PropKind::Bool,
                     key: "showConnectors",
+                },
+                Prop {
+                    name: "breakdown",
+                    display: "Break each measure down by category",
+                    kind: PropKind::Bool,
+                    key: "breakdown",
                 },
             ],
         },
@@ -160,7 +166,26 @@ pub(crate) const DEF: Def = Def {
                 key: "targetFill",
             }],
         },
+        Object {
+            name: "valueAxis",
+            display: "Y axis",
+            props: &[
+                Prop {
+                    name: "start",
+                    display: "Start",
+                    kind: PropKind::Numeric,
+                    key: "yStart",
+                },
+                Prop {
+                    name: "end",
+                    display: "End",
+                    kind: PropKind::Numeric,
+                    key: "yEnd",
+                },
+            ],
+        },
     ],
+    text: &["labels", "x", "y"],
     visual_ts: include_str!("waterfall_visual.ts"),
     layout_ts: ("waterfall.ts", include_str!("waterfall.ts")),
     categorical,

@@ -581,3 +581,58 @@ fn the_refresh_info_table_becomes_fields_to_bind() {
     let f = h.state().form.as_ref().unwrap();
     assert!(matches!(f.result, Some(Ok(_))), "{:?}", f.result);
 }
+
+/// G127: the commands the UI already runs by an interaction (as you type, on hover, from a step's
+/// gear) and the agent primitives have no ribbon button; the palette lists each one, found by its
+/// id, with "Palette" as its place, and Enter runs it as any other.
+#[test]
+fn interaction_and_agent_commands_are_in_the_palette_not_on_the_ribbon() {
+    const PALETTE_ONLY: [&str; 21] = [
+        // run by an interaction
+        "m.complete",
+        "m.signature",
+        "m.hover",
+        "m.validate",
+        "query.edit_step",
+        "query.preview",
+        "dax.validate",
+        "dax.validate_query",
+        // agent primitives
+        "query.steps",
+        "query.apply_step",
+        "expression.add",
+        "expression.set",
+        "table.set_data",
+        "sources.list",
+        "env.list",
+        "report_measure.list",
+        "translation.list",
+        "theme.get",
+        "visual.fix_query_refs",
+        "report.rebind",
+        "report.remove_reference",
+    ];
+    let mut h = app_with("en-US", Caller::Editor, session);
+    let ribbon = ribbon::ribbon_ids();
+    for id in PALETTE_ONLY {
+        assert!(!ribbon.contains(&id), "{id} is still a ribbon button");
+        assert_eq!(
+            registry::find(id).map(|c| c.at),
+            Some(registry::At::Palette),
+            "{id}"
+        );
+        let rows = palette::rows(h.state(), id);
+        let row = rows
+            .iter()
+            .find(|r| r.id == id)
+            .expect("the palette finds it by its id");
+        assert_eq!(row.path, "Palette", "{id}");
+    }
+    // found and run from the keyboard: Current theme reads the report's theme
+    palette_key(&mut h);
+    type_text(&mut h, "theme.get");
+    assert_eq!(first_row(&h).id, "theme.get");
+    h.key_press(Key::Enter);
+    steps(&mut h, 5);
+    assert_eq!(sent_ids(&h).last(), Some(&"theme.get"));
+}

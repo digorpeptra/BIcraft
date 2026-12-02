@@ -7,12 +7,13 @@ import powerbi from "powerbi-visuals-api";
 import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructorOptions;
 import IVisual = powerbi.extensibility.visual.IVisual;
 import { Point, PackVisual, RoleColumn, formatsOf, idOf, roleColumn, rowsOf, tipLine } from "./base";
-import { Hit, Out } from "./kit";
+import { Hit, Out, optNum } from "./kit";
+import { TextShown } from "./runtime/textsettings";
 import { SERIES_COLORS, layoutMekko } from "./mekko";
 import { objectValue } from "./runtime/data";
 import { formatNumber } from "./runtime/format";
-import { card, color, group, model, number, toggle, withLook } from "./runtime/formatting";
-import { color as colorOf } from "./runtime/style";
+import { card, color, group, number, toggle } from "./runtime/formatting";
+import { Look, color as colorOf } from "./runtime/style";
 import { pick } from "./runtime/strings";
 
 const SHARE = { en: "Share of the category", fr: "Part de la catégorie" };
@@ -46,6 +47,7 @@ export class Visual extends PackVisual implements IVisual {
             // unset: the look's text size, as report.render draws it
             fontSize: objectValue(dv, "labels", "fontSize", NaN),
             showLegend: objectValue(dv, "legend", "show", true),
+            legendPosition: objectValue(dv, "legend", "position", "Top"),
             sortColumns: objectValue(dv, "columns", "sort", false),
             widthAxis: objectValue(dv, "columns", "widthAxis", false),
         };
@@ -69,6 +71,17 @@ export class Visual extends PackVisual implements IVisual {
         };
     }
 
+    protected textShown(text: any, k: Look): { [part: string]: TextShown } {
+        const input = this.input(this.dataView);
+        const o = (input && input.options) || {};
+        return {
+            labels: this.shownText(text, "labels", optNum(o, "fontSize", 8, 20, k.value), k.label, o.showLabels !== false),
+            x: this.shownText(text, "x", k.tick, k.text, true),
+            y: this.shownText(text, "y", k.tick, k.text, true),
+            legend: this.shownText(text, "legend", k.name, k.label, o.showLegend !== false),
+        };
+    }
+
     public getFormattingModel(): powerbi.visuals.FormattingModel {
         const dv = this.dataView;
         const fr = this.locale.toLowerCase().startsWith("fr");
@@ -79,7 +92,7 @@ export class Visual extends PackVisual implements IVisual {
             ]),
         ]);
         const legend = card("legend", fr ? "Légende" : "Legend", [
-            group("legend_group", fr ? "Légende" : "Legend", [toggle("legend", "show", fr ? "Afficher" : "Show", objectValue(dv, "legend", "show", true))]),
+            group("legend_group", fr ? "Légende" : "Legend", [toggle("legend", "show", fr ? "Afficher" : "Show", objectValue(dv, "legend", "show", true)), this.legendPositionRow()]),
         ]);
         const columns = card("columns", fr ? "Colonnes" : "Columns", [
             group("columns_group", fr ? "Colonnes" : "Columns", [
@@ -93,6 +106,6 @@ export class Visual extends PackVisual implements IVisual {
             swatches.push(color("colors", "series" + i, (fr ? "Série " : "Series ") + i, objectValue(dv, "colors", "series" + i, colorOf(k, i - 1))));
         }
         const colors = card("colors", fr ? "Couleurs" : "Colors", [group("colors_group", fr ? "Couleurs" : "Colors", swatches)]);
-        return model(withLook([colors, labels, legend, columns], this.locale, k, this.paletteOption())) as any;
+        return this.pane([colors, labels, legend, columns]) as any;
     }
 }

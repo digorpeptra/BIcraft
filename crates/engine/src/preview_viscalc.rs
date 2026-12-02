@@ -28,6 +28,8 @@ use super::{Ctx, Item, matrix, out_json, show};
 const MAX_LEVELS: usize = 36;
 /// Nesting limit of an evaluated expression.
 const MAX_DEPTH: usize = 96;
+/// Most cells of a densified level of the visual matrix.
+const MAX_DENSE: usize = 1_000_000;
 /// Most cells one function call visits (a running sum over a long axis is quadratic).
 const MAX_VISITS: usize = 20_000_000;
 
@@ -403,6 +405,83 @@ impl Matrix {
             .filter(|r| level.rows.get(*r).is_some_and(|x| self.key(lv, x) == k))
             .collect()
     }
+}
+
+/// Densifies the levels that cross both axes, as the engine's visual shape does (Desktop 2.160,
+/// `DENSIFY`): every member of the row axis (with its small multiple) meets every member of the
+/// column axis, the cells without data blank, so a walk along an axis passes them
+/// (`FIRST([x], ROWS)` in a column whose first row has no data is blank). The cells added are
+/// evaluated like the others and not shown. False when a level would exceed [`MAX_DENSE`] cells
+/// (then nothing is added).
+fn densify(m: &mut Matrix) -> bool {
+    let mut lvs: Vec<Lv> = m
+        .levels
+        .keys()
+        .copied()
+        .filter(|lv| lv.0 > 0 && lv.1 > 0)
+        .collect();
+    lvs.sort_unstable();
+    let mut added: Vec<(Lv, Vec<Vec<V>>)> = Vec::new();
+    for lv in lvs {
+        let Some(level) = m.levels.get(&lv) else { continue };
+        let width = level.rows.first().map_or(0, Vec::len);
+        let row_fields: Vec<usize> = m
+            .pages
+            .iter()
+            .take(lv.2)
+            .chain(m.rows.iter().take(lv.0))
+            .copied()
+            .collect();
+        let col_fields: Vec<usize> = m.cols.iter().take(lv.1).copied().collect();
+        let mut row_members: Vec<Vec<V>> = Vec::new();
+        let mut col_members: Vec<Vec<V>> = Vec::new();
+        let mut seen_r = std::collections::HashSet::new();
+        let mut seen_c = std::collections::HashSet::new();
+        for r in &level.rows {
+            let pick = |fs: &[usize]| -> Vec<V> {
+                fs.iter()
+                    .map(|f| r.get(*f).cloned().unwrap_or(V::Blank))
+                    .collect()
+            };
+            let (a, b) = (pick(&row_fields), pick(&col_fields));
+            let ka: Vec<String> = a.iter().map(V::key).collect();
+            let kb: Vec<String> = b.iter().map(V::key).collect();
+            if seen_r.insert(ka) {
+                row_members.push(a);
+            }
+            if seen_c.insert(kb) {
+                col_members.push(b);
+            }
+        }
+        if row_members.len().saturating_mul(col_members.len()) > MAX_DENSE {
+            return false;
+        }
+        let mut rows = Vec::new();
+        for a in &row_members {
+            for b in &col_members {
+                let mut r = vec![V::Blank; width];
+                for (f, x) in row_fields.iter().zip(a).chain(col_fields.iter().zip(b)) {
+                    if let Some(slot) = r.get_mut(*f) {
+                        *slot = x.clone();
+                    }
+                }
+                if !level.index.contains_key(&m.key(lv, &r)) {
+                    rows.push(r);
+                }
+            }
+        }
+        added.push((lv, rows));
+    }
+    for (lv, rows) in added {
+        let keys: Vec<String> = rows.iter().map(|r| m.key(lv, r)).collect();
+        if let Some(level) = m.levels.get_mut(&lv) {
+            for (r, k) in rows.into_iter().zip(keys) {
+                level.index.insert(k, level.rows.len());
+                level.rows.push(r);
+            }
+        }
+    }
+    true
 }
 
 /// The depth of `lv` on axis `ax`.
@@ -1543,9 +1622,10 @@ impl Eval<'_> {
                     _ => (false, 0),
                 };
                 let w = self.walk_args(args, from)?;
-                // a total of the walked axes has no rank
+                // a total of the walked axes is alone in its partition: rank and row number 1
+                // (Desktop 2.160; Learn's pages say blank)
                 if w.axes.iter().all(|a| self.m.kept_on(lv, *a) == 0) {
-                    return Ok(V::Blank);
+                    return Ok(V::Num(1.0));
                 }
                 let wk = self.walk(lv, row, &w, env, d)?;
                 if up == "ROWNUMBER" {
@@ -1971,6 +2051,12 @@ pub(super) fn apply(
                 }
             }
         }
+    }
+    if aligned && !sp.calcs.is_empty() && !densify(&mut m) {
+        notes.push(format!(
+            "more than {MAX_DENSE} cells: the visual matrix is not densified (calculations skip the \
+             member combinations without data)"
+        ));
     }
     let results: Results = if aligned {
         evaluate(&mut m, sp)

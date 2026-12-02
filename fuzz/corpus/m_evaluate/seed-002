@@ -1,0 +1,1 @@
+Table.FromRecords({[CustomerID = 1, Name = "Bob", Revenue = 200], [CustomerID = 2, Name = "Jim", Revenue = 100]})

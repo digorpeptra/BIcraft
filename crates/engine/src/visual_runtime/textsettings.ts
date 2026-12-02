@@ -120,7 +120,7 @@ export function mergeText(base: any, own: any): any {
 }
 
 /** What one text element shows in the pane: its settings as drawn. */
-export interface TextShown { show: boolean; size: number; family: string; color: string; bold: boolean; italic: boolean; underline: boolean; units?: number; decimals?: number | null; }
+export interface TextShown { show: boolean; size: number; family: string; color: string; bold: boolean; italic: boolean; underline: boolean; units?: number; decimals?: number | null; numbers?: boolean; }
 
 /** The family shown when the settings give none (the visual's own stack starts with it). */
 const DEFAULT_FAMILY = "Segoe UI";
@@ -185,12 +185,10 @@ export function textCards(locale: string, shown: { [part: string]: TextShown }):
     const lb = shown.labels;
     if (lb) {
         cards.push(switched("labels", L("Data labels", "Étiquettes de données"), lb.show, [
-            group("labels_values", L("Values", "Valeurs"), [
-                fontRow("labels", "", font, lb),
-                color("labels", "color", ink, lb.color),
-                unitsRow("labels", units, lb.units || 0),
-                decimalsRow("labels", decimals, lb.decimals, auto),
-            ]),
+            // labels that are not numbers (names) take no display units or decimals
+            group("labels_values", L("Values", "Valeurs"), [fontRow("labels", "", font, lb), color("labels", "color", ink, lb.color)].concat(
+                lb.numbers === false ? [] : [unitsRow("labels", units, lb.units || 0), decimalsRow("labels", decimals, lb.decimals, auto)],
+            )),
         ]));
     }
     const axis = (uid: string, name: string, part: string, title: string, numbers: boolean) => {
@@ -219,4 +217,59 @@ export function textCards(locale: string, shown: { [part: string]: TextShown }):
         ]));
     }
     return cards;
+}
+
+/** The properties a slice writes (a font row writes several). */
+function written(s: Slice): string[] {
+    const props = s && s.control && s.control.properties ? s.control.properties : {};
+    const out: string[] = [];
+    const add = (d: any) => {
+        if (d && typeof d.objectName === "string" && typeof d.propertyName === "string") {
+            out.push(`${d.objectName}.${d.propertyName}`);
+        }
+    };
+    add(props.descriptor);
+    for (const k of Object.keys(props)) {
+        if (props[k] && typeof props[k] === "object") {
+            add(props[k].descriptor);
+        }
+    }
+    return out;
+}
+
+/**
+ * `cards` (a visual's own) with the text cards of `shown` (`textCards`): a text card whose uid
+ * the visual already has (its own Data labels or Legend card) joins it, the text card's groups
+ * after the visual's, the visual's slices that write a property the text card writes left out,
+ * and the text card's show switch in the header.
+ */
+export function withText(cards: Card[], locale: string, shown: { [part: string]: TextShown }): Card[] {
+    const out = cards.slice();
+    for (const tc of textCards(locale, shown)) {
+        const at = out.findIndex((c) => c.uid === tc.uid);
+        if (at < 0) {
+            out.push(tc);
+            continue;
+        }
+        const own = out[at];
+        const taken: string[] = [];
+        const toggle = (tc as any).topLevelToggle;
+        for (const s of (toggle ? [toggle] : []).concat(...tc.groups.map((g) => g.slices))) {
+            taken.push(...written(s));
+        }
+        const kept: Group[] = [];
+        for (const g of own.groups) {
+            const slices = g.slices.filter((s) => !written(s).some((p) => taken.indexOf(p) >= 0));
+            if (slices.length > 0) {
+                kept.push(group(g.uid, g.displayName, slices));
+            }
+        }
+        const merged: any = card(own.uid, own.displayName, kept.concat(tc.groups));
+        if (toggle) {
+            merged.topLevelToggle = toggle;
+            merged.revertToDefaultDescriptors = merged.revertToDefaultDescriptors.concat([toggle.control.properties.descriptor]);
+        }
+        out[at] = merged as Card;
+    }
+    return out;
 }

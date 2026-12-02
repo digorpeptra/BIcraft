@@ -74,7 +74,7 @@ fn dax_query_view_screenshots() {
             "DEFINE\n    MEASURE Sales[Average] = DIVIDE([Total], [Lines])\n    MEASURE Sales[Lines] = COUNTROWS(Sales)\n    MEASURE Sales[Total] = SUM(Sales[Amount]) * 1.2\n\nEVALUATE\n    ROW(\"Average\", [Average], \"Lines\", [Lines])",
         );
         run_and_wait(&mut h);
-        dax_query::apply(h.state_mut(), Some("Lines"));
+        dax_query::apply(h.state_mut(), Some(("Lines", false)));
         wait(&mut h, "the update", |a| {
             a.cmd.dax_query.active_tab().is_some_and(|q| q.note.is_some())
         });

@@ -663,7 +663,9 @@ impl Interp {
                 Func::Closure { params, .. } => params.len(),
                 Func::Builtin(b) => b.max,
                 Func::Native(super::value::Native::Comparer { .. }) => 2,
-                Func::Native(super::value::Native::Typed(t, _)) => t.ext().sig.map_or(0, |s| s.params.len()),
+                Func::Native(
+                    super::value::Native::Typed(t, _) | super::value::Native::ScalarVector(t, _),
+                ) => t.ext().sig.map_or(0, |s| s.params.len()),
                 Func::Native(_) => 1,
                 Func::Connector(_) => 3,
             },

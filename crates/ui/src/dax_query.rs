@@ -428,15 +428,18 @@ pub fn cancel(app: &mut App) {
     );
 }
 
-/// A `MEASURE Table[Name] =` of the query's DEFINE block.
+/// A `MEASURE Table[Name] =` or a `FUNCTION Name =` of the query's DEFINE block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Lens {
+    /// The measure's table (empty for a function).
     pub table: String,
     pub name: String,
-    /// Byte offset of `MEASURE`.
+    /// Byte offset of `MEASURE` or `FUNCTION`.
     pub at: usize,
-    /// The model has a measure of that name.
+    /// The model has a measure (a function) of that name.
     pub exists: bool,
+    /// A `DEFINE FUNCTION` (a user-defined function), not a measure.
+    pub function: bool,
 }
 
 /// The measures `text` defines (between DEFINE and the first EVALUATE), each with whether the
@@ -465,9 +468,35 @@ pub fn lenses(text: &str, snap: Option<&Value>) -> Vec<Lens> {
         .filter_map(|m| m.get("name").and_then(Value::as_str))
         .map(str::to_lowercase)
         .collect();
+    let functions: Vec<String> = snap
+        .and_then(|s| s.pointer("/model/functions"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|f| f.get("name").and_then(Value::as_str))
+        .map(str::to_lowercase)
+        .collect();
     let mut out = Vec::new();
     let mut i = start + 1;
     while i < toks.len() && !word(i, "EVALUATE") {
+        if word(i, "FUNCTION")
+            && let (Some(n), Some(eq)) = (toks.get(i + 1), toks.get(i + 2))
+            && n.class == Class::Plain
+            && text.get(eq.range.clone()) == Some("=")
+        {
+            let name = text.get(n.range.clone()).unwrap_or("").to_string();
+            if !name.is_empty() && out.len() < 10_000 {
+                out.push(Lens {
+                    table: String::new(),
+                    exists: functions.contains(&name.to_lowercase()),
+                    name,
+                    at: toks.get(i).map_or(0, |t| t.range.start),
+                    function: true,
+                });
+            }
+            i += 3;
+            continue;
+        }
         if word(i, "MEASURE")
             && let (Some(t), Some(c), Some(eq)) = (toks.get(i + 1), toks.get(i + 2), toks.get(i + 3))
             && t.class == Class::Table
@@ -489,6 +518,7 @@ pub fn lenses(text: &str, snap: Option<&Value>) -> Vec<Lens> {
                     name,
                     at,
                     exists,
+                    function: false,
                 });
             }
             i += 4;
@@ -499,24 +529,32 @@ pub fn lenses(text: &str, snap: Option<&Value>) -> Vec<Lens> {
     out
 }
 
-/// What a lens says: `Update model: Add new measure` or `… Overwrite measure`.
-pub fn lens_text(exists: bool, l: Lang) -> &'static str {
-    if exists {
-        l.t(
+/// What a lens says: `Update model: Add new measure` or `… Overwrite measure` (`… function`
+/// for a `DEFINE FUNCTION`).
+pub fn lens_text(lens: &Lens, l: Lang) -> &'static str {
+    match (lens.function, lens.exists) {
+        (false, true) => l.t(
             "Update model: Overwrite measure",
             "Mettre à jour le modèle : remplacer la mesure",
-        )
-    } else {
-        l.t(
+        ),
+        (false, false) => l.t(
             "Update model: Add new measure",
             "Mettre à jour le modèle : ajouter la mesure",
-        )
+        ),
+        (true, true) => l.t(
+            "Update model: Overwrite function",
+            "Mettre à jour le modèle : remplacer la fonction",
+        ),
+        (true, false) => l.t(
+            "Update model: Add new function",
+            "Mettre à jour le modèle : ajouter la fonction",
+        ),
     }
 }
 
-/// A lens's accessible label: its text and the measure.
+/// A lens's accessible label: its text and the measure or function.
 pub fn lens_label(lens: &Lens, l: Lang) -> String {
-    format!("{} {}", lens_text(lens.exists, l), lens.name)
+    format!("{} {}", lens_text(lens, l), lens.name)
 }
 
 /// The view's tool bar button for every lens.
@@ -593,8 +631,9 @@ pub fn run(app: &mut App) {
     }
 }
 
-/// Update model for measure `only` (every DEFINE MEASURE when `None`) of the tab shown.
-pub fn apply(app: &mut App, only: Option<&str>) {
+/// Update model for the measure or function `only` (`(name, is a function)`; every DEFINE MEASURE and
+/// DEFINE FUNCTION when `None`) of the tab shown.
+pub fn apply(app: &mut App, only: Option<(&str, bool)>) {
     let l = app.lang;
     let snap = app.loaded.as_ref().map(|x| x.snap.clone());
     let Some(tab) = app.cmd.dax_query.current(l) else {
@@ -603,8 +642,8 @@ pub fn apply(app: &mut App, only: Option<&str>) {
     if lenses(&tab.text, snap.as_deref()).is_empty() {
         app.status = l
             .t(
-                "The query defines no measure (DEFINE MEASURE Table[Name] = …).",
-                "La requête ne définit aucune mesure (DEFINE MEASURE Table[Nom] = …).",
+                "The query defines no measure or function (DEFINE MEASURE Table[Name] = …, DEFINE FUNCTION Name = …).",
+                "La requête ne définit aucune mesure ni fonction (DEFINE MEASURE Table[Nom] = …, DEFINE FUNCTION Nom = …).",
             )
             .to_string();
         return;
@@ -612,8 +651,8 @@ pub fn apply(app: &mut App, only: Option<&str>) {
     let (id, query) = (tab.id, tab.text.clone());
     tab.note = None;
     let mut params = json!({"query": query});
-    if let Some(name) = only {
-        params["measures"] = json!([name]);
+    if let Some((name, function)) = only {
+        params[if function { "functions" } else { "measures" }] = json!([name]);
     }
     app.run(Call { id: APPLY, params }, Then::DaxQuery(Step::Apply(id)));
 }
@@ -785,7 +824,30 @@ fn result(v: &Value) -> Res {
 fn applied_text(v: &Value, l: Lang) -> String {
     let n = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
     let (added, updated, unchanged) = (n("added"), n("updated"), n("unchanged"));
+    // the functions added, counted apart from the measures
+    let functions = v
+        .get("changes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|c| c.get("function").is_some() && c.get("action").and_then(Value::as_str) == Some("added"))
+        .count();
+    let functions = u64::try_from(functions).unwrap_or(u64::MAX);
+    let added = added.saturating_sub(functions);
     let mut parts = Vec::new();
+    if functions > 0 {
+        parts.push(match l {
+            Lang::En => format!(
+                "{functions} {} added",
+                if functions == 1 { "function" } else { "functions" }
+            ),
+            Lang::Fr => format!(
+                "{functions} {} ajoutée{}",
+                if functions == 1 { "fonction" } else { "fonctions" },
+                if functions == 1 { "" } else { "s" }
+            ),
+        });
+    }
     if added > 0 {
         parts.push(match l {
             Lang::En => format!(
@@ -862,7 +924,7 @@ pub fn keys(app: &mut App, ui: &Ui) -> bool {
 enum Act {
     None,
     Run,
-    Apply(Option<String>),
+    Apply(Option<(String, bool)>),
     Format,
     Cancel,
     DataPane,
@@ -951,7 +1013,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     match act {
         Act::None => {}
         Act::Run => run(app),
-        Act::Apply(only) => apply(app, only.as_deref()),
+        Act::Apply(only) => apply(app, only.as_ref().map(|(n, f)| (n.as_str(), *f))),
         Act::Format => format(app),
         Act::Cancel => cancel(app),
         Act::DataPane => {
@@ -1002,8 +1064,8 @@ fn tool_bar(app: &mut App, ui: &mut Ui, lenses: usize, act: &mut Act) {
             Err(e) => e.clone(),
             Ok(()) if lenses == 0 => l
                 .t(
-                    "Define measures in the query first (DEFINE MEASURE Table[Name] = …)",
-                    "Définissez d'abord des mesures dans la requête (DEFINE MEASURE Table[Nom] = …)",
+                    "Define measures or functions in the query first (DEFINE MEASURE Table[Name] = …)",
+                    "Définissez d'abord des mesures ou des fonctions dans la requête (DEFINE MEASURE Table[Nom] = …)",
                 )
                 .to_string(),
             Ok(()) => l
@@ -1208,7 +1270,7 @@ fn editor_ui(app: &mut App, ui: &mut Ui, rect: Rect, lens_list: &[Lens], act: &m
         if y < inner.min.y + 10.0 || y > inner.max.y - 10.0 {
             continue;
         }
-        let label = lens_text(lens.exists, l);
+        let label = lens_text(lens, l);
         let w = ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), font.clone(), t.text).size().x) + 30.0;
         let r = if crate::dax_query_tools::lift_range(&text, lens.at).is_some() {
             // on its own line above the measure, from MEASURE's column
@@ -1257,9 +1319,13 @@ fn editor_ui(app: &mut App, ui: &mut Ui, rect: Rect, lens_list: &[Lens], act: &m
         );
         let full = lens_label(lens, l);
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, apply_ok, &full));
-        let tip = format!("{label} {}[{}]", lens.table, lens.name);
+        let tip = if lens.function {
+            format!("{label} {}", lens.name)
+        } else {
+            format!("{label} {}[{}]", lens.table, lens.name)
+        };
         if resp.on_hover_text(tip).clicked() && apply_ok {
-            *act = Act::Apply(Some(lens.name.clone()));
+            *act = Act::Apply(Some((lens.name.clone(), lens.function)));
         }
     }
 }

@@ -411,6 +411,94 @@ impl Read {
     }
 }
 
+/// An Explain by measure (or summarized column) evaluated per Expand by row: (its value, the
+/// row's target cell) pairs. A numeric target reads (Expand by…) → [target, measure]; a
+/// categorical one joins the measure per Expand by row with the class counts per (Expand by…,
+/// class), so each row of the target's table counts once, valued with its Expand by row's
+/// measure. `Ok(None)`: a query had more than [`FIELD_ROWS`] rows.
+#[allow(clippy::too_many_arguments)]
+fn measure_cells(
+    s: &Session,
+    st: &mut State,
+    v: &Visual,
+    applied: &filters::Applied,
+    limits: &PreviewLimits,
+    base: u64,
+    read: &Read,
+    details: &[FieldRef],
+    x: &FieldRef,
+    class: &str,
+) -> Result<Option<Vec<(f64, Cell)>>, String> {
+    let mut out: Vec<(f64, Cell)> = Vec::new();
+    match read {
+        Read::PerRow { value, .. } => {
+            let (rows, truncated) = query(
+                s,
+                st,
+                v,
+                applied,
+                limits,
+                base,
+                details,
+                &[value.clone(), x.clone()],
+            )?;
+            if truncated {
+                return Ok(None);
+            }
+            let d = details.len();
+            for r in &rows {
+                if let (Some(y), Some(m)) = (num(r.get(d)), num(r.get(d + 1))) {
+                    out.push((m, Cell::one(y)));
+                }
+            }
+        }
+        Read::Class { column, count } => {
+            let d = details.len();
+            let (mrows, truncated) =
+                query(s, st, v, applied, limits, base, details, std::slice::from_ref(x))?;
+            if truncated {
+                return Ok(None);
+            }
+            let row_key =
+                |r: &[Value]| -> String { r.iter().take(d).map(key_text).collect::<Vec<_>>().join("\u{1}") };
+            let at: HashMap<String, f64> = mrows
+                .iter()
+                .filter_map(|r| num(r.get(d)).map(|m| (row_key(r), m)))
+                .collect();
+            let mut groups = details.to_vec();
+            groups.push(column.clone());
+            let (rows, truncated) = query(
+                s,
+                st,
+                v,
+                applied,
+                limits,
+                base,
+                &groups,
+                std::slice::from_ref(count),
+            )?;
+            if truncated {
+                return Ok(None);
+            }
+            for r in &rows {
+                let Some(m) = at.get(&row_key(r)) else { continue };
+                let n = num(r.get(d + 1)).unwrap_or(0.0);
+                let k = if r.get(d).map(key_text).as_deref() == Some(class) {
+                    n
+                } else {
+                    0.0
+                };
+                let c = Cell::from_counts(n, k);
+                if c.n > 0.0 {
+                    out.push((*m, c));
+                }
+            }
+        }
+        Read::Moments(..) => return Ok(Some(Vec::new())),
+    }
+    Ok(Some(out))
+}
+
 /// The estimate of one visual: `Ok` complete (cached), `Err` cut by the time budget.
 #[allow(clippy::too_many_arguments)]
 fn estimate(
@@ -479,7 +567,10 @@ fn estimate(
     };
     let mut notes: Vec<String> = Vec::new();
     if spec.categorical && !details.is_empty() {
-        notes.push("Expand by is ignored for a categorical target".into());
+        notes.push(
+            "for a categorical target, Expand by sets the rows at which Explain by measures are evaluated; columns are counted per row of the target's table"
+                .into(),
+        );
     }
 
     // the class of a categorical target: as saved, else the first value in order
@@ -522,6 +613,8 @@ fn estimate(
 
     // one query per explain-by field
     let mut analysed: Vec<(usize, bool, stats::FieldResult, Vec<Value>)> = Vec::new();
+    // Explain by measures (evaluated per Expand by row): not in the segments' joint query
+    let mut measures: Vec<usize> = Vec::new();
     let mut overall = Cell::default();
     for (n, i) in spec.explain_by.iter().enumerate() {
         if n >= MAX_FIELDS {
@@ -538,8 +631,32 @@ fn estimate(
             ));
         }
         let Some(x) = field(*i) else { continue };
+        if matches!(x, FieldRef::Measure { .. } | FieldRef::Aggregation { .. }) {
+            if details.is_empty() {
+                notes.push(format!(
+                    "field {i}: a measure in Explain by is analyzed only with an Expand by field: its rows are the observations"
+                ));
+                continue;
+            }
+            match measure_cells(s, st, v, &applied, limits, base, &read, &details, &x, &class) {
+                Ok(Some(nums)) => {
+                    let total = nums.iter().fold(Cell::default(), |a, (_, c)| a.merge(c));
+                    if total.n > overall.n {
+                        overall = total;
+                    }
+                    let fc = FieldCells::Numbers(nums);
+                    analysed.push((*i, true, stats::analyse_field(*i, &fc, spec.goal), Vec::new()));
+                    measures.push(*i);
+                }
+                Ok(None) => notes.push(format!("field {i}: more than {FIELD_ROWS} rows, not analyzed")),
+                Err(e) => notes.push(format!("field {i}: {e}")),
+            }
+            continue;
+        }
         let FieldRef::Column { table, column } = &x else {
-            notes.push(format!("field {i}: only columns are analyzed in Explain by"));
+            notes.push(format!(
+                "field {i}: only columns and measures are analyzed in Explain by"
+            ));
             continue;
         };
         let numeric = is_numeric_type(&data_type_name(model, table, column));
@@ -600,7 +717,7 @@ fn estimate(
     // top segments: the strongest fields first, then the others in order
     let mut seg_fields: Vec<usize> = Vec::new();
     for f in ranked.iter().map(|r| r.field).chain(analysed.iter().map(|a| a.0)) {
-        if !seg_fields.contains(&f) && seg_fields.len() < SEGMENT_FIELDS {
+        if !seg_fields.contains(&f) && !measures.contains(&f) && seg_fields.len() < SEGMENT_FIELDS {
             seg_fields.push(f);
         }
     }

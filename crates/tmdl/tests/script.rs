@@ -81,3 +81,30 @@ fn bad_scripts_are_errors_with_their_line() {
     assert_eq!(line("createOrReplace\n\ttable Sales\n\t\tmeasure 'x = 1\n"), 3);
     assert!(script(&model(), &[Scripted::Table("Nope".into())]).is_err());
 }
+
+/// G98: under `ref table`, `ref measure` / `ref calculationGroup` carry nested objects applied
+/// alone, read with their definitions; a property under a `ref` is refused.
+#[test]
+fn nested_objects_under_a_ref_member_are_read_alone() {
+    let text = "createOrReplace\n\n\tref table Sales\n\n\t\tref measure Total\n\t\t\tkpi\n\t\t\t\ttargetExpression = 100\n\n\t\t\tannotation Note = checked\n\n\tref table Time\n\n\t\tref calculationGroup\n\t\t\tcalculationItem YTD = TOTALYTD(SELECTEDMEASURE(), 'Date'[Date])\n";
+    let read = read_script(text).unwrap();
+    let sales = &read.entries[0];
+    assert_eq!(sales.members.len(), 1);
+    let total = &sales.members[0];
+    assert!(total.is_ref);
+    assert_eq!(total.name.as_deref(), Some("Total"));
+    let kinds: Vec<&str> = total.children.iter().map(|c| c.kind.as_str()).collect();
+    assert_eq!(kinds, ["kpi", "annotation"]);
+    let m = &read.model.tables[0].measures[0];
+    assert_eq!(m.name, "Total");
+    assert!(m.extra.get("kpi").is_some(), "{m:?}");
+    assert_eq!(m.annotations[0].name, "Note");
+    let group = &read.entries[1].members[0];
+    assert!(group.is_ref && group.kind == "calculationgroup");
+    assert_eq!(group.children[0].name.as_deref(), Some("YTD"));
+    let t = read.model.tables.iter().find(|t| t.name == "Time").unwrap();
+    assert_eq!(t.extra["calculationGroup"]["calculationItems"][0]["name"], "YTD");
+    // a property under a ref member: not applied alone
+    let bad = "createOrReplace\n\tref table Sales\n\t\tref measure Total\n\t\t\tformatString: 0\n";
+    assert!(read_script(bad).is_err());
+}

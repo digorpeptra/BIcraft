@@ -4,14 +4,20 @@
 //! the box, the values beyond as outliers, and the mean. The same layout is in
 //! `crates/engine/src/bvis/box_plot.ts`.
 
-use super::{Data, Opts, PAD, Units, label_width, path, scale, x_axis, y_grid, y_labels};
+use super::{
+    Data, Opts, PAD, Units, density, gutter_extra, label_width, lang_in, path, poly, row_extra, scale,
+    text_at, x_axis, y_grid, y_labels,
+};
 use crate::look::mix;
-use crate::spec::{Prim, clip, domain, inside, line, text};
+use crate::spec::{Prim, clip, domain, dressed, inside, line, text};
 
 /// Most boxes drawn.
 pub const MAX_BOXES: usize = 100;
 /// Most outliers drawn per box.
 pub const MAX_OUTLIERS: usize = 500;
+
+/// Points along each side of a violin.
+const VIOLIN_POINTS: usize = 32;
 
 /// One box's statistics.
 #[derive(Debug, Clone, PartialEq)]
@@ -109,18 +115,30 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     let show_mean = o.flag("box", "mean", true);
     let show_out = o.flag("box", "outliers", true);
     let horizontal = o.flag("box", "horizontal", false);
-    let boxes: Vec<(String, Stats, Vec<usize>)> = groups(d)
+    let notch = o.flag("box", "notch", false);
+    let violin = o.flag("box", "violin", false);
+    let boxes: Vec<(String, Stats, Vec<usize>, Vec<f64>)> = groups(d)
         .into_iter()
-        .filter_map(|(k, v, r)| stats(&v).map(|s| (k, s, r)))
+        .filter_map(|(k, v, r)| stats(&v).map(|s| (k, s, r, v)))
         .collect();
     if boxes.is_empty() {
         return;
     }
     let has_cat = d.col("category", 0).is_some();
+    let lang = lang_in(d);
+    // the category names are the X axis's text, the values the Y axis's (whatever the orientation)
+    let tx = text_at(o.0, "x", k.tick, k.text);
+    let ty = text_at(o.0, "y", k.tick, k.text);
+    let show_x = has_cat && tx.shown(true);
     let mut vals = Vec::new();
-    for (_, s, _) in &boxes {
+    for (_, s, _, _) in &boxes {
         vals.push(s.low);
         vals.push(s.high);
+        if violin {
+            // a violin spans every value
+            vals.push(s.min);
+            vals.push(s.max);
+        }
         if show_mean {
             vals.push(s.mean);
         }
@@ -130,19 +148,28 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     }
     let dom = domain(&vals, false, None, None, 5.0);
     // horizontal: the category names in a column on the left, the values along the bottom
-    let names: Vec<String> = boxes.iter().map(|(n, _, _)| clip(n, 24)).collect();
-    let lw = if horizontal && has_cat {
-        label_width(&names, k.tick, (w - 2.0 * PAD) * 0.4)
+    let names: Vec<String> = boxes.iter().map(|(n, _, _, _)| clip(n, 24)).collect();
+    let lw = if horizontal && show_x {
+        label_width(&names, tx.set.size, (w - 2.0 * PAD) * 0.4)
     } else {
         0.0
     };
-    let left = if horizontal { PAD + lw } else { PAD + 36.0 };
+    let left = if horizontal {
+        PAD + lw
+    } else {
+        PAD + 36.0 + gutter_extra(&k, &ty, &dom, lang)
+    };
     let right = w - PAD;
     let top = if horizontal { PAD } else { PAD + 6.0 };
     let bottom = if horizontal {
-        h - PAD - 18.0
+        h - PAD - 18.0 - row_extra(&k, &ty)
     } else {
-        h - PAD - if has_cat { 18.0 } else { 0.0 }
+        h - PAD
+            - if show_x {
+                18.0 + (tx.set.size - k.tick).max(0.0)
+            } else {
+                0.0
+            }
     };
     if right - left < 8.0 || bottom - top < 8.0 {
         return;
@@ -169,24 +196,72 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         y_grid(out, &k, &dom, left, right, top, bottom);
     }
     let step = if horizontal { bottom - top } else { right - left } / boxes.len() as f64;
-    let bw = (step * 0.5).min(48.0);
-    for (g, (_, s, rows)) in boxes.iter().enumerate() {
+    // with violins, each violin as wide as 80 % of its band (at most 96 px), the box a quarter of it
+    let vw = (step * 0.8).min(96.0);
+    let bw = if violin { vw / 4.0 } else { (step * 0.5).min(48.0) };
+    let line_w = if k.minimal() { 1.0 } else { 1.5 };
+    for (g, (_, s, rows, values)) in boxes.iter().enumerate() {
         let c = if horizontal { top } else { left } + step * (g as f64 + 0.5);
         let first = out.len();
+        if violin {
+            let weighted: Vec<(f64, f64)> = values.iter().map(|v| (*v, 1.0)).collect();
+            if let Some(ds) = density(&weighted, s.min, s.max, VIOLIN_POINTS) {
+                let most = ds.iter().copied().fold(0.0, f64::max);
+                if most > 0.0 {
+                    let at = |i: usize| s.min + (s.max - s.min) * i as f64 / (VIOLIN_POINTS - 1) as f64;
+                    let half = |y: f64| y / most * vw / 2.0;
+                    let mut pts: Vec<(f64, f64)> = ds
+                        .iter()
+                        .enumerate()
+                        .map(|(i, y)| pt(at(i), c - half(*y)))
+                        .collect();
+                    pts.extend(ds.iter().enumerate().rev().map(|(i, y)| pt(at(i), c + half(*y))));
+                    out.push(poly(&pts, &fill, if k.minimal() { 0.2 } else { 0.16 }));
+                    if let Some(p0) = pts.first().copied() {
+                        pts.push(p0);
+                    }
+                    out.push(path(&pts, &fill, line_w));
+                }
+            }
+        }
         out.push(seg(s.low, c, s.q1, c, whisker));
         out.push(seg(s.q3, c, s.high, c, whisker));
         out.push(seg(s.low, c - bw / 4.0, s.low, c + bw / 4.0, whisker));
         out.push(seg(s.high, c - bw / 4.0, s.high, c + bw / 4.0, whisker));
         let (q1, q3) = (pt(s.q1, c - bw / 2.0), pt(s.q3, c + bw / 2.0));
         let bx = out.len();
-        out.push(k.boxed(
-            q1.0.min(q3.0),
-            q1.1.min(q3.1),
-            (q3.0 - q1.0).abs(),
-            (q3.1 - q1.1).abs(),
-            &fill,
-        ));
-        if plain {
+        // a notch: the box narrows to half its width at the median, over median ± 1.58 IQR / √n
+        let nd = 1.58 * (s.q3 - s.q1) / (s.n as f64).sqrt();
+        let (n_lo, n_hi) = ((s.median - nd).max(s.q1), (s.median + nd).min(s.q3));
+        let half = if notch { bw / 4.0 } else { bw / 2.0 };
+        if notch {
+            let (a, b) = (c - bw / 2.0, c + bw / 2.0);
+            let (na, nb) = (c - bw / 4.0, c + bw / 4.0);
+            let mut pts = vec![
+                pt(s.q1, a),
+                pt(n_lo, a),
+                pt(s.median, na),
+                pt(n_hi, a),
+                pt(s.q3, a),
+                pt(s.q3, b),
+                pt(n_hi, b),
+                pt(s.median, nb),
+                pt(n_lo, b),
+                pt(s.q1, b),
+            ];
+            out.push(poly(&pts, &fill, if plain { 0.3 } else { 0.22 }));
+            pts.push(pt(s.q1, a));
+            out.push(path(&pts, &fill, line_w));
+        } else {
+            out.push(k.boxed(
+                q1.0.min(q3.0),
+                q1.1.min(q3.1),
+                (q3.0 - q1.0).abs(),
+                (q3.1 - q1.1).abs(),
+                &fill,
+            ));
+        }
+        if plain && !notch {
             out.push(path(
                 &[
                     pt(s.q3, c - bw / 2.0),
@@ -199,7 +274,7 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
                 1.0,
             ));
         }
-        let (a, b) = (pt(s.median, c - bw / 2.0), pt(s.median, c + bw / 2.0));
+        let (a, b) = (pt(s.median, c - half), pt(s.median, c + half));
         out.push(line(a.0, a.1, b.0, b.1, &median_c, median_w));
         if show_mean {
             let m = pt(s.mean, c);
@@ -228,31 +303,35 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         ];
         u.unit(rows.clone(), stats, &marks);
     }
+    let size = tx.set.size;
     if horizontal {
-        x_axis(out, &k, &dom, left, right, bottom, w);
-        if has_cat {
+        x_axis(out, &k, &dom, left, right, bottom, w, &ty, lang);
+        if show_x {
             for (g, name) in names.iter().enumerate() {
                 let y = top + step * (g as f64 + 0.5);
-                let s = super::fit(name, lw - 6.0, k.tick);
-                out.push(text(left - 6.0, y, s, k.tick, k.text, "end", 0.0));
+                let s = super::fit(name, lw - 6.0, size);
+                out.push(dressed(text(left - 6.0, y, s, size, k.text, "end", 0.0), &tx));
             }
         }
         return;
     }
-    y_labels(out, &k, &dom, left - 4.0, top, bottom);
+    y_labels(out, &k, &dom, left - 4.0, top, bottom, &ty, lang);
     out.push(line(left, bottom, right, bottom, k.axis, 1.0));
-    if has_cat {
-        for (g, (name, _, _)) in boxes.iter().enumerate() {
+    if show_x {
+        for (g, (name, _, _, _)) in boxes.iter().enumerate() {
             let cx = left + step * (g as f64 + 0.5);
-            let s = super::fit(name, step - 4.0, k.tick);
-            out.push(text(
-                inside(cx, &s, k.tick, w),
-                bottom + 9.0,
-                s,
-                k.tick,
-                k.text,
-                "middle",
-                0.0,
+            let s = super::fit(name, step - 4.0, size);
+            out.push(dressed(
+                text(
+                    inside(cx, &s, size, w),
+                    bottom + 9.0 + (size - k.tick) / 2.0,
+                    s,
+                    size,
+                    k.text,
+                    "middle",
+                    0.0,
+                ),
+                &tx,
             ));
         }
     }

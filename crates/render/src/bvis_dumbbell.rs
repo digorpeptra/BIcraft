@@ -4,9 +4,13 @@
 //! vertical axes (start on the left, end on the right) with a line per category. The same
 //! layout is in `crates/engine/src/bvis/dumbbell.ts`.
 
-use super::{Data, Opts, PAD, Units, fit, label_width, legend, path, scale, x_axis};
+use super::{
+    Data, Opts, PAD, Units, fit, label_width, lang_in, legend, path, row_extra, scale, text_at, x_axis,
+};
 use crate::look::{Look, mix};
-use crate::spec::{Prim, clip, domain, est, fmt_auto, inside, line, text};
+use crate::spec::{
+    Prim, TextOpts, clip, domain, dressed, est, fmt_auto, inside, line, local_num, text, unit_text,
+};
 
 /// Most rows drawn.
 pub const MAX_ROWS: usize = 200;
@@ -74,12 +78,30 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         start,
         end,
     };
-    let labels = o.flag("labels", "show", true);
+    let tl = text_at(o.0, "labels", if slope_mode { k.tick } else { k.value }, k.label);
+    let labels = tl.shown(o.flag("labels", "show", true));
+    let tt = Texts {
+        l: tl,
+        x: text_at(o.0, "x", k.name, k.label),
+        y: text_at(o.0, "y", k.tick, k.text),
+        g: text_at(o.0, "legend", k.name, k.text),
+        lang: lang_in(d).to_string(),
+    };
     if slope_mode {
-        slope(&r, &c, &k, labels, w, h, out, u);
+        slope(&r, &c, &k, labels, &tt, w, h, out, u);
     } else {
-        dumbbell(&r, &c, &k, labels, w, h, out, u);
+        dumbbell(&r, &c, &k, labels, &tt, w, h, out, u);
     }
+}
+
+/// The text settings: the value labels, the category names (`x`), the value scale (`y`), the
+/// legend (the start and end names).
+struct Texts {
+    l: TextOpts,
+    x: TextOpts,
+    y: TextOpts,
+    g: TextOpts,
+    lang: String,
 }
 
 /// A line joining two points: Minimal's plain line, else a path with round caps.
@@ -104,6 +126,7 @@ fn dumbbell(
     c: &Colors,
     k: &Look,
     labels: bool,
+    tt: &Texts,
     w: f64,
     h: f64,
     out: &mut Vec<Prim>,
@@ -111,13 +134,20 @@ fn dumbbell(
 ) {
     let names: Vec<String> = (0..r.n).map(|i| r.name(i)).collect();
     let has_cat = r.d.col("category", 0).is_some();
-    let lw = if has_cat {
-        label_width(&names, k.name, (w - 2.0 * PAD) * 0.4)
+    let show_x = has_cat && tt.x.shown(true);
+    let show_g = tt.g.shown(true);
+    let ls = tt.l.set.size;
+    let lw = if show_x {
+        label_width(&names, tt.x.set.size, (w - 2.0 * PAD) * 0.4)
     } else {
         0.0
     };
-    let top = PAD + 18.0;
-    let bottom = h - PAD - 18.0;
+    let top = if show_g {
+        PAD + 18.0 + (tt.g.set.size - k.name).max(0.0)
+    } else {
+        PAD + 6.0
+    };
+    let bottom = h - PAD - 18.0 - row_extra(k, &tt.y);
     if bottom - top < 8.0 {
         return;
     }
@@ -135,7 +165,10 @@ fn dumbbell(
         (Some(a), Some(b)) => (Some(a), Some(b)),
         (x, None) | (None, x) => (None, x),
     };
-    let width = |v: f64| est(&fmt_auto(v), k.value) + 2.0 * pad_x;
+    let dom = domain(&r.values(), false, None, None, 5.0);
+    let most = dom.lo.abs().max(dom.hi.abs());
+    let tag_text = |v: f64| unit_text(&tt.l, v, most, &tt.lang, local_num(&fmt_auto(v), &tt.lang));
+    let width = |v: f64| est(&tag_text(v), ls) + 2.0 * pad_x;
     // the margins beside the scale: room for the widest smaller value's label on the left and
     // the widest larger one's on the right (at least the look's margin, at most 30% of the plot)
     let (mut w_lo, mut w_hi) = (0.0f64, 0.0f64);
@@ -161,7 +194,6 @@ fn dumbbell(
         return;
     }
     k.push_card(out, w, h);
-    let dom = domain(&r.values(), false, None, None, 5.0);
     let xs = |v: f64| scale(&dom, left, right, v);
     for t in &dom.ticks {
         out.push(line(xs(*t), top, xs(*t), bottom, k.grid, 1.0));
@@ -195,7 +227,7 @@ fn dumbbell(
                     row: i,
                     x,
                     y,
-                    s: fmt_auto(v),
+                    s: tag_text(v),
                     side,
                 });
             }
@@ -204,7 +236,7 @@ fn dumbbell(
     let spans: Vec<(f64, f64)> = tags
         .iter()
         .map(|t| {
-            let wd = est(&t.s, k.value) + 2.0 * pad_x;
+            let wd = est(&t.s, ls) + 2.0 * pad_x;
             if t.side == 'w' {
                 (t.x - gap - wd, t.x - gap)
             } else {
@@ -214,8 +246,8 @@ fn dumbbell(
         .collect();
     let ys: Vec<f64> = tags.iter().map(|t| t.y).collect();
     let pill_gap = if k.pills { 6.0 } else { 0.0 };
-    let (gap_y, hi) = (k.value + 1.0 + pill_gap, bottom - k.value / 2.0);
-    let lo = (top + k.value / 2.0).min(top + rh / 2.0);
+    let (gap_y, hi) = (ls + 1.0 + pill_gap, bottom - ls / 2.0);
+    let lo = (top + ls / 2.0).min(top + rh / 2.0);
     let at = fit_inside(&ys, lo, &|keep: &[usize]| {
         let sub: Vec<f64> = keep.iter().map(|i| ys.get(*i).copied().unwrap_or(0.0)).collect();
         let spans: Vec<(f64, f64)> = keep
@@ -250,27 +282,37 @@ fn dumbbell(
                 out.push(leader(k, t.x, y, rad, ex, *ty));
             }
             let first = out.len();
-            k.value_label(out, t.x, *ty, t.s.clone(), t.side, gap, k.value);
+            let vi = k.value_label(out, t.x, *ty, t.s.clone(), t.side, gap, ls);
+            if let Some(q) = out.get_mut(vi) {
+                *q = dressed(q.clone(), &tt.l);
+            }
             marks.extend(first..out.len());
         }
-        if has_cat {
-            let s = names.get(i).map(|s| fit(s, lw - 6.0, k.name)).unwrap_or_default();
-            out.push(text(PAD + lw - 6.0, y, s, k.name, k.label, "end", 0.0));
+        if show_x {
+            let xs2 = tt.x.set.size;
+            let s = names.get(i).map(|s| fit(s, lw - 6.0, xs2)).unwrap_or_default();
+            out.push(dressed(
+                text(PAD + lw - 6.0, y, s, xs2, k.label, "end", 0.0),
+                &tt.x,
+            ));
         }
         // a dot first: it takes the keyboard focus
         dots.extend(marks);
         r.unit(i, &dots, u);
     }
-    x_axis(out, k, &dom, left, right, bottom, w);
-    legend(
-        out,
-        k,
-        &[
-            (r.field("start", "Start"), c.start.clone()),
-            (r.field("end", "End"), c.end.clone()),
-        ],
-        w,
-    );
+    x_axis(out, k, &dom, left, right, bottom, w, &tt.y, &tt.lang);
+    if show_g {
+        legend(
+            out,
+            k,
+            &[
+                (r.field("start", "Start"), c.start.clone()),
+                (r.field("end", "End"), c.end.clone()),
+            ],
+            w,
+            &tt.g,
+        );
+    }
 }
 
 /// A dumbbell's value label: its row, its dot's centre, its text and its side (`w` or `e`).
@@ -386,30 +428,41 @@ fn slope(
     c: &Colors,
     k: &Look,
     labels: bool,
+    tt: &Texts,
     w: f64,
     h: f64,
     out: &mut Vec<Prim>,
     u: &mut Units,
 ) {
-    let left_text = |i: usize| r.start(i).map(|v| format!("{} {}", r.name(i), fmt_auto(v)));
-    let right_text = |i: usize| r.end(i).map(|v| format!("{} {}", fmt_auto(v), r.name(i)));
+    let ls = tt.l.set.size;
+    let dom = domain(&r.values(), false, None, None, 5.0);
+    let most = dom.lo.abs().max(dom.hi.abs());
+    let num_text = |v: f64| unit_text(&tt.l, v, most, &tt.lang, local_num(&fmt_auto(v), &tt.lang));
+    let left_text = |i: usize| r.start(i).map(|v| format!("{} {}", r.name(i), num_text(v)));
+    let right_text = |i: usize| r.end(i).map(|v| format!("{} {}", num_text(v), r.name(i)));
     let lw = if labels {
         let texts: Vec<String> = (0..r.n)
             .flat_map(|i| left_text(i).into_iter().chain(right_text(i)))
             .collect();
-        label_width(&texts, k.tick, (w - 2.0 * PAD) * 0.3)
+        label_width(&texts, ls, (w - 2.0 * PAD) * 0.3)
     } else {
         0.0
     };
+    let show_g = tt.g.shown(true);
     let x0 = PAD + lw.max(4.0);
     let x1 = w - PAD - lw.max(4.0);
-    let top = PAD + 24.0;
+    let top = PAD
+        + 24.0
+        + if show_g {
+            (tt.g.set.size - k.name).max(0.0)
+        } else {
+            0.0
+        };
     let bottom = h - PAD - 6.0;
     if x1 - x0 < 8.0 || bottom - top < 8.0 {
         return;
     }
     k.push_card(out, w, h);
-    let dom = domain(&r.values(), false, None, None, 5.0);
     let ys = |v: f64| scale(&dom, bottom, top, v);
     // each side's labels moved apart so they do not overlap
     let mut at: [Vec<Option<f64>>; 2] = [vec![None; r.n], vec![None; r.n]];
@@ -428,7 +481,7 @@ fn slope(
                 .iter()
                 .map(|i| want.get(*i).copied().unwrap_or(0.0))
                 .collect();
-            spread(&sub, k.tick + 1.0, bottom)
+            spread(&sub, ls + 1.0, bottom)
         });
         for (i, y) in which.into_iter().zip(got) {
             if let Some(s) = slots.get_mut(i) {
@@ -438,8 +491,12 @@ fn slope(
     }
     for (x, role, def) in [(x0, "start", "Start"), (x1, "end", "End")] {
         let name = clip(&r.field(role, def), 30);
-        let cx = inside(x, &name, k.name, w);
-        out.push(text(cx, PAD + 7.0, name, k.name, k.text, "middle", 0.0));
+        let gs = tt.g.set.size;
+        if show_g {
+            let cx = inside(x, &name, gs, w);
+            let cy = PAD + 7.0 + (gs - k.name).max(0.0) / 2.0;
+            out.push(dressed(text(cx, cy, name, gs, k.text, "middle", 0.0), &tt.g));
+        }
         out.push(line(x, top, x, bottom, k.axis, 1.0));
     }
     let dot_r = if k.minimal() { 4.0 } else { 4.5 };
@@ -456,13 +513,13 @@ fn slope(
             if let Some(s) = left_text(i).filter(|_| labels)
                 && let Some(y) = at[0].get(i).copied().flatten()
             {
-                let s = fit(&s, lw - 8.0, k.tick);
+                let s = fit(&s, lw - 8.0, ls);
                 if (y - ys(a)).abs() > 1.0 {
                     marks.push(out.len());
                     out.push(leader(k, x0, ys(a), dot_r, x0 - 8.0, y));
                 }
                 marks.push(out.len());
-                out.push(text(x0 - 8.0, y, s, k.tick, k.label, "end", 0.0));
+                out.push(dressed(text(x0 - 8.0, y, s, ls, k.label, "end", 0.0), &tt.l));
             }
         }
         if let Some(b) = b {
@@ -471,13 +528,13 @@ fn slope(
             if let Some(s) = right_text(i).filter(|_| labels)
                 && let Some(y) = at[1].get(i).copied().flatten()
             {
-                let s = fit(&s, lw - 8.0, k.tick);
+                let s = fit(&s, lw - 8.0, ls);
                 if (y - ys(b)).abs() > 1.0 {
                     marks.push(out.len());
                     out.push(leader(k, x1, ys(b), dot_r, x1 + 8.0, y));
                 }
                 marks.push(out.len());
-                out.push(text(x1 + 8.0, y, s, k.tick, k.label, "start", 0.0));
+                out.push(dressed(text(x1 + 8.0, y, s, ls, k.label, "start", 0.0), &tt.l));
             }
         }
         dots.extend(marks);

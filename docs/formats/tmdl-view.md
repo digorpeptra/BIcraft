@@ -3,7 +3,8 @@
 Sources: Microsoft Learn, [Work with TMDL view in Power BI Desktop](https://learn.microsoft.com/en-us/power-bi/transform-model/desktop-tmdl-view)
 (script objects from the Data pane or the Model explorer, script tabs, Apply, the success and
 failure notifications, scripts saved with a PBIP project) and [TMDL scripts](https://learn.microsoft.com/en-us/analysis-services/tmdl/tmdl-scripts)
-(`createOrReplace`, `ref`, one command per script). The TMDL syntax itself is in
+(`createOrReplace`, `ref`, one command per script), and "Power BI Desktop project semantic model
+folder" (the `TMDLScripts` folder, below). The TMDL syntax itself is in
 [tmdl.md](tmdl.md). Nothing here was compared with a script Desktop wrote.
 
 ## Script
@@ -45,11 +46,58 @@ createOrReplace
   (unless `force`, which keeps it with warnings) changes nothing. Errors read `line L, column
   C: message`, positions in the script.
 - A successful Apply is one undo step and answers `{applied: [{kind, name, table?, action:
-  added|replaced}], warnings}`.
+  added|replaced|renamed, from?}], warnings}`.
+
+### Nested objects under `ref`
+
+Under `ref table T`, `ref measure M`, `ref column C`, `ref hierarchy H` and `ref
+calculationGroup` name an existing member of T without replacing it; the objects indented under
+them are applied alone (BIcraft's reading of the `ref` keyword of TMDL scripts, which marks an
+object the script refers to without declaring it):
+
+| Under | Applied alone | Checks |
+|---|---|---|
+| `ref measure M` | `kpi` (replaces M's KPI), `annotation` | the KPI's target, status and trend expressions validated as DAX |
+| `ref column C` | `annotation` | |
+| `ref hierarchy H` | `level` (added or replaced, its ordinal kept) | the level's column exists in T |
+| `ref calculationGroup` | `calculationItem` (added or replaced, its ordinal kept or the next one) | the item's expression and format string expression validated |
+
+Any other object under a `ref` member, or a property line directly under it, is an error at its
+line; an unknown M, C or H is an error naming it. A `calculationGroup` under `ref table T`
+without `ref` replaces T's whole group (its items included).
+
+### Renames
+
+An object of the script whose `lineageTag` is that of a model object of the same kind with
+another name (a table; a measure or column of the same table; a function; a shared expression)
+is a rename: Apply renames the model object first through `table.rename`, `measure.rename`,
+`column.rename` (DAX, relationships and the report's bindings follow), `function.rename` or
+`expression.rename`, then applies the script, all in one undo step; if the script then fails,
+the renames are rolled back too. The applied entry reads `action: renamed, from: <old name>`.
+Without a lineage tag no rename is detected: the object is added and the old one stays. This
+follows the lineage tag's role of identifying an object across renames ([tmdl.md](tmdl.md));
+how Desktop's TMDL view detects renames was not observed.
+
+## Check and Preview
+
+`tmdl.check {script}` (read-only, the TMDL view's **Preview** and its Problems pane, the
+Analyze ribbon's Preview TMDL script) runs what Apply would do on a copy of the model and answers
+`{problems: [{severity: error|warning, line, column, message, object?}], applies, changes:
+[{kind, name, table?, action, from?, before?, after?}], notes}`:
+
+- `problems`: the parse error, an unknown `ref` or an object it cannot apply (one error at its
+  line), else every DAX diagnostic of the objects the script touches, at their lines in the
+  script; `applies` is false when Apply would refuse.
+- `changes`: what Apply would add, replace or rename, each with the object's TMDL before
+  (`before`, absent for an added object) and after (`after`), as `tmdl.script` writes them;
+  the first 500 changes carry their text, each text capped at 256 KiB.
+
+The session is not changed. This is BIcraft's preview: Desktop's Preview diff layout was not
+compared.
 
 ## Format
 
-`tmdl.format {script}` (read-only, the TMDL view's **Format**, the palette's Format TMDL script)
+`tmdl.format {script}` (read-only, the TMDL view's **Format**, the Model ribbon's Format TMDL script)
 lays a script out anew with BIcraft's TMDL writer: the script is read as Apply reads it, and each
 object it declares is written back as `tmdl.script` writes it (tabs, one blank line between
 objects, the writer's order of properties; members under one `ref table`). A script with a
@@ -61,13 +109,50 @@ Format layout was not compared; this is BIcraft's writer's layout.
 
 ## UI
 
-The TMDL view (its status bar icon; the palette's Script TMDL, Apply TMDL script and Format TMDL
-script) has script tabs along the bottom (new, rename, duplicate, close), the editor, **Apply**
+The TMDL view (its status bar icon; the palette's Script TMDL; the Model ribbon's TMDL group, shown with the view: Apply, Format
+and Preview TMDL script) has script tabs along the bottom (new, rename, duplicate, close), the editor, **Apply**
 (Ctrl+Enter), **Script model**, **Copy** and **Format** (a text typed while it runs wins).
 Script TMDL is on the Data pane's table and field menus and on the Model explorer's model,
 table, measure and function menus. A failed Apply shows Error with the message and Go to line L,
 column C, which puts the editor's cursor there.
 
-Not done: Desktop's Preview (the diff before Apply), the Problems pane, the compatibility-level
-upgrade prompt, and saving the script tabs in a PBIP project's `TMDLScripts` folder
-([docs/gaps.md](../gaps.md)).
+The editor colours the script with the theme's syntax tokens (`crates/ui/src/tmdl_text.rs`):
+commands and object keywords as keywords, property names, string, number and boolean values,
+comments, and expressions (after `=`, on the line or indented below it, or between ```` ``` ````
+fences) as DAX. Half a second after the text stops changing the view runs `tmdl.check`: the
+first error is underlined in the editor and the tool bar's **Problems (n)** opens the Problems
+pane (each problem's severity with an icon and a word, line, column and message; a click puts
+the cursor there). **Preview** opens the pane on the changes: per object a title (Added,
+Replaced, Renamed, with the old name) and its lines before and after, kept lines dimmed, removed
+lines prefixed `-` and struck through, added lines prefixed `+`.
+
+## Script tabs in a project
+
+Sources: Microsoft Learn, "Power BI Desktop project semantic model folder"
+(`learn.microsoft.com/power-bi/developer/projects/projects-dataset`, page dated 2026-09-23,
+sections "TMDLScripts\ folder" and ".pbi\tmdlscripts.json").
+
+| Path (relative to `<Name>.SemanticModel/`) | Content | Label |
+|---|---|---|
+| `TMDLScripts/<tab name>.tmdl` | one file per script tab of the TMDL view, the tab's text | Documented (Learn) |
+| `TMDLScripts/.pbi/tmdlscripts.json` | the view's settings, such as the tab order and the tab shown | Documented (Learn); shape assumed |
+
+Learn names the file's settings (default tab, tab order) but no file Desktop wrote was read, so
+BIcraft writes and reads it with the shape Desktop gives `daxQueries.json`
+([dax-queries.md](dax-queries.md)): `{"version": "1.0.0", "tabOrder": [...], "defaultTab":
+"..."}`. The reading and writing rules are those of the DAX query tabs (`crates/pbip/src/
+dax_queries.rs`): tab names are file names, valid on Windows and Linux and unique ignoring case;
+`file.open` reads the `.tmdl` files directly in the folder; `file.save` writes the tabs only
+after they changed, removing the files of closed tabs.
+
+`tmdl.scripts {}` (read-only) lists the tabs (`{tabs: [{name, text}], default_tab, saved_in,
+dirty, generation, error}`, also the snapshot's `tmdl_scripts`); `tmdl.set_scripts {tabs:
+[{name, text?}], default_tab?}` replaces them, an unsaved change of its own (`dirty.queries`, no
+undo step) that `file.save` writes into a PBIP project and `file.save_as` / `project.new` into the
+new one; a PBIX, PBIT or model.bim keeps them for the session. The TMDL view sends its tabs with
+`tmdl.set_scripts` after a pause in typing and before every save, and shows the project's tabs
+after `file.open`.
+
+Not done: the compatibility-level upgrade prompt (functions raise the level silently), a
+comparison with Desktop's Preview and Problems pane, and a `tmdlscripts.json` read from a project
+Desktop saved ([docs/gaps.md](../gaps.md)).

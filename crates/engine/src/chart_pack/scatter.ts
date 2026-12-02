@@ -6,7 +6,7 @@
 // The TypeScript twin of crates/render/src/chart_pack/scatter.rs.
 "use strict";
 
-import { Out, PAD, Prim, cellLabel, cellNum, cellText, circle, compact, dashes, est, fit, fmtFixed, highlighted, hlNum, langOf, legend, line, lookOfInput, optBool, optEnum, optNum, optText, optionsOf, poly, rowsOf, text } from "./kit";
+import { Out, PAD, Prim, cellLabel, cellNum, cellText, circle, compact, dashes, dressed, est, fit, fmtFixed, highlighted, hlNum, langOf, legend, legendExtra, line, localNum, pctLabel, lookOfInput, optBool, optEnum, optNum, optNumOrNull, optText, optionsOf, poly, rowsOf, shownOr, text, textIn, unitText } from "./kit";
 import { Domain, domain, inside, tickDecimals } from "./spec";
 import { Look, bar, boxed, color, dim, mix, pushCard, textW, valueWeight } from "./runtime/style";
 
@@ -38,8 +38,8 @@ function nameOf(input: any, k: number): string {
     return typeof l[k] === "string" ? Array.from(l[k] as string).slice(0, 80).join("") : "";
 }
 
-function tickText(t: number, d: Domain): string {
-    return compact(t, tickDecimals(d.step));
+function tickText(t: number, d: Domain, lang: string): string {
+    return localNum(compact(t, tickDecimals(d.step)), lang);
 }
 
 /** The linear interpolation quantile `q` of sorted values. */
@@ -84,7 +84,8 @@ function odd(j: number): number {
 export function layoutScatter(input: any, w: number, h: number): Out {
     const o = optionsOf(input);
     const k = lookOfInput(input);
-    const fr = langOf(input) === "fr";
+    const lang = langOf(input);
+    const fr = lang === "fr";
     const out: Out = { prims: [], hits: [] };
     const p = out.prims;
     const rows = rowsOf(input, MAX_POINTS);
@@ -129,10 +130,21 @@ export function layoutScatter(input: any, w: number, h: number): Out {
     const trend = optBool(o, "trendLine", false);
     const quadrants = optBool(o, "quadrants", false);
     const quadrantAt = optEnum(o, "quadrantAt", ["average", "value"], "average");
-    const labelMode = optEnum(o, "labelMode", ["none", "top", "selected"], "none");
+    const tl = textIn(input, "labels", optNum(o, "fontSize", 8, 20, k.tick), k.label);
+    const modeSet = optEnum(o, "labelMode", ["none", "top", "selected"], "none");
+    // the Data labels switch: off draws none, on draws the top points when no mode is set
+    const labelMode = !shownOr(tl, modeSet !== "none") ? "none" : modeSet === "none" ? "top" : modeSet;
     const labelCount = Math.floor(optNum(o, "labelCount", 1, MAX_LABELS, 5));
-    const showLegend = optBool(o, "showLegend", true);
-    const fontSize = optNum(o, "fontSize", 8, 20, k.tick);
+    const tg = textIn(input, "legend", k.name, k.label);
+    const showLegend = shownOr(tg, optBool(o, "showLegend", true));
+    const legendTop = optEnum(o, "legendPosition", ["Top", "Bottom"], "Top") === "Top";
+    const fontSize = tl.set.size;
+    const tx = textIn(input, "x", k.tick, k.text);
+    const ty = textIn(input, "y", k.tick, k.text);
+    const txt = textIn(input, "xTitle", k.tick, k.text);
+    const tyt = textIn(input, "yTitle", k.tick, k.text);
+    const showX = shownOr(tx, true);
+    const showY = shownOr(ty, true);
     let mx = 0;
     let my = 0;
     for (const q of pts) {
@@ -149,37 +161,44 @@ export function layoutScatter(input: any, w: number, h: number): Out {
         xs.push(qx);
         ys.push(qy);
     }
-    const xd = domain(xs, false, null, null, 5);
-    const yd = domain(ys, false, null, null, 5);
+    const xd = domain(xs, false, optNumOrNull(o, "xStart"), optNumOrNull(o, "xEnd"), 5);
+    const yd = domain(ys, false, optNumOrNull(o, "yStart"), optNumOrNull(o, "yEnd"), 5);
     const colors = groups.map((g, i) => color(k, i));
     pushCard(p, k, w, h);
     const withLegend = showLegend && !(groups.length === 1 && groups[0] === "");
     let top = PAD;
-    if (withLegend) {
-        legend(p, k, groups, colors, PAD, PAD + 4, w - PAD);
-        top = PAD + 20;
+    // the legend's row: at the top, or at the bottom under the x title
+    const legendRow = withLegend ? 20 + legendExtra(k, tg) : 0;
+    if (withLegend && legendTop) {
+        legend(p, k, groups, colors, PAD, PAD + 4, w - PAD, tg);
+        top = PAD + legendRow;
     }
-    const yLabels = yd.ticks.map((t) => tickText(t, yd));
+    const bottom = legendTop ? 0 : legendRow;
+    const yMax = Math.max(Math.abs(yd.lo), Math.abs(yd.hi));
+    const yLabels = yd.ticks.map((t) => unitText(ty, t, yMax, lang, tickText(t, yd, lang)));
     let lw = 0;
-    for (const l of yLabels) {
-        lw = Math.max(lw, est(l, k.tick));
+    for (const l of showY ? yLabels : []) {
+        lw = Math.max(lw, est(l, ty.set.size));
     }
     const x0 = PAD + Math.max(lw, 10) + 6;
-    const yTitle = nameOf(input, 3);
-    const xTitle = nameOf(input, 2);
+    const yTitle = shownOr(tyt, true) ? nameOf(input, 3) : "";
+    const xTitle = shownOr(txt, true) ? nameOf(input, 2) : "";
     if (yTitle !== "") {
-        const s = fit(yTitle, k.tick, w - 2 * PAD);
+        const grow = Math.max(tyt.set.size - k.tick, 0);
+        const s = fit(yTitle, tyt.set.size, w - 2 * PAD);
         if (s !== "") {
-            p.push(text(PAD, top + 6, s, k.tick, k.text, "start"));
+            p.push(dressed(text(PAD, top + 6 + grow / 2, s, tyt.set.size, k.text, "start"), tyt));
         }
-        top += 16;
+        top += 16 + grow;
     } else {
         top += 6;
     }
     const strips = marginals !== "none";
     const y0 = top + (strips ? STRIP : 0);
     const x1 = w - PAD - (strips ? STRIP : 0);
-    const y1 = h - PAD - 18 - (xTitle !== "" ? 14 : 0);
+    const xRow = showX ? 18 + Math.max(tx.set.size - k.tick, 0) : 4;
+    const titleRow = xTitle !== "" ? 14 + Math.max(txt.set.size - k.tick, 0) : 0;
+    const y1 = h - PAD - xRow - titleRow - bottom;
     if (x1 - x0 < 20 || y1 - y0 < 20) {
         return out;
     }
@@ -188,47 +207,55 @@ export function layoutScatter(input: any, w: number, h: number): Out {
     for (let i = 0; i < yd.ticks.length; i++) {
         const yy = sy(yd.ticks[i]);
         p.push(line(x0, yy, x1, yy, k.grid, 1));
-        p.push(text(x0 - 4, yy, yLabels[i], k.tick, k.text, "end"));
+        if (showY) {
+            p.push(dressed(text(x0 - 4, yy, yLabels[i], ty.set.size, k.text, "end"), ty));
+        }
     }
-    const xLabels = xd.ticks.map((t) => tickText(t, xd));
+    const xLabels = xd.ticks.map((t) => tickText(t, xd, lang));
     let widest = 0;
     for (const l of xLabels) {
-        widest = Math.max(widest, est(l, k.tick));
+        widest = Math.max(widest, est(l, tx.set.size));
     }
     const room = xd.ticks.length > 1 ? (x1 - x0) / (xd.ticks.length - 1) : x1 - x0;
     const every = Math.max(1, Math.ceil((widest + 6) / Math.max(room, 1)));
     for (let i = 0; i < xd.ticks.length; i++) {
         const xx = sx(xd.ticks[i]);
         p.push(line(xx, y0, xx, y1, k.grid, 1));
-        if (i % every === 0) {
-            p.push(text(inside(xx, xLabels[i], k.tick, w), y1 + 9, xLabels[i], k.tick, k.text, "middle"));
+        if (i % every === 0 && showX) {
+            p.push(dressed(text(inside(xx, xLabels[i], tx.set.size, w), y1 + 9 + (tx.set.size - k.tick) / 2, xLabels[i], tx.set.size, k.text, "middle"), tx));
         }
     }
     p.push(line(x0, y1, x1, y1, k.axis, 1));
     p.push(line(x0, y0, x0, y1, k.axis, 1));
+    if (withLegend && !legendTop) {
+        legend(p, k, groups, colors, PAD, h - PAD - legendRow + 4, w - PAD, tg);
+    }
     // the notes: the points left out past the cap, the density view
     const notes: string[] = [];
     if (total > MAX_POINTS) {
-        notes.push(fr ? `${fmtFixed(MAX_POINTS, 0)} premiers points sur ${fmtFixed(total, 0)}` : `First ${fmtFixed(MAX_POINTS, 0)} of ${fmtFixed(total, 0)} points`);
+        const a = localNum(fmtFixed(MAX_POINTS, 0), lang);
+        const b = localNum(fmtFixed(total, 0), lang);
+        notes.push(fr ? `${a} premiers points sur ${b}` : `First ${a} of ${b} points`);
     }
     const useDensity = density === "on" || (density === "auto" && pts.length > threshold);
     if (useDensity) {
-        notes.push(fr ? `${fmtFixed(pts.length, 0)} points, vue de densité` : `${fmtFixed(pts.length, 0)} points, density view`);
+        const n = localNum(fmtFixed(pts.length, 0), lang);
+        notes.push(fr ? `${n} points, vue de densité` : `${n} points, density view`);
     }
     if (notes.length > 0) {
         const s = fit(notes.join(" · "), k.tick, xTitle !== "" ? (x1 - x0) / 2 : x1 - x0);
         if (s !== "") {
-            p.push(text(x0, h - PAD - 5, s, k.tick, k.text, "start"));
+            p.push(text(x0, h - PAD - 5 - bottom, s, k.tick, k.text, "start"));
         }
     }
     if (xTitle !== "") {
-        const s = fit(xTitle, k.tick, notes.length > 0 ? (x1 - x0) / 2 - 6 : x1 - PAD);
+        const s = fit(xTitle, txt.set.size, notes.length > 0 ? (x1 - x0) / 2 - 6 : x1 - PAD);
         if (s !== "") {
-            p.push(text(x1, h - PAD - 5, s, k.tick, k.text, "end"));
+            p.push(dressed(text(x1, h - PAD - 5 - bottom - Math.max(txt.set.size - k.tick, 0) / 2, s, txt.set.size, k.text, "end"), txt));
         }
     }
     if (quadrants) {
-        quadrantMarks(p, k, o, pts, qx, qy, xd, yd, sx, sy, x0, x1, y0, y1);
+        quadrantMarks(p, k, o, pts, qx, qy, xd, yd, sx, sy, x0, x1, y0, y1, lang);
     }
     // the marks: points (largest behind) or density cells
     const radius: number[] = [];
@@ -322,13 +349,13 @@ export function layoutScatter(input: any, w: number, h: number): Out {
     // the trend's R² text keeps clear of the point labels; a label it cannot avoid is left out
     let r2box: number[] | null = null;
     if (trend) {
-        r2box = trendMarks(p, k, pts, mx, my, xd, yd, sx, sy, x0, x1, y0, y1, tags.map((t) => t.box));
+        r2box = trendMarks(p, k, pts, mx, my, xd, yd, sx, sy, x0, x1, y0, y1, tags.map((t) => t.box), lang);
     }
     for (const t of tags) {
         if (r2box !== null && meets(t.box, r2box)) {
             continue;
         }
-        p.push(textW(t.x, t.y, t.s, fontSize, k.label, t.anchor, 0, valueWeight(k)));
+        p.push(dressed(textW(t.x, t.y, t.s, fontSize, k.label, t.anchor, 0, valueWeight(k)), tl));
     }
     return out;
 }
@@ -347,7 +374,7 @@ export function meets(a: number[], b: number[]): boolean {
     return a[0] < b[2] + 1 && b[0] < a[2] + 1 && a[1] < b[3] + 1 && b[1] < a[3] + 1;
 }
 
-function quadrantMarks(p: Prim[], k: Look, o: any, pts: Pt[], qx: number, qy: number, xd: Domain, yd: Domain, sx: (v: number) => number, sy: (v: number) => number, x0: number, x1: number, y0: number, y1: number): void {
+function quadrantMarks(p: Prim[], k: Look, o: any, pts: Pt[], qx: number, qy: number, xd: Domain, yd: Domain, sx: (v: number) => number, sy: (v: number) => number, x0: number, x1: number, y0: number, y1: number, lang: string): void {
     if (qx >= xd.lo && qx <= xd.hi) {
         dashes(p, [[sx(qx), y0], [sx(qx), y1]], k.axis, 1, 4, 3);
     }
@@ -373,7 +400,7 @@ function quadrantMarks(p: Prim[], k: Look, o: any, pts: Pt[], qx: number, qy: nu
     ];
     for (let i = 0; i < 4; i++) {
         const label = optText(o, keys[i], 60);
-        const share = fmtFixed((n[i] / pts.length) * 100, 0) + "%";
+        const share = pctLabel((n[i] / pts.length) * 100, 0, lang === "fr");
         const s = fit(label !== "" ? `${label} · ${share}` : share, k.tick, (x1 - x0) / 2 - 8);
         if (s !== "") {
             p.push(textW(at[i][0], at[i][1], s, k.tick, k.text, at[i][2], 0, 600));
@@ -509,7 +536,7 @@ function stripMarks(p: Prim[], k: Look, mode: string, pts: Pt[], xd: Domain, yd:
 }
 
 /** The least-squares line and its R² text, placed clear of the boxes `avoid` where it can; returns the text's box (null: no line). */
-function trendMarks(p: Prim[], k: Look, pts: Pt[], mx: number, my: number, xd: Domain, yd: Domain, sx: (v: number) => number, sy: (v: number) => number, x0: number, x1: number, y0: number, y1: number, avoid: number[][]): number[] | null {
+function trendMarks(p: Prim[], k: Look, pts: Pt[], mx: number, my: number, xd: Domain, yd: Domain, sx: (v: number) => number, sy: (v: number) => number, x0: number, x1: number, y0: number, y1: number, avoid: number[][], lang: string): number[] | null {
     let sxx = 0;
     let sxy = 0;
     let syy = 0;
@@ -544,7 +571,7 @@ function trendMarks(p: Prim[], k: Look, pts: Pt[], mx: number, my: number, xd: D
     const by = sy(ya + dyv * t1);
     p.push(line(ax, ay, bx, by, k.label, 1.5));
     const r2v = syy > 0 ? (sxy * sxy) / (sxx * syy) : 1;
-    const s = `R² = ${fmtFixed(r2v, 2)}`;
+    const s = `R² = ${localNum(fmtFixed(r2v, 2), lang)}`;
     const tw = est(s, k.tick);
     // above the line's end, below it, a line further up and down, above and below its start,
     // then the plot's top left and bottom right corners: the first place clear of every point

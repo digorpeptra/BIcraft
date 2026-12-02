@@ -513,6 +513,10 @@ struct Section {
     /// Literal text between integer placeholders (`# ##0`), with the number of placeholders
     /// to its right: it goes before that many last digits.
     embedded: Vec<(String, usize)>,
+    /// Literal text between the decimal point and a fraction placeholder, with the number of
+    /// fraction placeholders to its left: it stays there (Desktop 2.160: `"0.0 x 0"` of 1.25 is
+    /// `1.2 x 5`, `". M 0"` of 5 is `5. M 0`).
+    frac_embedded: Vec<(String, usize)>,
 }
 
 #[derive(Debug)]
@@ -535,6 +539,7 @@ fn parse_section(f: &str) -> Option<Section> {
     let mut exponent = None;
     let mut lit = String::new();
     let mut embedded: Vec<(String, usize)> = Vec::new();
+    let mut frac_embedded: Vec<(String, usize)> = Vec::new();
     let mut int_places = 0usize;
     let mut i = 0;
     let flush = |lit: &mut String, tokens: &mut Vec<Tok>| {
@@ -546,6 +551,9 @@ fn parse_section(f: &str) -> Option<Section> {
         match c {
             '0' | '#' if exponent.is_none() => {
                 if in_frac {
+                    if !lit.is_empty() {
+                        frac_embedded.push((std::mem::take(&mut lit), frac_zeros + frac_hashes));
+                    }
                     if c == '0' {
                         frac_zeros += 1 + frac_hashes;
                         frac_hashes = 0;
@@ -641,6 +649,7 @@ fn parse_section(f: &str) -> Option<Section> {
         .collect();
     Some(Section {
         embedded,
+        frac_embedded,
         tokens,
         int_zeros,
         frac_zeros,
@@ -707,7 +716,21 @@ fn render(x: f64, sec: &Section, sign: bool, loc: &Locale) -> Option<String> {
             Tok::Frac => {
                 // The separator stays even without fraction digits (`#.##` of 3 is `3.`).
                 out.push(loc.decimal);
-                out.push_str(&frac);
+                if sec.frac_embedded.is_empty() {
+                    out.push_str(&frac);
+                } else {
+                    for (k, d) in frac.chars().enumerate() {
+                        for (l, _) in sec.frac_embedded.iter().filter(|(_, at)| *at == k) {
+                            out.push_str(l);
+                        }
+                        out.push(d);
+                    }
+                    // literals before placeholders that show no digit (`#`) come after the digits
+                    let shown = frac.chars().count();
+                    for (l, _) in sec.frac_embedded.iter().filter(|(_, at)| *at >= shown) {
+                        out.push_str(l);
+                    }
+                }
             }
             Tok::Exp => out.push_str(&exp_text),
         }

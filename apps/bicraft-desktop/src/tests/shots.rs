@@ -423,6 +423,8 @@ fn ribbon_screenshots() {
                     st.show_tab(Tab::Model);
                     st.model_view.sel = Some(Sel::Table("Sales".into()));
                 }
+                // the Modeling tab keeps the view: shown over the Model view, as the rail shows it
+                RTab::Model => st.show_tab(Tab::Model),
                 RTab::Measure => {
                     st.show_tab(Tab::Model);
                     st.model_view.sel = Some(Sel::Measure {
@@ -481,9 +483,9 @@ fn palette_and_form_screenshots() {
             }
         };
         // a ribbon tab of the merged UI, with the palette over it next
-        h.state_mut().ribbon_tab = bicraft_ui::registry::Tab::Data;
+        h.state_mut().ribbon_tab = bicraft_ui::registry::Tab::Design;
         step(&mut h);
-        save(&mut h, &shots, &format!("ribbon-{suffix}-data"));
+        save(&mut h, &shots, &format!("ribbon-{suffix}-design"));
         palette::toggle(h.state_mut());
         step(&mut h);
         save(&mut h, &shots, &format!("palette-{suffix}"));
@@ -1397,7 +1399,7 @@ fn rich_content_screenshots() {
     }
     save(&mut h, &shots, "rich-action-editor");
     h.state_mut().cmd.rich.action = None;
-    tab(&mut h, "Report");
+    tab(&mut h, "Design");
     h.get_by_label("Page format").click();
     for _ in 0..4 {
         h.step();

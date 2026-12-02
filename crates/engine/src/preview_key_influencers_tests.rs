@@ -431,3 +431,172 @@ fn the_toggle_is_in_the_snapshot_and_kept_by_reset() {
         .unwrap();
     assert_eq!(r["pages"][0]["visuals"][0]["status"], "estimate", "{r}");
 }
+
+/// A key influencers visual over `T` (planted data) with measures `[Age M]` (the row's age) and
+/// `[Web M]` (100 on the Web channel, plus the age), Id as Expand by.
+fn session_with_measures(target: &str, explain: &[&str], objects: Option<Value>) -> Session {
+    let mut s = Session::new();
+    s.execute("model.new", &json!({"name": "Ki"})).unwrap();
+    s.execute("table.import", &json!({"name": "T", "csv": planted_csv()}))
+        .unwrap();
+    for (name, expr) in [
+        ("Age M", "SUM(T[Age])"),
+        (
+            "Web M",
+            "IF(SELECTEDVALUE(T[Channel]) = \"Web\", 100, 0) + SUM(T[Age])",
+        ),
+        ("Avg Score", "AVERAGE(T[Score])"),
+    ] {
+        s.execute(
+            "measure.add",
+            &json!({"table": "T", "name": name, "expression": expr}),
+        )
+        .unwrap();
+    }
+    s.execute("report.new", &json!({})).unwrap();
+    let page = s.report.as_ref().unwrap().pages[0].display_name.clone();
+    let mut fields = vec![json!({"role": "Target", "field": target})];
+    fields.extend(explain.iter().map(|f| json!({"role": "ExplainBy", "field": f})));
+    fields.push(json!({"role": "Details", "field": "T[Id]"}));
+    let r = s
+        .execute(
+            "visual.add",
+            &json!({"page": page, "visual_type": "keyDriversVisual", "x": 0, "y": 0, "width": 900,
+                    "height": 500, "fields": fields, "force": true}),
+        )
+        .unwrap();
+    if let Some(objects) = objects {
+        let name = r["visual"]
+            .as_str()
+            .or(r["name"].as_str())
+            .unwrap_or_default()
+            .to_string();
+        s.execute(
+            "visual.format",
+            &json!({"page": page, "visual": name, "objects": objects}),
+        )
+        .unwrap();
+    }
+    s
+}
+
+#[test]
+fn measures_in_explain_by_are_evaluated_per_expand_by_row() {
+    // a numeric target: Score rises 0.5 per year of age, read through the measure
+    let mut s = session_with_measures("[Avg Score]", &["T[Color]", "[Age M]"], None);
+    let e = estimate(&mut s)["estimate"].clone();
+    assert_eq!(e["status"], "ok", "{e}");
+    let inf = e["influencers"].as_array().unwrap();
+    let age = inf
+        .iter()
+        .find(|i| i["field"] == 2)
+        .unwrap_or_else(|| panic!("the measure is an influencer: {e}"));
+    assert_eq!(age["kind"], "up", "{age}");
+    let per = age["effect"].as_f64().unwrap() / age["step"].as_f64().unwrap();
+    assert!((per - 0.5).abs() < 0.1, "{age}");
+    // its detail bars are ranges; it is not a segment field (a measure cannot be grouped)
+    let f = e["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["field"] == 2)
+        .unwrap()
+        .clone();
+    assert_eq!(f["numeric"], true, "{f}");
+    assert!(f["bars"][0].get("from").is_some(), "{f}");
+    assert!(
+        !e["segment_fields"].as_array().unwrap().contains(&json!(2)),
+        "{e}"
+    );
+
+    // a categorical target: Churn = Yes on the Web channel, where the measure is above 100
+    let mut s = session_with_measures(
+        "T[Churn]",
+        &["T[Color]", "[Web M]"],
+        Some(json!([{"object": "keyDrivers", "property": "targetValue", "value": "Yes"}])),
+    );
+    let e = estimate(&mut s)["estimate"].clone();
+    assert_eq!(e["status"], "ok", "{e}");
+    assert_eq!(e["rows"], 1200, "{e}");
+    let first = &e["influencers"][0];
+    assert_eq!(
+        (first["field"].as_u64(), first["kind"].as_str()),
+        (Some(2), Some("range")),
+        "{e}"
+    );
+    assert!(first["from"].as_f64().unwrap() >= 100.0, "{first}");
+    assert!(first["effect"].as_f64().unwrap() > 3.0, "{first}");
+
+    // without Expand by, a measure in Explain by is named in the notes, not analyzed
+    let mut s = session("Sum(T[Score])", &["T[Region]"], None);
+    s.execute(
+        "measure.add",
+        &json!({"table": "T", "name": "Age M", "expression": "SUM(T[Age])"}),
+    )
+    .unwrap();
+    let page = s.report.as_ref().unwrap().pages[0].display_name.clone();
+    let v = s.report.as_ref().unwrap().pages[0].visuals[0].name.clone();
+    s.execute(
+        "visual.bind",
+        &json!({"page": page, "visual": v, "role": "ExplainBy", "field": "[Age M]", "force": true}),
+    )
+    .unwrap();
+    let e = estimate(&mut s)["estimate"].clone();
+    assert_eq!(e["status"], "ok", "{e}");
+    assert!(e["notes"].to_string().contains("only with an Expand by"), "{e}");
+}
+
+#[test]
+fn the_reader_drills_into_an_influencer() {
+    let mut s = session("Sum(T[Score])", &["T[Region]", "T[Age]"], None);
+    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    let v = s.report.as_ref().unwrap().pages[0].visuals[0].name.clone();
+    assert!(ki(&s.snapshot()).get("selected").is_none());
+    let r = s
+        .execute(
+            "view.interact",
+            &json!({"action": "key_influencers_select", "page": page, "visual": v, "index": 1}),
+        )
+        .unwrap();
+    assert_eq!(r["changed"], true, "{r}");
+    assert_eq!(ki(&s.snapshot())["selected"], 1);
+    // null goes back to the first; reset clears it
+    s.execute(
+        "view.interact",
+        &json!({"action": "key_influencers_select", "page": page, "visual": v, "index": null}),
+    )
+    .unwrap();
+    assert!(ki(&s.snapshot()).get("selected").is_none());
+    s.execute(
+        "view.interact",
+        &json!({"action": "key_influencers_select", "page": page, "visual": v, "index": 2}),
+    )
+    .unwrap();
+    s.execute("view.interact", &json!({"action": "reset"})).unwrap();
+    assert!(ki(&s.snapshot()).get("selected").is_none());
+    // refused: a bad index, another visual type
+    for bad in [json!(-1), json!(100), json!("1")] {
+        assert!(
+            s.execute(
+                "view.interact",
+                &json!({"action": "key_influencers_select", "page": page, "visual": v, "index": bad}),
+            )
+            .is_err(),
+            "{bad}"
+        );
+    }
+    s.execute(
+        "visual.add",
+        &json!({"page": page, "visual_type": "clusteredColumnChart", "x": 0, "y": 520, "width": 300, "height": 100,
+                "fields": [{"role": "Category", "field": "T[Region]"}, {"role": "Y", "field": "Sum(T[Score])"}]}),
+    )
+    .unwrap();
+    let other = s.report.as_ref().unwrap().pages[0].visuals[1].name.clone();
+    assert!(
+        s.execute(
+            "view.interact",
+            &json!({"action": "key_influencers_select", "page": page, "visual": other, "index": 0}),
+        )
+        .is_err()
+    );
+}

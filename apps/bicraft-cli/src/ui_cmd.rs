@@ -46,14 +46,7 @@ pub(crate) enum Kind {
 /// Where the app writes its token file by default (as `bicraft`'s
 /// `control::default_file`: next to its settings file).
 pub(crate) fn default_file(kind: Kind) -> Option<PathBuf> {
-    let dir = if cfg!(windows) {
-        std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("BIcraft"))
-    } else {
-        std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-            .map(|c| c.join("bicraft"))
-    };
+    let dir = bicraft_env::app_dir(bicraft_env::Folder::Config);
     let name = match kind {
         Kind::Desktop => "control.json",
         Kind::View => "control-view.json",

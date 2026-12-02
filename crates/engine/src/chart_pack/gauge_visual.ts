@@ -1,7 +1,7 @@
 // BIcraft Gauge / KPI+ (docs/formats/chart-pack.md "Gauge / KPI+"): the `IVisual` class. The
-// roles trend, value, target, min, max, three thresholds and previous; ./gauge lays out the arc,
-// the bullet or the KPI card and the trend's sparkline. The value and the target select the
-// latest trend point, a sparkline point its own.
+// roles trend, value, target, min, max, three thresholds, previous and multiples; ./gauge lays out
+// the arc, the bullet or the KPI card and the trend's sparkline, one per multiple. The value and
+// the target select the latest trend point (of their multiple), a sparkline point its own.
 "use strict";
 
 import powerbi from "powerbi-visuals-api";
@@ -9,14 +9,16 @@ import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructor
 import IVisual = powerbi.extensibility.visual.IVisual;
 import { Point, PackVisual, RoleColumn, formatsOf, idOf, roleColumn, rowsOf, tipLine } from "./base";
 import { Hit, Out } from "./kit";
-import { layoutGauge, pctText, signed } from "./gauge";
+import { Look } from "./runtime/style";
+import { TextShown } from "./runtime/textsettings";
+import { fmtNum, layoutGauge, pctText, signed } from "./gauge";
 import { objectValue } from "./runtime/data";
 import { formatValue } from "./runtime/format";
-import { Slice, card, color, group, model, number, toggle, withLook } from "./runtime/formatting";
+import { Slice, card, color, group, number, toggle } from "./runtime/formatting";
 import { pick } from "./runtime/strings";
 import { TooltipItem } from "./runtime/tooltips";
 
-const ROLES = ["trend", "value", "target", "min", "max", "threshold1", "threshold2", "threshold3", "previous"];
+const ROLES = ["trend", "value", "target", "min", "max", "threshold1", "threshold2", "threshold3", "previous", "multiples"];
 const VALUE = { en: "Value", fr: "Valeur" };
 const TARGET = { en: "Target", fr: "Cible" };
 const VS_TARGET = { en: "Variance vs target", fr: "Écart à la cible" };
@@ -118,13 +120,16 @@ export class Visual extends PackVisual implements IVisual {
 
     protected point(hit: Hit): Point | null {
         const trend = this.cols[0];
+        const multiple = this.cols[9] || null;
         const valueCol = this.cols[1];
         const f = valueCol ? valueCol.format : "";
-        const value = (v: number) => formatValue(v, f, this.locale);
+        // without a format string, as the labels write numbers (`1 490` in French)
+        const lang = this.locale.toLowerCase().startsWith("fr") ? "fr" : "en";
+        const value = (v: number) => (f.trim() === "" && isFinite(v) ? fmtNum(v, "", lang) : formatValue(v, f, this.locale));
         const name = valueCol && valueCol.name !== "" ? valueCol.name : pick(this.locale, VALUE);
         let tip: TooltipItem[] = [];
         if (hit.part === "value") {
-            tip = tip.concat(tipLine(trend, hit.row, this.locale));
+            tip = tip.concat(tipLine(multiple, hit.row, this.locale), tipLine(trend, hit.row, this.locale));
             tip.push({ displayName: name, value: value(hit.value) });
             if (typeof hit.target === "number") {
                 tip.push({ displayName: pick(this.locale, TARGET), value: value(hit.target) });
@@ -138,12 +143,19 @@ export class Visual extends PackVisual implements IVisual {
                 tip.push({ displayName: pick(this.locale, hit.refKind === "previous" ? VS_PREVIOUS : VS_TARGET), value: s });
             }
         } else if (hit.part === "target") {
+            tip = tip.concat(tipLine(multiple, hit.row, this.locale));
             tip.push({ displayName: pick(this.locale, TARGET), value: value(hit.value) });
         } else {
-            tip = tip.concat(tipLine(trend, hit.row, this.locale));
+            tip = tip.concat(tipLine(multiple, hit.row, this.locale), tipLine(trend, hit.row, this.locale));
             tip.push({ displayName: name, value: value(hit.value) });
         }
-        return { id: idOf(this.host, [trend], hit.row), tip };
+        return { id: idOf(this.host, [trend, multiple], hit.row), tip };
+    }
+
+    protected textShown(text: any, k: Look): { [part: string]: TextShown } {
+        return {
+            labels: this.shownText(text, "labels", 20, k.label, true),
+        };
     }
 
     public getFormattingModel(): powerbi.visuals.FormattingModel {
@@ -178,6 +190,6 @@ export class Visual extends PackVisual implements IVisual {
                 color("colors", "target", fr ? "Couleur de la cible" : "Target color", objectValue(dv, "colors", "target", look.label)),
             ])),
         ]);
-        return model(withLook([gauge, range, colors], this.locale, look, this.paletteOption())) as any;
+        return this.pane([gauge, range, colors]) as any;
     }
 }

@@ -116,13 +116,13 @@ URLs below it. `source.settings` lists the model's data sources (the literal URL
 arguments of its connector calls), each with its kind, the functions that use it, the kind of
 credential stored (never the secret), its own level and the level that applies, plus the stored
 credentials and levels of sources the model no longer uses, `firewall` (whether it runs) and
-`ignore_privacy_levels` (`source.firewall`, the per-file option).
+`ignore_privacy_levels` (`source.firewall`, the per-file option, once the user confirmed it).
 
-Learn does not say where Desktop stores the levels, so BIcraft saves them with the model (the
-annotation `BIcraft_PrivacyLevels`); unlike credentials they are not secrets. The firewall then
-refuses, before anything is sent, a request that may carry an organizational source's data to a
-public source or one without a level, or a private source's data to any other source: how, and
-the errors, in [data-sources.md](data-sources.md), *Privacy levels and the firewall*.
+Privacy levels are the user's: the session keeps them, never the file (the desktop app keeps them
+in its settings). The firewall refuses, before anything is sent, a request that may carry the data
+of a source without a level to another source, an organizational source's data to a public
+source or one without a level, or a private source's data to any other source: how, and the
+errors, in [data-sources.md](data-sources.md), *Privacy levels and the firewall*.
 
 ## Not implemented
 

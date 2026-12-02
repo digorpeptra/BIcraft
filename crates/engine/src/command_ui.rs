@@ -33,7 +33,8 @@ pub enum Tab {
     Insert,
     Report,
     Model,
-    Data,
+    /// Desktop's Design tab: themes and the page's size and background (G127).
+    Design,
     Analyze,
     View,
     /// Desktop's Optimize tab: pausing visual queries, refreshing them, the query reduction
@@ -51,7 +52,7 @@ impl Tab {
         Tab::Insert,
         Tab::Report,
         Tab::Model,
-        Tab::Data,
+        Tab::Design,
         Tab::Analyze,
         Tab::View,
         Tab::Optimize,
@@ -68,7 +69,7 @@ impl Tab {
             Tab::Insert => "insert",
             Tab::Report => "report",
             Tab::Model => "model",
-            Tab::Data => "data",
+            Tab::Design => "design",
             Tab::Analyze => "analyze",
             Tab::View => "view",
             Tab::Optimize => "optimize",
@@ -86,7 +87,7 @@ impl Tab {
             Tab::Insert => "Insert",
             Tab::Report => "Report",
             Tab::Model => "Model",
-            Tab::Data => "Data",
+            Tab::Design => "Design",
             Tab::Analyze => "Analyze",
             Tab::View => "View",
             Tab::Optimize => "Optimize",
@@ -102,7 +103,7 @@ impl Tab {
     }
 }
 
-/// A context menu (right click).
+/// A context menu (right click), or the Power Query editor window's own ribbon and menus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Menu {
     /// A page tab under the canvas or a page in the pages pane.
@@ -111,16 +112,20 @@ pub enum Menu {
     Visual,
     /// A table, column, measure, hierarchy or other object in the fields pane or model diagram.
     ModelObject,
+    /// The Power Query editor window: its own ribbon tabs, its queries list and their menus, its
+    /// steps' menu (G127: the editor's commands live there, as in Desktop, not on the main ribbon).
+    QueryEditor,
 }
 
 impl Menu {
-    pub const ALL: [Menu; 3] = [Menu::Page, Menu::Visual, Menu::ModelObject];
+    pub const ALL: [Menu; 4] = [Menu::Page, Menu::Visual, Menu::ModelObject, Menu::QueryEditor];
 
     pub fn name(self) -> &'static str {
         match self {
             Menu::Page => "page",
             Menu::Visual => "visual",
             Menu::ModelObject => "model_object",
+            Menu::QueryEditor => "query_editor",
         }
     }
 
@@ -129,6 +134,7 @@ impl Menu {
             Menu::Page => "Page tab",
             Menu::Visual => "Visual",
             Menu::ModelObject => "Model object",
+            Menu::QueryEditor => "Power Query editor",
         }
     }
 }

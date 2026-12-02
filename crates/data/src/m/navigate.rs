@@ -1,5 +1,5 @@
 //! The Navigator of Get data: what a local source holds (the sheets and tables of a workbook, a
-//! text file, the lists of a JSON file, the files of a folder) and the M query that loads each
+//! text file, the lists of a JSON file, a Parquet file, the files of a folder) and the M query that loads each
 //! item, in the shapes Power BI Desktop writes for them (docs/formats/data-sources.md,
 //! *Navigator*).
 //!
@@ -34,18 +34,27 @@ pub enum NavKind {
     Json,
     /// A folder of files.
     Folder,
+    /// A Parquet file (its columns are typed by the file).
+    Parquet,
 }
 
 impl NavKind {
-    pub const ALL: [NavKind; 4] = [NavKind::Excel, NavKind::Csv, NavKind::Json, NavKind::Folder];
+    pub const ALL: [NavKind; 5] = [
+        NavKind::Excel,
+        NavKind::Csv,
+        NavKind::Json,
+        NavKind::Folder,
+        NavKind::Parquet,
+    ];
 
-    /// The name in commands (`excel`, `csv`, `json`, `folder`).
+    /// The name in commands (`excel`, `csv`, `json`, `folder`, `parquet`).
     pub fn name(self) -> &'static str {
         match self {
             NavKind::Excel => "excel",
             NavKind::Csv => "csv",
             NavKind::Json => "json",
             NavKind::Folder => "folder",
+            NavKind::Parquet => "parquet",
         }
     }
 
@@ -55,6 +64,7 @@ impl NavKind {
             "csv" | "text" | "txt" => NavKind::Csv,
             "json" => NavKind::Json,
             "folder" => NavKind::Folder,
+            "parquet" => NavKind::Parquet,
             _ => return None,
         })
     }
@@ -66,6 +76,7 @@ impl NavKind {
             "xlsx" | "xlsm" => NavKind::Excel,
             "csv" | "tsv" | "txt" | "prn" => NavKind::Csv,
             "json" => NavKind::Json,
+            "parquet" => NavKind::Parquet,
             _ => return None,
         })
     }
@@ -123,6 +134,20 @@ fn run(kind: NavKind, path: &str, opts: &SourceOptions, nav: &NavOptions) -> Res
         NavKind::Csv => vec![csv(path, opts, nav)?],
         NavKind::Json => json(path, opts)?,
         NavKind::Folder => folder(path, opts, nav)?,
+        NavKind::Parquet => {
+            // the file types its columns: no detected-type step
+            let draft = Draft {
+                name: stem(path),
+                kind: "File",
+                steps: vec![("Source".into(), format!("Parquet.Document({})", contents(path)))],
+                hidden: false,
+            };
+            let typed = NavOptions {
+                no_types: true,
+                ..nav.clone()
+            };
+            return Ok(vec![finish(draft, opts, &typed, culture)]);
+        }
     };
     Ok(drafts
         .into_iter()
@@ -619,8 +644,68 @@ pub fn sql_server(
     query: Option<&str>,
     opts: &SourceOptions,
 ) -> Result<Vec<NavItem>, Error> {
-    let source = sql_source(server, database, query);
-    if query.is_some() {
+    database_items(sql_source(server, database, query), query.is_some(), opts)
+}
+
+/// The source call of a PostgreSQL database: `PostgreSQL.Database(server, database[, [Query =
+/// …]])`.
+pub fn postgres_source(server: &str, database: &str, query: Option<&str>) -> String {
+    match query {
+        Some(q) => format!(
+            "PostgreSQL.Database({}, {}, [Query={}])",
+            m_literal(server),
+            m_literal(database),
+            m_literal(q)
+        ),
+        None => format!(
+            "PostgreSQL.Database({}, {})",
+            m_literal(server),
+            m_literal(database)
+        ),
+    }
+}
+
+/// The Navigator of a PostgreSQL database (docs/formats/data-sources.md, *PostgreSQL*): as
+/// [`sql_server`]'s, over `PostgreSQL.Database`. The listing runs through the connector
+/// `opts.connectors` holds (it must handle `PostgreSQL.Database`).
+pub fn postgresql(
+    server: &str,
+    database: &str,
+    query: Option<&str>,
+    opts: &SourceOptions,
+) -> Result<Vec<NavItem>, Error> {
+    database_items(postgres_source(server, database, query), query.is_some(), opts)
+}
+
+/// The source call of a MySQL database: `MySQL.Database(server, database[, [Query = …]])`.
+pub fn mysql_source(server: &str, database: &str, query: Option<&str>) -> String {
+    match query {
+        Some(q) => format!(
+            "MySQL.Database({}, {}, [Query={}])",
+            m_literal(server),
+            m_literal(database),
+            m_literal(q)
+        ),
+        None => format!("MySQL.Database({}, {})", m_literal(server), m_literal(database)),
+    }
+}
+
+/// The Navigator of a MySQL database (docs/formats/data-sources.md, *MySQL*): as
+/// [`sql_server`]'s, over `MySQL.Database` (`Schema` is the database of each table). The listing
+/// runs through the connector `opts.connectors` holds (it must handle `MySQL.Database`).
+pub fn mysql(
+    server: &str,
+    database: &str,
+    query: Option<&str>,
+    opts: &SourceOptions,
+) -> Result<Vec<NavItem>, Error> {
+    database_items(mysql_source(server, database, query), query.is_some(), opts)
+}
+
+/// The items of the database a source call opens: its tables and views (`Schema`, `Item`), or
+/// with a native query (`native`) one item `Query1`, the source call itself.
+fn database_items(source: String, native: bool, opts: &SourceOptions) -> Result<Vec<NavItem>, Error> {
+    if native {
         return Ok(vec![NavItem {
             name: "Query1".into(),
             kind: "Query".into(),

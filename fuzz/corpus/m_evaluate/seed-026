@@ -1,0 +1,1 @@
+Binary.Length(Binary.Decompress(Binary.FromText("i45WMtQxVdJRMjDVNzDUNzIwMgNySopKU5VidaKVdI10jECyxob6hkYgWRAnLTGnGCJtaGBgABQA6dI1MNI1MAZyQoJCXcGSBjqGYOVAU2HmuiF0HlpgZGwCttkQaLM5SIUJ3OZYAA==", BinaryEncoding.Base64), Compression.Deflate))

@@ -934,3 +934,135 @@ fn the_browser_app_gets_its_own_view() {
     assert_ne!(request(a, "GET", "/w/a/view/app/../mcp", &rd, b"").status, 200);
     assert_eq!(request(a, "GET", "/w/a/view/app/other.js", &rd, b"").status, 404);
 }
+
+/// `GET …/api/download/<id>?v=<view>` of an export answer, with the view's token.
+fn fetch_export(addr: SocketAddr, auth: &str, p: &Page, url: &str) -> Response {
+    let headers = format!(
+        "{auth}Sec-Fetch-Site: same-origin\r\nX-Bicraft-Token: {}\r\n",
+        p.token
+    );
+    request(
+        addr,
+        "GET",
+        &format!("/w/a/view/{url}?v={}", p.vid),
+        &headers,
+        b"",
+    )
+}
+
+/// The files of workspace `a`, by relative path, with their sizes.
+fn files(dir: &TempDir) -> Vec<(String, u64)> {
+    fn walk(root: &std::path::Path, at: &std::path::Path, out: &mut Vec<(String, u64)>) {
+        for e in std::fs::read_dir(at).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(root, &p, out);
+            } else {
+                let rel = p.strip_prefix(root).unwrap().display().to_string();
+                out.push((rel, e.metadata().unwrap().len()));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let root = dir.path().join("a");
+    walk(&root, &root, &mut out);
+    out.sort();
+    out
+}
+
+#[test]
+fn readers_export_data_and_pdf_from_their_own_view_within_the_policy() {
+    let t = tokens();
+    let dir = workspace("viewer-export");
+    let server = start(&dir, config(&t));
+    let a = server.addr();
+    let (rd, rd2) = (bearer(&t.reader), bearer(&t.reader2));
+    let (_, card_name) = shop(a, &t.editor);
+    run(a, &t.editor, "role.add", json!({"name": "Toys"}));
+    run(
+        a,
+        &t.editor,
+        "role.set_filter",
+        json!({"role": "Toys", "table": "Sales", "filter_expression": "[Category] = \"Toys\""}),
+    );
+    ok(a, &t.editor, "save", json!({}));
+    let before = files(&dir);
+    let r1 = page(a, &rd);
+    let r2 = page(a, &rd2);
+    let export = json!({"action": "export_data", "page": "Main", "visual": card_name, "format": "csv"});
+
+    // a reader exports the visual's data from the page and fetches it from its own view
+    let r = interact(a, &rd, &r1, &export);
+    assert_eq!(r.status, 200, "{}", r.text());
+    let res = r.json()["result"].clone();
+    assert_eq!(res["name"], "data.csv");
+    assert!(res.get("data").is_none() && res.get("path").is_none(), "{res}");
+    let url = res["download"].as_str().unwrap().to_string();
+    assert!(url.starts_with("api/download/"), "{url}");
+    let f = fetch_export(a, &rd, &r1, &url);
+    assert_eq!(f.status, 200, "{}", f.text());
+    assert!(f.header("content-disposition").unwrap().starts_with("attachment"));
+    assert!(f.text().contains("155"), "{}", f.text());
+
+    // only that view gets it, with its token
+    let id = url.trim_start_matches("api/download/");
+    assert_eq!(
+        fetch_export(a, &rd2, &r2, &url).status,
+        404,
+        "another reader's view"
+    );
+    let r = request(a, "GET", &format!("/w/a/view/{url}?v={}", r1.vid), &rd2, b"");
+    assert_eq!(r.status, 404, "another identity with the view id");
+    let r = request(a, "GET", &format!("/w/a/view/{url}?v={}", r1.vid), &rd, b"");
+    assert_eq!(r.status, 403, "no token");
+    let bad = format!("api/download/{}", &id[..31]);
+    assert_eq!(fetch_export(a, &rd, &r1, &bad).status, 400);
+    let r = request(a, "POST", &format!("/w/a/view/{url}?v={}", r1.vid), &rd, b"");
+    assert_eq!(r.status, 405);
+
+    // the export follows the view's View as (the role's rows only); the other view is unchanged
+    let r = interact(a, &rd, &r1, &json!({"action": "view_as", "roles": ["Toys"]}));
+    assert_eq!(r.status, 200, "{}", r.text());
+    let r = interact(a, &rd, &r1, &export);
+    let url = r.json()["result"]["download"].as_str().unwrap().to_string();
+    let csv = fetch_export(a, &rd, &r1, &url).text();
+    assert!(csv.contains('5') && !csv.contains("155"), "{csv}");
+    let r = interact(a, &rd2, &r2, &export);
+    let url2 = r.json()["result"]["download"].as_str().unwrap().to_string();
+    assert!(fetch_export(a, &rd2, &r2, &url2).text().contains("155"));
+
+    // the page's Export to PDF
+    let r = interact(a, &rd, &r1, &json!({"action": "export_pdf", "page": "Main"}));
+    assert_eq!(r.status, 200, "{}", r.text());
+    let res = r.json()["result"].clone();
+    assert!(res["name"].as_str().unwrap().ends_with(".pdf"), "{res}");
+    let f = fetch_export(a, &rd, &r1, res["download"].as_str().unwrap());
+    assert_eq!(f.header("content-type").as_deref(), Some("application/pdf"));
+    assert!(f.body.starts_with(b"%PDF-"));
+
+    // over MCP a reader exports without `out` (the file in the answer), never into the workspace
+    let r = run(a, &t.reader, "visual.export_data", json!({"visual": card_name}));
+    assert!(
+        r["data"].as_str().unwrap().starts_with("77u/"),
+        "a UTF-8 BOM first: {r}"
+    );
+    let r = call(
+        a,
+        &t.reader,
+        "run_command",
+        json!({"command": "report.export_pdf", "params": {"out": "x.pdf"}}),
+    );
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(r.to_string().contains("not available to a reader"), "{r}");
+    assert_eq!(files(&dir), before, "no export wrote into the workspace");
+
+    // the report's Export data setting holds on the page for every role
+    run(a, &t.editor, "report.settings", json!({"export_data": "None"}));
+    ok(a, &t.editor, "save", json!({}));
+    let r = interact(a, &rd2, &r2, &export);
+    assert_eq!(r.status, 400, "{}", r.text());
+    assert!(r.text().contains("does not allow exporting"), "{}", r.text());
+    let e1 = page(a, &bearer(&t.editor));
+    let r = interact(a, &bearer(&t.editor), &e1, &export);
+    assert_eq!(r.status, 400, "{}", r.text());
+}

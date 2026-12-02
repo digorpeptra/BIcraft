@@ -577,6 +577,7 @@ difference is the shell's.
 | Download of the saved file (server mode, unsaved warning) | ❌ | ❌ | server only |
 | Role (reader/editor) | ✅ status bar | ✅ status bar (`view.role`) | |
 | Favicon | ➖ window icon ✅ | ✅ | `/app/` carries the viewer's two icons (a test keeps them equal) |
+| View switch (Report, Model, Validation) | ✅ view rail at the left edge (Report, Data, Model, DAX query, TMDL, Validation; `view_rail.rs`) | ✅ the same rail | the status bar's view icons gave way to it (2026-12-02); the ribbon's Modeling tab keeps its commands in every view; `ui.set {"view": …}` on the control channel |
 
 ### Report tab
 
@@ -621,7 +622,7 @@ difference is the shell's.
 | Drillthrough (right click > Drill through, Drillthrough buttons, Back) | ✅ | ✅ | page.html: the menu's Drill through to each page; cross-report: the other report opens in a tab and is filtered, in `bicraft-cli view` the viewer opens it in its session (a viewer that cannot says which report to open; docs/view-snapshot.md "Cross-report drillthrough") |
 | Show as a table, See records (right click on a point) | ✅ | ✅ | page.html: the menu's entries (`show_table`, `records` in a dialog) |
 | Report-page tooltips (the page drawn small under the pointer) | ✅ | ✅ | page.html: the tooltip page drawn by the server (`GET api/drawn/<page>`) after `view.interact tooltip`, kept per point until the state changes; not in a served workspace's viewer (default tooltip) |
-| View as (Model › Security › View as: None, Other user, roles, OK; "Now viewing as" banner, Stop viewing) | ✅ | ✅ | not in page.html; `view.interact` view_as, view state (docs/view-snapshot.md "View as"); readers too (`crates/ui/src/tests/view_as_ui_tests.rs`) |
+| View as (Modeling › Security › View as: None, Other user, roles, OK; "Now viewing as" banner, Stop viewing) | ✅ | ✅ | not in page.html; `view.interact` view_as, view state (docs/view-snapshot.md "View as"); readers too (`crates/ui/src/tests/view_as_ui_tests.rs`) |
 | Bookmarks, matrix points, scatter/waterfall/ribbon points | ❌ | ❌ | not in page.html either (gaps.md G29) |
 
 ### Model tab
@@ -676,7 +677,7 @@ difference is the shell's.
 - The look is DeckCraft's design system with BIcraft's amber accent ([design.md](design.md)):
   title row, tab row and ribbon card, status bar, light by default with a kept dark toggle.
 - The ribbon is built from the engine's command registry (ROADMAP M11): every ribbon-placed
-  command is a button of its tab and group (Home, Insert, Report, Model, Data, Analyze, View, and the
+  command is a button of its tab and group (Home, Insert, Report, Model, Design, Analyze, View, Optimize, and the
   contextual Visual, Table and Measure tabs), greyed with the session's reason; menu-placed ones
   are in the right-click menus. The browser links no engine: both shells compile the same table,
   `crates/ui/src/registry_table.rs`, generated from `bicraft_engine::COMMANDS` and checked by a

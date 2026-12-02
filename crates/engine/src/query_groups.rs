@@ -89,6 +89,71 @@ pub(crate) fn groups(m: &SemanticModel) -> Vec<Value> {
     for f in named.take(MAX_GROUPS) {
         push(f, None);
     }
+    tree_order(m, out)
+}
+
+/// The annotation in which a query group keeps its place among its sibling groups.
+pub(crate) const GROUP_ORDER: &str = "PBI_QueryGroupOrder";
+
+/// A listed group's `PBI_QueryGroupOrder`, when it has one.
+fn order_of(g: &Value) -> Option<u64> {
+    let a = g
+        .get("annotations")?
+        .as_array()?
+        .iter()
+        .find(|a| a.get("name").and_then(Value::as_str) == Some(GROUP_ORDER))?;
+    match a.get("value")? {
+        Value::String(t) => t.trim().parse().ok(),
+        v => v.as_u64(),
+    }
+}
+
+/// The parent of a nested group's folder (`Parent\Child`), none at the top level.
+fn parent_of(folder: &str) -> Option<&str> {
+    folder.rsplit_once(SEP).map(|(p, _)| p)
+}
+
+/// `groups` as a tree: each group followed by its subgroups, siblings by their
+/// `PBI_QueryGroupOrder` (those without one after, in model order).
+fn tree_order(m: &SemanticModel, groups: Vec<Value>) -> Vec<Value> {
+    use std::collections::HashMap;
+    let listed: HashMap<String, u64> = m
+        .extra
+        .get("queryGroups")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(MAX_GROUPS)
+        .filter_map(|g| Some((folder_of(g)?.to_ascii_lowercase(), order_of(g)?)))
+        .collect();
+    let keys: Vec<String> = groups
+        .iter()
+        .map(|g| folder_of(g).unwrap_or_default().to_ascii_lowercase())
+        .collect();
+    let mut children: HashMap<Option<&str>, Vec<usize>> = HashMap::new();
+    for (i, k) in keys.iter().enumerate() {
+        // a group whose parent is not listed is shown at the top level
+        let parent = parent_of(k).filter(|p| keys.iter().any(|x| x == p));
+        children.entry(parent).or_default().push(i);
+    }
+    for list in children.values_mut() {
+        list.sort_by_key(|&i| {
+            let order = keys.get(i).and_then(|k| listed.get(k)).copied();
+            (order.unwrap_or(u64::MAX), i)
+        });
+    }
+    let mut out = Vec::with_capacity(groups.len());
+    let mut stack: Vec<usize> = children.get(&None).into_iter().flatten().rev().copied().collect();
+    while let Some(i) = stack.pop() {
+        if let Some(g) = groups.get(i) {
+            out.push(g.clone());
+        }
+        if let Some(k) = keys.get(i)
+            && let Some(sub) = children.get(&Some(k.as_str()))
+        {
+            stack.extend(sub.iter().rev().copied());
+        }
+    }
     out
 }
 
@@ -300,6 +365,73 @@ pub(crate) fn query_group_remove(s: &mut Session, p: &Value) -> Result<Value, St
         Ok(Edit::new(
             json!({"removed": folder, "moved_to": parent, "queries": queries}),
         ))
+    })
+}
+
+/// `query_group.order {folder, position}`: the group moves to `position` (0-based, past the end:
+/// the last) among the groups of its parent; each of them keeps its place in its
+/// `PBI_QueryGroupOrder` annotation.
+pub(crate) fn query_group_order(s: &mut Session, p: &Value) -> Result<Value, String> {
+    allow(p, &["folder", "position"])?;
+    let folder = str_param(p, "folder")?;
+    let position = match p.get("position") {
+        None | Some(Value::Null) => return Err("missing parameter `position` (0 is the first)".into()),
+        Some(v) => v
+            .as_u64()
+            .ok_or("parameter `position` must be a whole number from 0")?,
+    };
+    let m = crate::commands::model(s)?;
+    let all: Vec<String> = groups(m)
+        .iter()
+        .filter_map(folder_of)
+        .map(str::to_string)
+        .collect();
+    let actual = all
+        .iter()
+        .find(|f| same(f, folder))
+        .cloned()
+        .ok_or_else(|| format!("no query group named `{folder}`"))?;
+    let parent = parent_of(&actual).map(str::to_string);
+    let mut siblings: Vec<String> = all
+        .into_iter()
+        .filter(|f| match (parent_of(f), parent.as_deref()) {
+            (None, None) => true,
+            (Some(a), Some(b)) => same(a, b),
+            _ => false,
+        })
+        .filter(|f| !same(f, &actual))
+        .collect();
+    let at = usize::try_from(position)
+        .unwrap_or(usize::MAX)
+        .min(siblings.len());
+    siblings.insert(at, actual.clone());
+    apply(s, &Value::Null, |m| {
+        for (i, f) in siblings.iter().enumerate() {
+            ensure_group(m, f)?;
+            let g = group_list(m)?
+                .iter_mut()
+                .find(|g| folder_of(g).is_some_and(|x| same(x, f)))
+                .and_then(Value::as_object_mut)
+                .ok_or("internal: query group not listed")?;
+            let list = g.entry("annotations").or_insert_with(|| Value::Array(Vec::new()));
+            if !list.is_array() {
+                *list = Value::Array(Vec::new());
+            }
+            let list = list.as_array_mut().ok_or("internal: annotations is not a list")?;
+            let value = json!(i.to_string());
+            match list
+                .iter_mut()
+                .find(|a| a.get("name").and_then(Value::as_str) == Some(GROUP_ORDER))
+            {
+                Some(a) => {
+                    if let Some(o) = a.as_object_mut() {
+                        o.insert("value".into(), value);
+                    }
+                }
+                None => list.push(json!({"name": GROUP_ORDER, "value": value})),
+            }
+        }
+        Ok(Edit::new(json!({"group": actual, "position": at})))
     })
 }
 
@@ -532,4 +664,127 @@ fn load_on(s: &mut Session, p: &Value, name: &str) -> Result<Value, String> {
         json!({"query": actual, "load": true, "changed": true, "rows": v["rows"],
         "columns": v["columns"], "warnings": v["warnings"]}),
     )
+}
+
+/// Most group operations, moves or load changes one Close & Apply takes.
+const MAX_CHANGES: usize = 200;
+
+/// One query group operation of Close & Apply (`query.apply` `groups`).
+pub(crate) enum GroupOp {
+    Add(String),
+    Rename(String, String),
+    Remove(String),
+    /// The group and its place among its siblings (`query_group.order`).
+    Order(String, u64),
+}
+
+/// What the Power Query editor's queries list changed, held until Close & Apply (`query.apply`
+/// `groups`, `moves`, `loads`): the groups added, renamed or deleted, the queries moved to a
+/// group, Enable load turned on or off. Closing the editor without applying drops them.
+#[derive(Default)]
+pub(crate) struct Organize {
+    pub groups: Vec<GroupOp>,
+    /// (query, its group; `None`: out of every group).
+    pub moves: Vec<(String, Option<String>)>,
+    /// (query, Enable load).
+    pub loads: Vec<(String, bool)>,
+}
+
+/// List parameter `key` of `p` (absent or null: empty), at most [`MAX_CHANGES`] items.
+fn items<'a>(p: &'a Value, key: &str) -> Result<&'a [Value], String> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(&[]),
+        Some(Value::Array(a)) if a.len() <= MAX_CHANGES => Ok(a.as_slice()),
+        Some(Value::Array(_)) => Err(format!("`{key}` holds at most {MAX_CHANGES} items")),
+        Some(_) => Err(format!("parameter `{key}` must be a list")),
+    }
+}
+
+impl Organize {
+    /// Reads `groups: [{op: add|rename|remove|order, folder, new_folder?, position?}]`, `moves: [{name, group:
+    /// folder|null}]` and `loads: [{name, load}]`.
+    pub(crate) fn of(p: &Value) -> Result<Self, String> {
+        let mut out = Organize::default();
+        for (i, g) in items(p, "groups")?.iter().enumerate() {
+            let at = |e: String| format!("groups[{i}]: {e}");
+            allow(g, &["op", "folder", "new_folder", "position"]).map_err(at)?;
+            let folder = str_param(g, "folder").map_err(at)?.to_string();
+            out.groups.push(match str_param(g, "op").map_err(at)? {
+                "add" => GroupOp::Add(folder),
+                "rename" => GroupOp::Rename(folder, str_param(g, "new_folder").map_err(at)?.to_string()),
+                "remove" => GroupOp::Remove(folder),
+                "order" => GroupOp::Order(
+                    folder,
+                    g.get("position")
+                        .and_then(Value::as_u64)
+                        .ok_or_else(|| at("`position` (a whole number from 0) is required".into()))?,
+                ),
+                other => return Err(at(format!("unknown op `{other}` (add, rename, remove or order)"))),
+            });
+        }
+        for (i, m) in items(p, "moves")?.iter().enumerate() {
+            let at = |e: String| format!("moves[{i}]: {e}");
+            allow(m, &["name", "group"]).map_err(at)?;
+            let name = str_param(m, "name").map_err(at)?.to_string();
+            let group = match m.get("group") {
+                None => return Err(at("missing parameter `group` (a group's folder, or null)".into())),
+                Some(Value::Null) => None,
+                Some(Value::String(g)) if g.is_empty() => None,
+                Some(Value::String(g)) => Some(g.clone()),
+                Some(_) => return Err(at("parameter `group` must be a string or null".into())),
+            };
+            out.moves.push((name, group));
+        }
+        for (i, l) in items(p, "loads")?.iter().enumerate() {
+            let at = |e: String| format!("loads[{i}]: {e}");
+            allow(l, &["name", "load"]).map_err(at)?;
+            let name = str_param(l, "name").map_err(at)?.to_string();
+            let load = opt_bool(l, "load")
+                .map_err(at)?
+                .ok_or_else(|| at("missing parameter `load` (true or false)".into()))?;
+            if out.loads.iter().any(|(n, _)| same(n, &name)) {
+                return Err(at(format!("query `{name}` is named twice")));
+            }
+            out.loads.push((name, load));
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.groups.is_empty() && self.moves.is_empty() && self.loads.is_empty()
+    }
+
+    /// The group operations, in order.
+    pub(crate) fn apply_groups(&self, s: &mut Session) -> Result<(), String> {
+        for g in &self.groups {
+            match g {
+                GroupOp::Add(f) => {
+                    query_group_add(s, &json!({"folder": f})).map_err(|e| format!("new group `{f}`: {e}"))?
+                }
+                GroupOp::Rename(f, to) => query_group_rename(s, &json!({"folder": f, "new_folder": to}))
+                    .map_err(|e| format!("renaming group `{f}`: {e}"))?,
+                GroupOp::Remove(f) => query_group_remove(s, &json!({"folder": f}))
+                    .map_err(|e| format!("deleting group `{f}`: {e}"))?,
+                GroupOp::Order(f, at) => query_group_order(s, &json!({"folder": f, "position": at}))
+                    .map_err(|e| format!("ordering group `{f}`: {e}"))?,
+            };
+        }
+        Ok(())
+    }
+
+    /// Enable load, then the moves (a query whose load changed keeps its group).
+    pub(crate) fn loads_and_moves(&self, s: &mut Session, p: &Value) -> Result<(), String> {
+        for (name, load) in &self.loads {
+            let mut call = json!({"name": name, "load": load});
+            if let Some(r) = p.get("data_root") {
+                call["data_root"] = r.clone();
+            }
+            query_set_load(s, &call).map_err(|e| format!("Enable load of `{name}`: {e}"))?;
+        }
+        for (name, group) in &self.moves {
+            query_set_group(s, &json!({"name": name, "group": group}))
+                .map_err(|e| format!("moving `{name}` to a group: {e}"))?;
+        }
+        Ok(())
+    }
 }

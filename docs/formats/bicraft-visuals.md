@@ -26,11 +26,14 @@ the registry (missing or older replaced, newer kept).
 | `box_plot` | BIcraft Box Plot | `bicraftBoxPlot2E7B4D9A1F6C3E8B5D0A` | `category` (Grouping, 1): one box per value; `sample` (Grouping, 1): the items whose values make the distribution; `value` (Measure, 1) |
 | `dumbbell` | BIcraft Dumbbell | `bicraftDumbbell6F1A8C3E9D2B7F4A0C5E` | `category` (Grouping, 1); `start` (Measure, 1); `end` (Measure, 1) |
 
-The histogram, bullet chart and box plot are version 1.3.3.0, the dumbbell 1.3.6.0 (raised with every change of its TypeScript or of what it
+The bullet chart is version 1.3.5.0, the histogram and box plot 1.3.6.0, the dumbbell 1.3.8.0
+(2026-12-02: every number in French marks, below; the histogram and box plot's 1.3.5.0, 2026-12-02: the
+histogram's density bars and curve, the box plot's notches and violins, G110; raised with every change of its TypeScript or of what it
 bundles; 1.3.1.0 and 1.3.3.0 changed only the package icon, G111; 1.3.4.0, 2026-11-25, bundles the runtime's text settings and the
 Spec layout's series and numbers, G119, and changes nothing these visuals draw; 1.3.5.0, 2026-11-26, keeps the dumbbell's value labels
 inside the visual, "Dumbbell and slope chart"; 1.3.3.0 and the dumbbell's 1.3.6.0 only the runtime they bundle, whose number
-formatting reads commas right after the last decimal placeholder as scaling commas, 2026-11-27). Since 1.1.0.0 they draw with BIcraft's look ([visual-look.md](visual-look.md)): the
+formatting reads commas right after the last decimal placeholder as scaling commas, 2026-11-27; 1.3.4.0 and the dumbbell's 1.3.7.0, 2026-12-02, take the Format pane's text cards, G119,
+[bicraft-visuals-format-gaps.md](bicraft-visuals-format-gaps.md) "Added on 2026-12-02"). Since 1.1.0.0 they draw with BIcraft's look ([visual-look.md](visual-look.md)): the
 format object `style` also holds `preset`, `palette`, `rounded`, `gradient`, `shadow`, `card` (since 1.2.0.0), `pills` (since 1.2.0.0) and
 `animation` (the Style card), and the colours follow the report theme; the Minimal preset draws
 what 1.0.3.0 drew. Since 1.2.0.0 (the look's second pass): the card and value chips, larger
@@ -68,6 +71,8 @@ checked: an unknown option or a value out of range is refused):
 | `histogram` | `bins.count` | whole number 1–200 | 10 |
 | | `bins.size` | number ≥ 0 (0: from `bins.count`) | 0 |
 | | `bins.cumulative` | bool: each bar counts its bin and the bins before it | false |
+| | `bins.density` | bool: bars of density, their areas adding up to 1 (cumulative: shares of the total) | false |
+| | `bins.curve` | bool: the density curve over the bars (not when cumulative) | false |
 | | `colors.fill` | colour | `#1F6F8B` |
 | | `labels.show` | bool | false |
 | `bullet` | `bands.first`, `bands.second`, `bands.third` | % of the target, 0–1000 (0: no band) | 60, 80, 100 |
@@ -76,6 +81,8 @@ checked: an unknown option or a value out of range is refused):
 | | `style.vertical` | bool: one column per row | false |
 | `box_plot` | `box.mean`, `box.outliers` | bool | true, true |
 | | `box.horizontal` | bool: the boxes as rows | false |
+| | `box.notch` | bool: notched boxes | false |
+| | `box.violin` | bool: a violin behind each box | false |
 | | `colors.fill` | colour | `#1F6F8B` |
 | `dumbbell` | `style.slope` | bool: a slope chart instead of dumbbells | false |
 | | `colors.start`, `colors.end`, `colors.line` | colour | `#1F6F8B`, `#E07A1F`, `#A6A6A6` |
@@ -144,6 +151,16 @@ bin up to it, at most 5,000). The x scale runs from the first bin's start to the
 (ticks at a nice step); the y scale from 0 to the largest count. Bars are contiguous with a 1 px gap (none under 3 px wide),
 gridlines at the y ticks, value labels (`labels.show`) 7 px above each bar.
 
+With `bins.density` (since 1.3.5.0) a bar's height is its count divided by the total weight
+and the bin width, so the bars' areas add up to 1; with `bins.cumulative` too, each bar is its
+running count divided by the total weight (the last bar is 1). The y scale and the labels follow
+the heights; the tooltip adds `Density` / `Densité` (cumulative: `Share of the total` / `Part du
+total`). With `bins.curve` (since 1.3.5.0, not drawn when cumulative) the weighted values'
+density ("Density" below) at 64 points from the first bin's start to the last bin's end is drawn
+over the bars as a line (2 px, Minimal 1.5 px, the bars' colour mixed with 35 % black), in
+density when `bins.density` is on, else multiplied by the total weight and the bin width (the
+count a bin of that width would hold); the y scale covers it.
+
 ### Bullet chart
 
 One row per category (at most 100; without a category, one row). Band thresholds: the `bands`
@@ -176,6 +193,27 @@ the mean as a dark dot, outliers as dots at opacity 0.6; category names below. W
 `box.horizontal` (since 1.0.2.0) the same boxes lie along rows: the values on an x axis at the
 bottom (18 px) with vertical gridlines, one row per box from the top, the category names (10
 px, at most 24 characters, a column of at most 40% of the width) on the left.
+
+With `box.notch` (since 1.3.5.0) each box is a ten-point outline (a polygon at the box's
+opacity, 0.3 Minimal plain or 0.22, with a 1 px, else 1.5 px, edge of its colour) that narrows
+to half its width at the median, from `median − 1.58 IQR / √n` to `median + 1.58 IQR / √n`,
+each end kept within the box (a rough 95 % interval of the median: two boxes whose notches do
+not overlap have medians that likely differ); the median line is as wide as the notch. With
+`box.violin` (since 1.3.5.0) each box whose values spread gets a violin behind it: the density
+of its values ("Density" below) at 32 points from its smallest to its largest value, mirrored
+on both sides of the box's centre, its widest point 80 % of the band (at most 96 px); a polygon
+at opacity 0.16 (Minimal 0.2) with an edge of the box's colour. The box is then a quarter of
+the violin's width, and the value scale covers every value. A box of a single value or of
+equal values has no violin.
+
+### Density
+
+The density curve and the violins share one estimate, written the same in both drawers: a
+Gaussian kernel density of the weighted values (weight 1 for the box plot), with the bandwidth
+`1.06 σ N^(−1/5)` (σ the weighted standard deviation, N the total weight: the usual rule of
+thumb for a normal kernel), each value's kernel cut 8 bandwidths away. Values that do not
+spread (σ = 0) give no curve. The estimate costs a pass over the values per point (at most
+30,000 values × 64 points).
 
 ### Dumbbell and slope chart
 
@@ -362,3 +400,17 @@ more height than the plot has, so both drawers push the top ones above the plot,
 and past the visual's top edge (clipped by Desktop's frame) ([chart-pack.md](chart-pack.md)
 "Seen in Desktop"). Fixed in 1.3.2.0 ("Dumbbell and slope chart"), checked by the golden cases,
 seen in Desktop 2.160.1151.0 on 2026-12-01 as `bicraft-cli render` draws it ([chart-pack.md](chart-pack.md) "The 2026-11-25 changes in Desktop").
+
+The histogram and box plot 1.3.5.0 in Power BI Desktop 2.160.1151.0 (Store edition, French UI,
+2026-12-02), from a PBIX `bicraft` wrote (synthetic `#table` data): a histogram of six bins with
+density bars and the density curve, a box plot with notches and violins, and a horizontal violin
+box plot. Each drew the same shapes and texts in Desktop as `bicraft-cli render --lang fr-FR`;
+the Format pane showed Intervalles, Couleurs, Étiquettes de données, Axe X, Axe Y, Style
+(histogram) and Boîtes, Couleurs, Axe X, Axe Y, Style (box plot). Both drawers alike write the
+density axis's ticks with a point (`0.015`) in French. Fixed in the bullet 1.3.5.0, histogram
+and box plot 1.3.6.0 and dumbbell 1.3.8.0 (2026-12-02): the axis ticks, value labels and numeric
+category names take the marks of the labels' language in both drawers (`0,015`, `1 985 400` with
+a no-break space; `localNum` / `local_num` over the tick and label text), golden cases
+`hist_density_fr`, `bullet_rows_fr`, `dumbbell_wide_values_fr` and `dumbbell_slope_fr` and the test
+`french_layouts_write_french_marks` seen failing on both drawers first; not yet opened in Desktop.
+High contrast was not checked.

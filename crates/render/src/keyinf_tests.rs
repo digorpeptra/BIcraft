@@ -154,3 +154,49 @@ fn hostile_key_influencers_never_crash() {
         }
     }
 }
+
+#[test]
+fn a_click_on_an_influencer_drills_into_it() {
+    let ki = json!({"analysis": "key_influencers", "target": 0, "explain_by": [1, 2], "goal": "increase",
+                    "mode": "estimate", "estimate": estimate()});
+    let fonts = FontBook::bundled_only();
+    let o = RenderOptions {
+        system_fonts: false,
+        text_dump: true,
+        hits: true,
+        ..RenderOptions::default()
+    };
+    let draw = |ki: &Value| {
+        render_page(
+            &page(visual(ki.clone())),
+            0,
+            &HashMap::<String, Vec<u8>>::new(),
+            &fonts,
+            &o,
+        )
+        .unwrap()
+    };
+    // each row sends its rank
+    let img = draw(&ki);
+    let ranks: Vec<u64> = img
+        .hits
+        .iter()
+        .filter_map(|h| h.action_for(false))
+        .filter(|a| a["action"] == "key_influencers_select")
+        .filter_map(|a| a["index"].as_u64())
+        .collect();
+    assert_eq!(ranks, [0, 1], "{ranks:?}");
+    // the card follows the selected influencer: Age's sentence, not Region's
+    let mut second = ki.clone();
+    second["selected"] = json!(1);
+    let t = all_text(&draw(&second));
+    assert!(t.contains("Score tends to be higher when Age goes up 10"), "{t}");
+    assert!(
+        !t.contains("Score tends to be higher when Region is North"),
+        "{t}"
+    );
+    // an out-of-range rank shows the first
+    second["selected"] = json!(99);
+    let t = all_text(&draw(&second));
+    assert!(t.contains("Score tends to be higher when Region is North"), "{t}");
+}

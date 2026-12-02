@@ -16,7 +16,7 @@ Code: `crates/engine/src/recovery.rs` (journal, replay, commands), `crates/ui/sr
 
 | Host | Folder | Owner |
 |---|---|---|
-| Desktop app | `%LOCALAPPDATA%\bicraft\recovery` on Windows, `$XDG_STATE_HOME/bicraft/recovery` (else `~/.local/state/bicraft/recovery`) elsewhere; `BICRAFT_RECOVERY_DIR` overrides it | the user |
+| Desktop app | `%LOCALAPPDATA%\bicraft\recovery` on Windows, `~/Library/Application Support/BIcraft/recovery` on macOS, `$XDG_STATE_HOME/bicraft/recovery` (else `~/.local/state/bicraft/recovery`) elsewhere; `BICRAFT_RECOVERY_DIR` overrides it | the user |
 | `bicraft-cli serve` | `--recovery-dir DIR` (or `BICRAFT_RECOVERY_DIR`), one subfolder per workspace; **off** without it | a hash of the identity holding the view; none for the workspace's shared session |
 | CLI, `bicraft-cli mcp`, private sessions, tests | none: auto-recovery is off unless the host calls `Session::set_recovery` | — |
 

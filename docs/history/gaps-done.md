@@ -1079,3 +1079,26 @@ item against `ROADMAP.md` before you start on it.
   new *Customize total calculation* item of the value menu (outside this gap). Note:
   [formats/pbir.md](../formats/pbir.md) "Show value as".
 - **Effort.** S.
+
+### G134. Fuzz coverage of the M evaluator and two connectors (2026-12-02, closed 2026-12-02)
+
+- **Status.** Closed 2026-12-02. Opened while writing [threat-model.md](../threat-model.md). Hardening, no known
+  crash.
+- **What (original).** A cargo-fuzz target and a stable smoke test for M text through parsing and
+  evaluation together (with the default `bicraft_data::Limits`, no connector, no `data_root`); the
+  `import_readers` target reaches M documents only as part of a file. Fuzz targets for the
+  Snowflake SQL API and Databricks statement API answers (JSON, chunk links, Arrow or JSON
+  rows), which today have only their protocol tests (`crates/snowflake/tests/sql_api.rs`,
+  `crates/databricks/tests/statement_api.rs`).
+- **Effort.** S to M.
+- **Done (2026-12-02).** Three cargo-fuzz targets with their stable smoke tests
+  ([fuzzing.md](../fuzzing.md) "Targets"): `m_evaluate` (`crates/data/tests/fuzz_smoke.rs`: M text
+  through `m::load_m` as a query and as a table cell, no file access, no connector; the default
+  `Limits` with a smaller work and time cap in the smoke test, a 5 s wall-clock cap in the fuzz
+  target), `snowflake_answers` and `databricks_answers` (`crates/snowflake/tests/fuzz_smoke.rs`,
+  `crates/databricks/tests/fuzz_smoke.rs`). The connectors' answer reading was pulled out of
+  their HTTP clients into pure functions that the queries and the new `read_answer` entry points
+  share (no change of behaviour). Neither connector reads Arrow (Snowflake asks for `jsonv2`,
+  Databricks for `JSON_ARRAY`), so JSON rows are all there is to fuzz. Finding F6 fixed (Snowflake
+  timestamps outside 1677–2262 were refused). The cargo-fuzz campaigns themselves were not run:
+  the WSL distro has no nightly toolchain or cargo-fuzz.

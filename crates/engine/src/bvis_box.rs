@@ -10,7 +10,7 @@ pub(super) const DEF: Def = Def {
     guid: "bicraftBoxPlot2E7B4D9A1F6C3E8B5D0A",
     name: "bicraftBoxPlot",
     display_name: "BIcraft Box Plot",
-    version: "1.3.3.0",
+    version: "1.3.6.0",
     description: "Quartiles, whiskers at 1.5 IQR and outliers of a measure over a column's items (BIcraft, docs/formats/bicraft-visuals.md)",
     roles: &[
         Role {
@@ -54,6 +54,18 @@ pub(super) const DEF: Def = Def {
             display: "Horizontal",
         },
         Prop {
+            object: "box",
+            property: "notch",
+            kind: PropKind::Bool,
+            display: "Notches",
+        },
+        Prop {
+            object: "box",
+            property: "violin",
+            kind: PropKind::Bool,
+            display: "Violins",
+        },
+        Prop {
             object: "colors",
             property: "fill",
             kind: PropKind::Color,
@@ -63,6 +75,7 @@ pub(super) const DEF: Def = Def {
     mappings,
     layout_ts: include_str!("bvis/box_plot.ts"),
     visual_ts: include_str!("bvis/box_plot_visual.ts"),
+    text: &["x", "y"],
 };
 
 /// One row per category and sample item (up to 30,000), the measure bound.

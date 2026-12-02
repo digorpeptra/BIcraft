@@ -1,7 +1,7 @@
 # BIcraft vs Power BI Desktop: parity assessment
 
-> **Last reviewed:** 2026-11-05 · **Last updated:** 2026-11-23 · **Change:** minor (Desktop UI
-> inventory of Desktop 2.159.1231.0 and its ledger, M11.28–M11.29; 2026-11-18: rows the
+> **Last reviewed:** 2026-11-05 · **Last updated:** 2026-12-02 · **Change:** minor (Desktop UI
+> inventory read again on Desktop 2.160.1151.0, its services and placement; 2026-11-23: inventory of Desktop 2.159.1231.0 and its ledger, M11.28–M11.29; 2026-11-18: rows the
 > lots M11.16–M11.25 closed rescored, lot status; gap review 2026-11-05; first assessment
 > 2026-11-04, ROADMAP M11.7) · **Target:** Power BI Desktop as Microsoft Learn describes it
 > (November 2026) · **BIcraft:** `main` at 816a4cb (gap review: ccb96e3)
@@ -15,6 +15,34 @@ Crafting Apps' (DeckCraft's and GridCraft's `docs/target-app-parity.md`): every 
 **measured** (with the command, test or doc that measures it) or **estimated**. The gap review below
 is the newest full reading, the update of 2026-11-18 rescores the rows its lots closed; the
 sections after them keep the method and the per-axis notes.
+
+## Update 2026-12-02: Desktop UI inventory, 2.160
+
+ROADMAP M11.28 and M11.29, read again on Power BI Desktop 2.160.1151.0 (Store) with the same
+black-box method, on a synthetic multi-table report (and, for one menu a synthetic file cannot
+show, a copy of a real local report, opened read-only and deleted afterwards). This reading
+reached what 2.159's did not: Manage relationships and its editor, every visual type's Format
+cards and Analytics, the inside of each Options page, the whole Get data list, the Power Query
+editor's Help tab, menus and the right end of its Home tab, the right-click menus of the Data
+pane, the Model view and the Table view, and a dozen dialogs and panes.
+
+| Number | 2026-11-23 (2.159) | 2026-12-02 (2.160) | Kind |
+|---|---|---|---|
+| Groups read | 93 | **183** | **measured**: rows of the inventory |
+| Controls read | 538 (28 out of scope) | **1615** (127 out of scope) | **measured**: counted in Desktop |
+| Desktop UI controls covered | 74% | **64%**; 73% without Get data's connector list | **measured**: `cargo xtask parity` |
+
+The fall is the wider reading, not a loss: 211 connectors are now counted one by one, and BIcraft
+runs about 14 of them. Each row now also says which **service** its controls need in Desktop
+(none, a closed proprietary service named by family, an open one, or the user's own source) and
+**where BIcraft places** its equivalent, placed or misplaced. 1114 controls need no service; the 88
+in groups that exist only through a closed service (Copilot, sign-in, Fabric, Azure, the visual
+store, Power Platform, map tiles, help links) stay out of scope, and BIcraft covers the features
+Desktop ties to such services without them (its own anomaly and influence estimates, its own
+bundled world map, its own themes, `.pbiviz` import). The placement proposal sorts each ribbon
+command into a user action, a service the UI already performs, or an automation primitive; it is
+[gaps.md](gaps.md) G127 (P2), and the look-only differences 2.160 adds are G128 (P3); the rest
+extends G106. The readiness estimates below were not revised.
 
 ## Update 2026-11-23: Desktop UI inventory
 
@@ -301,11 +329,11 @@ it no longer matches the checklist.
 | **Authoring features done** | **128 of 145 (88%)**; 15 partial, 2 missing | **measured**: `cargo xtask parity` over [parity-checklist.md](parity-checklist.md) (each row's status is a judgement against the evidence below) |
 | Authoring, weighted by priority | **96%** (P0 99%, P1 97%, P2 86%) | **measured**: `cargo xtask parity` over [parity-checklist.md](parity-checklist.md) (each row's status is a judgement against the evidence below) |
 | Authoring items with a button in the app | **143 of 143** BIcraft has | **measured**: `cargo xtask parity` over [parity-checklist.md](parity-checklist.md) (each row's status is a judgement against the evidence below) |
-| **Viewer: `bicraft-cli render` (PNG)** | **25 of 33 (76%)** done, weighted 89% | **measured**: `cargo xtask parity` over [parity-checklist.md](parity-checklist.md) (each row's status is a judgement against the evidence below) |
-| **Viewer: Web viewer (`bicraft-cli view`, page.html)** | **28 of 56 (50%)** done, weighted 64% | **measured**: `cargo xtask parity` over [parity-checklist.md](parity-checklist.md) (each row's status is a judgement against the evidence below) |
-| **Viewer: BIcraft app (egui, desktop and browser)** | **47 of 56 (84%)** done, weighted 92% | **measured**: `cargo xtask parity` over [parity-checklist.md](parity-checklist.md) (each row's status is a judgement against the evidence below) |
-| **Desktop UI controls covered** | **73%** of 510 in-scope controls (239 done, 267 partial, 4 missing; 93 groups, 538 controls read, 28 out of scope) | **measured**: `cargo xtask parity` over the inventory of [parity-checklist.md](parity-checklist.md) (controls counted in Desktop as a black box; each group's status a judgement) |
-| Engine commands | **317** | **measured**: `cargo xtask parity` counts the `COMMANDS` table of `crates/engine/src/commands.rs` |
+| **Viewer: `bicraft-cli render` (PNG)** | **25 of 33 (76%)** done, weighted 90% | **measured**: `cargo xtask parity` over [parity-checklist.md](parity-checklist.md) (each row's status is a judgement against the evidence below) |
+| **Viewer: Web viewer (`bicraft-cli view`, page.html)** | **30 of 56 (54%)** done, weighted 68% | **measured**: `cargo xtask parity` over [parity-checklist.md](parity-checklist.md) (each row's status is a judgement against the evidence below) |
+| **Viewer: BIcraft app (egui, desktop and browser)** | **47 of 56 (84%)** done, weighted 93% | **measured**: `cargo xtask parity` over [parity-checklist.md](parity-checklist.md) (each row's status is a judgement against the evidence below) |
+| **Desktop UI controls covered** | **64%** of 1488 in-scope controls (610 done, 686 partial, 192 missing; 183 groups, 1615 controls read, 127 out of scope) | **measured**: `cargo xtask parity` over the inventory of [parity-checklist.md](parity-checklist.md) (controls counted in Desktop as a black box; each group's status a judgement) |
+| Engine commands | **323** | **measured**: `cargo xtask parity` counts the `COMMANDS` table of `crates/engine/src/commands.rs` |
 <!-- /HEADLINE -->
 
 | Number | Value | Kind |
@@ -313,8 +341,8 @@ it no longer matches the checklist.
 | Render fidelity, synthetic report (27 visual families) | mean similarity **0.981**, ink **0.79** | **measured**: `cargo xtask render-compare` against captures of Power BI Desktop 2.158 ([render.md](render.md), "Results") |
 | Render fidelity, a real report | mean similarity **0.959**, ink **0.45** | **measured**: same oracle ([render.md](render.md), "Results") |
 | Reader interactions | **180 / 180** visuals and **12 / 12** slicer tick sets after 20 click states; **171 / 171** visuals over 19 file states | **measured**: `cargo test -p xtask interaction` against the interaction oracle ([interaction-oracle.md](interaction-oracle.md), [gaps.md](gaps.md) G29) |
-| Ready for real work, for an agent (CLI, MCP) | **~70%** (2026-11-18) | **estimated**: [readiness](#readiness) below |
-| Ready for real work, for a person in the app | **~70%** (2026-11-18) | **estimated**: [readiness](#readiness) below |
+| Ready for real work, for an agent (CLI, MCP) | **~80%** (2026-12-02; ~70% on 2026-11-18) | **estimated**: [readiness](#readiness) below |
+| Ready for real work, for a person in the app | **~75%** (2026-12-02; ~70% on 2026-11-18) | **estimated**: [readiness](#readiness) below |
 | Remaining effort, open lots of the top 20 | **~170–330 Opus 5.5 agent hours** (all 20: ~370–660 h) | **estimated**: [gap review](#top-20-missing-features-as-a-proposed-order-of-lots) above |
 
 Read the authoring share as "BIcraft can do it by command", except in the Report UI and Model
@@ -468,6 +496,14 @@ Written weights so the numbers can be recomputed (**estimated**):
   counts 0.5): 73 dedicated and 26 form-only of 99, reach (73 + 0.5 × 26) / 99 ≈ 0.87, so
   0.4 × 0.81 + 0.6 × 0.78 × 0.87 ≈ 0.73, rounded down because depth per row is not scored (as
   for the agent): **~70%**.
+- **2026-12-02 re-estimate** (for [ROADMAP.md](../ROADMAP.md)'s headline; the inputs had moved
+  clearly since 2026-11-18). Agent, same formula: 0.6 × 0.96 + 0.2 × 0.90 + 0.2 × 0.9 ≈ 0.94,
+  × 0.9 ≈ 0.84, rounded down: **~80%**. Person: the Button column read again the same way, 125
+  dedicated and 18 form-only of 143, reach ≈ 0.94, so 0.4 × 0.93 + 0.6 × 0.96 × 0.94 ≈ 0.91. That
+  formula reads only the feature checklist, while the 2.160 inventory measures 73% of the
+  in-scope controls outside the connector list (dialogs 34%, Model view 57%); the estimate takes
+  the midpoint of the two (≈ 0.82) and the agent's depth factor 0.9: ≈ 0.74, **~75%**. The
+  midpoint and the factor are new on this date and are judgements.
 
 ## Sources (Microsoft Learn)
 
@@ -502,6 +538,8 @@ Desktop's feature list, by checklist area (pages read on 2026-11-04; the last ro
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-02 | minor | Readiness re-estimated for ROADMAP.md's headline (agent ~80%, person ~75%), the person's figure now also weighed by the 2.160 inventory; viewer rows that had stayed behind the code rescored (Gantt in render and the app; the HTML viewer's exports and high contrast): render weighted 90%, HTML viewer 68%, app 93% |
+| 2026-12-02 | minor | Desktop UI inventory read again on Desktop 2.160.1151.0: 183 groups, 1615 controls, coverage 64%; the service each group needs and BIcraft's placement (G127, G128) |
 | 2026-11-23 | minor | Desktop UI inventory (M11.28) read from Desktop 2.159.1231.0 as a black box; its control-weighted ledger in the headline (M11.29) |
 | 2026-11-05 | major | Gap review: rows rescored on ccb96e3, target widened to all of Desktop (Report UI, Model UI, Power Query depth, storage, accessibility, localisation, tools), buttons read from `crates/ui`, top 20 lots, full table by area, readiness formulas revised |
 | 2026-11-04 | major | First assessment (M11.7): two axes, generated checklist and headline (`cargo xtask parity`) |

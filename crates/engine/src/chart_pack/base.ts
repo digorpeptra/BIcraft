@@ -9,15 +9,17 @@
 import powerbi from "powerbi-visuals-api";
 import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructorOptions;
 import VisualUpdateOptions = powerbi.extensibility.visual.VisualUpdateOptions;
-import { Hit, Out, Prim } from "./kit";
+import { Hit, Out, Prim, paneText, textOpts } from "./kit";
 import { contrastOf, contrastPrim } from "./runtime/contrast";
 import { boundRoles, objectValue } from "./runtime/data";
 import { formatValue } from "./runtime/format";
 import { Interactions, Target } from "./runtime/interactions";
 import { clear, landingText, showLanding, showMessage } from "./runtime/landing";
 import { decorate, freshData, hostTheme, lookSvg, motionAllowed } from "./runtime/paint";
+import { Card, Slice, dropdown, model, number, withLook } from "./runtime/formatting";
 import { langOf } from "./runtime/strings";
 import { Look, lookFlat } from "./runtime/style";
+import { TextShown, textOf, withText } from "./runtime/textsettings";
 import { TooltipItem, tooltipText } from "./runtime/tooltips";
 
 const SVG = "http://www.w3.org/2000/svg";
@@ -129,7 +131,22 @@ export function idOf(host: any, cols: (RoleColumn | null)[], row: number): any {
 
 /** A tooltip line: the column's name and its value at `row` written with its format. */
 export function tipLine(c: RoleColumn | null, row: number, locale: string): TooltipItem[] {
-    return c && row >= 0 && row < c.values.length ? [{ displayName: c.name, value: formatValue(c.values[row], c.format, locale) }] : [];
+    return c && row >= 0 && row < c.values.length ? [{ displayName: c.name, value: formatValue(dateOf(c, c.values[row]), c.format, locale) }] : [];
+}
+
+/**
+ * A date column's value as a Date: Power BI Desktop hands some date columns to the visual as ISO
+ * text (the Gauge / KPI+'s trend beside a small multiples field, seen in Desktop 2.160.1151.0 on
+ * 2026-12-02: `2026-01-25T23:00:00.000Z`), which the tooltip would write as it is.
+ */
+function dateOf(c: RoleColumn, v: any): any {
+    const src = c.source && c.source.source;
+    const dated = !!(src && src.type && src.type.dateTime);
+    if (dated && typeof v === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(v)) {
+        const d = new Date(v);
+        return isFinite(d.getTime()) ? d : v;
+    }
+    return v;
 }
 
 /** The Style card's options (format object `style`) as the layouts' flat keys. */
@@ -211,6 +228,54 @@ export abstract class PackVisual {
         return String(objectValue(this.dataView, "style", "palette", "theme"));
     }
 
+    /** The text cards' settings (`{part: {key: value}}`, docs/formats/bicraft-visuals-format-gaps.md) of the format pane. */
+    protected text(): any {
+        const dv = this.dataView;
+        return textOf(dv && dv.metadata ? dv.metadata.objects : undefined);
+    }
+
+    /** The text elements the visual draws, each as the format pane shows it (none: no text cards). */
+    protected textShown(text: any, k: Look): { [part: string]: TextShown } {
+        return {};
+    }
+
+    /**
+     * Text element `part` as the format pane shows it: its settings over the layout's defaults
+     * `size` and `color`, shown unless set off or `show` is false; `numbers` false for names
+     * (no display units or decimals).
+     */
+    protected shownText(text: any, part: string, size: number, color: string, show: boolean, numbers?: boolean): TextShown {
+        const s: TextShown = paneText(textOpts(text, part, size, color), show, false);
+        s.numbers = numbers !== false;
+        return s;
+    }
+
+    /** The legend's position row (`legend.position`: Top or Bottom). */
+    protected legendPositionRow(): Slice {
+        const fr = this.locale.toLowerCase().startsWith("fr");
+        const v = objectValue(this.dataView, "legend", "position", "Top");
+        const items = [
+            { value: "Top", displayName: fr ? "Haut" : "Top" },
+            { value: "Bottom", displayName: fr ? "Bas" : "Bottom" },
+        ];
+        return dropdown("legend", "position", "Position", v === "Bottom" ? "Bottom" : "Top", items);
+    }
+
+    /** An axis's range rows (`start`, `end` of `object`: empty for automatic, 0 shown). */
+    protected rangeRows(object: string): Slice[] {
+        const fr = this.locale.toLowerCase().startsWith("fr");
+        return [
+            number(object, "start", fr ? "Début" : "Start", objectValue(this.dataView, object, "start", 0)),
+            number(object, "end", fr ? "Fin" : "End", objectValue(this.dataView, object, "end", 0)),
+        ];
+    }
+
+    /** The format pane's model: the visual's own `cards`, its text cards and the Style settings. */
+    protected pane(cards: Card[]): any {
+        const k = this.look();
+        return model(withLook(withText(cards, this.locale, this.textShown(this.text(), k)), this.locale, k, this.paletteOption()));
+    }
+
     /** Called with each update before drawing. */
     protected changed(): void {
         // nothing by default
@@ -239,6 +304,7 @@ export abstract class PackVisual {
         input.lang = fr ? "fr" : "en";
         input.options = Object.assign({}, input.options, styleOptions(this.dataView));
         input.theme = hostTheme(this.host);
+        input.text = this.text();
         // another visual's selection highlighting this one: the measure's highlighted parts
         const role = this.measureRole();
         const measure = role ? roleColumn(this.dataView, role) : null;

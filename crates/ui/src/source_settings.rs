@@ -2,14 +2,15 @@
 //! levels in Power Query*): the button runs `source.settings`; the dialog lists the model's data
 //! sources and those the session holds a setting for, each with its credential kind and privacy
 //! level, both as an icon and a word. Edit Permissions opens a source's credential (web sources:
-//! anonymous, basic, Web API key, bearer token; SQL Server: a login or Windows authentication) and
+//! anonymous, basic, Web API key, bearer token; SQL Server: a login or Windows authentication; PostgreSQL: a user and password) and
 //! privacy level; OK runs `source.credentials` and `source.privacy`, Clear Permissions runs
 //! `source.credentials {clear}` (or `source.sign_out`) and `source.privacy {clear}`, then the list is
 //! read again. Sign in… signs a web or SQL Server source in with an organizational account
 //! (`source.sign_in`: the browser opens on the answer's page, or the device code is shown), the
 //! list is read again every second while the sign-in is pending; Sign out runs `source.sign_out`.
-//! Secrets are emptied from the form once sent. Privacy levels are saved with the file and the
-//! privacy firewall enforces them (the dialog says so).
+//! Secrets are emptied from the form once sent. Privacy levels are the user's, never saved with
+//! the file (the desktop keeps them in its settings, [`crate::prefs::PrivacyLevel`]); the privacy
+//! firewall enforces them and refuses to combine a source without one (the dialog says so).
 
 use egui::{RichText, Ui};
 use serde_json::{Value, json};
@@ -283,6 +284,8 @@ fn kind_text(kind: &str, l: Lang) -> &'static str {
     match kind {
         "web" => "Web",
         "sqlserver" => "SQL Server",
+        "postgresql" => "PostgreSQL",
+        "mysql" => "MySQL",
         _ => l.t("File", "Fichier"),
     }
 }
@@ -291,6 +294,7 @@ fn kind_icon(kind: &str) -> Icon {
     match kind {
         "web" => Icon::Language,
         "sqlserver" => Icon::Server,
+        "postgresql" | "mysql" => Icon::Server,
         _ => Icon::File,
     }
 }
@@ -446,8 +450,8 @@ fn sign_out(app: &mut App, i: usize) {
 
 fn body(ui: &mut Ui, d: &mut Dialog, l: Lang, t: &Tokens, acts: &mut Vec<Act>, close: &mut bool) {
     ui.label(RichText::new(l.t(
-        "Manage the credentials and privacy levels of the data sources this file uses. Credentials are kept in memory for this session only, never in the file; privacy levels are saved with the file.",
-        "Gérez les informations d'identification et les niveaux de confidentialité des sources de données de ce fichier. Les informations d'identification ne sont gardées qu'en mémoire, pour cette session, jamais dans le fichier ; les niveaux de confidentialité sont enregistrés avec le fichier.",
+        "Manage the credentials and privacy levels of the data sources this file uses. Credentials are kept in memory for this session only, never in the file; privacy levels are yours, kept in this app's settings, never in the file.",
+        "Gérez les informations d'identification et les niveaux de confidentialité des sources de données de ce fichier. Les informations d'identification ne sont gardées qu'en mémoire, pour cette session, jamais dans le fichier ; les niveaux de confidentialité sont les vôtres, gardés dans les paramètres de l'application, jamais dans le fichier.",
     ))
     .color(t.text_dim));
     ui.add_space(6.0);
@@ -796,6 +800,45 @@ fn edit_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens, acts: &mut V
                 .color(t.text_dim),
             );
         }
+        "postgresql" | "mysql" => {
+            let my = r.kind == "mysql";
+            ui.horizontal(|ui| {
+                let lb = ui.add_sized(
+                    [110.0, 20.0],
+                    egui::Label::new(l.t("User name", "Nom d'utilisateur")),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut e.sql_user)
+                        .char_limit(if my { 80 } else { 63 })
+                        .desired_width(330.0),
+                )
+                .labelled_by(lb.id);
+            });
+            ui.horizontal(|ui| {
+                let lb = ui.add_sized([110.0, 20.0], egui::Label::new(l.t("Password", "Mot de passe")));
+                ui.add(
+                    egui::TextEdit::singleline(&mut e.sql_password.0)
+                        .password(true)
+                        .char_limit(1024)
+                        .desired_width(330.0),
+                )
+                .labelled_by(lb.id);
+            });
+            ui.label(
+                RichText::new(if my {
+                    l.t(
+                        "A MySQL user and password. Empty: the credential stays as it is.",
+                        "Un utilisateur et un mot de passe MySQL. Vide : l'identifiant reste tel quel.",
+                    )
+                } else {
+                    l.t(
+                        "A PostgreSQL user and password. Empty: the credential stays as it is.",
+                        "Un utilisateur et un mot de passe PostgreSQL. Vide : l'identifiant reste tel quel.",
+                    )
+                })
+                .color(t.text_dim),
+            );
+        }
         _ => {
             ui.label(
                 RichText::new(l.t(
@@ -824,8 +867,8 @@ fn edit_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens, acts: &mut V
             .labelled_by(lb.id);
     });
     ui.label(RichText::new(l.t(
-        "When a query combines sources, data of an organizational source is never sent to a public source or one without a level, and data of a private source to no other source, unless the file ignores privacy levels (Options, Privacy).",
-        "Quand une requête combine des sources, les données d'une source d'organisation ne sont jamais envoyées à une source publique ou sans niveau, ni celles d'une source privée à une autre source, sauf si le fichier ignore les niveaux de confidentialité (Options, Confidentialité).",
+        "When a query combines sources, data of a source without a level is sent to no other source until you set one, data of an organizational source never goes to a public source or one without a level, and data of a private source to no other source, unless you chose to ignore privacy levels for this file (Options, Privacy).",
+        "Quand une requête combine des sources, les données d'une source sans niveau ne sont envoyées à aucune autre source tant que vous n'en fixez pas un, celles d'une source d'organisation jamais à une source publique ou sans niveau, ni celles d'une source privée à une autre source, sauf si vous avez choisi d'ignorer les niveaux de confidentialité pour ce fichier (Options, Confidentialité).",
     ))
     .color(t.text_dim));
     ui.add_space(6.0);
@@ -867,7 +910,7 @@ fn start_edit(app: &mut App, i: usize) {
 /// The `kind` the commands take for a row.
 fn command_kind(kind: &str) -> &str {
     match kind {
-        "web" | "sqlserver" => kind,
+        "web" | "sqlserver" | "postgresql" | "mysql" => kind,
         _ => "file",
     }
 }
@@ -900,6 +943,17 @@ fn save(app: &mut App) {
             {
                 calls.push((CREDENTIALS, e.auth.take_params(&r.source)));
             }
+        }
+        "postgresql" | "mysql" if !e.sql_user.trim().is_empty() => {
+            calls.push((
+                CREDENTIALS,
+                json!({
+                    "kind": r.kind,
+                    "server": r.source,
+                    "user": e.sql_user.trim(),
+                    "password": std::mem::take(&mut e.sql_password).0,
+                }),
+            ));
         }
         "sqlserver" if e.sql_auth == SqlAuth::WindowsCurrent => {
             calls.push((
@@ -973,6 +1027,8 @@ fn clear(app: &mut App, i: usize) {
     } else if r.credential.is_some() {
         let p = match r.kind.as_str() {
             "sqlserver" => json!({"kind": "sqlserver", "server": r.source, "clear": true}),
+            "postgresql" => json!({"kind": "postgresql", "server": r.source, "clear": true}),
+            "mysql" => json!({"kind": "mysql", "server": r.source, "clear": true}),
             _ => json!({"kind": "web", "url": r.source, "clear": true}),
         };
         send(app, CREDENTIALS, p);

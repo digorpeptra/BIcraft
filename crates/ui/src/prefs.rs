@@ -1,5 +1,6 @@
 //! The app's preferences: recent files (with the date they were last opened, pinned or not) and
-//! servers (URL and workspace; never a token), and the UI preferences (light or dark,
+//! servers (URL and workspace; never a token), the user's privacy levels of data sources (set again
+//! in each local session, never in a file; [`PrivacyLevel`]), and the UI preferences (light or dark,
 //! ribbon collapsed, the tab shown). Where they are kept is the shell's
 //! ([`crate::shell::PrefsStore`]): the desktop keeps a settings file
 //! (`apps/bicraft-desktop/src/prefs.rs`), the browser keeps the UI preferences only ([`ui_only`],
@@ -36,6 +37,49 @@ pub const UI_KEYS: [&str; 13] = [
     "phone",
     "detect_types",
 ];
+
+/// Privacy levels kept (as many as a session keeps).
+pub const MAX_PRIVACY: usize = 1000;
+
+/// The privacy level the user set for a data source (`source.privacy` as it answered: the kind,
+/// the normalized source and the level). The desktop keeps them in its settings and sets them
+/// again in each local session; a browser keeps none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrivacyLevel {
+    pub kind: String,
+    pub source: String,
+    pub level: String,
+}
+
+impl PrivacyLevel {
+    const LEVELS: [&'static str; 4] = ["none", "public", "organizational", "private"];
+    const KINDS: [&'static str; 5] = ["web", "sqlserver", "postgresql", "mysql", "file"];
+
+    fn from_json(v: &Value) -> Option<PrivacyLevel> {
+        let kind = v.get("kind")?.as_str()?;
+        let source = v.get("source")?.as_str()?;
+        let level = v.get("level")?.as_str()?;
+        (Self::KINDS.contains(&kind)
+            && Self::LEVELS.contains(&level)
+            && !source.trim().is_empty()
+            && source.len() <= 8 * 1024
+            && !source.chars().any(char::is_control))
+        .then(|| PrivacyLevel {
+            kind: kind.to_string(),
+            source: source.to_string(),
+            level: level.to_string(),
+        })
+    }
+
+    fn to_json(&self) -> Value {
+        json!({"kind": self.kind, "source": self.source, "level": self.level})
+    }
+
+    /// The `source.privacy` parameters that set it again.
+    pub fn params(&self) -> Value {
+        self.to_json()
+    }
+}
 
 /// Recent commands kept (the command palette lists them first).
 pub const MAX_RECENT_COMMANDS: usize = 12;
@@ -173,6 +217,8 @@ pub struct Prefs {
     /// (`source.navigate {detect_types: false}`; off by default, File › Options and settings ›
     /// Data load).
     pub no_type_detection: bool,
+    /// The user's privacy levels of data sources, in the order set (desktop only).
+    pub privacy: Vec<PrivacyLevel>,
 }
 
 /// The Report view's right panes (Build and Data, `crate::panes`): open or collapsed, and how
@@ -353,6 +399,14 @@ impl Prefs {
             hide_guides: v.get("guides").and_then(Value::as_str) == Some("off"),
             mobile_narrow: v.get("phone").and_then(Value::as_str) == Some("narrow"),
             no_type_detection: v.get("detect_types").and_then(Value::as_bool) == Some(false),
+            privacy: v
+                .get("privacy")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .take(MAX_PRIVACY)
+                .filter_map(PrivacyLevel::from_json)
+                .collect(),
         }
     }
 
@@ -373,7 +427,26 @@ impl Prefs {
             "guides": if self.hide_guides { "off" } else { "on" },
             "phone": if self.mobile_narrow { "narrow" } else { "off" },
             "detect_types": !self.no_type_detection,
+            "privacy": self.privacy.iter().map(PrivacyLevel::to_json).collect::<Vec<_>>(),
         })
+    }
+
+    /// Takes in what `source.privacy` answered: the source's level set, changed or cleared.
+    /// False when the answer names no source (nothing changed).
+    pub fn set_privacy(&mut self, answer: &Value) -> bool {
+        let (Some(kind), Some(source)) = (
+            answer.get("kind").and_then(Value::as_str),
+            answer.get("source").and_then(Value::as_str),
+        ) else {
+            return false;
+        };
+        self.privacy.retain(|l| !(l.kind == kind && l.source == source));
+        if let Some(l) = PrivacyLevel::from_json(answer)
+            && self.privacy.len() < MAX_PRIVACY
+        {
+            self.privacy.push(l);
+        }
+        true
     }
 
     /// Puts command `id` first in the recent commands.
@@ -595,6 +668,36 @@ mod command_tests {
         assert_eq!(Prefs::from_json(&ui_only(&p.to_json())).commands, p.commands);
         let bad = Prefs::from_json(&json!({"commands": ["ok.id", 3, "../x", "UPPER.x"]}));
         assert_eq!(bad.commands, vec!["ok.id".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod privacy_tests {
+    use super::*;
+
+    /// The levels `source.privacy` answers are kept, changed and cleared, survive the settings
+    /// file, and never reach a browser's storage.
+    #[test]
+    fn privacy_levels_are_kept_for_the_desktop_only() {
+        let mut p = Prefs::default();
+        assert!(p.set_privacy(&json!({"kind": "web", "source": "https://a.example", "level": "public"})));
+        p.set_privacy(&json!({"kind": "file", "source": "C:/data", "level": "private"}));
+        p.set_privacy(&json!({"kind": "web", "source": "https://a.example", "level": "organizational"}));
+        assert_eq!(p.privacy.len(), 2);
+        assert_eq!(p.privacy[1].level, "organizational");
+        p.set_privacy(&json!({"kind": "file", "source": "C:/data", "level": null, "cleared": true}));
+        assert_eq!(p.privacy.len(), 1);
+        assert!(!p.set_privacy(&json!({"level": "public"})));
+        assert_eq!(Prefs::from_json(&p.to_json()), p);
+        assert!(Prefs::from_json(&ui_only(&p.to_json())).privacy.is_empty());
+        let bad = Prefs::from_json(&json!({"privacy": [
+            {"kind": "web", "source": "x", "level": "secret"},
+            {"kind": "bogus", "source": "x", "level": "public"},
+            {"kind": "web", "source": "a
+        b", "level": "public"},
+            3,
+        ]}));
+        assert!(bad.privacy.is_empty());
     }
 }
 

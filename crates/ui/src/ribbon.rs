@@ -1,7 +1,8 @@
 //! The ribbon built from the engine's command registry (ROADMAP M11, docs/design.md §5): the tab
-//! row's tabs (Home, Report, Model, Data, Analyze, View, then the contextual Visual, Table and
-//! Measure tabs a selection shows), every ribbon-placed command as a button of its tab and group
-//! (label in the UI's language, icon, tooltip with the reason when it is greyed), the registry's
+//! row's tabs (Home, Insert, Report, Modeling, Design, Analyze, View, Optimize, then the
+//! contextual Visual, Table and Measure tabs a selection shows), every ribbon-placed command as a
+//! button of its tab and group (label in the UI's language, icon, tooltip with the reason when it
+//! is greyed), the registry's
 //! shortcuts, and what a click does: the File view's own flows, the parameters form when the
 //! command needs values ([`crate::form::open`]), else the command itself on the active
 //! document's source.
@@ -26,15 +27,19 @@ pub const TABS: [Tab; 8] = [
     Tab::Insert,
     Tab::Report,
     Tab::Model,
-    Tab::Data,
+    Tab::Design,
     Tab::Analyze,
     Tab::View,
     Tab::Optimize,
 ];
 
 /// The View tab's command groups shown before its view groups, in this order (Desktop's View
-/// ribbon starts with Themes and Page view).
-const VIEW_FIRST: [&str; 2] = ["Themes", "Page view"];
+/// ribbon starts with Page view; Themes are on the Design tab).
+const VIEW_FIRST: [&str; 1] = ["Page view"];
+
+/// The Analyze tab's group of BIcraft's own deployment commands (the stored data file, the
+/// environment profiles), drawn last.
+pub const DEPLOYMENT: &str = "BIcraft deployment";
 
 /// A visual selected on the canvas.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,8 +135,8 @@ pub fn contextual(app: &App) -> Vec<Tab> {
     match app.tab {
         // the mode keeps its tab (and its button) without a selection
         View::Report if app.cmd.visual.is_some() || app.cmd.edit_interactions => vec![Tab::Visual],
-        // the Data view's Column tools
-        View::Data if app.cmd.data.column.is_some() && app.cmd.data.stat.is_none() => vec![Tab::Table],
+        // the Data view's Table tools, with the Column tools when a column is selected
+        View::Data if app.cmd.data.table.is_some() && app.cmd.data.stat.is_none() => vec![Tab::Table],
         View::Model => match app.model_view.sel {
             Some(Sel::Table(_) | Sel::Column { .. }) => vec![Tab::Table],
             Some(Sel::Measure { .. }) => vec![Tab::Measure],
@@ -144,9 +149,11 @@ pub fn contextual(app: &App) -> Vec<Tab> {
 /// The view a ribbon tab shows (none: the tab keeps the current view).
 pub fn view_of(tab: Tab) -> Option<View> {
     match tab {
-        Tab::Report | Tab::Insert | Tab::Visual => Some(View::Report),
-        Tab::Data => Some(View::Data),
-        Tab::Model | Tab::Measure => Some(View::Model),
+        Tab::Report | Tab::Insert | Tab::Design | Tab::Visual => Some(View::Report),
+        // the Measure tab goes with a measure of the Model view; the Modeling tab (`Tab::Model`)
+        // holds commands for every view and keeps the view shown: the view rail shows the Model
+        // view (`crate::view_rail`)
+        Tab::Measure => Some(View::Model),
         // the Table tab is the Data view's Column tools there, the Model view's elsewhere: it
         // keeps the view
         _ => None,
@@ -157,7 +164,8 @@ pub fn view_of(tab: Tab) -> Option<View> {
 pub fn tab_of(view: View) -> Tab {
     match view {
         View::Report => Tab::Report,
-        View::Data => Tab::Data,
+        // Desktop's Data view shows Home and the Table tools: the view rail switches to it
+        View::Data => Tab::Home,
         View::Model => Tab::Model,
         // the DAX commands (Run DAX query, Update model with changes) are Analyze's
         View::Query | View::Validation => Tab::Analyze,
@@ -184,10 +192,18 @@ pub fn state(app: &App, id: &str) -> Result<(), String> {
 pub fn show(app: &mut App, ui: &mut Ui, tab: Tab) {
     match tab {
         Tab::Home => app.home_ribbon(ui),
+        // Insert › Pages: New page, where Desktop's Insert tab starts (its registry place is
+        // Report › Pages; G127)
+        Tab::Insert => {
+            if let Some(c) = registry::find(NEW_PAGE) {
+                widgets::group(ui, |ui| button(app, ui, c, true));
+            }
+        }
         Tab::Report => app.report_ribbon(ui),
-        Tab::Model => app.model_ribbon(ui),
+        // the diagram's zoom, in the Model view only
+        Tab::Model if app.tab == View::Model => app.model_ribbon(ui),
         Tab::View => {
-            // Desktop's order: Themes, Page view, Mobile layout, Page options, then the rest
+            // Desktop's order: Page view, Mobile layout, Page options, then the rest
             for first in VIEW_FIRST {
                 command_groups_where(app, ui, tab, |g| g == first);
             }
@@ -218,17 +234,64 @@ pub fn show(app: &mut App, ui: &mut Ui, tab: Tab) {
         }
         _ => {}
     }
-    command_groups(app, ui, tab);
     if tab == Tab::Analyze {
+        command_groups_where(app, ui, tab, |g| g != DEPLOYMENT);
         app.validation_ribbon(ui);
+        command_groups_where(app, ui, tab, |g| g == DEPLOYMENT);
+        return;
     }
+    if tab == Tab::Model {
+        // Desktop's order: Relationships, Calculations, then Calendars, then the rest
+        command_groups_where(app, ui, tab, |g| MODEL_FIRST.contains(&g));
+        calendars(app, ui);
+        command_groups_where(app, ui, tab, |g| !MODEL_FIRST.contains(&g));
+        // View as (Desktop's Modeling › Security): the ribbon's last group
+        crate::view_as::ribbon(app, ui);
+        return;
+    }
+    command_groups(app, ui, tab);
     // Optimize: the Performance analyzer, as Desktop's Optimize tab repeats it
     if tab == Tab::Optimize {
         crate::optimize_ui::performance_group(app, ui);
     }
-    // View as (Desktop's Modeling › Security): the ribbon's last group
-    if tab == Tab::Model {
-        crate::view_as::ribbon(app, ui);
+}
+
+/// The Modeling tab's groups drawn before Calendars.
+const MODEL_FIRST: [&str; 3] = ["Properties", "Relationships", "Calculations"];
+
+/// New page's command, also on Insert › Pages.
+pub const NEW_PAGE: &str = "page.add";
+
+/// Modeling › Calendars: Mark as date table, Desktop's place for it (G127): `table.set`'s form with
+/// the date category set and the selected table, the column to pick (Table tab › Properties has
+/// the same command with all its fields).
+fn calendars(app: &mut App, ui: &mut Ui) {
+    let Some(c) = registry::find("table.set") else {
+        return;
+    };
+    let l = app.lang;
+    let st = state(app, c.id);
+    let label = l.t("Mark as date table", "Marquer comme table de dates");
+    let mut clicked = false;
+    widgets::group(ui, |ui| {
+        let r = widgets::big_button(ui, crate::icons::Icon::Calendar, label, st.is_ok());
+        let tip = match &st {
+            Ok(()) => l
+                .t(
+                    "Mark a table as the model's date table: pick its date column",
+                    "Marquer une table comme table de dates du modèle : choisissez sa colonne de dates",
+                )
+                .to_string(),
+            Err(why) => why.clone(),
+        };
+        clicked = r.on_hover_text(tip).clicked() && st.is_ok();
+    });
+    if clicked {
+        let mut p = prefill(app, c, None);
+        if let Some(o) = p.as_object_mut() {
+            o.insert("data_category".into(), json!("Time"));
+        }
+        crate::form::open(app, c.id, p);
     }
 }
 
@@ -242,6 +305,10 @@ pub fn command_groups(app: &mut App, ui: &mut Ui, tab: Tab) {
 fn command_groups_where(app: &mut App, ui: &mut Ui, tab: Tab, keep: impl Fn(&str) -> bool) {
     for (group, cmds) in registry::ribbon_groups(tab) {
         if !keep(group) {
+            continue;
+        }
+        // Model › TMDL (Apply, Format, Preview TMDL script): only while the TMDL view is shown
+        if tab == Tab::Model && group == crate::tmdl_view::GROUP && app.tab != View::Tmdl {
             continue;
         }
         widgets::group(ui, |ui| {
@@ -261,8 +328,8 @@ fn command_groups_where(app: &mut App, ui: &mut Ui, tab: Tab, keep: impl Fn(&str
                         button(app, ui, c, false);
                     }
                 });
-            } else if tab == Tab::View && group == "Themes" {
-                // View › Themes: the gallery big, as in Desktop; the other theme commands small
+            } else if tab == Tab::Design && group == "Themes" {
+                // Design › Themes: the gallery big, as in Desktop; the other theme commands small
                 let (big, small): (Vec<_>, Vec<_>) =
                     cmds.iter().partition(|c| c.id == crate::themes_ui::COMMAND);
                 for c in big {

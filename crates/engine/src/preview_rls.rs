@@ -37,6 +37,11 @@ pub(super) struct Security {
     keep: HashMap<String, Arc<Vec<u32>>>,
     /// A role filter could not be evaluated: every read under View as fails with this.
     error: Option<String>,
+    /// Lower-cased table name → whether it shows its virtual blank row under the roles.
+    blank_rows: HashMap<String, bool>,
+    /// Lower-cased tables whose blank row is hidden but still takes the facts whose key matches
+    /// none of their rows (several roles, `preview_eval_rls.rs`).
+    hidden_blank: HashSet<String>,
     /// Object-level security: the lower-cased tables, and (table, column), hidden from every
     /// selected role (`metadataPermission: none`).
     hidden_tables: HashSet<String>,
@@ -55,6 +60,18 @@ impl Security {
             )));
         }
         Ok(self.keep.get(&table.to_lowercase()).cloned())
+    }
+
+    /// Whether `table` (lower-cased) shows its virtual blank row under the roles (`None`: not
+    /// computed, as the data has it).
+    pub(super) fn blank_row_of(&self, table: &str) -> Option<bool> {
+        self.blank_rows.get(table).copied()
+    }
+
+    /// Whether `table` (lower-cased) has a hidden blank row under the roles: listed by no table
+    /// expression, yet the facts whose key matches none of its rows group under it.
+    pub(super) fn hidden_blank_of(&self, table: &str) -> bool {
+        self.hidden_blank.contains(table)
     }
 
     /// Err when object-level security hides column `column` of `table` (or the table) from the
@@ -286,6 +303,28 @@ fn compute(s: &Session, main: &mut State, v: &ViewAs) -> Security {
             }
         }
     }
+    if let Some(e) = refused_model(model) {
+        return Security {
+            error: Some(e),
+            ..Security::default()
+        };
+    }
+    if !roles.is_empty()
+        && roles.iter().all(|r| {
+            r.model_permission
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case("none"))
+        })
+    {
+        return Security {
+            error: Some(format!(
+                "View as: role `{}` has no read permission on the model (its members cannot \
+                 connect to it)",
+                v.roles.join("`, `")
+            )),
+            ..Security::default()
+        };
+    }
     let limits = PreviewLimits {
         rows_per_visual: 0,
         table_rows: RLS_TABLE_ROWS,
@@ -319,8 +358,10 @@ fn compute(s: &Session, main: &mut State, v: &ViewAs) -> Security {
         }
     };
     match out {
-        Ok(keep) => Security {
+        Ok((keep, blank_rows, hidden_blank)) => Security {
             keep: keep.into_iter().map(|(t, rows)| (t, Arc::new(rows))).collect(),
+            blank_rows,
+            hidden_blank,
             error: None,
             hidden_tables,
             hidden_columns,
@@ -330,4 +371,38 @@ fn compute(s: &Session, main: &mut State, v: &ViewAs) -> Security {
             ..Security::default()
         },
     }
+}
+
+/// Why the engine refuses the model's security, if it does: a table some role filters cannot be
+/// the one side (`toTable`) of a relationship that applies security filters in both directions
+/// (Desktop 2.160 refuses such a model when it is loaded).
+fn refused_model(model: &bicraft_model::SemanticModel) -> Option<String> {
+    for r in &model.relationships {
+        let both = r
+            .extra
+            .get("securityFilteringBehavior")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|b| b.eq_ignore_ascii_case("bothDirections"));
+        if !both {
+            continue;
+        }
+        for role in &model.roles {
+            let secured = role.table_permissions.iter().any(|tp| {
+                tp.table.eq_ignore_ascii_case(&r.to_table)
+                    && tp
+                        .filter_expression
+                        .as_deref()
+                        .is_some_and(|f| !f.trim().is_empty())
+            });
+            if secured {
+                return Some(format!(
+                    "View as: role `{}` filters table `{}`, which is the one side of relationship \
+                     `{}` applying security filters in both directions; the engine refuses this \
+                     model (set the relationship's security filter to one direction)",
+                    role.name, r.to_table, r.name
+                ));
+            }
+        }
+    }
+    None
 }

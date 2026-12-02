@@ -2346,3 +2346,67 @@ fn scatter_waterfall_and_matrix_points_select_and_fade() {
     assert!(cell(&img, out.clone()) > cell(&plain, out));
     assert_eq!(cell(&img, kept.clone()), cell(&plain, kept));
 }
+
+#[test]
+fn multi_row_and_categorized_new_cards_select_and_fade() {
+    // G29: a multi-row card's card is a point (its grouping columns); a new card's category row
+    // too, each value tile naming its measure for See records
+    let cards = data(
+        json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
+               {"name": "Total", "role": "Values", "kind": "measure"}]),
+        json!([["North", 10.0], ["South", 30.0]]),
+    );
+    let page = |sel: bool| {
+        let mut mr = vis("mr", "multiRowCard", 10.0, 300.0, cards.clone());
+        let mut nc = vis("nc", "cardVisual", 330.0, 400.0, cards.clone());
+        if sel {
+            for v in [&mut mr, &mut nc] {
+                v["interaction"] = json!({"selected": {"points": [[{"c": 0, "v": "South"}]]}});
+            }
+        }
+        snap(json!([mr, nc]))
+    };
+    let img = render_hits(&page(false));
+    for visual in ["mr", "nc"] {
+        let pts: Vec<Value> = selects(&img, visual)
+            .into_iter()
+            .map(|(_, a)| a["point"].clone())
+            .collect();
+        for region in ["North", "South"] {
+            assert!(
+                pts.contains(&json!([{"c": 0, "v": region}])),
+                "{visual}: {region} not in {pts:?}"
+            );
+        }
+    }
+    // the new card's value tile names its measure's data column
+    assert!(
+        selects(&img, "nc")
+            .iter()
+            .any(|(_, a)| a["measure"] == json!(1) && a["point"] == json!([{"c": 0, "v": "North"}]))
+    );
+    // selected: the card left out fades, the selected one keeps its ink
+    let sel = render_hits(&page(true));
+    let ink = |img: &PageImage, visual: &str, region: &str| -> u64 {
+        let (h, _) = selects(img, visual)
+            .into_iter()
+            .find(|(_, a)| a["point"] == json!([{"c": 0, "v": region}]))
+            .unwrap();
+        let (x, y, w, hh) = h.shape.bounds();
+        let mut sum = 0u64;
+        for py in y.ceil() as u32..(y + hh).floor() as u32 {
+            for px in x.ceil() as u32..(x + w).floor() as u32 {
+                let i = ((py * img.width + px) * 4) as usize;
+                sum += img.rgba[i..i + 3].iter().map(|c| u64::from(*c)).sum::<u64>();
+            }
+        }
+        sum
+    };
+    for visual in ["mr", "nc"] {
+        assert!(
+            ink(&sel, visual, "North") > ink(&img, visual, "North"),
+            "{visual}"
+        );
+        assert_eq!(ink(&sel, visual, "South"), ink(&img, visual, "South"), "{visual}");
+    }
+}

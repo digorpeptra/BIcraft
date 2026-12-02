@@ -18,10 +18,10 @@ use std::sync::Arc;
 
 use super::super::super::super::store::ColData;
 use super::super::super::ColId;
-use super::{AggTable, DistAgg, Grain, GrainSet, ReuseKey, SumVals, Sums, ValAgg};
+use super::{AggTable, DistAgg, Grain, GrainSet, ReuseKey, SumVals, Sums, ValAgg, ValHist};
 
 /// The file's first bytes.
-const MAGIC: &[u8; 8] = b"BCAGGS\x00\x01";
+const MAGIC: &[u8; 8] = b"BCAGGS\x00\x02";
 /// Most bytes of the cache folder; the least recently used files go first beyond it.
 const DEFAULT_MAX_BYTES: u64 = 8 << 30;
 
@@ -51,8 +51,9 @@ pub(crate) fn test_identity() -> Option<u64> {
 }
 
 /// The cache folder: `BICRAFT_AGG_CACHE` (`off` / `0`: none), else
-/// `%LOCALAPPDATA%\bicraft\aggregations` on Windows, `$XDG_CACHE_HOME/bicraft/aggregations`
-/// (else `~/.cache/bicraft/aggregations`) elsewhere. Tests use their own folder or none.
+/// `%LOCALAPPDATA%\bicraft\aggregations` on Windows, `~/Library/Caches/BIcraft/aggregations` on
+/// macOS, `$XDG_CACHE_HOME/bicraft/aggregations` (else `~/.cache/bicraft/aggregations`) elsewhere.
+/// Tests use their own folder or none.
 pub(in crate::preview) fn dir() -> Option<PathBuf> {
     if cfg!(test) {
         return TEST_DIR.with(|d| d.borrow().clone());
@@ -63,21 +64,7 @@ pub(in crate::preview) fn dir() -> Option<PathBuf> {
             .is_some_and(|t| matches!(t.trim(), "0" | "off" | "false" | "OFF" | "FALSE"));
         return (!off).then(|| PathBuf::from(v));
     }
-    let base = if cfg!(windows) {
-        bicraft_env::var_os("LOCALAPPDATA")
-            .filter(|d| !d.is_empty())
-            .map(PathBuf::from)
-    } else {
-        bicraft_env::var_os("XDG_CACHE_HOME")
-            .filter(|d| !d.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                bicraft_env::var_os("HOME")
-                    .filter(|d| !d.is_empty())
-                    .map(|h| PathBuf::from(h).join(".cache"))
-            })
-    };
-    base.map(|b| b.join("bicraft").join("aggregations"))
+    bicraft_env::app_dir(bicraft_env::Folder::Cache).map(|b| b.join("aggregations"))
 }
 
 /// Most bytes of the cache folder (`BICRAFT_AGG_CACHE_MAX_MB`, default 8 GiB).
@@ -236,10 +223,30 @@ fn write_file(
             }
             w.u32s(&v.min)?;
             w.u32s(&v.max)?;
+            match &v.hist {
+                Some(h) => {
+                    w.u64(1)?;
+                    w.u64s(&h.start)?;
+                    w.u32s(&h.codes)?;
+                    w.u64s(&h.rows)?;
+                }
+                None => w.u64(0)?,
+            }
+        }
+        w.u64(t.spread.len() as u64)?;
+        for c in &t.spread {
+            w.names(&name(*c)?)?;
         }
         w.u64(t.distinct.len() as u64)?;
         for d in &t.distinct {
             w.names(&name(d.col)?)?;
+            match d.when {
+                Some(x) => {
+                    w.u64(1)?;
+                    w.names(&name(x)?)?;
+                }
+                None => w.u64(0)?,
+            }
             w.str(&d.label)?;
             w.u64(d.data.values.len() as u64)?;
             w.u64(d.words as u64)?;
@@ -518,6 +525,21 @@ fn read_file(
             {
                 return None;
             }
+            let hist = match r.usize()? {
+                0 => None,
+                1 => {
+                    let h = ValHist {
+                        start: r.u64s()?,
+                        codes: r.u32s()?,
+                        rows: r.u64s()?,
+                    };
+                    if !hist_holds(&h, &count, card) {
+                        return None;
+                    }
+                    Some(h)
+                }
+                _ => return None,
+            };
             values.push(ValAgg {
                 col: id,
                 label,
@@ -526,11 +548,24 @@ fn read_file(
                 sums,
                 min,
                 max,
+                hist,
             });
+        }
+        let mut spread = BTreeSet::new();
+        for _ in 0..r.count(1)? {
+            spread.insert(read_col(r, resolve)?.0);
+        }
+        if !spread.is_subset(&values_set) {
+            return None;
         }
         let mut distinct = Vec::new();
         for _ in 0..r.count(1)? {
             let (id, data) = read_col(r, resolve)?;
+            let when = match r.usize()? {
+                0 => None,
+                1 => Some(read_col(r, resolve)?.0),
+                _ => return None,
+            };
             let label = r.str()?;
             let card = r.usize()?;
             let words = r.usize()?;
@@ -543,6 +578,7 @@ fn read_file(
             }
             distinct.push(DistAgg {
                 col: id,
+                when,
                 label,
                 data,
                 words,
@@ -555,7 +591,16 @@ fn read_file(
         let holds = grain.iter().all(|g| set.contains_key(&g.col))
             && grain.len() == set.len()
             && values.iter().map(|v| v.col).collect::<BTreeSet<_>>() == values_set
-            && distinct.iter().map(|v| v.col).collect::<BTreeSet<_>>() == distinct_set;
+            && distinct
+                .iter()
+                .filter(|v| v.when.is_none())
+                .map(|v| v.col)
+                .collect::<BTreeSet<_>>()
+                == distinct_set;
+        let when: BTreeSet<(ColId, ColId)> = distinct
+            .iter()
+            .filter_map(|v| v.when.map(|w| (v.col, w)))
+            .collect();
         if !holds {
             return None;
         }
@@ -567,6 +612,8 @@ fn read_file(
                 count,
                 values,
                 distinct,
+                spread,
+                when,
                 from,
                 build_ms,
                 id: 0,
@@ -581,6 +628,36 @@ fn read_file(
         return None;
     }
     Some(out)
+}
+
+/// Whether rows per code read back are well formed: one range per row, increasing codes of the
+/// dictionary (`card` codes), positive counts adding up to each row's fact rows.
+fn hist_holds(h: &ValHist, count: &[u64], card: usize) -> bool {
+    if h.start.len() != count.len().saturating_add(1)
+        || h.codes.len() != h.rows.len()
+        || h.start.first() != Some(&0)
+        || h.start.last().copied() != Some(h.codes.len() as u64)
+    {
+        return false;
+    }
+    for (r, want) in count.iter().enumerate() {
+        let (Some(a), Some(b)) = (h.start.get(r), h.start.get(r.saturating_add(1))) else {
+            return false;
+        };
+        if a > b {
+            return false;
+        }
+        let (codes, rows) = h.row(r);
+        let increasing = codes.windows(2).all(|w| w.first() < w.last());
+        let in_dict = codes.iter().all(|c| (*c as usize) < card.max(1));
+        let total = rows
+            .iter()
+            .try_fold(0u64, |s, k| if *k == 0 { None } else { s.checked_add(*k) });
+        if !increasing || !in_dict || total != Some(*want) {
+            return false;
+        }
+    }
+    true
 }
 
 /// A column's names, resolved in the model.

@@ -573,6 +573,174 @@ fn the_sql_server_entry_speaks_french() {
     h.get_by(|n| n.role() == Role::MultilineTextInput && n.label().as_deref() == Some("Instruction SQL"));
 }
 
+/// The answers of the fake `shop` database of the PostgreSQL test.
+fn pg_answer(q: &str) -> bicraft_postgres::fake::Reply {
+    use bicraft_postgres::fake::Reply;
+    use bicraft_postgres::types::oid;
+    if q == bicraft_postgres::sql::OBJECTS {
+        return Reply::rows(
+            &[
+                ("nspname", oid::NAME),
+                ("relname", oid::NAME),
+                ("relkind", oid::TEXT),
+            ],
+            &[
+                &[Some("public"), Some("orders"), Some("r")],
+                &[Some("public"), Some("recent"), Some("v")],
+            ],
+        );
+    }
+    if q.contains("FROM \"public\".\"orders\"") {
+        return Reply::rows(
+            &[("id", oid::INT4), ("qty", oid::INT8)],
+            &[&[Some("1"), Some("3")], &[Some("2"), Some("5")]],
+        );
+    }
+    Reply::Error("42P01".into(), format!("relation in `{q}` does not exist"))
+}
+
+#[test]
+fn get_data_postgresql_signs_in_lists_and_previews() {
+    use bicraft_postgres::fake;
+    let srv = fake::start(fake::Script::new(
+        "reader",
+        "s3cret!",
+        std::sync::Arc::new(pg_answer),
+    ))
+    .unwrap();
+    let make = || {
+        let mut s = session();
+        s.pg_settings = Some(bicraft_engine::PgSettings {
+            extra_roots: bicraft_postgres::tls::pem_certificates(fake::CA_PEM).unwrap(),
+            ..bicraft_engine::PgSettings::default()
+        });
+        s
+    };
+    let mut app = App::new("en-US", engine_shell(Caps::DESKTOP, make)).with_sync_render();
+    app.open_path(Path::new("shop.pbip"));
+    let mut h = harness(app, (1400.0, 900.0));
+    for _ in 0..200 {
+        h.step();
+        if h.state().shown.is_some() && h.state().loaded.is_some() {
+            break;
+        }
+    }
+    steps(&mut h, 2);
+    h.state_mut().ribbon_tab = RTab::Home;
+    steps(&mut h, 3);
+    click(&mut h, "Get data");
+    click(&mut h, "PostgreSQL database");
+    h.get_by_label("PostgreSQL user");
+    type_into(&mut h, "Server", &srv.server());
+    type_into(&mut h, "Database", "shop");
+    type_into(&mut h, "User name", "reader");
+    type_into(&mut h, "Password", "s3cret!");
+    click(&mut h, "Connect");
+    let c = last_sent(&h, "source.credentials").expect("Connect stores the user");
+    assert_eq!(c["kind"], "postgresql", "{c}");
+    assert_eq!(c["password"], Value::Null, "the history keeps no password: {c}");
+    until(&mut h, "the items", |a| listed(a, 2));
+    let p = last_sent(&h, "source.navigate").unwrap();
+    assert_eq!(p["kind"], "postgresql", "{p}");
+    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("public.recent  (view)"));
+    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("public.orders  (table)"))
+        .click();
+    steps(&mut h, 3);
+    let p = last_sent(&h, "query.preview").unwrap();
+    assert_eq!(p["allow_connectors"], json!(["postgresql"]), "{p}");
+    until(&mut h, "the preview", previewed);
+    h.get_by_label("qty");
+    assert!(
+        srv.seen()
+            .logins
+            .iter()
+            .all(|(u, d, tls)| u == "reader" && d == "shop" && *tls)
+    );
+}
+
+/// The answers of the fake `shop` database of the MySQL test.
+fn mysql_answer(q: &str) -> bicraft_mysql::fake::Reply {
+    use bicraft_mysql::fake::{Col, Reply};
+    use bicraft_mysql::types::field;
+    if q == bicraft_mysql::sql::OBJECTS {
+        let c = |n: &str| Col::new(n, field::VAR_STRING);
+        return Reply::rows(
+            &[c("TABLE_SCHEMA"), c("TABLE_NAME"), c("TABLE_TYPE")],
+            &[
+                &[Some("shop"), Some("orders"), Some("BASE TABLE")],
+                &[Some("shop"), Some("recent"), Some("VIEW")],
+            ],
+        );
+    }
+    let cols = [Col::new("id", field::LONG), Col::new("qty", field::LONGLONG)];
+    if q.ends_with(" LIMIT 0") && q.contains("FROM `shop`.`orders`") {
+        return Reply::rows(&cols, &[]);
+    }
+    if q.contains("FROM `shop`.`orders`") {
+        return Reply::rows(&cols, &[&[Some("1"), Some("3")], &[Some("2"), Some("5")]]);
+    }
+    Reply::error(1146, "42S02", &format!("Table in `{q}` doesn't exist"))
+}
+
+#[test]
+fn get_data_mysql_signs_in_lists_and_previews() {
+    use bicraft_mysql::fake;
+    let srv = fake::start(fake::Script::new(
+        "reader",
+        "s3cret!",
+        std::sync::Arc::new(mysql_answer),
+    ))
+    .unwrap();
+    let make = || {
+        let mut s = session();
+        s.mysql_settings = Some(bicraft_engine::MySqlSettings {
+            extra_roots: bicraft_mysql::tls::pem_certificates(fake::CA_PEM).unwrap(),
+            ..bicraft_engine::MySqlSettings::default()
+        });
+        s
+    };
+    let mut app = App::new("en-US", engine_shell(Caps::DESKTOP, make)).with_sync_render();
+    app.open_path(Path::new("shop.pbip"));
+    let mut h = harness(app, (1400.0, 900.0));
+    for _ in 0..200 {
+        h.step();
+        if h.state().shown.is_some() && h.state().loaded.is_some() {
+            break;
+        }
+    }
+    steps(&mut h, 2);
+    h.state_mut().ribbon_tab = RTab::Home;
+    steps(&mut h, 3);
+    click(&mut h, "Get data");
+    click(&mut h, "MySQL database");
+    h.get_by_label("MySQL user");
+    type_into(&mut h, "Server", &srv.server());
+    type_into(&mut h, "Database", "shop");
+    type_into(&mut h, "User name", "reader");
+    type_into(&mut h, "Password", "s3cret!");
+    click(&mut h, "Connect");
+    let c = last_sent(&h, "source.credentials").expect("Connect stores the user");
+    assert_eq!(c["kind"], "mysql", "{c}");
+    assert_eq!(c["password"], Value::Null, "the history keeps no password: {c}");
+    until(&mut h, "the items", |a| listed(a, 2));
+    let p = last_sent(&h, "source.navigate").unwrap();
+    assert_eq!(p["kind"], "mysql", "{p}");
+    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("shop.recent  (view)"));
+    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("shop.orders  (table)"))
+        .click();
+    steps(&mut h, 3);
+    let p = last_sent(&h, "query.preview").unwrap();
+    assert_eq!(p["allow_connectors"], json!(["mysql"]), "{p}");
+    until(&mut h, "the preview", previewed);
+    h.get_by_label("qty");
+    assert!(
+        srv.seen()
+            .logins
+            .iter()
+            .all(|(u, d, tls, _)| u == "reader" && d == "shop" && *tls)
+    );
+}
+
 /// Whether the Navigator lists `n` items.
 pub(super) fn listed(a: &App, n: usize) -> bool {
     a.cmd

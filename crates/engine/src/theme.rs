@@ -417,7 +417,11 @@ fn color(v: &Value, theme: Option<&Theme>) -> Option<String> {
     let tdc = expr.get("ThemeDataColor")?;
     let id = tdc.get("ColorId").and_then(Value::as_i64)?;
     let percent = tdc.get("Percent").and_then(Value::as_f64).unwrap_or(0.0);
-    let fallback = builtin("default");
+    // a report that names no theme: Power BI Desktop 2.160.1151.0's swatches for it are white,
+    // black (`ColorId` 0 and 1) and the classic data colours (#01B8AA, #374649, #FD625E…), and
+    // their picks are saved as those ids (seen 2026-12-02)
+    let mut fallback = builtin("classic");
+    fallback.foreground = "#000000".into();
     let t = theme.unwrap_or(&fallback);
     let base = match id {
         0 => t.background.clone(),
@@ -429,6 +433,53 @@ fn color(v: &Value, theme: Option<&Theme>) -> Option<String> {
             .cloned()?,
     };
     Some(shade(&base, percent))
+}
+
+/// `objects` with each theme colour (`{"expr": {"ThemeDataColor": …}}`, as Power BI Desktop saves
+/// a colour picked from the theme's swatches) replaced by its `'#RRGGBB'` literal under `theme`,
+/// for readers that take literals only (BIcraft's own visuals); `None` when it holds none.
+pub(crate) fn literal_theme_colors(objects: &Value, theme: Option<&Theme>) -> Option<Value> {
+    fn walk(v: &mut Value, theme: Option<&Theme>, depth: usize, changed: &mut bool) {
+        if depth > 32 {
+            return;
+        }
+        match v {
+            Value::Object(o) => {
+                let tdc = o.get("expr").is_some_and(|e| e.get("ThemeDataColor").is_some());
+                if tdc {
+                    if let Some(c) = color(&Value::Object(o.clone()), theme) {
+                        *v = json!({"expr": {"Literal": {"Value": format!("'{c}'")}}});
+                        *changed = true;
+                    }
+                    return;
+                }
+                for x in o.values_mut() {
+                    walk(x, theme, depth + 1, changed);
+                }
+            }
+            Value::Array(a) => {
+                for x in a.iter_mut().take(10_000) {
+                    walk(x, theme, depth + 1, changed);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn has(v: &Value, depth: usize) -> bool {
+        depth <= 32
+            && match v {
+                Value::Object(o) => o.contains_key("ThemeDataColor") || o.values().any(|x| has(x, depth + 1)),
+                Value::Array(a) => a.iter().take(10_000).any(|x| has(x, depth + 1)),
+                _ => false,
+            }
+    }
+    if !has(objects, 0) {
+        return None;
+    }
+    let mut out = objects.clone();
+    let mut changed = false;
+    walk(&mut out, theme, 0, &mut changed);
+    changed.then_some(out)
 }
 
 /// Lightens (`percent` > 0) or darkens (< 0) a `#RRGGBB` color; other spellings pass through.

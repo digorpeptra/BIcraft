@@ -2,8 +2,8 @@
 // as crates/render/src/bvis_bullet.rs.
 "use strict";
 
-import { Prim, clip, domain, fmtAuto, inside, line, text } from "./spec";
-import { Data, Out, PAD, col, count, fit, highlighted, hlOf, labelOf, labelWidth, num, optColor, optFlag, optNum, rows, scale, xAxis, yLabels } from "./common";
+import { Prim, clip, domain, dressed, fmtAuto, inside, line, localNum, shownOr, text, unitText } from "./spec";
+import { Data, Out, PAD, col, count, fit, gutterExtra, highlighted, hlOf, labelOf, labelWidth, langIn, num, optColor, optFlag, optNum, rowExtra, rows, scale, textAt, xAxis, yLabels } from "./common";
 import { Look, band, bar, color, dim, lookOf, minimal, part, pushCard, valueLabel } from "./runtime/style";
 
 export const MAX_ROWS = 100;
@@ -72,8 +72,13 @@ export function layout(d: Data, o: any, w: number, h: number, out?: Out): Prim[]
     const lk = lookOf(o && o.style, o && o.$theme);
     const vcolor = optColor(o, "colors", "value", color(lk, 0));
     const tcolor = optColor(o, "colors", "target", lk.label);
-    const labels = optFlag(o, "labels", "show", false);
+    const lang = langIn(d);
+    const tl = textAt(o, "labels", lk.value, lk.label);
+    const labels = shownOr(tl, optFlag(o, "labels", "show", false));
     const vertical = optFlag(o, "style", "vertical", false);
+    // the category names are the X axis's text, the value scale the Y axis's (whatever the orientation)
+    const tx = textAt(o, "x", vertical ? lk.tick : lk.name, lk.label);
+    const ty = textAt(o, "y", lk.tick, lk.text);
     const n = Math.min(rows(d), MAX_ROWS);
     if (n === 0) {
         return prims;
@@ -93,17 +98,21 @@ export function layout(d: Data, o: any, w: number, h: number, out?: Out): Prim[]
         }
     }
     const dom = domain(vals, true, null, null, 5);
+    const most = Math.max(Math.abs(dom.lo), Math.abs(dom.hi));
+    const valText = (v: number) => unitText(tl, v, most, lang, localNum(fmtAuto(v), lang));
     const cat = col(d, "category", 0);
+    const showX = cat !== null && shownOr(tx, true);
+    const xsz = tx.set.size;
     const names: string[] = [];
     for (let i = 0; i < n; i++) {
         names.push(cat ? clip(labelOf(cat, i), 24) : "");
     }
     if (vertical) {
         // one column per row: the scale on the left, the category names below
-        const left = PAD + 36;
+        const left = PAD + 36 + gutterExtra(lk, ty, dom, lang);
         const right = w - PAD;
         const top = PAD + 6;
-        const bottom = h - PAD - (cat ? 18 : 0);
+        const bottom = h - PAD - (showX ? 18 + Math.max(xsz - lk.tick, 0) : 0);
         if (right - left < 8 || bottom - top < 8) {
             return prims;
         }
@@ -141,7 +150,9 @@ export function layout(d: Data, o: any, w: number, h: number, out?: Out): Prim[]
                 const sq = v >= 0 ? "b" : "t";
                 valueBar(d, i, v, (q) => bar(lk, x0 + bw / 3, Math.min(ys(q), zero), bw / 3, Math.abs(ys(q) - zero), vcolor, sq), prims, marks);
                 if (labels) {
-                    marks.push(valueLabel(prims, lk, mid, y, fmtAuto(v), v >= 0 ? "n" : "s", 7, lk.value));
+                    const vi = valueLabel(prims, lk, mid, y, valText(v), v >= 0 ? "n" : "s", 7, tl.set.size);
+                    prims[vi] = dressed(prims[vi], tl);
+                    marks.push(vi);
                 }
             }
             const t = tgt(i);
@@ -150,9 +161,9 @@ export function layout(d: Data, o: any, w: number, h: number, out?: Out): Prim[]
                 marks.push(prims.length);
                 prims.push(line(x0 + bw * 0.15, y, x0 + bw * 0.85, y, tcolor, targetWidth(lk)));
             }
-            if (cat) {
-                const s = fit(names[i], cw - 4, lk.tick);
-                prims.push(text(inside(mid, s, lk.tick, w), bottom + 9, s, lk.tick, lk.label, "middle", 0));
+            if (showX) {
+                const s = fit(names[i], cw - 4, xsz);
+                prims.push(dressed(text(inside(mid, s, xsz, w), bottom + 9 + (xsz - lk.tick) / 2, s, xsz, lk.label, "middle", 0), tx));
             }
             if (out) {
                 out.units.push({ rows: [i], stats: [v === null ? NaN : v, t === null ? NaN : t] });
@@ -162,15 +173,15 @@ export function layout(d: Data, o: any, w: number, h: number, out?: Out): Prim[]
                 out.outline = (out.outline || []).concat(bands);
             }
         }
-        yLabels(prims, lk, dom, left - 4, top, bottom);
+        yLabels(prims, lk, dom, left - 4, top, bottom, ty, lang);
         prims.push(line(left, bottom, right, bottom, lk.axis, 1));
         return prims;
     }
-    const lw = cat ? labelWidth(names, lk.name, (w - 2 * PAD) * 0.4) : 0;
+    const lw = showX ? labelWidth(names, xsz, (w - 2 * PAD) * 0.4) : 0;
     const left = PAD + lw;
     const right = w - PAD;
     const top = PAD;
-    const bottom = h - PAD - 18;
+    const bottom = h - PAD - 18 - rowExtra(lk, ty);
     if (right - left < 8 || bottom - top < 8) {
         return prims;
     }
@@ -208,7 +219,9 @@ export function layout(d: Data, o: any, w: number, h: number, out?: Out): Prim[]
             const sq = v >= 0 ? "l" : "r";
             valueBar(d, i, v, (q) => bar(lk, Math.min(xs(q), zero), y0 + bh / 3, Math.abs(xs(q) - zero), bh / 3, vcolor, sq), prims, marks);
             if (labels) {
-                marks.push(valueLabel(prims, lk, x, mid, fmtAuto(v), v >= 0 ? "e" : "w", 4, lk.value));
+                const vi = valueLabel(prims, lk, x, mid, valText(v), v >= 0 ? "e" : "w", 4, tl.set.size);
+                prims[vi] = dressed(prims[vi], tl);
+                marks.push(vi);
             }
         }
         const t = tgt(i);
@@ -217,8 +230,8 @@ export function layout(d: Data, o: any, w: number, h: number, out?: Out): Prim[]
             marks.push(prims.length);
             prims.push(line(x, y0 + bh * 0.15, x, y0 + bh * 0.85, tcolor, targetWidth(lk)));
         }
-        if (cat) {
-            prims.push(text(left - 6, mid, fit(names[i], lw - 6, lk.name), lk.name, lk.label, "end", 0));
+        if (showX) {
+            prims.push(dressed(text(left - 6, mid, fit(names[i], lw - 6, xsz), xsz, lk.label, "end", 0), tx));
         }
         if (out) {
             out.units.push({ rows: [i], stats: [v === null ? NaN : v, t === null ? NaN : t] });
@@ -229,6 +242,6 @@ export function layout(d: Data, o: any, w: number, h: number, out?: Out): Prim[]
             out.outline = (out.outline || []).concat(bands);
         }
     }
-    xAxis(prims, lk, dom, left, right, bottom, w);
+    xAxis(prims, lk, dom, left, right, bottom, w, ty, lang);
     return prims;
 }

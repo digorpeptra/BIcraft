@@ -126,13 +126,9 @@ fn until(h: &mut Harness<'_, App>, what: &str, done: impl Fn(&App) -> bool) {
     );
 }
 
-/// Opens the Data view from the ribbon's Data tab and waits for the first page.
+/// Opens the Data view from the view rail and waits for the first page.
 fn data_view(h: &mut Harness<'_, App>) {
-    let tab = h
-        .get_all_by_label("Data")
-        .min_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y))
-        .unwrap();
-    tab.click();
+    h.get_by_label("Data view").click();
     until(h, "the first page", |a| {
         a.tab == Tab::Data && a.cmd.data.row_count.is_some()
     });
@@ -507,11 +503,11 @@ fn a_query_preview_shows_in_the_grid() {
     until(&mut h, "the table again", |a| {
         a.cmd.data.stat.is_none() && a.cmd.data.row_count.is_some()
     });
-    // Home > Preview query: the view and the pane to pick from
+    // Preview query from the palette (G127: the Data pane's click is its button): the view and
+    // the pane to pick from
     h.state_mut().show_tab(Tab::Report);
-    h.state_mut().select_ribbon_tab(RTab::Home);
     steps(&mut h, 2);
-    h.get_by_label("Preview query").click();
+    crate::palette::choose(h.state_mut(), "query.preview", false);
     steps(&mut h, 3);
     assert_eq!(h.state().tab, Tab::Data);
     assert!(h.state().status.contains("Pick a query"), "{}", h.state().status);
@@ -683,8 +679,14 @@ fn the_data_view_draws_the_same_in_both_shells() {
     let mut desktop = open(Caps::DESKTOP);
     let mut browser = open(Caps::BROWSER);
     for h in [&mut desktop, &mut browser] {
-        data_view(h);
+        // the Data view without a frame of Home, whose buttons differ by shell (Open, Connect,
+        // Quit) and would fill the font atlas in another order
+        h.state_mut().show_tab(Tab::Data);
+        h.state_mut().ribbon_tab = RTab::Analyze;
+        until(h, "the first page", |a| a.cmd.data.row_count.is_some());
         h.get_by_label("Amount").click();
+        // the Column tools
+        h.state_mut().select_ribbon_tab(RTab::Table);
         steps(h, 4);
     }
     let (a, b) = (frame(&desktop), frame(&browser));

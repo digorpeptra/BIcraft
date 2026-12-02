@@ -16,7 +16,7 @@ pub(super) const DEF: Def = Def {
     guid: "bicraftBullet9A3D6F1C8E2B5A7D4F0E",
     name: "bicraftBullet",
     display_name: "BIcraft Bullet",
-    version: "1.3.3.0",
+    version: "1.3.5.0",
     description: "A value against its target over qualitative bands (BIcraft, docs/formats/bicraft-visuals.md)",
     roles: &[
         Role {
@@ -99,6 +99,7 @@ pub(super) const DEF: Def = Def {
     mappings,
     layout_ts: include_str!("bvis/bullet.ts"),
     visual_ts: include_str!("bvis/bullet_visual.ts"),
+    text: &["labels", "x", "y"],
 };
 
 /// One bullet per category value (up to 100), each measure role bound in order.

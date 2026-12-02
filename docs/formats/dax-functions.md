@@ -345,8 +345,8 @@ its parameters come from the engine's function list (`$SYSTEM.MDSCHEMA_FUNCTIONS
   and evenly spaced rows between them (row `round(i·(len−1)/(n−1))`, `i = 0…n−1`, rounded half
   up; the dax.guide example, 3 rows of 8 at positions 1, 5 and 8, agrees); every row when `n` is
   at least the row count, the first row when `n` is 1, empty when `n` is 0 or less or blank. The
-  reference gives no default order: ascending here (unconfirmed). Without an order key the
-  reference's sample is random: refused.
+  reference gives no default order: ascending here (unconfirmed). Without an order key it is an
+  error, as in the engine (2026-12-02, `smp-` entries): no random sample.
 - `TOPNSKIP(n, skip, table [, order_by [, order]]…)`: the rows sorted by the keys (descending by
   default; the table's order without keys; rows that tie on a descending first key come last row
   first), the first `skip` left out, then at most `n`; rows that only tie on the keys are not
@@ -601,9 +601,7 @@ arguments, date arithmetic result types, `ROUND`/`TRUNC` of integers stay intege
 blank is blank, `IF` and other conditions accept the texts `"TRUE"`, `"FALSE"` and `""`.
 
 Still refused (deliberately or not yet): `RAND`, `RANDBETWEEN` (not deterministic), `USERNAME`,
-`USERPRINCIPALNAME`, `USEROBJECTID`, `USERCULTURE`, `CUSTOMDATA` (no user), `SAMPLE` without an
-order key (random), `ROLLUPADDISSUBTOTAL` with filter tables or `ROLLUPGROUP` in
-`SUMMARIZECOLUMNS`, and the rest of the catalog not listed here or in the evaluator's module
+`USERPRINCIPALNAME`, `USEROBJECTID`, `USERCULTURE`, `CUSTOMDATA` (no user), and the rest of the catalog not listed here or in the evaluator's module
 headers.
 
 `FORMAT` scaling commas (2026-11-25, branch `fix/g30-format-calendar`): one or more commas right
@@ -627,9 +625,10 @@ placeholders, commas and other letters literal (`"M 0"` of 5 is `1 0`, `"M #,##0
 `9 #,##0`, `"AM/PM 0"` is `AM 0`); a lone `t`, `a`, `p` or `E` there is not such a token
 (`"t 0"` is `t 5`). A date format keeps only its first section, with or without digit
 placeholders (`"M;d"` of -5 is `12`, `"M 0;(0)"` of -5 is `12 0`). In a number format any letter
-is literal, before the digits too (`"0;M 0"` of -5 is `M 5`, `"#;d 0"` is `d 5`). Known
-difference: a literal between the decimal point and a fraction placeholder is written after the
-fraction (`". M 0"` of 5 is `5. M 0` in the engine, `5.0 M ` here).
+is literal, before the digits too (`"0;M 0"` of -5 is `M 5`, `"#;d 0"` is `d 5`). A literal
+between the decimal point and the fraction placeholders stays where it is, between the fraction
+digits (the engine, 2026-12-02, `fmd-` entries): `". M 0"` of 5 is `5. M 0`, `"0.0 x 0"` of
+1.25 is `1.2 x 5`, `"#.# a #"` of 5 is `5. a `, `"0.%0"` of 1.256 is `125.%6`.
 
 `SUMMARIZECOLUMNS` candidates (the engine, 2026-12-01, `sc-own-` entries): the rows a table's
 group-by columns can take are narrowed only by the filters on that table's own columns, from the
@@ -638,15 +637,58 @@ relationship (`SUMMARIZECOLUMNS(Region[Region], Sales[Product], TREATAS({"North"
 Region[Region]))` is North with every product, `Sales[Region]` and `Sales[Id]` are not narrowed
 by a filter on `Region` either, a `CALCULATETABLE` filter neither). The expressions then drop the
 rows where none that is not under `IGNORE` has a value, so a measure over the fact still gives
-no row there while a constant keeps them (`"C", 1`). Both-direction relationships were not
-probed. The visuals' own evaluation is unchanged.
+no row there while a constant keeps them (`"C", 1`). On a both-direction relationship the
+engine gives the same results (2026-12-02, the `bidi-` entries on `bidi.bim`, filters on either
+side, group-by columns of both tables): nothing to change. The visuals' own evaluation is
+unchanged.
 
 `ROLLUPADDISSUBTOTAL` in `SUMMARIZECOLUMNS` (the engine, 2026-12-01, `rus-sc-` entries): with
 several (column, name) pairs, the subtotal levels roll up the last pair, then the last two, up to
 all of them (a hierarchy, the grand total last); several `ROLLUPADDISSUBTOTAL` arguments cross
 their levels. The flag columns follow every group-by column, in argument order. A column or a
-name given twice is an error. Known difference: `ISSUBTOTAL` in a `SUMMARIZECOLUMNS` expression
-is an error in the engine and is evaluated here.
+name given twice is an error.
+
+Checked on 2026-12-02 (the engine, `rusf-`, `iss-`, `iss2-` and `cnt-` entries):
+
+- `ROLLUPADDISSUBTOTAL([grandFilter,] group, "name" [, levelFilter] [, group, "name" [,
+  levelFilter]]…)`: the grand filter (a table before the first group) applies only at the level
+  where every group of that argument is rolled up; a level filter after a pair applies only at
+  the level where that group is the last one kept. A group is a column or `ROLLUPGROUP(col, …)`,
+  rolled up as one unit with one flag. A `ROLLUPGROUP` straight in `SUMMARIZECOLUMNS` is an error.
+- `ISSUBTOTAL(column)` is valid only where the innermost row context binding the column is a
+  `SUMMARIZE` group (its `ROLLUP` levels); in a `SUMMARIZECOLUMNS`, `ADDCOLUMNS`, `ROW`, measure,
+  `CALCULATE`, `GENERATE` or `FILTER` over the `SUMMARIZE` result, or an iterator over the
+  column's table, it is an error. An iterator over another table inside the `SUMMARIZE`
+  expression does not hide the group.
+- `MINX`/`MAXX` over booleans is an error.
+- Counting or iterating a `SUMMARIZE` with `ROLLUP` inside an expression gives fewer rows than
+  the table it returns as a query. Checked on 2026-12-02 (`rlc-` entries): see below.
+
+`SUMMARIZE` with `ROLLUP` (the engine, 2026-12-02, `rlc-`, `smp-`, `scr-`, `nv-` entries;
+`preview_eval_levels.rs`):
+
+- Used inside an expression, the result keeps only the columns its reader uses: rows equal on
+  those columns at the same level count once. `COUNTROWS`, `COUNTX`/`SUMX`/`AVERAGEX`/
+  `CONCATENATEX` of a constant, `FILTER(…, TRUE())`, `ADDCOLUMNS` of constants, `TOPN` and
+  `SELECTCOLUMNS` read no column, so `COUNTROWS(SUMMARIZE(T, ROLLUP(a, b)))` is the number of
+  levels (3; blank over an empty table). An expression adds the columns it reads (`FILTER`,
+  `ADDCOLUMNS`, `TOPN`'s order, `GENERATE`'s table); `UNION`, `CROSSJOIN` and `GENERATE` keep
+  each side's rows apart. An expression that reads the filter context or the data (a measure over
+  data, `SUM`, `VALUES`, `SELECTEDVALUE`, `HASONEVALUE`, `COUNTROWS` of a table) keeps every row;
+  constants, `ISSUBTOTAL`, `ISFILTERED`, `ISINSCOPE`, `ISCROSSFILTERED`, `CALCULATE` of a constant
+  and `COUNTROWS(ALL(…))` do not. `DISTINCT`, `EXCEPT` and a query's own output read every column.
+- A measure or `CALCULATE` evaluated in the row context of such rows (a context transition) is an
+  error; a measure added by `SUMMARIZE` itself on a subtotal row does not filter the rolled-up
+  columns.
+- Each level's rows come in the order of the values' first rows, the last group-by column first.
+- `ROLLUP` items are columns or `ROLLUPGROUP(columns)`, rolled up together; a bare `ROLLUPGROUP`
+  in `SUMMARIZE` rolls up like a `ROLLUP` of its columns; group-by columns may follow the
+  `ROLLUP`; a second `ROLLUP` or `ROLLUPGROUP` is an error.
+- `ROLLUP` in `SUMMARIZECOLUMNS` is an error.
+- `NONVISUAL(filter)` in `SUMMARIZECOLUMNS` filters the rows and the measures like any filter,
+  but `ALLSELECTED` does not restore it; it may only filter plain group-by columns (not those of a
+  `ROLLUPADDISSUBTOTAL`), else it is an error. `NONVISUAL(VALUES(col))` is an error in the engine for a reason not understood; BIcraft applies it like the other filters.
+- `SUMX`, `AVERAGEX` and `COUNTX` over booleans are errors, as `MINX` and `MAXX` are.
 
 Known differences (`KNOWN` in `coverage_oracle_matches_the_engine`): BIcraft has one number
 type, so a blank or a sum of integers can come out typed `double` where the engine says `int64`

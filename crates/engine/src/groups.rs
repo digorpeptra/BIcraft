@@ -13,7 +13,7 @@
 //! [`column_definition`] reads a group column back (the Edit groups dialog, the snapshot).
 
 use bicraft_dax::ast::Expr;
-use bicraft_model::{Column, DataType};
+use bicraft_model::{Column, DataType, SemanticModel};
 use serde_json::{Map, Value, json};
 
 use crate::Session;
@@ -238,6 +238,13 @@ fn grouping(c: &Column) -> Option<&Value> {
         .iter()
         .find(|e| e.get("name").and_then(Value::as_str) == Some(GROUPING_METADATA))?
         .get("value")
+}
+
+/// Whether `table[column]` is a group or bin column (it has `GroupingMetadata`).
+pub(crate) fn is_group_column(m: &SemanticModel, table: &str, column: &str) -> bool {
+    m.table(table)
+        .and_then(|t| t.columns.iter().find(|c| c.name.eq_ignore_ascii_case(column)))
+        .is_some_and(|c| grouping(c).is_some())
 }
 
 /// One group of a list: its name and its values (`None` a blank).

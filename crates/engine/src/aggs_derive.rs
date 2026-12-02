@@ -42,6 +42,14 @@ pub(crate) struct Requirement {
     /// engine keeps a bitmap of the codes met per aggregation row); of another table's column, the
     /// column joins the grain.
     pub distinct: BTreeSet<ColName>,
+    /// Aggregated columns whose spread is computed (`MEDIAN`, `STDEV.*`, `VAR.*`, PBIR `Median`,
+    /// `StandardDeviation`, `Variance`): the engine keeps the counts of their values per
+    /// aggregation row.
+    pub spread: BTreeSet<ColName>,
+    /// (distinct column, summed column) of `COUNTROWS(SUMMARIZECOLUMNS(T[g], "n", SUM(T[c])))`
+    /// (the sum possibly through measures): the groups whose sum is blank are not counted, so
+    /// the distinct values of `T[g]` are counted over the rows where `T[c]` is not blank.
+    pub distinct_when: BTreeSet<(ColName, ColName)>,
     /// Tables aggregated, counted or iterated.
     pub facts: BTreeSet<String>,
 }
@@ -56,6 +64,10 @@ impl Requirement {
             "grain": cols(&self.grain),
             "values": cols(&self.values),
             "distinct": cols(&self.distinct),
+            "spread": cols(&self.spread),
+            "distinct_when": self.distinct_when.iter().map(|((gt, gc), (ct, cc))| {
+                format!("'{gt}'[{gc}] where '{ct}'[{cc}]")
+            }).collect::<Vec<_>>(),
             "facts": self.facts,
         })
     }
@@ -108,6 +120,8 @@ pub(crate) fn derive(model: &SemanticModel, report: &Report) -> Derivation {
             req.grain.extend(page_grain.grain.iter().cloned());
             req.values.extend(page_grain.values.iter().cloned());
             req.distinct.extend(page_grain.distinct.iter().cloned());
+            req.spread.extend(page_grain.spread.iter().cloned());
+            req.distinct_when.extend(page_grain.distinct_when.iter().cloned());
             req.facts.extend(page_grain.facts.iter().cloned());
             if req.facts.is_empty() && req.values.is_empty() && req.distinct.is_empty() {
                 continue;
@@ -117,7 +131,15 @@ pub(crate) fn derive(model: &SemanticModel, report: &Report) -> Derivation {
     }
     let mut h = std::collections::hash_map::DefaultHasher::new();
     for v in &visuals {
-        (&v.grain, &v.values, &v.distinct, &v.facts).hash(&mut h);
+        (
+            &v.grain,
+            &v.values,
+            &v.distinct,
+            &v.spread,
+            &v.distinct_when,
+            &v.facts,
+        )
+            .hash(&mut h);
     }
     Derivation {
         visuals,
@@ -130,6 +152,8 @@ fn merge(out: &mut Requirement, got: Requirement) {
     out.grain.extend(got.grain);
     out.values.extend(got.values);
     out.distinct.extend(got.distinct);
+    out.spread.extend(got.spread);
+    out.distinct_when.extend(got.distinct_when);
     out.facts.extend(got.facts);
 }
 
@@ -174,6 +198,10 @@ const AGGS: &[&str] = &[
     "VAR.S",
     "VAR.P",
 ];
+/// Aggregation functions that need every value (their counts per aggregation row).
+const SPREAD: &[&str] = &["MEDIAN", "STDEV.S", "STDEV.P", "VAR.S", "VAR.P"];
+/// PBIR aggregation functions that need every value.
+const SPREAD_FIELDS: &[&str] = &["Median", "StandardDeviation", "Variance"];
 /// Row iterators: (name, whether its second argument is a row predicate).
 const ITERATORS: &[(&str, bool)] = &[
     ("SUMX", false),
@@ -262,6 +290,9 @@ impl<'a> Reader<'a> {
                     if function.eq_ignore_ascii_case("Count") {
                         out.distinct.insert(c);
                     } else {
+                        if SPREAD_FIELDS.iter().any(|f| function.eq_ignore_ascii_case(f)) {
+                            out.spread.insert(c.clone());
+                        }
                         out.values.insert(c);
                     }
                 }
@@ -408,7 +439,42 @@ impl<'a> Reader<'a> {
         };
         self.expr(g, Role::Distinct, out, d);
         self.expr(item, Role::Grain, out, d);
+        if let Expr::Column {
+            table: Some(t), name, ..
+        } = g
+            && let Some(gc) = self.column(t, name)
+            && let Some(cc) = self.summed_column(item, 0)
+            && cc.0 == gc.0
+        {
+            out.distinct_when.insert((gc, cc));
+        }
         true
+    }
+
+    /// The column of `SUM(T[c])`, possibly reached through measure references.
+    fn summed_column(&self, e: &Expr, depth: usize) -> Option<ColName> {
+        if depth > 8 {
+            return None;
+        }
+        match e {
+            Expr::Call { name, args, .. } if name.eq_ignore_ascii_case("SUM") => match args.as_slice() {
+                [
+                    Some(Expr::Column {
+                        table: Some(t), name, ..
+                    }),
+                ] => self.column(t, name),
+                _ => None,
+            },
+            Expr::Column { table, name, .. } => {
+                if table.as_deref().is_some_and(|t| self.column(t, name).is_some()) {
+                    return None;
+                }
+                let (_, text) = self.measures.get(&name.to_lowercase())?;
+                let (parsed, _) = bicraft_dax::parse_expression(text);
+                self.summed_column(&parsed?, depth + 1)
+            }
+            _ => None,
+        }
     }
 
     /// The filter arguments of `CALCULATE` / `CALCULATETABLE` (after the first).
@@ -431,7 +497,14 @@ impl<'a> Reader<'a> {
         let arg = |i: usize| args.get(i).and_then(Option::as_ref);
         let one_column = args.len() == 1 && matches!(arg(0), Some(Expr::Column { .. }));
         if AGGS.contains(&up.as_str()) && one_column {
-            self.rest(args, 0, Role::Value, out, d);
+            if SPREAD.contains(&up.as_str()) {
+                let mut got = Requirement::default();
+                self.rest(args, 0, Role::Value, &mut got, d);
+                got.spread = got.values.clone();
+                merge(out, got);
+            } else {
+                self.rest(args, 0, Role::Value, out, d);
+            }
             return;
         }
         if (up == "DISTINCTCOUNT" || up == "DISTINCTCOUNTNOBLANK") && one_column {

@@ -143,6 +143,9 @@ pub struct Def {
     pub description: &'static str,
     pub roles: &'static [Role],
     pub objects: &'static [Object],
+    /// The text elements whose text cards the visual has (`crate::visual_runtime::TEXT_PROPS`'s
+    /// parts: `labels`, `x`, `xTitle`, `y`, `yTitle`, `legend`).
+    pub text: &'static [&'static str],
     pub(crate) visual_ts: &'static str,
     /// The layout module: its file name under `src/` and its text.
     pub(crate) layout_ts: (&'static str, &'static str),
@@ -221,6 +224,7 @@ pub fn capabilities(d: &Def) -> Value {
             json!({"displayName": o.display, "properties": props}),
         );
     }
+    crate::visual_runtime::add_text_objects(&mut objects, d.text);
     let caps = json!({
         "dataRoles": roles,
         "dataViewMappings": [{"conditions": [cond], "categorical": (d.categorical)()}],
@@ -382,6 +386,113 @@ fn prop_value<'a>(v: &'a Visual, object: &str, prop: &str) -> Option<&'a Value> 
         .get(prop)
 }
 
+/// Most node colours read from one Sankey (`nodeColors`).
+const MAX_NODE_COLORS: usize = 1000;
+
+/// The Sankey's node colour properties of `colors` by the node's place in its row: the role and
+/// which of its fields.
+const NODE_FILLS: [(&str, &str, usize); 6] = [
+    ("sourceFill", "source", 0),
+    ("destinationFill", "destination", 0),
+    ("step1Fill", "steps", 0),
+    ("step2Fill", "steps", 1),
+    ("step3Fill", "steps", 2),
+    ("step4Fill", "steps", 3),
+];
+
+/// The column-equals-value comparisons of a selector's `scopeId` (one `Comparison`, or several
+/// under `And`), as `(column, literal)`.
+fn comparisons<'a>(e: &'a Value, depth: usize, out: &mut Vec<(&'a Value, &'a str)>) {
+    if depth > 16 || out.len() > 64 {
+        return;
+    }
+    if let Some(c) = e.get("Comparison") {
+        if c.get("ComparisonKind").and_then(Value::as_u64) == Some(0)
+            && let (Some(left), Some(lit)) = (
+                c.get("Left"),
+                c.get("Right")
+                    .and_then(|r| r.get("Literal"))
+                    .and_then(|l| l.get("Value"))
+                    .and_then(Value::as_str),
+            )
+        {
+            out.push((left, lit));
+        }
+    } else if let Some(a) = e.get("And") {
+        for side in ["Left", "Right"] {
+            if let Some(x) = a.get(side) {
+                comparisons(x, depth + 1, out);
+            }
+        }
+    }
+}
+
+/// The Sankey's node colours (`nodeColors`, `[[value, "#RRGGBB"], …]`): each `colors` entry
+/// whose selector names a row (the identity of a node's first row, as the TypeScript saves it)
+/// colours, under the property of a place in the row ([`NODE_FILLS`]), the value its selector
+/// gives the field bound there. Texts, numbers and booleans become the layout's cells; dates and
+/// other literals are left out.
+fn node_colors(v: &Visual) -> Vec<Value> {
+    let entries = v
+        .visual_extra
+        .get("objects")
+        .and_then(|o| o.get("colors"))
+        .and_then(Value::as_array);
+    let query = bicraft_report::query::effective(v);
+    let field = |role: &str, i: usize| {
+        query
+            .as_ref()
+            .and_then(|q| q.get("queryState"))
+            .and_then(|s| s.get(role))
+            .and_then(|r| r.get("projections"))
+            .and_then(Value::as_array)
+            .and_then(|l| l.get(i))
+            .map(|p| bicraft_report::query::field_ref(p.get("field")))
+    };
+    let mut out = Vec::new();
+    for e in entries.into_iter().flatten() {
+        let mut cmp = Vec::new();
+        for d in e
+            .get("selector")
+            .and_then(|s| s.get("data"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .take(16)
+        {
+            if let Some(scope) = d.get("scopeId") {
+                comparisons(scope, 0, &mut cmp);
+            }
+        }
+        for (prop, role, i) in NODE_FILLS {
+            let Some(color) = e
+                .get("properties")
+                .and_then(|p| p.get(prop))
+                .and_then(|x| option(x, PropKind::Fill))
+            else {
+                continue;
+            };
+            let Some(f) = field(role, i) else {
+                continue;
+            };
+            let lit = cmp
+                .iter()
+                .find(|(left, _)| bicraft_report::query::field_ref(Some(left)) == f);
+            let cell = match lit.map(|(_, l)| crate::visual_props::parse_lit(l)) {
+                Some(crate::visual_props::Lit::Text(t)) => json!(t),
+                Some(crate::visual_props::Lit::Num(n, _)) => json!(n),
+                Some(crate::visual_props::Lit::Bool(b)) => json!(b),
+                _ => continue,
+            };
+            out.push(json!([cell, color]));
+            if out.len() >= MAX_NODE_COLORS {
+                return out;
+            }
+        }
+    }
+    out
+}
+
 fn literal(v: &Value) -> Option<&str> {
     v.get("expr")?.get("Literal")?.get("Value")?.as_str()
 }
@@ -441,6 +552,9 @@ pub fn options(d: &Def, v: &Visual) -> Map<String, Value> {
     let mut out = Map::new();
     for o in d.objects {
         for p in o.props {
+            if p.key.is_empty() {
+                continue;
+            }
             if let Some(x) = prop_value(v, o.name, p.name).and_then(|x| option(x, p.kind)) {
                 out.insert(p.key.into(), x);
             }
@@ -458,7 +572,19 @@ pub(crate) fn snapshot_fields(o: &mut Map<String, Value>, v: &Visual) {
     else {
         return;
     };
-    let mut cp = json!({"kind": d.kind, "visual": d.display_name, "options": options(d, v)});
+    let mut opts = options(d, v);
+    if d.kind == "sankey" {
+        // each node's own colour, saved with the identity of its first row as its selector
+        let named = node_colors(v);
+        if !named.is_empty() {
+            opts.insert("nodeColors".into(), Value::Array(named));
+        }
+    }
+    let mut cp = json!({"kind": d.kind, "visual": d.display_name, "options": opts});
+    let text = crate::visual_runtime::text_of(v);
+    if !text.is_empty() {
+        cp["text"] = Value::Object(text);
+    }
     if d.kind == "linearea" {
         // today (UTC midnight, ms since 1970) for a forecast from `today`
         cp["today"] = json!((crate::preview::filters::today() - 25_569.0) * 86_400_000.0);
@@ -594,5 +720,60 @@ mod tests {
         assert!(layout_script().unwrap().contains("layoutVenn"));
         assert_eq!(find("VENN").map(|d| d.kind), Some("venn"));
         assert!(find("nope").is_none());
+    }
+
+    fn column(prop: &str) -> Value {
+        json!({"Column": {"Expression": {"SourceRef": {"Entity": "M"}}, "Property": prop}})
+    }
+
+    fn equals(prop: &str, lit: &str) -> Value {
+        json!({"Comparison": {"ComparisonKind": 0, "Left": column(prop), "Right": {"Literal": {"Value": lit}}}})
+    }
+
+    fn fill(c: &str) -> Value {
+        json!({"solid": {"color": {"expr": {"Literal": {"Value": format!("'{c}'")}}}}})
+    }
+
+    /// A Sankey's node colours come from `colors` entries whose selector names a row (`And` of the
+    /// row's values) or a value, under the property of the node's place: the value the selector
+    /// gives the field bound at that place (G113).
+    #[test]
+    fn sankey_node_colours_read_the_value_of_their_place() {
+        let q = json!({"queryState": {
+            "source": {"projections": [{"field": column("Grp"), "queryRef": "M.Grp"}]},
+            "destination": {"projections": [{"field": column("Item"), "queryRef": "M.Item"}]},
+            "steps": {"projections": [{"field": column("Via"), "queryRef": "M.Via"}, {"field": column("Day"), "queryRef": "M.Day"}]}
+        }});
+        let row = |a: Value, b: Value| json!({"data": [{"scopeId": {"And": {"Left": a, "Right": b}}}]});
+        let objects = json!({"colors": [
+            {"properties": {"node1": fill("#111111")}},
+            {"properties": {"destinationFill": fill("#00AA00")}, "selector": row(equals("Grp", "'P'"), equals("Item", "'i2'"))},
+            {"properties": {"sourceFill": fill("#0000FF")}, "selector": {"data": [{"scopeId": equals("Grp", "'Q'")}]}},
+            // no comparison on the source field: nothing to colour
+            {"properties": {"sourceFill": fill("#FF0000")}, "selector": {"data": [{"scopeId": equals("Item", "'i3'")}]}},
+            {"properties": {"step1Fill": fill("#123456")}, "selector": row(equals("Via", "7L"), equals("Grp", "'P'"))},
+            // a date is not a cell the layout compares
+            {"properties": {"step2Fill": fill("#654321")}, "selector": row(equals("Day", "datetime'2024-01-02T00:00:00'"), equals("Grp", "'P'"))}
+        ]});
+        let mut v = Visual {
+            visual_type: Some(sankey::DEF.guid.into()),
+            fields: bicraft_report::query::derive(Some(&q)),
+            ..Visual::default()
+        };
+        v.visual_extra.insert("query".into(), q);
+        v.visual_extra.insert("objects".into(), objects);
+        assert_eq!(
+            node_colors(&v),
+            vec![
+                json!(["i2", "#00AA00"]),
+                json!(["Q", "#0000FF"]),
+                json!([7.0, "#123456"])
+            ]
+        );
+        // the entry without a selector stays the colour by place
+        assert_eq!(
+            options(&sankey::DEF, &v).get("nodeColor1"),
+            Some(&json!("#111111"))
+        );
     }
 }

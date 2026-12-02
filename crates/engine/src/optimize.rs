@@ -215,3 +215,17 @@ pub(crate) fn query_reduction(s: &mut Session, p: &Value) -> Result<Value, Strin
     }
     Ok(out)
 }
+
+/// `report.add_apply_all_slicers {page, x?, y?, width?, height?}`: the Optimize tab's *Apply all
+/// slicers* (Power BI Desktop 2.160.1151.0 shows it in the tab's Apply group, black-box
+/// observation 2026-12-01): an Apply all slicers button on the page, as `button.add {kind:
+/// apply_all_slicers}` inserts it. The page's slicers' changes then wait until a reader presses
+/// it (`view.interact` `button`).
+pub(crate) fn add_apply_all_slicers(s: &mut Session, p: &Value) -> Result<Value, String> {
+    allow(p, &["page", "x", "y", "width", "height"])?;
+    let mut call = p.clone();
+    if let Some(o) = call.as_object_mut() {
+        o.insert("kind".into(), json!("apply_all_slicers"));
+    }
+    crate::rich::button_add(s, &call)
+}

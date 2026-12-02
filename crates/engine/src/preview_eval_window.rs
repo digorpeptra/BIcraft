@@ -951,9 +951,10 @@ impl Engine<'_, '_> {
                 Some(x) => {
                     let (lo, hi) = period(*x);
                     match self.dates_in(c, &[(lo, hi)])? {
-                        Tab::Tuples { cols, rows } => Tab::Tuples {
+                        Tab::Tuples { cols, rows, .. } => Tab::Tuples {
                             cols,
                             rows: Arc::new(rows.last().cloned().into_iter().collect()),
+                            levels: None,
                         },
                         other => other,
                     }

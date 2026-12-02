@@ -2,11 +2,11 @@
 //! Power BI Desktop" (docs/desktop.md, "Keyboard navigation"):
 //!
 //! - **Sections.** Ctrl+F6 moves the focus to the next section of the window (the ribbon and
-//!   title rows, the formula bar, the view in the middle, each side pane, the page tabs, the
-//!   status bar), Ctrl+Shift+F6 to the previous one; F6 activates the Selection pane when it is
-//!   open, as in Desktop, and otherwise moves as Ctrl+F6 does (Shift+F6 backwards). Each
-//!   section is registered by the code that draws it ([`section`]) and the focus lands on its
-//!   first focusable control.
+//!   title rows, the view rail, the formula bar, the view in the middle, each side pane, the
+//!   page tabs, the status bar), Ctrl+Shift+F6 to the previous one; F6 activates the Selection
+//!   pane when it is open, as in Desktop, and otherwise moves as Ctrl+F6 does (Shift+F6
+//!   backwards). Each section is registered by the code that draws it ([`section`]) and the
+//!   focus lands on its first focusable control.
 //! - **Tab and Shift+Tab stay inside a section**: from the last control of a section Tab wraps
 //!   to its first, Shift+Tab from the first to its last.
 //! - **Dialogs** (every `egui::Window`, the only areas of the `Middle` order) are modal for the
@@ -44,6 +44,8 @@ use crate::theme::Tokens;
 pub enum Section {
     /// The title row, the document tabs and the ribbon (and the banners under it).
     Ribbon,
+    /// The view rail at the window's left edge (`crate::view_rail`).
+    Views,
     /// The DAX formula bar.
     Formula,
     /// The view in the middle: the report canvas, the table view, the model diagram, the DAX
@@ -64,11 +66,12 @@ impl Section {
     fn rank(self) -> u8 {
         match self {
             Section::Ribbon => 0,
-            Section::Formula => 1,
-            Section::Main => 2,
-            Section::Pane | Section::Selection => 3,
-            Section::PageTabs => 4,
-            Section::Status => 5,
+            Section::Views => 1,
+            Section::Formula => 2,
+            Section::Main => 3,
+            Section::Pane | Section::Selection => 4,
+            Section::PageTabs => 5,
+            Section::Status => 6,
         }
     }
 }
@@ -158,6 +161,7 @@ fn section_name(app: &App, i: usize) -> &'static str {
     };
     match s {
         Section::Ribbon => l.t("Ribbon", "Ruban"),
+        Section::Views => l.t("Views", "Vues"),
         Section::Formula => l.t("Formula bar", "Barre de formule"),
         Section::Main => match app.tab {
             crate::app::Tab::Report => l.t("Report canvas", "Canevas du rapport"),

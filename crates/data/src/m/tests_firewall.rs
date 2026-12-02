@@ -190,10 +190,12 @@ fn a_file_value_reaches_a_web_request_only_when_the_levels_allow_it() {
                 assert_eq!(sent, vec![format!("{WEB}?q=SECRET42")], "{file:?} -> {web:?}");
             } else {
                 let m = firewall_error(r);
-                assert!(
-                    m.contains("Query 'Q' (step 'R') references other queries or steps"),
-                    "{file:?} -> {web:?}: {m}"
-                );
+                let why = if file.is_none() {
+                    "Query 'Q' (step 'R') combines data sources, and information about data privacy is required"
+                } else {
+                    "Query 'Q' (step 'R') references other queries or steps"
+                };
+                assert!(m.contains(why), "{file:?} -> {web:?}: {m}");
                 assert!(sent.is_empty(), "{file:?} -> {web:?}: refused but sent {sent:?}");
             }
         }
@@ -437,4 +439,32 @@ fn a_folded_join_is_refused_exactly_when_its_two_tables_would_be() {
             }
         }
     }
+}
+
+#[test]
+fn a_source_without_a_level_sends_its_data_only_to_its_own_place() {
+    // no level at all: the file's data may not reach the web source, and the error names both
+    let s = setup(None, None, None);
+    let e = format!(
+        "let K = {}, R = Web.Contents(\"{WEB}?q=\" & K) in #table({{\"n\"}}, {{{{Binary.Length(R)}}}})",
+        secret(&s)
+    );
+    let m = firewall_error(load_m_with(&e, &s.opts));
+    assert!(
+        m.contains("file ") && m.contains("web https://w.example have no privacy level"),
+        "{m}"
+    );
+    assert!(m.contains("source.privacy"), "{m}");
+    assert!(s.web.lock().unwrap().is_empty());
+    // requests to the same host, or to files on the same drive, are one source
+    let same = format!(
+        "let A = Web.Contents(\"{WEB}/a\"), B = Web.Contents(\"{WEB}/b?n=\" & Text.From(Binary.Length(A)))          in #table({{\"n\"}}, {{{{Binary.Length(B)}}}})"
+    );
+    load_m_with(&same, &s.opts).unwrap();
+    assert_eq!(s.web.lock().unwrap().len(), 2);
+    // with the levels ignored (the user confirmed it) nothing is checked
+    let mut off = setup(None, None, None);
+    off.opts.privacy.enforce = false;
+    load_m_with(&e.replace(&s.folder, &off.folder), &off.opts).unwrap();
+    assert_eq!(off.web.lock().unwrap().len(), 1);
 }

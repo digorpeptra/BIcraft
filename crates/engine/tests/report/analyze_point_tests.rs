@@ -536,23 +536,64 @@ fn numeric_columns_are_grouped_into_bins() {
             "{bad}"
         );
     }
-    // a range has no field a visual can show: adding it is refused, nothing is added
-    let before = s.report.as_ref().unwrap().pages[0].visuals.len();
-    let e = s
-        .execute(
-            "visual.add_analysis",
-            &json!({"page": page, "visual": visual, "point": [{"c": 0, "v": 2024}]}),
-        )
-        .unwrap_err();
-    assert!(e.contains("bins"), "{e}");
-    let e = s
-        .execute(
-            "visual.add_analysis",
-            &json!({"page": page, "visual": visual, "point": [{"c": 0, "v": 2024}], "rank": 1}),
-        )
-        .unwrap_err();
-    assert!(e.contains("bins"), "{e}");
-    assert_eq!(s.report.as_ref().unwrap().pages[0].visuals.len(), before);
+}
+
+/// G62: a binned explanation is added as a visual through a bin group column of as many equal
+/// ranges, made in the same edit; a second visual reuses the column.
+#[test]
+fn a_binned_explanation_is_added_with_its_bin_column() {
+    let (mut s, page, visual) = sized();
+    let columns = |s: &Session| s.model.as_ref().unwrap().table("Sales").unwrap().columns.len();
+    let visuals = |s: &Session| s.report.as_ref().unwrap().pages[0].visuals.len();
+    let (c0, v0) = (columns(&s), visuals(&s));
+    let out = run(
+        &mut s,
+        "visual.add_analysis",
+        json!({"page": page, "visual": visual, "point": [{"c": 0, "v": 2024}]}),
+    );
+    assert_eq!(out["explanation"]["kind"], "binned", "{out}");
+    assert_eq!(out["bin_column"]["column"], "Sales[Size (5 bins)]", "{out}");
+    assert_eq!(out["bin_column"]["added"], true, "{out}");
+    assert_eq!((columns(&s), visuals(&s)), (c0 + 1, v0 + 1), "{out}");
+    let added = out["visual"].as_str().unwrap().to_string();
+    assert_eq!(
+        bound(&s, &page, &added, "Category"),
+        ["Sales[Size (5 bins)]"],
+        "{out}"
+    );
+    assert_eq!(bound(&s, &page, &added, "Series"), ["Sales[Year]"], "{out}");
+    // the new visual has data: the bins hold the points' totals
+    let snap = s.snapshot_with(&bicraft_engine::SnapshotLimits {
+        data_budget_ms: 60_000,
+        ..Default::default()
+    });
+    let data = snap["report"]["pages"][0]["visuals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["name"] == added.as_str())
+        .map(|v| v["data"].clone())
+        .unwrap();
+    assert_eq!(data["status"], "ok", "{data}");
+    assert!(data["rows"].as_array().unwrap().len() >= 2, "{data}");
+    // one edit: the column and the visual go together
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!((columns(&s), visuals(&s)), (c0, v0));
+    run(&mut s, "edit.redo", json!({}));
+    let again = run(
+        &mut s,
+        "visual.add_analysis",
+        json!({"page": page, "visual": visual, "point": [{"c": 0, "v": 2024}], "rank": 1}),
+    );
+    // the bin column is reused (or, itself a candidate now, shown as it is): no new column
+    let second = again["visual"].as_str().unwrap().to_string();
+    assert_eq!(
+        bound(&s, &page, &second, "Category"),
+        ["Sales[Size (5 bins)]"],
+        "{again}"
+    );
+    assert_ne!(again["bin_column"]["added"], true, "{again}");
+    assert_eq!((columns(&s), visuals(&s)), (c0 + 1, v0 + 2), "{again}");
 }
 
 /// G62: the explanation chosen is added to the page as a new visual in one edit: a change as the

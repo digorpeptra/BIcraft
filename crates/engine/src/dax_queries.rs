@@ -56,21 +56,77 @@ fn saved_in(s: &Session) -> &'static str {
     }
 }
 
-/// The queries `file.open` puts in the session: the project's.
+/// Which view's tabs: the DAX query view's or the TMDL view's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum View {
+    Dax,
+    Tmdl,
+}
+
+impl View {
+    const ALL: [View; 2] = [View::Dax, View::Tmdl];
+
+    fn state(self, s: &Session) -> &State {
+        match self {
+            View::Dax => &s.dax_queries,
+            View::Tmdl => &s.tmdl_scripts,
+        }
+    }
+
+    fn state_mut(self, s: &mut Session) -> &mut State {
+        match self {
+            View::Dax => &mut s.dax_queries,
+            View::Tmdl => &mut s.tmdl_scripts,
+        }
+    }
+
+    fn read(self, project: &bicraft_pbip::Project) -> Result<Option<DaxQueries>, bicraft_pbip::Error> {
+        match self {
+            View::Dax => bicraft_pbip::read_dax_queries(project),
+            View::Tmdl => bicraft_pbip::read_tmdl_scripts(project),
+        }
+    }
+
+    fn write(self, project: &bicraft_pbip::Project, tabs: &DaxQueries) -> Result<(), bicraft_pbip::Error> {
+        match self {
+            View::Dax => bicraft_pbip::write_dax_queries(project, tabs),
+            View::Tmdl => bicraft_pbip::write_tmdl_scripts(project, tabs),
+        }
+    }
+
+    /// `DAX queries`, `TMDL scripts`, for messages.
+    fn what(self) -> &'static str {
+        match self {
+            View::Dax => "DAX queries",
+            View::Tmdl => "TMDL scripts",
+        }
+    }
+
+    fn folder(self) -> &'static str {
+        match self {
+            View::Dax => bicraft_pbip::DAX_QUERIES,
+            View::Tmdl => bicraft_pbip::TMDL_SCRIPTS,
+        }
+    }
+}
+
+/// The tabs `file.open` puts in the session: the project's DAX queries and TMDL scripts.
 pub(crate) fn at_open(s: &mut Session) {
-    let (queries, error) = match &s.source {
-        Some(Source::Project { project, .. }) => match bicraft_pbip::read_dax_queries(project) {
-            Ok(q) => (q.unwrap_or_default(), None),
-            Err(e) => (DaxQueries::default(), Some(e.to_string())),
-        },
-        _ => (DaxQueries::default(), None),
-    };
-    s.dax_queries = State {
-        queries,
-        dirty: false,
-        generation: next_generation(),
-        error,
-    };
+    for view in View::ALL {
+        let (queries, error) = match &s.source {
+            Some(Source::Project { project, .. }) => match view.read(project) {
+                Ok(q) => (q.unwrap_or_default(), None),
+                Err(e) => (DaxQueries::default(), Some(e.to_string())),
+            },
+            _ => (DaxQueries::default(), None),
+        };
+        *view.state_mut(s) = State {
+            queries,
+            dirty: false,
+            generation: next_generation(),
+            error,
+        };
+    }
 }
 
 /// `model.new`: no queries.
@@ -78,9 +134,10 @@ pub(crate) fn reset(s: &mut Session) {
     at_open(s);
 }
 
-/// What the snapshot says: `{generation, tabs: [{name, text}], default_tab, saved_in}`.
-pub(crate) fn snapshot(s: &Session) -> Value {
-    let st = &s.dax_queries;
+/// What the snapshot says of `view`'s tabs: `{generation, tabs: [{name, text}], default_tab,
+/// saved_in}`.
+pub(crate) fn snapshot_of(s: &Session, view: View) -> Value {
+    let st = view.state(s);
     json!({
         "generation": st.generation,
         "tabs": st.queries.tabs.iter().map(|t| json!({"name": t.name, "text": t.text})).collect::<Vec<_>>(),
@@ -89,29 +146,44 @@ pub(crate) fn snapshot(s: &Session) -> Value {
     })
 }
 
-/// The queries have changes a save writes (`dirty.queries` of the snapshot).
-pub(crate) fn unsaved(s: &Session) -> bool {
-    s.dax_queries.dirty && saved_in(s) == "project"
+/// The DAX query tabs in the snapshot.
+pub(crate) fn snapshot(s: &Session) -> Value {
+    snapshot_of(s, View::Dax)
 }
 
-/// `dax.queries {}`.
-pub(crate) fn dax_queries(s: &Session, p: &Value) -> Result<Value, String> {
+/// The DAX queries or the TMDL scripts have changes a save writes (`dirty.queries` of the
+/// snapshot).
+pub(crate) fn unsaved(s: &Session) -> bool {
+    (s.dax_queries.dirty || s.tmdl_scripts.dirty) && saved_in(s) == "project"
+}
+
+fn listing(s: &Session, view: View, p: &Value) -> Result<Value, String> {
     allow(p, &[])?;
-    let mut out = snapshot(s);
+    let mut out = snapshot_of(s, view);
     if let Some(o) = out.as_object_mut() {
-        o.insert("dirty".into(), json!(s.dax_queries.dirty));
-        o.insert("error".into(), json!(s.dax_queries.error));
+        o.insert("dirty".into(), json!(view.state(s).dirty));
+        o.insert("error".into(), json!(view.state(s).error));
     }
     Ok(out)
 }
 
-/// The tabs of `dax.set_queries`, checked.
+/// `dax.queries {}`.
+pub(crate) fn dax_queries(s: &Session, p: &Value) -> Result<Value, String> {
+    listing(s, View::Dax, p)
+}
+
+/// `tmdl.scripts {}`.
+pub(crate) fn tmdl_scripts(s: &Session, p: &Value) -> Result<Value, String> {
+    listing(s, View::Tmdl, p)
+}
+
+/// The tabs of `dax.set_queries` and `tmdl.set_scripts`, checked.
 fn parse_tabs(p: &Value) -> Result<DaxQueries, String> {
     let Some(list) = p.get("tabs").and_then(Value::as_array) else {
         return Err("`tabs` is required: a list of {name, text}".into());
     };
     if list.len() > bicraft_pbip::MAX_QUERY_TABS {
-        return Err(format!("at most {} query tabs", bicraft_pbip::MAX_QUERY_TABS));
+        return Err(format!("at most {} tabs", bicraft_pbip::MAX_QUERY_TABS));
     }
     let mut tabs: Vec<DaxQuery> = Vec::with_capacity(list.len());
     let mut total = 0usize;
@@ -125,7 +197,7 @@ fn parse_tabs(p: &Value) -> Result<DaxQueries, String> {
         };
         bicraft_pbip::check_query_name(name).map_err(|why| format!("tab `{name}`: {why}"))?;
         if tabs.iter().any(|o| o.name.eq_ignore_ascii_case(name)) {
-            return Err(format!("two query tabs are named `{name}`"));
+            return Err(format!("two tabs are named `{name}`"));
         }
         total = total.saturating_add(text.len());
         if u64::try_from(text.len()).unwrap_or(u64::MAX) > bicraft_pbip::MAX_QUERY_BYTES {
@@ -135,7 +207,7 @@ fn parse_tabs(p: &Value) -> Result<DaxQueries, String> {
             ));
         }
         if total > 64 * 1024 * 1024 {
-            return Err("the query tabs hold more than 64 MiB of text".into());
+            return Err("the tabs hold more than 64 MiB of text".into());
         }
         tabs.push(DaxQuery {
             name: name.to_string(),
@@ -152,65 +224,82 @@ fn parse_tabs(p: &Value) -> Result<DaxQueries, String> {
     Ok(DaxQueries { tabs, default_tab })
 }
 
-/// `dax.set_queries {tabs: [{name, text}], default_tab?}`.
-pub(crate) fn dax_set_queries(s: &mut Session, p: &Value) -> Result<Value, String> {
+fn set_tabs(s: &mut Session, view: View, p: &Value) -> Result<Value, String> {
     allow(p, &["tabs", "default_tab"])?;
     let queries = parse_tabs(p)?;
-    let changed = queries != s.dax_queries.queries;
+    let st = view.state_mut(s);
+    let changed = queries != st.queries;
     if changed {
-        s.dax_queries.queries = queries;
-        s.dax_queries.dirty = true;
-        s.dax_queries.error = None;
+        st.queries = queries;
+        st.dirty = true;
+        st.error = None;
     }
+    let (tabs, dirty) = (st.queries.tabs.len(), st.dirty);
     Ok(json!({
-        "tabs": s.dax_queries.queries.tabs.len(),
+        "tabs": tabs,
         "changed": changed,
-        "dirty": s.dax_queries.dirty,
+        "dirty": dirty,
         "saved_in": saved_in(s),
     }))
 }
 
-/// `file.save` of a project: writes the queries when they changed. Returns a warning for a file
-/// that cannot hold them.
-pub(crate) fn save(s: &mut Session) -> Result<Option<String>, String> {
-    if !s.dax_queries.dirty {
-        return Ok(None);
-    }
-    match &s.source {
-        Some(Source::Project { project, .. }) => {
-            bicraft_pbip::write_dax_queries(project, &s.dax_queries.queries)
-                .map_err(|e| format!("the DAX queries could not be saved: {e}"))?;
-            s.dax_queries.dirty = false;
-            Ok(None)
-        }
-        _ if s.dax_queries.queries.tabs.is_empty() => Ok(None),
-        _ => Ok(Some(
-            "the DAX query tabs are kept for this session only: BIcraft saves them in a PBIP project's \
-             DAXQueries folder, not in this kind of file (save as .pbip to keep them)"
-                .to_string(),
-        )),
-    }
+/// `dax.set_queries {tabs: [{name, text}], default_tab?}`.
+pub(crate) fn dax_set_queries(s: &mut Session, p: &Value) -> Result<Value, String> {
+    set_tabs(s, View::Dax, p)
 }
 
-/// After `file.save_as` or `project.new` made a new project the open file: its queries are
-/// written into it. A failure is a warning (the project is saved).
-pub(crate) fn into_new_project(s: &mut Session) -> Option<String> {
-    let Some(Source::Project { project, .. }) = &s.source else {
-        return None;
-    };
-    if s.dax_queries.queries.tabs.is_empty() {
-        s.dax_queries.dirty = false;
-        return None;
-    }
-    match bicraft_pbip::write_dax_queries(project, &s.dax_queries.queries) {
-        Ok(()) => {
-            s.dax_queries.dirty = false;
-            None
+/// `tmdl.set_scripts {tabs: [{name, text}], default_tab?}`.
+pub(crate) fn tmdl_set_scripts(s: &mut Session, p: &Value) -> Result<Value, String> {
+    set_tabs(s, View::Tmdl, p)
+}
+
+/// `file.save` of a project: writes the DAX queries and TMDL scripts that changed. Returns a
+/// warning for a file that cannot hold them.
+pub(crate) fn save(s: &mut Session) -> Result<Vec<String>, String> {
+    let mut warnings = Vec::new();
+    for view in View::ALL {
+        if !view.state(s).dirty {
+            continue;
         }
-        Err(e) => Some(format!(
-            "the project was saved, but its DAX queries could not be: {e}"
-        )),
+        match &s.source {
+            Some(Source::Project { project, .. }) => {
+                view.write(project, &view.state(s).queries)
+                    .map_err(|e| format!("the {} could not be saved: {e}", view.what()))?;
+                view.state_mut(s).dirty = false;
+            }
+            _ if view.state(s).queries.tabs.is_empty() => {}
+            _ => warnings.push(format!(
+                "the {} tabs are kept for this session only: BIcraft saves them in a PBIP project's {} \
+                 folder, not in this kind of file (save as .pbip to keep them)",
+                view.what(),
+                view.folder()
+            )),
+        }
     }
+    Ok(warnings)
+}
+
+/// After `file.save_as` or `project.new` made a new project the open file: its DAX queries and
+/// TMDL scripts are written into it. A failure is a warning (the project is saved).
+pub(crate) fn into_new_project(s: &mut Session) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for view in View::ALL {
+        let Some(Source::Project { project, .. }) = &s.source else {
+            return warnings;
+        };
+        if view.state(s).queries.tabs.is_empty() {
+            view.state_mut(s).dirty = false;
+            continue;
+        }
+        match view.write(project, &view.state(s).queries) {
+            Ok(()) => view.state_mut(s).dirty = false,
+            Err(e) => warnings.push(format!(
+                "the project was saved, but its {} could not be: {e}",
+                view.what()
+            )),
+        }
+    }
+    warnings
 }
 
 /// `dax.format {query, max_width?, indent?}`.

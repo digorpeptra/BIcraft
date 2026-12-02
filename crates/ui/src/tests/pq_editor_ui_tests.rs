@@ -286,8 +286,23 @@ fn group_by_merge_and_append_use_their_forms() {
     assert_eq!(preview_columns(&mut h), ["Product", "Qty", "City", "Cities"]);
     header(&mut h, "Cities");
     click(&mut h, "Expand column");
-    type_into(&mut h, "Columns (comma-separated)", "Country");
+    // the nested columns read from the data, all ticked; City unticked
+    until(&mut h, "the nested columns", |a| {
+        matches!(
+            a.cmd.pq.as_ref().and_then(|e| e.form.as_ref()),
+            Some(crate::pq_editor::Form::Expand { names: Some(Ok(l)), .. }) if l.len() == 2
+        )
+    });
+    let p = last_sent(&h, "query.expand_columns").expect("Expand reads the nested columns");
+    assert_eq!(p["column"], "Cities");
+    assert!(h.query_by_label("(Select all columns)").is_some());
+    h.get_by(|n| n.role() == Role::CheckBox && n.label().as_deref() == Some("City"))
+        .click();
+    steps(&mut h, 3);
     click(&mut h, "OK");
+    let p = last_sent(&h, "query.apply_step").unwrap();
+    assert_eq!(p["step"]["columns"], json!(["Country"]));
+    assert_eq!(p["step"]["record"], false);
     assert_eq!(
         preview_columns(&mut h),
         ["Product", "Qty", "City", "Cities.Country"]
@@ -517,6 +532,7 @@ fn format_lays_out_the_advanced_editors_text_and_the_formula() {
     assert_eq!(e.advanced.as_deref(), Some("let a = in a"));
     assert!(e.problem.is_some());
     click(&mut h, "Cancel");
+    click(&mut h, "Discard");
     // the formula bar: the step's formula formatted, not applied
     type_into(
         &mut h,
@@ -596,6 +612,7 @@ fn the_m_editors_complete_sign_and_describe() {
         "the hover shows the signature"
     );
     click(&mut h, "Cancel");
+    click(&mut h, "Discard");
     // the formula bar: the steps before the one shown, the signature
     type_into(&mut h, "Formula of the step", "Table.SelectRows(Sou");
     let e = editor(&h);
@@ -1044,21 +1061,15 @@ fn the_ribbon_groups_icon_buttons_in_one_band() {
 }
 
 #[test]
-fn query_groups_and_enable_load_from_the_queries_list() {
+fn query_groups_and_enable_load_wait_for_close_and_apply() {
     let mut h = opened("en-US", "Transform data");
     preview_columns(&mut h);
-    // New group, from the list's buttons
+    let sent = h.state().sent.len();
+    // New group, from the list's buttons: in the window only
     click(&mut h, "New group");
     type_into(&mut h, "New group name", "Staging");
     click(&mut h, "OK");
-    let p = last_sent(&h, "query_group.add").expect("New group runs query_group.add");
-    assert_eq!(p["folder"], "Staging");
-    until(&mut h, "the group is listed", |a| {
-        a.cmd
-            .pq
-            .as_ref()
-            .is_some_and(|e| e.groups == ["Staging"] && !e.busy)
-    });
+    assert_eq!(editor(&h).groups, ["Staging"]);
     // Sales moved into it from its menu (the queries list's entry, drawn over the Data pane)
     h.get_all_by_label("Sales")
         .last()
@@ -1067,48 +1078,204 @@ fn query_groups_and_enable_load_from_the_queries_list() {
     steps(&mut h, 3);
     header(&mut h, "Move to group");
     header(&mut h, "Staging");
-    let p = last_sent(&h, "query.set_group").expect("Move to group runs query.set_group");
-    assert_eq!(p, json!({"name": "Sales", "group": "Staging"}));
-    until(&mut h, "Sales is in the group", |a| {
-        a.cmd
-            .pq
-            .as_ref()
-            .is_some_and(|e| e.queries[0].group.as_deref() == Some("Staging"))
-    });
+    steps(&mut h, 3);
+    assert_eq!(editor(&h).queries[0].group.as_deref(), Some("Staging"));
     assert!(
         h.query_by_label("Staging [1]").is_some(),
         "the group's row counts it"
     );
     assert!(h.query_by_label("Other queries [1]").is_some());
-    // Enable load of the shared query Cities: a table now
+    // Enable load of the shared query Cities
     h.get_by_label("Cities").click_secondary();
     steps(&mut h, 3);
     click(&mut h, "Enable load");
-    let p = last_sent(&h, "query.set_load").expect("Enable load runs query.set_load");
-    assert_eq!(p["name"], "Cities");
-    assert_eq!(p["load"], true);
-    until(&mut h, "Cities loads", |a| {
+    assert!(editor(&h).queries[1].load);
+    // nothing reached the model yet: the changes wait for Close & Apply
+    assert!(
+        h.state().sent[sent..]
+            .iter()
+            .all(|c| !c.id.starts_with("query_group.")
+                && c.id != "query.set_group"
+                && c.id != "query.set_load"),
+        "nothing is applied at once"
+    );
+    assert!(editor(&h).has_changes());
+    click(&mut h, "Close & Apply");
+    let p = last_sent(&h, "query.apply").expect("Close & Apply runs query.apply");
+    assert_eq!(p["groups"], json!([{"op": "add", "folder": "Staging"}]));
+    assert_eq!(p["moves"], json!([{"name": "Sales", "group": "Staging"}]));
+    assert_eq!(p["loads"], json!([{"name": "Cities", "load": true}]));
+    until(&mut h, "the editor closes", |a| a.cmd.pq.is_none());
+    assert_eq!(table_columns(&h, "Cities"), ["City", "Country"]);
+    // reopened: the model has them; deleting the group waits too, Sales leaves it
+    click(&mut h, "Transform data");
+    until(&mut h, "the groups", |a| {
         a.cmd
             .pq
             .as_ref()
-            .is_some_and(|e| e.queries[1].load && e.queries[1].source == "table")
+            .is_some_and(|e| e.groups == ["Staging"] && !e.busy)
     });
-    assert_eq!(table_columns(&h, "Cities"), ["City", "Country"]);
-    // the group's menu deletes it: Sales leaves it, nothing is deleted
     h.get_by_label("Staging [1]").click_secondary();
     steps(&mut h, 3);
     header(&mut h, "Delete group");
-    assert_eq!(
-        last_sent(&h, "query_group.remove").expect("Delete group runs query_group.remove"),
-        json!({"folder": "Staging"})
-    );
-    until(&mut h, "the group is gone", |a| {
+    assert!(editor(&h).groups.is_empty());
+    assert!(editor(&h).queries[0].group.is_none());
+    assert_eq!(query_names(&h), ["Sales", "Cities"]);
+    click(&mut h, "Close & Apply");
+    let p = last_sent(&h, "query.apply").expect("Close & Apply runs query.apply");
+    assert_eq!(p["groups"], json!([{"op": "remove", "folder": "Staging"}]));
+    until(&mut h, "the editor closes", |a| a.cmd.pq.is_none());
+}
+
+#[test]
+fn closing_without_applying_drops_the_group_and_load_changes() {
+    let mut h = opened("en-US", "Transform data");
+    preview_columns(&mut h);
+    click(&mut h, "New group");
+    type_into(&mut h, "New group name", "Staging");
+    click(&mut h, "OK");
+    h.get_by_label("Cities").click_secondary();
+    steps(&mut h, 3);
+    click(&mut h, "Enable load");
+    click(&mut h, "Discard changes");
+    click(&mut h, "Discard");
+    assert!(h.state().cmd.pq.is_none());
+    assert_eq!(count_sent(&h, "query.apply"), 0);
+    // reopened: the model's groups and load, unchanged
+    click(&mut h, "Transform data");
+    until(&mut h, "the queries", |a| {
+        a.cmd.pq.as_ref().is_some_and(|e| e.queries.len() == 2 && !e.busy)
+    });
+    assert!(editor(&h).groups.is_empty());
+    assert!(!editor(&h).queries[1].load);
+    assert!(!editor(&h).has_changes());
+}
+
+#[test]
+fn a_french_editor_writes_french_step_names() {
+    let mut h = opened("fr-FR", "Transformer les données");
+    preview_columns(&mut h);
+    click(&mut h, "City");
+    click(&mut h, "Supprimer les colonnes");
+    let p = last_sent(&h, "query.apply_step").expect("Remove columns runs query.apply_step");
+    assert_eq!(p["ui_language"], "fr");
+    until(&mut h, "the new step", |a| {
         a.cmd
             .pq
             .as_ref()
-            .is_some_and(|e| e.groups.is_empty() && e.queries[0].group.is_none())
+            .is_some_and(|e| e.step.as_deref() == Some("Colonnes supprimées"))
     });
-    assert_eq!(query_names(&h), ["Sales", "Cities"]);
-    // nothing waits for Close & Apply
-    assert!(!editor(&h).has_changes());
+}
+
+/// A press at `from`, a move in steps and a release at `to` (a drag and drop).
+fn drag(h: &mut Harness<'_, App>, from: egui::Pos2, to: egui::Pos2) {
+    h.hover_at(from);
+    h.step();
+    h.event(egui::Event::PointerButton {
+        pos: from,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    });
+    h.step();
+    for k in 1..=10 {
+        h.event(egui::Event::PointerMoved(from + (to - from) * (k as f32 / 10.0)));
+        h.step();
+    }
+    h.event(egui::Event::PointerButton {
+        pos: to,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    });
+    steps(h, 4);
+}
+
+fn center(h: &Harness<'_, App>, label: &str) -> egui::Pos2 {
+    h.get_all_by_label(label)
+        .last()
+        .unwrap_or_else(|| panic!("{label}"))
+        .rect()
+        .center()
+}
+
+/// A query dragged onto a group's row joins it, onto Other queries leaves it; a group dragged
+/// onto a sibling takes its place, Alt+Shift+arrows and the menu's Move up / Move down do the
+/// same by keyboard; Close & Apply writes the order.
+#[test]
+fn queries_drag_into_groups_and_groups_take_their_order() {
+    let mut h = opened("en-US", "Transform data");
+    preview_columns(&mut h);
+    for g in ["Facts", "Lookups"] {
+        click(&mut h, "New group");
+        type_into(&mut h, "New group name", g);
+        click(&mut h, "OK");
+    }
+    assert_eq!(editor(&h).groups, ["Facts", "Lookups"]);
+    let (from, to) = (center(&h, "Sales"), center(&h, "Lookups [0]"));
+    drag(&mut h, from, to);
+    assert_eq!(editor(&h).queries[0].group.as_deref(), Some("Lookups"));
+    let (from, to) = (center(&h, "Lookups [1]"), center(&h, "Facts [0]"));
+    drag(&mut h, from, to);
+    assert_eq!(editor(&h).groups, ["Lookups", "Facts"]);
+    // by keyboard: the focused group's row, Alt+Shift+↓
+    h.get_by_label("Lookups [1]").focus();
+    h.step();
+    h.key_press_modifiers(Modifiers::ALT | Modifiers::SHIFT, Key::ArrowDown);
+    steps(&mut h, 3);
+    assert_eq!(editor(&h).groups, ["Facts", "Lookups"]);
+    // its menu's Move up
+    h.get_by_label("Lookups [1]").click_secondary();
+    steps(&mut h, 3);
+    click(&mut h, "Move up");
+    assert_eq!(editor(&h).groups, ["Lookups", "Facts"]);
+    // dropped on Other queries, Sales leaves its group
+    let (from, to) = (center(&h, "Sales *"), center(&h, "Other queries [1]"));
+    drag(&mut h, from, to);
+    assert_eq!(editor(&h).queries[0].group, None);
+    assert_eq!(
+        count_sent(&h, "query_group.order"),
+        0,
+        "nothing is applied at once"
+    );
+    click(&mut h, "Close & Apply");
+    let p = last_sent(&h, "query.apply").expect("Close & Apply runs query.apply");
+    let ops = p["groups"].as_array().unwrap();
+    assert_eq!(
+        ops.last(),
+        Some(&json!({"op": "order", "folder": "Lookups", "position": 0}))
+    );
+    until(&mut h, "the editor closes", |a| a.cmd.pq.is_none());
+    click(&mut h, "Transform data");
+    until(&mut h, "the groups", |a| {
+        a.cmd.pq.as_ref().is_some_and(|e| e.groups.len() == 2 && !e.busy)
+    });
+    assert_eq!(editor(&h).groups, ["Lookups", "Facts"]);
+}
+
+/// Cancel in the Advanced editor closes it at once when nothing changed, else asks first.
+#[test]
+fn cancel_in_the_advanced_editor_asks_before_dropping_its_changes() {
+    let mut h = opened("en-US", "Transform data");
+    preview_columns(&mut h);
+    click(&mut h, "Advanced editor");
+    click(&mut h, "Cancel");
+    assert!(editor(&h).advanced.is_none(), "nothing changed: closed");
+    click(&mut h, "Advanced editor");
+    type_into(&mut h, "Query M", "let Source = 1 in Source");
+    click(&mut h, "Cancel");
+    assert!(editor(&h).advanced.is_some(), "asked first");
+    assert!(
+        h.query_by_label_contains("Discard these changes?").is_some(),
+        "the question is in the tree"
+    );
+    click(&mut h, "Keep editing");
+    let e = editor(&h);
+    assert_eq!(e.advanced.as_deref(), Some("let Source = 1 in Source"));
+    assert!(e.confirm.is_none());
+    click(&mut h, "Cancel");
+    click(&mut h, "Discard");
+    let e = editor(&h);
+    assert!(e.advanced.is_none());
+    assert!(!e.has_changes(), "the query is as it was");
 }

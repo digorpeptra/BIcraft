@@ -402,9 +402,9 @@ fn light_by_default_and_the_dark_toggle_is_kept() {
     assert_eq!(h.state().prefs.theme, Brightness::Dark);
     assert!(h.ctx.global_style().visuals.dark_mode);
     assert_eq!(h.ctx.global_style().visuals.panel_fill, Tokens::dark().chrome);
-    h.get_by_label("Model").click();
+    h.get_by_label("Model view").click();
     h.step();
-    h.get_by_label("Model").click(); // the active tab collapses the ribbon
+    h.get_by_label("Modeling").click(); // the active tab collapses the ribbon
     h.step();
     h.step();
     assert!(h.state().prefs.ribbon_collapsed);
@@ -456,7 +456,7 @@ fn the_chrome_shows_the_file_and_its_state() {
     h.get_by_label("model");
     h.get_by_label("✕ measure.add");
     h.get_by_label("live");
-    for tab in ["Home", "Report", "Model", "Data", "Analyze", "View"] {
+    for tab in ["Home", "Report", "Modeling", "Design", "Analyze", "View"] {
         h.get_by_label(tab);
     }
 }
@@ -762,4 +762,5 @@ mod table_labels_ui_tests;
 mod themes_ui_tests;
 mod tmdl_view_ui_tests;
 mod view_as_ui_tests;
+mod view_rail_ui_tests;
 mod viscalc_ui_tests;

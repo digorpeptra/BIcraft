@@ -30,9 +30,11 @@ pub const PRESETS: &str = "report.query_reduction";
 pub const REFRESH_ONE: &str = "visual.refresh";
 /// The Performance analyzer (the Optimize tab's button opens its pane).
 pub const PERF: &str = "perf.results";
+/// Apply all slicers: an Apply all slicers button on the page shown.
+pub const APPLY_SLICERS: &str = "report.add_apply_all_slicers";
 
 /// Every command the Optimize tab, the banners and the Query reduction section run.
-pub const IDS: &[&str] = &[PAUSE, REFRESH, PRESETS, REFRESH_ONE, PERF];
+pub const IDS: &[&str] = &[PAUSE, REFRESH, PRESETS, REFRESH_ONE, PERF, APPLY_SLICERS];
 
 fn snap_settings(app: &App) -> Value {
     app.loaded
@@ -123,6 +125,20 @@ pub fn button(app: &mut App, ui: &mut Ui, c: &'static Cmd, big: bool) -> bool {
                     }
                     None => {}
                 }
+            }
+            true
+        }
+        APPLY_SLICERS => {
+            let r = if big {
+                widgets::big_button(ui, c.icon(), label, st.is_ok())
+            } else {
+                widgets::small_button(ui, c.icon(), label, st.is_ok(), false)
+            };
+            let tipped = crate::key_tips::button(app, ui, c.id, &r) && st.is_ok();
+            if (r.on_hover_text(tip).clicked() || tipped)
+                && let Some(page) = app.page_names().get(app.active_page()).map(|p| p.0.clone())
+            {
+                app.run(call(APPLY_SLICERS, json!({"page": page})), Then::Nothing);
             }
             true
         }

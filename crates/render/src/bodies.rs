@@ -300,11 +300,35 @@ pub fn card_new_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
         let x1 = cw + 1.0;
         let gap = 9.4;
         let tw = ((b.w - x1) - gap * (vi.len() - 1) as f32) / vi.len() as f32;
+        let ix = !ds.fake && ctx.ix.on();
         for (k, (r, name)) in rows.iter().zip(&names).enumerate() {
             let y = top + k as f32 * rh;
+            // the category's row is a data point; its value tiles name their measure
+            let pt: crate::hits::Point = vec![(ci, r.get(ci).cloned().unwrap_or(Value::Null))];
+            let tip = |i: usize| -> Vec<(String, String)> {
+                [ci, i]
+                    .iter()
+                    .filter_map(|j| {
+                        let c = cols.get(*j)?;
+                        Some((
+                            c.name.clone(),
+                            crate::hits::cell(r.get(*j).unwrap_or(&Value::Null), c, ctx),
+                        ))
+                    })
+                    .collect()
+            };
             cv.round_rect(1.5, y + 0.5, cw, rh, 0.0, None, Some((grid, 1.0, None)));
             let t = ctx.fonts.fit(&cf, name, cw - 12.0);
             line_text(cv, ctx, &t, cf.clone(), ctx.fg, 9.7, y + rh / 2.0, Anchor::Start);
+            if ix {
+                let shape = crate::hits::HitShape::Rect {
+                    x: 0.0,
+                    y,
+                    w: x1,
+                    h: rh,
+                };
+                cv.hit(ctx.ix.hit(shape, ctx.ix.select(&pt), tip(ci)));
+            }
             for (j, i) in vi.iter().enumerate() {
                 let Some(c) = cols.get(*i) else { continue };
                 let x = x1 + j as f32 * (tw + gap);
@@ -323,6 +347,14 @@ pub fn card_new_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
                     );
                     cv.draw(&sub, x, y, 1.0);
                 }
+                if ix {
+                    let shape = crate::hits::HitShape::Rect { x, y, w: tw, h: rh };
+                    cv.hit(ctx.ix.hit(shape, ctx.ix.select_value(&pt, Some(*i)), tip(*i)));
+                }
+            }
+            // a row the selection leaves out fades under the white veil
+            if ix && ctx.ix.selected(&pt) == Some(false) {
+                cv.rect(0.0, y, b.w, rh, Rgb::WHITE, 1.0 - crate::hits::DIM);
             }
         }
         if n > shown {
@@ -464,6 +496,36 @@ pub fn multi_row_body(cv: &mut Canvas, ds: &Dataset, b: Bx, ctx: &Ctx<'_>) {
         }
         let top = if ti.is_some() { c0 - 11.6 } else { c0 - 9.3 };
         cv.rect(1.0, top, 2.0, (last + 7.0 - top).max(1.0), bar_c, 1.0);
+        // a card is a data point: its grouping columns (the selection fades the others)
+        if !ds.fake && ctx.ix.on() {
+            let pt: crate::hits::Point = cols
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.kind == "column")
+                .map(|(i, _)| (i, r.get(i).cloned().unwrap_or(Value::Null)))
+                .collect();
+            let h = (last + 7.0 - top).max(1.0);
+            if ctx.ix.selected(&pt) == Some(false) {
+                cv.rect(0.0, top, w_text, h, Rgb::WHITE, 1.0 - crate::hits::DIM);
+            }
+            let tip = cols
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    (
+                        c.name.clone(),
+                        crate::hits::cell(r.get(i).unwrap_or(&Value::Null), c, ctx),
+                    )
+                })
+                .collect();
+            let shape = crate::hits::HitShape::Rect {
+                x: 0.0,
+                y: top,
+                w: w_text,
+                h,
+            };
+            cv.hit(ctx.ix.hit(shape, ctx.ix.select(&pt), tip));
+        }
     }
     if overflow && total > 0.0 {
         let h = (b.h / total * b.h).clamp(20.0, b.h);

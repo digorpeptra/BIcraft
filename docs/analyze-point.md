@@ -106,7 +106,7 @@ change asked on a categorical axis, the first point, and no other point to compa
 `visual.add_analysis {page, visual, point, kind?, fields?, measure?, pairs?, bins?, rank?, x?, y?,
 width?, height?}` runs the same analysis and adds one explanation to the analyzed visual's page as
 a new visual, in one edit (one `edit.undo` step). `rank` picks the explanation (1 is the best);
-without it, the best one a visual can show. The chart is BIcraft's own choice, not Desktop's:
+without it, the best one. The chart is BIcraft's own choice, not Desktop's:
 
 - **a change**: a clustered column chart of the field (category) by the axis (legend), filtered
   to the previous point and the point, so each value's two columns show its change;
@@ -119,9 +119,17 @@ without it, the best one a visual can show. The chart is BIcraft's own choice, n
 The point's other columns (a legend value) filter the new visual to their values. Its title is
 `measure · field · previous → point` for a change and `measure · field · axis` for a distribution.
 It goes to the first free spot of the page unless `x` and `y` are given, at 480 × 300 unless
-`width` and `height` are. A field grouped into bins has no field of the model that shows its
-ranges, so a rank naming one is refused and nothing is added. The command changes the report:
-refused to readers, allowed in server mode.
+`width` and `height` are. The command changes the report: refused to readers, allowed in server
+mode.
+
+**A field grouped into bins** is shown through a bin group column, as Desktop's New group ›
+Bin makes one (`column.group {kind: "bin", bin_count}`): a calculated column named
+`<column> (<n> bins)` of as many equal ranges, added in the same edit (one `edit.undo` removes
+the column and the visual), or reused when the table already has a column of that name. Its
+ranges run between the column's own minimum and maximum, where the analysis took them under the
+analyzed visual's filters: when those filters narrow the column, the ranges differ, and the
+answer's `bin_column` says so (`{column, grouped_column, bins, added, note}`). A bin or group
+column (one with `GroupingMetadata`) is never cut into bins again when it is itself a candidate.
 
 ## Explain an anomaly
 
@@ -165,7 +173,8 @@ estimate}`. `anomalies` lists the axis values the detection flags, at most 100.
   Desktop adds, whether it bins numbers or pairs fields the same way). An anomaly's
   explanations are not kept in the report (Desktop's Explain by fields are not modelled), and a
   left click on its marker selects the point as on any line.
-- A field grouped into bins cannot be added as a visual (no model field shows its ranges);
-  `visual.explain_anomaly` takes columns only, without bins, pairs or measures.
+- A binned explanation's visual takes the bin column's ranges over the whole column, not the
+  analysis's ranges under the visual's filters; `visual.explain_anomaly` takes columns only,
+  without bins, pairs or measures.
 - A date axis's values are passed to the added visual's filter as the analysis gives them; only
   number and text axes are covered by tests.

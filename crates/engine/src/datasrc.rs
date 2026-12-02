@@ -167,6 +167,7 @@ pub(crate) fn shared_with_drafts(
 /// `SourceOptions` for the M partition `expr` of table `table`.
 pub(crate) fn source_options(
     model: Option<&SemanticModel>,
+    privacy: &crate::source_settings::UserPrivacy,
     table: &str,
     expr: &str,
     root: Option<&Path>,
@@ -187,10 +188,9 @@ pub(crate) fn source_options(
         clock_utc_ms: Some(now),
         clock_local_offset_minutes: Some(crate::clock::offset_at_serial_ms(now)),
         stored_text: false,
-        // the privacy firewall, with the levels and the per-file option saved with the model
-        privacy: model
-            .map(|m| crate::source_settings::privacy_of(m, table))
-            .unwrap_or_default(),
+        // the privacy firewall, with the user's levels; the file's option to ignore them only
+        // once the user confirmed it
+        privacy: crate::source_settings::privacy_of(model, privacy, table),
     }
 }
 
@@ -279,7 +279,14 @@ mod tests {
         assert_eq!(names(shared_for(&m, "T", "Other")), ["Rate", "Base", "Other"]);
         assert_eq!(names(shared_for(&m, "Other", "Base")), ["Rate", "Base"]);
         assert!(shared_for(&m, "T", "#table({}, {})").is_empty());
-        let o = source_options(Some(&m), "T", "Rate", None, Limits::default());
+        let o = source_options(
+            Some(&m),
+            &Default::default(),
+            "T",
+            "Rate",
+            None,
+            Limits::default(),
+        );
         assert_eq!(o.culture.as_deref(), Some("fr-FR"));
         assert!(o.file_roots.is_empty());
         assert_eq!(names(o.shared), ["Rate"]);

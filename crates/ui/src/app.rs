@@ -584,6 +584,22 @@ impl App {
         self.shell.now.as_ref().map_or(0, |f| f())
     }
 
+    /// The reader's today, as a serial day in the local time zone (a Gantt's today line); `None`
+    /// without a clock.
+    pub fn today_serial(&self) -> Option<i64> {
+        let secs = i64::try_from(self.now()).ok().filter(|s| *s > 0)?;
+        let offset = self
+            .shell
+            .local_offset
+            .as_ref()
+            .and_then(|f| f(secs.saturating_mul(1000)))
+            .unwrap_or(0);
+        let local = secs.checked_add(i64::from(offset).checked_mul(60)?)?;
+        local
+            .div_euclid(86_400)
+            .checked_sub(bicraft_locale::calendar::SERIAL_EPOCH)
+    }
+
     // --- documents ------------------------------------------------------------------------
 
     /// Opens `o` in a new document tab (the worker starts on the next frame): its tab if it is
@@ -783,9 +799,10 @@ impl App {
             );
             return false;
         }
-        // the DAX query tabs go to the session first, so the save writes them
+        // the DAX query and TMDL script tabs go to the session first, so the save writes them
         if matches!(c.id, "file.save" | "file.save_as" | "project.new") {
             crate::dax_query::flush(self);
+            crate::tmdl_view::flush(self);
         }
         let Some(w) = &self.worker else {
             return false;
@@ -992,6 +1009,14 @@ impl App {
                 };
                 let (_, id, then) = self.calls.remove(pos);
                 self.answers = self.answers.saturating_add(1);
+                // a privacy level the user set in a local session is kept in the settings
+                if id == crate::source_settings::PRIVACY
+                    && self.local_session()
+                    && let Ok(v) = &result
+                    && self.prefs.set_privacy(v)
+                {
+                    self.save_prefs();
+                }
                 if self.control.attached() {
                     if self.answered.len() >= 8 {
                         drop(self.answered.remove(0));
@@ -1113,6 +1138,15 @@ impl App {
         }
     }
 
+    /// Whether the active document's session runs in this process (a file, a new project, a
+    /// recovered model), not on a server.
+    fn local_session(&self) -> bool {
+        matches!(
+            self.origin,
+            Some(Origin::Local { .. } | Origin::New { .. } | Origin::Recovered { .. })
+        )
+    }
+
     /// What the shell can do.
     pub fn caps(&self) -> Caps {
         self.shell.caps
@@ -1137,6 +1171,18 @@ impl App {
             let notify: Notify = Arc::new(move || c.request_repaint());
             self.worker = Some(Worker::start(o.clone(), notify, &self.shell.start_source));
             self.origin = Some(o);
+            // the user's privacy levels, kept in the settings, apply in every local session
+            if self.local_session() {
+                for l in self.prefs.privacy.clone() {
+                    self.run(
+                        crate::actions::Call {
+                            id: crate::source_settings::PRIVACY,
+                            params: l.params(),
+                        },
+                        Then::Nothing,
+                    );
+                }
+            }
             self.loaded = None;
             self.shown = None;
             self.texture = None;
@@ -1387,11 +1433,13 @@ impl App {
         self.ribbon(ui);
         crate::view_as::banner(self, ui);
         crate::optimize_ui::banner(self, ui);
+        // the status bar spans the window; the view rail stands above it, left of the rest
+        self.status_bar(ui);
+        crate::view_rail::show(self, ui);
         // the DAX query and TMDL views have their own editor: no formula bar there
         if !matches!(self.tab, Tab::Query | Tab::Tmdl) {
             crate::formula::show(self, ui);
         }
-        self.status_bar(ui);
         let report_shown = self.tab == Tab::Report
             && self
                 .loaded
@@ -1883,8 +1931,10 @@ impl App {
         }
     }
 
-    /// A click on ribbon tab `rt` of the tab row: File opens the File view; Report, Model and
-    /// their contextual tabs show their view (the control channel's `ui.set` too).
+    /// A click on ribbon tab `rt` of the tab row: File opens the File view; Insert, Report, Data
+    /// and the contextual Visual and Measure tabs show their view; the others, Modeling among
+    /// them, keep the view shown (the view rail switches views). The control channel's `ui.set`
+    /// too.
     pub fn select_ribbon_tab(&mut self, rt: RibbonTab) {
         if rt == RibbonTab::File {
             self.backstage = Some(Backstage::new(backstage::Page::Home));
@@ -1913,7 +1963,7 @@ impl App {
 
     /// The tab row and the ribbon card.
     fn ribbon(&mut self, ui: &mut egui::Ui) {
-        // the view may change elsewhere (the status bar, the shell): the ribbon follows it
+        // the view may change elsewhere (the view rail, the shell): the ribbon follows it
         // and a contextual tab goes with its selection
         let tabs = crate::ribbon::tabs(self);
         if crate::ribbon::view_of(self.ribbon_tab).is_some_and(|v| v != self.tab)
@@ -2400,27 +2450,6 @@ impl App {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        for (tab, icon, tip) in [
-                            (
-                                Tab::Validation,
-                                Icon::Validate,
-                                l.t("Validation view", "Vue validation"),
-                            ),
-                            (Tab::Tmdl, Icon::File, l.t("TMDL view", "Vue TMDL")),
-                            (
-                                Tab::Query,
-                                Icon::Measure,
-                                l.t("DAX query view", "Vue de requête DAX"),
-                            ),
-                            (Tab::Model, Icon::Model, l.t("Model view", "Vue modèle")),
-                            (Tab::Data, Icon::Table, l.t("Data view", "Vue données")),
-                            (Tab::Report, Icon::Page, l.t("Report view", "Vue rapport")),
-                        ] {
-                            if widgets::status_icon(ui, icon, tip, self.tab == tab).clicked() {
-                                self.show_tab(tab);
-                            }
-                        }
-                        ui.add_space(8.0);
                         if self.tab == Tab::Report && self.placed.is_some() {
                             self.zoom_controls(ui);
                             ui.add_space(8.0);
@@ -3017,6 +3046,7 @@ impl App {
             .with_contrast(self.prefs.report_contrast)
             .with_pointer(pointer.as_ref())
             .with_gantt(&self.gantt)
+            .with_today(self.today_serial())
             .with_grid(crate::canvas::grid_under(
                 self,
                 scale / ui.ctx().pixels_per_point(),
@@ -3127,6 +3157,14 @@ impl App {
             HitAction::Popup(spec) => {
                 self.popup = Some(Popup::new(spec.clone(), screen));
                 None
+            }
+            // a matrix row header: a click selects its member (the right click opens its menu)
+            HitAction::Menu(m) if m.get("select").is_some_and(Value::is_object) => {
+                self.popup = None;
+                let mut a = m.get("select").cloned()?;
+                a["ctrl"] = Value::Bool(ctrl);
+                self.interact(a.clone());
+                Some(a)
             }
             HitAction::None | HitAction::Menu(_) => {
                 self.popup = None;

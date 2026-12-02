@@ -83,6 +83,8 @@ pub(super) struct Views {
     pub(super) viewers: Mutex<HashMap<String, super::viewer::Viewer>>,
     /// The assets (report images) of the sessions viewers read, by source.
     pub(super) assets: Mutex<HashMap<String, super::viewer::AssetMap>>,
+    /// The files viewers' exports made, offered to the view that asked ([`super::viewer`]).
+    pub(super) downloads: Mutex<Vec<super::viewer::Offered>>,
     /// The revision of each workspace file, by workspace-relative path: bumped by every save
     /// through a session of this server, so a session that read an older revision cannot save
     /// over it (`file_conflict`, docs/mcp.md, "Document views").
@@ -103,6 +105,7 @@ impl Views {
             readers: Mutex::new(HashMap::new()),
             viewers: Mutex::new(HashMap::new()),
             assets: Mutex::new(HashMap::new()),
+            downloads: Mutex::new(Vec::new()),
             files: Mutex::new(HashMap::new()),
         }
     }

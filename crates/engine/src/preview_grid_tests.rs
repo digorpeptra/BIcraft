@@ -513,3 +513,33 @@ fn the_row_by_row_fallback_caps_its_groups() {
     assert!(reason.contains("combinations"), "{reason}");
     assert!(reason.contains("groups (preview limit)"), "{reason}");
 }
+
+/// Under a memory limit the fallback's groups are counted against it instead of capped: a
+/// visual over the cap draws when the limit admits its groups, and names the limit when not.
+#[test]
+fn under_a_memory_limit_the_fallback_makes_the_groups_it_admits() {
+    let roomy: &'static bicraft_mem::Pool = Box::leak(Box::new(bicraft_mem::Pool::new()));
+    roomy.set_limit(Some(4 << 30));
+    let (s, v) = ids_of(60_000);
+    s.preview.set_memory_pool(roomy);
+    let d = find(&settled(&s, &crate::SnapshotLimits::default()), &v);
+    assert_eq!(d["status"], "ok", "{d}");
+    assert_eq!(d["total_rows"], 60_000, "{}", d["total_rows"]);
+    assert_eq!(
+        roomy.stats().class(bicraft_mem::Class::Query),
+        0,
+        "the groups' reservation is given back"
+    );
+
+    let tight: &'static bicraft_mem::Pool = Box::leak(Box::new(bicraft_mem::Pool::new()));
+    tight.set_limit(Some(64 << 20));
+    let (s, v) = ids_of(200_000);
+    s.preview.set_memory_pool(tight);
+    let d = find(&settled(&s, &crate::SnapshotLimits::default()), &v);
+    assert_ne!(d["status"], "ok", "{d}");
+    let reason = d["reason"].as_str().unwrap_or_default();
+    assert!(
+        reason.contains("needs more memory than the limit admits"),
+        "{reason}"
+    );
+}

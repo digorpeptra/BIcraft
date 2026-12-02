@@ -93,30 +93,102 @@ enum Format {
     Xlsx,
 }
 
-/// `visual.export_data {visual, page?, format?, kind?, out}`.
+/// Most bytes an export returns instead of writing them (no `out`, or a viewer's export).
+pub const MAX_EXPORT_RETURN_BYTES: usize = 64 << 20;
+
+/// A file an export made, returned instead of written: the command's answer (without `path`),
+/// the name a browser saves it under, and its bytes ([`Session::export_view`]).
+#[derive(Debug, Clone)]
+pub struct ViewExport {
+    pub result: Value,
+    pub name: String,
+    pub bytes: Vec<u8>,
+}
+
+/// The export's `out`: `None` when not given (the file comes back in the answer); an empty
+/// value is an error, never a silent write in the working directory.
+pub(crate) fn out_param(p: &Value, what: &str) -> Result<Option<PathBuf>, String> {
+    match opt_str(p, "out")? {
+        None => Ok(None),
+        Some(o) if o.trim().is_empty() => Err(format!(
+            "`out` is empty: give the {what} to write, or leave it out"
+        )),
+        Some(o) => Ok(Some(PathBuf::from(o))),
+    }
+}
+
+/// Writes an export to `out` (the answer gets its `path`), or returns its bytes in the answer
+/// (`name`, `media_type`, `data` in base64) when no `out` is given: nothing is written then, so
+/// a read-only caller may run it (`docs/auth.md`, "Roles").
+pub(crate) fn deliver(e: ViewExport, out: Option<&Path>) -> Result<Value, String> {
+    let ViewExport {
+        mut result,
+        name,
+        bytes,
+    } = e;
+    match out {
+        Some(out) => {
+            write_file(out, &bytes)?;
+            result["path"] = json!(out.display().to_string());
+        }
+        None => {
+            if bytes.len() > MAX_EXPORT_RETURN_BYTES {
+                return Err(format!(
+                    "the file is {} bytes, more than an answer carries ({MAX_EXPORT_RETURN_BYTES}): give `out` to write it",
+                    bytes.len()
+                ));
+            }
+            let ext = name.rsplit('.').next().unwrap_or_default();
+            result["name"] = json!(name);
+            result["media_type"] = json!(media_type(ext));
+            result["data"] = json!(crate::render::base64(&bytes));
+        }
+    }
+    Ok(result)
+}
+
+/// The media type of an exported file, by its extension.
+fn media_type(ext: &str) -> &'static str {
+    match ext {
+        "csv" => "text/csv",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "pdf" => "application/pdf",
+        _ => "application/octet-stream",
+    }
+}
+
+/// `visual.export_data {visual, page?, format?, kind?, out?}`.
 pub(crate) fn visual_export_data(s: &Session, p: &Value) -> Result<Value, String> {
+    let out = out_param(p, ".csv or .xlsx file")?;
+    let e = export_data_on(s, &s.interactions, p, out.as_deref())?;
+    deliver(e, out.as_deref())
+}
+
+/// `visual.export_data` under view state `view` (the session's, or a viewer's own): the file's
+/// bytes and the answer, nothing written. `out` only decides the format by its extension.
+pub(crate) fn export_data_on(
+    s: &Session,
+    view: &crate::Interactions,
+    p: &Value,
+    out: Option<&Path>,
+) -> Result<ViewExport, String> {
     allow(p, &["page", "visual", "format", "kind", "out"])?;
     let visual = str_param(p, "visual")?;
-    let out = match opt_str(p, "out")? {
-        None => return Err("missing parameter `out` (the .csv or .xlsx file to write)".into()),
-        Some(o) if o.trim().is_empty() => {
-            return Err("`out` is empty: give the .csv or .xlsx file to write".into());
-        }
-        Some(o) => PathBuf::from(o),
-    };
+    // this view's View as (a viewer's own on a server), for every evaluation below
+    let _view_as = crate::call_scope::view_as(view.view_as().cloned());
     let ext = out
-        .extension()
+        .and_then(Path::extension)
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase);
-    let format = match (opt_str(p, "format")?, ext.as_deref()) {
-        (Some("csv"), _) | (None, Some("csv")) => Format::Csv,
-        (Some("xlsx"), _) | (None, Some("xlsx")) => Format::Xlsx,
-        (None, _) => {
+    let format = match (opt_str(p, "format")?, ext.as_deref(), out) {
+        (Some("csv"), _, _) | (None, Some("csv"), _) | (None, _, None) => Format::Csv,
+        (Some("xlsx"), _, _) | (None, Some("xlsx"), _) => Format::Xlsx,
+        (None, _, Some(_)) => {
             return Err(
                 "`format` is required when `out` is not a .csv or .xlsx file (\"csv\" or \"xlsx\")".into(),
             );
         }
-        (Some(f), _) => {
+        (Some(f), _, _) => {
             return Err(format!(
                 "unknown `format` `{}` (\"csv\" or \"xlsx\")",
                 f.chars().take(40).collect::<String>()
@@ -136,7 +208,7 @@ pub(crate) fn visual_export_data(s: &Session, p: &Value) -> Result<Value, String
     };
     if layout && format == Format::Csv {
         return Err(
-            "the current layout is exported to XLSX only (a CSV file has no layout): give a .xlsx `out` or `format: \"xlsx\"`"
+            "the current layout is exported to XLSX only (a CSV file has no layout): give `format: \"xlsx\"` or a .xlsx `out`"
                 .into(),
         );
     }
@@ -193,7 +265,7 @@ pub(crate) fn visual_export_data(s: &Session, p: &Value) -> Result<Value, String
         return Err(format!("visual `{visual}` has no fields: nothing to export"));
     }
     // the reader's state (slicer selections, cross-filters), as the visual shows it
-    let effective = s.interactions.effective(base);
+    let effective = view.effective(base);
     let data_report = effective.as_ref().map_or(base, |e| &e.data);
     let (page, v) = data_report
         .page(&page.name)
@@ -248,9 +320,7 @@ pub(crate) fn visual_export_data(s: &Session, p: &Value) -> Result<Value, String
             xlsx(note, &head, &cols, rows, &[], truncated)?
         }
     };
-    write_file(&out, &bytes)?;
     let mut r = json!({
-        "path": out.display().to_string(),
         "bytes": bytes.len(),
         "format": match format { Format::Csv => "csv", Format::Xlsx => "xlsx" },
         "kind": if underlying { "underlying" } else if layout { "current_layout" } else { "summarized" },
@@ -285,7 +355,16 @@ pub(crate) fn visual_export_data(s: &Session, p: &Value) -> Result<Value, String
             a.push(json!(format!("some filters were not applied: {why}")));
         }
     }
-    Ok(r)
+    // Desktop's own default name for a visual's data
+    let name = match format {
+        Format::Csv => "data.csv",
+        Format::Xlsx => "data.xlsx",
+    };
+    Ok(ViewExport {
+        result: r,
+        name: name.into(),
+        bytes,
+    })
 }
 
 /// Most data intersections (cells of values) a current-layout export writes (Microsoft Learn).
@@ -680,6 +759,93 @@ fn xlsx(
     pkg.put("xl/worksheets/sheet1.xml", sheet.into_bytes(), false);
     pkg.to_bytes()
         .map_err(|e| format!("cannot write the workbook: {e}"))
+}
+
+/// The commands a viewer's export runs ([`Session::export_view`]).
+pub const VIEW_EXPORTS: [&str; 2] = ["visual.export_data", "report.export_pdf"];
+
+/// Whether a viewer page's action is an export (`{action: "export_data" | "export_pdf", …}`,
+/// [`view_export_request`]) rather than a `view.interact` action.
+pub fn is_view_export(action: &Value) -> bool {
+    matches!(
+        action.get("action").and_then(Value::as_str),
+        Some("export_data" | "export_pdf")
+    )
+}
+
+/// The command and parameters of a viewer page's export (docs/view-snapshot.md, "Exports"):
+/// `{action: "export_data", page?, visual, kind?, format?: "csv"|"xlsx"}` is
+/// `visual.export_data`, `{action: "export_pdf", page?, pages?: "current"|"all"}` is
+/// `report.export_pdf` of the page given (or the active one) or of every page that is not
+/// hidden. Run it with [`Session::export_view`].
+pub fn view_export_request(a: &Value) -> Result<(&'static str, Value), String> {
+    let text = |k: &str| -> Result<Option<&str>, String> {
+        match a.get(k) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(t)) => Ok(Some(t.as_str())),
+            Some(_) => Err(format!("`{k}` must be a string")),
+        }
+    };
+    match text("action")? {
+        Some("export_data") => {
+            let visual = text("visual")?.ok_or("`visual` is required")?;
+            let format = match text("format")? {
+                None | Some("csv") => "csv",
+                Some("xlsx") => "xlsx",
+                Some(_) => return Err("`format` must be \"csv\" or \"xlsx\"".into()),
+            };
+            let mut p = json!({"visual": visual, "format": format});
+            if let Some(page) = text("page")? {
+                p["page"] = json!(page);
+            }
+            if let Some(kind) = text("kind")? {
+                p["kind"] = json!(kind);
+            }
+            Ok(("visual.export_data", p))
+        }
+        Some("export_pdf") => {
+            let pages = match (text("pages")?, text("page")?) {
+                (Some("all"), _) => json!("all"),
+                (None | Some("current"), Some(page)) => json!([page]),
+                (None | Some("current"), None) => json!("current"),
+                (Some(_), _) => return Err("`pages` must be \"current\" or \"all\"".into()),
+            };
+            Ok(("report.export_pdf", json!({"pages": pages})))
+        }
+        _ => Err("unknown export (`export_data` or `export_pdf`)".into()),
+    }
+}
+
+impl Session {
+    /// Runs `visual.export_data` or `report.export_pdf` under a view state of its own instead of
+    /// the session's [`Session::interactions`] (a viewer's slicers, selections and View as on a
+    /// server, [`Session::snapshot_view`]) and returns the file instead of writing it: `out` is
+    /// refused, the session is not changed and nothing is written. The command's own checks
+    /// apply (the report's export setting; in server mode its policy and paths); whether the
+    /// caller may run it (`Session::reader_check`) is the caller's to ask.
+    pub fn export_view(
+        &self,
+        view: &crate::Interactions,
+        id: &str,
+        params: &Value,
+    ) -> Result<ViewExport, String> {
+        let Some(cmd) = crate::find_command(id).filter(|c| VIEW_EXPORTS.contains(&c.id)) else {
+            return Err(format!(
+                "`{}` is not an export (`visual.export_data` or `report.export_pdf`)",
+                id.chars().take(80).collect::<String>()
+            ));
+        };
+        if params.get("out").is_some() {
+            return Err("a view's export comes back to the viewer: `out` is not taken".into());
+        }
+        let params = crate::sandbox::prepare(self.server_config(), cmd, params)?;
+        let run = || match cmd.id {
+            "visual.export_data" => export_data_on(self, view, &params, None),
+            _ => crate::export_pdf::pdf_on(self, view, &params),
+        };
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
+            .unwrap_or_else(|_| Err(format!("internal error in `{id}`")))
+    }
 }
 
 #[cfg(test)]

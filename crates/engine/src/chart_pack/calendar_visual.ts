@@ -8,10 +8,11 @@ import IVisual = powerbi.extensibility.visual.IVisual;
 import { Point, PackVisual, RoleColumn, formatsOf, idOf, roleColumn, rowsOf, tipLine } from "./base";
 import { layoutCalendar } from "./calendar";
 import { Hit, Out } from "./kit";
+import { TextShown } from "./runtime/textsettings";
 import { objectValue } from "./runtime/data";
 import { formatValue } from "./runtime/format";
-import { card, color, group, model, number, toggle, withLook } from "./runtime/formatting";
-import { color as colorOf, minimal, mix } from "./runtime/style";
+import { card, color, group, number, toggle } from "./runtime/formatting";
+import { Look, color as colorOf, minimal, mix } from "./runtime/style";
 
 export class Visual extends PackVisual implements IVisual {
     private cols: (RoleColumn | null)[] = [];
@@ -64,6 +65,15 @@ export class Visual extends PackVisual implements IVisual {
         return { id: idOf(this.host, [date], hit.row), tip: tipLine(date, hit.row, this.locale).concat(v) };
     }
 
+    protected textShown(text: any, k: Look): { [part: string]: TextShown } {
+        const input = this.input(this.dataView);
+        const o = (input && input.options) || {};
+        return {
+            x: this.shownText(text, "x", k.tick, k.text, true),
+            legend: this.shownText(text, "legend", k.tick, k.text, o.showLegend !== false),
+        };
+    }
+
     public getFormattingModel(): powerbi.visuals.FormattingModel {
         const dv = this.dataView;
         const fr = this.locale.toLowerCase().startsWith("fr");
@@ -88,6 +98,6 @@ export class Visual extends PackVisual implements IVisual {
                 number("range", "fiscalStart", fr ? "Premier mois de l'année (1 à 12)" : "First month of the year (1 to 12)", objectValue(dv, "range", "fiscalStart", 1), 1, 12),
             ]),
         ]);
-        return model(withLook([colors, legend, range], this.locale, k, this.paletteOption())) as any;
+        return this.pane([colors, legend, range]) as any;
     }
 }

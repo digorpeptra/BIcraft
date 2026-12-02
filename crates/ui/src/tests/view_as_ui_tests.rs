@@ -127,7 +127,7 @@ fn open_dialog(h: &mut Harness<'_, App>, tab: &str, button: &str) {
 fn checking_a_role_and_ok_views_the_report_as_that_role() {
     let mut h = app("en-US");
     assert_eq!(total(&h), 1105.0);
-    open_dialog(&mut h, "Model", "View as");
+    open_dialog(&mut h, "Modeling", "View as");
     for label in [
         "View as roles",
         "None",
@@ -165,7 +165,7 @@ fn checking_a_role_and_ok_views_the_report_as_that_role() {
 #[test]
 fn other_user_names_the_user_the_roles_see() {
     let mut h = app("en-US");
-    open_dialog(&mut h, "Model", "View as");
+    open_dialog(&mut h, "Modeling", "View as");
     h.get_by_label("Other user").click();
     steps(&mut h, 2);
     h.get_by_label("User name or email").click();
@@ -187,7 +187,7 @@ fn other_user_names_the_user_the_roles_see() {
 #[test]
 fn stop_viewing_on_the_banner_shows_the_data_as_stored() {
     let mut h = app("en-US");
-    open_dialog(&mut h, "Model", "View as");
+    open_dialog(&mut h, "Modeling", "View as");
     h.get_by_label("West").click();
     steps(&mut h, 2);
     h.get_by_label("OK").click();
@@ -207,7 +207,7 @@ fn stop_viewing_on_the_banner_shows_the_data_as_stored() {
 #[test]
 fn none_clears_the_roles_and_cancel_changes_nothing() {
     let mut h = app("en-US");
-    open_dialog(&mut h, "Model", "View as");
+    open_dialog(&mut h, "Modeling", "View as");
     h.get_by_label("East").click();
     steps(&mut h, 2);
     h.get_by_label("Cancel").click();
@@ -216,13 +216,13 @@ fn none_clears_the_roles_and_cancel_changes_nothing() {
     assert_eq!(view_as(&h), Value::Null);
     assert_eq!(h.state().last_action, None);
     // on again, then None and OK: stopped
-    open_dialog(&mut h, "Model", "View as");
+    open_dialog(&mut h, "Modeling", "View as");
     h.get_by_label("East").click();
     steps(&mut h, 2);
     h.get_by_label("OK").click();
     steps(&mut h, 6);
     assert_eq!(total(&h), 105.0);
-    open_dialog(&mut h, "Model", "View as");
+    open_dialog(&mut h, "Modeling", "View as");
     // the dialog opens on the current state
     assert_eq!(
         h.state().cmd.view_as.as_ref().map(|d| d.roles.clone()),
@@ -250,7 +250,7 @@ fn none_clears_the_roles_and_cancel_changes_nothing() {
 #[test]
 fn the_dialog_and_the_banner_in_french() {
     let mut h = app("fr-FR");
-    open_dialog(&mut h, "Modèle", "Afficher en tant que");
+    open_dialog(&mut h, "Modélisation", "Afficher en tant que");
     for label in [
         "Afficher en tant que rôles",
         "Aucun",
@@ -272,7 +272,7 @@ fn a_reader_may_view_as_a_role() {
     let mut h = app("en-US");
     h.state_mut().access = Some("reader".into());
     steps(&mut h, 2);
-    open_dialog(&mut h, "Model", "View as");
+    open_dialog(&mut h, "Modeling", "View as");
     h.get_by_label("East").click();
     steps(&mut h, 2);
     h.get_by_label("OK").click();

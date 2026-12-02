@@ -1,7 +1,7 @@
 //! The data privacy firewall of one evaluation ([`crate::privacy`]).
 //!
-//! The evaluator follows where the data of protected sources (organizational and private) goes,
-//! step by step. Each step it evaluates (a binding of a `let`, a record field, a shared query)
+//! The evaluator follows where the data of protected sources (organizational and private) and of
+//! sources without a privacy level goes, step by step. Each step it evaluates (a binding of a `let`, a record field, a shared query)
 //! is a partition: it records the protected sources it read itself (`own`) and those whose data
 //! came with the steps and queries it referenced (`inherited`), and passes both on to the step
 //! that references it, also when the step's value is reused. A connector value (a remote table)
@@ -12,16 +12,16 @@
 //! query of a remote table), every protected source whose data it may carry must be allowed to
 //! send to it ([`crate::privacy::may_send`]); the same source always may. Otherwise the request
 //! is not sent and the evaluation stops with a `Formula.Firewall` error naming the query and
-//! the step: *privacy levels which cannot be used together* when the step read the other
-//! source itself, *references other queries or steps* when that data came from a referenced
-//! step or query. See `docs/formats/data-sources.md`, *Privacy levels and the firewall*.
+//! the step: when a source has no level, which sources need one and how to set it; else
+//! *privacy levels which cannot be used together* when the step read the other source itself,
+//! *references other queries or steps* when that data came from a referenced step or query. See `docs/formats/data-sources.md`, *Privacy levels and the firewall*.
 
 use std::rc::Rc;
 
 use super::eval::Interp;
 use super::value::{Res, fatal};
 use crate::Error;
-use crate::privacy::{Level, Privacy, may_send};
+use crate::privacy::{Level, Privacy, followed, may_send};
 
 /// Most protected sources one evaluation follows.
 const MAX_TRACKED: usize = 64;
@@ -56,9 +56,9 @@ pub(crate) struct Firewall {
 }
 
 impl Firewall {
-    /// The firewall of an evaluation, when it runs and a level is set.
+    /// The firewall of an evaluation, when it runs.
     pub fn new(p: &Privacy) -> Option<Box<Self>> {
-        if !p.enforce || p.levels.is_empty() {
+        if !p.enforce {
             return None;
         }
         let query: Rc<str> = Rc::from(if p.query.is_empty() {
@@ -150,6 +150,9 @@ impl Firewall {
                 continue;
             }
             if !may_send(from.level, to.level) {
+                if from.level.is_none() {
+                    return Err(no_level(m, from, to));
+                }
                 let why = if m.own & bit != 0 {
                     "is accessing data sources that have privacy levels which cannot be used together."
                 } else {
@@ -169,7 +172,7 @@ impl Firewall {
 
     /// The current step read data of `from`.
     pub fn read(&mut self, from: &Rc<Target>) -> Result<(), Error> {
-        if !from.level.is_some_and(Level::protected) {
+        if !followed(from.level) {
             return Ok(());
         }
         let i = match self.tracked.iter().position(|t| **t == **from) {
@@ -180,7 +183,7 @@ impl Firewall {
             }
             None => {
                 return Err(Error::LimitExceeded(format!(
-                    "more than {MAX_TRACKED} organizational or private data sources in one evaluation"
+                    "more than {MAX_TRACKED} organizational, private or unset data sources in one evaluation"
                 )));
             }
         };
@@ -188,6 +191,25 @@ impl Firewall {
             m.own |= 1u64 << i;
         }
         Ok(())
+    }
+}
+
+/// The refusal of a request to `to` carrying the data of `from`, a source without a level.
+fn no_level(m: &Mark, from: &Target, to: &Target) -> Error {
+    let name = |t: &Target| format!("{} {}", t.kind, t.key);
+    let sources = if to.level.is_none() {
+        format!("{} and {} have", name(from), name(to))
+    } else {
+        format!("{} has", name(from))
+    };
+    Error::Evaluation {
+        reason: "Formula.Firewall".into(),
+        message: format!(
+            "Query '{}' (step '{}') combines data sources, and information about data privacy is \
+             required: {sources} no privacy level. Set the privacy level of each source \
+             (source.privacy, or Home › Data source settings), then try again.",
+            m.query, m.step
+        ),
     }
 }
 

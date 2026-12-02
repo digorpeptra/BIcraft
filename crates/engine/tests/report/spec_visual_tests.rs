@@ -315,6 +315,269 @@ pub(crate) fn cases() -> Vec<(&'static str, Value, Value, f64, f64)> {
             90.0,
             70.0,
         ),
+        // G105: stacked bars (one slot, negative values below zero) and sorted bands
+        (
+            "stacked_bars",
+            json!({"marks": [
+                {"type": "bar", "y": "value", "name": "A", "stack": true, "label": "value"},
+                {"type": "bar", "y": "value.1", "name": "B", "stack": true},
+                {"type": "bar", "y": "value.2", "name": "C", "stack": true, "label": "value.2"},
+                {"type": "line", "y": "value", "name": "A again"}
+            ]}),
+            json!({"categories": ["a", "b", "c"], "values": [[100, 200, -40], [30, null, 60], [50, -80, -20]]}),
+            400.0,
+            240.0,
+        ),
+        (
+            "stacked_series_grouped",
+            json!({"marks": [{"type": "bar", "stack": true, "label": "value"}, {"type": "rule", "y": {"value": 150}}],
+                   "style": {"preset": "bold"}}),
+            json!({"categories": ["a", "b", "c"], "values": [[100, 200, 40], [30, 10, 60], [50, 80, 20]], "names": ["X", "Y", "Z"]}),
+            360.0,
+            220.0,
+        ),
+        (
+            "stacked_highlighted",
+            json!({"marks": [{"type": "bar", "y": "value", "stack": true}, {"type": "bar", "y": "value.1", "stack": true},
+                             {"type": "bar", "y": "value.1"}], "style": {"preset": "minimal"}}),
+            json!({"categories": ["a", "b", "c"], "values": [[100, 200, 442], [30, null, 10]], "highlights": [[40, null, 500], [10, null, null]]}),
+            320.0,
+            200.0,
+        ),
+        (
+            "sorted_by_value",
+            json!({"x": {"sort": {"field": "value", "order": "descending"}},
+                   "marks": [{"type": "bar", "label": "value"}, {"type": "line", "y": "value.1", "name": "Target"}]}),
+            json!({"categories": ["a", "b", "c", "d", "e"], "values": [[5, null, 9, 1, 9], [3, 4, 5, 6, 7]]}),
+            360.0,
+            220.0,
+        ),
+        (
+            "sorted_by_category",
+            json!({"x": {"sort": {"field": "category"}}, "marks": [{"type": "bar", "color": {"field": "category"}}, {"type": "text", "label": "category", "y": "value"}]}),
+            json!({"categories": ["pear", 3, "Apple", 1, "apple", "é"], "values": [[1, 2, 3, 4, 5, 6]]}),
+            360.0,
+            220.0,
+        ),
+        // G105 (1.7.0.0): small multiples, the right axis, 100 % stacks, sorting by the stack
+        (
+            "facets_shared",
+            json!({"marks": [{"type": "bar", "y": "value", "name": "Sales", "label": "value"}, {"type": "line", "y": "value.1", "name": "Target"}]}),
+            json!({"categories": ["a", "b", "c", "a", "c", "b"], "values": [[10, 20, 30, 40, 50, null], [15, 15, 15, 25, 25, 25]],
+                   "facets": ["East", "East", "East", "West", "West", "North"]}),
+            420.0,
+            280.0,
+        ),
+        (
+            "facets_independent_sorted",
+            json!({"facet": {"columns": 1, "scales": "independent"}, "x": {"sort": {"field": "value", "order": "descending"}},
+                   "marks": [{"type": "line", "y": "value"}, {"type": "point", "y": "value", "color": {"field": "category"}}],
+                   "style": {"preset": "minimal"}}),
+            json!({"categories": ["a", "b", "c", "a", "b"], "values": [[3, 9, 1, 200, 100]], "facets": [2024, 2024, 2024, 2025, 2025],
+                   "highlights": [[null, 9, null, 50, null]], "locale": "fr-FR"}),
+            300.0,
+            320.0,
+        ),
+        (
+            "facets_shared_sorted_by_stack",
+            json!({"facet": {"columns": 3}, "x": {"sort": {"field": "stack", "order": "descending"}},
+                   "marks": [{"type": "bar", "y": "value", "stack": true, "name": "A"}, {"type": "bar", "y": "value.1", "stack": true, "name": "B"}]}),
+            json!({"categories": ["a", "b", "c", "a", "b", "c", "c"], "values": [[1, 5, 2, 3, 1, 1, 4], [1, 1, 9, 1, 1, 1, 1]],
+                   "facets": [{"date": "2024-01-31"}, {"date": "2024-01-31"}, {"date": "2024-01-31"}, "x", "x", "x", 7.5]}),
+            480.0,
+            220.0,
+        ),
+        (
+            "facets_many_with_right_axis",
+            json!({"padding": 4, "facet": {"columns": 8}, "style": {"preset": "minimal"}, "legend": false,
+                   "y2": {"axis": false}, "x": {"axis": false}, "y": {"axis": false, "grid": false},
+                   "marks": [{"type": "bar", "y": "value"}, {"type": "point", "y": {"field": "value.1", "axis": "right"}}]}),
+            json!({"categories": vec!["k"; 40], "values": [(1..=40).collect::<Vec<i32>>(), (1..=40).map(|i| 41 - i).collect::<Vec<i32>>()],
+                   "facets": (1..=40).map(|i| format!("P{i}")).collect::<Vec<String>>()}),
+            640.0,
+            420.0,
+        ),
+        (
+            "facets_time_shared",
+            json!({"x": {"scale": "time"}, "marks": [{"type": "line", "y": "value", "name": "Value"}], "facet": {"scales": "shared"}}),
+            json!({"categories": [{"date": "2024-01-01"}, {"date": "2024-02-01"}, {"date": "2024-03-01"}, {"date": "2024-01-15"}, {"date": "2024-04-01"}],
+                   "values": [[1, 4, 2, 8, 3]], "facets": ["S1", "S1", "S1", "S2", "S2"]}),
+            400.0,
+            200.0,
+        ),
+        (
+            "right_axis_combo",
+            json!({"y": {"title": "Sales"}, "y2": {"title": "Margin", "grid": true, "zero": false},
+                   "marks": [{"type": "bar", "y": "value", "name": "Sales", "label": "value"},
+                             {"type": "line", "y": {"field": "value.1", "axis": "right"}, "name": "Margin", "label": "value.1", "decimals": 1},
+                             {"type": "rule", "y": {"value": 0.25, "axis": "right"}, "color": "#C23B5A"}]}),
+            json!({"categories": ["a", "b", "c", "d"], "values": [[1200, 3400, 2100, 900], [0.21, 0.32, 0.18, 0.27]], "locale": "fr-FR"}),
+            420.0,
+            240.0,
+        ),
+        (
+            "right_axis_text_settings",
+            json!({"y2": {"min": 0, "max": 50}, "text": {"y": {"units": 0, "size": 13}, "yTitle": {"show": true}},
+                   "marks": [{"type": "area", "y": "value"}, {"type": "bar", "y": {"field": "value.1", "axis": "right"}, "y2": 10}]}),
+            json!({"categories": ["a", "b", "c"], "values": [[150000, 90000, 210000], [5, 30, 45]], "names": ["Revenue", "Score"]}),
+            360.0,
+            220.0,
+        ),
+        (
+            "percent_stack",
+            json!({"marks": [
+                {"type": "bar", "y": "value", "name": "A", "stack": "percent", "label": "value"},
+                {"type": "bar", "y": "value.1", "name": "B", "stack": "percent"},
+                {"type": "bar", "y": "value.2", "name": "C", "stack": "percent", "label": "value.2"},
+                {"type": "line", "y": {"field": "value", "axis": "right"}, "name": "A again"},
+                {"type": "rule", "y": {"value": 50}}
+            ]}),
+            json!({"categories": ["a", "b", "c", "d"], "values": [[100, 200, -40, 0], [30, null, 60, 0], [50, -80, -20, 0]]}),
+            400.0,
+            240.0,
+        ),
+        (
+            "percent_stack_series_highlighted",
+            json!({"marks": [{"type": "bar", "stack": "percent"}], "style": {"preset": "bold"}}),
+            json!({"categories": ["a", "b"], "values": [[100, 200], [300, 50], [100, 250]], "names": ["X", "Y", "Z"],
+                   "highlights": [[50, null], [300, 10], [null, null]], "locale": "fr-FR"}),
+            320.0,
+            220.0,
+        ),
+        (
+            "sorted_by_stack_total",
+            json!({"x": {"sort": {"field": "stack"}}, "marks": [{"type": "bar", "y": "value", "stack": true}, {"type": "bar", "y": "value.1", "stack": true}, {"type": "bar", "y": "value.2"}]}),
+            json!({"categories": ["a", "b", "c", "d"], "values": [[5, 1, -3, null], [1, 1, 10, null], [100, 1, 1, 1]]}),
+            360.0,
+            220.0,
+        ),
+        (
+            "sorted_stacked_desc_category",
+            json!({"x": {"sort": {"field": "category", "order": "descending"}}, "marks": [{"type": "bar", "stack": true}, {"type": "bar", "y": "value.1", "stack": true}]}),
+            json!({"categories": ["a", "c", "b"], "values": [[1, 2, 3], [4, 5]], "highlights": [[1, null, 2], [null, 5, null]]}),
+            300.0,
+            200.0,
+        ),
+        (
+            "bad_stack_line",
+            json!({"marks": [{"type": "line", "stack": true}]}),
+            json!({}),
+            0.0,
+            0.0,
+        ),
+        (
+            "bad_stack_y2",
+            json!({"marks": [{"type": "bar", "y2": 4, "stack": true}]}),
+            json!({}),
+            0.0,
+            0.0,
+        ),
+        (
+            "bad_sort_linear",
+            json!({"x": {"scale": "linear", "sort": {"field": "value"}}, "marks": [{"type": "point"}]}),
+            json!({}),
+            0.0,
+            0.0,
+        ),
+        (
+            "bad_sort_order",
+            json!({"x": {"sort": {"field": "category", "order": "up"}}, "marks": [{"type": "bar"}]}),
+            json!({}),
+            0.0,
+            0.0,
+        ),
+        (
+            "bad_sort_y",
+            json!({"y": {"sort": {"field": "value"}}, "marks": [{"type": "bar"}]}),
+            json!({}),
+            0.0,
+            0.0,
+        ),
+        // G105 (1.7.0.0): refused small multiples, axes, stacks and sorts
+        (
+            "bad_facet_columns",
+            json!({"facet": {"columns": 2.5}, "marks": [{"type": "bar"}]}),
+            json!({}),
+            0.0,
+            0.0,
+        ),
+        (
+            "bad_facet_scales",
+            json!({"facet": {"scales": "free"}, "marks": [{"type": "bar"}]}),
+            json!({}),
+            0.0,
+            0.0,
+        ),
+        (
+            "bad_facet_key",
+            json!({"facet": {"field": "facet"}, "marks": [{"type": "bar"}]}),
+            json!({}),
+            0.0,
+            0.0,
+        ),
+        (
+            "bad_y2_unused",
+            json!({"y2": {"title": "Margin"}, "marks": [{"type": "bar"}]}),
+            json!({}),
+            0.0,
+            0.0,
+        ),
+        (
+            "bad_axis_name",
+            json!({"marks": [{"type": "line", "y": {"field": "value", "axis": "top"}}]}),
+            json!({}),
+            0.0,
+            0.0,
+        ),
+        (
+            "bad_axis_on_x",
+            json!({"marks": [{"type": "line", "x": {"field": "category", "axis": "right"}}]}),
+            json!({}),
+            0.0,
+            0.0,
+        ),
+        (
+            "bad_axis_stacked",
+            json!({"marks": [{"type": "bar", "stack": true, "y": {"field": "value", "axis": "right"}}]}),
+            json!({}),
+            0.0,
+            0.0,
+        ),
+        (
+            "bad_percent_mixed",
+            json!({"marks": [{"type": "bar", "stack": "percent"}, {"type": "bar", "y": "value.1", "stack": true}]}),
+            json!({}),
+            0.0,
+            0.0,
+        ),
+        (
+            "bad_percent_left",
+            json!({"marks": [{"type": "bar", "stack": "percent"}, {"type": "line", "y": "value.1"}]}),
+            json!({}),
+            0.0,
+            0.0,
+        ),
+        (
+            "bad_stack_value",
+            json!({"marks": [{"type": "bar", "stack": "full"}]}),
+            json!({}),
+            0.0,
+            0.0,
+        ),
+        (
+            "bad_sort_stack",
+            json!({"x": {"sort": {"field": "stack"}}, "marks": [{"type": "bar"}]}),
+            json!({}),
+            0.0,
+            0.0,
+        ),
+        (
+            "bad_sort_field",
+            json!({"x": {"sort": {"field": "total"}}, "marks": [{"type": "bar"}]}),
+            json!({}),
+            0.0,
+            0.0,
+        ),
         // refused by both
         (
             "bad_text_size",
@@ -472,12 +735,19 @@ fn axis_labels_clear_the_legend_and_stay_inside_the_visual() {
                 && num(p, "rotate") == 0.0
                 && p["anchor"] == anchor
         };
-        // the legend: its swatches and names (11 px text starting at the swatch)
+        // the legend: its swatches and names (11 px text starting 14 px right of a swatch; a
+        // right axis's tick labels also start at their place)
+        let swatch = |p: &&Value| p["t"] == "rect" && num(p, "w") == 10.0 && num(p, "h") == 10.0;
+        let swatch_x: Vec<f64> = prims.iter().filter(swatch).map(|p| num(p, "x")).collect();
         let legend_bottom = prims
             .iter()
             .filter_map(|p| match p["t"].as_str() {
-                Some("rect") if num(p, "w") == 10.0 && num(p, "h") == 10.0 => Some(num(p, "y") + 10.0),
-                Some("text") if p["anchor"] == "start" && num(p, "size") >= 11.0 => {
+                Some("rect") if swatch(&p) => Some(num(p, "y") + 10.0),
+                Some("text")
+                    if p["anchor"] == "start"
+                        && num(p, "size") >= 11.0
+                        && swatch_x.iter().any(|x| (x + 14.0 - num(p, "x")).abs() < 0.02) =>
+                {
                     Some(num(p, "y") + num(p, "size") / 2.0)
                 }
                 _ => None,
@@ -721,6 +991,32 @@ fn set_spec_embeds_the_visual_and_the_renderer_draws_it() {
             "{file}: the package survives byte for byte"
         );
     }
+}
+
+/// G105: a field bound to the `facet` role (small multiples) reaches the renderer's data as its
+/// own column, and the renderer draws the spec as panels.
+#[test]
+fn a_small_multiples_field_reaches_the_drawing() {
+    let mut s = session();
+    let v = add_chart(&mut s);
+    let p = page(&s);
+    let sp = json!({"facet": {"columns": 3}, "marks": [{"type": "bar"}]});
+    run(
+        &mut s,
+        "visual.set_spec",
+        json!({"page": p, "visual": v, "spec": sp}),
+    );
+    run(
+        &mut s,
+        "visual.bind",
+        json!({"page": p, "visual": v, "role": "facet", "field": "T[K]"}),
+    );
+    let sv = snap_visual(&s, &v);
+    assert_eq!(sv["data"]["status"], "ok", "{}", sv["data"]);
+    let cols = sv["data"]["columns"].to_string();
+    assert!(cols.contains("facet"), "{cols}");
+    let (status, note) = render_status(&mut s, &v);
+    assert_eq!(status, "drawn", "{note}");
 }
 
 #[test]

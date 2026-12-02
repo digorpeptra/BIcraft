@@ -666,12 +666,13 @@ fn lookup_and_window_functions_walk_a_table() {
     want("Around", [Some(200.0), Some(500.0), Some(450.0)], Some(500.0));
     // the second last and last rows; on the total row the window is cut to its one cell
     want("Tail", [Some(450.0); 3], Some(500.0));
-    want("Rank", [Some(3.0), Some(2.0), Some(1.0)], None);
+    // 1 on the total (the engine, 2026-12-02)
+    want("Rank", [Some(3.0), Some(2.0), Some(1.0)], Some(1.0));
     // Bike and Car tie (above 100): SKIP leaves rank 2 out, DENSE does not
-    want("Rank big skip", [Some(3.0), Some(1.0), Some(1.0)], None);
-    want("Rank big dense", [Some(2.0), Some(1.0), Some(1.0)], None);
-    want("Row", [Some(1.0), Some(2.0), Some(3.0)], None);
-    want("Row desc", [Some(3.0), Some(2.0), Some(1.0)], None);
+    want("Rank big skip", [Some(3.0), Some(1.0), Some(1.0)], Some(1.0));
+    want("Rank big dense", [Some(2.0), Some(1.0), Some(1.0)], Some(1.0));
+    want("Row", [Some(1.0), Some(2.0), Some(3.0)], Some(1.0));
+    want("Row desc", [Some(3.0), Some(2.0), Some(1.0)], Some(1.0));
     // the total row takes LOOKUP's filter too (it keeps no other field)
     want("Bike", [Some(150.0); 3], Some(150.0));
     want("Bike explicit", [Some(150.0); 3], Some(150.0));
@@ -747,7 +748,9 @@ fn lookup_and_window_functions_follow_the_matrix() {
     // the next region of the same row (Bike North, then Bike South)
     want("Next column", [None, Some(50.0), None, None]);
     // down each column: North Bike 1, Car 2; South Ball 1, Bike 2
-    want("Row in column", [Some(1.0), Some(1.0), Some(2.0), Some(2.0)]);
+    // the matrix is densified (the engine, 2026-12-02): Ball/North and Car/South are blank cells
+    // that take part in the walk
+    want("Row in column", [Some(1.0), Some(2.0), Some(2.0), Some(3.0)]);
 }
 
 #[test]
@@ -1006,7 +1009,7 @@ fn matchby_and_lookup_inferred_follow_the_matrix() {
             "Row by product",
             "ROWNUMBER(ROWS, ORDERBY([Product]), MATCHBY([Product]))",
         ),
-        // the category does not: Wheels holds Bike and Car in the North column
+        // the category does not: Wheels holds Bike and Car in each column (densified)
         (
             "Row by category",
             "ROWNUMBER(ROWS, ORDERBY([Product]), MATCHBY([Category]))",
@@ -1042,8 +1045,9 @@ fn matchby_and_lookup_inferred_follow_the_matrix() {
         let pairs: Vec<(&str, Option<f64>)> = keys.iter().copied().zip(w).collect();
         assert_cells(&cells(&d["rows"], 3, col(&d, name)), &pairs, name);
     };
-    want("Row by product", [Some(1.0), Some(1.0), Some(2.0), Some(2.0)]);
-    want("Row by category", [Some(1.0), None, Some(2.0), None]);
+    // densified: each column holds Ball, Bike and Car (the engine, 2026-12-02)
+    want("Row by product", [Some(1.0), Some(2.0), Some(2.0), Some(3.0)]);
+    want("Row by category", [Some(1.0), None, None, None]);
     want("Rank matched", [Some(1.0), Some(2.0), Some(1.0), Some(1.0)]);
     want("Bike explicit", [None, Some(100.0), Some(50.0), Some(100.0)]);
     want(
@@ -1109,5 +1113,101 @@ fn a_preview_evaluates_the_calculation_without_changing_the_report() {
         &cells(&stored["rows"], 1, col(&stored, "Running")),
         &[("Ball", Some(50.0)), ("Bike", Some(200.0)), ("Car", Some(500.0))],
         "the visual after a preview",
+    );
+}
+
+/// The engine's values for the calculations of a table and a matrix (`tests/visual_calculations`,
+/// Power BI Desktop 2.160.1151.0, docs/dax-oracle.md "Visual calculations"): every cell the
+/// visual shows (rows, subtotals, total) agrees with the engine's row of the same members. The
+/// engine also returns its densified cells (member combinations without data) and the levels a
+/// collapsed matrix does not show; the visual has no cell there.
+#[test]
+fn calculations_match_the_engine() {
+    let doc: Value = serde_json::from_str(include_str!("../tests/visual_calculations/expected.json"))
+        .unwrap_or_else(|e| panic!("expected.json: {e}"));
+    let dir = crate::tempdir::TempDir::new("engine-viscalc-oracle");
+    let path = dir.path().join("shop.bim");
+    std::fs::write(&path, include_str!("../tests/visual_calculations/shop.bim")).unwrap();
+    let mut wrong = Vec::new();
+    let (mut agree, mut hidden) = (0usize, 0usize);
+    for q in doc["queries"].as_array().into_iter().flatten() {
+        let id = q["id"].as_str().unwrap_or_default();
+        let mut s = Session::new();
+        run(&mut s, "file.open", json!({ "path": path }));
+        run(&mut s, "report.new", json!({}));
+        run(&mut s, "page.add", json!({"display_name": "Main"}));
+        let v = add_visual(
+            &mut s,
+            q["visual_type"].as_str().unwrap_or_default(),
+            q["fields"].clone(),
+        );
+        let calcs: Vec<(String, String)> = q["calculations"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|c| {
+                (
+                    c[0].as_str().unwrap_or_default().into(),
+                    c[1].as_str().unwrap_or_default().into(),
+                )
+            })
+            .collect();
+        for (n, e) in &calcs {
+            calc(&mut s, &v, n, e);
+        }
+        let d = data(&s, &v);
+        let keys: Vec<String> = q["keys"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|k| k.as_str().map(str::to_string))
+            .collect();
+        // our cells by member key: the leaf rows, every subtotal level, the total row
+        let mut ours: std::collections::HashMap<String, Vec<Value>> = Default::default();
+        let mut add = |rows: &Value| {
+            for r in rows.as_array().into_iter().flatten() {
+                let a = r.as_array().cloned().unwrap_or_default();
+                let k: Vec<Value> = a.iter().take(keys.len()).cloned().collect();
+                ours.insert(serde_json::to_string(&k).unwrap_or_default(), a);
+            }
+        };
+        add(&d["rows"]);
+        for sub in d["subtotals"].as_array().into_iter().flatten() {
+            add(&sub["data"]);
+        }
+        if d["totals"].is_array() {
+            add(&json!([d["totals"].clone()]));
+        }
+        let result = &q["results"][0];
+        for row in result["rows"].as_array().into_iter().flatten() {
+            let k: Vec<Value> = keys.iter().map(|n| row[format!("__V[{n}]")].clone()).collect();
+            let key = serde_json::to_string(&k).unwrap_or_default();
+            // the engine's densified cells, and the levels a collapsed matrix does not show
+            let Some(cells) = ours.get(&key) else {
+                hidden += 1;
+                continue;
+            };
+            for (n, _) in &calcs {
+                let want = &row[format!("__V[{n}]")];
+                let got = cells.get(col(&d, n)).cloned().unwrap_or(Value::Null);
+                let same = match (got.as_f64(), want.as_f64()) {
+                    (Some(a), Some(b)) => (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0),
+                    _ => got == *want,
+                };
+                if same {
+                    agree += 1;
+                } else {
+                    wrong.push(format!("{id} {key} {n}: {got}, engine {want}"));
+                }
+            }
+        }
+    }
+    println!("visual calculations oracle: {agree} cells agree, {hidden} engine cells not shown");
+    assert!(agree > 200, "only {agree} cells compared");
+    assert!(
+        wrong.is_empty(),
+        "{} cells differ from the engine:\n{}",
+        wrong.len(),
+        wrong.join("\n")
     );
 }

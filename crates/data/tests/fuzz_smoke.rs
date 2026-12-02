@@ -1,0 +1,498 @@
+//! Fuzz smoke test: mutated Power Query (M) text, parsed and evaluated together with no file
+//! access and no connector, must give `Err` or a table, never a panic, a hang, a stack overflow
+//! or an unbounded allocation. Mirrors the `m_evaluate` cargo-fuzz target (docs/fuzzing.md).
+
+use bicraft_data::m::load_m;
+use bicraft_data::{Error, Limits};
+
+/// The default limits with smaller work and time caps, so that one input stays well within the
+/// sweep's budget in a debug build: a loop that would run 500 million steps or two minutes under
+/// the defaults stops at the same cap, sooner.
+fn limits() -> Limits {
+    Limits {
+        max_steps: 2_000_000,
+        max_millis: 1_000,
+        ..Limits::default()
+    }
+}
+
+/// The evaluator over one input (shared logic with the fuzz target): the text as a query, then as
+/// the one cell of a table, which forces a value the query would leave unread.
+fn exercise(data: &[u8]) {
+    let text = String::from_utf8_lossy(data);
+    let limits = limits();
+    for expr in [text.to_string(), format!("#table({{\"A\"}}, {{{{{text}}}}})")] {
+        // `load_m` runs the evaluation on its own thread and turns a panic there into this
+        // error, so it must never come back.
+        if let Err(Error::LimitExceeded(m)) = load_m(&expr, &limits)
+            && m == "M evaluation aborted"
+        {
+            panic!("the M evaluator panicked on {expr:?}");
+        }
+    }
+}
+
+const SEEDS: &[&str] = &[
+    "let\n    Source = #table(type table [ProduitID = Int64.Type, Produit = text], {{1, \"V\u{e9}lo\"}, {2, \"Casque\"}, {3, \"Gourde\"}})\nin\n    Source",
+    "let\r\n    Source = #table(type table [Date = date, ProduitID = Int64.Type, Montant = number], {{#date(2026,1,5), 1, 450}, {#date(2026,1,7), 2, 60}, {#date(2026,2,3), 1, 520}})\r\nin\r\n    Source",
+    "Table.FromRecords({[CustomerID = 1, Name = \"Bob\", Revenue = 200], [CustomerID = 2, Name = \"Jim\", Revenue = 100]})",
+    "Table.FromRows(List.Transform(Table.ToRows(Table.FromRecords({[a=1,b=2],[a=3]}, {\"a\",\"b\"}, MissingField.UseNull)), each {Text.Combine(List.Transform(_, each Text.From(_) ?? \"null\"), \",\")}), {\"R\"})",
+    "Text.Combine(List.Generate(() => 1, each _ < 20, each _ * 3, each Text.From(_)), \",\")",
+    "List.Count(List.Generate(() => 0, each true, each _ + 1))",
+    "let f = (n) => if n <= 1 then 1 else n * @f(n - 1) in f(10)",
+    "let f = (n) => if n = 0 then 0 else 1 + @f(n - 1) in f(1000000)",
+    "let a = b, b = a in a",
+    "let Source = Json.Document(\"[{\\\"name\\\":\\\"a\\\",\\\"age\\\":3,\\\"tags\\\":[1,2,{\\\"x\\\":null}]},{\\\"name\\\":\\\"b\\\",\\\"age\\\":1.5e3}]\"), T = Table.FromList(Source, Splitter.SplitByNothing(), null, null, ExtraValues.Error), E = Table.ExpandRecordColumn(T, \"Column1\", {\"name\", \"age\"}, {\"name\", \"age\"}), Typed = Table.TransformColumnTypes(E, {{\"name\", type text}, {\"age\", Int64.Type}}) in Typed",
+    "Text.From(Json.Document(\"[123456789012345678]\"){0})",
+    "Text.Combine({Text.Insert(\"abc\", 1, \"X\"), Text.Remove(\"a-b_c\", {\"-\",\"_\"}), Text.Select(\"a1b2c3\", {\"1\",\"2\"}), Text.Proper(\"ABC123def ghi-JKL\"), Text.PadStart(\"7\", 3, \"0\"), Text.Middle(\"abcdef\", 2, 3), Text.Replace(\"aaa\", \"a\", \"bb\"), Text.Upper(Text.Trim(\" x \"))}, \"|\")",
+    "Text.Combine(Splitter.SplitTextByDelimiter(\",\", QuoteStyle.Csv)(\"a,\"\"b,c\"\",d\"), \"|\")",
+    "try Number.FromText(\"x\") otherwise -1",
+    "try error [Reason = \"Custom.Error\", Message = \"boom\"] otherwise 0",
+    "let r = try 1/0 in if r[HasError] then r[Error][Message] else r[Value]",
+    "Table.AddColumn(#table({\"A\"}, {{1}, {2}, {null}}), \"B\", each [A] * 2 ?? 0, type number)",
+    "Table.SelectRows(Table.Sort(#table({\"A\",\"B\"}, {{3,\"x\"},{1,\"y\"},{2,\"z\"}}), {{\"A\", Order.Descending}}), each [A] > 1 and Text.StartsWith([B], \"x\"))",
+    "Table.Group(#table({\"K\",\"V\"}, {{\"a\",1},{\"b\",2},{\"a\",3}}), {\"K\"}, {{\"S\", each List.Sum([V]), type number}, {\"N\", each Table.RowCount(_), Int64.Type}})",
+    "Table.ExpandTableColumn(Table.NestedJoin(#table({\"K\"},{{1},{2}}), {\"K\"}, #table({\"K\",\"V\"},{{1,\"x\"}}), {\"K\"}, \"J\", JoinKind.LeftOuter), \"J\", {\"V\"})",
+    "List.Accumulate({1..100}, 0, (s, x) => s + x)",
+    "Table.TransformColumnTypes(#table({\"A\"}, {{\"1\"}, {\"x\"}, {\"2026-01-05\"}}), {{\"A\", Int64.Type}})",
+    "Table.PromoteHeaders(Csv.Document(\"a,b\\n1,2\\n3,4\", [Delimiter = \",\", Encoding = 65001]))",
+    "#datetime(9999,12,31,23,59,59) + #duration(1000000000,0,0,0)",
+    "Date.AddDays(#date(9999,12,31), 9007199254740991)",
+    "Text.Length(Text.Repeat(\"x\", 1000000000))",
+    "Binary.Length(Binary.Decompress(Binary.FromText(\"i45WMtQxVdJRMjDVNzDUNzIwMgNySopKU5VidaKVdI10jECyxob6hkYgWRAnLTGnGCJtaGBgABQA6dI1MNI1MAZyQoJCXcGSBjqGYOVAU2HmuiF0HlpgZGwCttkQaLM5SIUJ3OZYAA==\", BinaryEncoding.Base64), Compression.Deflate))",
+    "Xml.Tables(\"<a><b>1</b><b>2</b></a>\")",
+    "Record.ToTable([a = 1, b = error \"x\", c = {1, 2}, d = [e = #time(1,2,3)]])",
+    "let t = type table [A = number, B = nullable text] meta [Documentation.Name = \"x\"] in Value.ReplaceType(#table({\"A\",\"B\"}, {{1, \"a\"}}), t)",
+    "Web.Contents(\"https://example.com\")",
+    "File.Contents(\"C:\\\\x.csv\")",
+];
+
+#[test]
+fn m_evaluate() {
+    let seeds: Vec<Vec<u8>> = SEEDS.iter().map(|s| s.as_bytes().to_vec()).collect();
+    // The seeds evaluate as their tests expect: a table, or the error of a cap or a refused
+    // source, never a panic.
+    let limits = limits();
+    assert!(load_m(SEEDS[0], &limits).is_ok());
+    assert!(matches!(load_m(SEEDS[7], &limits), Err(Error::LimitExceeded(_))));
+    assert!(matches!(
+        load_m(SEEDS[SEEDS.len() - 2], &limits),
+        Err(Error::ExternalSource(_))
+    ));
+    let dict: &[&[u8]] = &[
+        b"let ",
+        b" in ",
+        b"each ",
+        b"_",
+        b" => ",
+        b"@f(",
+        b"try ",
+        b" otherwise ",
+        b"error ",
+        b"if true then ",
+        b" else ",
+        b"#table({\"A\"}, {{",
+        b"{1..1000000}",
+        b"List.Generate(() => 0, each true, each _ + 1)",
+        b"Table.Repeat(",
+        b"Text.Repeat(\"ab\", 100000)",
+        b"List.Numbers(1, 100000)",
+        b"Json.Document(\"",
+        b"[[[[[[[[",
+        b"((((((((",
+        b"{{{{{{{{",
+        b"type table [",
+        b" meta [",
+        b"#date(",
+        b"#duration(",
+        b"9007199254740991",
+        b"-1e308",
+        b"Number.Round(",
+        b"Text.Middle(",
+        b"Table.Pivot(",
+        b"Table.Unpivot(",
+        b"Splitter.SplitTextByPositions({",
+        b"\\u0000",
+        b"#(lf)",
+        b"#\"",
+    ];
+    smoke::run("m_evaluate", &seeds, dict, 3000, exercise);
+}
+
+// ------------------------------------------------------------------------------------------------
+// Deterministic mutation engine. The same block is copied into every crate's `tests/fuzz_smoke.rs`
+// (crates cannot share test code without a new crate); keep the copies identical. See
+// docs/fuzzing.md.
+
+#[allow(dead_code)]
+mod smoke {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    /// Slowest acceptable single input in a debug build: catches pathological slowness.
+    const SLOW_INPUT: Duration = Duration::from_secs(3);
+    /// No progress for this long is a hang: the watchdog saves the input and aborts the process.
+    const HANG: Duration = Duration::from_secs(60);
+
+    /// xorshift64: tiny, deterministic, good enough to pick mutations.
+    pub struct Rng(u64);
+
+    impl Rng {
+        pub fn new(seed: u64) -> Self {
+            Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+        }
+
+        pub fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        pub fn below(&mut self, n: usize) -> usize {
+            if n == 0 {
+                0
+            } else {
+                (self.next() % n as u64) as usize
+            }
+        }
+    }
+
+    const INTERESTING: [u64; 16] = [
+        0,
+        1,
+        2,
+        0x7f,
+        0x80,
+        0xff,
+        0x100,
+        0x7fff,
+        0x8000,
+        0xffff,
+        0x1_0000,
+        0x7fff_ffff,
+        0x8000_0000,
+        0xffff_ffff,
+        0x7fff_ffff_ffff_ffff,
+        u64::MAX,
+    ];
+
+    /// Applies 1–6 random mutations: bit flips, byte sets, truncation, insertion, deletion,
+    /// interesting integers, splices and crossovers with other seeds, chunk copies and
+    /// dictionary tokens.
+    pub fn mutate(rng: &mut Rng, seeds: &[Vec<u8>], dict: &[&[u8]], data: &mut Vec<u8>, max_len: usize) {
+        for _ in 0..1 + rng.below(6) {
+            let len = data.len();
+            match rng.below(11) {
+                0 if len > 0 => {
+                    let i = rng.below(len);
+                    data[i] ^= 1 << rng.below(8);
+                }
+                1 if len > 0 => {
+                    let i = rng.below(len);
+                    data[i] = rng.next() as u8;
+                }
+                2 => data.truncate(rng.below(len + 1)),
+                3 => {
+                    let at = rng.below(len + 1);
+                    let n = 1 + rng.below(16);
+                    let bytes: Vec<u8> = (0..n).map(|_| rng.next() as u8).collect();
+                    data.splice(at..at, bytes);
+                }
+                4 if len > 0 => {
+                    let a = rng.below(len);
+                    let b = (a + 1 + rng.below(64)).min(len);
+                    data.drain(a..b);
+                }
+                5 if len > 0 => {
+                    let bytes = INTERESTING[rng.below(INTERESTING.len())].to_le_bytes();
+                    let width = [1usize, 2, 4, 8][rng.below(4)];
+                    let at = rng.below(len);
+                    for (k, b) in bytes.iter().take(width).enumerate() {
+                        if let Some(slot) = data.get_mut(at + k) {
+                            *slot = *b;
+                        }
+                    }
+                }
+                6 if !seeds.is_empty() => {
+                    // Splice: overwrite a range with a slice of another seed.
+                    let other = &seeds[rng.below(seeds.len())];
+                    let from = rng.below(other.len() + 1);
+                    let n = rng.below(other.len() - from + 1).min(256);
+                    let at = rng.below(len + 1);
+                    let end = (at + rng.below(256)).min(len);
+                    data.splice(at..end, other[from..from + n].iter().copied());
+                }
+                7 if !seeds.is_empty() => {
+                    // Crossover: our head, another seed's tail.
+                    let other = &seeds[rng.below(seeds.len())];
+                    data.truncate(rng.below(len + 1));
+                    let from = rng.below(other.len() + 1);
+                    data.extend_from_slice(&other[from..]);
+                }
+                8 if len > 1 => {
+                    let a = rng.below(len);
+                    let n = (1 + rng.below(64)).min(len - a);
+                    let chunk = data[a..a + n].to_vec();
+                    let at = rng.below(len + 1);
+                    data.splice(at..at, chunk);
+                }
+                9 if !dict.is_empty() => {
+                    let token = dict[rng.below(dict.len())];
+                    let at = rng.below(len + 1);
+                    data.splice(at..at, token.iter().copied());
+                }
+                10 if len > 0 => {
+                    let i = rng.below(len);
+                    data[i] = data[i].wrapping_add(rng.below(5) as u8).wrapping_sub(2);
+                }
+                _ => {}
+            }
+        }
+        data.truncate(max_len);
+    }
+
+    struct Watch {
+        progress: AtomicU64,
+        done: AtomicBool,
+        input: Mutex<Vec<u8>>,
+    }
+
+    fn fnv(s: &str) -> u64 {
+        s.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+        })
+    }
+
+    fn save(target: &str, kind: &str, input: &[u8]) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("bicraft-fuzz-smoke-{target}-{kind}.bin"));
+        let _ = std::fs::write(&path, input);
+        path
+    }
+
+    /// `BICRAFT_FUZZ_SEED_DIR=<dir>` writes the seeds to `<dir>/<target>/` (how the cargo-fuzz
+    /// corpus under `fuzz/corpus/` is generated).
+    fn dump_seeds(target: &str, seeds: &[Vec<u8>]) {
+        let Some(dir) = bicraft_env::var_os("BICRAFT_FUZZ_SEED_DIR") else {
+            return;
+        };
+        let dir = PathBuf::from(dir).join(target);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (i, s) in seeds.iter().enumerate() {
+            std::fs::write(dir.join(format!("seed-{i:03}")), s).unwrap();
+        }
+    }
+
+    fn watchdog(target: &str, watch: &Watch) {
+        let mut last = u64::MAX;
+        let mut since = Instant::now();
+        while !watch.done.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(50));
+            let now = watch.progress.load(Ordering::Relaxed);
+            if now != last {
+                last = now;
+                since = Instant::now();
+            } else if since.elapsed() > HANG {
+                let input = watch.input.lock().map(|g| g.clone()).unwrap_or_default();
+                let path = save(target, "hang", &input);
+                eprintln!(
+                    "{target}: no progress for {HANG:?}; input saved to {}",
+                    path.display()
+                );
+                std::process::exit(1);
+            }
+        }
+    }
+
+    /// Runs every seed, then `iters` mutated inputs, through `exercise`. Fails on a panic or on
+    /// an input slower than [`SLOW_INPUT`]; the offending input is saved under the temp dir.
+    /// `BICRAFT_FUZZ_SMOKE_ITERS` overrides `iters`.
+    pub fn run(target: &str, seeds: &[Vec<u8>], dict: &[&[u8]], iters: usize, exercise: impl Fn(&[u8])) {
+        assert!(!seeds.is_empty(), "{target}: no seeds");
+        dump_seeds(target, seeds);
+        // `BICRAFT_FUZZ_REPLAY=<file>` runs one saved input (a reproducer) and nothing else.
+        if let Some(path) = bicraft_env::var_os("BICRAFT_FUZZ_REPLAY") {
+            exercise(&std::fs::read(path).unwrap());
+            return;
+        }
+        let iters = bicraft_env::var("BICRAFT_FUZZ_SMOKE_ITERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(iters);
+        let max_len = seeds.iter().map(Vec::len).max().unwrap_or(0) * 2 + 64;
+        let watch = Arc::new(Watch {
+            progress: AtomicU64::new(0),
+            done: AtomicBool::new(false),
+            input: Mutex::new(Vec::new()),
+        });
+        let dog = {
+            let watch = Arc::clone(&watch);
+            let target = target.to_string();
+            std::thread::spawn(move || watchdog(&target, &watch))
+        };
+        let mut rng = Rng::new(fnv(target));
+        let start = Instant::now();
+        let mut slowest = (Duration::ZERO, Vec::new());
+        for i in 0..seeds.len() + iters {
+            let input = match seeds.get(i) {
+                Some(seed) => seed.clone(),
+                None => {
+                    let mut data = seeds[rng.below(seeds.len())].clone();
+                    mutate(&mut rng, seeds, dict, &mut data, max_len);
+                    data
+                }
+            };
+            if let Ok(mut slot) = watch.input.lock() {
+                slot.clone_from(&input);
+            }
+            let t = Instant::now();
+            let outcome = catch_unwind(AssertUnwindSafe(|| exercise(&input)));
+            let took = t.elapsed();
+            watch.progress.fetch_add(1, Ordering::Relaxed);
+            if outcome.is_err() {
+                watch.done.store(true, Ordering::Relaxed);
+                let path = save(target, "crash", &input);
+                panic!(
+                    "{target}: input #{i} panicked; reproducer saved to {}",
+                    path.display()
+                );
+            }
+            if took > slowest.0 {
+                slowest = (took, input);
+            }
+        }
+        watch.done.store(true, Ordering::Relaxed);
+        let _ = dog.join();
+        eprintln!(
+            "{target}: {} inputs in {:.2?}, slowest {:.2?}",
+            seeds.len() + iters,
+            start.elapsed(),
+            slowest.0
+        );
+        if slowest.0 > SLOW_INPUT {
+            let path = save(target, "slow", &slowest.1);
+            panic!(
+                "{target}: one input took {:.2?} (budget {SLOW_INPUT:?}); saved to {}",
+                slowest.0,
+                path.display()
+            );
+        }
+    }
+
+    /// Splits `data` into `n` frames; all but the last carry a u32 LE length prefix (clamped to
+    /// what is left). The fuzz targets use the same framing.
+    pub fn frames(data: &[u8], n: usize) -> Vec<&[u8]> {
+        let mut out = Vec::with_capacity(n);
+        let mut rest = data;
+        for _ in 1..n {
+            let (len, tail) = match rest.split_first_chunk::<4>() {
+                Some((l, t)) => (u32::from_le_bytes(*l) as usize, t),
+                None => (0, &[][..]),
+            };
+            let len = len.min(tail.len());
+            out.push(&tail[..len]);
+            rest = &tail[len..];
+        }
+        out.push(rest);
+        out
+    }
+
+    /// The inverse of [`frames`].
+    pub fn frame(parts: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (i, p) in parts.iter().enumerate() {
+            if i + 1 < parts.len() {
+                out.extend_from_slice(&(p.len() as u32).to_le_bytes());
+            }
+            out.extend_from_slice(p);
+        }
+        out
+    }
+
+    /// Documents as `[u16 LE name length][name][u32 LE data length][data]`, repeated (lengths
+    /// clamped, at most 4096 documents). The fuzz targets use the same encoding.
+    pub fn docs(mut data: &[u8]) -> Vec<(String, Vec<u8>)> {
+        let mut out = Vec::new();
+        while !data.is_empty() && out.len() < 4096 {
+            let (n, rest) = match data.split_first_chunk::<2>() {
+                Some((l, t)) => (usize::from(u16::from_le_bytes(*l)), t),
+                None => (0, &[][..]),
+            };
+            let n = n.min(rest.len());
+            let name = String::from_utf8_lossy(&rest[..n]).into_owned();
+            let rest = &rest[n..];
+            let (m, rest) = match rest.split_first_chunk::<4>() {
+                Some((l, t)) => (u32::from_le_bytes(*l) as usize, t),
+                None => (0, &[][..]),
+            };
+            let m = m.min(rest.len());
+            out.push((name, rest[..m].to_vec()));
+            data = &rest[m..];
+        }
+        out
+    }
+
+    /// The inverse of [`docs`].
+    pub fn pack_docs(docs: &[(String, Vec<u8>)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (name, data) in docs {
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(data);
+        }
+        out
+    }
+
+    /// Reads every file under `dir` as `(path relative to dir with '/' separators, bytes)`,
+    /// sorted by path.
+    pub fn read_tree(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+        fn walk(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(String, Vec<u8>)>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(root, &path, out);
+                } else {
+                    let rel = path
+                        .strip_prefix(root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    out.push((rel, std::fs::read(&path).unwrap()));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(dir, dir, &mut out);
+        out.sort();
+        out
+    }
+
+    /// JSON-ish tokens for text formats.
+    pub const JSON_DICT: &[&[u8]] = &[
+        b"{",
+        b"}",
+        b"[",
+        b"]",
+        b"\"",
+        b":",
+        b",",
+        b"null",
+        b"true",
+        b"-1",
+        b"1e999",
+        b"0.5",
+        b"\\u0000",
+        b"\\\"",
+        b"{\"\":",
+        b"[[[[",
+        b"\"name\"",
+        b"\"config\"",
+        b"\"expression\"",
+    ];
+}

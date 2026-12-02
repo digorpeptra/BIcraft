@@ -10,7 +10,7 @@ pub(super) const DEF: Def = Def {
     guid: "bicraftDumbbell6F1A8C3E9D2B7F4A0C5E",
     name: "bicraftDumbbell",
     display_name: "BIcraft Dumbbell",
-    version: "1.3.6.0",
+    version: "1.3.8.0",
     description: "Two values per category as dumbbells or a slope chart (BIcraft, docs/formats/bicraft-visuals.md)",
     roles: &[
         Role {
@@ -69,6 +69,7 @@ pub(super) const DEF: Def = Def {
     mappings,
     layout_ts: include_str!("bvis/dumbbell.ts"),
     visual_ts: include_str!("bvis/dumbbell_visual.ts"),
+    text: &["labels", "x", "y", "legend"],
 };
 
 /// One row per category value (up to 200), the two measures bound.

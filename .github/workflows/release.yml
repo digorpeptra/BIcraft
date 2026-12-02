@@ -5,8 +5,11 @@
 # Archives: bicraft-<version>-windows-x64.zip (`bicraft.exe`, the desktop app, `bicraft-cli.exe`,
 # the CLI and MCP server, and install.ps1) and bicraft-<version>-linux-x64.tar.gz (`bin/bicraft`,
 # `bin/bicraft-cli`, linked against glibc, the desktop integration under `share/`, and
-# install.sh), each with the README, the MCP reference, BIcraft's Power BI visuals, the licences
-# and the notices. SHA256SUMS lists every archive.
+# install.sh), bicraft-<version>-macos-arm64.tar.gz and bicraft-<version>-macos-x64.tar.gz
+# (`bin/bicraft`, `bin/bicraft-cli`, install.sh; built on GitHub's macOS runners, the only place
+# they are built: Apple's SDK is licensed for Apple hardware; not signed nor notarized, the
+# README says how to pass Gatekeeper), each with the README, the MCP reference, BIcraft's Power BI
+# visuals, the licences and the notices. SHA256SUMS lists every archive.
 name: Release
 
 on:
@@ -28,7 +31,7 @@ env:
 
 jobs:
   build:
-    name: build ${{ matrix.only }}
+    name: build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -42,6 +45,14 @@ jobs:
           - only: linux
             os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
+          # `--only macos` packages the runner's own architecture: Apple silicon on macos-latest,
+          # Intel on macos-15-intel (GitHub's Intel macOS label; drop this entry when it retires).
+          - only: macos
+            os: macos-latest
+            target: aarch64-apple-darwin
+          - only: macos
+            os: macos-15-intel
+            target: x86_64-apple-darwin
     defaults:
       run:
         shell: bash
@@ -79,7 +90,7 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ matrix.only }}
+          name: ${{ matrix.target }}
           path: |
             ${{ runner.temp }}/dist/*.zip
             ${{ runner.temp }}/dist/*.tar.gz

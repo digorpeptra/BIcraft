@@ -274,7 +274,9 @@ fn a_bookmark_captures_and_restores_a_slicer_selection() {
     let mut app = App::new("en-US", engine_shell(Caps::DESKTOP, slicer_session)).with_sync_render();
     app.prefs.panes.bookmarks = true;
     app.open_path(Path::new("bookmarks.pbip"));
-    let mut h = harness(app, (1400.0, 860.0));
+    // wide enough that the page, beside four panes and the view rail, keeps the slicer's items
+    // apart under the pointer
+    let mut h = harness(app, (1600.0, 860.0));
     steps(&mut h, 6);
     for _ in 0..200 {
         h.step();

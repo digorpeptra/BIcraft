@@ -85,3 +85,52 @@ fn the_privacy_choice_runs_its_command_and_reads_back() {
         assert_eq!(sent(&h).len(), 2, "{lang}");
     }
 }
+
+/// A file's option to ignore the levels waits for the user's choice, and the levels the user
+/// sets are kept in the settings and set again in the next local session.
+#[test]
+fn a_files_option_waits_for_the_user_and_levels_are_kept_in_the_settings() {
+    let mut app = App::new(
+        "en-US",
+        engine_shell(Caps::DESKTOP, || {
+            let mut s = session();
+            if let Some(m) = s.model.as_mut() {
+                m.extra
+                    .insert("dataAccessOptions".into(), json!({"fastCombine": true}));
+            }
+            s
+        }),
+    )
+    .with_sync_render();
+    let kept = json!({"kind": "web", "source": "https://a.example", "level": "public"});
+    app.prefs.privacy = crate::prefs::Prefs::from_json(&json!({ "privacy": [kept.clone()] })).privacy;
+    app.open_path(Path::new("m.pbip"));
+    let mut h = harness(app, (1400.0, 900.0));
+    steps(&mut h, 6);
+    let replayed: Vec<Value> = h
+        .state()
+        .sent
+        .iter()
+        .filter(|c| c.id == "source.privacy")
+        .map(|c| c.params.clone())
+        .collect();
+    assert_eq!(replayed, vec![kept], "the kept level is set in the new session");
+
+    h.get_by_label("File").click();
+    steps(&mut h, 3);
+    h.get_by_label("Options and settings").click();
+    steps(&mut h, 3);
+    assert_eq!(ignored(&h), json!(true), "the file asks");
+    h.get_by_label_contains("This file asks to ignore the privacy levels. They are still enforced");
+
+    h.state_mut().run(
+        crate::actions::Call {
+            id: "source.privacy",
+            params: json!({"kind": "file", "source": "C:/data", "level": "private"}),
+        },
+        crate::app::Then::Nothing,
+    );
+    steps(&mut h, 6);
+    let levels: Vec<&str> = h.state().prefs.privacy.iter().map(|l| l.level.as_str()).collect();
+    assert_eq!(levels, vec!["public", "private"]);
+}

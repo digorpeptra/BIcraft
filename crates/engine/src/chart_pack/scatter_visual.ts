@@ -9,11 +9,13 @@ import powerbi from "powerbi-visuals-api";
 import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructorOptions;
 import IVisual = powerbi.extensibility.visual.IVisual;
 import { Point, PackVisual, RoleColumn, formatsOf, idOf, roleColumn, rowsOf, tipLine } from "./base";
-import { Hit, Out } from "./kit";
+import { Hit, Out, optNum } from "./kit";
+import { Look } from "./runtime/style";
+import { TextShown } from "./runtime/textsettings";
 import { MAX_LABELS, MAX_POINTS, layoutScatter } from "./scatter";
 import { objectValue } from "./runtime/data";
 import { formatValue } from "./runtime/format";
-import { card, dropdown, group, model, number, textInput, toggle, withLook } from "./runtime/formatting";
+import { card, dropdown, group, number, textInput, toggle } from "./runtime/formatting";
 import { pick } from "./runtime/strings";
 import { TooltipItem } from "./runtime/tooltips";
 
@@ -134,6 +136,11 @@ export class Visual extends PackVisual implements IVisual {
                 // unset: the look's size
                 fontSize: numberOrNull(dv, "labels", "fontSize"),
                 showLegend: objectValue(dv, "legend", "show", true),
+                legendPosition: objectValue(dv, "legend", "position", "Top"),
+                xStart: objectValue(dv, "categoryAxis", "start", NaN),
+                xEnd: objectValue(dv, "categoryAxis", "end", NaN),
+                yStart: objectValue(dv, "valueAxis", "start", NaN),
+                yEnd: objectValue(dv, "valueAxis", "end", NaN),
             },
         };
     }
@@ -160,6 +167,19 @@ export class Visual extends PackVisual implements IVisual {
         const ids = rows.map((r) => idOf(this.host, [details, legend], r)).filter((id) => id !== undefined);
         const id = ids.length === 0 ? undefined : ids.length === 1 ? ids[0] : ids;
         return { id, tip };
+    }
+
+    protected textShown(text: any, k: Look): { [part: string]: TextShown } {
+        const input = this.input(this.dataView);
+        const o = (input && input.options) || {};
+        return {
+            labels: this.shownText(text, "labels", optNum(o, "fontSize", 8, 20, k.tick), k.label, o.labelMode !== "none", false),
+            x: this.shownText(text, "x", k.tick, k.text, true),
+            xTitle: this.shownText(text, "xTitle", k.tick, k.text, true),
+            y: this.shownText(text, "y", k.tick, k.text, true),
+            yTitle: this.shownText(text, "yTitle", k.tick, k.text, true),
+            legend: this.shownText(text, "legend", k.name, k.label, o.showLegend !== false),
+        };
     }
 
     public getFormattingModel(): powerbi.visuals.FormattingModel {
@@ -208,8 +228,10 @@ export class Visual extends PackVisual implements IVisual {
             ]),
         ]);
         const legend = card("legend", fr ? "Légende" : "Legend", [
-            group("legend_group", fr ? "Légende" : "Legend", [toggle("legend", "show", fr ? "Afficher" : "Show", objectValue(dv, "legend", "show", true))]),
+            group("legend_group", fr ? "Légende" : "Legend", [toggle("legend", "show", fr ? "Afficher" : "Show", objectValue(dv, "legend", "show", true)), this.legendPositionRow()]),
         ]);
-        return model(withLook([markers, density, marginals, trend, quadrants, labels, legend], this.locale, this.look(), this.paletteOption())) as any;
+        const valueAxis = card("valueAxis", fr ? "Axe Y" : "Y axis", [group("valueAxis_range", fr ? "Plage" : "Range", this.rangeRows("valueAxis"))]);
+        const categoryAxis = card("categoryAxis", fr ? "Axe X" : "X axis", [group("categoryAxis_range", fr ? "Plage" : "Range", this.rangeRows("categoryAxis"))]);
+        return this.pane([markers, density, marginals, trend, quadrants, labels, legend, valueAxis, categoryAxis]) as any;
     }
 }

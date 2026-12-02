@@ -1,0 +1,912 @@
+{
+ "engine": {
+  "product": "Power BI Desktop",
+  "version": "2.160.1151.0",
+  "locale": 1033
+ },
+ "recorded": "2026-12-02",
+ "queries": [
+  {
+   "id": "vc-table",
+   "visual_type": "tableEx",
+   "fields": [
+    {
+     "role": "Values",
+     "field": "Sales[Product]"
+    },
+    {
+     "role": "Values",
+     "field": "Sum(Sales[Amount])"
+    }
+   ],
+   "keys": [
+    "Product"
+   ],
+   "calculations": [
+    [
+     "Running",
+     "RUNNINGSUM([Sum of Amount])"
+    ],
+    [
+     "Versus previous",
+     "[Sum of Amount] - PREVIOUS([Sum of Amount])"
+    ],
+    [
+     "Next",
+     "NEXT([Sum of Amount])"
+    ],
+    [
+     "First",
+     "FIRST([Sum of Amount])"
+    ],
+    [
+     "Last",
+     "LAST([Sum of Amount])"
+    ],
+    [
+     "Moving",
+     "MOVINGAVERAGE([Sum of Amount], 2)"
+    ],
+    [
+     "Moving before",
+     "MOVINGAVERAGE([Sum of Amount], 2, FALSE)"
+    ],
+    [
+     "Range",
+     "AVERAGEX(RANGE(-1), [Sum of Amount])"
+    ],
+    [
+     "Range sum",
+     "CALCULATE(SUM([Sum of Amount]), RANGE(1, FALSE, ROWS))"
+    ],
+    [
+     "Share",
+     "DIVIDE([Sum of Amount], COLLAPSEALL([Sum of Amount], ROWS))"
+    ],
+    [
+     "Level",
+     "IF(ISATLEVEL([Product]), 1, 0)"
+    ],
+    [
+     "Rank",
+     "RANK(DENSE, ORDERBY([Sum of Amount], DESC))"
+    ],
+    [
+     "RowNo",
+     "ROWNUMBER(ORDERBY([Product], ASC))"
+    ],
+    [
+     "Lookup",
+     "LOOKUP([Sum of Amount], [Product], \"Car\")"
+    ],
+    [
+     "LookupT",
+     "LOOKUPWITHTOTALS([Sum of Amount])"
+    ],
+    [
+     "Offset",
+     "CALCULATE([Sum of Amount], OFFSET(-1))"
+    ],
+    [
+     "Index",
+     "CALCULATE([Sum of Amount], INDEX(1))"
+    ],
+    [
+     "Window",
+     "SUMX(WINDOW(1, ABS, 0, REL), [Sum of Amount])"
+    ]
+   ],
+   "query": "DEFINE\nVAR __Core = SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Sales[Product], \"IsGrandTotalRowTotal\"), \"Sum of Amount\", SUM(Sales[Amount]))\nVAR __In = SELECTCOLUMNS(__Core, \"Product\", Sales[Product], \"IsGrandTotalRowTotal\", [IsGrandTotalRowTotal], \"Sum of Amount\", [Sum of Amount])\nTABLE '__V' = __In WITH VISUAL SHAPE AXIS ROWS GROUP [Product] TOTAL [IsGrandTotalRowTotal] ORDER BY [Product] ASC DENSIFY \"IsDensifiedRow\"\nCOLUMN '__V'[Running] = RUNNINGSUM([Sum of Amount])\nCOLUMN '__V'[Versus previous] = [Sum of Amount] - PREVIOUS([Sum of Amount])\nCOLUMN '__V'[Next] = NEXT([Sum of Amount])\nCOLUMN '__V'[First] = FIRST([Sum of Amount])\nCOLUMN '__V'[Last] = LAST([Sum of Amount])\nCOLUMN '__V'[Moving] = MOVINGAVERAGE([Sum of Amount], 2)\nCOLUMN '__V'[Moving before] = MOVINGAVERAGE([Sum of Amount], 2, FALSE)\nCOLUMN '__V'[Range] = AVERAGEX(RANGE(-1), [Sum of Amount])\nCOLUMN '__V'[Range sum] = CALCULATE(SUM([Sum of Amount]), RANGE(1, FALSE, ROWS))\nCOLUMN '__V'[Share] = DIVIDE([Sum of Amount], COLLAPSEALL([Sum of Amount], ROWS))\nCOLUMN '__V'[Level] = IF(ISATLEVEL([Product]), 1, 0)\nCOLUMN '__V'[Rank] = RANK(DENSE, ORDERBY([Sum of Amount], DESC))\nCOLUMN '__V'[RowNo] = ROWNUMBER(ORDERBY([Product], ASC))\nCOLUMN '__V'[Lookup] = LOOKUP([Sum of Amount], [Product], \"Car\")\nCOLUMN '__V'[LookupT] = LOOKUPWITHTOTALS([Sum of Amount])\nCOLUMN '__V'[Offset] = CALCULATE([Sum of Amount], OFFSET(-1))\nCOLUMN '__V'[Index] = CALCULATE([Sum of Amount], INDEX(1))\nCOLUMN '__V'[Window] = SUMX(WINDOW(1, ABS, 0, REL), [Sum of Amount])\nEVALUATE '__V'",
+   "model": "shop",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "__V[Running]",
+       "type": "double"
+      },
+      {
+       "name": "__V[Versus previous]",
+       "type": "double"
+      },
+      {
+       "name": "__V[Next]",
+       "type": "double"
+      },
+      {
+       "name": "__V[First]",
+       "type": "double"
+      },
+      {
+       "name": "__V[Last]",
+       "type": "double"
+      },
+      {
+       "name": "__V[Moving]",
+       "type": "double"
+      },
+      {
+       "name": "__V[Moving before]",
+       "type": "double"
+      },
+      {
+       "name": "__V[Range]",
+       "type": "double"
+      },
+      {
+       "name": "__V[Range sum]",
+       "type": "double"
+      },
+      {
+       "name": "__V[Share]",
+       "type": "double"
+      },
+      {
+       "name": "__V[Level]",
+       "type": "int64"
+      },
+      {
+       "name": "__V[Rank]",
+       "type": "int64"
+      },
+      {
+       "name": "__V[RowNo]",
+       "type": "int64"
+      },
+      {
+       "name": "__V[Lookup]",
+       "type": "double"
+      },
+      {
+       "name": "__V[LookupT]",
+       "type": "double"
+      },
+      {
+       "name": "__V[Offset]",
+       "type": "double"
+      },
+      {
+       "name": "__V[Index]",
+       "type": "double"
+      },
+      {
+       "name": "__V[Window]",
+       "type": "double"
+      },
+      {
+       "name": "__V[Product]",
+       "type": "string"
+      },
+      {
+       "name": "__V[IsGrandTotalRowTotal]",
+       "type": "boolean"
+      },
+      {
+       "name": "__V[Sum of Amount]",
+       "type": "double"
+      },
+      {
+       "name": "__V[IsDensifiedRow]",
+       "type": "boolean"
+      }
+     ],
+     "rows": [
+      {
+       "__V[Running]": 500,
+       "__V[Versus previous]": 500,
+       "__V[Next]": null,
+       "__V[First]": 500,
+       "__V[Last]": 500,
+       "__V[Moving]": 500,
+       "__V[Moving before]": null,
+       "__V[Range]": 500,
+       "__V[Range sum]": null,
+       "__V[Share]": 1,
+       "__V[Level]": 0,
+       "__V[Rank]": 1,
+       "__V[RowNo]": 1,
+       "__V[Lookup]": 300,
+       "__V[LookupT]": 500,
+       "__V[Offset]": null,
+       "__V[Index]": 500,
+       "__V[Window]": 500,
+       "__V[Product]": null,
+       "__V[IsGrandTotalRowTotal]": true,
+       "__V[Sum of Amount]": 500,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Running]": 200,
+       "__V[Versus previous]": 100,
+       "__V[Next]": 300,
+       "__V[First]": 50,
+       "__V[Last]": 300,
+       "__V[Moving]": 100,
+       "__V[Moving before]": 50,
+       "__V[Range]": 100,
+       "__V[Range sum]": 300,
+       "__V[Share]": 0.3,
+       "__V[Level]": 1,
+       "__V[Rank]": 2,
+       "__V[RowNo]": 2,
+       "__V[Lookup]": 300,
+       "__V[LookupT]": 500,
+       "__V[Offset]": 50,
+       "__V[Index]": 50,
+       "__V[Window]": 200,
+       "__V[Product]": "Bike",
+       "__V[IsGrandTotalRowTotal]": false,
+       "__V[Sum of Amount]": 150,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Running]": 500,
+       "__V[Versus previous]": 150,
+       "__V[Next]": null,
+       "__V[First]": 50,
+       "__V[Last]": 300,
+       "__V[Moving]": 225,
+       "__V[Moving before]": 100,
+       "__V[Range]": 225,
+       "__V[Range sum]": null,
+       "__V[Share]": 0.6,
+       "__V[Level]": 1,
+       "__V[Rank]": 1,
+       "__V[RowNo]": 3,
+       "__V[Lookup]": 300,
+       "__V[LookupT]": 500,
+       "__V[Offset]": 150,
+       "__V[Index]": 50,
+       "__V[Window]": 500,
+       "__V[Product]": "Car",
+       "__V[IsGrandTotalRowTotal]": false,
+       "__V[Sum of Amount]": 300,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Running]": 50,
+       "__V[Versus previous]": 50,
+       "__V[Next]": 150,
+       "__V[First]": 50,
+       "__V[Last]": 300,
+       "__V[Moving]": 50,
+       "__V[Moving before]": null,
+       "__V[Range]": 50,
+       "__V[Range sum]": 150,
+       "__V[Share]": 0.1,
+       "__V[Level]": 1,
+       "__V[Rank]": 3,
+       "__V[RowNo]": 1,
+       "__V[Lookup]": 300,
+       "__V[LookupT]": 500,
+       "__V[Offset]": null,
+       "__V[Index]": 50,
+       "__V[Window]": 50,
+       "__V[Product]": "Ball",
+       "__V[IsGrandTotalRowTotal]": false,
+       "__V[Sum of Amount]": 50,
+       "__V[IsDensifiedRow]": false
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "vc-matrix",
+   "visual_type": "pivotTable",
+   "fields": [
+    {
+     "role": "Rows",
+     "field": "Product[Category]"
+    },
+    {
+     "role": "Rows",
+     "field": "Sales[Product]"
+    },
+    {
+     "role": "Columns",
+     "field": "Sales[Region]"
+    },
+    {
+     "role": "Values",
+     "field": "Sum(Sales[Amount])"
+    }
+   ],
+   "keys": [
+    "Category",
+    "Product",
+    "Region"
+   ],
+   "calculations": [
+    [
+     "Parent",
+     "DIVIDE([Sum of Amount], COLLAPSE([Sum of Amount], ROWS))"
+    ],
+    [
+     "Down",
+     "RUNNINGSUM([Sum of Amount])"
+    ],
+    [
+     "Across",
+     "RUNNINGSUM([Sum of Amount], COLUMNS)"
+    ],
+    [
+     "By category",
+     "RUNNINGSUM([Sum of Amount], HIGHESTPARENT)"
+    ],
+    [
+     "By field",
+     "RUNNINGSUM([Sum of Amount], [Category])"
+    ],
+    [
+     "Children",
+     "EXPAND(AVERAGE([Sum of Amount]), ROWS)"
+    ],
+    [
+     "Both",
+     "RUNNINGSUM([Sum of Amount], ROWS COLUMNS)"
+    ],
+    [
+     "Lvl",
+     "IF(ISATLEVEL([Product]), 1, 0)"
+    ],
+    [
+     "Rank",
+     "RANK(DENSE, ORDERBY([Sum of Amount], DESC))"
+    ],
+    [
+     "LookupT",
+     "LOOKUPWITHTOTALS([Sum of Amount], [Region], \"North\")"
+    ],
+    [
+     "CollAll",
+     "COLLAPSEALL([Sum of Amount], ROWS)"
+    ],
+    [
+     "PrevCol",
+     "PREVIOUS([Sum of Amount], COLUMNS)"
+    ],
+    [
+     "FirstRows",
+     "FIRST([Sum of Amount], ROWS)"
+    ],
+    [
+     "RunAll",
+     "RUNNINGSUM([Sum of Amount], ROWS, NONE)"
+    ]
+   ],
+   "query": "DEFINE\nVAR __Core = SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Product[Category], \"IsGT\", Sales[Product], \"IsCatT\"), ROLLUPADDISSUBTOTAL(Sales[Region], \"IsGC\"), \"Sum of Amount\", SUM(Sales[Amount]))\nVAR __In = SELECTCOLUMNS(__Core, \"Category\", Product[Category], \"Product\", Sales[Product], \"Region\", Sales[Region], \"IsGT\", [IsGT], \"IsCatT\", [IsCatT], \"IsGC\", [IsGC], \"Sum of Amount\", [Sum of Amount])\nTABLE '__V' = __In WITH VISUAL SHAPE AXIS ROWS GROUP [Category] TOTAL [IsGT] GROUP [Product] TOTAL [IsCatT] ORDER BY [Category] ASC, [Product] ASC AXIS COLUMNS GROUP [Region] TOTAL [IsGC] ORDER BY [Region] ASC DENSIFY \"IsDensifiedRow\"\nCOLUMN '__V'[Parent] = DIVIDE([Sum of Amount], COLLAPSE([Sum of Amount], ROWS))\nCOLUMN '__V'[Down] = RUNNINGSUM([Sum of Amount])\nCOLUMN '__V'[Across] = RUNNINGSUM([Sum of Amount], COLUMNS)\nCOLUMN '__V'[By category] = RUNNINGSUM([Sum of Amount], HIGHESTPARENT)\nCOLUMN '__V'[By field] = RUNNINGSUM([Sum of Amount], [Category])\nCOLUMN '__V'[Children] = EXPAND(AVERAGE([Sum of Amount]), ROWS)\nCOLUMN '__V'[Both] = RUNNINGSUM([Sum of Amount], ROWS COLUMNS)\nCOLUMN '__V'[Lvl] = IF(ISATLEVEL([Product]), 1, 0)\nCOLUMN '__V'[Rank] = RANK(DENSE, ORDERBY([Sum of Amount], DESC))\nCOLUMN '__V'[LookupT] = LOOKUPWITHTOTALS([Sum of Amount], [Region], \"North\")\nCOLUMN '__V'[CollAll] = COLLAPSEALL([Sum of Amount], ROWS)\nCOLUMN '__V'[PrevCol] = PREVIOUS([Sum of Amount], COLUMNS)\nCOLUMN '__V'[FirstRows] = FIRST([Sum of Amount], ROWS)\nCOLUMN '__V'[RunAll] = RUNNINGSUM([Sum of Amount], ROWS, NONE)\nEVALUATE '__V'",
+   "model": "shop",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "__V[Parent]",
+       "type": "double"
+      },
+      {
+       "name": "__V[Down]",
+       "type": "double"
+      },
+      {
+       "name": "__V[Across]",
+       "type": "double"
+      },
+      {
+       "name": "__V[By category]",
+       "type": "double"
+      },
+      {
+       "name": "__V[By field]",
+       "type": "double"
+      },
+      {
+       "name": "__V[Children]",
+       "type": "double"
+      },
+      {
+       "name": "__V[Both]",
+       "type": "double"
+      },
+      {
+       "name": "__V[Lvl]",
+       "type": "int64"
+      },
+      {
+       "name": "__V[Rank]",
+       "type": "int64"
+      },
+      {
+       "name": "__V[LookupT]",
+       "type": "double"
+      },
+      {
+       "name": "__V[CollAll]",
+       "type": "double"
+      },
+      {
+       "name": "__V[PrevCol]",
+       "type": "double"
+      },
+      {
+       "name": "__V[FirstRows]",
+       "type": "double"
+      },
+      {
+       "name": "__V[RunAll]",
+       "type": "double"
+      },
+      {
+       "name": "__V[Category]",
+       "type": "string"
+      },
+      {
+       "name": "__V[Product]",
+       "type": "string"
+      },
+      {
+       "name": "__V[Region]",
+       "type": "string"
+      },
+      {
+       "name": "__V[IsGT]",
+       "type": "boolean"
+      },
+      {
+       "name": "__V[IsCatT]",
+       "type": "boolean"
+      },
+      {
+       "name": "__V[IsGC]",
+       "type": "boolean"
+      },
+      {
+       "name": "__V[Sum of Amount]",
+       "type": "double"
+      },
+      {
+       "name": "__V[IsDensifiedRow]",
+       "type": "boolean"
+      }
+     ],
+     "rows": [
+      {
+       "__V[Parent]": 1,
+       "__V[Down]": 500,
+       "__V[Across]": 500,
+       "__V[By category]": 500,
+       "__V[By field]": 500,
+       "__V[Children]": 250,
+       "__V[Both]": 500,
+       "__V[Lvl]": 0,
+       "__V[Rank]": 1,
+       "__V[LookupT]": 400,
+       "__V[CollAll]": 500,
+       "__V[PrevCol]": null,
+       "__V[FirstRows]": 500,
+       "__V[RunAll]": 500,
+       "__V[Category]": null,
+       "__V[Product]": null,
+       "__V[Region]": null,
+       "__V[IsGT]": true,
+       "__V[IsCatT]": true,
+       "__V[IsGC]": true,
+       "__V[Sum of Amount]": 500,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Parent]": 0.9,
+       "__V[Down]": 500,
+       "__V[Across]": 450,
+       "__V[By category]": 450,
+       "__V[By field]": 450,
+       "__V[Children]": 225,
+       "__V[Both]": 500,
+       "__V[Lvl]": 0,
+       "__V[Rank]": 1,
+       "__V[LookupT]": 400,
+       "__V[CollAll]": 500,
+       "__V[PrevCol]": null,
+       "__V[FirstRows]": 50,
+       "__V[RunAll]": 500,
+       "__V[Category]": "Wheels",
+       "__V[Product]": null,
+       "__V[Region]": null,
+       "__V[IsGT]": false,
+       "__V[IsCatT]": true,
+       "__V[IsGC]": true,
+       "__V[Sum of Amount]": 450,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Parent]": 0.1,
+       "__V[Down]": 50,
+       "__V[Across]": 50,
+       "__V[By category]": 50,
+       "__V[By field]": 50,
+       "__V[Children]": 50,
+       "__V[Both]": 50,
+       "__V[Lvl]": 0,
+       "__V[Rank]": 2,
+       "__V[LookupT]": 400,
+       "__V[CollAll]": 500,
+       "__V[PrevCol]": null,
+       "__V[FirstRows]": 50,
+       "__V[RunAll]": 50,
+       "__V[Category]": "Toys",
+       "__V[Product]": null,
+       "__V[Region]": null,
+       "__V[IsGT]": false,
+       "__V[IsCatT]": true,
+       "__V[IsGC]": true,
+       "__V[Sum of Amount]": 50,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Parent]": 0.3333333333333333,
+       "__V[Down]": 200,
+       "__V[Across]": 150,
+       "__V[By category]": 150,
+       "__V[By field]": 150,
+       "__V[Children]": 150,
+       "__V[Both]": 200,
+       "__V[Lvl]": 1,
+       "__V[Rank]": 2,
+       "__V[LookupT]": 400,
+       "__V[CollAll]": 500,
+       "__V[PrevCol]": null,
+       "__V[FirstRows]": 50,
+       "__V[RunAll]": 200,
+       "__V[Category]": "Wheels",
+       "__V[Product]": "Bike",
+       "__V[Region]": null,
+       "__V[IsGT]": false,
+       "__V[IsCatT]": false,
+       "__V[IsGC]": true,
+       "__V[Sum of Amount]": 150,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Parent]": 0.6666666666666666,
+       "__V[Down]": 500,
+       "__V[Across]": 300,
+       "__V[By category]": 450,
+       "__V[By field]": 450,
+       "__V[Children]": 300,
+       "__V[Both]": 500,
+       "__V[Lvl]": 1,
+       "__V[Rank]": 1,
+       "__V[LookupT]": 400,
+       "__V[CollAll]": 500,
+       "__V[PrevCol]": null,
+       "__V[FirstRows]": 50,
+       "__V[RunAll]": 500,
+       "__V[Category]": "Wheels",
+       "__V[Product]": "Car",
+       "__V[Region]": null,
+       "__V[IsGT]": false,
+       "__V[IsCatT]": false,
+       "__V[IsGC]": true,
+       "__V[Sum of Amount]": 300,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Parent]": 1,
+       "__V[Down]": 50,
+       "__V[Across]": 50,
+       "__V[By category]": 50,
+       "__V[By field]": 50,
+       "__V[Children]": 50,
+       "__V[Both]": 50,
+       "__V[Lvl]": 1,
+       "__V[Rank]": 3,
+       "__V[LookupT]": 400,
+       "__V[CollAll]": 500,
+       "__V[PrevCol]": null,
+       "__V[FirstRows]": 50,
+       "__V[RunAll]": 50,
+       "__V[Category]": "Toys",
+       "__V[Product]": "Ball",
+       "__V[Region]": null,
+       "__V[IsGT]": false,
+       "__V[IsCatT]": false,
+       "__V[IsGC]": true,
+       "__V[Sum of Amount]": 50,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Parent]": 1,
+       "__V[Down]": 400,
+       "__V[Across]": 400,
+       "__V[By category]": 400,
+       "__V[By field]": 400,
+       "__V[Children]": 400,
+       "__V[Both]": 400,
+       "__V[Lvl]": 0,
+       "__V[Rank]": 1,
+       "__V[LookupT]": 400,
+       "__V[CollAll]": 400,
+       "__V[PrevCol]": null,
+       "__V[FirstRows]": 400,
+       "__V[RunAll]": 400,
+       "__V[Category]": null,
+       "__V[Product]": null,
+       "__V[Region]": "North",
+       "__V[IsGT]": true,
+       "__V[IsCatT]": true,
+       "__V[IsGC]": false,
+       "__V[Sum of Amount]": 400,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Parent]": 1,
+       "__V[Down]": 400,
+       "__V[Across]": 400,
+       "__V[By category]": 400,
+       "__V[By field]": 400,
+       "__V[Children]": 200,
+       "__V[Both]": 400,
+       "__V[Lvl]": 0,
+       "__V[Rank]": 1,
+       "__V[LookupT]": 400,
+       "__V[CollAll]": 400,
+       "__V[PrevCol]": null,
+       "__V[FirstRows]": null,
+       "__V[RunAll]": 400,
+       "__V[Category]": "Wheels",
+       "__V[Product]": null,
+       "__V[Region]": "North",
+       "__V[IsGT]": false,
+       "__V[IsCatT]": true,
+       "__V[IsGC]": false,
+       "__V[Sum of Amount]": 400,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Parent]": null,
+       "__V[Down]": null,
+       "__V[Across]": null,
+       "__V[By category]": null,
+       "__V[By field]": null,
+       "__V[Children]": null,
+       "__V[Both]": null,
+       "__V[Lvl]": 0,
+       "__V[Rank]": 2,
+       "__V[LookupT]": 400,
+       "__V[CollAll]": 400,
+       "__V[PrevCol]": null,
+       "__V[FirstRows]": null,
+       "__V[RunAll]": null,
+       "__V[Category]": "Toys",
+       "__V[Product]": null,
+       "__V[Region]": "North",
+       "__V[IsGT]": false,
+       "__V[IsCatT]": true,
+       "__V[IsGC]": false,
+       "__V[Sum of Amount]": null,
+       "__V[IsDensifiedRow]": true
+      },
+      {
+       "__V[Parent]": 0.25,
+       "__V[Down]": 100,
+       "__V[Across]": 100,
+       "__V[By category]": 100,
+       "__V[By field]": 100,
+       "__V[Children]": 100,
+       "__V[Both]": 100,
+       "__V[Lvl]": 1,
+       "__V[Rank]": 2,
+       "__V[LookupT]": 400,
+       "__V[CollAll]": 400,
+       "__V[PrevCol]": null,
+       "__V[FirstRows]": null,
+       "__V[RunAll]": 100,
+       "__V[Category]": "Wheels",
+       "__V[Product]": "Bike",
+       "__V[Region]": "North",
+       "__V[IsGT]": false,
+       "__V[IsCatT]": false,
+       "__V[IsGC]": false,
+       "__V[Sum of Amount]": 100,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Parent]": 0.75,
+       "__V[Down]": 400,
+       "__V[Across]": 300,
+       "__V[By category]": 400,
+       "__V[By field]": 400,
+       "__V[Children]": 300,
+       "__V[Both]": 400,
+       "__V[Lvl]": 1,
+       "__V[Rank]": 1,
+       "__V[LookupT]": 400,
+       "__V[CollAll]": 400,
+       "__V[PrevCol]": null,
+       "__V[FirstRows]": null,
+       "__V[RunAll]": 400,
+       "__V[Category]": "Wheels",
+       "__V[Product]": "Car",
+       "__V[Region]": "North",
+       "__V[IsGT]": false,
+       "__V[IsCatT]": false,
+       "__V[IsGC]": false,
+       "__V[Sum of Amount]": 300,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Parent]": null,
+       "__V[Down]": null,
+       "__V[Across]": null,
+       "__V[By category]": null,
+       "__V[By field]": null,
+       "__V[Children]": null,
+       "__V[Both]": null,
+       "__V[Lvl]": 1,
+       "__V[Rank]": 3,
+       "__V[LookupT]": 400,
+       "__V[CollAll]": 400,
+       "__V[PrevCol]": null,
+       "__V[FirstRows]": null,
+       "__V[RunAll]": null,
+       "__V[Category]": "Toys",
+       "__V[Product]": "Ball",
+       "__V[Region]": "North",
+       "__V[IsGT]": false,
+       "__V[IsCatT]": false,
+       "__V[IsGC]": false,
+       "__V[Sum of Amount]": null,
+       "__V[IsDensifiedRow]": true
+      },
+      {
+       "__V[Parent]": 1,
+       "__V[Down]": 100,
+       "__V[Across]": 500,
+       "__V[By category]": 100,
+       "__V[By field]": 100,
+       "__V[Children]": 50,
+       "__V[Both]": 500,
+       "__V[Lvl]": 0,
+       "__V[Rank]": 1,
+       "__V[LookupT]": 400,
+       "__V[CollAll]": 100,
+       "__V[PrevCol]": 400,
+       "__V[FirstRows]": 100,
+       "__V[RunAll]": 100,
+       "__V[Category]": null,
+       "__V[Product]": null,
+       "__V[Region]": "South",
+       "__V[IsGT]": true,
+       "__V[IsCatT]": true,
+       "__V[IsGC]": false,
+       "__V[Sum of Amount]": 100,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Parent]": 0.5,
+       "__V[Down]": 100,
+       "__V[Across]": 450,
+       "__V[By category]": 50,
+       "__V[By field]": 50,
+       "__V[Children]": 50,
+       "__V[Both]": 500,
+       "__V[Lvl]": 0,
+       "__V[Rank]": 1,
+       "__V[LookupT]": 400,
+       "__V[CollAll]": 100,
+       "__V[PrevCol]": 400,
+       "__V[FirstRows]": 50,
+       "__V[RunAll]": 100,
+       "__V[Category]": "Wheels",
+       "__V[Product]": null,
+       "__V[Region]": "South",
+       "__V[IsGT]": false,
+       "__V[IsCatT]": true,
+       "__V[IsGC]": false,
+       "__V[Sum of Amount]": 50,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Parent]": 0.5,
+       "__V[Down]": 50,
+       "__V[Across]": 50,
+       "__V[By category]": 50,
+       "__V[By field]": 50,
+       "__V[Children]": 50,
+       "__V[Both]": 450,
+       "__V[Lvl]": 0,
+       "__V[Rank]": 1,
+       "__V[LookupT]": 400,
+       "__V[CollAll]": 100,
+       "__V[PrevCol]": null,
+       "__V[FirstRows]": 50,
+       "__V[RunAll]": 50,
+       "__V[Category]": "Toys",
+       "__V[Product]": null,
+       "__V[Region]": "South",
+       "__V[IsGT]": false,
+       "__V[IsCatT]": true,
+       "__V[IsGC]": false,
+       "__V[Sum of Amount]": 50,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Parent]": 1,
+       "__V[Down]": 100,
+       "__V[Across]": 150,
+       "__V[By category]": 50,
+       "__V[By field]": 50,
+       "__V[Children]": 50,
+       "__V[Both]": 500,
+       "__V[Lvl]": 1,
+       "__V[Rank]": 1,
+       "__V[LookupT]": 400,
+       "__V[CollAll]": 100,
+       "__V[PrevCol]": 100,
+       "__V[FirstRows]": 50,
+       "__V[RunAll]": 100,
+       "__V[Category]": "Wheels",
+       "__V[Product]": "Bike",
+       "__V[Region]": "South",
+       "__V[IsGT]": false,
+       "__V[IsCatT]": false,
+       "__V[IsGC]": false,
+       "__V[Sum of Amount]": 50,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Parent]": null,
+       "__V[Down]": 100,
+       "__V[Across]": 300,
+       "__V[By category]": 50,
+       "__V[By field]": 50,
+       "__V[Children]": null,
+       "__V[Both]": 500,
+       "__V[Lvl]": 1,
+       "__V[Rank]": 2,
+       "__V[LookupT]": 400,
+       "__V[CollAll]": 100,
+       "__V[PrevCol]": 300,
+       "__V[FirstRows]": 50,
+       "__V[RunAll]": 100,
+       "__V[Category]": "Wheels",
+       "__V[Product]": "Car",
+       "__V[Region]": "South",
+       "__V[IsGT]": false,
+       "__V[IsCatT]": false,
+       "__V[IsGC]": false,
+       "__V[Sum of Amount]": null,
+       "__V[IsDensifiedRow]": true
+      },
+      {
+       "__V[Parent]": 1,
+       "__V[Down]": 50,
+       "__V[Across]": 50,
+       "__V[By category]": 50,
+       "__V[By field]": 50,
+       "__V[Children]": 50,
+       "__V[Both]": 450,
+       "__V[Lvl]": 1,
+       "__V[Rank]": 1,
+       "__V[LookupT]": 400,
+       "__V[CollAll]": 100,
+       "__V[PrevCol]": null,
+       "__V[FirstRows]": 50,
+       "__V[RunAll]": 50,
+       "__V[Category]": "Toys",
+       "__V[Product]": "Ball",
+       "__V[Region]": "South",
+       "__V[IsGT]": false,
+       "__V[IsCatT]": false,
+       "__V[IsGC]": false,
+       "__V[Sum of Amount]": 50,
+       "__V[IsDensifiedRow]": false
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

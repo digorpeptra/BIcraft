@@ -9,7 +9,8 @@
 //!   report's query reduction (`report.query_reduction` `filters`) asks for Apply buttons: then
 //!   the clicks wait in the pane (pure view state, marked "Not applied" in words) until the
 //!   card's Apply filter (`apply_buttons`) or the pane's single Apply all (`single_button`) runs
-//!   the waiting edits;
+//!   the waiting edits; with the single Apply all, the Apply filter of an advanced, Top N or
+//!   relative card waits there too;
 //! - **Advanced filtering**: one or two conditions (is, is not, is less than…, contains, starts
 //!   with, is blank…) joined by And / Or, applied with Apply filter;
 //! - **Top N** (visual filters only, as in Desktop): Top or Bottom, the count and the field it
@@ -185,7 +186,7 @@ pub struct FiltersUi {
     pub values: BTreeMap<String, (u64, Vec<Value>, bool)>,
     /// Columns whose values were asked for (field text, revision).
     pub asked: BTreeSet<(String, u64)>,
-    /// Basic-filter edits waiting for an Apply button (query reduction), by card key.
+    /// Filter edits waiting for an Apply button (query reduction), by card key.
     pub queued: BTreeMap<String, Queued>,
 }
 
@@ -1741,13 +1742,67 @@ fn card_body(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, key: &str, st: &mut Filt
             .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, enabled, &name));
     });
     ui.add_space(4.0);
+    let from = acts.len();
     match d.mode {
         Mode::Basic => basic_ui(ui, cx, c, key, st, acts),
         Mode::Advanced => advanced_ui(ui, cx, c, &mut d, acts),
         Mode::TopN => top_n_ui(ui, cx, c, &mut d, acts),
         Mode::RelativeDate | Mode::RelativeTime => relative_ui(ui, cx, c, &mut d, acts),
     }
+    // query reduction's single Apply button: an advanced, Top N or relative card's Apply filter
+    // waits in the pane too, until the pane's Apply all
+    if cx.defer == Defer::Single && d.mode != Mode::Basic {
+        queue_applied(cx, c, key, d.mode, st, acts, from);
+        if st.queued.contains_key(key) {
+            let t = Tokens::get(ui.ctx());
+            ui.label(
+                egui::RichText::new(cx.lang.t("Not applied", "Non appliqué"))
+                    .size(11.0)
+                    .color(t.text_dim),
+            );
+        }
+    }
     st.drafts.insert(key.to_string(), d);
+}
+
+/// Moves the card's filter edits pushed since `from` into the pane's waiting edits.
+fn queue_applied(
+    cx: &SectionCx<'_>,
+    c: &Card,
+    key: &str,
+    mode: Mode,
+    st: &mut FiltersUi,
+    acts: &mut Vec<Act>,
+    from: usize,
+) {
+    let filter_cmd = cx.target.scope.filter_cmd();
+    let base = cx.target.params(&c.field);
+    let ty = match mode {
+        Mode::Advanced => "advanced",
+        Mode::TopN => "topn",
+        _ => "relative",
+    };
+    let pushed: Vec<Act> = acts.drain(from.min(acts.len())..).collect();
+    for a in pushed {
+        match a {
+            Act::Run(id, p) if id == filter_cmd => {
+                let mut condition = p.clone();
+                if let (Some(o), Some(b)) = (condition.as_object_mut(), base.as_object()) {
+                    o.retain(|k, _| !b.contains_key(k));
+                }
+                st.queued.insert(
+                    key.to_string(),
+                    Queued {
+                        id,
+                        params: p,
+                        ty: ty.into(),
+                        condition,
+                    },
+                );
+            }
+            other => acts.push(other),
+        }
+    }
 }
 
 fn basic_ui(ui: &mut Ui, cx: &SectionCx<'_>, c: &Card, key: &str, st: &mut FiltersUi, acts: &mut Vec<Act>) {

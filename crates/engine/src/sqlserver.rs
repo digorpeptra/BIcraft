@@ -126,6 +126,12 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value) -> Result<Value, St
     if web {
         return crate::source_settings::web_credentials(s, p);
     }
+    if opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case("postgresql")) {
+        return crate::postgres::source_credentials(s, p);
+    }
+    if opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case("mysql")) {
+        return crate::mysql::source_credentials(s, p);
+    }
     allow(
         p,
         &["kind", "server", "authentication", "user", "password", "clear"],
@@ -134,7 +140,7 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value) -> Result<Value, St
         k if k.eq_ignore_ascii_case("sqlserver") => {}
         k => {
             return Err(format!(
-                "unknown `kind` `{k}` (expected sqlserver, web, odata or sharepoint)"
+                "unknown `kind` `{k}` (expected sqlserver, postgresql, mysql, web, odata or sharepoint)"
             ));
         }
     }

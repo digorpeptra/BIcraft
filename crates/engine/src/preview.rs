@@ -204,7 +204,7 @@ pub struct PreviewCache {
     /// these (page, visual) of a paused report once, the others staying paused.
     refresh_one: Mutex<std::collections::HashSet<(String, String)>>,
     /// The data each visual last showed, by (page, visual): what a paused report keeps showing.
-    shown: Mutex<HashMap<(String, String), Value>>,
+    shown: Mutex<HashMap<(String, String), (u64, Value)>>,
     /// The measure-bound values (`report_bound`) each visual last showed, likewise.
     shown_bound: Mutex<HashMap<(String, String), Value>>,
     /// Rows read from DirectQuery tables' sources (`preview_dq.rs`), by table and query.
@@ -311,7 +311,7 @@ impl PreviewCache {
         )
     }
 
-    fn shown(&self) -> MutexGuard<'_, HashMap<(String, String), Value>> {
+    fn shown(&self) -> MutexGuard<'_, HashMap<(String, String), (u64, Value)>> {
         self.shown
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1387,13 +1387,35 @@ impl std::io::Write for HashWriter {
 
 /// Hash of what a visual's data depends on in the visual itself.
 fn visual_hash(v: &Visual) -> u64 {
+    visual_hash_of(v, false)
+}
+
+/// [`visual_hash`] without the visual's pure formatting ([`data_objects`]): two visuals with the
+/// same data hash get the same data, so a paused visual whose formatting alone changed shows
+/// its last data at once (Desktop 2.160 applied a bold label to a paused visual at once,
+/// docs/gaps.md G60).
+fn visual_data_hash(v: &Visual) -> u64 {
+    visual_hash_of(v, true)
+}
+
+fn visual_hash_of(v: &Visual, data_only: bool) -> u64 {
     let fields = serde_json::to_vec(&v.fields).unwrap_or_default();
     let text = |k: &str| v.visual_extra.get(k).map(|q| q.to_string()).unwrap_or_default();
     // `objects`: conditional formatting rules are evaluated with the data; `expansionStates`:
-    // a matrix's displayed levels and subtotals
     // a matrix's displayed levels and subtotals, a decomposition tree's levels; the reader's tree
     // state (never saved) too
-    let (query, objects, expansion) = (text("query"), text("objects"), text("expansionStates"));
+    let objects = if data_only {
+        v.visual_extra
+            .get("objects")
+            .map(|o| data_objects(v, o))
+            // nothing left: as a visual without formatting
+            .filter(|o| o.as_object().is_none_or(|m| !m.is_empty()))
+            .map(|o| o.to_string())
+            .unwrap_or_default()
+    } else {
+        text("objects")
+    };
+    let (query, expansion) = (text("query"), text("expansionStates"));
     let tree = text(DECOMP_STATE);
     hash_of(&[
         v.visual_type.as_deref().unwrap_or("").as_bytes(),
@@ -1403,6 +1425,75 @@ fn visual_hash(v: &Visual) -> u64 {
         expansion.as_bytes(),
         tree.as_bytes(),
     ])
+}
+
+/// The formatting groups whose plain values the data reads (a slicer's selection, totals and
+/// subtotals, key influencers' and decomposition analysis options, data bars).
+const DATA_GROUPS: &[&str] = &["general", "analysis", "keyDrivers", "columnFormatting"];
+/// Visuals whose data carries their formatting options (the renderer reads them from it).
+const OPTIONS_IN_DATA: &[&str] = &["decompositionTreeVisual", "keyDriversVisual"];
+/// Keys of a formatting value that is a plain literal or a theme colour.
+const PLAIN_KEYS: &[&str] = &[
+    "expr",
+    "Literal",
+    "Value",
+    "solid",
+    "color",
+    "ThemeDataColor",
+    "ColorId",
+    "Percent",
+];
+
+/// Whether formatting value `v` is a plain literal or a theme colour (no measure, no rule).
+fn plain(v: &Value, depth: usize) -> bool {
+    match v {
+        Value::Object(o) => {
+            depth < 8
+                && o.iter()
+                    .all(|(k, x)| PLAIN_KEYS.contains(&k.as_str()) && plain(x, depth + 1))
+        }
+        Value::Array(_) => false,
+        _ => true,
+    }
+}
+
+/// `objects` without its pure formatting: the properties whose value is a plain literal or a
+/// theme colour are left out, except in the groups the data reads ([`DATA_GROUPS`], any
+/// `*total*` group) and in the visuals whose data carries their options.
+fn data_objects(v: &Visual, objects: &Value) -> Value {
+    let Some(groups) = objects.as_object() else {
+        return objects.clone();
+    };
+    if v.visual_type
+        .as_deref()
+        .is_some_and(|t| OPTIONS_IN_DATA.contains(&t))
+    {
+        return objects.clone();
+    }
+    let mut out = serde_json::Map::new();
+    for (name, entries) in groups {
+        let keep = DATA_GROUPS.iter().any(|g| g.eq_ignore_ascii_case(name))
+            || name.to_ascii_lowercase().contains("total");
+        let Some(list) = entries.as_array().filter(|_| !keep) else {
+            out.insert(name.clone(), entries.clone());
+            continue;
+        };
+        let mut kept = Vec::new();
+        for e in list {
+            let mut e = e.clone();
+            if let Some(props) = e.get_mut("properties").and_then(Value::as_object_mut) {
+                props.retain(|_, x| !plain(x, 0));
+                if props.is_empty() {
+                    continue;
+                }
+            }
+            kept.push(e);
+        }
+        if !kept.is_empty() {
+            out.insert(name.clone(), Value::Array(kept));
+        }
+    }
+    Value::Object(out)
 }
 
 /// Pause visuals (`optimize.rs`) as one `report_data` call sees it.
@@ -1480,7 +1571,9 @@ pub(crate) fn report_data(
     } else {
         HashMap::new()
     };
-    let mut kept: HashMap<(String, String), Value> = HashMap::new();
+    // each visual's data, with the data key it was computed for (its cache key without its pure
+    // formatting, `visual_data_hash`)
+    let mut kept: HashMap<(String, String), (u64, Value)> = HashMap::new();
     for i in order {
         let Some(page) = pages.get(i) else {
             continue;
@@ -1499,6 +1592,16 @@ pub(crate) fn report_data(
                 &applied.hash.to_le_bytes(),
                 &clock.to_le_bytes(),
             ]);
+            let data_key = || {
+                hash_of(&[
+                    &generation.to_le_bytes(),
+                    &model_hash.to_le_bytes(),
+                    &visual_data_hash(v).to_le_bytes(),
+                    &rows.to_le_bytes(),
+                    &applied.hash.to_le_bytes(),
+                    &clock.to_le_bytes(),
+                ])
+            };
             let data = match st.results.get(&key) {
                 Some(d) => d.clone(),
                 // paused: the last state, never an evaluation
@@ -1507,7 +1610,21 @@ pub(crate) fn report_data(
                         continue;
                     }
                     let id = (page.name.clone(), v.name.clone());
-                    let Some(mut d) = last.remove(&id) else {
+                    let dk = data_key();
+                    // only its formatting changed: the same data, shown at once (not pending)
+                    if let Some((k, d)) = last.get(&id)
+                        && *k == dk
+                    {
+                        let mut d = d.clone();
+                        if let Some(o) = d.as_object_mut() {
+                            o.remove("pending");
+                        }
+                        st.results.insert(key, d.clone());
+                        kept.insert(id.clone(), (dk, d.clone()));
+                        out.insert(id, d);
+                        continue;
+                    }
+                    let Some((k, mut d)) = last.remove(&id) else {
                         out.insert(
                             id,
                             status(
@@ -1520,7 +1637,7 @@ pub(crate) fn report_data(
                     if let Some(o) = d.as_object_mut() {
                         o.insert("pending".into(), json!(true));
                     }
-                    kept.insert(id.clone(), d.clone());
+                    kept.insert(id.clone(), (k, d.clone()));
                     out.insert(id, d);
                     continue;
                 }
@@ -1544,7 +1661,7 @@ pub(crate) fn report_data(
                 None => continue,
             };
             if pause.main {
-                kept.insert((page.name.clone(), v.name.clone()), data.clone());
+                kept.insert((page.name.clone(), v.name.clone()), (data_key(), data.clone()));
             }
             out.insert((page.name.clone(), v.name.clone()), data);
         }
@@ -2417,8 +2534,14 @@ impl Ctx<'_> {
             }
             return data;
         }
-        let data =
-            load_literal(t, self.model, self.s.data_root.as_deref(), self.limits.table_rows).map(Arc::new);
+        let data = load_literal(
+            t,
+            self.model,
+            &self.s.privacy,
+            self.s.data_root.as_deref(),
+            self.limits.table_rows,
+        )
+        .map(Arc::new);
         if data.is_ok() || keep_errors {
             self.st.literal.insert(lower, (key, data.clone()));
         }
@@ -3538,6 +3661,9 @@ struct Eval<'c, 'a> {
     /// Rows the visual's outer filters leave, per table (lower-cased); a table absent or
     /// `None` is not filtered.
     masks: general::Masks,
+    /// Under a memory limit, the bytes its groups are estimated to hold, reserved in the
+    /// session's pool ([`GROUP_BYTES`] a group); dropped with the evaluation.
+    group_charge: Option<bicraft_mem::Reservation>,
 }
 
 /// `row_group` of a row the outer filters hide.
@@ -3554,16 +3680,23 @@ const NO_GROUP: u32 = u32::MAX;
 const GROUP_BLOCK: usize = 1 << 16;
 #[cfg(test)]
 const GROUP_BLOCK: usize = 1000;
-/// Most groups the row-by-row evaluator makes for one visual: what it keeps per group (the
-/// key, the values of each cell, the row shown) is what grows with the data, not the rows
-/// read, which are streamed a block at a time (fewer in tests, over the general evaluator's
-/// 20,000).
+/// Most groups the row-by-row evaluator makes for one visual without a memory limit: what it
+/// keeps per group (the key, the values of each cell, the row shown) is what grows with the
+/// data, not the rows read, which are streamed a block at a time (fewer in tests, over the
+/// general evaluator's 20,000). Under a memory limit (`BICRAFT_MEMORY_LIMIT`, docs/beyond-ram.md)
+/// the groups are counted against it instead ([`GROUP_BYTES`] each), as many as it admits.
 #[cfg(not(test))]
 const MAX_FALLBACK_GROUPS: usize = 2_000_000;
 #[cfg(test)]
 const MAX_FALLBACK_GROUPS: usize = 50_000;
 /// How the error of a visual over [`MAX_FALLBACK_GROUPS`] ends.
 const GROUP_CAP: &str = "groups (preview limit)";
+/// Bytes one group of the row-by-row evaluator is estimated to hold, counted under a memory
+/// limit: its key and index entries, its row of leaf values and of output cells, its
+/// accumulators (an estimate for a few fields, not a measure).
+const GROUP_BYTES: usize = 512;
+/// Groups reserved at a time under a memory limit.
+const GROUP_CHARGE_STEP: usize = 1 << 14;
 
 /// How a row of a grouped table reaches a grouping column's code ([`Eval::reach`]).
 struct Reach {
@@ -3748,11 +3881,7 @@ impl Eval<'_, '_> {
                 };
                 if gi == next {
                     keys.push(k);
-                    if keys.len() > MAX_FALLBACK_GROUPS {
-                        return Err(Fail::Miss(Miss::Error(format!(
-                            "'{table}' has more than {MAX_FALLBACK_GROUPS} {GROUP_CAP}"
-                        ))));
-                    }
+                    self.count_group(table, keys.len())?;
                 }
                 row_group.push(gi);
             }
@@ -3761,6 +3890,41 @@ impl Eval<'_, '_> {
         let t = Arc::new(TableGroups { row_group, keys });
         self.table_groups.insert(lower, Arc::clone(&t));
         Ok(t)
+    }
+
+    /// Whether a visual may make its `n`-th group of `table`: without a memory limit, at most
+    /// [`MAX_FALLBACK_GROUPS`]; under one, as many as the limit admits ([`GROUP_BYTES`] each,
+    /// reserved [`GROUP_CHARGE_STEP`] groups at a time), up to the group numbers' range.
+    fn count_group(&mut self, table: &str, n: usize) -> Result<(), Fail> {
+        let pool = self.ctx.st.memory.pool();
+        if pool.limit().is_none() {
+            if n > MAX_FALLBACK_GROUPS {
+                return Err(Fail::Miss(Miss::Error(format!(
+                    "'{table}' has more than {MAX_FALLBACK_GROUPS} {GROUP_CAP}"
+                ))));
+            }
+            return Ok(());
+        }
+        if n >= (u32::MAX - 1) as usize {
+            return Err(Fail::Miss(Miss::Error(format!(
+                "'{table}' has more than {} {GROUP_CAP}",
+                u32::MAX - 2
+            ))));
+        }
+        if n % GROUP_CHARGE_STEP != 1 {
+            return Ok(());
+        }
+        let charge = self
+            .group_charge
+            .get_or_insert_with(|| pool.empty(bicraft_mem::Class::Query));
+        charge
+            .try_grow(GROUP_CHARGE_STEP.saturating_mul(GROUP_BYTES))
+            .map_err(|r| {
+                Fail::Miss(Miss::Error(format!(
+                    "'{table}' needs more memory than the limit admits ({r}) after {} {GROUP_CAP}",
+                    n.saturating_sub(1)
+                )))
+            })
     }
 
     /// The value of `leaf` per group key, in first-row order (a `Vec`, not a hash map: the
@@ -4312,6 +4476,7 @@ fn evaluate(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>) -> Result<Grid, Fail> 
         edges,
         table_groups: HashMap::new(),
         masks: general::Masks::new(),
+        group_charge: None,
     };
     let base = if !ev.groups.is_empty() && leaves.is_empty() {
         match ev.base_table() {

@@ -19,6 +19,7 @@ serde_json = "1"
 bicraft-opc = { path = "../crates/opc" }
 bicraft-xpress9 = { path = "../crates/xpress9" }
 bicraft-xpress8 = { path = "../crates/xpress8" }
+bicraft-parquet = { path = "../crates/parquet" }
 bicraft-powerpivot = { path = "../crates/powerpivot" }
 bicraft-sqlite = { path = "../crates/sqlite" }
 bicraft-abf = { path = "../crates/abf" }
@@ -33,9 +34,13 @@ bicraft-layout = { path = "../crates/layout-bb" }
 bicraft-pbix = { path = "../crates/pbix" }
 bicraft-mcp = { path = "../crates/mcp" }
 bicraft-sqlserver = { path = "../crates/sqlserver" }
+bicraft-postgres = { path = "../crates/postgres" }
+bicraft-mysql = { path = "../crates/mysql" }
 bicraft-webdata = { path = "../crates/webdata" }
 bicraft-data = { path = "../crates/data" }
 bicraft-engine = { path = "../crates/engine" }
+bicraft-snowflake = { path = "../crates/snowflake" }
+bicraft-databricks = { path = "../crates/databricks" }
 
 [profile.release]
 debug = 1
@@ -209,6 +214,20 @@ doc = false
 bench = false
 
 [[bin]]
+name = "pg_messages"
+path = "fuzz_targets/pg_messages.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mysql_packets"
+path = "fuzz_targets/mysql_packets.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "odata_payloads"
 path = "fuzz_targets/odata_payloads.rs"
 test = false
@@ -223,6 +242,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "parquet_read"
+path = "fuzz_targets/parquet_read.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "powerpivot_workbook"
 path = "fuzz_targets/powerpivot_workbook.rs"
 test = false
@@ -232,6 +258,27 @@ bench = false
 [[bin]]
 name = "import_readers"
 path = "fuzz_targets/import_readers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "m_evaluate"
+path = "fuzz_targets/m_evaluate.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "snowflake_answers"
+path = "fuzz_targets/snowflake_answers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "databricks_answers"
+path = "fuzz_targets/databricks_answers.rs"
 test = false
 doc = false
 bench = false

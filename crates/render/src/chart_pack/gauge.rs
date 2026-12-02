@@ -13,12 +13,12 @@ use serde_json::{Value, json};
 use super::waterfall::{fmt_num, format_at, pct_text, signed};
 use super::{
     Out, PAD, cell_label, cell_num, circle, est, fit, highlighted, hl_num, is_fr, line, look_of, opt_bool,
-    opt_color, options_of, poly, rows_of, text,
+    opt_color, options_of, poly, rows_of, text, text_in,
 };
 use crate::data::{Ctx, Dataset};
 use crate::look::{Look, dim, mix, part, text_w};
 use crate::own_hits::{Target, num_text, role_col, tip_line, word};
-use crate::spec::{Prim, domain, inside};
+use crate::spec::{Prim, TextOpts, domain, dressed, inside, r2, unit_text};
 
 /// Most rows (trend points) read.
 pub const MAX_ROWS: usize = 1000;
@@ -26,6 +26,12 @@ pub const MAX_ROWS: usize = 1000;
 pub const MAX_DOTS: usize = 60;
 /// Values beyond this size are not read.
 pub const MAX_ABS: f64 = 1e15;
+/// Most small multiples drawn (a gauge each); the rows of later ones are left out.
+pub const MAX_CELLS: usize = 36;
+/// The input cell of the `multiples` role.
+const MULTIPLES: usize = 9;
+/// The space between two small multiples.
+const GAP: f64 = 8.0;
 /// The band colours' bases, worst to best (drawn softened unless a band colour is set).
 pub const BAND_BASES: [&str; 4] = ["#D64545", "#E0A100", "#2E9E5B", "#1C7A45"];
 /// The bases each band count takes, worst to best.
@@ -187,6 +193,10 @@ struct G {
     value_fill: String,
     target_fill: String,
     val_text: String,
+    /// The Data labels card's settings of the value, and its size when set (else each style's
+    /// own).
+    tl: TextOpts,
+    vs_own: Option<f64>,
     min_text: String,
     max_text: String,
     /// The variance line (empty without a target or previous value) and its ink.
@@ -219,14 +229,16 @@ impl G {
     }
 }
 
-fn prepare(input: &Value, k: &Look) -> Option<G> {
+fn prepare(input: &Value, k: &Look, keep: &[usize]) -> Option<G> {
     let o = options_of(input);
     let fr = is_fr(input);
+    // the value's text: the Data labels card (its size -1 when not set)
+    let tl = text_in(input, "labels", -1.0, k.label);
     let rows = rows_of(input, MAX_ROWS);
-    let pts: Vec<Pt> = rows
+    let pts: Vec<Pt> = keep
         .iter()
-        .enumerate()
-        .filter_map(|(i, r)| {
+        .filter_map(|&i| {
+            let r = rows.get(i)?;
             num_of(r.get(1)).map(|v| Pt {
                 row: i,
                 v,
@@ -361,7 +373,19 @@ fn prepare(input: &Value, k: &Look) -> Option<G> {
         bands,
         value_fill,
         target_fill: opt_color(o, "targetFill", k.label),
-        val_text: fmt_value(val, &f, fr),
+        val_text: if tl.shown(true) {
+            unit_text(
+                &tl,
+                val,
+                val.abs(),
+                if fr { "fr" } else { "en" },
+                fmt_value(val, &f, fr),
+            )
+        } else {
+            String::new()
+        },
+        vs_own: (tl.set.size > 0.0).then_some(tl.set.size),
+        tl,
         min_text: fmt_value(min, &f, fr),
         max_text: fmt_value(max, &f, fr),
         var_text,
@@ -497,12 +521,14 @@ fn arc_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64,
         big_r = with_r;
     }
     if big_r.is_nan() || big_r < 16.0 {
-        let vs = (h * 0.3).clamp(10.0, 28.0);
+        let vs = g.vs_own.unwrap_or_else(|| (h * 0.3).clamp(10.0, 28.0));
         let s = fit(&g.val_text, vs, w - 2.0 * PAD);
         if !s.is_empty() {
             out.hit(g.row as i64, g.value_hit());
-            out.prims
-                .push(text_w(w / 2.0, h / 2.0, s, vs, k.label, "middle", 0.0, 700));
+            out.prims.push(dressed(
+                text_w(w / 2.0, h / 2.0, s, vs, k.label, "middle", 0.0, 700),
+                &g.tl,
+            ));
         }
         return;
     }
@@ -576,7 +602,7 @@ fn arc_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64,
     let min_x = inside(cx - big_r + thick / 2.0, &g.min_text, k.tick, w);
     let max_x = inside(cx + big_r - thick / 2.0, &g.max_text, k.tick, w);
     let inner = big_r - thick;
-    let vs = (big_r * 0.3).clamp(12.0, 40.0);
+    let vs = g.vs_own.unwrap_or_else(|| (big_r * 0.3).clamp(12.0, 40.0));
     let vy = cy - inner * 0.35;
     let s = fit(&g.val_text, vs, 2.0 * inner - 8.0);
     // the variance under the value: the most of it that fits whole inside the ring, and between
@@ -634,7 +660,8 @@ fn arc_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64,
         .push(text(max_x, ly, g.max_text.clone(), k.tick, k.text, "middle"));
     if !s.is_empty() {
         out.hit(g.row as i64, g.value_hit());
-        out.prims.push(text_w(cx, vy, s, vs, k.label, "middle", 0.0, 700));
+        out.prims
+            .push(dressed(text_w(cx, vy, s, vs, k.label, "middle", 0.0, 700), &g.tl));
     }
     if let Some((v, size)) = pick {
         out.prims.push(text_w(
@@ -663,14 +690,16 @@ fn arc_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64,
 }
 
 fn bullet_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64, h: f64) {
-    let vs = (h * 0.2).clamp(12.0, 30.0);
+    let vs = g.vs_own.unwrap_or_else(|| (h * 0.2).clamp(12.0, 30.0));
     let hy = PAD + vs / 2.0 + 2.0;
     let s = fit(&g.val_text, vs, (w - 2.0 * PAD) * 0.6);
     let room = w - 2.0 * PAD - est(&s, vs) - 12.0;
     if !s.is_empty() {
         out.hit(g.row as i64, g.value_hit());
-        out.prims
-            .push(text_w(PAD + 2.0, hy, s, vs, k.label, "start", 0.0, 700));
+        out.prims.push(dressed(
+            text_w(PAD + 2.0, hy, s, vs, k.label, "start", 0.0, 700),
+            &g.tl,
+        ));
     }
     let v = fit(&g.var_text, k.name, room);
     if !v.is_empty() {
@@ -773,7 +802,9 @@ fn kpi_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64,
         0.0
     };
     let area_of = |t: f64| h - 2.0 * PAD - if t > 0.0 { t + 6.0 } else { 0.0 };
-    let vs = (area_of(trend_h) * 0.42).min(w * 0.16).clamp(12.0, 48.0);
+    let vs = g
+        .vs_own
+        .unwrap_or_else(|| (area_of(trend_h) * 0.42).min(w * 0.16).clamp(12.0, 48.0));
     let mut show_var = !g.var_text.is_empty();
     let mut show_ref = !g.ref_text.is_empty();
     let block_of =
@@ -804,8 +835,10 @@ fn kpi_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64,
         } else {
             k.label.to_string()
         };
-        out.prims
-            .push(text_w(cx, y + vs / 2.0, s, vs, &ink, "middle", 0.0, 700));
+        out.prims.push(dressed(
+            text_w(cx, y + vs / 2.0, s, vs, &ink, "middle", 0.0, 700),
+            &g.tl,
+        ));
     }
     y += vs;
     // the most of the variance that fits whole, else the whole line shortened
@@ -847,24 +880,159 @@ fn kpi_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64,
     }
 }
 
-/// Lays out `{rows: [[trend, value, target, min, max, threshold1, threshold2, threshold3,
-/// previous]], formats, options}` in a `w`×`h` visual.
-pub fn layout(input: &Value, w: f64, h: f64) -> Out {
+/// The gauge `g` in a `w`×`h` box at the origin, in its style.
+fn draw_one(out: &mut Out, k: &Look, g: &G, input: &Value, w: f64, h: f64) {
     let o = options_of(input);
+    let trend = g.pts.len() >= 2 && opt_bool(o, "showTrend", true);
+    match o.get("gaugeStyle").and_then(Value::as_str) {
+        Some("bullet") => bullet_style(out, k, g, input, trend, w, h),
+        Some("kpi") => kpi_style(out, k, g, input, trend, w, h),
+        _ => arc_style(out, k, g, input, trend, w, h),
+    }
+}
+
+/// The rows of each small multiple, by the `multiples` cell's text in the order first seen (at
+/// most [`MAX_CELLS`]; rows of a later one are left out), a blank one named `(Blank)`; `None`
+/// when no row has a `multiples` value (one gauge of every row).
+fn multiples(input: &Value, rows: &[&[Value]]) -> Option<Vec<(String, Vec<usize>)>> {
+    if !rows
+        .iter()
+        .any(|r| r.get(MULTIPLES).is_some_and(|v| !v.is_null()))
+    {
+        return None;
+    }
+    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+    for (i, r) in rows.iter().enumerate() {
+        let mut name = cell_label(input, MULTIPLES, r.get(MULTIPLES));
+        if name.is_empty() {
+            name = if is_fr(input) { "(Vide)" } else { "(Blank)" }.to_string();
+        }
+        if let Some(g) = groups.iter_mut().find(|g| g.0 == name) {
+            g.1.push(i);
+        } else if groups.len() < MAX_CELLS {
+            groups.push((name, vec![i]));
+        }
+    }
+    Some(groups)
+}
+
+/// The grid of `n` cells in a `w`×`h` visual: its columns, and each cell's width and height.
+/// The columns give the largest of a cell's width and 1.5 times its height, whichever is the
+/// smaller (the fewest columns on a tie).
+fn grid(n: usize, w: f64, h: f64) -> (usize, f64, f64) {
+    let size = |c: usize| {
+        let r = n.div_ceil(c.max(1));
+        (
+            (w - GAP * (c as f64 - 1.0)) / c as f64,
+            (h - GAP * (r as f64 - 1.0)) / r as f64,
+        )
+    };
+    let mut best = (1, f64::NEG_INFINITY);
+    for c in 1..=n.max(1) {
+        let (cw, ch) = size(c);
+        let s = cw.min(ch * 1.5);
+        if s > best.1 {
+            best = (c, s);
+        }
+    }
+    let (cw, ch) = size(best.0);
+    (best.0, cw, ch)
+}
+
+/// Primitive `p` moved by (`dx`, `dy`).
+fn shifted(mut p: Prim, dx: f64, dy: f64) -> Prim {
+    let mv = |x: &mut f64, d: f64| *x = r2(*x + d);
+    match &mut p {
+        Prim::Rect { x, y, .. } | Prim::Text { x, y, .. } => {
+            mv(x, dx);
+            mv(y, dy);
+        }
+        Prim::Line { x1, y1, x2, y2, .. } => {
+            mv(x1, dx);
+            mv(y1, dy);
+            mv(x2, dx);
+            mv(y2, dy);
+        }
+        Prim::Path { points, .. } | Prim::Poly { points, .. } => {
+            for (x, y) in points.iter_mut() {
+                mv(x, dx);
+                mv(y, dy);
+            }
+        }
+        Prim::Circle { cx, cy, .. } => {
+            mv(cx, dx);
+            mv(cy, dy);
+        }
+    }
+    p
+}
+
+/// Lays out `{rows: [[trend, value, target, min, max, threshold1, threshold2, threshold3,
+/// previous, multiples]], formats, options}` in a `w`×`h` visual: one gauge, or with a
+/// `multiples` field a grid of gauges, one per value, each named above it.
+pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let k = look_of(input);
     let mut out = Out::default();
-    let Some(g) = prepare(input, &k) else {
+    let rows = rows_of(input, MAX_ROWS);
+    let Some(groups) = multiples(input, &rows) else {
+        let all: Vec<usize> = (0..rows.len()).collect();
+        let Some(g) = prepare(input, &k, &all) else {
+            return out;
+        };
+        if !(w >= 24.0 && h >= 24.0) {
+            return out;
+        }
+        k.push_card(&mut out.prims, w, h);
+        draw_one(&mut out, &k, &g, input, w, h);
         return out;
     };
-    if !(w >= 24.0 && h >= 24.0) {
+    let gauges: Vec<(String, Option<G>)> = groups
+        .into_iter()
+        .map(|(name, keep)| {
+            let g = prepare(input, &k, &keep);
+            (name, g)
+        })
+        .collect();
+    if !(w >= 24.0 && h >= 24.0) || gauges.iter().all(|g| g.1.is_none()) {
         return out;
     }
     k.push_card(&mut out.prims, w, h);
-    let trend = g.pts.len() >= 2 && opt_bool(o, "showTrend", true);
-    match o.get("gaugeStyle").and_then(Value::as_str) {
-        Some("bullet") => bullet_style(&mut out, &k, &g, input, trend, w, h),
-        Some("kpi") => kpi_style(&mut out, &k, &g, input, trend, w, h),
-        _ => arc_style(&mut out, &k, &g, input, trend, w, h),
+    let (cols, cw, ch) = grid(gauges.len(), w, h);
+    // the name's band over each gauge
+    let band = k.name + 6.0;
+    for (j, (name, g)) in gauges.iter().enumerate() {
+        let ox = (j % cols) as f64 * (cw + GAP);
+        let oy = (j / cols) as f64 * (ch + GAP);
+        let s = fit(name, k.name, cw - 2.0 * PAD);
+        if !s.is_empty() && ch >= band {
+            out.prims.push(text_w(
+                ox + cw / 2.0,
+                oy + 3.0 + k.name / 2.0,
+                s,
+                k.name,
+                k.label,
+                "middle",
+                0.0,
+                600,
+            ));
+        }
+        let Some(g) = g else {
+            continue;
+        };
+        if !(cw >= 24.0 && ch - band >= 24.0) {
+            continue;
+        }
+        let mut one = Out::default();
+        draw_one(&mut one, &k, g, input, cw, ch - band);
+        let base = out.prims.len() as u64;
+        out.prims
+            .extend(one.prims.into_iter().map(|p| shifted(p, ox, oy + band)));
+        for mut hit in one.hits {
+            if let Some(p) = hit.get("prim").and_then(Value::as_u64) {
+                hit["prim"] = json!(p + base);
+            }
+            out.hits.push(hit);
+        }
     }
     out
 }
@@ -878,7 +1046,14 @@ pub(crate) fn targets(out: &Out, ds: &Dataset, ctx: &Ctx<'_>) -> Vec<Target> {
         .and_then(|c| ds.cols.get(c))
         .map(|c| c.fmt.clone())
         .unwrap_or_default();
-    let value = |x: f64| full_format(x, &fmt, &ctx.loc).unwrap_or_else(|| num_text(ds, vc, x, ctx));
+    let value = |x: f64| {
+        if fmt.trim().is_empty() && x.is_finite() {
+            // without a format string, as the labels write numbers (`1 490` in French)
+            fmt_num(x, "", fr)
+        } else {
+            full_format(x, &fmt, &ctx.loc).unwrap_or_else(|| num_text(ds, vc, x, ctx))
+        }
+    };
     let value_name = vc
         .and_then(|c| ds.cols.get(c))
         .map(|c| c.name.clone())
@@ -902,6 +1077,7 @@ pub(crate) fn targets(out: &Out, ds: &Dataset, ctx: &Ctx<'_>) -> Vec<Target> {
         match h.get("part").and_then(Value::as_str) {
             Some("value") => {
                 if let Some(r) = row {
+                    tip.extend(tip_line(ds, role_col(ds, "multiples"), r, ctx));
                     tip.extend(tip_line(ds, role_col(ds, "trend"), r, ctx));
                 }
                 let v = num(h, "value").unwrap_or(f64::NAN);
@@ -924,6 +1100,9 @@ pub(crate) fn targets(out: &Out, ds: &Dataset, ctx: &Ctx<'_>) -> Vec<Target> {
                 }
             }
             Some("target") => {
+                if let Some(r) = row {
+                    tip.extend(tip_line(ds, role_col(ds, "multiples"), r, ctx));
+                }
                 tip.push((
                     word(ctx, "Target", "Cible"),
                     value(num(h, "value").unwrap_or(f64::NAN)),
@@ -931,6 +1110,7 @@ pub(crate) fn targets(out: &Out, ds: &Dataset, ctx: &Ctx<'_>) -> Vec<Target> {
             }
             Some("point") => {
                 if let Some(r) = row {
+                    tip.extend(tip_line(ds, role_col(ds, "multiples"), r, ctx));
                     tip.extend(tip_line(ds, role_col(ds, "trend"), r, ctx));
                 }
                 tip.push((value_name.clone(), value(num(h, "value").unwrap_or(f64::NAN))));
@@ -968,7 +1148,7 @@ mod tests {
 
     fn edges(input: Value) -> Vec<f64> {
         let k = look_of(&input);
-        prepare(&input, &k).map(|g| g.edges).unwrap_or_default()
+        prepare(&input, &k, &[0]).map(|g| g.edges).unwrap_or_default()
     }
 
     /// The range: roles before the format pane, a maximum above every value when none is given,

@@ -2,12 +2,14 @@
 // crates/render/src/bvis_box.rs.
 "use strict";
 
-import { Prim, clip, domain, inside, line, text } from "./spec";
-import { Data, Out, fade, PAD, col, fit, labelOf, labelWidth, num, optColor, optFlag, path, rows, scale, textOf, xAxis, yGrid, yLabels } from "./common";
+import { Prim, clip, domain, dressed, inside, line, shownOr, text } from "./spec";
+import { Data, Out, fade, PAD, col, density, fit, gutterExtra, labelOf, labelWidth, langIn, num, optColor, optFlag, path, poly, rowExtra, rows, scale, textAt, textOf, xAxis, yGrid, yLabels } from "./common";
 import { boxPlain, boxed, color, dot, lookOf, minimal, mix, pushCard } from "./runtime/style";
 
 export const MAX_BOXES = 100;
 export const MAX_OUTLIERS = 500;
+/** Points along each side of a violin. */
+const VIOLIN_POINTS = 32;
 
 export interface Stats {
     n: number;
@@ -118,6 +120,8 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
     const showMean = optFlag(o, "box", "mean", true);
     const showOut = optFlag(o, "box", "outliers", true);
     const horizontal = optFlag(o, "box", "horizontal", false);
+    const notch = optFlag(o, "box", "notch", false);
+    const violin = optFlag(o, "box", "violin", false);
     const boxes: { g: Group; s: Stats }[] = [];
     for (const g of groups(d)) {
         const s = stats(g.values);
@@ -129,9 +133,18 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
         return prims;
     }
     const hasCat = col(d, "category", 0) !== null;
+    const lang = langIn(d);
+    // the category names are the X axis's text, the values the Y axis's (whatever the orientation)
+    const tx = textAt(o, "x", k.tick, k.text);
+    const ty = textAt(o, "y", k.tick, k.text);
+    const showX = hasCat && shownOr(tx, true);
     const vals: number[] = [];
     for (const b of boxes) {
         vals.push(b.s.low, b.s.high);
+        if (violin) {
+            // a violin spans every value
+            vals.push(b.s.min, b.s.max);
+        }
         if (showMean) {
             vals.push(b.s.mean);
         }
@@ -144,11 +157,11 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
     const dom = domain(vals, false, null, null, 5);
     // horizontal: the category names in a column on the left, the values along the bottom
     const names = boxes.map((b) => clip(b.g.name, 24));
-    const lw = horizontal && hasCat ? labelWidth(names, k.tick, (w - 2 * PAD) * 0.4) : 0;
-    const left = horizontal ? PAD + lw : PAD + 36;
+    const lw = horizontal && showX ? labelWidth(names, tx.set.size, (w - 2 * PAD) * 0.4) : 0;
+    const left = horizontal ? PAD + lw : PAD + 36 + gutterExtra(k, ty, dom, lang);
     const right = w - PAD;
     const top = horizontal ? PAD : PAD + 6;
-    const bottom = horizontal ? h - PAD - 18 : h - PAD - (hasCat ? 18 : 0);
+    const bottom = horizontal ? h - PAD - 18 - rowExtra(k, ty) : h - PAD - (showX ? 18 + Math.max(tx.set.size - k.tick, 0) : 0);
     if (right - left < 8 || bottom - top < 8) {
         return prims;
     }
@@ -169,11 +182,36 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
         yGrid(prims, k, dom, left, right, top, bottom);
     }
     const step = (horizontal ? bottom - top : right - left) / boxes.length;
-    const bw = Math.min(step * 0.5, 48);
+    // with violins, each violin as wide as 80 % of its band (at most 96 px), the box a quarter of it
+    const vw = Math.min(step * 0.8, 96);
+    const bw = violin ? vw / 4 : Math.min(step * 0.5, 48);
+    const lineW = minimal(k) ? 1 : 1.5;
     for (let g = 0; g < boxes.length; g++) {
         const s = boxes[g].s;
         const c = (horizontal ? top : left) + step * (g + 0.5);
         const first = prims.length;
+        if (violin) {
+            const ds = density(boxes[g].g.values.map((v) => [v, 1]), s.min, s.max, VIOLIN_POINTS);
+            if (ds) {
+                let most = 0;
+                for (const y of ds) {
+                    most = Math.max(most, y);
+                }
+                if (most > 0) {
+                    const at = (i: number) => s.min + ((s.max - s.min) * i) / (VIOLIN_POINTS - 1);
+                    const half = (y: number) => ((y / most) * vw) / 2;
+                    const pts: number[][] = [];
+                    for (let i = 0; i < ds.length; i++) {
+                        pts.push(pt(at(i), c - half(ds[i])));
+                    }
+                    for (let i = ds.length - 1; i >= 0; i--) {
+                        pts.push(pt(at(i), c + half(ds[i])));
+                    }
+                    prims.push(poly(pts, fill, minimal(k) ? 0.2 : 0.16));
+                    prims.push(path(pts.concat([pts[0]]), fill, lineW));
+                }
+            }
+        }
         prims.push(seg(s.low, c, s.q1, c, whisker));
         prims.push(seg(s.q3, c, s.high, c, whisker));
         prims.push(seg(s.low, c - bw / 4, s.low, c + bw / 4, whisker));
@@ -181,12 +219,27 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
         const box = prims.length;
         const q1 = pt(s.q1, c - bw / 2);
         const q3 = pt(s.q3, c + bw / 2);
-        prims.push(boxed(k, Math.min(q1[0], q3[0]), Math.min(q1[1], q3[1]), Math.abs(q3[0] - q1[0]), Math.abs(q3[1] - q1[1]), fill));
-        if (plain) {
+        // a notch: the box narrows to half its width at the median, over median ± 1.58 IQR / √n
+        const nd = (1.58 * (s.q3 - s.q1)) / Math.sqrt(s.n);
+        const nLo = Math.max(s.median - nd, s.q1);
+        const nHi = Math.min(s.median + nd, s.q3);
+        const half = notch ? bw / 4 : bw / 2;
+        if (notch) {
+            const a = c - bw / 2;
+            const b = c + bw / 2;
+            const na = c - bw / 4;
+            const nb = c + bw / 4;
+            const pts = [pt(s.q1, a), pt(nLo, a), pt(s.median, na), pt(nHi, a), pt(s.q3, a), pt(s.q3, b), pt(nHi, b), pt(s.median, nb), pt(nLo, b), pt(s.q1, b)];
+            prims.push(poly(pts, fill, plain ? 0.3 : 0.22));
+            prims.push(path(pts.concat([pt(s.q1, a)]), fill, lineW));
+        } else {
+            prims.push(boxed(k, Math.min(q1[0], q3[0]), Math.min(q1[1], q3[1]), Math.abs(q3[0] - q1[0]), Math.abs(q3[1] - q1[1]), fill));
+        }
+        if (plain && !notch) {
             prims.push(path([pt(s.q3, c - bw / 2), pt(s.q3, c + bw / 2), pt(s.q1, c + bw / 2), pt(s.q1, c - bw / 2), pt(s.q3, c - bw / 2)], fill, 1));
         }
-        const ma = pt(s.median, c - bw / 2);
-        const mb = pt(s.median, c + bw / 2);
+        const ma = pt(s.median, c - half);
+        const mb = pt(s.median, c + half);
         prims.push(line(ma[0], ma[1], mb[0], mb[1], medianC, medianW));
         if (showMean) {
             const m = pt(s.mean, c);
@@ -210,22 +263,23 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
             }
         }
     }
+    const size = tx.set.size;
     if (horizontal) {
-        xAxis(prims, k, dom, left, right, bottom, w);
-        if (hasCat) {
+        xAxis(prims, k, dom, left, right, bottom, w, ty, lang);
+        if (showX) {
             for (let g = 0; g < boxes.length; g++) {
-                prims.push(text(left - 6, top + step * (g + 0.5), fit(names[g], lw - 6, k.tick), k.tick, k.text, "end", 0));
+                prims.push(dressed(text(left - 6, top + step * (g + 0.5), fit(names[g], lw - 6, size), size, k.text, "end", 0), tx));
             }
         }
         return prims;
     }
-    yLabels(prims, k, dom, left - 4, top, bottom);
+    yLabels(prims, k, dom, left - 4, top, bottom, ty, lang);
     prims.push(line(left, bottom, right, bottom, k.axis, 1));
-    if (hasCat) {
+    if (showX) {
         for (let g = 0; g < boxes.length; g++) {
             const cx = left + step * (g + 0.5);
-            const s = fit(boxes[g].g.name, step - 4, k.tick);
-            prims.push(text(inside(cx, s, k.tick, w), bottom + 9, s, k.tick, k.text, "middle", 0));
+            const s = fit(boxes[g].g.name, step - 4, size);
+            prims.push(dressed(text(inside(cx, s, size, w), bottom + 9 + (size - k.tick) / 2, s, size, k.text, "middle", 0), tx));
         }
     }
     return prims;

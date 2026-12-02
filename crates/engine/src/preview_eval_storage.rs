@@ -571,6 +571,10 @@ impl Engine<'_, '_> {
         blank_row: bool,
     ) -> Result<Option<Vec<u32>>, Fail> {
         let t = self.col_table(c)?;
+        // a hidden blank row is listed in filter arguments only: not kept by column
+        if self.hides_blank(t) {
+            return Ok(None);
+        }
         let n = self.rows(t)?;
         // (whatever the size: a scan per cell of a grouping by `c` adds up)
         if let Some(v) = self.values_of_one_code(fc, c, t, blank_row)? {
@@ -2396,6 +2400,12 @@ impl Engine<'_, '_> {
         if self.store.is_none() {
             return Ok(None);
         }
+        // a hidden blank row is listed in filter arguments only: not kept by columns
+        for c in cols {
+            if self.hides_blank(self.col_table(*c)?) {
+                return Ok(None);
+            }
+        }
         if let Some(t) = self.store_mut()?.all.get(cols) {
             let t = t.clone();
             // its codes, for this evaluation's lookups of its values
@@ -2772,8 +2782,19 @@ impl Engine<'_, '_> {
             fps.push(self.filter_fp(flt)?);
         }
         fps.sort_unstable();
-        let m = self.store_mut()?.measures;
+        let m = self.cache_tag()?;
         Ok(Some((format!("{m}\u{0}{f}\u{0}{args:?}"), fps, rel_key(s.fc))))
+    }
+
+    /// The measures' fingerprint in the keys of results kept by text, marked while View as's
+    /// hidden blank rows are listed (filter arguments), whose results differ.
+    fn cache_tag(&mut self) -> Result<String, Fail> {
+        let m = self.store_mut()?.measures;
+        Ok(if self.show_hidden_blank {
+            format!("{m}+hidden blank")
+        } else {
+            m.to_string()
+        })
     }
 
     pub(super) fn cached_table(&mut self, k: &(String, Vec<u64>, RelKey)) -> Result<Option<Tab>, Fail> {
@@ -2786,7 +2807,7 @@ impl Engine<'_, '_> {
 
     pub(super) fn keep_table(&mut self, k: (String, Vec<u64>, RelKey), t: &Tab) -> Result<(), Fail> {
         let cells = match t {
-            Tab::Tuples { cols, rows } => rows.len().saturating_mul(cols.len().max(1)),
+            Tab::Tuples { cols, rows, .. } => rows.len().saturating_mul(cols.len().max(1)),
             Tab::Rows { rows, .. } => rows.len(),
         };
         let store = self.store_mut()?;
@@ -2815,7 +2836,7 @@ impl Engine<'_, '_> {
             return Ok(None);
         }
         // kept between queries as the iterators' results (text and filter context)
-        let m = self.store_mut()?.measures;
+        let m = self.cache_tag()?;
         let key = if !s.env.is_empty() {
             None
         } else {
@@ -3008,7 +3029,7 @@ impl Engine<'_, '_> {
                 _ => return Ok(None),
             }
         }
-        let m = self.store_mut()?.measures;
+        let m = self.cache_tag()?;
         let mut fps = Vec::with_capacity(s.fc.filters.len());
         for f in &s.fc.filters {
             if !f.cols.is_empty() && f.cols.iter().all(|c| cols.contains(c)) {
@@ -3063,7 +3084,7 @@ impl Engine<'_, '_> {
         }
         // kept between queries when no variable is in scope (the expressions' text and the
         // filter context decide the result)
-        let m = self.store_mut()?.measures;
+        let m = self.cache_tag()?;
         let text = format!("{m}\u{0}{f}\u{0}{src:?}\u{0}{body:?}");
         let key = if !s.env.is_empty() {
             None

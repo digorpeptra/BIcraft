@@ -642,7 +642,7 @@ bicraft-cli ui --serve --workspace sales --view-id <view> ui.screenshot --out pa
 
 - **The control token.** New at each start (128 bits) and written, never printed, to an
   owner-only file: `--viewer-control-file F`, else `control-serve.json` next to the desktop's
-  settings (`%APPDATA%\BIcraft`, `~/.config/bicraft`), `{"kind": "serve", "url", "token",
+  settings (`%APPDATA%\BIcraft`, `~/Library/Application Support/BIcraft`, `~/.config/bicraft`), `{"kind": "serve", "url", "token",
   "pid"}` (`url`: `--public-url`, else the listen address); removed after the drain. An operator
   who supplies the token instead (a Kubernetes secret) sets `BICRAFT_VIEWER_CONTROL_TOKEN` (32
   to 256 visible ASCII characters); no file is written then unless `--viewer-control-file` is

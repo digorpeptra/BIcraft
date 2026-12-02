@@ -5,7 +5,7 @@
 // The TypeScript twin of crates/render/src/chart_pack/calendar.rs.
 "use strict";
 
-import { MS_PER_DAY, Out, PAD, Prim, cellNum, civilFromDays, daysFromCivil, est, fmtAuto, highlighted, hlNum, langOf, lerpColor, lookOfInput, optBool, optColor, optNum, optionsOf, parseIso, r2, rowsOf, text } from "./kit";
+import { MS_PER_DAY, Out, PAD, Prim, cellNum, civilFromDays, daysFromCivil, dressed, est, fmtAuto, highlighted, localNum, hlNum, langOf, lerpColor, lookOfInput, optBool, optColor, optNum, optionsOf, parseIso, r2, rowsOf, shownOr, text, textOpts } from "./kit";
 import { Look, color, dim, minimal, mix, part, pushCard, textW, tile } from "./runtime/style";
 
 export const MAX_ROWS = 4000;
@@ -84,6 +84,8 @@ interface Grid {
     empty: string;
     /** The highlighted part of each day (null: nothing is highlighted). */
     parts: Map<number, number> | null;
+    /** The text cards' settings (`{part: {key: value}}`): `x` the month and weekday names, `legend` its values. */
+    text: any;
 }
 
 /**
@@ -124,10 +126,13 @@ function modern(out: Out, lk: Look, g: Grid, days: Map<number, number[]>, row: (
     const p = out.prims;
     const years = g.lastYear - g.firstYear + 1;
     const tick = lk.tick;
+    const tx = textOpts(g.text, "x", tick, lk.text);
+    const tg = textOpts(g.text, "legend", tick, lk.text);
+    const showX = shownOr(tx, true);
     const wds = WEEKDAYS[lang];
     let gutter = est(yearLabel(g.lastYear, g.fiscal, lang), lk.name) + 10;
-    for (const s of wds) {
-        gutter = Math.max(gutter, est(s, tick - 1) + 10);
+    for (const s of showX ? wds : []) {
+        gutter = Math.max(gutter, est(s, tx.set.size - 1) + 10);
     }
     const hdr = tick + 10;
     const yearGap = 12;
@@ -165,8 +170,8 @@ function modern(out: Out, lk: Look, g: Grid, days: Map<number, number[]>, row: (
                 continue;
             }
             const col = Math.floor((Math.max(m0, z0) - start) / 7);
-            if (cw * 4 >= est(label, tick)) {
-                p.push(text(x0 + col * cw, top + hdr / 2, label, tick, lk.text, "start"));
+            if (showX && cw * 4 >= est(label, tx.set.size)) {
+                p.push(dressed(text(x0 + col * cw, top + hdr / 2, label, tx.set.size, lk.text, "start"), tx));
             }
             if (m0 > z0 && m >= 8) {
                 // the line between the month before and this one, along the gaps (cells of 8 px or more)
@@ -181,10 +186,10 @@ function modern(out: Out, lk: Look, g: Grid, days: Map<number, number[]>, row: (
                 }
             }
         }
-        if (ch >= 9) {
+        if (ch >= 9 && showX) {
             for (let k = 0; k < 3; k++) {
                 const r = 2 * k + (g.sundayFirst ? 1 : 0);
-                p.push(text(x0 - 8, ty + r * ch + (ch - gap) / 2, wds[k], tick - 1, lk.text, "end"));
+                p.push(dressed(text(x0 - 8, ty + r * ch + (ch - gap) / 2, wds[k], tx.set.size - 1, lk.text, "end"), tx));
             }
         }
         for (let z = z0; z <= z1; z++) {
@@ -201,18 +206,18 @@ function modern(out: Out, lk: Look, g: Grid, days: Map<number, number[]>, row: (
     }
     if (g.showLegend) {
         // the lowest value, five steps and the highest, right-aligned under the grid
-        const minText = fmtAuto(g.vmin);
-        const maxText = fmtAuto(g.vmax);
+        const minText = localNum(fmtAuto(g.vmin), lang);
+        const maxText = localNum(fmtAuto(g.vmax), lang);
         const s = 12;
         const ly = y0 + total + (legendH - s) / 2;
         const right = Math.min(x0 + gw - gap, w - PAD);
-        const xs = right - est(maxText, tick) - 6 - 5 * (s + 3) + 3;
-        if (xs - 6 - est(minText, tick) >= PAD) {
-            p.push(text(xs - 6, ly + s / 2, minText, tick, lk.text, "end"));
+        const xs = right - est(maxText, tg.set.size) - 6 - 5 * (s + 3) + 3;
+        if (xs - 6 - est(minText, tg.set.size) >= PAD) {
+            p.push(dressed(text(xs - 6, ly + s / 2, minText, tg.set.size, lk.text, "end"), tg));
             for (let k = 0; k < 5; k++) {
                 p.push(tile(lk, xs + k * (s + 3), ly, s, s, lerpColor(g.low, g.high, k / 4), 3, false));
             }
-            p.push(text(xs + 5 * (s + 3) - 3 + 6, ly + s / 2, maxText, tick, lk.text, "start"));
+            p.push(dressed(text(xs + 5 * (s + 3) - 3 + 6, ly + s / 2, maxText, tg.set.size, lk.text, "start"), tg));
         }
     }
 }
@@ -225,7 +230,11 @@ export function layoutCalendar(input: any, w: number, h: number): Out {
     const high = optColor(o, "high", minimal(lk) ? "#1F6F8B" : color(lk, 0));
     const low = optColor(o, "low", minimal(lk) ? "#D6E6EE" : mix(high, lk.night ? lk.surface : "#FFFFFF", 0.86));
     const empty = optColor(o, "empty", minimal(lk) ? "#EFEFEF" : lk.empty);
-    const showLegend = optBool(o, "showLegend", true);
+    const text9 = input ? input.text : undefined;
+    const showLegend = shownOr(textOpts(text9, "legend", 9, lk.text), optBool(o, "showLegend", true));
+    const tx9 = textOpts(text9, "x", 9, lk.text);
+    const tg9 = textOpts(text9, "legend", 9, lk.text);
+    const showX9 = shownOr(tx9, true);
     const monthsOnly = optBool(o, "monthsOnly", false);
     const sundayFirst = optBool(o, "sundayFirst", false);
     const weeksOnly = optBool(o, "weeksOnly", false);
@@ -308,7 +317,7 @@ export function layoutCalendar(input: any, w: number, h: number): Out {
     }
     if (!minimal(lk)) {
         // Modern and Bold: the cells fill the visual (calendar.rs `modern`)
-        const g: Grid = { firstYear, lastYear, weeks, sundayFirst, fiscal, showLegend, vmin, vmax, low, high, empty, parts };
+        const g: Grid = { firstYear, lastYear, weeks, sundayFirst, fiscal, showLegend, vmin, vmax, low, high, empty, parts, text: text9 };
         modern(out, lk, g, days, row, span, lang, w, h);
         return out;
     }
@@ -333,14 +342,14 @@ export function layoutCalendar(input: any, w: number, h: number): Out {
             const label = months[mon[2]];
             const m0 = mon[0];
             const m1 = mon[1];
-            if (c * 4 >= est(label, 9) && m1 >= z0 && m0 <= z1) {
+            if (showX9 && c * 4 >= est(label, tx9.set.size) && m1 >= z0 && m0 <= z1) {
                 const col = Math.floor((Math.max(m0, z0) - start) / 7);
-                p.push(text(x0 + col * c, top + 6, label, 9, lk.text, "start"));
+                p.push(dressed(text(x0 + col * c, top + 6, label, tx9.set.size, lk.text, "start"), tx9));
             }
         }
-        if (c >= 7) {
+        if (c >= 7 && showX9) {
             for (let k = 0; k < 3; k++) {
-                p.push(text(x0 - 4, top + 14 + (2 * k + (sundayFirst ? 1 : 0)) * c + cs / 2, wds[k], 9, lk.text, "end"));
+                p.push(dressed(text(x0 - 4, top + 14 + (2 * k + (sundayFirst ? 1 : 0)) * c + cs / 2, wds[k], tx9.set.size, lk.text, "end"), tx9));
             }
         }
         for (let z = z0; z <= z1; z++) {
@@ -358,15 +367,15 @@ export function layoutCalendar(input: any, w: number, h: number): Out {
     }
     if (showLegend) {
         const ly = h - PAD - 12;
-        const minText = fmtAuto(vmin);
-        const maxText = fmtAuto(vmax);
-        const xs = w - PAD - est(maxText, 9) - 4 - 5 * 12;
-        if (xs - 4 - est(minText, 9) >= PAD) {
-            p.push(text(xs - 4, ly + 5, minText, 9, lk.text, "end"));
+        const minText = localNum(fmtAuto(vmin), lang);
+        const maxText = localNum(fmtAuto(vmax), lang);
+        const xs = w - PAD - est(maxText, tg9.set.size) - 4 - 5 * 12;
+        if (xs - 4 - est(minText, tg9.set.size) >= PAD) {
+            p.push(dressed(text(xs - 4, ly + 5, minText, tg9.set.size, lk.text, "end"), tg9));
             for (let k = 0; k < 5; k++) {
                 p.push(tile(lk, xs + k * 12, ly, 10, 10, lerpColor(low, high, k / 4), 2, false));
             }
-            p.push(text(xs + 5 * 12 + 2, ly + 5, maxText, 9, lk.text, "start"));
+            p.push(dressed(text(xs + 5 * 12 + 2, ly + 5, maxText, tg9.set.size, lk.text, "start"), tg9));
         }
     }
     return out;

@@ -1192,6 +1192,7 @@ pub(crate) fn open(
     s.source = None;
     s.cache_abf = None;
     s.model = Some(imp.model);
+    crate::source_settings::forget_confirmation(s);
     s.model_error = None;
     s.dirty = true;
     s.report = None;

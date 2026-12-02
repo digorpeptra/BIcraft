@@ -29,6 +29,8 @@ tiny-skia = { version = "0.12", default-features = false, features = ["std", "pn
 egui_kittest = "0.37"
 # `BICRAFT_BLESS=1` rewrites the generated command table (registry_tests.rs).
 bicraft-env.workspace = true
+# The speed tests' memory figures on Linux (speed_ui_tests.rs).
+bicraft-mem.workspace = true
 # Tests build real snapshots with an engine session (never a normal dependency: the crate builds
 # for wasm32; xtask/src/layers.rs enforces it).
 bicraft-engine.workspace = true
@@ -38,6 +40,10 @@ bicraft-opc.workspace = true
 bicraft-auth = { workspace = true, features = ["fake-provider"] }
 # The scripted fake TDS server of the SQL Server source tests (get_data_ui_tests.rs).
 bicraft-sqlserver = { workspace = true, features = ["fake-server"] }
+# The scripted fake PostgreSQL server of the PostgreSQL source test (get_data_ui_tests.rs).
+bicraft-postgres = { workspace = true, features = ["fake-server"] }
+# The scripted fake MySQL server of the MySQL source test (get_data_ui_tests.rs).
+bicraft-mysql = { workspace = true, features = ["fake-server"] }
 # The test HTTP server of the Web and OData source tests (get_data_ui_tests.rs).
 bicraft-webdata = { workspace = true, features = ["fake-server"] }
 # Reads the cmaps of the app's fonts (every character of the UI has a glyph).

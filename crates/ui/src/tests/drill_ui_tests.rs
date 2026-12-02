@@ -382,6 +382,45 @@ fn plus_minus_while_editing_writes_the_report_and_undoes() {
     assert_eq!(snap(&h)["dirty"]["report"], false);
 }
 
+/// A click on a matrix row header selects its member (view.interact select), the right click
+/// keeping its menu (G29).
+#[test]
+fn a_click_on_a_matrix_row_header_selects_its_member() {
+    let mut h = app(Caps::DESKTOP);
+    let at = {
+        let (_, img) = h.state().shown.as_ref().unwrap_or_else(|| panic!("no page"));
+        let img = img.as_ref().unwrap_or_else(|e| panic!("{e}"));
+        let m = img
+            .hits
+            .iter()
+            .find(|x| {
+                x.visual == "matrix"
+                    && matches!(&x.action, bicraft_render::hits::HitAction::Menu(m) if m["path"] == json!(["Toys"]))
+            })
+            .unwrap_or_else(|| panic!("no row header"));
+        let (x, y, w, hh) = m.shape.bounds();
+        screen(&h, x + w - 4.0, y + hh / 2.0)
+    };
+    click(&mut h, at);
+    settle(&mut h);
+    let a = h
+        .state()
+        .last_action
+        .clone()
+        .unwrap_or_else(|| panic!("nothing sent"));
+    assert_eq!(a["action"], "select", "{a}");
+    assert_eq!(a["visual"], "matrix", "{a}");
+    assert_eq!(a["ctrl"], false, "{a}");
+    let point = a["point"].as_array().cloned().unwrap_or_default();
+    assert_eq!(point.len(), 1, "{a}");
+    assert_eq!(point[0]["v"], "Toys", "{a}");
+    assert!(
+        visual(&h, "matrix")["interaction"]["selected"]["points"].is_array(),
+        "{}",
+        visual(&h, "matrix")["interaction"]
+    );
+}
+
 #[test]
 fn right_click_expand_entire_level_and_the_header_icon_edit_the_matrix() {
     let mut h = app(Caps::DESKTOP);

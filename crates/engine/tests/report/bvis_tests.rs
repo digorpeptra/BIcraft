@@ -13,6 +13,7 @@ use bicraft_engine::bvis::{DEFS, def, layout_script, package_bytes};
 use bicraft_render::bvis;
 use serde_json::{Value, json};
 
+use crate::chart_pack_tests::english_marks;
 use crate::tempdir::TempDir;
 
 fn run(s: &mut Session, id: &str, params: Value) -> Value {
@@ -112,6 +113,7 @@ pub(crate) fn cases() -> Vec<(&'static str, &'static str, Value, Value, f64, f64
         col("start", "Revenue PY", json!([1_985_400, 2_120_300, 1_600_000, 1_802_000])),
         col("end", "Revenue", json!([2_400_000, 2_301_900, 1_712_400, 2_050_100]))
     ]});
+    let wide_fr = wide.clone();
     // date categories written with their column's format string (G110, 2026-11-24)
     let dated = |format: &str, locale: &str| {
         json!({"locale": locale, "columns": [
@@ -158,7 +160,104 @@ pub(crate) fn cases() -> Vec<(&'static str, &'static str, Value, Value, f64, f64
         hl_col("start", "2015", json!([62.5, 70, 55, 48]), json!([30, null, null, 48])),
         hl_col("end", "2025", json!([68, 66, null, 59.25]), json!([null, null, null, 20]))
     ]});
+    // the text cards' settings (G119), as the host hands them to the layout
+    let text = |o: Value, t: Value| {
+        let mut o = o;
+        o["$text"] = t;
+        o
+    };
+    let set = crate::chart_pack_tests::text_set;
+    let hidden = crate::chart_pack_tests::text_hidden;
     vec![
+        // the text cards (G119): sizes, colours, fonts, units; then every element hidden
+        (
+            "text_hist",
+            "histogram",
+            hist.clone(),
+            text(json!({"labels": {"show": true}}), set()),
+            360.0,
+            220.0,
+        ),
+        (
+            "text_hist_hidden",
+            "histogram",
+            hist.clone(),
+            text(json!({}), hidden()),
+            360.0,
+            220.0,
+        ),
+        (
+            "text_bullet",
+            "bullet",
+            bullets.clone(),
+            text(json!({}), set()),
+            360.0,
+            160.0,
+        ),
+        (
+            "text_bullet_vertical",
+            "bullet",
+            bullets.clone(),
+            text(json!({"style": {"vertical": true}}), set()),
+            320.0,
+            240.0,
+        ),
+        (
+            "text_bullet_hidden",
+            "bullet",
+            bullets.clone(),
+            text(json!({}), hidden()),
+            360.0,
+            160.0,
+        ),
+        (
+            "text_box",
+            "box_plot",
+            boxes.clone(),
+            text(json!({}), set()),
+            360.0,
+            240.0,
+        ),
+        (
+            "text_box_horizontal",
+            "box_plot",
+            boxes.clone(),
+            text(json!({"box": {"horizontal": true}}), set()),
+            360.0,
+            240.0,
+        ),
+        (
+            "text_box_hidden",
+            "box_plot",
+            boxes.clone(),
+            text(json!({}), hidden()),
+            360.0,
+            240.0,
+        ),
+        (
+            "text_dumbbell",
+            "dumbbell",
+            pairs.clone(),
+            text(json!({}), set()),
+            420.0,
+            220.0,
+        ),
+        (
+            "text_slope",
+            "dumbbell",
+            pairs.clone(),
+            text(json!({"style": {"slope": true}}), set()),
+            420.0,
+            240.0,
+        ),
+        (
+            "text_dumbbell_hidden",
+            "dumbbell",
+            pairs.clone(),
+            text(json!({}), hidden()),
+            420.0,
+            220.0,
+        ),
         (
             "hl_bullet",
             "bullet",
@@ -349,6 +448,39 @@ pub(crate) fn cases() -> Vec<(&'static str, &'static str, Value, Value, f64, f64
             320.0,
             200.0,
         ),
+        // density bars and the density curve (G110, 2026-12-02)
+        (
+            "hist_density",
+            "histogram",
+            hist.clone(),
+            json!({"bins": {"count": 8, "density": true}, "labels": {"show": true}}),
+            360.0,
+            220.0,
+        ),
+        (
+            "hist_density_curve",
+            "histogram",
+            hist.clone(),
+            json!({"bins": {"count": 8, "density": true, "curve": true}}),
+            360.0,
+            220.0,
+        ),
+        (
+            "hist_count_curve",
+            "histogram",
+            hist.clone(),
+            json!({"bins": {"size": 10, "curve": true}, "style": {"preset": "minimal"}}),
+            360.0,
+            220.0,
+        ),
+        (
+            "hist_cumulative_density",
+            "histogram",
+            hist.clone(),
+            json!({"bins": {"count": 6, "cumulative": true, "density": true, "curve": true}, "labels": {"show": true}}),
+            320.0,
+            200.0,
+        ),
         (
             "bullet_rows",
             "bullet",
@@ -395,6 +527,31 @@ pub(crate) fn cases() -> Vec<(&'static str, &'static str, Value, Value, f64, f64
             220.0,
         ),
         ("box_groups", "box_plot", boxes.clone(), json!({}), 360.0, 240.0),
+        // notches, violins and both (G110, 2026-12-02)
+        (
+            "box_notch",
+            "box_plot",
+            boxes.clone(),
+            json!({"box": {"notch": true}}),
+            360.0,
+            240.0,
+        ),
+        (
+            "box_violin",
+            "box_plot",
+            boxes.clone(),
+            json!({"box": {"violin": true}}),
+            360.0,
+            240.0,
+        ),
+        (
+            "box_violin_notch_horizontal",
+            "box_plot",
+            boxes.clone(),
+            json!({"box": {"violin": true, "notch": true, "horizontal": true}, "style": {"preset": "minimal"}}),
+            360.0,
+            220.0,
+        ),
         (
             "box_horizontal",
             "box_plot",
@@ -504,7 +661,89 @@ pub(crate) fn cases() -> Vec<(&'static str, &'static str, Value, Value, f64, f64
             160.0,
         ),
         ("dumbbell_empty", "dumbbell", json!({}), json!({}), 300.0, 160.0),
+        // a French host: every number the layouts write takes French marks, the density axis
+        // `0,015` and grouping `1 985 400` (Desktop 2.160.1151.0 showed `0.015`, 2026-12-02)
+        (
+            "hist_density_fr",
+            "histogram",
+            fr(&hist),
+            json!({"bins": {"count": 8, "density": true}, "labels": {"show": true}}),
+            360.0,
+            220.0,
+        ),
+        (
+            "bullet_rows_fr",
+            "bullet",
+            json!({"locale": "fr-FR", "columns": [
+                col("category", "Size", json!([1.5, 2, 1500])),
+                col("value", "Sales", json!([2700.5, 1200, 3100])),
+                col("target", "Target", json!([2500, 2000, null]))
+            ]}),
+            json!({"labels": {"show": true}}),
+            400.0,
+            200.0,
+        ),
+        (
+            "dumbbell_wide_values_fr",
+            "dumbbell",
+            fr(&wide_fr),
+            json!({}),
+            400.0,
+            216.0,
+        ),
+        (
+            "dumbbell_slope_fr",
+            "dumbbell",
+            fr(&wide_fr),
+            json!({"style": {"slope": true}}),
+            400.0,
+            216.0,
+        ),
     ]
+}
+
+/// `data` on a French host (`locale` fr-FR).
+fn fr(data: &Value) -> Value {
+    let mut d = data.clone();
+    d["locale"] = json!("fr-FR");
+    d
+}
+
+/// The text cards reach every one of these visuals (G119): each text case draws text in the
+/// cards' colours, and a case hiding every element draws fewer texts than without the cards.
+#[test]
+fn the_text_cards_reach_every_visual() {
+    let inks = ["#C00000", "#336699", "#663399", "#008000"];
+    let texts = |kind: &str, data: &Value, opts: &Value, w: f64, h: f64| -> Vec<Value> {
+        let out = bvis::layout_json(kind, &bvis::Data::from_json(data), opts, w, h);
+        out.as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["t"] == "text")
+            .cloned()
+            .collect()
+    };
+    let mut kinds = std::collections::BTreeSet::new();
+    for (name, kind, data, opts, w, h) in cases().into_iter().filter(|c| c.0.starts_with("text_")) {
+        let mut plain = opts.clone();
+        plain.as_object_mut().unwrap().remove("$text");
+        let (with, without) = (texts(kind, &data, &opts, w, h), texts(kind, &data, &plain, w, h));
+        if name.ends_with("_hidden") {
+            assert!(
+                with.len() < without.len(),
+                "{name}: {} texts, {} without the cards",
+                with.len(),
+                without.len()
+            );
+        } else {
+            let inked = with
+                .iter()
+                .any(|p| inks.contains(&p["fill"].as_str().unwrap_or("")));
+            assert!(inked, "{name}: no text in the cards' colours");
+            kinds.insert(kind);
+        }
+    }
+    assert_eq!(kinds.len(), DEFS.len(), "{kinds:?}");
 }
 
 fn golden_path() -> PathBuf {
@@ -604,6 +843,29 @@ fn the_rust_layouts_match_the_golden_file() {
 }
 
 /// What the cases must show, read off the primitives.
+/// Every number a layout on a French host writes takes French marks (G110: the density axis
+/// wrote `0.015` in French in Desktop 2.160.1151.0, 2026-12-02).
+#[test]
+fn french_layouts_write_french_marks() {
+    let mut errors = Vec::new();
+    for (name, kind, data, opts, w, h) in cases() {
+        if data["locale"].as_str().is_some_and(|l| l.starts_with("fr")) {
+            let out = bvis::layout_json(kind, &bvis::Data::from_json(&data), &opts, w, h);
+            for t in english_marks(&out) {
+                errors.push(format!("{name}: {t:?}"));
+            }
+        }
+    }
+    assert!(
+        errors.is_empty(),
+        "{}",
+        errors.join(
+            "
+"
+        )
+    );
+}
+
 #[test]
 fn the_layouts_draw_what_the_data_says() {
     let r = rust_results();
@@ -664,6 +926,76 @@ fn the_layouts_draw_what_the_data_says() {
         .map(|p| p["y"].as_f64().unwrap())
         .collect();
     assert!(tops.windows(2).all(|w| w[1] <= w[0] + 0.01), "{tops:?}");
+    // density (G110): the bars' areas add up to 1, the cumulative shares end at 1, a curve is a
+    // path of many points over the bars, none in cumulative mode
+    let units = |name: &str| {
+        let (_, kind, data, opts, w, h) = cases().into_iter().find(|c| c.0 == name).unwrap();
+        bvis::layout_units(kind, &bvis::Data::from_json(&data), &opts, w, h)
+            .unwrap()
+            .1
+            .units
+    };
+    let area: f64 = units("hist_density")
+        .iter()
+        .map(|u| u.stats[4] * (u.stats[1] - u.stats[0]))
+        .sum();
+    assert!((area - 1.0).abs() < 1e-9, "density area {area}");
+    let last = units("hist_cumulative_density");
+    assert!((last.last().unwrap().stats[4] - 1.0).abs() < 1e-9);
+    let curves = |name: &str| count(name, "path", &|p| p["points"].as_array().unwrap().len() >= 32);
+    assert_eq!(curves("hist_density_curve"), 1);
+    assert_eq!(curves("hist_count_curve"), 1);
+    assert_eq!(curves("hist_density"), 0);
+    assert_eq!(curves("hist_cumulative_density"), 0);
+    // notches (G110): each box is a ten-point outline, its median line half the box's width
+    assert_eq!(
+        count("box_notch", "poly", &|p| p["points"].as_array().unwrap().len()
+            == 10),
+        3
+    );
+    let medians = |name: &str| -> Vec<f64> {
+        r[name]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["t"] == "line" && p["width"] == 2.5)
+            .map(|p| (p["x2"].as_f64().unwrap() - p["x1"].as_f64().unwrap()).abs())
+            .collect()
+    };
+    let (plain, notched) = (medians("box_groups"), medians("box_notch"));
+    assert_eq!(plain.len(), 3);
+    for (a, b) in plain.iter().zip(&notched) {
+        assert!((a / 2.0 - b).abs() < 0.02, "{plain:?} {notched:?}");
+    }
+    // violins (G110): one per box whose values spread (not Gamma's single value), wider than the box
+    let violins: Vec<f64> = r["box_violin"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["t"] == "poly")
+        .map(|p| {
+            let xs: Vec<f64> = p["points"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|q| q[0].as_f64().unwrap())
+                .collect();
+            xs.iter().copied().fold(f64::MIN, f64::max) - xs.iter().copied().fold(f64::MAX, f64::min)
+        })
+        .collect();
+    assert_eq!(violins.len(), 2, "{violins:?}");
+    let boxes_w: Vec<f64> = r["box_violin"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["t"] == "rect" && p["role"] != "card")
+        .map(|p| p["w"].as_f64().unwrap())
+        .collect();
+    assert!(
+        violins.iter().all(|v| boxes_w.iter().all(|b| v > b)),
+        "{violins:?} {boxes_w:?}"
+    );
+    assert_eq!(count("box_violin_notch_horizontal", "poly", &|_| true), 2 + 3);
     // vertical bullets: the names below, the value bars standing; horizontal boxes: names on the left
     assert_eq!(
         count("bullet_vertical", "text", &|p| p["text"] == "North"

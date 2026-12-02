@@ -320,10 +320,12 @@ Only the needed subset is kept, as generated Rust data (`tools/locale-oracle/gen
 license text is in `crates/locale/LICENSE-UNICODE` and the provenance in
 `crates/locale/SOURCE.txt`. See `docs/formats/locales.md`.
 
-## HTTPS client of the Databricks, Web and OData connectors, TLS of the SQL Server connector
+## HTTPS client of the Databricks, Web and OData connectors, TLS of the SQL Server, PostgreSQL and MySQL connectors
 
-`crates/databricks`, `crates/webdata` and `crates/sqlserver` (which uses `rustls`, `ring` and
-`webpki-roots` directly for TDS encryption), and so the `bicraft-cli` binary, link these crates from
+`crates/databricks`, `crates/webdata`, `crates/sqlserver`, `crates/postgres` and `crates/mysql` (which use
+`rustls`, `ring` and `webpki-roots` directly for TDS, PostgreSQL and MySQL encryption; `crates/postgres`
+also uses `ring` for SCRAM-SHA-256, `base64` and `md5` (MIT OR Apache-2.0) for its sign-in exchanges,
+`crates/mysql` `ring` for the SHA-1 and SHA-256 of its sign-in exchanges), and so the `bicraft-cli` binary, link these crates from
 crates.io, under their own permissive licences (no source was copied); `crates/webdata` also
 reads OData `$metadata` with `roxmltree` (MIT OR Apache-2.0), already linked for SVG:
 
@@ -370,3 +372,13 @@ copied):
 | Crate | Licence |
 |---|---|
 | `yaml-rust2`, `arraydeque`, `hashlink` | MIT OR Apache-2.0 |
+
+## ZSTD decoder of the Parquet reader
+
+`crates/parquet` (`bicraft-parquet`, which reads Parquet files for `Parquet.Document`), and so
+every binary that evaluates Power Query M, links this crate from crates.io, unmodified and under
+its own permissive licence (no source was copied); GZIP pages use `flate2`, already linked:
+
+| Crate | Licence |
+|---|---|
+| `ruzstd` | MIT |

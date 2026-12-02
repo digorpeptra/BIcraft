@@ -273,3 +273,65 @@ fn functions_round_trip_through_tmdl_tmsl_and_pbix() {
         assert_eq!(v["valid"], false, "{format}: {v}");
     }
 }
+
+/// G97: a rename reaches the report-level measures' calls, in the same undo step.
+#[test]
+fn rename_follows_into_report_measures() {
+    let mut s = shop();
+    run(
+        &mut s,
+        "function.add",
+        json!({"name": "Twice", "expression": "(x : NUMERIC) => x * 2"}),
+    );
+    run(&mut s, "report.new", json!({}));
+    run(
+        &mut s,
+        "report_measure.add",
+        json!({"table": "Sales", "name": "Doubled", "expression": "Twice([Total])"}),
+    );
+    let expr = |s: &mut Session| {
+        let l = run(s, "report_measure.list", json!({}));
+        l["measures"][0]["expression"].as_str().unwrap().to_string()
+    };
+    let r = run(
+        &mut s,
+        "function.rename",
+        json!({"name": "twice", "new_name": "Math.Double"}),
+    );
+    assert_eq!(r["report_calls_rewritten"][0]["name"], "Doubled", "{r}");
+    assert_eq!(expr(&mut s), "Math.Double([Total])");
+    let l = run(&mut s, "report_measure.list", json!({}));
+    assert_ne!(l["measures"][0]["valid"], false, "{l}");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(expr(&mut s), "Twice([Total])");
+}
+
+/// G97: `model.validate` lists a function whose body stopped validating after a model change.
+#[test]
+fn validate_lists_a_function_that_stops_validating() {
+    let mut s = shop();
+    run(
+        &mut s,
+        "function.add",
+        json!({"name": "AllAmount", "expression": "() => SUM(Sales[Amount])"}),
+    );
+    let v = run(&mut s, "model.validate", json!({}));
+    assert_eq!(v["valid"], true, "{v}");
+    // the column goes; the function's body no longer binds
+    run(
+        &mut s,
+        "column.remove",
+        json!({"table": "Sales", "name": "Amount", "force": true}),
+    );
+    let v = run(&mut s, "model.validate", json!({}));
+    assert_eq!(v["valid"], false, "{v}");
+    let listed = v["objects_with_diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["kind"] == "function")
+        .cloned()
+        .unwrap_or_else(|| panic!("no function listed: {v}"));
+    assert_eq!(listed["name"], "AllAmount");
+    assert_eq!(listed["valid"], false);
+}

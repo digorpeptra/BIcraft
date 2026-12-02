@@ -974,7 +974,7 @@ fn set(app: &mut App, p: &Value) -> Result<Option<(String, Value)>, String> {
             .as_str()
             .and_then(|s| RTab::ALL.into_iter().find(|x| tab_name(*x) == s))
             .ok_or(
-                "`ribbonTab` is file, home, report, model, data, analyze, view, visual, table or measure",
+                "`ribbonTab` is file, home, insert, report, model, design, analyze, view, optimize, visual, table or measure",
             )?;
         if rt != RTab::File && !ribbon::tabs(app).contains(&rt) {
             return Err(format!(
@@ -1177,7 +1177,7 @@ pub fn tab_name(t: RTab) -> &'static str {
         RTab::Insert => "insert",
         RTab::Report => "report",
         RTab::Model => "model",
-        RTab::Data => "data",
+        RTab::Design => "design",
         RTab::Analyze => "analyze",
         RTab::View => "view",
         RTab::Optimize => "optimize",

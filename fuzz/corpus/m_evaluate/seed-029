@@ -1,0 +1,1 @@
+let t = type table [A = number, B = nullable text] meta [Documentation.Name = "x"] in Value.ReplaceType(#table({"A","B"}, {{1, "a"}}), t)

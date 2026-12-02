@@ -6,11 +6,21 @@
 // here touches the browser, so the tests run the layouts under Node.
 "use strict";
 
-import { dateText, fmtAuto, fmtFixed, parseIso, r2 } from "./spec";
+import { TextOpts, dateText, dressed, fmtAuto, fmtFixed, localNum, paneText, parseIso, r2, shownOr, textOpts, unitText } from "./spec";
 import { Look, lookFlat, swatch } from "./runtime/style";
 import { dateLabel } from "./runtime/format";
 
-export { dateText, fmtAuto, fmtFixed, parseIso, r2 };
+export { dateText, dressed, fmtAuto, fmtFixed, localNum, paneText, parseIso, r2, shownOr, textOpts, unitText };
+
+/** Text element `part`'s settings from the input's `text` (the text cards), `size` and `color` by default. */
+export function textIn(input: any, part: string, size: number, color: string): TextOpts {
+    return textOpts(input ? input.text : undefined, part, size, color);
+}
+
+/** The height a legend row of text `t` takes beyond the look's (larger text only). */
+export function legendExtra(k: Look, t: TextOpts): number {
+    return Math.max(t.set.size - k.name, 0);
+}
 
 /** A drawing primitive (`t`: rect, line, poly, circle, text), in the visual's pixels. */
 export type Prim = { [key: string]: any };
@@ -80,7 +90,8 @@ export function cellLabel(input: any, k: number, v: any): string {
             return l;
         }
     }
-    return cellText(v);
+    // a number with the culture's marks (`1,5` in French)
+    return typeof v === "number" ? localNum(cellText(v), langOf(input)) : cellText(v);
 }
 
 export function cellNum(v: any): number | null {
@@ -123,6 +134,12 @@ export function langOf(input: any): string {
 export function optNum(o: any, k: string, lo: number, hi: number, def: number): number {
     const v = o[k];
     return typeof v === "number" && isFinite(v) ? Math.min(Math.max(v, lo), hi) : def;
+}
+
+/** A number option within ±1e15 as set, else null (an axis end left automatic). */
+export function optNumOrNull(o: any, k: string): number | null {
+    const v = o[k];
+    return typeof v === "number" && isFinite(v) && Math.abs(v) <= 1e15 ? v : null;
 }
 
 export function optBool(o: any, k: string, def: boolean): boolean {
@@ -215,20 +232,22 @@ export function civilFromDays(z: number): number[] {
 }
 
 /**
- * A legend row at `y` (swatch 10×10 and name in 11 px), from `x0`, items dropped once the row is
- * full. Returns the primitives' count.
+ * A legend row at `y` (swatch 10×10 and name in the legend's text `t`), from `x0`, items dropped
+ * once the row is full. Returns the primitives' count.
  */
-export function legend(out: Prim[], k: Look, names: string[], colors: string[], x0: number, y: number, right: number): number {
+export function legend(out: Prim[], k: Look, names: string[], colors: string[], x0: number, y: number, right: number, t: TextOpts): number {
     let x = x0;
     let n = 0;
+    const size = t.set.size;
+    const cy = y + 5 + legendExtra(k, t) / 2;
     for (let i = 0; i < names.length; i++) {
-        const name = fit(names[i], k.name, 140);
-        const wd = 14 + est(name, k.name);
+        const name = fit(names[i], size, 140);
+        const wd = 14 + est(name, size);
         if (x + wd > right) {
             break;
         }
-        out.push(swatch(k, x, y, 10, colors[i]));
-        out.push(text(x + 14, y + 5, name, k.name, k.label, "start"));
+        out.push(swatch(k, x, cy - 5, 10, colors[i]));
+        out.push(dressed(text(x + 14, cy, name, size, k.label, "start"), t));
         x += wd + 14;
         n += 2;
     }
@@ -261,6 +280,12 @@ export function compact(v: number, d: number | null): string {
         return scaled(v / 1e3, "K");
     }
     return d === null ? fmtAuto(v) : fmtFixed(v, d);
+}
+
+/** A share in percent with `d` decimals: `42%`, `42,5 %` in French (a no-break space). */
+export function pctLabel(v: number, d: number, fr: boolean): string {
+    const s = fmtFixed(v, d);
+    return fr ? localNum(s, "fr") + "\u00a0%" : s + "%";
 }
 
 /** Most dashes one call draws. */

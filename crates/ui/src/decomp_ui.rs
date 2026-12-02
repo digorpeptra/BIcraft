@@ -3,7 +3,9 @@
 //! tree, reachable with Tab and clicked with Enter or Space, and sending the same action as a
 //! click on the drawn control (the hit map of `bicraft_render::decomp`). The "+" opens the
 //! "Expand by" popup ([`popup`]): "High value", "Low value" and the fields left, each a
-//! `view.interact` `decomp_expand` action.
+//! `view.interact` `decomp_expand` action. A key influencers estimate's rows (G33) are such
+//! controls too: each named by the text it shows, selected while it is the one drilled into, and
+//! Enter or Space drills into it (`key_influencers_select`), the change said in the status bar.
 
 use egui::{Pos2, Rect, Sense, Ui, Vec2};
 use serde_json::Value;
@@ -16,11 +18,13 @@ use bicraft_render::hits::{Hit, HitAction};
 /// Most controls laid over one page.
 const MAX_CONTROLS: usize = 500;
 
-/// One control: its visual, report rectangle, label and what a click does.
+/// One control: its visual, report rectangle, label, whether it is selected (`None`: not a
+/// selectable control) and what a click does.
 struct Control {
     visual: String,
     rect: Rect,
     label: String,
+    selected: Option<bool>,
     action: HitAction,
 }
 
@@ -89,6 +93,7 @@ fn controls(app: &App) -> Vec<Control> {
             break;
         }
         let v = snap.and_then(|s| visual(s, &h.visual));
+        let mut selected = None;
         let label = match &h.action {
             HitAction::Popup(p) if p.get("kind").and_then(Value::as_str) == Some("decomp_expand") => {
                 // the member it opens a level under (none: the root)
@@ -109,6 +114,21 @@ fn controls(app: &App) -> Vec<Control> {
                 }
             }
             HitAction::Send { action, .. } => match action.get("action").and_then(Value::as_str) {
+                Some("key_influencers_select") => {
+                    // an influencer row (G33): named by the text it shows (its tooltip's value),
+                    // selected while the snapshot's `key_influencers.selected` is its rank (none: the
+                    // first)
+                    let Some(text) = h.tip.first().map(|t| clip(&t.1, 120)) else {
+                        continue;
+                    };
+                    let shown = v
+                        .and_then(|v| v.get("key_influencers"))
+                        .and_then(|k| k.get("selected"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    selected = Some(action.get("index").and_then(Value::as_u64) == Some(shown));
+                    text
+                }
                 Some("decomp_collapse") if is_cross(h) => {
                     let level = action.get("level").and_then(Value::as_u64).unwrap_or(0);
                     format!(
@@ -157,6 +177,7 @@ fn controls(app: &App) -> Vec<Control> {
             visual: h.visual.clone(),
             rect: rect_of(h),
             label,
+            selected,
             action: h.action.clone(),
         });
     }
@@ -196,7 +217,7 @@ fn bars_middle(hits: &[Hit], visual: &str) -> f32 {
 pub fn buttons(app: &mut App, ui: &Ui, page_rect: Rect, zoom: f32) -> bool {
     let to_screen = |r: Rect| Rect::from_min_size(page_rect.min + r.min.to_vec2() * zoom, r.size() * zoom);
     let mut on = false;
-    let mut clicked: Option<(HitAction, Pos2)> = None;
+    let mut clicked: Option<(HitAction, Pos2, Option<String>)> = None;
     for (k, c) in controls(app).into_iter().enumerate() {
         let screen = to_screen(c.rect);
         if !page_rect.intersects(screen) {
@@ -205,7 +226,11 @@ pub fn buttons(app: &mut App, ui: &Ui, page_rect: Rect, zoom: f32) -> bool {
         let id = ui.scope_id().with(("bicraft-decomp", &c.visual, k));
         let resp = ui.interact(screen, id, Sense::click());
         let label = c.label.clone();
-        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
+        let selected = c.selected;
+        resp.widget_info(|| match selected {
+            Some(s) => egui::WidgetInfo::selected(egui::Role::Button, true, s, &label),
+            None => egui::WidgetInfo::labeled(egui::Role::Button, true, &label),
+        });
         if resp.has_focus() {
             let tokens = crate::theme::Tokens::get(ui.ctx());
             ui.painter().rect_stroke(
@@ -220,15 +245,23 @@ pub fn buttons(app: &mut App, ui: &Ui, page_rect: Rect, zoom: f32) -> bool {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         if resp.on_hover_text(&c.label).clicked() {
-            clicked = Some((c.action, screen.left_bottom()));
+            // a selectable control changes what is shown away from it: say so
+            let say = selected.map(|_| c.label.clone());
+            clicked = Some((c.action, screen.left_bottom(), say));
         }
     }
     match clicked {
-        Some((HitAction::Send { action, .. }, _)) => {
+        Some((HitAction::Send { action, .. }, _, say)) => {
             app.popup = None;
             app.interact(action);
+            if let Some(label) = say {
+                app.status = format!(
+                    "{}: {label}",
+                    app.lang.t("Influencer shown", "Influenceur affiché")
+                );
+            }
         }
-        Some((HitAction::Popup(spec), at)) => app.open_popup(spec, at),
+        Some((HitAction::Popup(spec), at, _)) => app.open_popup(spec, at),
         _ => {}
     }
     on

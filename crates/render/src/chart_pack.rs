@@ -17,7 +17,7 @@ use crate::canvas::Canvas;
 use crate::charts::Bx;
 use crate::data::{Ctx, Dataset, get, sk};
 use crate::look::Look;
-use crate::spec::{Prim, fmt_auto, r2};
+use crate::spec::{Prim, TextOpts, dressed, fmt_auto, r2, text_opts};
 
 pub mod calendar;
 pub mod gauge;
@@ -48,11 +48,11 @@ pub const KINDS: &[&str] = &[
 /// The data roles each kind reads, in the order of its input's cells.
 pub fn roles(kind: &str) -> &'static [&'static str] {
     match kind {
-        "org" => &["id", "parent", "label", "value"],
+        "org" => &["id", "parent", "label", "value", "image"],
         "venn" => &["item", "set"],
         "mekko" => &["category", "series", "value"],
         "calendar" => &["date", "value"],
-        "sankey" => &["source", "destination", "weight"],
+        "sankey" => &["source", "destination", "weight", "steps"],
         "scatter" => &["details", "legend", "x", "y", "size"],
         "linearea" => &["axis", "series", "value", "value2"],
         "waterfall" => &["category", "group", "subtotal", "target", "values"],
@@ -66,6 +66,7 @@ pub fn roles(kind: &str) -> &'static [&'static str] {
             "threshold2",
             "threshold3",
             "previous",
+            "multiples",
         ],
         _ => &[],
     }
@@ -76,6 +77,7 @@ pub fn roles(kind: &str) -> &'static [&'static str] {
 pub fn multi_role(kind: &str) -> Option<(&'static str, usize)> {
     match kind {
         "waterfall" => Some(("values", waterfall::MAX_MEASURES)),
+        "sankey" => Some(("steps", sankey::MAX_STEPS)),
         _ => None,
     }
 }
@@ -196,7 +198,12 @@ pub(crate) fn cell_label(input: &Value, k: usize, v: Option<&Value>) -> String {
     {
         return l;
     }
-    cell_text(v)
+    match v {
+        Some(Value::Number(_)) => {
+            crate::spec::local_num(&cell_text(v), if is_fr(input) { "fr" } else { "en" })
+        }
+        _ => cell_text(v),
+    }
 }
 
 pub(crate) fn cell_num(v: Option<&Value>) -> Option<f64> {
@@ -264,6 +271,14 @@ pub(crate) fn opt_num(o: &Value, k: &str, lo: f64, hi: f64, def: f64) -> f64 {
         .and_then(Value::as_f64)
         .filter(|x| x.is_finite())
         .map_or(def, |v| v.max(lo).min(hi))
+}
+
+/// A number option within ±1e15 as set, else none (an axis end left automatic; kit.ts
+/// `optNumOrNull`).
+pub(crate) fn opt_num_or_none(o: &Value, k: &str) -> Option<f64> {
+    o.get(k)
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && v.abs() <= 1e15)
 }
 
 pub(crate) fn opt_bool(o: &Value, k: &str, def: bool) -> bool {
@@ -365,8 +380,19 @@ pub(crate) fn lerp_color(a: &str, b: &str, t: f64) -> String {
     format!("#{:02X}{:02X}{:02X}", ch(a.0, b.0), ch(a.1, b.1), ch(a.2, b.2))
 }
 
-/// A legend row at `y` (swatch 10×10 and name in 11 px) from `x0`, items dropped once the row
-/// is full.
+/// Text element `part`'s settings from the input's `text` (the text cards), `size` and `color`
+/// by default (kit.ts `textIn`).
+pub(crate) fn text_in(input: &Value, part: &str, size: f64, color: &str) -> TextOpts {
+    text_opts(input.get("text").unwrap_or(&Value::Null), part, size, color)
+}
+
+/// The height a legend row of text `t` takes beyond the look's (larger text only).
+pub(crate) fn legend_extra(k: &Look, t: &TextOpts) -> f64 {
+    (t.set.size - k.name).max(0.0)
+}
+
+/// A legend row at `y` (swatch 10×10 and name in the legend's text `t`) from `x0`, items
+/// dropped once the row is full.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn legend(
     out: &mut Vec<Prim>,
@@ -376,16 +402,19 @@ pub(crate) fn legend(
     x0: f64,
     y: f64,
     right: f64,
+    t: &TextOpts,
 ) {
     let mut x = x0;
+    let size = t.set.size;
+    let cy = y + 5.0 + legend_extra(k, t) / 2.0;
     for (name, color) in names.iter().zip(colors) {
-        let name = fit(name, k.name, 140.0);
-        let wd = 14.0 + est(&name, k.name);
+        let name = fit(name, size, 140.0);
+        let wd = 14.0 + est(&name, size);
         if x + wd > right {
             break;
         }
-        out.push(k.swatch(x, y, 10.0, color));
-        out.push(text(x + 14.0, y + 5.0, name, k.name, k.label, "start"));
+        out.push(k.swatch(x, cy - 5.0, 10.0, color));
+        out.push(dressed(text(x + 14.0, cy, name, size, k.label, "start"), t));
         x += wd + 14.0;
     }
 }
@@ -402,6 +431,16 @@ pub(crate) fn opt_text(o: &Value, k: &str, max: usize) -> String {
         .and_then(Value::as_str)
         .map(|s| s.chars().take(max).collect())
         .unwrap_or_default()
+}
+
+/// A share in percent with `d` decimals: `42%`, `42,5 %` in French (a no-break space).
+pub(crate) fn pct_label(v: f64, d: u32, fr: bool) -> String {
+    let s = crate::spec::fmt_fixed(v, d);
+    if fr {
+        format!("{}\u{a0}%", crate::spec::local_num(&s, "fr"))
+    } else {
+        format!("{s}%")
+    }
 }
 
 /// A number short enough for an axis or a label: thousands as K, millions as M, billions as B
@@ -538,6 +577,10 @@ pub fn input_of(v: &Value, ds: &Dataset, lang: &str) -> Value {
         "options": get(cp, "options"),
         "lang": if lang.to_ascii_lowercase().starts_with("fr") { "fr" } else { "en" },
     });
+    // the text cards' settings (`{part: {key: value}}`)
+    if let Some(t) = cp.get("text").filter(|t| t.is_object()) {
+        input["text"] = t.clone();
+    }
     // today, as the snapshot resolved it (Line / Area+'s forecast from today)
     if let Some(t) = cp.get("today").and_then(Value::as_f64).filter(|t| t.is_finite()) {
         input["today"] = json!(t);
@@ -595,8 +638,8 @@ pub(crate) fn body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_
         "scatter" => &["details", "legend"],
         "linearea" => &["axis", "series"],
         "waterfall" => &["category", "group", "subtotal"],
-        "gauge" => &["trend"],
-        _ => &["source", "destination"],
+        "gauge" => &["trend", "multiples"],
+        _ => &["source", "destination", "steps"],
     };
     let ids = crate::own_hits::id_cols(ds, id_roles);
     crate::own_hits::draw(cv, &out.prims, &targets, v, ds, &ids, ctx);
@@ -798,8 +841,9 @@ fn targets(
                 let value = |x: f64| num_text(ds, wc, x, ctx);
                 if h.get("link").is_some() {
                     let (src, dst) = (s(h, "source"), s(h, "target"));
+                    // the rows whose path runs through the link (G113: through their steps)
                     let sel = (0..rows.len())
-                        .filter(|r| text_at(*r, 0) == src && text_at(*r, 1) == dst)
+                        .filter(|r| rows.get(*r).is_some_and(|x| sankey::path_links(x, &src, &dst)))
                         .collect();
                     let tip = vec![
                         (field(0, "Source", "Source"), s(h, "sourceLabel")),
@@ -810,7 +854,10 @@ fn targets(
                 } else {
                     let name = s(h, "name");
                     let sel = (0..rows.len())
-                        .filter(|r| text_at(*r, 0) == name || text_at(*r, 1) == name)
+                        .filter(|r| {
+                            rows.get(*r)
+                                .is_some_and(|x| sankey::path_of(x).iter().any(|(_, t)| *t == name))
+                        })
                         .collect();
                     let mut tip = vec![(word(ctx, "Node", "Nœud"), s(h, "label"))];
                     for (k, en, fr) in [

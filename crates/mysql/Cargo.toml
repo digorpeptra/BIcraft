@@ -1,0 +1,31 @@
+[package]
+name = "bicraft-mysql"
+description = "MySQL connector of BIcraft's Power Query evaluator (client/server protocol over TLS; caching_sha2_password and mysql_native_password sign-in), run only when explicitly allowed"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
+
+[features]
+# A scripted MySQL server on 127.0.0.1 for the tests of this crate and of the engine (src/fake.rs).
+fake-server = []
+
+[dependencies]
+bicraft-data.workspace = true
+bicraft-env.workspace = true
+# TLS without an async runtime and without OpenSSL, configured as crates/postgres does: rustls
+# with ring and the bundled Mozilla roots. ring also gives the sign-in its SHA-1 and SHA-256.
+# Licences: Apache-2.0/ISC/MIT (rustls), Apache-2.0 AND ISC (ring), CDLA-Permissive-2.0
+# (webpki-roots); THIRD_PARTY_NOTICES.md.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ring = "0.17"
+webpki-roots = "1"
+
+[dev-dependencies]
+bicraft-mysql = { path = ".", features = ["fake-server"] }
+
+[lints]
+workspace = true

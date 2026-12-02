@@ -141,7 +141,7 @@ fn themes_screenshots() {
         app.open_path(&path);
         let mut h = harness(app);
         wait(&mut h, "the first snapshot", ready);
-        h.state_mut().ribbon_tab = bicraft_ui::registry::Tab::View;
+        h.state_mut().ribbon_tab = bicraft_ui::registry::Tab::Design;
         h.step();
         h.step();
         h.get_by_label(gallery).click();

@@ -50,7 +50,7 @@ access token; `source.settings` shows `flow: "remembered"`):
 | OS | Store |
 |---|---|
 | Windows | the **Windows Credential Manager** (generic credentials of the user, protected by Windows with the user's logon), through `windows-native-keyring-store`; one record is split into credentials of at most 2,400 bytes (`<record>.<n>.bicraft-sign-in`, the Credential Manager's limit is 2,560) |
-| Linux and others | one file per source in `$XDG_CONFIG_HOME/bicraft/sign-ins/` (else `~/.config/bicraft/sign-ins/`), the folder `0700`, each file `0600`, written to a temporary file then renamed. **Not encrypted**: without an OS secret store, a key kept beside the file would protect nothing more than its permissions do (the Secret Service over D-Bus would need a D-Bus stack; not added). |
+| macOS, Linux and others | one file per source in `~/Library/Application Support/BIcraft/sign-ins/` on macOS (the Keychain is not used), `$XDG_CONFIG_HOME/bicraft/sign-ins/` (else `~/.config/bicraft/sign-ins/`) elsewhere, the folder `0700`, each file `0600`, written to a temporary file then renamed. **Not encrypted**: without an OS secret store, a key kept beside the file would protect nothing more than its permissions do (the Secret Service over D-Bus would need a D-Bus stack; not added). |
 
 Records are named by a SHA-256 of the source's kind and normalized name, so no URL or server
 name appears in a credential's or file's name. `source.sign_out` deletes the record.

@@ -14,11 +14,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use bicraft_vertipaq::CellValue;
 use serde_json::{Value, json};
 
 use super::super::super::store::ColData;
 use super::super::{Agg, ColId, Engine, FCtx, Fail, TabId};
-use super::{Acc, Entry, Lut, MAX_ENTRY_BYTES, PredSet, scan};
+use super::{Acc, Entry, Lut, MAX_ENTRY_BYTES, PredSet, hist_card, scan};
 use crate::aggs_derive::{Derivation, derive};
 
 #[path = "preview_eval_aggs_disk.rs"]
@@ -165,12 +166,102 @@ pub(in crate::preview) struct ValAgg {
     /// Codes of the lowest and highest non-blank values (0: none).
     min: Vec<u32>,
     max: Vec<u32>,
+    /// The fact rows per code of the column, per row (real-number sums, `MEDIAN`, `STDEV`, `VAR`).
+    hist: Option<ValHist>,
+}
+
+/// The fact rows per code of one aggregated column, per aggregation row: row `r`'s pairs are
+/// `codes[start[r]..start[r + 1]]` with their `rows`, by increasing code, each count positive;
+/// they add up to the row's fact rows (the blank code 0 included). The counts of a union of
+/// rows are the sums of its parts' counts, so a grouped histogram, and every aggregation the
+/// storage engine computes from one, is exactly the fact's.
+pub(in crate::preview) struct ValHist {
+    start: Vec<u64>,
+    codes: Vec<u32>,
+    rows: Vec<u64>,
+}
+
+impl ValHist {
+    /// From per-row maps of code → rows (rows in order); `None` over `max_pairs` pairs.
+    fn from_rows(per_row: impl Iterator<Item = Vec<(u32, u64)>>, max_pairs: usize) -> Option<ValHist> {
+        let mut h = ValHist {
+            start: vec![0],
+            codes: Vec::new(),
+            rows: Vec::new(),
+        };
+        for pairs in per_row {
+            for (code, n) in pairs {
+                if n > 0 {
+                    h.codes.push(code);
+                    h.rows.push(n);
+                }
+            }
+            if h.codes.len() > max_pairs {
+                return None;
+            }
+            h.start.push(h.codes.len() as u64);
+        }
+        Some(h)
+    }
+
+    /// Row `r`'s codes and rows.
+    fn row(&self, r: usize) -> (&[u32], &[u64]) {
+        let (Some(a), Some(b)) = (self.start.get(r), self.start.get(r.saturating_add(1))) else {
+            return (&[], &[]);
+        };
+        let (a, b) = (*a as usize, *b as usize);
+        (
+            self.codes.get(a..b).unwrap_or(&[]),
+            self.rows.get(a..b).unwrap_or(&[]),
+        )
+    }
+
+    fn bytes(&self) -> usize {
+        self.start
+            .len()
+            .saturating_mul(8)
+            .saturating_add(self.codes.len().saturating_mul(12))
+    }
+}
+
+impl Engine<'_, '_> {
+    /// The codes of column `c` whose value is not blank, when some is (the predicate
+    /// `count_grouping` adds for a sum's column); `None`: no blank value.
+    fn not_blank_mask(&mut self, c: ColId) -> Result<Option<Vec<bool>>, Fail> {
+        let d = self.col(c)?;
+        let blanks =
+            self.has_blank_code(&d)? || d.values.iter().skip(1).any(|v| matches!(v, CellValue::Null));
+        Ok(blanks.then(|| d.values.iter().map(|v| !matches!(v, CellValue::Null)).collect()))
+    }
+}
+
+/// The (column, summed column) pairs of a list of distinct columns.
+fn whens_of(distinct: &[(ColId, Option<ColId>)]) -> BTreeSet<(ColId, ColId)> {
+    distinct.iter().filter_map(|(c, w)| w.map(|w| (*c, w))).collect()
+}
+
+/// Whether an aggregated column keeps its rows per code: asked for (`MEDIAN`, `STDEV`, `VAR`), or
+/// a column of real numbers (no exact sums: the storage engine sums them from a histogram when
+/// it fits, `docs/storage-engine.md`).
+fn wants_hist(spread: &BTreeSet<ColId>, c: ColId, d: &ColData, exact_sums: bool) -> bool {
+    spread.contains(&c)
+        || (!exact_sums
+            && d.values.iter().all(|v| {
+                matches!(
+                    v,
+                    CellValue::Null | CellValue::Int(_) | CellValue::Decimal(_) | CellValue::Real(_)
+                )
+            })
+            && d.values.iter().any(|v| matches!(v, CellValue::Real(_))))
 }
 
 /// One column of the fact whose distinct values an aggregation keeps: per aggregation row, a
 /// bitmap of the column's codes met in its rows.
 pub(in crate::preview) struct DistAgg {
     col: ColId,
+    /// Only the rows where this column is not blank (`COUNTROWS(SUMMARIZECOLUMNS(c, "n",
+    /// SUM(w)))`), else every row.
+    when: Option<ColId>,
     label: String,
     data: Arc<ColData>,
     /// Words of one row's bitmap (the column's codes / 64, rounded up).
@@ -250,6 +341,12 @@ pub(in crate::preview) struct AggTable {
     count: Vec<u64>,
     values: Vec<ValAgg>,
     distinct: Vec<DistAgg>,
+    /// Aggregated columns whose rows per code were asked for (`MEDIAN`, `STDEV`, `VAR`), kept
+    /// or not (the size rule): a plan reuses the table only for the same.
+    spread: BTreeSet<ColId>,
+    /// (column, summed column) of its bitmaps over the rows where the summed column is not
+    /// blank.
+    when: BTreeSet<(ColId, ColId)>,
     from: String,
     build_ms: f64,
     /// Unique within the process: the same id is the same table (kept across report changes).
@@ -277,7 +374,13 @@ impl AggTable {
                 .iter()
                 .map(|x| x.words.saturating_mul(8))
                 .sum::<usize>();
-        self.rows().saturating_mul(per_row)
+        let hists = self
+            .values
+            .iter()
+            .filter_map(|v| v.hist.as_ref())
+            .map(ValHist::bytes)
+            .fold(0usize, usize::saturating_add);
+        self.rows().saturating_mul(per_row).saturating_add(hists)
     }
 }
 
@@ -292,6 +395,11 @@ pub(in crate::preview) struct Slot {
     /// Columns of the fact whose distinct values it keeps per row (a bitmap of codes).
     distinct: BTreeSet<ColId>,
     distinct_labels: Vec<String>,
+    /// Aggregated columns whose rows per code it keeps (`MEDIAN`, `STDEV`, `VAR`).
+    spread: BTreeSet<ColId>,
+    /// (column, summed column): bitmaps of the column's codes met in the rows where the summed
+    /// column is not blank.
+    when: BTreeSet<(ColId, ColId)>,
     estimate: f64,
     covers: usize,
     table: Option<Arc<AggTable>>,
@@ -449,6 +557,11 @@ impl AggState {
                     })).collect::<Vec<_>>(),
                     "values": s.value_labels,
                     "distinct": s.distinct_labels,
+                    "spread": s.spread.iter().map(|c| s.value_labels.get(
+                        s.values.iter().position(|v| v == c).unwrap_or(usize::MAX)).cloned().unwrap_or_default())
+                        .collect::<Vec<_>>(),
+                    "histograms": s.table.as_ref().map(|t| t.values.iter().filter(|v| v.hist.is_some())
+                        .map(|v| v.label.clone()).collect::<Vec<_>>()),
                     "estimate": s.estimate.round(),
                     "covers": s.covers,
                     "built": s.table.is_some(),
@@ -493,6 +606,11 @@ struct Need {
     values: BTreeSet<ColId>,
     /// Columns of the fact whose distinct values it counts.
     distinct: BTreeSet<ColId>,
+    /// Aggregated columns whose spread it computes.
+    spread: BTreeSet<ColId>,
+    /// (column, summed column): distinct values counted over the rows where the summed column is
+    /// not blank.
+    when: BTreeSet<(ColId, ColId)>,
 }
 
 /// A class map: (code → class, classes).
@@ -619,7 +737,7 @@ impl Engine<'_, '_> {
         n: usize,
         build: bool,
     ) -> Result<Option<Arc<AggTable>>, Fail> {
-        let (grain, values, set, source) = {
+        let (grain, values, spread, room, source) = {
             let Some(fact) = self.ctx.st.aggs.as_ref().and_then(|a| a.facts.get(key)) else {
                 return Ok(None);
             };
@@ -639,26 +757,45 @@ impl Engine<'_, '_> {
                 .filter_map(|(j, s)| s.table.as_ref().map(|tab| (j, s, tab)))
                 .filter(|(_, s, tab)| {
                     covers(&s.set, &slot.set)
-                        && slot.values.iter().all(|v| tab.values.iter().any(|x| x.col == *v))
+                        // (with the rows per code it wants)
+                        && slot.values.iter().all(|v| {
+                            tab.values.iter().any(|x| {
+                                x.col == *v
+                                    && (x.hist.is_some()
+                                        || !wants_hist(&slot.spread, x.col, &x.data, x.sums.is_some()))
+                            })
+                        })
                         && slot
                             .distinct
                             .iter()
-                            .all(|v| tab.distinct.iter().any(|x| x.col == *v))
+                            .all(|v| tab.distinct.iter().any(|x| x.col == *v && x.when.is_none()))
+                        && slot
+                            .when
+                            .iter()
+                            .all(|(v, w)| tab.distinct.iter().any(|x| x.col == *v && x.when == Some(*w)))
                 })
                 .min_by_key(|(_, _, tab)| tab.rows())
                 .map(|(j, _, tab)| (j, Arc::clone(tab)));
+            // the bytes the rows per code may take: what the budget leaves
+            let room = self.agg_byte_budget().saturating_sub(fact.bytes());
+            let distinct: Vec<(ColId, Option<ColId>)> = slot
+                .distinct
+                .iter()
+                .map(|c| (*c, None))
+                .chain(slot.when.iter().map(|(c, w)| (*c, Some(*w))))
+                .collect();
             (
                 slot.grain.clone(),
-                (slot.values.clone(), slot.distinct.clone()),
-                slot.set.clone(),
+                (slot.values.clone(), distinct),
+                slot.spread.clone(),
+                room,
                 source,
             )
         };
-        let _ = set;
         let (values, distinct) = values;
         let (built, ms) = self.own_budget(|eng| match &source {
-            Some((_, src)) => eng.fold_agg(src, grain, &values, &distinct),
-            None => eng.scan_agg(t, n, grain, &values, &distinct),
+            Some((_, src)) => eng.fold_agg(src, grain, &values, &distinct, &spread, room),
+            None => eng.scan_agg(t, n, grain, &values, &distinct, &spread, room),
         });
         let (cap_one, _) = caps(n);
         let outcome = match built {
@@ -883,6 +1020,8 @@ impl Engine<'_, '_> {
                 grain: GrainSet::new(),
                 values: BTreeSet::new(),
                 distinct: BTreeSet::new(),
+                spread: BTreeSet::new(),
+                when: BTreeSet::new(),
             };
             let mut ok = true;
             // a distinct count of a fact column: a bitmap per row; of another table's column, a
@@ -916,6 +1055,20 @@ impl Engine<'_, '_> {
                     && let Some(c) = self.col_id(tab, col)
                 {
                     need.values.insert(c);
+                    if v.spread.contains(&(tab.clone(), col.clone())) {
+                        need.spread.insert(c);
+                    }
+                }
+            }
+            // a distinct count over the rows where a summed column is not blank: its own bitmaps
+            // when that column has blanks (else the rows are all of them)
+            for (gx, cx) in &v.distinct_when {
+                if let (Some(g), Some(c)) = (self.col_id(&gx.0, &gx.1), self.col_id(&cx.0, &cx.1))
+                    && gx.0.eq_ignore_ascii_case(tname)
+                    && cx.0.eq_ignore_ascii_case(tname)
+                    && self.not_blank_mask(c)?.is_some()
+                {
+                    need.when.insert((g, c));
                 }
             }
             if ok {
@@ -953,6 +1106,8 @@ impl Engine<'_, '_> {
                     grain: g,
                     values: need.values,
                     distinct: need.distinct,
+                    spread: need.spread,
+                    when: need.when,
                 });
             }
         }
@@ -1073,8 +1228,19 @@ impl Engine<'_, '_> {
             let e = |i: &usize| sized.get(*i).map_or(0.0, |s| s.1);
             e(a).total_cmp(&e(b))
         });
-        // (grain, estimated rows, name, values, distinct columns, visuals covered)
-        type Planned = (GrainSet, f64, String, BTreeSet<ColId>, BTreeSet<ColId>, usize);
+        // (grain, estimated rows, name, values, distinct columns, visuals covered, distinct columns
+        // where a column is not blank)
+        type Planned = (
+            GrainSet,
+            f64,
+            String,
+            BTreeSet<ColId>,
+            BTreeSet<ColId>,
+            usize,
+            BTreeSet<(ColId, ColId)>,
+        );
+        // the aggregated columns whose rows per code some visual asks for
+        let spread: BTreeSet<ColId> = kept.iter().flat_map(|k| k.spread.iter().copied()).collect();
         let mut plans: Vec<Planned> = Vec::new();
         for i in &chosen {
             let Some((g, est, name)) = sized.get(*i).cloned() else {
@@ -1086,12 +1252,21 @@ impl Engine<'_, '_> {
                 .filter(|k| !k.grain.is_empty() || Some(*i) == smallest)
                 .flat_map(|k| k.values.iter().copied())
                 .collect();
-            plans.push((g, est, name, values, BTreeSet::new(), covered.len()));
+            plans.push((
+                g,
+                est,
+                name,
+                values,
+                BTreeSet::new(),
+                covered.len(),
+                BTreeSet::new(),
+            ));
         }
         // 6. distinct counts of the fact's columns under the visuals' grains: per grain, a bitmap
         // of the codes met per row, unless a chosen aggregation has the column in its grain (its
         // classes then are the codes)
-        let mut wished: BTreeMap<GrainSet, (BTreeSet<ColId>, usize)> = BTreeMap::new();
+        type Wish = (BTreeSet<ColId>, BTreeSet<(ColId, ColId)>, usize);
+        let mut wished: BTreeMap<GrainSet, Wish> = BTreeMap::new();
         for k in &kept {
             let open: BTreeSet<ColId> = k
                 .distinct
@@ -1102,18 +1277,19 @@ impl Engine<'_, '_> {
                     !plans.iter().any(|p| covers(&p.0, &with))
                 })
                 .collect();
-            if open.is_empty() {
+            if open.is_empty() && k.when.is_empty() {
                 continue;
             }
             let e = wished.entry(k.grain.clone()).or_default();
             e.0.extend(open);
-            e.1 += 1;
+            e.1.extend(k.when.iter().copied());
+            e.2 += 1;
         }
         let (cap_bytes_one, cap_bytes_all) = distinct_caps(n);
         let cap_bytes_all = cap_bytes_all.min((byte_budget - total_bytes).max(0.0) as usize);
         let mut distinct_bytes = 0usize;
         let mut distinct_slots = 0usize;
-        for (g, (cols, covers_n)) in wished {
+        for (g, (cols, whens, covers_n)) in wished {
             if distinct_slots >= MAX_AGGS {
                 break;
             }
@@ -1138,28 +1314,47 @@ impl Engine<'_, '_> {
             }
             let est = estimate(p as f64, rows);
             let mut keep = BTreeSet::new();
+            let mut keep_when = BTreeSet::new();
             let mut bytes = 0usize;
-            for c in cols {
+            let wanted: Vec<(ColId, Option<ColId>)> = cols
+                .iter()
+                .map(|c| (*c, None))
+                .chain(whens.iter().map(|(c, w)| (*c, Some(*w))))
+                .collect();
+            for (c, w) in wanted {
                 let words = self.col(c)?.values.len().max(1).div_ceil(64);
                 // the dense scan that builds it holds one bitmap per combination of classes
                 let dense = p.saturating_mul(words).saturating_mul(8);
                 let b = (est.ceil() as usize).saturating_mul(words).saturating_mul(8);
                 if dense <= MAX_ENTRY_BYTES && bytes.saturating_add(b) <= cap_bytes_one {
                     bytes = bytes.saturating_add(b);
-                    keep.insert(c);
+                    match w {
+                        None => keep.insert(c),
+                        Some(w) => keep_when.insert((c, w)),
+                    };
                 }
             }
-            if keep.is_empty() || distinct_bytes.saturating_add(bytes) > cap_bytes_all {
+            if (keep.is_empty() && keep_when.is_empty())
+                || distinct_bytes.saturating_add(bytes) > cap_bytes_all
+            {
                 continue;
             }
             distinct_bytes = distinct_bytes.saturating_add(bytes);
             distinct_slots += 1;
-            let labels: Vec<String> = keep.iter().map(|c| self.col_name(*c)).collect();
+            let labels: Vec<String> = keep
+                .iter()
+                .map(|c| self.col_name(*c))
+                .chain(
+                    keep_when
+                        .iter()
+                        .map(|(c, w)| format!("{} where {}", self.col_name(*c), self.col_name(*w))),
+                )
+                .collect();
             let name = format!("{} (distinct {})", self.grain_name(&g), labels.join(", "));
-            plans.push((g, est, name, BTreeSet::new(), keep, covers_n));
+            plans.push((g, est, name, BTreeSet::new(), keep, covers_n, keep_when));
         }
         let mut slots = Vec::new();
-        for (g, est, name, values, distinct, covered) in plans {
+        for (g, est, name, values, distinct, covered, when) in plans {
             let mut grain = Vec::with_capacity(g.len());
             for (f, xs) in &g {
                 let key = (*f, xs.iter().copied().collect::<Vec<_>>());
@@ -1188,10 +1383,19 @@ impl Engine<'_, '_> {
             }
             slots.push(Slot {
                 name,
+                spread: values.intersection(&spread).copied().collect(),
                 value_labels: values.iter().map(|c| self.col_name(*c)).collect(),
                 values,
-                distinct_labels: distinct.iter().map(|c| self.col_name(*c)).collect(),
+                distinct_labels: distinct
+                    .iter()
+                    .map(|c| self.col_name(*c))
+                    .chain(
+                        when.iter()
+                            .map(|(c, w)| format!("{} where {}", self.col_name(*c), self.col_name(*w))),
+                    )
+                    .collect(),
                 distinct,
+                when,
                 set: g,
                 grain,
                 estimate: est,
@@ -1239,13 +1443,16 @@ impl Engine<'_, '_> {
     }
 
     /// An aggregation built from the fact: one dense grouped scan per statistic.
+    #[allow(clippy::too_many_arguments)]
     fn scan_agg(
         &mut self,
         t: TabId,
         n: usize,
         grain: Vec<Grain>,
         values: &BTreeSet<ColId>,
-        distinct: &BTreeSet<ColId>,
+        distinct: &[(ColId, Option<ColId>)],
+        spread: &BTreeSet<ColId>,
+        room: usize,
     ) -> Result<Option<AggTable>, Fail> {
         let keys: Vec<(ColId, Arc<Lut>)> = grain
             .iter()
@@ -1293,6 +1500,12 @@ impl Engine<'_, '_> {
             .iter()
             .map(|g| counts.get(*g).copied().unwrap_or(0))
             .collect();
+        // what is left for the rows per code once the rest of the table is counted
+        let mut room = room.saturating_sub(
+            groups
+                .len()
+                .saturating_mul(grain.len() * 4 + 8 + values.len() * 40),
+        );
         let mut vals = Vec::new();
         for c in values {
             let d = self.col(*c)?;
@@ -1344,6 +1557,38 @@ impl Engine<'_, '_> {
                 }
                 _ => continue,
             };
+            // the rows per code, from a dense histogram of the grain when it fits (`None`: the
+            // fact answers what needs them)
+            let hist = if wants_hist(spread, *c, &d, sums.is_some()) {
+                gate()?;
+                match self
+                    .scan_entry(Agg::Median, *c, &d, n, PredSet::all(n), &keys)
+                    .ok()
+                    .flatten()
+                {
+                    Some(Entry {
+                        acc: Acc::Hist(h), ..
+                    }) => {
+                        let max_pairs = (n / MAX_FRACTION).min(room / 12);
+                        let per_row = groups.iter().map(|g| {
+                            h.group(*g)
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, k)| **k > 0)
+                                .filter_map(|(code, k)| Some((u32::try_from(code).ok()?, *k)))
+                                .collect()
+                        });
+                        let built = ValHist::from_rows(per_row, max_pairs);
+                        if let Some(x) = &built {
+                            room = room.saturating_sub(x.bytes());
+                        }
+                        built
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
             vals.push(ValAgg {
                 label: self.col_name(*c),
                 col: *c,
@@ -1352,16 +1597,24 @@ impl Engine<'_, '_> {
                 sums,
                 min,
                 max,
+                hist,
             });
         }
         let mut dists = Vec::new();
-        for c in distinct {
+        for (c, when) in distinct {
             let d = self.col(*c)?;
             gate()?;
+            // over the rows where `when` is not blank (the predicate `count_grouping` adds)
+            let mut p = PredSet::all(n);
+            if let Some(w) = when
+                && let Some(mask) = self.not_blank_mask(*w)?
+            {
+                p.codes.push((self.col(*w)?, Arc::new(mask)));
+            }
             let Some(Entry {
                 acc: Acc::Distinct(s),
                 ..
-            }) = self.scan_entry(Agg::Distinct, *c, &d, n, PredSet::all(n), &keys)?
+            }) = self.scan_entry(Agg::Distinct, *c, &d, n, p, &keys)?
             else {
                 return Ok(None);
             };
@@ -1376,6 +1629,7 @@ impl Engine<'_, '_> {
             }
             dists.push(DistAgg {
                 col: *c,
+                when: *when,
                 label: self.col_name(*c),
                 data: d,
                 words,
@@ -1388,6 +1642,8 @@ impl Engine<'_, '_> {
             count,
             values: vals,
             distinct: dists,
+            spread: spread.clone(),
+            when: whens_of(distinct),
             from: String::new(),
             build_ms: 0.0,
             id: 0,
@@ -1400,7 +1656,9 @@ impl Engine<'_, '_> {
         src: &AggTable,
         grain: Vec<Grain>,
         values: &BTreeSet<ColId>,
-        distinct: &BTreeSet<ColId>,
+        distinct: &[(ColId, Option<ColId>)],
+        spread: &BTreeSet<ColId>,
+        room: usize,
     ) -> Result<Option<AggTable>, Fail> {
         gate()?;
         // for each target grain column: the source grain column and its class → target class
@@ -1450,10 +1708,49 @@ impl Engine<'_, '_> {
                 *c = c.saturating_add(*x);
             }
         }
+        // the source rows of each row, for the rows per code
+        let mut members: Vec<Vec<usize>> = Vec::new();
+        if src
+            .values
+            .iter()
+            .any(|v| v.hist.is_some() && values.contains(&v.col))
+        {
+            members = vec![Vec::new(); rows];
+            for (r, id) in row_of.iter().enumerate() {
+                if let Some(m) = members.get_mut(*id) {
+                    m.push(r);
+                }
+            }
+        }
+        let mut room = room.saturating_sub(rows.saturating_mul(grain.len() * 4 + 8 + values.len() * 40));
         let mut vals = Vec::new();
         for c in values {
             let Some(sv) = src.values.iter().find(|v| v.col == *c) else {
                 return Ok(None);
+            };
+            let hist = match &sv.hist {
+                Some(sh) if wants_hist(spread, *c, &sv.data, sv.sums.is_some()) => {
+                    let per_row = members.iter().map(|m| {
+                        let mut merged: BTreeMap<u32, u64> = BTreeMap::new();
+                        for r in m {
+                            let (codes, ks) = sh.row(*r);
+                            for (code, k) in codes.iter().zip(ks) {
+                                let e = merged.entry(*code).or_default();
+                                *e = e.saturating_add(*k);
+                            }
+                        }
+                        merged.into_iter().collect()
+                    });
+                    let fact_rows = src.count.iter().fold(0u64, |a, x| a.saturating_add(*x));
+                    let max_pairs =
+                        (usize::try_from(fact_rows).unwrap_or(usize::MAX) / MAX_FRACTION).min(room / 12);
+                    let built = ValHist::from_rows(per_row, max_pairs);
+                    if let Some(x) = &built {
+                        room = room.saturating_sub(x.bytes());
+                    }
+                    built
+                }
+                _ => None,
             };
             let ranks = Arc::clone(&self.rank_table(&sv.data));
             let ranks = &ranks.0;
@@ -1503,11 +1800,12 @@ impl Engine<'_, '_> {
                 sums,
                 min,
                 max,
+                hist,
             });
         }
         let mut dists = Vec::new();
-        for c in distinct {
-            let Some(sd) = src.distinct.iter().find(|v| v.col == *c) else {
+        for (c, when) in distinct {
+            let Some(sd) = src.distinct.iter().find(|v| v.col == *c && v.when == *when) else {
                 return Ok(None);
             };
             let w = sd.words;
@@ -1526,6 +1824,7 @@ impl Engine<'_, '_> {
             }
             dists.push(DistAgg {
                 col: *c,
+                when: *when,
                 label: sd.label.clone(),
                 data: Arc::clone(&sd.data),
                 words: w,
@@ -1538,6 +1837,8 @@ impl Engine<'_, '_> {
             count,
             values: vals,
             distinct: dists,
+            spread: spread.clone(),
+            when: whens_of(distinct),
             from: String::new(),
             build_ms: 0.0,
             id: 0,
@@ -1557,12 +1858,6 @@ impl Engine<'_, '_> {
     ) -> Result<Option<Entry>, Fail> {
         // off, or a fact below the size floor: nothing else is looked at
         if !self.aggs_on(n) {
-            return Ok(None);
-        }
-        if matches!(
-            agg,
-            Agg::Median | Agg::StdDev | Agg::Var | Agg::StdDevP | Agg::VarP
-        ) {
             return Ok(None);
         }
         // without filter or grouping, a value-encoded column's sum reads its segments' statistics
@@ -1592,31 +1887,72 @@ impl Engine<'_, '_> {
             }
         }
         let key_cols: Vec<ColId> = keys.iter().map(|(_, l)| l.col).collect();
+        // a distinct count over the rows where a column is not blank (`COUNTROWS(SUMMARIZECOLUMNS(
+        // c, "n", SUM(w)))`): its predicate, answered by bitmaps kept over those rows
+        let mut cond: Option<(usize, ColId)> = None;
+        let whens: BTreeSet<ColId> = match self.ctx.st.aggs.as_ref().and_then(|a| a.facts.get(&fact)) {
+            Some(f) if matches!(agg, Agg::Distinct | Agg::DistinctNoBlank) => f
+                .slots
+                .iter()
+                .flat_map(|s| s.when.iter())
+                .filter(|(x, _)| *x == c)
+                .map(|(_, w)| *w)
+                .collect(),
+            _ => BTreeSet::new(),
+        };
+        if !whens.is_empty()
+            && let Some(p) = p
+        {
+            for (i, ((_, bits), x)) in p.codes.iter().zip(&pred_cols).enumerate() {
+                if whens.contains(x)
+                    && let Some(mask) = self.not_blank_mask(*x)?
+                    && mask.as_slice() == bits.as_slice()
+                {
+                    cond = Some((i, *x));
+                    break;
+                }
+            }
+        }
         // the aggregations whose grain has every column the scan reads
-        let candidates: Vec<usize> = {
+        let candidates: Vec<(usize, Option<(usize, ColId)>)> = {
             let Some(f) = self.ctx.st.aggs.as_ref().and_then(|a| a.facts.get(&fact)) else {
                 return Ok(None);
             };
             let has = |s: &Slot, x: ColId| s.grain.iter().any(|g| g.col == x);
-            f.slots
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| s.failed.is_none())
-                .filter(|(_, s)| pred_cols.iter().all(|x| has(s, *x)))
-                .filter(|(_, s)| key_cols.iter().all(|x| has(s, *x)))
-                .filter(|(_, s)| match agg {
-                    Agg::CountRows => true,
-                    Agg::Distinct | Agg::DistinctNoBlank => has(s, c) || s.distinct.contains(&c),
-                    _ => s.values.contains(&c),
-                })
-                .map(|(i, _)| i)
-                .collect()
+            let reads = |s: &Slot, skip: Option<usize>| {
+                pred_cols
+                    .iter()
+                    .enumerate()
+                    .all(|(i, x)| Some(i) == skip || has(s, *x))
+                    && key_cols.iter().all(|x| has(s, *x))
+            };
+            let mut out = Vec::new();
+            for (i, s) in f.slots.iter().enumerate() {
+                if s.failed.is_some() {
+                    continue;
+                }
+                let plain = reads(s, None)
+                    && match agg {
+                        Agg::CountRows => true,
+                        Agg::Distinct | Agg::DistinctNoBlank => has(s, c) || s.distinct.contains(&c),
+                        _ => s.values.contains(&c),
+                    };
+                if plain {
+                    out.push((i, None));
+                } else if let Some((pi, w)) = cond
+                    && s.when.contains(&(c, w))
+                    && reads(s, Some(pi))
+                {
+                    out.push((i, cond));
+                }
+            }
+            out
         };
-        for i in candidates {
+        for (i, cond) in candidates {
             let Some(a) = self.slot_table(&fact, i, t, n, false)? else {
                 continue;
             };
-            if let Some(e) = self.answer(&a, agg, c, d, p, &pred_cols, keys, &key_data)? {
+            if let Some(e) = self.answer(&a, agg, c, d, p, &pred_cols, keys, &key_data, cond)? {
                 self.tick(a.rows())?;
                 if let Some(s) = self.ctx.st.aggs.as_mut() {
                     s.hits = s.hits.saturating_add(1);
@@ -1642,6 +1978,7 @@ impl Engine<'_, '_> {
         pred_cols: &[ColId],
         keys: &[(ColId, Arc<Lut>)],
         key_data: &[Arc<ColData>],
+        cond: Option<(usize, ColId)>,
     ) -> Result<Option<Entry>, Fail> {
         // a grain column, when its dictionary is the one the request reads
         let grain_of = |x: ColId, data: &ColData| {
@@ -1654,13 +1991,35 @@ impl Engine<'_, '_> {
             .values
             .iter()
             .find(|v| v.col == c && v.data.values.len() == d.values.len());
-        // the column's bitmaps of distinct codes per row
+        // the column's bitmaps of distinct codes per row (over the rows where the column of the
+        // predicate `cond` is not blank, for that predicate)
         let bitmaps = a
             .distinct
             .iter()
-            .find(|v| v.col == c && v.data.values.len() == d.values.len());
+            .find(|v| v.col == c && v.data.values.len() == d.values.len() && v.when == cond.map(|(_, w)| w));
+        if cond.is_some() && bitmaps.is_none() {
+            return Ok(None);
+        }
+        // from the rows per code: what the scan computes from a histogram (real-number sums, as the
+        // scan when the column has no exact sums; the spread)
+        let from_hist = match agg {
+            Agg::Sum | Agg::Avg => val.is_some_and(|v| v.sums.is_none()),
+            Agg::Median | Agg::StdDev | Agg::Var | Agg::StdDevP | Agg::VarP => true,
+            _ => false,
+        };
+        if from_hist && val.and_then(|v| v.hist.as_ref()).is_none() {
+            return Ok(None);
+        }
         let distinct_grain = match agg {
             Agg::CountRows => None,
+            Agg::Sum | Agg::Avg if from_hist => {
+                // the scan's own rule: a histogram for a column without exact sums
+                if d.kinds().0 || self.int_codes(c, d)?.is_some() {
+                    return Ok(None);
+                }
+                None
+            }
+            Agg::Median | Agg::StdDev | Agg::Var | Agg::StdDevP | Agg::VarP => None,
             Agg::Sum | Agg::Avg => {
                 if val.and_then(|v| v.sums.as_ref()).is_none() {
                     return Ok(None);
@@ -1674,17 +2033,20 @@ impl Engine<'_, '_> {
                 None
             }
             Agg::Distinct | Agg::DistinctNoBlank => match grain_of(c, d) {
-                Some(i) if a.grain.get(i).is_some_and(|g| g.code_of.is_some()) => Some(i),
+                Some(i) if cond.is_none() && a.grain.get(i).is_some_and(|g| g.code_of.is_some()) => Some(i),
                 // or the bitmaps of the codes met per row
                 _ if bitmaps.is_some() => None,
                 _ => return Ok(None),
             },
-            _ => return Ok(None),
         };
         // predicates: per grain column, the classes allowed
         let mut allowed: Vec<Option<Vec<bool>>> = vec![None; a.grain.len()];
         if let Some(p) = p {
-            for ((cd, bits), x) in p.codes.iter().zip(pred_cols) {
+            for (pi, ((cd, bits), x)) in p.codes.iter().zip(pred_cols).enumerate() {
+                // (the predicate the bitmaps already apply)
+                if cond.is_some_and(|(ci, _)| ci == pi) {
+                    continue;
+                }
                 let Some(i) = grain_of(*x, cd) else {
                     return Ok(None);
                 };
@@ -1771,6 +2133,32 @@ impl Engine<'_, '_> {
         };
         let rows = a.rows();
         let acc = match agg {
+            // the histogram the scan would build: per group, the rows per code (only when the
+            // scan builds one: it fits)
+            _ if from_hist => {
+                let Some(h) = val.and_then(|v| v.hist.as_ref()) else {
+                    return Ok(None);
+                };
+                let Some(hc) = hist_card(groups, d.values.len()) else {
+                    return Ok(None);
+                };
+                let Some(mut out) = scan::Histogram::new(groups, hc, usize::MAX) else {
+                    return Ok(None);
+                };
+                for r in 0..rows {
+                    let Some(g) = group_of_row(r) else { continue };
+                    let (codes, ks) = h.row(r);
+                    for (code, k) in codes.iter().zip(ks) {
+                        let at = g
+                            .saturating_mul(hc)
+                            .saturating_add((*code as usize).min(hc.saturating_sub(1)));
+                        if let Some(x) = out.counts.get_mut(at) {
+                            *x = x.wrapping_add(*k);
+                        }
+                    }
+                }
+                Acc::Hist(out)
+            }
             Agg::CountRows => {
                 let mut v = vec![0u64; groups];
                 for r in 0..rows {
@@ -2544,7 +2932,11 @@ fn adopt(fact: &mut FactAggs, lower: &str, mut pool: BTreeMap<ReuseKey, Arc<AggT
         key.1 = slot.set.clone();
         key.2 = slot.values.clone();
         key.3 = slot.distinct.clone();
-        if let Some(t) = pool.remove(&key) {
+        // (asked for the same rows per code and conditioned distinct values)
+        if let Some(t) = pool
+            .remove(&key)
+            .filter(|t| t.spread == slot.spread && t.when == slot.when)
+        {
             slot.table = Some(t);
             slot.reused = true;
             fact.reused = fact.reused.saturating_add(1);

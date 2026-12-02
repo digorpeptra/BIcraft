@@ -3,7 +3,7 @@
 // browser, so BIcraft's golden tests run the layouts under Node.
 "use strict";
 
-import { Domain, Prim, clip, dateText, est, fmtAuto, fmtFixed, inside, parseIso, r2, text, tickDecimals, line } from "./spec";
+import { Domain, Prim, TextOpts, clip, dateText, dressed, est, fmtAuto, fmtFixed, inside, localNum, parseIso, r2, shownOr, text, textOpts, tickDecimals, line, unitText } from "./spec";
 import { dateLabel } from "./runtime/format";
 import { langOf } from "./runtime/strings";
 import { Look, swatch } from "./runtime/style";
@@ -217,7 +217,7 @@ export function textOf(c: Column | null, i: number): string {
     return typeof v === "string" ? v : "";
 }
 
-/** Row `i` as a label: a date written with the column's format string (`dateLabel`, as `Column::label` in bvis.rs), else as textOf writes it. */
+/** Row `i` as a label: a date written with the column's format string (`dateLabel`, as `Column::label` in bvis.rs), a number with the culture's marks, else as textOf writes it. */
 export function labelOf(c: Column | null, i: number): string {
     const v = c && i >= 0 && i < c.cells.length ? c.cells[i] : null;
     if (c && typeof v === "string") {
@@ -226,6 +226,9 @@ export function labelOf(c: Column | null, i: number): string {
         if (l !== null) {
             return l;
         }
+    }
+    if (c && typeof v === "number") {
+        return localNum(textOf(c, i), c.lang);
     }
     return textOf(c, i);
 }
@@ -293,14 +296,98 @@ export function path(points: number[][], stroke: string, width: number): Prim {
     return { t: "path", points: points.map((p) => [r2(p[0]), r2(p[1])]), stroke, width: r2(width) };
 }
 
+/** A filled polygon (a violin, a notched box). */
+export function poly(points: number[][], fill: string, opacity: number): Prim {
+    return { t: "poly", points: points.map((p) => [r2(p[0]), r2(p[1])]), fill, opacity };
+}
+
+/**
+ * The Gaussian kernel density of the weighted values `[value, weight]` at `n` points from `lo` to
+ * `hi` (docs/formats/bicraft-visuals.md "Density"): bandwidth `1.06 σ N^(−1/5)` (σ the weighted
+ * standard deviation, N the total weight), each value's kernel cut at 8 bandwidths. Null when the
+ * values do not spread or the range is empty.
+ */
+export function density(vals: number[][], lo: number, hi: number, n: number): number[] | null {
+    let total = 0;
+    for (const p of vals) {
+        total += p[1];
+    }
+    if (!(total > 0 && hi > lo && n >= 2)) {
+        return null;
+    }
+    let m = 0;
+    for (const p of vals) {
+        m += p[0] * p[1];
+    }
+    const mean = m / total;
+    let v = 0;
+    for (const p of vals) {
+        v += p[1] * (p[0] - mean) * (p[0] - mean);
+    }
+    const bw = 1.06 * Math.sqrt(v / total) * Math.pow(total, -0.2);
+    if (!(bw > 0 && isFinite(bw))) {
+        return null;
+    }
+    const norm = 1 / (total * bw * 2.5066282746310002);
+    const out: number[] = [];
+    for (let i = 0; i < n; i++) {
+        const x = lo + ((hi - lo) * i) / (n - 1);
+        let d = 0;
+        for (const p of vals) {
+            const z = (x - p[0]) / bw;
+            if (z > -8 && z < 8) {
+                d += p[1] * Math.exp(-0.5 * z * z);
+            }
+        }
+        out.push(d * norm);
+    }
+    return out;
+}
+
 export function scale(d: Domain, a: number, b: number, v: number): number {
     return a + ((v - d.lo) / (d.hi - d.lo)) * (b - a);
 }
 
-export function yLabels(out: Prim[], k: Look, d: Domain, x: number, top: number, bottom: number): void {
-    const dec = tickDecimals(d.step);
-    for (const t of d.ticks) {
-        out.push(text(x, scale(d, bottom, top, t), fmtFixed(t, dec), k.tick, k.text, "end", 0));
+/** The text settings of element `part` (the options' `$text`, the Format pane's text cards) over the layout's `size` and `color`. */
+export function textAt(o: any, part: string, size: number, color: string): TextOpts {
+    return textOpts(o ? o.$text : undefined, part, size, color);
+}
+
+/** The labels' language (the first column's; `en` without data). */
+export function langIn(d: Data): string {
+    return d.cols.length > 0 ? d.cols[0].lang : "en";
+}
+
+/** The largest magnitude of domain `d` (the display units' automatic choice). */
+function most(d: Domain): number {
+    return Math.max(Math.abs(d.lo), Math.abs(d.hi));
+}
+
+/** A tick's label: in the display units and decimals of `t` when set, else with the step's decimals. */
+export function tickText(t: TextOpts, d: Domain, v: number, lang: string): string {
+    return unitText(t, v, most(d), lang, localNum(fmtFixed(v, tickDecimals(d.step)), lang));
+}
+
+/** How much wider than at the look's size the widest tick label of `d` is in the text of `t` (0 when not shown or not wider). */
+export function gutterExtra(k: Look, t: TextOpts, d: Domain, lang: string): number {
+    if (!shownOr(t, true)) {
+        return 0;
+    }
+    let a = 0;
+    let b = 0;
+    for (const v of d.ticks) {
+        a = Math.max(a, est(tickText(t, d, v, lang), t.set.size));
+        b = Math.max(b, est(fmtFixed(v, tickDecimals(d.step)), k.tick));
+    }
+    return Math.max(a - b, 0);
+}
+
+export function yLabels(out: Prim[], k: Look, d: Domain, x: number, top: number, bottom: number, t: TextOpts, lang: string): void {
+    if (!shownOr(t, true)) {
+        return;
+    }
+    for (const v of d.ticks) {
+        out.push(dressed(text(x, scale(d, bottom, top, v), tickText(t, d, v, lang), t.set.size, k.text, "end", 0), t));
     }
 }
 
@@ -311,32 +398,42 @@ export function yGrid(out: Prim[], k: Look, d: Domain, left: number, right: numb
     }
 }
 
-export function xAxis(out: Prim[], k: Look, d: Domain, left: number, right: number, bottom: number, w: number): void {
+export function xAxis(out: Prim[], k: Look, d: Domain, left: number, right: number, bottom: number, w: number, t: TextOpts, lang: string): void {
     out.push(line(left, bottom, right, bottom, k.axis, 1));
-    const dec = tickDecimals(d.step);
+    if (!shownOr(t, true)) {
+        return;
+    }
+    const size = t.set.size;
     let end = -Infinity;
-    for (const t of d.ticks) {
-        const s = fmtFixed(t, dec);
-        const half = est(s, k.tick) / 2;
-        const x = inside(scale(d, left, right, t), s, k.tick, w);
+    for (const v of d.ticks) {
+        const s = tickText(t, d, v, lang);
+        const half = est(s, size) / 2;
+        const x = inside(scale(d, left, right, v), s, size, w);
         if (x - half < end + 4) {
             continue;
         }
         end = x + half;
-        out.push(text(x, bottom + 9, s, k.tick, k.text, "middle", 0));
+        out.push(dressed(text(x, bottom + 9 + (size - k.tick) / 2, s, size, k.text, "middle", 0), t));
     }
 }
 
-export function legend(out: Prim[], k: Look, items: string[][], w: number): void {
+/** The height an axis's labels of text `t` take beyond the look's (larger text only). */
+export function rowExtra(k: Look, t: TextOpts): number {
+    return shownOr(t, true) ? Math.max(t.set.size - k.tick, 0) : 0;
+}
+
+export function legend(out: Prim[], k: Look, items: string[][], w: number, t: TextOpts): void {
+    const size = t.set.size;
+    const cy = PAD + 9 + Math.max(size - k.name, 0) / 2;
     let x = PAD;
     for (let j = 0; j < items.length; j++) {
         const name = clip(items[j][0], 30);
-        const wd = 14 + est(name, k.name) + 12;
+        const wd = 14 + est(name, size) + 12;
         if (j > 0 && x + wd - 12 > w - PAD) {
             break;
         }
-        out.push(swatch(k, x, PAD + 4, 10, items[j][1]));
-        out.push(text(x + 14, PAD + 9, name, k.name, k.text, "start", 0));
+        out.push(swatch(k, x, cy - 5, 10, items[j][1]));
+        out.push(dressed(text(x + 14, cy, name, size, k.text, "start", 0), t));
         x += wd;
     }
 }

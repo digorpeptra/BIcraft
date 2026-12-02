@@ -1,7 +1,8 @@
 //! Aggregations sent to DirectQuery sources (`preview_dq_agg.rs`) over the fake Snowflake
-//! account, the fake Databricks warehouse and the fake TDS server (synthetic rows): a visual of
-//! grouped sums, counts, minimums, maximums, distinct counts and averages gets the same values
-//! from a `GROUP BY` query as from the table's rows, and a visual that needs more reads the rows.
+//! account, the fake Databricks warehouse, the fake TDS server and the fake PostgreSQL server
+//! (synthetic rows): a visual of grouped sums, counts, minimums, maximums, distinct counts and
+//! averages gets the same values from a `GROUP BY` query as from the table's rows, and a visual
+//! that needs more reads the rows.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -669,6 +670,480 @@ mod sqlserver {
         );
         // the password never reaches an answer or a statement
         assert!(batches.iter().all(|q| !q.contains(PASSWORD)));
+    }
+}
+
+mod postgres {
+    //! The fake PostgreSQL server answers the statements BIcraft writes over one table of whole
+    //! numbers (public.orders: ID, GRP, QTY), grouped ones computed from its rows.
+
+    use super::*;
+    use bicraft_postgres::fake::{self, Reply, Script};
+    use bicraft_postgres::tls;
+    use bicraft_postgres::types::oid;
+
+    const USER: &str = "reader";
+    const PASSWORD: &str = "agg-pg-s3cret";
+
+    /// ID, GRP, QTY.
+    type Row = (i32, Option<i32>, Option<i32>);
+    const T: &[Row] = &[
+        (1, Some(1), Some(4)),
+        (2, Some(1), None),
+        (3, Some(2), Some(7)),
+        (4, None, Some(1)),
+        (5, Some(2), Some(-2)),
+        (6, Some(3), None),
+    ];
+    const COLS: [&str; 3] = ["ID", "GRP", "QTY"];
+
+    fn cell(r: &Row, c: &str) -> Option<i64> {
+        match c {
+            "ID" => Some(r.0),
+            "GRP" => r.1,
+            _ => r.2,
+        }
+        .map(i64::from)
+    }
+
+    /// `"name"` → name.
+    fn unquote(s: &str) -> String {
+        s.trim().trim_matches('"').replace("\"\"", "\"")
+    }
+
+    fn rows(cols: &[(String, u32)], out: &[Vec<Option<String>>]) -> Reply {
+        let cols: Vec<(&str, u32)> = cols.iter().map(|(n, o)| (n.as_str(), *o)).collect();
+        let cells: Vec<Vec<Option<&str>>> = out
+            .iter()
+            .map(|r| r.iter().map(Option::as_deref).collect())
+            .collect();
+        let refs: Vec<&[Option<&str>]> = cells.iter().map(Vec::as_slice).collect();
+        Reply::rows(&cols, &refs)
+    }
+
+    fn answer(q: &str) -> Reply {
+        let refuse = || Reply::Error("42601".into(), format!("the fake does not know `{q}`"));
+        if q == bicraft_postgres::sql::OBJECTS {
+            return Reply::rows(
+                &[
+                    ("nspname", oid::NAME),
+                    ("relname", oid::NAME),
+                    ("relkind", oid::TEXT),
+                ],
+                &[&[Some("public"), Some("orders"), Some("r")]],
+            );
+        }
+        let Some((items, tail)) = q
+            .strip_prefix("SELECT ")
+            .and_then(|r| r.split_once(" FROM \"public\".\"orders\""))
+        else {
+            return refuse();
+        };
+        if items == "*" && tail == " LIMIT 0" {
+            let cols: Vec<(String, u32)> = COLS.iter().map(|c| (c.to_string(), oid::INT4)).collect();
+            return rows(&cols, &[]);
+        }
+        let keys = match tail.split_once(" GROUP BY ") {
+            Some(("", k)) => k.split(", ").map(unquote).collect::<Vec<_>>(),
+            None if tail == " HAVING COUNT(*) > 0" => Vec::new(),
+            None if tail.is_empty() => {
+                // the rows themselves
+                let names: Vec<String> = items.split(", ").map(unquote).collect();
+                let cols: Vec<(String, u32)> = names.iter().map(|n| (n.clone(), oid::INT4)).collect();
+                let out: Vec<Vec<Option<String>>> = T
+                    .iter()
+                    .map(|r| names.iter().map(|n| cell(r, n).map(|v| v.to_string())).collect())
+                    .collect();
+                return rows(&cols, &out);
+            }
+            _ => return refuse(),
+        };
+        let mut groups: Vec<(Vec<Option<i64>>, Vec<&Row>)> = Vec::new();
+        for r in T {
+            let k: Vec<Option<i64>> = keys.iter().map(|c| cell(r, c)).collect();
+            match groups.iter_mut().find(|(g, _)| *g == k) {
+                Some((_, m)) => m.push(r),
+                None => groups.push((k, vec![r])),
+            }
+        }
+        let mut cols: Vec<(String, u32)> = Vec::new();
+        let mut out: Vec<Vec<Option<String>>> = vec![Vec::new(); groups.len()];
+        for item in items.split(", ") {
+            let Some((call, alias)) = item.rsplit_once(" AS ") else {
+                let c = unquote(item);
+                for (row, (_, m)) in out.iter_mut().zip(&groups) {
+                    row.push(cell(m[0], &c).map(|v| v.to_string()));
+                }
+                cols.push((c, oid::INT4));
+                continue;
+            };
+            let (call, wide) = match call
+                .strip_prefix("CAST(")
+                .and_then(|c| c.strip_suffix(" AS bigint)"))
+            {
+                Some(inner) => (inner, true),
+                None => (call, call.starts_with("COUNT(")),
+            };
+            let Some((f, arg)) = call.split_once('(') else {
+                return refuse();
+            };
+            let arg = arg.trim_end_matches(')');
+            for (row, (_, m)) in out.iter_mut().zip(&groups) {
+                let vals: Vec<i64> = if arg == "*" {
+                    m.iter().map(|_| 1).collect()
+                } else {
+                    let c = unquote(arg);
+                    m.iter().filter_map(|r| cell(r, &c)).collect()
+                };
+                let v = match f {
+                    "COUNT" => Some(vals.len() as i64),
+                    "SUM" => (!vals.is_empty()).then(|| vals.iter().sum()),
+                    "MIN" => vals.iter().copied().min(),
+                    "MAX" => vals.iter().copied().max(),
+                    _ => return refuse(),
+                };
+                row.push(v.map(|v| v.to_string()));
+            }
+            cols.push((unquote(alias), if wide { oid::INT8 } else { oid::INT4 }));
+        }
+        rows(&cols, &out)
+    }
+
+    #[test]
+    fn postgresql_groups_give_the_values_of_the_rows() {
+        let srv = fake::start(Script::new(USER, PASSWORD, Arc::new(answer))).unwrap();
+        let query = format!(
+            "let\n    Source = PostgreSQL.Database(\"{}\", \"shop\"),\n    \
+             public_orders = Source{{[Schema=\"public\",Item=\"orders\"]}}[Data]\nin\n    public_orders",
+            srv.server()
+        );
+        let dir = TempDir::new("engine-dq-agg-postgres");
+        let mut s = Session::new();
+        run(&mut s, "model.new", json!({"name": "Agg"}));
+        s.pg_settings = Some(crate::PgSettings {
+            extra_roots: tls::pem_certificates(fake::CA_PEM).unwrap(),
+            ..crate::PgSettings::default()
+        });
+        run(
+            &mut s,
+            "source.credentials",
+            json!({"kind": "postgresql", "server": srv.server(), "user": USER, "password": PASSWORD}),
+        );
+        run(
+            &mut s,
+            "table.add",
+            json!({"name": "Orders", "partition": {"source_type": "m", "expression": query}}),
+        );
+        for c in COLS {
+            run(
+                &mut s,
+                "column.add",
+                json!({"table": "Orders", "name": c, "data_type": "int64", "source_column": c}),
+            );
+        }
+        for (name, expr) in [
+            ("Rows", "COUNTROWS(Orders)"),
+            ("Total", "SUM(Orders[QTY])"),
+            ("Avg", "AVERAGE(Orders[QTY])"),
+            ("Cnt", "COUNT(Orders[QTY])"),
+            ("Lo", "MIN(Orders[QTY])"),
+            ("Ids", "DISTINCTCOUNT(Orders[ID])"),
+        ] {
+            run(
+                &mut s,
+                "measure.add",
+                json!({"table": "Orders", "name": name, "expression": expr}),
+            );
+        }
+        run(
+            &mut s,
+            "table.set_storage_mode",
+            json!({"table": "Orders", "mode": "directQuery"}),
+        );
+        run(&mut s, "report.new", json!({}));
+        run(&mut s, "page.add", json!({"display_name": "Main"}));
+        let mut visuals = Vec::new();
+        for fields in [
+            json!([{"role": "Values", "field": "Orders[GRP]"}, {"role": "Values", "field": "Max(Orders[QTY])"},
+                   {"role": "Values", "field": "[Rows]"}, {"role": "Values", "field": "[Total]"},
+                   {"role": "Values", "field": "[Avg]"}, {"role": "Values", "field": "[Cnt]"},
+                   {"role": "Values", "field": "[Lo]"}, {"role": "Values", "field": "[Ids]"}]),
+            json!([{"role": "Values", "field": "[Rows]"}, {"role": "Values", "field": "[Total]"}]),
+        ] {
+            visuals.push(
+                run(
+                    &mut s,
+                    "visual.add",
+                    json!({"page": "Main", "visual_type": "tableEx", "x": 0, "y": 0, "width": 300,
+                           "height": 300, "fields": fields}),
+                )["visual"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            );
+        }
+        run(&mut s, "project.new", json!({"dir": dir.path(), "name": "Agg"}));
+        run(
+            &mut s,
+            "view.set_direct_query",
+            json!({"allow_connectors": ["postgresql"]}),
+        );
+        let grouped = compare_paths(&mut s, "postgresql", &visuals);
+        for d in &grouped {
+            assert_eq!(path(d), "aggregate", "{d}");
+        }
+        // the null group, and four groups in all
+        assert_eq!(grouped[0]["rows"].as_array().unwrap().len(), 4, "{}", grouped[0]);
+        let queries = srv.seen().prepared;
+        assert!(
+            queries
+                .iter()
+                .any(|q| q.contains("CAST(SUM(\"QTY\") AS bigint) AS \"bicraft_dq_")
+                    && q.contains(" GROUP BY \"GRP\"")),
+            "{queries:?}"
+        );
+        assert!(
+            queries.iter().any(|q| q.ends_with(" HAVING COUNT(*) > 0")),
+            "{queries:?}"
+        );
+        assert!(queries.iter().all(|q| !q.contains(PASSWORD)));
+    }
+}
+
+mod mysql {
+    //! The fake MySQL server answers the statements BIcraft writes over one table of whole
+    //! numbers (shop.orders: ID, GRP, QTY), grouped ones computed from its rows.
+
+    use super::*;
+    use bicraft_mysql::fake::{self, Col, Reply, Script};
+    use bicraft_mysql::tls;
+    use bicraft_mysql::types::field;
+
+    const USER: &str = "reader";
+    const PASSWORD: &str = "agg-my-s3cret";
+
+    /// ID, GRP, QTY.
+    type Row = (i32, Option<i32>, Option<i32>);
+    const T: &[Row] = &[
+        (1, Some(1), Some(4)),
+        (2, Some(1), None),
+        (3, Some(2), Some(7)),
+        (4, None, Some(1)),
+        (5, Some(2), Some(-2)),
+        (6, Some(3), None),
+    ];
+    const COLS: [&str; 3] = ["ID", "GRP", "QTY"];
+
+    fn cell(r: &Row, c: &str) -> Option<i64> {
+        match c {
+            "ID" => Some(r.0),
+            "GRP" => r.1,
+            _ => r.2,
+        }
+        .map(i64::from)
+    }
+
+    /// `` `name` `` → name.
+    fn unquote(s: &str) -> String {
+        s.trim().trim_matches('`').replace("``", "`")
+    }
+
+    fn rows(cols: &[(String, u8)], out: &[Vec<Option<String>>]) -> Reply {
+        let cols: Vec<Col> = cols.iter().map(|(n, t)| Col::new(n, *t)).collect();
+        let cells: Vec<Vec<Option<&str>>> = out
+            .iter()
+            .map(|r| r.iter().map(Option::as_deref).collect())
+            .collect();
+        let refs: Vec<&[Option<&str>]> = cells.iter().map(Vec::as_slice).collect();
+        Reply::rows(&cols, &refs)
+    }
+
+    fn answer(q: &str) -> Reply {
+        let refuse = || Reply::error(1064, "42000", &format!("the fake does not know `{q}`"));
+        if q == bicraft_mysql::sql::OBJECTS {
+            return Reply::rows(
+                &[
+                    Col::new("TABLE_SCHEMA", field::VAR_STRING),
+                    Col::new("TABLE_NAME", field::VAR_STRING),
+                    Col::new("TABLE_TYPE", field::VAR_STRING),
+                ],
+                &[&[Some("shop"), Some("orders"), Some("BASE TABLE")]],
+            );
+        }
+        let Some((items, tail)) = q
+            .strip_prefix("SELECT ")
+            .and_then(|r| r.split_once(" FROM `shop`.`orders`"))
+        else {
+            return refuse();
+        };
+        if items == "*" && tail == " LIMIT 0" {
+            let cols: Vec<(String, u8)> = COLS.iter().map(|c| (c.to_string(), field::LONG)).collect();
+            return rows(&cols, &[]);
+        }
+        let keys = match tail.split_once(" GROUP BY ") {
+            Some(("", k)) => k.split(", ").map(unquote).collect::<Vec<_>>(),
+            None if tail == " HAVING COUNT(*) > 0" => Vec::new(),
+            None if tail.is_empty() => {
+                // the rows themselves
+                let names: Vec<String> = items.split(", ").map(unquote).collect();
+                let cols: Vec<(String, u8)> = names.iter().map(|n| (n.clone(), field::LONG)).collect();
+                let out: Vec<Vec<Option<String>>> = T
+                    .iter()
+                    .map(|r| names.iter().map(|n| cell(r, n).map(|v| v.to_string())).collect())
+                    .collect();
+                return rows(&cols, &out);
+            }
+            _ => return refuse(),
+        };
+        let mut groups: Vec<(Vec<Option<i64>>, Vec<&Row>)> = Vec::new();
+        for r in T {
+            let k: Vec<Option<i64>> = keys.iter().map(|c| cell(r, c)).collect();
+            match groups.iter_mut().find(|(g, _)| *g == k) {
+                Some((_, m)) => m.push(r),
+                None => groups.push((k, vec![r])),
+            }
+        }
+        let mut cols: Vec<(String, u8)> = Vec::new();
+        let mut out: Vec<Vec<Option<String>>> = vec![Vec::new(); groups.len()];
+        for item in items.split(", ") {
+            let Some((call, alias)) = item.rsplit_once(" AS ") else {
+                let c = unquote(item);
+                for (row, (_, m)) in out.iter_mut().zip(&groups) {
+                    row.push(cell(m[0], &c).map(|v| v.to_string()));
+                }
+                cols.push((c, field::LONG));
+                continue;
+            };
+            let (call, wide) = match call
+                .strip_prefix("CAST(")
+                .and_then(|c| c.strip_suffix(" AS SIGNED)"))
+            {
+                Some(inner) => (inner, true),
+                None => (call, call.starts_with("COUNT(")),
+            };
+            let Some((f, arg)) = call.split_once('(') else {
+                return refuse();
+            };
+            let arg = arg.trim_end_matches(')');
+            for (row, (_, m)) in out.iter_mut().zip(&groups) {
+                let vals: Vec<i64> = if arg == "*" {
+                    m.iter().map(|_| 1).collect()
+                } else {
+                    let c = unquote(arg);
+                    m.iter().filter_map(|r| cell(r, &c)).collect()
+                };
+                let v = match f {
+                    "COUNT" => Some(vals.len() as i64),
+                    "SUM" => (!vals.is_empty()).then(|| vals.iter().sum()),
+                    "MIN" => vals.iter().copied().min(),
+                    "MAX" => vals.iter().copied().max(),
+                    _ => return refuse(),
+                };
+                row.push(v.map(|v| v.to_string()));
+            }
+            cols.push((unquote(alias), if wide { field::LONGLONG } else { field::LONG }));
+        }
+        rows(&cols, &out)
+    }
+
+    #[test]
+    fn mysql_groups_give_the_values_of_the_rows() {
+        let srv = fake::start(Script::new(USER, PASSWORD, Arc::new(answer))).unwrap();
+        let query = format!(
+            "let\n    Source = MySQL.Database(\"{}\", \"shop\"),\n    \
+             shop_orders = Source{{[Schema=\"shop\",Item=\"orders\"]}}[Data]\nin\n    shop_orders",
+            srv.server()
+        );
+        let dir = TempDir::new("engine-dq-agg-mysql");
+        let mut s = Session::new();
+        run(&mut s, "model.new", json!({"name": "Agg"}));
+        s.mysql_settings = Some(crate::MySqlSettings {
+            extra_roots: tls::pem_certificates(fake::CA_PEM).unwrap(),
+            ..crate::MySqlSettings::default()
+        });
+        run(
+            &mut s,
+            "source.credentials",
+            json!({"kind": "mysql", "server": srv.server(), "user": USER, "password": PASSWORD}),
+        );
+        run(
+            &mut s,
+            "table.add",
+            json!({"name": "Orders", "partition": {"source_type": "m", "expression": query}}),
+        );
+        for c in COLS {
+            run(
+                &mut s,
+                "column.add",
+                json!({"table": "Orders", "name": c, "data_type": "int64", "source_column": c}),
+            );
+        }
+        for (name, expr) in [
+            ("Rows", "COUNTROWS(Orders)"),
+            ("Total", "SUM(Orders[QTY])"),
+            ("Avg", "AVERAGE(Orders[QTY])"),
+            ("Cnt", "COUNT(Orders[QTY])"),
+            ("Lo", "MIN(Orders[QTY])"),
+            ("Ids", "DISTINCTCOUNT(Orders[ID])"),
+        ] {
+            run(
+                &mut s,
+                "measure.add",
+                json!({"table": "Orders", "name": name, "expression": expr}),
+            );
+        }
+        run(
+            &mut s,
+            "table.set_storage_mode",
+            json!({"table": "Orders", "mode": "directQuery"}),
+        );
+        run(&mut s, "report.new", json!({}));
+        run(&mut s, "page.add", json!({"display_name": "Main"}));
+        let mut visuals = Vec::new();
+        for fields in [
+            json!([{"role": "Values", "field": "Orders[GRP]"}, {"role": "Values", "field": "Max(Orders[QTY])"},
+                   {"role": "Values", "field": "[Rows]"}, {"role": "Values", "field": "[Total]"},
+                   {"role": "Values", "field": "[Avg]"}, {"role": "Values", "field": "[Cnt]"},
+                   {"role": "Values", "field": "[Lo]"}, {"role": "Values", "field": "[Ids]"}]),
+            json!([{"role": "Values", "field": "[Rows]"}, {"role": "Values", "field": "[Total]"}]),
+        ] {
+            visuals.push(
+                run(
+                    &mut s,
+                    "visual.add",
+                    json!({"page": "Main", "visual_type": "tableEx", "x": 0, "y": 0, "width": 300,
+                           "height": 300, "fields": fields}),
+                )["visual"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            );
+        }
+        run(&mut s, "project.new", json!({"dir": dir.path(), "name": "Agg"}));
+        run(
+            &mut s,
+            "view.set_direct_query",
+            json!({"allow_connectors": ["mysql"]}),
+        );
+        let grouped = compare_paths(&mut s, "mysql", &visuals);
+        for d in &grouped {
+            assert_eq!(path(d), "aggregate", "{d}");
+        }
+        // the null group, and four groups in all
+        assert_eq!(grouped[0]["rows"].as_array().unwrap().len(), 4, "{}", grouped[0]);
+        let queries = srv.seen().queries;
+        assert!(
+            queries
+                .iter()
+                .any(|q| q.contains("CAST(SUM(`QTY`) AS SIGNED) AS `bicraft_dq_")
+                    && q.contains(" GROUP BY `GRP`")),
+            "{queries:?}"
+        );
+        assert!(
+            queries.iter().any(|q| q.ends_with(" HAVING COUNT(*) > 0")),
+            "{queries:?}"
+        );
+        assert!(queries.iter().all(|q| !q.contains(PASSWORD)));
     }
 }
 

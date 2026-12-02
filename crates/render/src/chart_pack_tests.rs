@@ -196,7 +196,13 @@ fn venn_counts_each_region_and_keeps_the_four_largest_sets() {
         ["8", "D"],
         ["1", "A"]
     ]);
-    let out = layout("venn", &json!({"rows": rows}), 400.0, 300.0);
+    // the four largest sets as a Venn diagram (five sets or more draw a matrix by default)
+    let out = layout(
+        "venn",
+        &json!({"rows": rows, "options": {"manySets": "largest"}}),
+        400.0,
+        300.0,
+    );
     let regions: Vec<(u64, u64)> = out
         .hits
         .iter()

@@ -13,18 +13,23 @@ pub(crate) mod binfmt;
 pub(crate) mod clock;
 pub(crate) mod cube;
 pub(crate) mod datetime;
+pub(crate) mod exprtree;
 pub(crate) mod extra;
 pub(crate) mod files;
 pub(crate) mod fuzzy;
+pub(crate) mod host;
+pub(crate) mod infer;
 pub(crate) mod list;
 pub(crate) mod list_more;
 pub(crate) mod misc;
 pub(crate) mod misc_more;
 pub(crate) mod number;
+pub(crate) mod parquet;
 pub(crate) mod partition;
 pub(crate) mod profile;
 pub(crate) mod random;
 pub(crate) mod source;
+pub(crate) mod spatial;
 pub(crate) mod table;
 pub(crate) mod table_more;
 pub(crate) mod text;
@@ -87,7 +92,12 @@ pub(crate) fn table() -> HashMap<&'static str, &'static Builtin> {
         partition::FUNCS,
         profile::FUNCS,
         traits::FUNCS,
+        host::FUNCS,
+        exprtree::FUNCS,
+        spatial::FUNCS,
+        infer::FUNCS,
         webpage::FUNCS,
+        parquet::FUNCS,
     ] {
         for f in group {
             m.insert(f.name, f);
@@ -252,6 +262,7 @@ pub(crate) fn constant(name: &str, interp: &Interp) -> Option<Value> {
             ignore_case: true,
             ordinal: true,
         })),
+        "RowExpression.Row" | "ItemExpression.Item" => Some(exprtree::parameter_node()),
         "Any.Type" => ty(Kind::Any),
         "None.Type" => ty(Kind::None),
         "Null.Type" => ty(Kind::Null),

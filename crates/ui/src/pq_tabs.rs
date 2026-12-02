@@ -921,6 +921,16 @@ pub fn settings_form(v: &Value, l: Lang) -> Option<(Form, Vec<String>)> {
             },
             vec![s("column")],
         )),
+        "expand" => Some((
+            Form::Expand {
+                column: s("column"),
+                names: Some(Ok(names(v, "columns").into_iter().map(|n| (n, true)).collect())),
+                prefix: v.get("prefix").and_then(Value::as_bool).unwrap_or(true),
+                record: v.get("record").and_then(Value::as_bool).unwrap_or(false),
+                incomplete: false,
+            },
+            vec![s("column")],
+        )),
         "replace_values" => Some((
             Form::Replace {
                 find: shown(v.get("find"))?,

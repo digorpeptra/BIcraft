@@ -18,7 +18,7 @@ use std::io::Read as _;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use bicraft_data::connect::{ConnectError, ConnectErrorKind, RemoteColumn};
+use bicraft_data::connect::{ConnectError, ConnectErrorKind, RemoteColumn, RemoteRows};
 use serde_json::{Value, json};
 
 use crate::sql::Statement;
@@ -161,6 +161,101 @@ pub(crate) fn decode_body(bytes: &[u8], gzip: bool, max: u64) -> Result<Option<V
         return Ok(serde_json::from_slice(&out).ok());
     }
     Ok(serde_json::from_slice(bytes).ok())
+}
+
+/// The rows of a finished statement: its HTTP 200 answer `first`, then partitions 1.. from
+/// `partition(handle, n)`; at most `max_rows` rows.
+fn collect_rows(
+    host: &str,
+    first: &Value,
+    max_rows: usize,
+    mut partition: impl FnMut(&str, usize) -> Result<Value, ConnectError>,
+) -> Result<Answer, ConnectError> {
+    let page = parse_result(first).map_err(|e| net(format!("Snowflake {host}: {e}")))?;
+    let limit = || {
+        ConnectError::new(
+            ConnectErrorKind::Limit,
+            format!("Snowflake {host}: more than {max_rows} rows"),
+        )
+    };
+    if page
+        .num_rows
+        .is_some_and(|n| usize::try_from(n).map_or(true, |n| n > max_rows))
+    {
+        return Err(limit());
+    }
+    let mut rows = page.rows;
+    if rows.len() > max_rows {
+        return Err(limit());
+    }
+    if page.partitions > 1 {
+        let handle = page
+            .handle
+            .ok_or_else(|| net(format!("Snowflake {host}: the API returned no statementHandle")))?;
+        for n in 1..page.partitions {
+            let body = partition(&handle, n)?;
+            let more = parse_partition(&body).map_err(|e| net(format!("Snowflake {host}: {e}")))?;
+            if more.len() > max_rows.saturating_sub(rows.len()) {
+                return Err(limit());
+            }
+            rows.extend(more);
+        }
+    }
+    Ok(Answer {
+        columns: page.columns,
+        rows,
+    })
+}
+
+/// The rows of `a` as M values, one per column.
+pub(crate) fn typed_rows(a: Answer) -> Result<RemoteRows, ConnectError> {
+    let width = a.columns.len();
+    let mut rows = Vec::with_capacity(a.rows.len());
+    for (ri, r) in a.rows.into_iter().enumerate() {
+        if r.len() != width {
+            return Err(ConnectError::new(
+                ConnectErrorKind::Network,
+                format!(
+                    "Snowflake: row {} has {} values for {width} columns",
+                    ri + 1,
+                    r.len()
+                ),
+            ));
+        }
+        let mut out = Vec::with_capacity(width);
+        for (v, c) in r.iter().zip(&a.columns) {
+            out.push(types::value(v, c.ty).map_err(|e| {
+                ConnectError::new(
+                    ConnectErrorKind::DataSource,
+                    format!("Snowflake: column `{}`, row {}: {e}", c.name, ri + 1),
+                )
+            })?);
+        }
+        rows.push(out);
+    }
+    Ok(RemoteRows {
+        columns: a.columns,
+        rows,
+    })
+}
+
+/// Reads a statement's answer from response bodies, as a query reads it but with no network:
+/// `bodies[0]` is the HTTP 200 answer, `bodies[n]` the body of partition `n` (each gunzipped
+/// when it starts with the gzip magic, at most `max_bytes`); at most `max_rows` rows, typed.
+/// For hostile-input tests (the `snowflake_answers` fuzz target and the crate's smoke test).
+#[doc(hidden)]
+pub fn read_answer(bodies: &[&[u8]], max_bytes: u64, max_rows: usize) -> Result<RemoteRows, ConnectError> {
+    let json = |n: usize| -> Result<Value, ConnectError> {
+        let bytes = bodies
+            .get(n)
+            .ok_or_else(|| net(format!("Snowflake: no response {n}")))?;
+        decode_body(bytes, false, max_bytes)
+            .map_err(|e| net(format!("Snowflake: {e}")))?
+            .ok_or_else(|| net(format!("Snowflake: response {n} is not JSON")))
+    };
+    let first = json(0)?;
+    let answer = collect_rows("test", &first, max_rows, |_, n| json(n))?;
+    typed_rows(answer)
 }
 
 pub(crate) struct Client {
@@ -419,50 +514,21 @@ impl Client {
                 }
             }
         }
-        let page = parse_result(&reply.body).map_err(|e| net(format!("Snowflake {}: {e}", self.host)))?;
-        let limit = || {
-            ConnectError::new(
-                ConnectErrorKind::Limit,
-                format!("Snowflake {}: more than {max_rows} rows", self.host),
-            )
-        };
-        if page
-            .num_rows
-            .is_some_and(|n| usize::try_from(n).map_or(true, |n| n > max_rows))
-        {
-            return Err(limit());
-        }
-        let mut rows = page.rows;
-        if rows.len() > max_rows {
-            return Err(limit());
-        }
-        if page.partitions > 1 {
-            let handle = page.handle.ok_or_else(|| {
-                net(format!(
-                    "Snowflake {}: the API returned no statementHandle",
-                    self.host
-                ))
-            })?;
-            for n in 1..page.partitions {
-                let r = self.call(
-                    Method::Get,
-                    &format!("/api/v2/statements/{handle}?partition={n}"),
-                    None,
-                )?;
-                if r.status != 200 {
-                    return Err(net(format!(
-                        "Snowflake {}: partition {n} answered HTTP {}",
-                        self.host, r.status
-                    )));
-                }
-                let more =
-                    parse_partition(&r.body).map_err(|e| net(format!("Snowflake {}: {e}", self.host)))?;
-                if more.len() > max_rows.saturating_sub(rows.len()) {
-                    return Err(limit());
-                }
-                rows.extend(more);
+        let answer = collect_rows(&self.host, &reply.body, max_rows, |handle, n| {
+            let r = self.call(
+                Method::Get,
+                &format!("/api/v2/statements/{handle}?partition={n}"),
+                None,
+            )?;
+            if r.status != 200 {
+                return Err(net(format!(
+                    "Snowflake {}: partition {n} answered HTTP {}",
+                    self.host, r.status
+                )));
             }
-        }
+            Ok(r.body)
+        })?;
+        let rows = answer.rows;
         if let Ok(mut log) = self.log.lock() {
             let binds: Vec<String> = st
                 .bindings
@@ -483,7 +549,7 @@ impl Client {
             });
         }
         Ok(Answer {
-            columns: page.columns,
+            columns: answer.columns,
             rows,
         })
     }

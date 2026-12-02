@@ -372,6 +372,42 @@ fn a_visuals_refresh_evaluates_it_alone_while_paused() {
     }
 }
 
+#[test]
+fn a_pure_formatting_change_shows_at_once_while_paused() {
+    let (mut s, page, _, chart) = shop();
+    let before = data(&s.snapshot(), &chart);
+    run(&mut s, "report.pause_visuals", json!({}));
+    // a colour and a font size: no query needed, the chart is not pending
+    run(
+        &mut s,
+        "visual.format",
+        json!({"page": page, "visual": chart, "objects": [
+            {"object": "labels", "property": "color", "value": {"solid": {"color": {"expr": {"Literal": {"Value": "'#AA0000'"}}}}}},
+            {"object": "labels", "property": "fontSize", "value": 14}
+        ]}),
+    );
+    let now = data(&s.snapshot(), &chart);
+    assert!(now.get("pending").is_none(), "{now}");
+    assert_eq!(now["rows"], before["rows"]);
+    // a data change still waits, and a formatting change does not hide it
+    run(
+        &mut s,
+        "measure.set",
+        json!({"name": "Total", "expression": "SUM(Sales[Amount]) * 2"}),
+    );
+    assert_eq!(data(&s.snapshot(), &chart)["pending"], true);
+    run(
+        &mut s,
+        "visual.format",
+        json!({"page": page, "visual": chart, "objects": [
+            {"object": "labels", "property": "color", "value": {"solid": {"color": {"expr": {"Literal": {"Value": "'#00AA00'"}}}}}}
+        ]}),
+    );
+    let snap = s.snapshot();
+    assert_eq!(data(&snap, &chart)["pending"], true);
+    assert_eq!(data(&snap, &chart)["rows"], before["rows"]);
+}
+
 /// The card's title bound to [Total] (a measure-bound formatting value).
 fn bind_title(s: &mut Session, card: &str) {
     let r = s.report.as_mut().unwrap();
@@ -491,4 +527,34 @@ fn query_reductions_slicer_apply_button_holds_a_slicers_changes() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn the_optimize_tabs_apply_all_slicers_inserts_the_button_that_holds_the_slicers() {
+    let (mut s, page, card, _) = shop();
+    let slicer = with_slicer(&mut s, &page);
+    let out = run(&mut s, "report.add_apply_all_slicers", json!({"page": page}));
+    let button = out["visual"].as_str().unwrap().to_string();
+    assert_eq!(out["kind"], "apply_all_slicers");
+    assert_eq!(s.snapshot()["interaction"]["apply_pages"], json!([page]));
+    // the slicer's change waits for the button
+    run(
+        &mut s,
+        "view.interact",
+        json!({"action": "slicer_toggle", "page": page, "visual": slicer, "value": "Toys"}),
+    );
+    assert_eq!(total(&s.snapshot(), &card), 155.0);
+    run(
+        &mut s,
+        "view.interact",
+        json!({"action": "button", "page": page, "visual": button}),
+    );
+    assert_eq!(total(&s.snapshot(), &card), 5.0);
+    for bad in [
+        json!({}),
+        json!({"page": "nope"}),
+        json!({"page": page, "kind": "back"}),
+    ] {
+        assert!(s.execute("report.add_apply_all_slicers", &bad).is_err(), "{bad}");
+    }
 }

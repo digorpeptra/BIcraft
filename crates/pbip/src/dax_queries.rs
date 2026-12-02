@@ -3,8 +3,11 @@
 //! `DAXQueries/.pbi/daxQueries.json` with the tab order and the tab shown
 //! (`{"version": "1.0.0", "tabOrder": [names], "defaultTab": name}`).
 //!
-//! A query's text is written as it is (UTF-8 without BOM, its own line endings), so the files are
-//! the same bytes on Windows and Linux. Other members of `daxQueries.json` keep their values.
+//! The TMDL view's script tabs are kept the same way (`docs/formats/tmdl-view.md`): one
+//! `TMDLScripts/<tab name>.tmdl` file per tab and `TMDLScripts/.pbi/tmdlscripts.json`.
+//!
+//! A tab's text is written as it is (UTF-8 without BOM, its own line endings), so the files are
+//! the same bytes on Windows and Linux. Other members of the settings file keep their values.
 
 use std::path::{Path, PathBuf};
 
@@ -17,6 +20,10 @@ use crate::{Error, Project, read_capped};
 pub const DAX_QUERIES: &str = "DAXQueries";
 /// The settings file, relative to [`DAX_QUERIES`].
 pub const DAX_QUERIES_JSON: &str = ".pbi/daxQueries.json";
+/// The TMDL view's folder, relative to the semantic model folder.
+pub const TMDL_SCRIPTS: &str = "TMDLScripts";
+/// Its settings file, relative to [`TMDL_SCRIPTS`] (the name Learn gives it).
+pub const TMDL_SCRIPTS_JSON: &str = ".pbi/tmdlscripts.json";
 /// The `version` written in a new settings file (the value Desktop-saved projects hold).
 const SETTINGS_VERSION: &str = "1.0.0";
 /// Most tabs read or written.
@@ -41,6 +48,35 @@ pub struct DaxQueries {
     pub default_tab: Option<String>,
 }
 
+/// The TMDL view's script tabs: the same shape (a name is the file name without `.tmdl`).
+pub type TmdlScripts = DaxQueries;
+
+/// Which view's tabs: its folder, settings file and file extension.
+struct Kind {
+    folder: &'static str,
+    settings: &'static str,
+    /// With its dot.
+    ext: &'static str,
+    too_many: &'static str,
+    same_name: &'static str,
+}
+
+const DAX: Kind = Kind {
+    folder: DAX_QUERIES,
+    settings: DAX_QUERIES_JSON,
+    ext: ".dax",
+    too_many: "more than 1000 DAX query files",
+    same_name: "two query tabs have this name",
+};
+
+const TMDL: Kind = Kind {
+    folder: TMDL_SCRIPTS,
+    settings: TMDL_SCRIPTS_JSON,
+    ext: ".tmdl",
+    too_many: "more than 1000 TMDL script files",
+    same_name: "two script tabs have this name",
+};
+
 /// Why `name` cannot be a tab name: it becomes a file name, so it must be one on Windows and
 /// Linux.
 pub fn check_query_name(name: &str) -> Result<(), &'static str> {
@@ -52,10 +88,10 @@ pub fn check_query_name(name: &str) -> Result<(), &'static str> {
             && stem.len() == 4
             && stem.ends_with(|c: char| c.is_ascii_digit()));
     if name.trim().is_empty() {
-        return Err("a query tab needs a name");
+        return Err("a tab needs a name");
     }
     if name.chars().count() > MAX_QUERY_NAME {
-        return Err("a query tab name is at most 200 characters");
+        return Err("a tab name is at most 200 characters");
     }
     if name.ends_with(['.', ' '])
         || name.starts_with([' ', '.'])
@@ -65,26 +101,26 @@ pub fn check_query_name(name: &str) -> Result<(), &'static str> {
         || reserved
     {
         return Err(
-            "a query tab name becomes a file name: no < > : \" / \\ | ? *, no leading or trailing dot or \
+            "a tab name becomes a file name: no < > : \" / \\ | ? *, no leading or trailing dot or \
              space, not a reserved name (CON, NUL, COM1…)",
         );
     }
     Ok(())
 }
 
-fn folder(project: &Project) -> Option<PathBuf> {
-    project.semantic_model.as_ref().map(|d| d.join(DAX_QUERIES))
+fn folder(project: &Project, kind: &Kind) -> Option<PathBuf> {
+    project.semantic_model.as_ref().map(|d| d.join(kind.folder))
 }
 
-/// The `.dax` files directly in the folder: (tab name, path), sorted by name.
-fn dax_files(dir: &Path) -> Result<Vec<(String, PathBuf)>, Error> {
+/// The tab files (`.dax`, `.tmdl`) directly in the folder: (tab name, path), sorted by name.
+fn tab_files(dir: &Path, kind: &Kind) -> Result<Vec<(String, PathBuf)>, Error> {
     let mut out = Vec::new();
     let entries = std::fs::read_dir(dir).map_err(|e| Error::Io(dir.into(), e))?;
     for entry in entries {
         let entry = entry.map_err(|e| Error::Io(dir.into(), e))?;
         let path = entry.path();
-        let kind = entry.file_type().map_err(|e| Error::Io(path.clone(), e))?;
-        if !kind.is_file() {
+        let file_type = entry.file_type().map_err(|e| Error::Io(path.clone(), e))?;
+        if !file_type.is_file() {
             continue;
         }
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
@@ -92,8 +128,8 @@ fn dax_files(dir: &Path) -> Result<Vec<(String, PathBuf)>, Error> {
         };
         let Some(stem) = name
             .len()
-            .checked_sub(4)
-            .filter(|&n| name.get(n..).is_some_and(|e| e.eq_ignore_ascii_case(".dax")))
+            .checked_sub(kind.ext.len())
+            .filter(|&n| name.get(n..).is_some_and(|e| e.eq_ignore_ascii_case(kind.ext)))
             .and_then(|n| name.get(..n))
         else {
             continue;
@@ -102,7 +138,7 @@ fn dax_files(dir: &Path) -> Result<Vec<(String, PathBuf)>, Error> {
             continue;
         }
         if out.len() >= MAX_QUERY_TABS {
-            return Err(Error::BadDefinition(dir.into(), "more than 1000 DAX query files"));
+            return Err(Error::BadDefinition(dir.into(), kind.too_many));
         }
         out.push((stem.to_string(), path));
     }
@@ -111,8 +147,8 @@ fn dax_files(dir: &Path) -> Result<Vec<(String, PathBuf)>, Error> {
 }
 
 /// The settings file as a JSON object (`None`: none, or not an object).
-fn read_settings(dir: &Path) -> Result<Option<Map<String, Value>>, Error> {
-    let path = dir.join(DAX_QUERIES_JSON);
+fn read_settings(dir: &Path, kind: &Kind) -> Result<Option<Map<String, Value>>, Error> {
+    let path = dir.join(kind.settings);
     if !path.is_file() {
         return Ok(None);
     }
@@ -133,11 +169,21 @@ fn read_settings(dir: &Path) -> Result<Option<Map<String, Value>>, Error> {
 /// The project's DAX query tabs, or `None` when it has no `DAXQueries` folder. Tabs follow
 /// `tabOrder`; files it does not name come after, by name.
 pub fn read_dax_queries(project: &Project) -> Result<Option<DaxQueries>, Error> {
-    let Some(dir) = folder(project).filter(|d| d.is_dir()) else {
+    read_tabs(project, &DAX)
+}
+
+/// The project's TMDL script tabs, or `None` when it has no `TMDLScripts` folder; read as
+/// [`read_dax_queries`] reads the DAX query tabs.
+pub fn read_tmdl_scripts(project: &Project) -> Result<Option<TmdlScripts>, Error> {
+    read_tabs(project, &TMDL)
+}
+
+fn read_tabs(project: &Project, kind: &Kind) -> Result<Option<DaxQueries>, Error> {
+    let Some(dir) = folder(project, kind).filter(|d| d.is_dir()) else {
         return Ok(None);
     };
-    let files = dax_files(&dir)?;
-    let settings = read_settings(&dir)?.unwrap_or_default();
+    let files = tab_files(&dir, kind)?;
+    let settings = read_settings(&dir, kind)?.unwrap_or_default();
     let order: Vec<&str> = settings
         .get("tabOrder")
         .and_then(Value::as_array)
@@ -186,9 +232,19 @@ pub fn read_dax_queries(project: &Project) -> Result<Option<DaxQueries>, Error> 
 /// Writes the tabs into the project: one `.dax` file each, the settings file, and removes the
 /// `.dax` files of tabs that are gone. Every name is checked before anything is written.
 pub fn write_dax_queries(project: &Project, queries: &DaxQueries) -> Result<(), Error> {
-    let dir = folder(project).ok_or_else(|| Error::NoModel(project.root.clone()))?;
+    write_tabs(project, queries, &DAX)
+}
+
+/// Writes the TMDL script tabs into the project's `TMDLScripts` folder, as
+/// [`write_dax_queries`] writes the DAX query tabs (`.tmdl` files, `tmdlscripts.json`).
+pub fn write_tmdl_scripts(project: &Project, scripts: &TmdlScripts) -> Result<(), Error> {
+    write_tabs(project, scripts, &TMDL)
+}
+
+fn write_tabs(project: &Project, queries: &DaxQueries, kind: &Kind) -> Result<(), Error> {
+    let dir = folder(project, kind).ok_or_else(|| Error::NoModel(project.root.clone()))?;
     if queries.tabs.len() > MAX_QUERY_TABS {
-        return Err(Error::BadDefinition(dir, "more than 1000 DAX query tabs"));
+        return Err(Error::BadDefinition(dir, kind.too_many));
     }
     for (i, t) in queries.tabs.iter().enumerate() {
         check_query_name(&t.name).map_err(|why| Error::BadDefinition(dir.join(&t.name), why))?;
@@ -198,10 +254,7 @@ pub fn write_dax_queries(project: &Project, queries: &DaxQueries) -> Result<(), 
             .take(i)
             .any(|o| o.name.eq_ignore_ascii_case(&t.name))
         {
-            return Err(Error::BadDefinition(
-                dir.join(&t.name),
-                "two query tabs have this name",
-            ));
+            return Err(Error::BadDefinition(dir.join(&t.name), kind.same_name));
         }
     }
     if queries.tabs.is_empty() && !dir.is_dir() {
@@ -210,14 +263,14 @@ pub fn write_dax_queries(project: &Project, queries: &DaxQueries) -> Result<(), 
     let pbi = dir.join(".pbi");
     std::fs::create_dir_all(&pbi).map_err(|e| Error::Io(pbi.clone(), e))?;
     for t in &queries.tabs {
-        replace_file(&dir.join(format!("{}.dax", t.name)), &t.text)?;
+        replace_file(&dir.join(format!("{}{}", t.name, kind.ext)), &t.text)?;
     }
-    for (name, path) in dax_files(&dir)? {
+    for (name, path) in tab_files(&dir, kind)? {
         if !queries.tabs.iter().any(|t| t.name == name) {
             std::fs::remove_file(&path).map_err(|e| Error::Io(path, e))?;
         }
     }
-    let mut settings = read_settings(&dir).ok().flatten().unwrap_or_default();
+    let mut settings = read_settings(&dir, kind).ok().flatten().unwrap_or_default();
     if !settings.contains_key("version") {
         settings.insert("version".into(), json!(SETTINGS_VERSION));
     }
@@ -239,7 +292,7 @@ pub fn write_dax_queries(project: &Project, queries: &DaxQueries) -> Result<(), 
             settings.remove("defaultTab");
         }
     }
-    let path = dir.join(DAX_QUERIES_JSON);
+    let path = dir.join(kind.settings);
     let text =
         serde_json::to_string_pretty(&Value::Object(settings)).map_err(|e| Error::Json(path.clone(), e))?;
     replace_file(&path, &text)
@@ -389,5 +442,54 @@ mod tests {
         // no tabs and no folder: nothing is written
         write_dax_queries(&p, &DaxQueries::default()).unwrap();
         assert!(!p.semantic_model.clone().unwrap().join("DAXQueries").exists());
+    }
+
+    /// G98: the TMDL view's tabs go into their own folder, as `.tmdl` files with
+    /// `tmdlscripts.json`, apart from the DAX queries.
+    #[test]
+    fn tmdl_scripts_round_trip_in_their_own_folder() {
+        let (_tmp, p) = project("tmdl");
+        assert_eq!(read_tmdl_scripts(&p).unwrap(), None);
+        let scripts = TmdlScripts {
+            tabs: vec![
+                q("Script 1", "createOrReplace\n\n\tref table Sales\n"),
+                q("Measures", "createOrReplace\r\n"),
+            ],
+            default_tab: Some("measures".into()),
+        };
+        write_tmdl_scripts(&p, &scripts).unwrap();
+        let dir = p.semantic_model.clone().unwrap().join("TMDLScripts");
+        assert_eq!(
+            std::fs::read(dir.join("Measures.tmdl")).unwrap(),
+            b"createOrReplace\r\n"
+        );
+        let json: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(".pbi/tmdlscripts.json")).unwrap())
+                .unwrap();
+        assert_eq!(json["tabOrder"], json!(["Script 1", "Measures"]));
+        assert_eq!(json["defaultTab"], "Measures");
+        let back = read_tmdl_scripts(&p).unwrap().unwrap();
+        assert_eq!(
+            back,
+            TmdlScripts {
+                default_tab: Some("Measures".into()),
+                ..scripts
+            }
+        );
+        // the DAX query tabs are another folder; a .dax file is not a script
+        std::fs::write(dir.join("stray.dax"), "EVALUATE {1}").unwrap();
+        assert_eq!(read_tmdl_scripts(&p).unwrap().unwrap().tabs.len(), 2);
+        assert_eq!(read_dax_queries(&p).unwrap(), None);
+        // a closed tab's file goes
+        write_tmdl_scripts(
+            &p,
+            &TmdlScripts {
+                tabs: vec![q("Measures", "createOrReplace\n")],
+                default_tab: None,
+            },
+        )
+        .unwrap();
+        assert!(!dir.join("Script 1.tmdl").exists());
+        assert!(dir.join("stray.dax").exists());
     }
 }

@@ -31,17 +31,32 @@ bicraft --unregister
 ## The window
 
 The window follows DeckCraft's design system with BIcraft's amber accent ([design.md](design.md)):
-a title row, a tab row over a ribbon card, the page on its canvas with the page tabs, a status bar.
+a title row, a tab row over a ribbon card, the view rail at the left edge, the page on its canvas with the
+page tabs, a status bar.
 Light by default; dark from the title row's moon (or Home > Dark), kept in the settings.
 
 - **Title row**: the BIcraft mark and Reload (re-reads the file; F5 too when the file is neither a
   PBIP project nor a PBIX, else F5 is the model's Refresh); in the middle the file and its pills: the
   format (`PBIX`, `PBIP`…), `rev N`, and `model` / `report` with an amber dot when they have
   unsaved edits; at the right the search button (the command palette) and the light/dark toggle.
+- **View rail** (`crates/ui/src/view_rail.rs`, 2026-12-02): a narrow `chrome` strip at the
+  window's left edge, under the ribbon and beside the formula bar, the canvas and the page tabs,
+  with one icon button per view, top to bottom: Report, Data, Model, DAX query, TMDL and
+  Validation. The view shown has a `selected` fill and an accent bar on its left edge, so it does
+  not rest on colour alone; each button has its tooltip and an accessible name (`Model view`,
+  `Vue modèle`) with its selected state. Ctrl+F6 reaches the rail after the ribbon; Tab
+  moves along it and Enter or Space shows the view. The rail is the way to switch views:
+  the status bar no longer has view buttons, and the ribbon's **Modeling** tab (the former Model
+  tab, its commands unchanged) no longer switches to the Model view, so its commands (Manage
+  relationships, New parameter, View as…) are there in every view. The Report, Insert and Design
+  tabs still show the Report view, as their groups act on it; the Data view has no ribbon tab of
+  its own (G127): the rail shows it, with Home and its contextual Table tab. The control
+  channel's `ui.set {"view": …}` switches views by name as before.
 - **The ribbon is the command registry** (ROADMAP M11, [commands-ui.md](commands-ui.md)): the tab
-  row has File, Home, Insert, Report, Model, Data, Analyze, View and Optimize, then the contextual **Visual** (a
-  visual selected on the canvas), **Table** (a table or column selected in the Model view) and
-  **Measure** (a measure selected) tabs. Every engine command the registry places on a tab is a
+  row has File, Home, Insert, Report, Modeling, Design, Analyze, View and Optimize, then the
+  contextual **Visual** (a visual selected on the canvas), **Table** (a table or column selected in
+  the Model view, a table shown in the Data view) and **Measure** (a measure selected) tabs. Every
+  engine command the registry places on a tab is a
   button of its group there, with its label in English or French, its code-drawn icon and a
   tooltip (what it does, its shortcut, its id); a command the session cannot run now is greyed and
   its tooltip says why (the snapshot's `commands.disabled`, the reasons `Session::command_enabled`
@@ -54,8 +69,22 @@ Light by default; dark from the title row's moon (or Home > Dark), kept in the s
   the selected visual (not while a control has the focus), F5 Refresh on a PBIP project or a PBIX (else
   Reload); a table's right-click "Refresh data" (Data pane, model diagram) refreshes that table
   and what reads it, its answer window shows a spinner, then the per-table results.
+- **Where the commands are** (G127, Desktop 2.160's places): a button is where a Desktop user looks
+  for it. The Power Query editor's commands are in the editor's own window, not on the main ribbon:
+  Export results on its Home tab, Column profile and Query dependencies on View, Diagnose step and
+  View native query on its **Tools** tab (and a step's menu), Format next to the formula and in the
+  Advanced editor, New query, rename, groups, Move to group and Enable load in the queries list
+  and its menu. Transform data, Data source settings, Change sources and Refresh stay on Home ›
+  Queries. The **Design** tab holds the themes and the page format (size, background, wallpaper).
+  New, Edit and Delete partition are on a table's menu (Data pane, model diagram; BIcraft's own,
+  Desktop shows no partitions). BIcraft's own stored data file and environment profiles are the
+  Analyze tab's last group, **BIcraft deployment**. The commands the UI already runs by an
+  interaction (M completion, signature and hover help as you type, M and DAX checks, a step's gear,
+  the query preview) and the agent primitives (applied steps, add step, shared expressions, replace
+  data, data sources and environment lists, report measures and translations lists, the current
+  theme, re-bind and clear reference, fix queryRefs) have no button: the palette lists them.
 - **Command palette** (Ctrl+Shift+P): every engine command, searchable in English and French by
-  label, id and place, the recent ones first, each with its place (`Model › Relationships`) and
+  label, id and place, the recent ones first, each with its place (`Modeling › Relationships`) and
   shortcut, greyed with the same reason as its button. Enter runs it as its button does,
   Shift+Enter opens its **parameters form**: pickers of every object the command names (tables,
   columns, measures, hierarchies, partitions, calculation groups and items, queries, roles,
@@ -74,7 +103,11 @@ Light by default; dark from the title row's moon (or Home > Dark), kept in the s
   the registry's ribbon commands.
 - **Optimize** (G60, `crates/ui/src/optimize_ui.rs`): Pause visuals (a toggle) and Refresh all
   visuals, Optimization presets (Query reduction, Interactivity, Customize… opening File ›
-  Options and settings › Query reduction), and the Performance analyzer button. While paused, a
+  Options and settings › Query reduction), Apply all slicers (`report.add_apply_all_slicers`:
+  an Apply all slicers button on the page shown, as Insert › Buttons inserts it) and the
+  Performance analyzer button. While paused, a pure formatting change (a colour, a font size,
+  bold) shows at once, the visual not pending, as Desktop 2.160 does; a change that needs a
+  query waits. While paused, a
   banner over the views offers Refresh and Resume visual queries, the status bar says visual
   queries are paused (as Power BI Desktop 2.160.1151.0's does), and each visual with pending
   changes shows a strip at its top: a pause icon, the words "Pending changes" and Refresh visual
@@ -83,8 +116,9 @@ Light by default; dark from the title row's moon (or Home > Dark), kept in the s
   the Apply button on each slicer (Customize; the Query reduction preset leaves it off, as
   Desktop 2.160 saves it), a slicer shows Apply at its bottom right,
   enabled while a change waits; with Apply buttons on the Filters pane, a basic card's clicks
-  wait, marked "Not applied", for the card's Apply filter or for the pane's single Apply all.
-- **View › Themes** opens the gallery of BIcraft's eight built-in report themes (BIcraft, Harbor,
+  wait, marked "Not applied", for the card's Apply filter or for the pane's single Apply all;
+  with the single Apply all, an advanced, Top N or relative card's Apply filter waits there too.
+- **Design › Themes** opens the gallery of BIcraft's eight built-in report themes (BIcraft, Harbor,
   Orchard, Ember, Slate, Clear sight, Dusk, High contrast), each a swatch of its background, text
   and data colours, the report's theme ringed; a click installs it (`theme.set {builtin}`, a
   custom theme in the file). Below: Browse for themes (`theme.import`), Customize current theme
@@ -380,9 +414,10 @@ Light by default; dark from the title row's moon (or Home > Dark), kept in the s
   page, Page type (normal, tooltip, drillthrough: `page.set_type`), Move left / right. Drag a tab
   to reorder (`page.move`). Keyboard: Tab to a tab, Enter or Space shows it, F2 renames, Delete
   deletes, Alt+Shift+← / → moves.
-- **Model**: the viewer's model diagram, painted with egui (see "The model diagram" below); the
-  ribbon has Fit to window, Zoom in, Zoom out and Actual size, then the model's commands.
-- **Data view** (the ribbon's Data tab, or the status bar's table button; Desktop's table view,
+- **Model** (the view rail's Model button): the viewer's model diagram, painted with egui (see "The
+  model diagram" below); the Modeling tab of the ribbon has, in this view, Fit to window, Zoom in,
+  Zoom out and Actual size, then the model's commands.
+- **Data view** (the view rail's Data button; Desktop's table view,
   `crates/ui/src/data_view.rs`): a table's rows in a virtualized grid, the same in both shells.
   The **Data** pane at the right lists the tables (a click shows its rows, its columns under it
   select one) and the model's Power Query queries (a click previews one; a table's right-click
@@ -415,7 +450,7 @@ Light by default; dark from the title row's moon (or Home > Dark), kept in the s
   rows read (view state, no request); when the answer was cut, they read the source's first
   rows in that order instead (`sort`, the whole query or all the records sorted), as the menu
   says.
-- **Validation** (Analyze > Show validation, the status bar's view button, Info's Check the file):
+- **Validation** (Analyze > Show validation, the view rail's Validation button, Info's Check the file):
   a card for the model (`✓ valid`, or `✕ N invalid objects` with their
   diagnostics) and one for the report (errors and warnings, `⚠` / `✖` per issue), from the
   snapshot's `validation` (the same data the viewer's panel shows).
@@ -423,8 +458,7 @@ Light by default; dark from the title row's moon (or Home > Dark), kept in the s
   shown are kept in the settings.
 - **Status bar**: the page (`Page 2 of 7`), the progress, the last command (`✓ id` / `✕ id`, as
   the viewer's), the connection (`live`, `connecting`, `offline`), on a server your role (reader or
-  editor), and the Report / Data / Model / Validation view buttons; in the Data view, the table
-  and its row count.
+  editor); in the Data view, the table and its row count.
 - The OS title bar reads what the viewer's tab reads: `<file> · rev N`, with `● ` in front when
   the model or the report has unsaved edits (`<workspace> · <host>` for a server until its first
   snapshot). Errors (a file that cannot be read, a report that cannot be read, a server that
@@ -446,8 +480,9 @@ titles, "(Blank)", "Total", slicer words) follows it, as `bicraft-cli view --lan
 **Settings** (recent files with the date last opened and their pins, recent servers, zoom, light
 or dark, ribbon collapsed, the tab shown, the palette's recent commands, the panes open or
 collapsed and their widths) are
-kept in `%APPDATA%\BIcraft\desktop.json` (Windows) or `$XDG_CONFIG_HOME/bicraft/desktop.json`
-(else `~/.config/bicraft/desktop.json`). A missing or damaged file is an empty one. Tokens are
+kept in `%APPDATA%\BIcraft\desktop.json` (Windows), `~/Library/Application
+Support/BIcraft/desktop.json` (macOS) or `$XDG_CONFIG_HOME/bicraft/desktop.json` (else
+`~/.config/bicraft/desktop.json`). A missing or damaged file is an empty one. Tokens are
 never written there.
 
 ## Keyboard navigation and screen readers (2026-11-20)
@@ -458,7 +493,7 @@ same in the desktop and the browser app. It is view state: the only commands it 
 of the buttons a key tip presses, as their click does.
 
 - **Sections.** Ctrl+F6 moves the focus to the next section of the window, Ctrl+Shift+F6 to the
-  previous one: the title row, document tabs and ribbon; the formula bar (when shown); the view
+  previous one: the title row, document tabs and ribbon; the view rail; the formula bar (when shown); the view
   (report canvas, table view, model diagram, DAX query view); each side pane, left to right
   (Filters, Build, Data, Sync slicers, Bookmarks, Selection, the panes' rail); the page tabs; the
   status bar. The focus lands on the section's first control. F6 activates the Selection pane
@@ -468,7 +503,7 @@ of the buttons a key tip presses, as their click does.
   letter under each ribbon tab; typing it selects the tab (File opens the File view) and shows a
   letter on each of the tab's command buttons; typing a button's letter does what its click does
   (the same command id: the form, the dialog, the toggle, or the menu of Shapes, Align, Layer
-  order, Themes, Optimization presets, its first item focused; Model › New parameter carries one
+  order, Themes, Optimization presets, its first item focused; Modeling › New parameter carries one
   letter for each of its two commands). Escape backs out one level; Alt, F10 or a click hides
   them. The letters are generated from the registry: the tabs' captions and the buttons' texts in
   the UI's language, in the registry's order, initials first, then the text's other letters, then
@@ -831,7 +866,7 @@ appearing, the same frames in both shells); screenshots with `--features gpu-tes
 ### View as (2026-11-18)
 
 Desktop's Modeling › View as, the same in the browser (`crates/ui/src/view_as.rs`; the rules are
-the engine's, docs/view-snapshot.md "View as"): **Model › View as** (the Model ribbon's last
+the engine's, docs/view-snapshot.md "View as"): **Modeling › View as** (the Modeling tab's last
 button, highlighted while on) opens the View as roles dialog: None, Other user with the
 user's name (what `USERPRINCIPALNAME()` returns), a check box per role of the model, OK and
 Cancel; it opens on the current state. OK sends `view.interact {action: "view_as"}`. While it is
@@ -842,6 +877,25 @@ every view (Report, Data, Model). It is view state: nothing becomes unsaved. A r
 Tests: `crates/ui/src/tests/view_as_ui_tests.rs` (open, a role and OK, Other user, Stop viewing,
 None and Cancel, French, a reader); screenshots with `--features gpu-tests`
 (`view_as_screenshots`: `view-as-dialog-*`, `view-as-banner-*` in light, French, dark).
+
+## Power Query editor
+
+Home › Transform data opens the editor (`crates/ui/src/pq_editor.rs`, `pq_tabs.rs`; the
+commands are in [mcp.md](mcp.md), "Power Query editor"). Its changes stay in the window until
+Close & Apply (`query.apply`, one undo step); closing with changes asks first, and so does the
+Advanced editor's Cancel when its text was changed (Discard / Keep editing; BIcraft's own
+design, as is the drag and drop below).
+
+- **Expand column** reads the column's nested columns from the data (`query.expand_columns`)
+  and lists them with check boxes, all ticked, "(Select all columns)" first and "Use original
+  column name as prefix"; when the column has more values than were read, "The list may be
+  incomplete" and Load more. A column of records expands with `Table.ExpandRecordColumn`.
+- **Query groups.** A query dragged onto a group's row joins the group, onto Other queries
+  leaves it (by keyboard: the query's menu, Shift+F10, Move to group). A group dragged onto a
+  sibling group takes its place; on a focused group row Alt+Shift+↑ / ↓ moves it, as its menu's
+  Move up / Move down do. The order is written at Close & Apply (`query_group.order`).
+
+Tests: `crates/ui/src/tests/pq_editor_ui_tests.rs`, `pq_tabs_ui_tests.rs`, `pq_folding_ui_tests.rs`.
 
 ## Live reload
 
@@ -869,7 +923,8 @@ settings BIcraft's viewer applies; the others are kept for the Power BI service 
 ## Auto-recovery and autosave
 
 Unsaved edits are journaled in the per-user recovery folder (`%LOCALAPPDATA%\bicraft\recovery`,
-`$XDG_STATE_HOME/bicraft/recovery`, or `BICRAFT_RECOVERY_DIR`; [recovery.md](recovery.md)). After
+`~/Library/Application Support/BIcraft/recovery` on macOS, `$XDG_STATE_HOME/bicraft/recovery`,
+or `BICRAFT_RECOVERY_DIR`; [recovery.md](recovery.md)). After
 a crash, or quitting with unsaved edits, the start screen (File > Home) lists the files with
 recoverable edits; opening one shows the recovery prompt (Recover, Discard, Later). The status
 bar shows `Recovery: N edits` while the journal holds edits. Closing a tab with "Close without
@@ -1160,7 +1215,7 @@ bicraft-cli ui ui.screenshot --out window.png
   port). It listens on `127.0.0.1` only. A new random token (128 bits) is made at each launch
   and written, never printed, to an owner-only file: `--control-file F`, `BICRAFT_CONTROL_FILE`,
   else `control.json` next to the settings file (`%APPDATA%\BIcraft\control.json`,
-  `~/.config/bicraft/control.json`). The file is `{"kind": "desktop", "addr", "token", "pid"}`,
+  `~/Library/Application Support/BIcraft/control.json`, `~/.config/bicraft/control.json`). The file is `{"kind": "desktop", "addr", "token", "pid"}`,
   mode 0600 on Unix; on Windows an explicit access list set before the token is written:
   inheritance removed, one entry, full control for the user's SID (`icacls`, the workspace
   forbids `unsafe` code; `bicraft_http::write_owner_only`). It is removed when the app quits. stderr says

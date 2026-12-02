@@ -1,22 +1,24 @@
 //! Data source settings (Power Query's *Data source settings* dialog, Microsoft Learn,
 //! *Privacy levels in Power Query* and *Authentication with a data source*): the credentials of
 //! web sources (`source.credentials {kind: web, url, authentication}`), held by the session in
-//! memory only; the privacy level of each data source (`source.privacy`) and the file's choice to
-//! ignore them (`source.firewall`), saved with the model; and the list of the model's data
-//! sources with what is set for each (`source.settings`).
+//! memory only; the privacy level of each data source (`source.privacy`), the user's, kept by the
+//! session and never in the file; the file's choice to ignore them (`source.firewall`), saved
+//! with the model; and the list of the model's data sources with what is set for each
+//! (`source.settings`).
 //!
 //! Web credentials (anonymous, basic, Web API key, bearer token) are stored for a URL prefix and
 //! serve `Web.Contents`, `OData.Feed` and `SharePoint.*` (`bicraft_webdata::auth`). Privacy
-//! levels (None, Public, Organizational, Private) are kept in the model annotation
-//! [`LEVELS_ANNOTATION`] and the per-file option in the model's `dataAccessOptions.fastCombine`;
-//! every M evaluation of the model runs the privacy firewall with them
-//! ([`privacy_of`], `bicraft_data::privacy`). See docs/formats/data-sources.md, *Privacy levels
-//! and the firewall*.
+//! levels (None, Public, Organizational, Private) are the user's ([`UserPrivacy`], the session's
+//! `privacy`; the desktop app keeps them in its settings); a source without one may not send its
+//! data to another source. The per-file option is the model's `dataAccessOptions.fastCombine`,
+//! which applies only once the user confirms it in the session (`source.firewall`). Every M
+//! evaluation of the model runs the privacy firewall ([`privacy_of`], `bicraft_data::privacy`).
+//! See docs/formats/data-sources.md, *Privacy levels and the firewall*.
 
 use std::collections::BTreeMap;
 
 use bicraft_data::privacy::{Level, Privacy, SourceLevel, normalize};
-use bicraft_model::{Annotation, SemanticModel};
+use bicraft_model::SemanticModel;
 use bicraft_webdata::auth::{self, Credential, Secret};
 use serde_json::{Map, Value, json};
 
@@ -31,41 +33,24 @@ pub use bicraft_data::privacy::Level as PrivacyLevel;
 const MAX_SECRET: usize = 16 * 1024;
 /// Longest data source name accepted, in bytes.
 const MAX_SOURCE: usize = 8 * 1024;
-/// Most privacy levels a model keeps.
+/// Most privacy levels a session keeps.
 const MAX_LEVELS: usize = 1000;
 
-/// The model annotation that keeps the privacy levels: a JSON array of `{kind, source, level}`
-/// (BIcraft's own; Power BI Desktop keeps the levels outside the file and ignores it).
-pub const LEVELS_ANNOTATION: &str = "BIcraft_PrivacyLevels";
-
-/// The privacy levels the model keeps, in their saved order; a damaged annotation reads as none,
-/// entries that do not parse are skipped.
-pub(crate) fn levels(m: &SemanticModel) -> Vec<SourceLevel> {
-    let Some(a) = m.annotations.iter().find(|a| a.name == LEVELS_ANNOTATION) else {
-        return Vec::new();
-    };
-    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&a.value) else {
-        return Vec::new();
-    };
-    items
-        .iter()
-        .take(MAX_LEVELS)
-        .filter_map(|x| {
-            let kind = x.get("kind")?.as_str()?;
-            let source = x.get("source")?.as_str()?;
-            let level = Level::parse(x.get("level")?.as_str()?)?;
-            (!source.trim().is_empty() && source.len() <= MAX_SOURCE).then(|| SourceLevel {
-                kind: kind.to_string(),
-                source: normalize(kind, source),
-                level,
-            })
-        })
-        .collect()
+/// The user's privacy settings in a session (`Session::privacy`): never read from or saved with a
+/// file. The desktop app keeps the levels in its settings and sets them again in each session.
+#[derive(Debug, Clone, Default)]
+pub struct UserPrivacy {
+    /// The levels the user set (`source.privacy`), in the order set.
+    pub levels: Vec<SourceLevel>,
+    /// The user confirmed in this session that the open file's option to ignore the privacy
+    /// levels applies (`source.firewall {ignore_privacy_levels: true}`); opening a file or
+    /// starting a new model forgets it.
+    pub ignore_confirmed: bool,
 }
 
-/// Whether the file ignores the privacy levels (Power BI's per-file option, the model's
+/// Whether the file asks to ignore the privacy levels (Power BI's per-file option, the model's
 /// `dataAccessOptions.fastCombine`).
-pub(crate) fn ignores_levels(m: &SemanticModel) -> bool {
+pub(crate) fn file_ignores_levels(m: &SemanticModel) -> bool {
     m.extra
         .get("dataAccessOptions")
         .and_then(|o| o.get("fastCombine"))
@@ -73,14 +58,25 @@ pub(crate) fn ignores_levels(m: &SemanticModel) -> bool {
         .unwrap_or(false)
 }
 
-/// The privacy firewall's options for evaluating the query `query` of `m`.
-pub(crate) fn privacy_of(m: &SemanticModel, query: &str) -> Privacy {
-    let levels = levels(m);
+/// Whether the levels are ignored: the file asks and the user confirmed it.
+pub(crate) fn ignores_levels(m: Option<&SemanticModel>, user: &UserPrivacy) -> bool {
+    user.ignore_confirmed && m.is_some_and(file_ignores_levels)
+}
+
+/// The privacy firewall's options for evaluating the query `query` of `m`: the user's levels,
+/// enforced unless the user confirmed the file's option to ignore them.
+pub(crate) fn privacy_of(m: Option<&SemanticModel>, user: &UserPrivacy, query: &str) -> Privacy {
     Privacy {
-        enforce: !ignores_levels(m) && !levels.is_empty(),
-        levels,
+        enforce: !ignores_levels(m, user),
+        levels: user.levels.clone(),
         query: query.to_string(),
     }
+}
+
+/// Forgets the confirmation of a file's option to ignore the levels (a file is opened, a new model
+/// started).
+pub(crate) fn forget_confirmation(s: &mut Session) {
+    s.privacy.ignore_confirmed = false;
 }
 
 fn kind_param(p: &Value) -> Result<&'static str, String> {
@@ -88,8 +84,14 @@ fn kind_param(p: &Value) -> Result<&'static str, String> {
         match opt_str(p, "kind")?.map(str::to_ascii_lowercase).as_deref() {
             None | Some("web") | Some("odata") | Some("sharepoint") => "web",
             Some("sqlserver") => "sqlserver",
+            Some("postgresql") => "postgresql",
+            Some("mysql") => "mysql",
             Some("file") | Some("folder") => "file",
-            Some(k) => return Err(format!("unknown `kind` `{k}` (expected web, sqlserver or file)")),
+            Some(k) => {
+                return Err(format!(
+                    "unknown `kind` `{k}` (expected web, sqlserver, postgresql, mysql or file)"
+                ));
+            }
         },
     )
 }
@@ -212,23 +214,8 @@ pub(crate) fn web_credentials(s: &mut Session, p: &Value) -> Result<Value, Strin
     Ok(json!({"kind": "web", "url": prefix, "authentication": kind, "stored": true}))
 }
 
-/// Writes `levels` into the model annotation (removed when empty).
-fn store_levels(m: &mut SemanticModel, levels: &[SourceLevel]) {
-    m.annotations.retain(|a| a.name != LEVELS_ANNOTATION);
-    if levels.is_empty() {
-        return;
-    }
-    let items: Vec<Value> = levels
-        .iter()
-        .map(|l| json!({"kind": l.kind, "source": l.source, "level": l.level.name()}))
-        .collect();
-    m.annotations.push(Annotation {
-        name: LEVELS_ANNOTATION.into(),
-        value: Value::Array(items).to_string(),
-    });
-}
-
-/// `source.privacy`: the privacy level of a data source, saved with the model (one undo step).
+/// `source.privacy`: the privacy level of a data source, the user's: kept by the session, never
+/// in the file.
 pub(crate) fn source_privacy(s: &mut Session, p: &Value) -> Result<Value, String> {
     allow(p, &["kind", "source", "level", "clear"])?;
     let kind = kind_param(p)?;
@@ -251,53 +238,54 @@ pub(crate) fn source_privacy(s: &mut Session, p: &Value) -> Result<Value, String
             format!("unknown `level` `{text}` (expected none, public, organizational or private)")
         })?)
     };
-    crate::commands::model(s)?;
-    apply(s, &Value::Null, |m| {
-        let mut all = levels(m);
-        let at = all.iter().position(|l| l.kind == kind && l.source == key);
-        let mut r = Map::new();
-        r.insert("kind".into(), json!(kind));
-        r.insert("source".into(), json!(key));
-        match (level, at) {
-            (None, at) => {
-                if let Some(i) = at {
-                    all.remove(i);
-                }
-                r.insert("level".into(), Value::Null);
-                r.insert("cleared".into(), json!(at.is_some()));
+    let all = &mut s.privacy.levels;
+    let at = all.iter().position(|l| l.kind == kind && l.source == key);
+    let mut r = Map::new();
+    r.insert("kind".into(), json!(kind));
+    r.insert("source".into(), json!(key));
+    match (level, at) {
+        (None, at) => {
+            if let Some(i) = at {
+                all.remove(i);
             }
-            (Some(level), Some(i)) => {
-                if let Some(l) = all.get_mut(i) {
-                    l.level = level;
-                }
-                r.insert("level".into(), json!(level.name()));
-            }
-            (Some(level), None) => {
-                if all.len() >= MAX_LEVELS {
-                    return Err(format!("this model already keeps {MAX_LEVELS} privacy levels"));
-                }
-                all.push(SourceLevel {
-                    kind: kind.to_string(),
-                    source: key.clone(),
-                    level,
-                });
-                r.insert("level".into(), json!(level.name()));
-            }
+            r.insert("level".into(), Value::Null);
+            r.insert("cleared".into(), json!(at.is_some()));
         }
-        store_levels(m, &all);
-        r.insert("firewall".into(), json!(!ignores_levels(m) && !all.is_empty()));
-        Ok(Edit::new(Value::Object(r)))
-    })
+        (Some(level), Some(i)) => {
+            if let Some(l) = all.get_mut(i) {
+                l.level = level;
+            }
+            r.insert("level".into(), json!(level.name()));
+        }
+        (Some(level), None) => {
+            if all.len() >= MAX_LEVELS {
+                return Err(format!("this session already keeps {MAX_LEVELS} privacy levels"));
+            }
+            all.push(SourceLevel {
+                kind: kind.to_string(),
+                source: key.clone(),
+                level,
+            });
+            r.insert("level".into(), json!(level.name()));
+        }
+    }
+    r.insert(
+        "firewall".into(),
+        json!(!ignores_levels(s.model.as_ref(), &s.privacy)),
+    );
+    Ok(Value::Object(r))
 }
 
 /// `source.firewall {ignore_privacy_levels}`: Power BI's per-file option *Ignore the Privacy
-/// Levels*, the model's `dataAccessOptions.fastCombine` (one undo step).
+/// Levels*, the model's `dataAccessOptions.fastCombine` (one undo step). Running it is the user's
+/// confirmation: true also lets the option apply in this session, false withdraws it.
 pub(crate) fn source_firewall(s: &mut Session, p: &Value) -> Result<Value, String> {
     allow(p, &["ignore_privacy_levels"])?;
     let ignore = opt_bool(p, "ignore_privacy_levels")?
         .ok_or("source.firewall needs `ignore_privacy_levels` (true or false)")?;
     crate::commands::model(s)?;
-    apply(s, &Value::Null, |m| {
+    let levels = s.privacy.levels.len();
+    let r = apply(s, &Value::Null, |m| {
         let options = m
             .extra
             .entry("dataAccessOptions")
@@ -312,13 +300,14 @@ pub(crate) fn source_firewall(s: &mut Session, p: &Value) -> Result<Value, Strin
                 o.remove("fastCombine");
             }
         }
-        let levels = levels(m).len();
         Ok(Edit::new(json!({
             "ignore_privacy_levels": ignore,
-            "firewall": !ignore && levels > 0,
+            "firewall": !ignore,
             "levels": levels,
         })))
-    })
+    })?;
+    s.privacy.ignore_confirmed = ignore;
+    Ok(r)
 }
 
 /// The kind and name of a data source an argument of `function` names.
@@ -326,6 +315,8 @@ fn source_of(function: &str, role: &str, value: &str) -> Option<(&'static str, S
     match role {
         "url" => Some(("web", value.to_string())),
         "server" if function.starts_with("Sql.") => Some(("sqlserver", value.to_string())),
+        "server" if function.starts_with("PostgreSQL.") => Some(("postgresql", value.to_string())),
+        "server" if function.starts_with("MySQL.") => Some(("mysql", value.to_string())),
         "path" | "folder" => Some(("file", value.to_string())),
         _ => None,
     }
@@ -380,8 +371,8 @@ pub(crate) fn source_settings(s: &Session, p: &Value) -> Result<Value, String> {
             .entry((kind, name.clone()))
             .or_insert_with(|| (name, Vec::new()));
     }
-    let privacy = s.model.as_ref().map(|m| privacy_of(m, "")).unwrap_or_default();
-    let ignore = s.model.as_ref().is_some_and(ignores_levels);
+    let privacy = privacy_of(s.model.as_ref(), &s.privacy, "");
+    let file_ignores = s.model.as_ref().is_some_and(file_ignores_levels);
     for l in &privacy.levels {
         found
             .entry((l.kind.clone(), l.source.clone()))
@@ -397,6 +388,8 @@ pub(crate) fn source_settings(s: &Session, p: &Value) -> Result<Value, String> {
                     bicraft_sqlserver::Credential::AccessToken(_) => "organizational",
                     _ => "windows",
                 }),
+                "postgresql" => s.pg_credentials.get(&shown).map(|_| "database"),
+                "mysql" => s.mysql_credentials.get(&shown).map(|_| "database"),
                 _ => None,
             };
             // a web source's sign-in is kept for its exact prefix here
@@ -424,11 +417,19 @@ pub(crate) fn source_settings(s: &Session, p: &Value) -> Result<Value, String> {
             v
         })
         .collect();
-    Ok(json!({
+    let mut out = json!({
         "sources": sources,
         "firewall": privacy.enforce,
-        "ignore_privacy_levels": ignore,
-    }))
+        "ignore_privacy_levels": !privacy.enforce,
+        "file_ignores_privacy_levels": file_ignores,
+    });
+    if file_ignores && privacy.enforce {
+        out["note"] = json!(
+            "This file asks to ignore the privacy levels. They are still enforced: run source.firewall \
+             {ignore_privacy_levels: true} (Options, Privacy) to confirm it for this session."
+        );
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -472,12 +473,12 @@ mod tests {
         ] {
             fails(&mut s, source_privacy, p);
         }
-        // levels are saved with the model: none open, none kept
-        fails(
+        // levels are the session's, kept with or without a model and across a new model
+        source_privacy(
             &mut s,
-            source_privacy,
-            json!({"kind": "sqlserver", "source": "SRV", "level": "private"}),
-        );
+            &json!({"kind": "sqlserver", "source": "SRV", "level": "public"}),
+        )
+        .unwrap();
         s.execute("model.new", &json!({"name": "M"})).unwrap();
         source_privacy(
             &mut s,
@@ -496,12 +497,16 @@ mod tests {
         assert_eq!(web["credential"], "bearer");
         assert_eq!(web["privacy"], "organizational");
         assert!(!v.to_string().contains("tok-secret"));
-        let m = s.model.as_ref().unwrap();
+        let m = s.model.as_ref();
         assert_eq!(
-            privacy_of(m, "Q").level_of("sqlserver", "Srv").1,
+            privacy_of(m, &s.privacy, "Q").level_of("sqlserver", "Srv").1,
             Some(PrivacyLevel::Private)
         );
-        assert!(privacy_of(m, "Q").enforce);
+        assert!(privacy_of(m, &s.privacy, "Q").enforce);
+        assert!(
+            m.is_some_and(|m| !m.annotations.iter().any(|a| a.name.contains("Privacy"))),
+            "nothing is written in the model"
+        );
         assert_eq!(
             source_privacy(
                 &mut s,

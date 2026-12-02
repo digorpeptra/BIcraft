@@ -11,6 +11,7 @@ mod bench;
 mod ci;
 mod commands_ui;
 mod conc_bench;
+mod conflicts;
 mod corpus;
 mod csv_bench;
 mod deny;
@@ -26,6 +27,7 @@ mod layers;
 mod oracles;
 mod parity;
 mod pkg_oracle;
+mod plan_check;
 mod profiles;
 mod rcmp;
 mod schema_watch;
@@ -42,8 +44,9 @@ usage: cargo xtask <command>
 
 commands:
   ci [lint] [test] [webui] [--no-nextest]
-                  the gate (docs/ci.md): lint = fmt --check, layers, docs, assets,
-                  profiles, clippy -D warnings; test = the tests without the heavy ones
+                  the gate (docs/ci.md): lint = fmt --check, conflicts, layers, docs, assets,
+                  profiles, clippy -D warnings, fuzz-target check; test = the tests
+                  without the heavy ones
                   (cargo-nextest when installed, else cargo test) and the doctests; webui =
                   wasm32 check.
                   No group runs all three; stops at the first failure
@@ -67,6 +70,11 @@ commands:
   parity [--check]
                   recompute the parity summary of docs/parity-checklist.md and the headline of
                   docs/target-app-parity.md from the checklist rows (--check: fail if stale)
+  plan-check [--check|--write] [--base REF]
+                  planning docs (not part of ci): gaps.md rows against gaps-open.md entries and
+                  history/gaps-done.md, every relative Markdown link and anchor, ROADMAP.md's
+                  open-gap counts (--write rewrites them), a new progress-log line when gaps.md changed
+                  since the merge base with main (docs/ci.md)
   test            cargo test --workspace
   webui [--out DIR] [--wasm-opt]
                   the browser app bundle (apps/bicraft-web for wasm32 + wasm-bindgen; docs/webui.md)
@@ -163,6 +171,7 @@ fn main() -> ExitCode {
             uilang::cmd(args.get(2..).unwrap_or(&[]))
         }
         Some("oracle-gen") => oracles::cmd_gen(args.get(1..).unwrap_or(&[])),
+        Some("plan-check") => plan_check::cmd(args.get(1..).unwrap_or(&[])),
         Some("parity") => parity::cmd(args.get(1..).unwrap_or(&[])),
         Some("commands-ui") => commands_ui::cmd(args.get(1..).unwrap_or(&[])),
         Some("pkg-oracle") => pkg_oracle::cmd(args.get(1..).unwrap_or(&[])),

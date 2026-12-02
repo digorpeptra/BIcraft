@@ -131,6 +131,7 @@ const EXPECTED_PATHS: &[(&str, &str, PathKind)] = &[
     ("model.refresh", "data_root", PathKind::Clearable),
     ("query.preview", "data_root", PathKind::Clearable),
     ("query.profile", "data_root", PathKind::Clearable),
+    ("query.expand_columns", "data_root", PathKind::Clearable),
     ("query.export", "out", PathKind::One),
     ("query.export", "data_root", PathKind::Clearable),
     ("query.folding", "data_root", PathKind::Clearable),

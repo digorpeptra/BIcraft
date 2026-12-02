@@ -69,7 +69,14 @@ fn is_external(model: &SemanticModel, t: &Table, root: Option<&Path>) -> bool {
         max_rows: 1,
         ..bicraft_data::Limits::default()
     };
-    let opts = crate::datasrc::source_options(Some(model), &t.name, expr, root, limits);
+    let opts = crate::datasrc::source_options(
+        Some(model),
+        &crate::source_settings::UserPrivacy::default(),
+        &t.name,
+        expr,
+        root,
+        limits,
+    );
     matches!(
         bicraft_data::m::load_m_with(expr, &opts),
         Err(bicraft_data::Error::UnsupportedSource(_) | bicraft_data::Error::ExternalSource(_))

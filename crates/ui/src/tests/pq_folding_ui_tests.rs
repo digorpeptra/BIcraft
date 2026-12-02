@@ -223,3 +223,47 @@ fn diagnose_step_shows_bicrafts_time_and_the_source_requests() {
     steps(&mut h, 3);
     assert!(h.state().cmd.pq.as_ref().unwrap().diagnosis.is_none());
 }
+
+/// G127: View native query and Query diagnostics have their place on the editor's own Tools tab
+/// (not the main ribbon), on the step selected in Applied steps.
+#[test]
+fn the_tools_tab_runs_the_selected_steps_native_query_and_diagnostics() {
+    let (_srv, mut h) = opened("en-US", "Transform data");
+    h.get_all_by_label("Kept")
+        .find(|n| n.accesskit_node().role() != Role::TextInput)
+        .expect("the step")
+        .click();
+    steps(&mut h, 2);
+    until(&mut h, "the step selected", |a| {
+        a.cmd
+            .pq
+            .as_ref()
+            .is_some_and(|e| e.step.as_deref() == Some("Kept") && !e.busy)
+    });
+    h.get_by_label("Tools").click();
+    steps(&mut h, 3);
+    assert_eq!(
+        h.state().cmd.pq.as_ref().unwrap().tab,
+        crate::pq_editor::EditorTab::Tools
+    );
+    h.get_by_label("View native query").click();
+    steps(&mut h, 3);
+    let p = last_sent(&h, "query.native").expect("query.native ran from the Tools tab");
+    assert_eq!(p["step"], "Kept");
+    until(&mut h, "the native query", |a| {
+        a.cmd
+            .pq
+            .as_ref()
+            .and_then(|e| e.native.as_ref())
+            .is_some_and(|n| n.text.is_some())
+    });
+    h.get_by_label("Close native query").click();
+    steps(&mut h, 3);
+    h.get_by_label("Diagnose step").click();
+    steps(&mut h, 3);
+    let p = last_sent(&h, "query.diagnose").expect("query.diagnose ran from the Tools tab");
+    assert_eq!(p["step"], "Kept");
+    // neither is a button of the main window's ribbon any more
+    let ribbon = crate::ribbon::ribbon_ids();
+    assert!(!ribbon.contains(&"query.native") && !ribbon.contains(&"query.diagnose"));
+}

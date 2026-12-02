@@ -4,13 +4,14 @@
 // every N steps) and a final total; vertical or horizontal; steps coloured by sign, by category or
 // by a rule; connectors between bars; value and percent labels; a target drawn as a marker
 // across the final bar with the variance of the total from it. Several measures in the value
-// role become the steps themselves (each measure's total over the rows). Drawn with BIcraft's
+// role become the steps themselves (each measure's total over the rows), or, broken down, a step
+// for each category of each measure with a subtotal after each measure. Drawn with BIcraft's
 // look (docs/formats/visual-look.md). The TypeScript twin of
 // crates/render/src/chart_pack/waterfall.rs.
 "use strict";
 
-import { Out, PAD, cellLabel, cellNum, cellText, est, fit, fmtAuto, fmtFixed, highlighted, line, lookOfInput, optBool, optColor, optNum, optionsOf, rowsOf, text } from "./kit";
-import { domain, tickDecimals } from "./spec";
+import { Out, PAD, cellLabel, cellNum, cellText, dressed, est, fit, fmtAuto, fmtFixed, highlighted, line, lookOfInput, optBool, optColor, optNum, optNumOrNull, optionsOf, rowsOf, shownOr, text, textIn, unitText } from "./kit";
+import { TextOpts, domain, localNum, tickDecimals } from "./spec";
 import { Look, bar, color, dim, minimal, mix, part, pushCard, valueLabel } from "./runtime/style";
 import { formatNumber } from "./runtime/format";
 
@@ -55,7 +56,7 @@ export function numOf(v: any): number | null {
 /** A number written with a column's format string (`f`), or as BIcraft writes numbers without one. */
 export function fmtNum(v: number, f: string, lang: string): string {
     const g = Array.from(f).slice(0, 200).join("");
-    return g.trim() === "" ? fmtAuto(v) : formatNumber(v, g, lang === "fr" ? "fr-FR" : "en-US");
+    return g.trim() === "" ? localNum(fmtAuto(v), lang) : formatNumber(v, g, lang === "fr" ? "fr-FR" : "en-US");
 }
 
 /** `s` with a plus sign when `v` is above zero and the text has no sign of its own. */
@@ -156,6 +157,23 @@ function itemsOf(input: any, o: any, fr: boolean): Item[] {
                 sub(subName);
             }
         }
+    } else if (nm > 1 && optBool(o, "breakdown", false)) {
+        // each measure broken down by category: a step per row, a subtotal after each measure
+        // named after it
+        for (let m = 0; m < nm; m++) {
+            for (let i = 0; i < rows.length && room(); i++) {
+                const v = numOf(rows[i][FIRST_MEASURE + m]);
+                if (v === null) {
+                    continue;
+                }
+                step(cellLabel(input, 0, rows[i][0]), v, i, m, hlAt(input, i, m));
+                if (every > 0 && steps % every === 0) {
+                    sub(subName);
+                }
+            }
+            const name = typeof names[m] === "string" ? names[m] : "";
+            sub(name !== "" ? name : subName);
+        }
     } else if (nm > 1) {
         for (let m = 0; m < nm && room(); m++) {
             let sum = 0;
@@ -214,12 +232,14 @@ function fillOf(k: Look, o: any, it: Item): string {
 }
 
 /** The label of an item for the label mode (`value`, `percent`, `both`, `none`). */
-function labelOf(input: any, it: Item, mode: string, lang: string): string {
+function labelOf(input: any, it: Item, mode: string, lang: string, t: TextOpts, maxAbs: number): string {
     if (mode === "none") {
         return "";
     }
     const f = formatAt(input, FIRST_MEASURE + it.measure);
-    const v = it.kind === "step" ? signed(it.value, fmtNum(it.value, f, lang)) : fmtNum(it.value, f, lang);
+    // the Data labels card's display units and decimals, when set, over the field's format
+    const num = unitText(t, it.value, maxAbs, lang, fmtNum(it.value, f, lang));
+    const v = it.kind === "step" ? signed(it.value, num) : num;
     const p = it.kind === "step" && it.start !== 0 ? pctText(it.value / Math.abs(it.start), lang) : "";
     if (mode === "percent") {
         return p !== "" ? p : v;
@@ -251,8 +271,15 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
         }
     }
     const p = out.prims;
-    const size = optNum(o, "fontSize", 8, 20, k.value);
-    const mode = o.labelMode === "percent" || o.labelMode === "both" || o.labelMode === "none" ? o.labelMode : "value";
+    const tl = textIn(input, "labels", optNum(o, "fontSize", 8, 20, k.value), k.label);
+    const tx = textIn(input, "x", k.tick, k.text);
+    const ty = textIn(input, "y", k.tick, k.text);
+    const showX = shownOr(tx, true);
+    const showY = shownOr(ty, true);
+    const size = tl.set.size;
+    const modeSet = o.labelMode === "percent" || o.labelMode === "both" || o.labelMode === "none" ? o.labelMode : "value";
+    // the Data labels switch: off draws none, on draws the values when the mode is none
+    const mode = !shownOr(tl, modeSet !== "none") ? "none" : modeSet === "none" ? "value" : modeSet;
     const horizontal = o.orientation === "horizontal";
     const connectors = optBool(o, "showConnectors", true);
     const lit = highlighted(input);
@@ -263,11 +290,12 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
     if (hasTarget) {
         levels.push(target);
     }
-    const dom = domain(levels, true, null, null, 5);
+    const dom = domain(levels, true, optNumOrNull(o, "yStart"), optNumOrNull(o, "yEnd"), 5);
     const span = dom.hi - dom.lo > 0 ? dom.hi - dom.lo : 1;
     const dec = tickDecimals(dom.step);
-    const ticks = dom.ticks.map((t) => tickText(t, dec, lang));
-    const labels = items.map((it) => labelOf(input, it, mode, lang));
+    const maxAbs = Math.max(Math.abs(dom.lo), Math.abs(dom.hi));
+    const ticks = dom.ticks.map((t) => unitText(ty, t, maxAbs, lang, tickText(t, dec, lang)));
+    const labels = items.map((it) => labelOf(input, it, mode, lang, tl, maxAbs));
     pushCard(p, k, w, h);
     const last = items[items.length - 1];
     const fin = last.end;
@@ -294,13 +322,13 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
     const targetFill = optColor(o, "targetFill", k.label);
     if (!horizontal) {
         let gutter = 0;
-        for (const t of ticks) {
-            gutter = Math.max(gutter, est(t, k.tick));
+        for (const t of showY ? ticks : []) {
+            gutter = Math.max(gutter, est(t, ty.set.size));
         }
         const x0 = PAD + gutter + 6;
         const x1 = w - PAD;
         const y0 = top + (mode === "none" ? 4 : size + 8);
-        const y1 = h - PAD - k.tick - 6;
+        const y1 = h - PAD - (showX ? tx.set.size : 0) - 6;
         const pw = x1 - x0;
         const ph = y1 - y0;
         if (!(pw >= 20 && ph >= 20)) {
@@ -310,7 +338,9 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
         for (let i = 0; i < dom.ticks.length; i++) {
             const y = yOf(dom.ticks[i]);
             p.push(line(x0, y, x1, y, k.grid, 1));
-            p.push(text(x0 - 4, y, ticks[i], k.tick, k.text, "end"));
+            if (showY) {
+                p.push(dressed(text(x0 - 4, y, ticks[i], ty.set.size, k.text, "end"), ty));
+            }
         }
         const slot = pw / n;
         const bw = slot * (minimal(k) ? 0.6 : 0.68);
@@ -339,15 +369,12 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
             }
             const s = labels[i];
             if (s !== "" && lw(s) <= slot) {
-                if (it.value >= 0) {
-                    valueLabel(p, k, cx, y, s, "n", 4, size);
-                } else {
-                    valueLabel(p, k, cx, y + bh, s, "s", 4, size);
-                }
+                const at = it.value >= 0 ? valueLabel(p, k, cx, y, s, "n", 4, size) : valueLabel(p, k, cx, y + bh, s, "s", 4, size);
+                p[at] = dressed(p[at], tl);
             }
-            const name = fit(it.label, k.tick, slot - 2);
+            const name = showX ? fit(it.label, tx.set.size, slot - 2) : "";
             if (name !== "") {
-                p.push(text(cx, y1 + 4 + k.tick / 2, name, k.tick, k.text, "middle"));
+                p.push(dressed(text(cx, y1 + 4 + tx.set.size / 2, name, tx.set.size, k.text, "middle"), tx));
             }
             if (hasTarget && i === n - 1) {
                 const ty = yOf(target);
@@ -361,8 +388,8 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
     }
     // horizontal: the steps top to bottom, the values along x
     let gutter = 0;
-    for (const it of items) {
-        gutter = Math.max(gutter, est(it.label, k.tick));
+    for (const it of showX ? items : []) {
+        gutter = Math.max(gutter, est(it.label, tx.set.size));
     }
     gutter = Math.min(gutter, w * 0.3);
     let right = 0;
@@ -373,7 +400,7 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
     const x0 = PAD + gutter + 6;
     const x1 = w - PAD - (right > 0 ? right + 6 : 0);
     const y0 = top + 2;
-    const y1 = h - PAD - k.tick - 6;
+    const y1 = h - PAD - (showY ? ty.set.size : 0) - 6;
     const pw = x1 - x0;
     const ph = y1 - y0;
     if (!(pw >= 20 && ph >= 20)) {
@@ -384,8 +411,10 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
         const x = xOf(dom.ticks[i]);
         p.push(line(x, y0, x, y1, k.grid, 1));
         const t = ticks[i];
-        const half = est(t, k.tick) / 2;
-        p.push(text(Math.min(Math.max(x, half), w - half), y1 + 4 + k.tick / 2, t, k.tick, k.text, "middle"));
+        const half = est(t, ty.set.size) / 2;
+        if (showY) {
+            p.push(dressed(text(Math.min(Math.max(x, half), w - half), y1 + 4 + ty.set.size / 2, t, ty.set.size, k.text, "middle"), ty));
+        }
     }
     const slot = ph / n;
     const bh = slot * (minimal(k) ? 0.6 : 0.68);
@@ -417,17 +446,21 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
         // keeps clear of the category names, else after the bar's other end
         const room = (from: number) => from + 4 + lw(s) <= w - 2;
         if (s !== "" && slot >= size + 2) {
+            let at = -1;
             if (it.value >= 0 && room(x + bw)) {
-                valueLabel(p, k, x + bw, cy, s, "e", 4, size);
+                at = valueLabel(p, k, x + bw, cy, s, "e", 4, size);
             } else if (it.value < 0 && x - 4 - lw(s) >= x0 + 2) {
-                valueLabel(p, k, x, cy, s, "w", 4, size);
+                at = valueLabel(p, k, x, cy, s, "w", 4, size);
             } else if (it.value < 0 && room(x + bw)) {
-                valueLabel(p, k, x + bw, cy, s, "e", 4, size);
+                at = valueLabel(p, k, x + bw, cy, s, "e", 4, size);
+            }
+            if (at >= 0) {
+                p[at] = dressed(p[at], tl);
             }
         }
-        const name = fit(it.label, k.tick, gutter + 2);
-        if (name !== "" && slot >= k.tick) {
-            p.push(text(x0 - 6, cy, name, k.tick, k.text, "end"));
+        const name = showX ? fit(it.label, tx.set.size, gutter + 2) : "";
+        if (name !== "" && slot >= tx.set.size) {
+            p.push(dressed(text(x0 - 6, cy, name, tx.set.size, k.text, "end"), tx));
         }
         if (hasTarget && i === n - 1) {
             const tx = xOf(target);

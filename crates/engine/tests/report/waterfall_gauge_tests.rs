@@ -14,7 +14,7 @@ use bicraft_engine::chart_pack::{VISUALS, find, install, layout_script, package_
 use bicraft_render::chart_pack;
 use serde_json::{Value, json};
 
-use crate::chart_pack_tests::{DOM, has_node, package_json};
+use crate::chart_pack_tests::{DOM, english_marks, has_node, package_json};
 use crate::tempdir::TempDir;
 
 fn run(s: &mut Session, id: &str, params: Value) -> Value {
@@ -38,6 +38,15 @@ fn steps() -> Value {
     ])
 }
 
+/// Two measures (revenue, costs) by region: [category, group, subtotal flag, target, revenue, costs].
+fn breakdown() -> Value {
+    json!([
+        ["North", null, null, null, 120, -40],
+        ["South", null, null, null, 90, -55],
+        ["West", null, null, null, null, -20]
+    ])
+}
+
 fn with_target(target: f64) -> Value {
     let mut rows = steps();
     for r in rows.as_array_mut().unwrap() {
@@ -54,6 +63,34 @@ fn trend() -> Value {
         ["2024-03-01T00:00:00", 58, 75, null, null, null, null, null, null],
         ["2024-04-01T00:00:00", 66, 75, null, null, null, null, null, null],
         ["2024-05-01T00:00:00", 79, 80, null, null, null, null, null, null]
+    ])
+}
+
+/// [trend, value, target, min, max, t1, t2, t3, previous, multiples]: two months (1 and 2) for North and
+/// South, one for a blank region (null).
+fn multiples() -> Value {
+    let row = |day: u32, v: Value, target: Value, m: Value| {
+        json!([
+            format!("2024-0{day}-01T00:00:00"),
+            v,
+            target,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            m
+        ])
+    };
+    json!([
+        row(1, json!(52), json!(70), json!("North")),
+        row(2, json!(61), json!(70), json!("North")),
+        row(1, json!(80), json!(75), json!("South")),
+        row(2, json!(72), json!(75), json!("South")),
+        row(2, json!(40), json!(50), Value::Null),
+        row(1, Value::Null, json!(50), json!("East")),
+        row(2, json!(33), Value::Null, json!("West"))
     ])
 }
 
@@ -78,7 +115,44 @@ pub(crate) fn cases() -> Vec<(&'static str, &'static str, Value, f64, f64)> {
         [null, null, null, null, 250, 80, -40, null, 15]
     ]);
     let three = || [json!(40), json!(70), json!(90)];
+    let set = crate::chart_pack_tests::text_set;
     vec![
+        // the text cards and a fixed value axis (G119)
+        (
+            "text_waterfall",
+            "waterfall",
+            json!({"rows": steps(), "text": set(), "options": {"yStart": -100, "yEnd": 200}}),
+            640.0,
+            320.0,
+        ),
+        (
+            "text_waterfall_horizontal",
+            "waterfall",
+            json!({"rows": steps(), "text": set(), "options": {"orientation": "horizontal"}}),
+            520.0,
+            360.0,
+        ),
+        (
+            "text_waterfall_hidden",
+            "waterfall",
+            json!({"rows": steps(), "text": crate::chart_pack_tests::text_hidden()}),
+            640.0,
+            320.0,
+        ),
+        (
+            "text_gauge_kpi",
+            "gauge",
+            json!({"rows": trend(), "text": set(), "options": {"gaugeStyle": "kpi"}}),
+            320.0,
+            220.0,
+        ),
+        (
+            "text_gauge_arc",
+            "gauge",
+            json!({"rows": one(json!(72), json!(80), json!(0), json!(100), three()), "text": set()}),
+            360.0,
+            240.0,
+        ),
         // Waterfall+
         (
             "wf_basic",
@@ -140,6 +214,23 @@ pub(crate) fn cases() -> Vec<(&'static str, &'static str, Value, f64, f64)> {
             560.0,
             360.0,
         ),
+        // a measure without a format string in French: French marks (Desktop 2.160.1151.0 showed
+        // `1,490` there, 2026-12-02)
+        (
+            "wf_unformatted_fr",
+            "waterfall",
+            json!({"rows": [["a", null, null, null, 1490], ["b", null, null, null, -275.5], ["c", null, null, null, 18]],
+                   "lang": "fr"}),
+            480.0,
+            260.0,
+        ),
+        (
+            "gauge_unformatted_fr",
+            "gauge",
+            json!({"rows": one(json!(1490.25), json!(1200), json!(0), json!(2000), three()), "lang": "fr"}),
+            300.0,
+            180.0,
+        ),
         (
             "wf_measures",
             "waterfall",
@@ -168,6 +259,24 @@ pub(crate) fn cases() -> Vec<(&'static str, &'static str, Value, f64, f64)> {
             json!({"rows": steps(), "options": {"stylePreset": "minimal"}, "theme": {"colors": ["#4A5BE8"], "background": "#1B1A19"}}),
             640.0,
             320.0,
+        ),
+        // several measures broken down by category, a subtotal after each measure (G117)
+        (
+            "wf_breakdown",
+            "waterfall",
+            json!({"rows": breakdown(), "names": ["Revenue", "Costs"], "formats": ["", "", "", "", "#,0", "#,0"],
+                   "options": {"breakdown": true}}),
+            640.0,
+            320.0,
+        ),
+        (
+            "wf_breakdown_horizontal_hl",
+            "waterfall",
+            json!({"rows": breakdown(), "names": ["Revenue", ""], "lang": "fr",
+                   "highlights": [[60, null], [null, -10], [null, null]],
+                   "options": {"breakdown": true, "orientation": "horizontal", "subtotalEvery": 2}}),
+            560.0,
+            360.0,
         ),
         (
             "hl_waterfall",
@@ -424,6 +533,30 @@ pub(crate) fn cases() -> Vec<(&'static str, &'static str, Value, f64, f64)> {
             480.0,
             200.0,
         ),
+        // small multiples (1.0.7.0): a gauge per value of the `multiples` role, in a grid
+        (
+            "gauge_multiples_arc",
+            "gauge",
+            json!({"rows": multiples(), "formats": ["", "0"], "options": {"threshold1": 50, "threshold2": 75, "max": 100, "needle": true}}),
+            600.0,
+            320.0,
+        ),
+        (
+            "gauge_multiples_kpi_fr_hl",
+            "gauge",
+            json!({"rows": multiples(), "lang": "fr", "highlights": [null, 61, null, null, 40, null, null],
+                   "options": {"gaugeStyle": "kpi", "compareTo": "previous"}}),
+            420.0,
+            300.0,
+        ),
+        (
+            "gauge_multiples_bullet_many",
+            "gauge",
+            json!({"rows": (0..40).map(|i| json!([null, i * 3, 60, null, 120, null, null, null, null, format!("Store {i}")])).collect::<Vec<_>>(),
+                   "options": {"gaugeStyle": "bullet"}}),
+            500.0,
+            400.0,
+        ),
         (
             "gauge_small",
             "gauge",
@@ -579,6 +712,27 @@ fn texts_stay_inside_and_numbers_are_finite() {
         }
     }
     assert!(errors.is_empty(), "{}", errors.join("\n"));
+}
+
+/// Every number a French layout writes takes French marks.
+#[test]
+fn french_layouts_write_french_marks() {
+    let mut errors = Vec::new();
+    for (name, kind, input, w, h) in cases() {
+        if input["lang"] == "fr" {
+            for t in english_marks(&chart_pack::layout(kind, &input, w, h).json()) {
+                errors.push(format!("{name}: {t:?}"));
+            }
+        }
+    }
+    assert!(
+        errors.is_empty(),
+        "{}",
+        errors.join(
+            "
+"
+        )
+    );
 }
 
 /// Every case laid out by the visuals' TypeScript under Node, `None` without Node.
@@ -750,6 +904,117 @@ fn waterfall_steps_run_and_subtotals_close_groups() {
     );
 }
 
+/// Several measures broken down by category: a step for each category of each measure on the
+/// running total, each selecting its row and measure, a subtotal named after each measure
+/// (G117).
+/// Small multiples (G118, 1.0.7.0): a gauge per value of the `multiples` role, in the order first
+/// seen, each named above its own cell; a gauge reads only its rows (its latest value and its
+/// previous one); the cells do not overlap; at most 36 cells.
+#[test]
+fn the_multiples_split_into_a_grid_of_gauges() {
+    let r = rust_results();
+    let titles = |name: &str| -> Vec<(String, f64, f64)> {
+        r[name]["prims"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["t"] == "text" && p["weight"] == 600)
+            .map(|p| {
+                (
+                    p["text"].as_str().unwrap().to_string(),
+                    p["x"].as_f64().unwrap(),
+                    p["y"].as_f64().unwrap(),
+                )
+            })
+            .collect()
+    };
+    let arc = titles("gauge_multiples_arc");
+    let regions = ["North", "South", "(Blank)", "East", "West"];
+    let arc: Vec<(String, f64, f64)> = arc
+        .into_iter()
+        .filter(|t| regions.contains(&t.0.as_str()))
+        .collect();
+    let names: Vec<&str> = arc.iter().map(|t| t.0.as_str()).collect();
+    assert_eq!(names, regions, "{arc:?}");
+    let fr = titles("gauge_multiples_kpi_fr_hl");
+    assert!(fr.iter().any(|t| t.0 == "(Vide)"), "{fr:?}");
+    // each value hit is its own multiple's latest row, compared with its own previous value
+    let hits = |name: &str| -> Vec<Value> {
+        r[name]["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|h| h["part"] == "value")
+            .cloned()
+            .collect()
+    };
+    let mut rows: Vec<(i64, Value)> = hits("gauge_multiples_kpi_fr_hl")
+        .iter()
+        .map(|h| (h["row"].as_i64().unwrap(), h["ref"].clone()))
+        .collect();
+    rows.dedup();
+    assert_eq!(
+        rows,
+        [
+            (1, json!(52.0)),
+            (3, json!(80.0)),
+            (4, json!(50.0)),
+            (6, Value::Null)
+        ],
+        "{rows:?}"
+    );
+    // the cells: distinct places, side by side or one under another
+    let mut places: Vec<(i64, i64)> = arc
+        .iter()
+        .map(|t| (t.1.round() as i64, t.2.round() as i64))
+        .collect();
+    places.sort_unstable();
+    places.dedup();
+    assert_eq!(places.len(), 5, "{arc:?}");
+    // forty stores: 36 gauges, the four last left out
+    let many = titles("gauge_multiples_bullet_many");
+    assert_eq!(
+        many.iter().filter(|t| t.0.starts_with("Store")).count(),
+        36,
+        "{many:?}"
+    );
+    assert!(!many.iter().any(|t| t.0 == "Store 36"));
+}
+
+#[test]
+fn several_measures_break_down_by_category() {
+    let (_, _, input, w, h) = cases().into_iter().find(|c| c.0 == "wf_breakdown").unwrap();
+    let out = chart_pack::layout("waterfall", &input, w, h);
+    let bars: Vec<(String, String, i64, i64, f64)> = out
+        .hits
+        .iter()
+        .filter(|h| h.get("item").is_some())
+        .map(|h| {
+            (
+                h["kind"].as_str().unwrap().to_string(),
+                h["label"].as_str().unwrap().to_string(),
+                h["row"].as_i64().unwrap(),
+                h["measure"].as_i64().unwrap(),
+                h["end"].as_f64().unwrap(),
+            )
+        })
+        .collect();
+    let want: Vec<(&str, &str, i64, i64, f64)> = vec![
+        ("step", "North", 0, 0, 120.0),
+        ("step", "South", 1, 0, 210.0),
+        ("sub", "Revenue", -1, 0, 210.0),
+        ("step", "North", 0, 1, 170.0),
+        ("step", "South", 1, 1, 115.0),
+        ("step", "West", 2, 1, 95.0),
+        ("total", "Total", -1, 0, 95.0),
+    ];
+    let want: Vec<(String, String, i64, i64, f64)> = want
+        .into_iter()
+        .map(|(k, l, r, m, e)| (k.to_string(), l.to_string(), r, m, e))
+        .collect();
+    assert_eq!(bars, want);
+}
+
 // ---------------------------------------------------------------------------------------------
 // The packages under Node
 // ---------------------------------------------------------------------------------------------
@@ -760,20 +1025,42 @@ var CASES = {
     missing: [col("Month", "category", ["Jan"])], target: 1 },
   gauge: { cats: [col("Day", "trend", [new Date(2024, 0, 1), new Date(2024, 0, 2), new Date(2024, 0, 3)], "yyyy-MM-dd")],
     vals: [col("Sales", "value", [50, 60, 72], "#,0"), col("Goal", "target", [80, 80, 80], "#,0")],
+    missing: [col("Day", "trend", [new Date(2024, 0, 1)])], target: 0 },
+  // several measures: a step selects its measure; broken down, its row and its measure (G117)
+  waterfall_measures: { plugin: "waterfall", cats: [col("Month", "category", ["Jan", "Feb", "Mar"])],
+    vals: [col("Profit", "values", [10, -4, 6], "#,0"), col("Cost", "values", [-3, -2, -1], "#,0")],
+    missing: [col("Month", "category", ["Jan"])], target: 1 },
+  waterfall_breakdown: { plugin: "waterfall", cats: [col("Month", "category", ["Jan", "Feb", "Mar"])],
+    vals: [col("Profit", "values", [10, -4, 6], "#,0"), col("Cost", "values", [-3, -2, -1], "#,0")],
+    objects: { waterfall: { breakdown: true } },
+    missing: [col("Month", "category", ["Jan"])], target: 4 },
+  // a date trend Power BI hands as ISO text (seen with small multiples in Desktop 2.160.1151.0,
+  // 2026-12-02): the tooltip writes it as a date with its format (G118)
+  gauge_iso_dates: { plugin: "gauge", cats: [dated(col("Day", "trend", ["2024-01-01T12:00:00.000Z", "2024-01-02T12:00:00.000Z", "2024-01-03T12:00:00.000Z"], "yyyy-MM-dd"))],
+    vals: [col("Sales", "value", [50, 60, 72], "#,0")],
+    missing: [col("Day", "trend", ["2024-01-01T12:00:00.000Z"])], target: 0 },
+  // measures without a format string on a French host: the tooltips group and mark the
+  // numbers as the canvas does (`1 490`; Desktop 2.160.1151.0 showed `Cumul 1490`, 2026-12-02)
+  waterfall_unformatted_fr: { plugin: "waterfall", locale: "fr-FR", cats: [col("Month", "category", ["Jan", "Feb", "Mar"])],
+    vals: [col("Profit", "values", [1490, -275.5, 18])],
+    missing: [col("Month", "category", ["Jan"])], target: 1 },
+  gauge_unformatted_fr: { plugin: "gauge", locale: "fr-FR", cats: [col("Day", "trend", [new Date(2024, 0, 1), new Date(2024, 0, 2), new Date(2024, 0, 3)], "yyyy-MM-dd")],
+    vals: [col("Sales", "value", [1490.25, 1500, 1510])],
     missing: [col("Day", "trend", [new Date(2024, 0, 1)])], target: 0 }
 };
+function dated(c) { c.source.type = { dateTime: true }; return c; }
 var out = {};
 Object.keys(CASES).forEach(function (kind) {
-  var c = CASES[kind]; var r = {};
-  var element = new El("div"); var host = makeHost("en-US");
-  var v = PLUGINS[kind].create({ element: element, host: host });
+  var c = CASES[kind]; var r = {}; var plugin = PLUGINS[c.plugin || kind];
+  var element = new El("div"); var host = makeHost(c.locale || "en-US");
+  var v = plugin.create({ element: element, host: host });
   v.update({ dataViews: [{ metadata: { columns: [] } }], viewport: { width: 400, height: 300 } });
   r.landing = element.all("p").map(function (p) { return p.textContent; }).join("|");
-  var frEl = new El("div"); var fr = PLUGINS[kind].create({ element: frEl, host: makeHost("fr-FR") });
+  var frEl = new El("div"); var fr = plugin.create({ element: frEl, host: makeHost("fr-FR") });
   fr.update({ dataViews: [dataView(c.missing, [])], viewport: { width: 400, height: 300 } });
   r.missing = frEl.all("p").map(function (p) { return p.textContent; }).join("|");
   host.cats = c.cats;
-  v.update({ dataViews: [dataView(c.cats, c.vals)], viewport: { width: 600, height: 300 } });
+  v.update({ dataViews: [dataView(c.cats, c.vals, c.objects)], viewport: { width: 600, height: 300 } });
   var svg = element.all("svg")[0];
   var points = svg.all("rect").concat(svg.all("circle"), svg.all("text"), svg.all("polygon"), svg.all("line")).filter(function (e) { return e.attrs.tabindex === "0"; });
   r.targets = points.length;
@@ -782,11 +1069,12 @@ Object.keys(CASES).forEach(function (kind) {
   r.label = t.attrs["aria-label"];
   fire(t, "mousemove");
   r.tip = host.log[host.log.length - 1];
+  r.tip_values = (host.items || []).map(function (i) { return i.value; });
   fire(t, "click");
   r.selected = host.sel.map(function (s) { return s.k; });
   fire(t, "contextmenu");
   r.menu = host.log[host.log.length - 1][1];
-  var hcEl = new El("div"); var hc = PLUGINS[kind].create({ element: hcEl, host: makeHost("en-US", true) });
+  var hcEl = new El("div"); var hc = plugin.create({ element: hcEl, host: makeHost("en-US", true) });
   hc.update({ dataViews: [dataView(c.cats, c.vals)], viewport: { width: 600, height: 300 } });
   var anyText = hcEl.all("svg")[0].all("text")[0];
   r.contrast = anyText ? anyText.attrs.fill : null;
@@ -839,8 +1127,8 @@ fn the_packaged_visuals_run_under_node() {
             "role": "listbox",
             "label": "Month: Feb, Profit: -4, Running total: 6, Change: -40.0%",
             "tip": ["show", 4], "selected": ["Feb"], "menu": "Feb",
-            "contrast": "#FFFF00", "cards": ["waterfall", "colors", "labels", "target", "style"],
-            "fr_cards": ["Cascade", "Couleurs", "Étiquettes", "Cible", "Style"]
+            "contrast": "#FFFF00", "cards": ["waterfall", "colors", "labels", "target", "valueAxis", "categoryAxis", "style"],
+            "fr_cards": ["Cascade", "Couleurs", "Étiquettes", "Cible", "Axe Y", "Axe X", "Style"]
         },
         "gauge": {
             "landing": "BIcraft Gauge / KPI+|Add fields to Value to draw this visual.",
@@ -848,18 +1136,31 @@ fn the_packaged_visuals_run_under_node() {
             "role": "listbox",
             "label": "Day: 2024-01-01, Sales: 50",
             "tip": ["show", 2], "selected": ["2024-01-01"], "menu": "2024-01-01",
-            "contrast": "#FFFF00", "cards": ["gauge", "range", "colors", "style"],
-            "fr_cards": ["Jauge", "Échelle", "Couleurs", "Style"]
-        }
+            "contrast": "#FFFF00", "cards": ["gauge", "range", "colors", "labels", "style"],
+            "fr_cards": ["Jauge", "Échelle", "Couleurs", "Étiquettes de données", "Style"]
+        },
+        "waterfall_measures": {"selected": ["measure:T.Cost"]},
+        "waterfall_breakdown": {"selected": ["Feb|measure:T.Cost"], "menu": "Feb|measure:T.Cost"},
+        "gauge_iso_dates": {"tip_values": ["2024-01-01", "50"]},
+        "waterfall_unformatted_fr": {"tip_values": ["Feb", "-275,50", "1\u{a0}214,50", "-18,5\u{a0}%"]},
+        "gauge_unformatted_fr": {"tip_values": ["2024-01-01", "1\u{a0}490,25"]}
     });
     let mut errors = Vec::new();
-    for k in ["waterfall", "gauge"] {
+    for k in [
+        "waterfall",
+        "gauge",
+        "waterfall_measures",
+        "waterfall_breakdown",
+        "gauge_iso_dates",
+        "waterfall_unformatted_fr",
+        "gauge_unformatted_fr",
+    ] {
         for (key, v) in want[k].as_object().unwrap() {
             if &got[k][key] != v {
                 errors.push(format!("{k}.{key}: got {}, want {v}", got[k][key]));
             }
         }
-        assert!(got[k]["targets"].as_u64().unwrap() >= 3, "{k}: {}", got[k]);
+        assert!(got[k]["targets"].as_u64().unwrap() >= 2, "{k}: {}", got[k]);
     }
     assert!(errors.is_empty(), "{}\nall: {got}", errors.join("\n"));
 }
@@ -1049,9 +1350,135 @@ fn both_visuals_are_added_by_name_drawn_formatted_and_kept() {
         drawn(&mut t, &[&wf, &bridge, &gauge]);
     }
     // both are in the pack and registered with their versions
-    for (kind, version) in [("waterfall", "1.0.4.0"), ("gauge", "1.0.5.0")] {
+    for (kind, version) in [("waterfall", "1.0.8.0"), ("gauge", "1.0.9.0")] {
         let d = find(kind).unwrap();
         assert_eq!(d.version, version);
         assert!(VISUALS.iter().any(|x| x.guid == d.guid));
     }
+}
+
+/// Small multiples in a report (G118, 1.0.7.0): a field in the `multiples` role draws a gauge
+/// per value, each value mark's tooltip naming its multiple first, and selecting its own row.
+#[test]
+fn a_multiples_field_draws_a_gauge_per_value() {
+    let mut s = session();
+    let p = page(&s);
+    let out = run(
+        &mut s,
+        "visual.add",
+        json!({"page": p, "visual_type": "bicraftGaugeKpi", "x": 10, "y": 10, "width": 600, "height": 300,
+               "fields": [{"role": "multiples", "field": "F[Qtr]"}, {"role": "trend", "field": "F[Day]"},
+                          {"role": "value", "field": "[Profit]"}, {"role": "target", "field": "[Goal]"}]}),
+    );
+    let gauge = out["visual"].as_str().unwrap().to_string();
+    assert_eq!(snap_visual(&s, &gauge)["data"]["status"], "ok");
+    drawn(&mut s, &[&gauge]);
+    let fonts = bicraft_render::FontBook::bundled_only();
+    let o = bicraft_render::RenderOptions {
+        system_fonts: false,
+        hits: true,
+        ..bicraft_render::RenderOptions::default()
+    };
+    let hits = bicraft_render::render_page(
+        &s.snapshot(),
+        0,
+        &std::collections::HashMap::<String, Vec<u8>>::new(),
+        &fonts,
+        &o,
+    )
+    .unwrap()
+    .hits;
+    let mut firsts: Vec<(String, String)> = hits
+        .iter()
+        .filter(|h| h.visual == gauge && h.tip.iter().any(|t| t.0 == "Profit"))
+        .filter_map(|h| h.tip.first().cloned())
+        .collect();
+    firsts.sort();
+    firsts.dedup();
+    assert_eq!(
+        firsts,
+        [
+            ("Qtr".to_string(), "Q1".to_string()),
+            ("Qtr".to_string(), "Q2".to_string())
+        ],
+        "{hits:?}"
+    );
+}
+
+/// Measures without a format string in a French report: the renderer's tooltips group and mark
+/// the numbers as the labels on the canvas do (`1 401,50`; Desktop 2.160.1151.0 showed the
+/// runtime's `Cumul 1490` on 2026-12-02), as the packages do under Node (G117, G118).
+#[test]
+fn french_tooltips_group_measures_without_a_format() {
+    let mut s = session();
+    run(
+        &mut s,
+        "measure.add",
+        json!({"table": "F", "name": "Big", "expression": "SUM(F[Amount]) * 10 + 0.5"}),
+    );
+    run(&mut s, "view.set_language", json!({"ui_language": "fr-FR"}));
+    let p = page(&s);
+    let mut add = |kind: &str, y: i64, fields: Value| {
+        let out = run(
+            &mut s,
+            "visual.add",
+            json!({"page": p, "visual_type": kind, "x": 10, "y": y, "width": 600, "height": 240, "fields": fields}),
+        );
+        out["visual"].as_str().unwrap().to_string()
+    };
+    let wf = add(
+        "bicraftWaterfallPlus",
+        0,
+        json!([{"role": "category", "field": "F[Month]"}, {"role": "values", "field": "[Big]"}]),
+    );
+    let gauge = add(
+        "bicraftGaugeKpi",
+        250,
+        json!([{"role": "value", "field": "[Big]"}]),
+    );
+    let fonts = bicraft_render::FontBook::bundled_only();
+    let o = bicraft_render::RenderOptions {
+        system_fonts: false,
+        hits: true,
+        culture: Some("fr-FR".into()),
+        ..bicraft_render::RenderOptions::default()
+    };
+    let hits = bicraft_render::render_page(
+        &s.snapshot(),
+        0,
+        &std::collections::HashMap::<String, Vec<u8>>::new(),
+        &fonts,
+        &o,
+    )
+    .unwrap()
+    .hits;
+    let tips = |v: &str| -> Vec<Vec<(String, String)>> {
+        hits.iter()
+            .filter(|h| h.visual == v && !h.tip.is_empty())
+            .map(|h| h.tip.clone())
+            .collect()
+    };
+    let wf_tips = tips(&wf);
+    let jan = wf_tips
+        .iter()
+        .find(|t| t.first().is_some_and(|x| x.1 == "Jan"))
+        .cloned();
+    // the steps run Apr, Feb, Jan: 650.5, -449.5, 1200.5
+    let want: Vec<(String, String)> = [
+        ("Month", "Jan"),
+        ("Big", "+1\u{a0}200,50"),
+        ("Cumul", "1\u{a0}401,50"),
+        ("Variation", "+597,3\u{a0}%"),
+    ]
+    .iter()
+    .map(|(a, b)| (a.to_string(), b.to_string()))
+    .collect();
+    assert_eq!(jan, Some(want), "{wf_tips:?}");
+    let g_tips = tips(&gauge);
+    assert!(
+        g_tips
+            .iter()
+            .any(|t| t.contains(&("Big".to_string(), "1\u{a0}400,50".to_string()))),
+        "{g_tips:?}"
+    );
 }

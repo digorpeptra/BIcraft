@@ -2,7 +2,8 @@
 //!
 //! The gate runs in groups so the GitHub jobs can run them side by side:
 //!
-//! - `lint`: fmt --check, layers, docs, assets, profiles, clippy -D warnings;
+//! - `lint`: fmt --check, conflicts (no git conflict marker), layers, docs, assets, profiles,
+//!   clippy -D warnings, a check of the cargo-fuzz targets;
 //! - `test`: the tests, with cargo-nextest when it is installed (`cargo test` otherwise), then
 //!   the doctests; the heavy tests of [`crate::heavy`] are left out;
 //! - `webui`: the wasm32 check of the browser app.
@@ -38,6 +39,7 @@ const STEPS: &[(&str, Group, StepFn)] = &[
     ("fmt", Group::Lint, |_| {
         crate::run_cargo(&["fmt", "--all", "--", "--check"])
     }),
+    ("conflicts", Group::Lint, |_| crate::conflicts::cmd()),
     ("layers", Group::Lint, |_| crate::cmd_layers()),
     ("docs", Group::Lint, |_| crate::docs_check::cmd()),
     ("assets", Group::Lint, |_| crate::assets::cmd()),
@@ -51,6 +53,17 @@ const STEPS: &[(&str, Group, StepFn)] = &[
             "--",
             "-D",
             "warnings",
+        ])
+    }),
+    // `fuzz/` is its own workspace, outside the clippy step: check that its targets still compile
+    // against the crates and that its lock file still matches them (docs/fuzzing.md).
+    ("fuzz", Group::Lint, |_| {
+        crate::run_cargo(&[
+            "check",
+            "--manifest-path",
+            "fuzz/Cargo.toml",
+            "--all-targets",
+            "--locked",
         ])
     }),
     ("test", Group::Test, |o| test(o.no_nextest)),
@@ -287,7 +300,19 @@ mod tests {
             .filter(|(_, g, _)| selected(&o, *g))
             .map(|(n, _, _)| *n)
             .collect();
-        assert_eq!(names, ["fmt", "layers", "docs", "assets", "profiles", "clippy"]);
+        assert_eq!(
+            names,
+            [
+                "fmt",
+                "conflicts",
+                "layers",
+                "docs",
+                "assets",
+                "profiles",
+                "clippy",
+                "fuzz"
+            ]
+        );
         let o = parse(&args(&["test", "--no-nextest"])).unwrap();
         assert!(o.test && !o.lint && !o.webui && o.no_nextest);
     }

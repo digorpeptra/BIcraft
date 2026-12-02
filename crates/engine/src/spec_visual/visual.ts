@@ -1,5 +1,6 @@
 // The BIcraft Spec visual (docs/formats/spec-visual.md): draws the declarative chart spec stored
-// in its `spec.json` format property over the data of its `category` and `values` roles, as SVG.
+// in its `spec.json` format property over the data of its `category`, `values` and `facet` (small
+// multiples) roles, as SVG.
 // BIcraft writes this file and compiles it with its own TypeScript build (visual.build, no Node);
 // the layout is in ./spec.ts, the interactions (tooltips, selection, context menu, keyboard,
 // high contrast, landing page) in BIcraft's visual runtime (./runtime, docs/community-visuals.md
@@ -15,6 +16,7 @@ import DataView = powerbi.DataView;
 import { Cat, Hit, Prim, Spec, SpecData, catOf, formatOf, layout, parseText, resolve, textSet } from "./spec";
 import { Contrast, contrastOf, contrastPrim } from "./runtime/contrast";
 import { Table, boundRoles, tableOf } from "./runtime/data";
+import { formatValue } from "./runtime/format";
 import { card, group, model, textArea, withLook } from "./runtime/formatting";
 import { Interactions, Target } from "./runtime/interactions";
 import { clear, landingText, showLanding, showMessage } from "./runtime/landing";
@@ -37,6 +39,39 @@ const NO_SPEC = {
     fr: "Ce visuel n'a pas encore de spécification : définissez-la avec BIcraft (visual.set_spec).",
 };
 const SPEC_ERROR = { en: "The spec cannot be drawn: ", fr: "La spécification ne peut pas être dessinée : " };
+
+/** The categories column bound to `role` (the data view's own object), else null. */
+function roleCategory(dataView: DataView | undefined, role: string): any {
+    const categorical: any = dataView ? dataView.categorical : undefined;
+    const cats: any[] = categorical && Array.isArray(categorical.categories) ? categorical.categories : [];
+    for (const c of cats.slice(0, 8)) {
+        const roles = c && c.source && c.source.roles;
+        if (roles && typeof roles === "object" && roles[role]) {
+            return c;
+        }
+    }
+    return null;
+}
+
+/** One selection id per row from the category and the small multiple's value. */
+function rowIds(host: any, category: any, facet: any, rows: number): any[] {
+    const out: any[] = [];
+    if (!host || typeof host.createSelectionIdBuilder !== "function") {
+        return out;
+    }
+    try {
+        for (let i = 0; i < rows; i++) {
+            let b = host.createSelectionIdBuilder();
+            if (category) {
+                b = b.withCategory(category, i);
+            }
+            out.push(b.withCategory(facet, i).createSelectionId());
+        }
+    } catch (e) {
+        return [];
+    }
+    return out;
+}
 
 export class Visual implements IVisual {
     private readonly root: HTMLElement;
@@ -82,6 +117,19 @@ export class Visual implements IVisual {
             return;
         }
         const table = tableOf(dataView);
+        // the category by its role (the first categories column may be the small multiples')
+        const category = roleCategory(dataView, "category");
+        const facet = roleCategory(dataView, "facet");
+        if (!category) {
+            table.category = null;
+        } else if (!table.category || table.category.source !== category) {
+            const src = category.source || {};
+            table.category = { name: typeof src.displayName === "string" ? src.displayName : "", format: typeof src.format === "string" ? src.format : "", roles: ["category"], values: Array.isArray(category.values) ? category.values : [], source: category };
+        }
+        const facetSource = facet && facet.source ? facet.source : {};
+        const facetTip = (row: number) => (facet && Array.isArray(facet.values) && row >= 0 && row < facet.values.length
+            ? [{ displayName: typeof facetSource.displayName === "string" ? facetSource.displayName : "", value: formatValue(facet.values[row], facetSource.format, this.locale) }]
+            : []);
         const hits: Hit[] = [];
         let prims: Prim[];
         let motion = false;
@@ -97,7 +145,7 @@ export class Visual implements IVisual {
             this.theme = theme;
             const look = lookOf(spec.style, theme);
             motion = look.motion;
-            const data = this.data(dataView);
+            const data = this.data(dataView, category, facet);
             this.shown = this.textShown(spec, data, look);
             prims = layout(spec, data, w, h, hits, theme);
         } catch (e) {
@@ -123,9 +171,9 @@ export class Visual implements IVisual {
         this.interactions.wire({
             container: svg,
             targets,
-            ids: categoryIds(this.host, table.category ? table.category.source : null, table.rows),
-            tooltip: (row) => tooltipItems(table, row, this.locale),
-            label: (row) => tooltipText(tooltipItems(table, row, this.locale)),
+            ids: facet ? rowIds(this.host, category, facet, table.rows) : categoryIds(this.host, category, table.rows),
+            tooltip: (row) => tooltipItems(table, row, this.locale).concat(facetTip(row)),
+            label: (row) => tooltipText(tooltipItems(table, row, this.locale).concat(facetTip(row))),
             contrast,
         });
     }
@@ -183,11 +231,11 @@ export class Visual implements IVisual {
         return marks.concat(labels);
     }
 
-    /** The categorical data view as the layout reads it. */
-    private data(dataView: DataView | undefined): SpecData {
+    /** The categorical data view as the layout reads it (`category` and `facet`: the roles' columns). */
+    private data(dataView: DataView | undefined, category: any, facet: any): SpecData {
         const categorical: any = dataView ? dataView.categorical : undefined;
-        const category = categorical && categorical.categories ? categorical.categories[0] : undefined;
-        const cats: Cat[] = category && category.values ? category.values.map((v: any) => catOf(v)) : [];
+        const cats: Cat[] = category && Array.isArray(category.values) ? category.values.map((v: any) => catOf(v)) : [];
+        const facets: Cat[] = facet && Array.isArray(facet.values) ? facet.values.map((v: any) => catOf(v)) : [];
         const values: (number | null)[][] = [];
         // another visual's selection highlighting this one: each value column's `highlights`
         const highlights: (number | null)[][] = [];
@@ -204,7 +252,7 @@ export class Visual implements IVisual {
         const source = category && category.source ? category.source : {};
         const names = columns.slice(0, 16).map((c: any) => (c && c.source && typeof c.source.displayName === "string" ? c.source.displayName : ""));
         const catName = typeof source.displayName === "string" ? source.displayName : "";
-        return { cats, values, highlights: highlights.length === values.length ? highlights : [], catFormat: formatOf(source.format), lang: langOf(this.locale), catName, names };
+        return { cats, values, highlights: highlights.length === values.length ? highlights : [], catFormat: formatOf(source.format), lang: langOf(this.locale), catName, names, facets };
     }
 
     private element(p: Prim): Element | null {
@@ -236,16 +284,6 @@ export class Visual implements IVisual {
                 const t = el("text", { x: p.x, y: p.y, fill: p.fill, "font-size": p.size, "text-anchor": p.anchor, "dominant-baseline": "central" });
                 if (p.rotate) {
                     t.setAttribute("transform", `rotate(${p.rotate} ${p.x} ${p.y})`);
-                }
-                // the text settings' font (docs/formats/spec-visual.md "Text")
-                if (typeof p.family === "string" && p.family !== "") {
-                    t.setAttribute("font-family", p.family);
-                }
-                if (p.italic) {
-                    t.setAttribute("font-style", "italic");
-                }
-                if (p.underline) {
-                    t.setAttribute("text-decoration", "underline");
                 }
                 t.textContent = p.text;
                 return t;

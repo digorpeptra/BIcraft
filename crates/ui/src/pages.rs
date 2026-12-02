@@ -25,7 +25,8 @@ const MAX_PIXELS: u64 = 40_000_000;
 /// drawn in its hover or press state), and the reader's view of the Gantts (a hash of their
 /// [`GanttView`]s: 0 for none; scrolled lines and zoomed time lines), and the author's grid drawn
 /// under the visuals (View › Gridlines: its step and dot side in thousandths of a report pixel
-/// and its colour; `None` for none).
+/// and its colour; `None` for none), and the reader's today (a serial day: a Gantt's today line;
+/// `None` without a clock).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Key {
     pub seq: u64,
@@ -36,6 +37,7 @@ pub struct Key {
     pub pointer: u64,
     pub gantt: u64,
     pub grid: Option<(u32, u32, u32, [u8; 4])>,
+    pub today: Option<i64>,
 }
 
 /// The reader's view of each Gantt, by visual name: the app's view state
@@ -58,6 +60,7 @@ impl Key {
             pointer: 0,
             gantt: 0,
             grid: None,
+            today: None,
         }
     }
     /// The same page with the Gantts in the reader's views `g`.
@@ -80,6 +83,10 @@ impl Key {
             gantt: h.finish() | 1,
             ..self
         }
+    }
+    /// The same page on the reader's day `today` (a serial day; `None`: no today line).
+    pub fn with_today(self, today: Option<i64>) -> Key {
+        Key { today, ..self }
     }
     /// The same page with the pointer at `p` (`None`: away from every button).
     pub fn with_pointer(self, p: Option<&Pointer>) -> Key {
@@ -181,6 +188,7 @@ pub fn render_at(
         lcd_text: lcd_text(key.scale()),
         high_contrast: key.high_contrast,
         grid: key.grid(),
+        today: key.today.map(|d| d as f64),
         ..RenderOptions::default()
     };
     let img = bicraft_render::render_page(snap, key.page, assets, fonts, &opts).map_err(|e| e.to_string())?;

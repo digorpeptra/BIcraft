@@ -1,0 +1,1 @@
+Table.FromRows(List.Transform(Table.ToRows(Table.FromRecords({[a=1,b=2],[a=3]}, {"a","b"}, MissingField.UseNull)), each {Text.Combine(List.Transform(_, each Text.From(_) ?? "null"), ",")}), {"R"})

@@ -176,6 +176,11 @@ pub struct Interactions {
     /// The data report's visual carries them ([`reader::GANTT_STATE`]) after its saved `row`
     /// entries; the report is not changed ([`reader`]).
     gantt: HashMap<(String, String), Vec<GanttRow>>,
+    /// The influencer the reader drilled into in each key influencers visual, by (page,
+    /// visual): `view.interact` `key_influencers_select`, its rank in the estimate's list (0:
+    /// the first). Display only, like the focus: the snapshot's `key_influencers.selected`, the
+    /// renderer's highlighted row and detail card.
+    influencer: HashMap<(String, String), usize>,
 }
 
 /// A Gantt category's member path (top level first) and whether the reader collapsed it.
@@ -447,6 +452,11 @@ impl Interactions {
                         info.insert("mode".into(), json!(mode_of(page, &sel.visual, t, cf).as_str()));
                     }
                 }
+                if let Some(i) = self.influencer.get(&(page_name.clone(), name.clone()))
+                    && let Some(k) = v.get_mut("key_influencers").and_then(Value::as_object_mut)
+                {
+                    k.insert("selected".into(), json!(i));
+                }
                 if let Some(s) = v.get_mut("slicer").and_then(Value::as_object_mut) {
                     if self.pending.contains_key(&(page_name.clone(), name.clone())) {
                         s.insert("pending".into(), json!(true));
@@ -506,6 +516,12 @@ impl Interactions {
             .collect();
         trees.sort_by_key(|x| x.to_string());
         let (hidden, bookmark_filters) = bookmark::state_json(self);
+        let mut influencers: Vec<Value> = self
+            .influencer
+            .iter()
+            .map(|((p, v), i)| json!({"page": p, "visual": v, "index": i}))
+            .collect();
+        influencers.sort_by_key(|x| x.to_string());
         json!({
             "seq": self.seq,
             "page": self.page,
@@ -526,6 +542,7 @@ impl Interactions {
             "spotlight": self.spotlight.as_ref().map(|(p, v)| json!({"page": p, "visual": v})),
             "sorts": reader::sorts_json(self),
             "gantt": reader::gantt_json(self),
+            "key_influencers_selected": influencers,
         })
     }
 
@@ -575,7 +592,8 @@ fn interact_on(s: &Session, current: &mut Interactions, p: &Value) -> Result<Val
         let changed = !current.is_empty()
             || current.focus.is_some()
             || current.spotlight.is_some()
-            || current.view_as.is_some();
+            || current.view_as.is_some()
+            || !current.influencer.is_empty();
         if current.view_as.is_some() {
             s.preview.drop_secured();
         }
@@ -857,6 +875,28 @@ fn interact_on(s: &Session, current: &mut Interactions, p: &Value) -> Result<Val
                 Some("placeholder") => false,
                 _ => return Err("`mode` must be \"estimate\" or \"placeholder\"".into()),
             };
+        }
+        "key_influencers_select" => {
+            let (page, v) = find_visual(report, p)?;
+            if !crate::preview::key_influencers::is_key_influencers(v) {
+                return Err(format!("visual `{}` is not a key influencers visual", v.name));
+            }
+            let key = (page.name.clone(), v.name.clone());
+            match p.get("index").filter(|x| !x.is_null()) {
+                None => {
+                    next.influencer.remove(&key);
+                }
+                Some(i) => {
+                    let i = i
+                        .as_u64()
+                        .filter(|i| *i < 100)
+                        .and_then(|i| usize::try_from(i).ok())
+                        .ok_or(
+                            "`index` must be a whole number from 0 to 99, or null (the first influencer)",
+                        )?;
+                    next.influencer.insert(key, i);
+                }
+            }
         }
         "decomp_path" | "decomp_expand" | "decomp_collapse" | "decomp_scroll" => {
             let (page, v) = find_visual(report, p)?;
@@ -1248,6 +1288,7 @@ fn same_state(a: &Interactions, b: &Interactions) -> bool {
         && a.sorts == b.sorts
         && a.nodes == b.nodes
         && a.gantt == b.gantt
+        && a.influencer == b.influencer
         && drill::same(a, b)
 }
 

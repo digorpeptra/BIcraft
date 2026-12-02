@@ -34,7 +34,7 @@ pub enum Tab {
     Insert,
     Report,
     Model,
-    Data,
+    Design,
     Analyze,
     View,
     Optimize,
@@ -50,7 +50,7 @@ impl Tab {
         Tab::Insert,
         Tab::Report,
         Tab::Model,
-        Tab::Data,
+        Tab::Design,
         Tab::Analyze,
         Tab::View,
         Tab::Optimize,
@@ -71,8 +71,9 @@ impl Tab {
             Tab::Home => l.t("Home", "Accueil"),
             Tab::Insert => l.t("Insert", "Insertion"),
             Tab::Report => l.t("Report", "Rapport"),
-            Tab::Model => l.t("Model", "Modèle"),
-            Tab::Data => l.t("Data", "Données"),
+            // the model's commands, in every view (the view rail shows the Model view)
+            Tab::Model => l.t("Modeling", "Modélisation"),
+            Tab::Design => l.t("Design", "Conception"),
             Tab::Analyze => l.t("Analyze", "Analyser"),
             Tab::View => l.t("View", "Affichage"),
             Tab::Optimize => l.t("Optimize", "Optimiser"),
@@ -92,6 +93,8 @@ pub enum Menu {
     Visual,
     /// A table, column, measure or relationship of the model diagram, or the diagram itself.
     ModelObject,
+    /// The Power Query editor window's own ribbon and menus.
+    QueryEditor,
 }
 
 /// Where a command's button lives.
@@ -409,17 +412,17 @@ pub fn group_fr(group: &str) -> Option<&'static str> {
         "Security" => "Sécurité",
         "Layouts" => "Dispositions",
         "Translations" => "Traductions",
-        "Stored data" => "Données stockées",
-        "Partitions" => "Partitions",
-        "Sources" => "Sources",
-        "Environments" => "Environnements",
+        "BIcraft deployment" => "Déploiement BIcraft",
+        "Customize page" => "Personnaliser la page",
         "Storage" => "Stockage",
         "DAX" => "DAX",
+        "TMDL" => "TMDL",
         "Validate" => "Valider",
         "Usage" => "Utilisation",
         "Performance" => "Performances",
         "Pause visuals" => "Suspendre les visuels",
         "Optimization presets" => "Préréglages d'optimisation",
+        "Apply" => "Appliquer",
         "Tests" => "Tests",
         "Language" => "Langue",
         "Preview" => "Aperçu",
@@ -545,6 +548,9 @@ pub fn fr(id: &str) -> Option<&'static str> {
         "tmdl.script" => "Scripter en TMDL",
         "tmdl.apply" => "Appliquer le script TMDL",
         "tmdl.format" => "Mettre en forme le script TMDL",
+        "tmdl.check" => "Aperçu du script TMDL",
+        "tmdl.scripts" => "Onglets de scripts TMDL",
+        "tmdl.set_scripts" => "Garder les onglets de scripts TMDL",
         "partition.set" => "Modifier la partition",
         "partition.add" => "Nouvelle partition",
         "partition.remove" => "Supprimer la partition",
@@ -652,6 +658,7 @@ pub fn fr(id: &str) -> Option<&'static str> {
         "report.pause_visuals" => "Suspendre les visuels",
         "report.refresh_visuals" => "Actualiser tous les visuels",
         "report.query_reduction" => "Préréglages d'optimisation",
+        "report.add_apply_all_slicers" => "Appliquer tous les segments",
         "visual.refresh" => "Actualiser le visuel",
         "visual.drill_filter" => "Appliquer les filtres d'exploration à",
         "column.remove_variation" => "Retirer les variantes de date",
@@ -706,6 +713,7 @@ pub fn fr(id: &str) -> Option<&'static str> {
         "table.rows" => "Lignes de la table",
         "query.preview" => "Aperçu de la requête",
         "query.profile" => "Profil de colonne",
+        "query.expand_columns" => "Colonnes imbriquées à développer (Power Query)",
         "query.export" => "Exporter les résultats de la requête",
         "query.dependencies" => "Dépendances de requête",
         "query.list" => "Transformer les données",
@@ -719,6 +727,7 @@ pub fn fr(id: &str) -> Option<&'static str> {
         "query_group.add" => "Nouveau groupe de requêtes",
         "query_group.rename" => "Renommer le groupe de requêtes",
         "query_group.remove" => "Supprimer le groupe de requêtes",
+        "query_group.order" => "Ordonner le groupe de requêtes",
         "query.set_group" => "Déplacer la requête vers un groupe",
         "query.set_load" => "Activer le chargement",
         "query.folding" => "Indicateurs de pliage des requêtes (Power Query)",
@@ -774,16 +783,19 @@ impl Menu {
             Menu::Page => l.t("Page tab", "Onglet de page"),
             Menu::Visual => l.t("Visual", "Visuel"),
             Menu::ModelObject => l.t("Model object", "Objet du modèle"),
+            Menu::QueryEditor => l.t("Power Query editor", "Éditeur Power Query"),
         }
     }
 }
 
 impl Cmd {
-    /// Where its button is, as the palette shows it: `Model › Relationships`, `Page tab (menu)`,
-    /// `Palette`.
+    /// Where its button is, as the palette shows it: `Modeling › Relationships`,
+    /// `Page tab (menu)`, `Palette`.
     pub fn place_path(&self, l: Lang) -> String {
         match self.at {
             At::Ribbon { tab, group } => format!("{} › {}", tab.caption(l), group_text(group, l)),
+            // the Power Query editor is a window, not a right-click menu
+            At::Menu(Menu::QueryEditor) => Menu::QueryEditor.caption(l).to_string(),
             At::Menu(m) => format!("{} ({})", m.caption(l), l.t("menu", "menu")),
             At::Palette => l.t("Palette", "Palette").to_string(),
         }
@@ -797,6 +809,7 @@ impl Cmd {
             At::Menu(Menu::Page) => 20,
             At::Menu(Menu::Visual) => 21,
             At::Menu(Menu::ModelObject) => 22,
+            At::Menu(Menu::QueryEditor) => 23,
             At::Palette => 40,
         }
     }

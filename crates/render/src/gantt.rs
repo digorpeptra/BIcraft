@@ -48,6 +48,10 @@ const SERIAL_MAX: f64 = 2_958_466.0;
 pub const MAX_ZOOM: f32 = 512.0;
 /// Thickness of the scroll bars (the rows' on the right, the zoomed time line's at the bottom).
 pub const SCROLL_W: f32 = 8.0;
+/// Width of the today line.
+const TODAY_W: f32 = 2.0;
+/// Side of the today line's mark in the header band.
+const TODAY_MARK: f32 = 8.0;
 
 /// The reader's view of one Gantt: view state the app keeps (`RenderOptions::gantt`), never
 /// written to the file or the snapshot. The default shows the first lines and the whole time
@@ -1273,8 +1277,64 @@ pub fn gantt_body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_>
             }
         }
     }
+    today_line(cv, &lay, rows_end, ctx);
     scroll_bars(cv, &lay, ctx);
     Some(lay.first + lay.cut)
+}
+
+/// The reader's today (`RenderOptions::today`, the app's view option) across the rows, where it
+/// falls in the window of the time line: a dashed line in the accent colour, named in its tip
+/// (BIcraft's own marker: the schema has no property for it), with a mark in the header band.
+fn today_line(cv: &mut Canvas, lay: &Layout, rows_end: f32, ctx: &Ctx<'_>) {
+    let (Some(t), Some((lo, hi))) = (ctx.today, lay.domain) else {
+        return;
+    };
+    // the middle of the day
+    let t = t.floor() + 0.5;
+    if t < lo || t > hi || rows_end <= lay.header_h {
+        return;
+    }
+    let x = lay.x_of(t);
+    cv.line_a(
+        x,
+        lay.header_h,
+        x,
+        rows_end,
+        ctx.accent,
+        1.0,
+        TODAY_W,
+        dash_of("dashed", TODAY_W),
+        false,
+    );
+    // a small triangle at the foot of the header band points at it, and names it in its tip
+    // (over the band, so the rows keep their clicks)
+    if lay.header_h >= TODAY_MARK {
+        let y = lay.header_h;
+        cv.polygon(
+            &[
+                (x - TODAY_MARK / 2.0, y - TODAY_MARK),
+                (x + TODAY_MARK / 2.0, y - TODAY_MARK),
+                (x, y),
+            ],
+            ctx.accent,
+            1.0,
+        );
+        if ctx.ix.on() {
+            let culture = ctx.loc.culture;
+            let date =
+                bicraft_locale::vb::format_date(t.floor(), culture.short_date, culture).unwrap_or_default();
+            cv.hit(ctx.ix.hit(
+                HitShape::Rect {
+                    x: x - TODAY_MARK,
+                    y: y - TODAY_MARK,
+                    w: 2.0 * TODAY_MARK,
+                    h: TODAY_MARK,
+                },
+                hits::HitAction::None,
+                vec![(ctx.t("today", "Today"), date)],
+            ));
+        }
+    }
 }
 
 /// The rows' scroll bar on the right of the time line and, when zoomed, the window's bar under

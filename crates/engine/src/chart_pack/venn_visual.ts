@@ -7,12 +7,13 @@ import powerbi from "powerbi-visuals-api";
 import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructorOptions;
 import IVisual = powerbi.extensibility.visual.IVisual;
 import { Point, PackVisual, RoleColumn, formatsOf, idOf, roleColumn, rowsOf, tipLine } from "./base";
-import { Hit, Out, cellText } from "./kit";
-import { color as colorOf } from "./runtime/style";
+import { Hit, Out, cellText, optNum } from "./kit";
+import { TextShown } from "./runtime/textsettings";
+import { Look, color as colorOf } from "./runtime/style";
 import { MAX_ROWS, layoutVenn } from "./venn";
 import { objectValue } from "./runtime/data";
 import { formatValue } from "./runtime/format";
-import { card, color, group, model, number, toggle, withLook } from "./runtime/formatting";
+import { card, color, dropdown, group, number, toggle } from "./runtime/formatting";
 import { pick } from "./runtime/strings";
 
 const ITEMS = { en: "Items", fr: "Éléments" };
@@ -53,7 +54,9 @@ export class Visual extends PackVisual implements IVisual {
                 color3: objectValue(dv, "sets", "color3", ""),
                 color4: objectValue(dv, "sets", "color4", ""),
                 proportional: objectValue(dv, "sets", "proportional", false),
+                manySets: objectValue(dv, "sets", "many", "matrix"),
                 showCounts: objectValue(dv, "labels", "show", true),
+                legendPosition: objectValue(dv, "legend", "position", "Top"),
                 // unset: the look's text size, as report.render draws it
                 fontSize: objectValue(dv, "labels", "fontSize", NaN),
             },
@@ -100,6 +103,15 @@ export class Visual extends PackVisual implements IVisual {
         return { id: undefined, tip: [{ displayName: pick(this.locale, REGION), value: name }, items] };
     }
 
+    protected textShown(text: any, k: Look): { [part: string]: TextShown } {
+        const input = this.input(this.dataView);
+        const o = (input && input.options) || {};
+        return {
+            labels: this.shownText(text, "labels", optNum(o, "fontSize", 8, 24, 12 + k.value - 10), k.label, o.showCounts !== false),
+            legend: this.shownText(text, "legend", k.name, k.label, true),
+        };
+    }
+
     public getFormattingModel(): powerbi.visuals.FormattingModel {
         const dv = this.dataView;
         const fr = this.locale.toLowerCase().startsWith("fr");
@@ -111,6 +123,10 @@ export class Visual extends PackVisual implements IVisual {
                 color("sets", "color3", fr ? "Troisième ensemble" : "Third set", objectValue(dv, "sets", "color3", colorOf(k, 2))),
                 color("sets", "color4", fr ? "Quatrième ensemble" : "Fourth set", objectValue(dv, "sets", "color4", colorOf(k, 3))),
                 toggle("sets", "proportional", fr ? "Surfaces selon les nombres (deux ensembles)" : "Areas as the counts (two sets)", objectValue(dv, "sets", "proportional", false)),
+                dropdown("sets", "many", fr ? "Cinq ensembles ou plus" : "Five sets or more", objectValue(dv, "sets", "many", "matrix") === "largest" ? "largest" : "matrix", [
+                    { value: "matrix", displayName: fr ? "Matrice des combinaisons" : "Combination matrix" },
+                    { value: "largest", displayName: fr ? "Les quatre plus grands ensembles" : "Four largest sets" },
+                ]),
             ]),
         ]);
         const labels = card("labels", fr ? "Nombres" : "Counts", [
@@ -119,6 +135,7 @@ export class Visual extends PackVisual implements IVisual {
                 number("labels", "fontSize", fr ? "Taille du texte" : "Text size", objectValue(dv, "labels", "fontSize", 12 + k.value - 10), 8, 24),
             ]),
         ]);
-        return model(withLook([sets, labels], this.locale, k, this.paletteOption())) as any;
+        const legend = card("legend", fr ? "Légende" : "Legend", [group("legend_group", fr ? "Légende" : "Legend", [this.legendPositionRow()])]);
+        return this.pane([sets, labels, legend]) as any;
     }
 }

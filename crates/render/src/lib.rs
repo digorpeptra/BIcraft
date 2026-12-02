@@ -160,6 +160,9 @@ pub struct RenderOptions {
     /// its time line's zoom ([`gantt::View`]); the app's view state, never written to a file.
     /// Empty: every Gantt from its first line over its whole time line.
     pub gantt: HashMap<String, gantt::View>,
+    /// The reader's today (an OLE serial day, local date): the Gantts draw a today line where it
+    /// falls on their time line. The app's view option; `None` (files, exports, goldens): no line.
+    pub today: Option<f64>,
     /// The author's grid (the app's View › Gridlines): dots over the page background and image,
     /// under the visuals; `None` for files and exports, never written to a file.
     pub grid: Option<GridDots>,
@@ -195,6 +198,7 @@ impl Default for RenderOptions {
             high_contrast: false,
             pointer: None,
             gantt: HashMap::new(),
+            today: None,
             grid: None,
         }
     }
@@ -801,6 +805,7 @@ fn draw_page(
     let mut ctx = Ctx::new(snap, fonts, opts.culture.as_deref());
     ctx.pointer = opts.pointer.clone();
     ctx.gantt = opts.gantt.clone();
+    ctx.today = opts.today.filter(|t| t.is_finite());
     let ctx = ctx;
     ctx.ix.scope.borrow_mut().on = opts.hits;
     let mut images = Images {
