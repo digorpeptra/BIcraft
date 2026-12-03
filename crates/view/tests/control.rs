@@ -29,7 +29,17 @@ fn post(addr: SocketAddr, path: &str, headers: &[(&str, &str)], body: &str) -> (
         req.push_str(&format!("{k}: {v}\r\n"));
     }
     req.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
-    s.write_all(req.as_bytes()).unwrap();
+    // A refused request can be answered and closed before the whole request is written; macOS
+    // then reports the write as a broken pipe or a reset. The answer is still read below.
+    if let Err(e) = s.write_all(req.as_bytes()) {
+        assert!(
+            matches!(
+                e.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+            ),
+            "{e}"
+        );
+    }
     let mut raw = Vec::new();
     let _ = s.read_to_end(&mut raw);
     let text = String::from_utf8_lossy(&raw).into_owned();
