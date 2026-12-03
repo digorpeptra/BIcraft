@@ -34,6 +34,7 @@ mod parser;
 mod remote;
 pub mod scan;
 pub mod sources;
+pub mod step_names;
 pub mod steps;
 pub mod transform;
 pub mod transform_more;
@@ -416,11 +417,15 @@ mod tests_library_lot3;
 #[cfg(test)]
 mod tests_library_lot4;
 #[cfg(test)]
+mod tests_library_lot5;
+#[cfg(test)]
 mod tests_library_more;
 #[cfg(test)]
 mod tests_library_types;
 #[cfg(test)]
 mod tests_navigate;
+#[cfg(test)]
+mod tests_parquet;
 #[cfg(test)]
 mod tests_prefix;
 #[cfg(test)]

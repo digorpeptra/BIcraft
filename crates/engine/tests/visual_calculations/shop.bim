@@ -1,0 +1,86 @@
+{
+ "name": "BicraftVisualCalculations",
+ "compatibilityLevel": 1567,
+ "model": {
+  "culture": "en-US",
+  "tables": [
+   {
+    "name": "Sales",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "Product",
+      "dataType": "string",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Product]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Region",
+      "dataType": "string",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Region]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Amount",
+      "dataType": "double",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Amount]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Sales",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"Product\", STRING, \"Region\", STRING, \"Amount\", DOUBLE, {{\"Bike\", \"North\", 100}, {\"Bike\", \"South\", 50}, {\"Car\", \"North\", 300}, {\"Ball\", \"South\", 50}})"
+      }
+     }
+    ]
+   },
+   {
+    "name": "Product",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "Product",
+      "dataType": "string",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Product]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Category",
+      "dataType": "string",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Category]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Product",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"Product\", STRING, \"Category\", STRING, {{\"Bike\", \"Wheels\"}, {\"Car\", \"Wheels\"}, {\"Ball\", \"Toys\"}})"
+      }
+     }
+    ]
+   }
+  ],
+  "relationships": [
+   {
+    "name": "r",
+    "fromTable": "Sales",
+    "fromColumn": "Product",
+    "toTable": "Product",
+    "toColumn": "Product"
+   }
+  ]
+ }
+}

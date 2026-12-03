@@ -1,0 +1,1 @@
+Text.Combine({Text.Insert("abc", 1, "X"), Text.Remove("a-b_c", {"-","_"}), Text.Select("a1b2c3", {"1","2"}), Text.Proper("ABC123def ghi-JKL"), Text.PadStart("7", 3, "0"), Text.Middle("abcdef", 2, 3), Text.Replace("aaa", "a", "bb"), Text.Upper(Text.Trim(" x "))}, "|")

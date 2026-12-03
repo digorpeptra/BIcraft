@@ -31,8 +31,12 @@
 //! (`CALCULATE(<measure>, REMOVEFILTERS(<those columns>), <their own filters>)`), when the
 //! records' table reaches those columns (itself, or through `RELATED`).
 //!
-//! What still cannot be applied (a condition over a table `RELATED` cannot reach under `||` or
-//! `NOT`) is named in `not_applied`, the condition written out after the reason.
+//! A condition over several tables some of which `RELATED` cannot reach, under `||` or `NOT`, is
+//! applied as the evaluator applies it ([`projection_args`], `preview_eval_cross.rs`): each
+//! table filtered by the condition's part over the columns it reaches.
+//!
+//! What still cannot be applied (a measure condition reading a column the records' table cannot
+//! reach) is named in `not_applied`, the condition written out after the reason.
 
 use bicraft_model::SemanticModel;
 use bicraft_report::{Page, Report, Visual};
@@ -280,13 +284,11 @@ fn cond_arg(c: &Cond, scope: Option<&RecordScope<'_>>) -> Result<String, String>
         let Some(sc) = scope else {
             return Err("a condition over columns of several tables".into());
         };
-        for (t, _) in &cols {
-            if !t.eq_ignore_ascii_case(sc.fact) && !reaches(sc.model, sc.fact, t) {
-                return Err(format!(
-                    "a condition over several tables: `{t}` is not on the one side of a relationship from `{}`",
-                    sc.fact
-                ));
-            }
+        if cols
+            .iter()
+            .any(|(t, _)| !t.eq_ignore_ascii_case(sc.fact) && !reaches(sc.model, sc.fact, t))
+        {
+            return projection_args(c, &cols, sc);
         }
         let map = |o: &Operand| -> Result<String, String> {
             let (t, c) = col(o).ok_or("a condition on a measure or an aggregation")?;
@@ -308,6 +310,108 @@ fn cond_arg(c: &Cond, scope: Option<&RecordScope<'_>>) -> Result<String, String>
         all.join(", "),
         expr_with(c, 0, &plain)?
     ))
+}
+
+/// Whether a condition over columns reads a table `RELATED` cannot reach from the records' table.
+fn beyond_related(c: &Cond, sc: &RecordScope<'_>) -> bool {
+    c.operands()
+        .iter()
+        .filter_map(|o| col(o))
+        .any(|(t, _)| !t.eq_ignore_ascii_case(sc.fact) && !reaches(sc.model, sc.fact, t))
+}
+
+/// A column condition over several tables, some of which `RELATED` cannot reach from the
+/// records' table (a table with no relationship, the many side, a many-to-many relationship):
+/// the filters the evaluator applies (`preview_eval_cross.rs`), each table filtered by the part
+/// of the condition over the columns it reaches. One `FILTER(<table>, …)` for each table that
+/// reaches some of the columns, but one whose filter flows to it from a table it reaches over
+/// the same columns (as the evaluator chooses them): its rows kept when some values of the
+/// columns it does not reach (`ALL` of each, crossed) meet the condition with the row's own
+/// (`VAR`s, the other tables' read through `RELATED`).
+fn projection_args(c: &Cond, cols: &[(&str, &str)], sc: &RecordScope<'_>) -> Result<String, String> {
+    let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
+    let mut need: Vec<&str> = Vec::new();
+    for (t, _) in cols {
+        if !need.iter().any(|x| same(x, t)) {
+            need.push(t);
+        }
+    }
+    let part = |h: &str| -> Vec<&str> {
+        need.iter()
+            .copied()
+            .filter(|t| same(h, t) || reaches(sc.model, h, t))
+            .collect()
+    };
+    let mut args = Vec::new();
+    for table in &sc.model.tables {
+        let h = table.name.as_str();
+        let held = part(h);
+        if held.is_empty() {
+            continue;
+        }
+        // the filter flows to h from a table it reaches over the same columns
+        if sc
+            .model
+            .tables
+            .iter()
+            .any(|o| !same(&o.name, h) && reaches(sc.model, h, &o.name) && part(&o.name) == held)
+        {
+            continue;
+        }
+        let known = |t: &str| held.iter().any(|x| same(x, t));
+        let mut vars: Vec<String> = Vec::new();
+        let mut unknown: Vec<String> = Vec::new();
+        for (t, n) in cols {
+            if known(t) {
+                let read = if same(t, h) {
+                    column_ref(t, n)
+                } else {
+                    format!("RELATED({})", column_ref(t, n))
+                };
+                vars.push(format!("VAR __c{} = {read}", vars.len()));
+            } else {
+                unknown.push(format!("ALL({})", column_ref(t, n)));
+            }
+        }
+        let test = if unknown.is_empty() {
+            let map = |o: &Operand| -> Result<String, String> {
+                let (t, n) = col(o).ok_or("a condition on a measure or an aggregation")?;
+                Ok(if same(t, h) {
+                    column_ref(t, n)
+                } else {
+                    format!("RELATED({})", column_ref(t, n))
+                })
+            };
+            expr_with(c, 0, &map)?
+        } else {
+            let map = |o: &Operand| -> Result<String, String> {
+                let (t, n) = col(o).ok_or("a condition on a measure or an aggregation")?;
+                if !known(t) {
+                    return Ok(column_ref(t, n));
+                }
+                let k = cols
+                    .iter()
+                    .filter(|(x, _)| known(x))
+                    .position(|(x, y)| same(x, t) && same(y, n))
+                    .ok_or("a column of the condition not found")?;
+                Ok(format!("__c{k}"))
+            };
+            let domain = match unknown.as_slice() {
+                [one] => one.clone(),
+                many => format!("CROSSJOIN({})", many.join(", ")),
+            };
+            format!(
+                "{} RETURN NOT(ISEMPTY(FILTER({domain}, {})))",
+                vars.join(" "),
+                expr_with(c, 0, &map)?
+            )
+        };
+        args.push(format!("FILTER({}, {test})", quote_table(h)));
+    }
+    if args.is_empty() {
+        return Err("a condition over several tables no table reaches".into());
+    }
+    Ok(args.join(", "))
 }
 
 /// Whether a condition reads a measure or an aggregation.
@@ -610,7 +714,9 @@ fn split_conjunctions(items: &[Item], scope: &RecordScope<'_>) -> Vec<Item> {
         let whole = if on_measure(c) {
             measure_arg(c, scope, &[]).is_ok()
         } else {
-            cond_arg(c, Some(scope)).is_ok()
+            // a condition over a table RELATED cannot reach is applied whole only under `||` or
+            // `NOT`: a conjunction of such parts applies as its conjuncts, simpler filters
+            cond_arg(c, Some(scope)).is_ok() && !beyond_related(c, scope)
         };
         match conjuncts(c).filter(|_| !whole) {
             Some(parts) => out.extend(parts.into_iter().map(Item::Cond)),

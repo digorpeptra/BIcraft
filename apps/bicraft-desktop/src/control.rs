@@ -152,7 +152,7 @@ impl Drop for Server {
 }
 
 /// The token file's default place: next to the settings file (`%APPDATA%\BIcraft\control.json`,
-/// `~/.config/bicraft/control.json`).
+/// `~/Library/Application Support/BIcraft/control.json`, `~/.config/bicraft/control.json`).
 pub fn default_file() -> Option<PathBuf> {
     crate::prefs::default_path().map(|p| p.with_file_name("control.json"))
 }

@@ -289,3 +289,61 @@ fn define_query_with_references_walks_a_cycle_once() {
     );
     assert_eq!(r["measures"], json!(["B", "A"]));
 }
+
+/// G97: Update model saves a query's `DEFINE FUNCTION` as a user-defined function (added, then
+/// overwritten), with the measures that call it, in one undo step.
+#[test]
+fn define_function_is_added_and_overwritten() {
+    let mut s = shop();
+    let q = "DEFINE\n    FUNCTION Half = (x : NUMERIC) => x / 2\n    MEASURE Sales[Halved] = Half([Total])\nEVALUATE ROW(\"H\", [Halved])";
+    let r = run(&mut s, "dax.apply_define", json!({"query": q}));
+    assert_eq!(r["added"], 2, "{r}");
+    let f = &s.model.as_ref().unwrap().extra["functions"][0];
+    assert_eq!(f["name"], "Half");
+    assert_eq!(f["expression"], "(x : NUMERIC) => x / 2");
+    assert!(s.model.as_ref().unwrap().compatibility_level >= Some(1702));
+    let v = run(
+        &mut s,
+        "dax.evaluate",
+        json!({"query": "EVALUATE ROW(\"H\", [Halved])"}),
+    );
+    assert_eq!(v["results"][0]["rows"][0]["[H]"], 11.0, "{v}");
+    // the function alone, overwritten; the unchanged one is no edit
+    let q2 = "DEFINE FUNCTION Half = (x : NUMERIC) => x / 4\nEVALUATE {1}";
+    let r = run(
+        &mut s,
+        "dax.apply_define",
+        json!({"query": q2, "functions": ["half"]}),
+    );
+    assert_eq!(r["updated"], 1, "{r}");
+    assert_eq!(r["changes"][0]["function"], "Half");
+    let r = run(&mut s, "dax.apply_define", json!({"query": q2}));
+    assert_eq!(r["changed"], false, "{r}");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(
+        s.model.as_ref().unwrap().extra["functions"][0]["expression"],
+        "(x : NUMERIC) => x / 2"
+    );
+    // naming measures only leaves the functions alone
+    let r = run(
+        &mut s,
+        "dax.apply_define",
+        json!({"query": q, "measures": ["Halved"]}),
+    );
+    assert_eq!(r["changes"].as_array().unwrap().len(), 1, "{r}");
+    // an invalid body or a recursive one changes nothing
+    for bad in [
+        "DEFINE FUNCTION Bad = () => SUM(Nope[X])\nEVALUATE {1}",
+        "DEFINE FUNCTION Loop = (x) => Loop(x)\nEVALUATE {1}",
+        "DEFINE FUNCTION SUM = (x) => x\nEVALUATE {1}",
+    ] {
+        assert!(
+            s.execute("dax.apply_define", &json!({"query": bad})).is_err(),
+            "{bad}"
+        );
+    }
+    assert!(
+        s.execute("dax.apply_define", &json!({"query": q, "functions": ["Other"]}))
+            .is_err()
+    );
+}

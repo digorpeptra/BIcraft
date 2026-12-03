@@ -490,6 +490,93 @@ fn matrix_row_headers_get_plus_minus_buttons_and_menus() {
     assert!(plain.hits.iter().any(|h| matches!(h.action, HitAction::Menu(_))));
 }
 
+/// A matrix row header is a data point: a click selects its member (`select` in its menu hit,
+/// the right click still opens the menu), and a header the selection leaves out fades (G29).
+#[test]
+fn matrix_row_headers_select_their_member() {
+    use crate::hits::HitAction;
+    let img = page_hits(plus_minus_matrix(true));
+    let select = |path: Value| -> Value {
+        img.hits
+            .iter()
+            .find_map(|h| match &h.action {
+                HitAction::Menu(m) if m["path"] == path => Some(m["select"].clone()),
+                _ => None,
+            })
+            .unwrap_or(Value::Null)
+    };
+    assert_eq!(
+        select(json!(["East"])),
+        json!({"action": "select", "page": "p1", "visual": "m", "point": [{"c": 0, "v": "East"}]})
+    );
+    assert_eq!(
+        select(json!(["West", "Bikes"]))["point"],
+        json!([{"c": 0, "v": "West"}, {"c": 1, "v": "Bikes"}])
+    );
+    // the header shows its member in its tooltip
+    let tip = img
+        .hits
+        .iter()
+        .find(|h| matches!(&h.action, HitAction::Menu(m) if m["path"] == json!(["East"])))
+        .map(|h| h.tip.clone())
+        .unwrap_or_default();
+    assert_eq!(tip, vec![("Region".to_string(), "East".to_string())]);
+    // a value cell names its value's data column, which See records follows (G49)
+    assert!(
+        img.hits
+            .iter()
+            .filter_map(|h| h.action_for(false))
+            .any(|a| a["action"] == "select"
+                && a["measure"] == json!(2)
+                && a["point"] == json!([{"c": 0, "v": "East"}]))
+    );
+    // West selected: East's header goes under the white veil, West's does not
+    let raw = |v: Value| {
+        let s = json!({
+            "version": 1,
+            "model": {"culture": "en-US", "tables": []},
+            "report": {"theme": theme(), "pages": [{"name": "p1", "display_name": "Page 1", "width": 1200, "height": 600,
+                       "visuals": [v]}]}
+        });
+        let o = RenderOptions {
+            system_fonts: false,
+            hits: true,
+            raw: true,
+            ..RenderOptions::default()
+        };
+        render_page(
+            &s,
+            0,
+            &HashMap::<String, Vec<u8>>::new(),
+            &FontBook::bundled_only(),
+            &o,
+        )
+        .unwrap()
+    };
+    let ink = |img: &crate::PageImage, path: Value| -> u64 {
+        let h = img
+            .hits
+            .iter()
+            .find(|h| matches!(&h.action, HitAction::Menu(m) if m["path"] == path))
+            .unwrap();
+        let (x, y, w, hh) = h.shape.bounds();
+        let mut sum = 0u64;
+        for py in y.ceil() as u32..(y + hh).floor() as u32 {
+            for px in x.ceil() as u32..(x + w).floor() as u32 {
+                let i = ((py * img.width + px) * 4) as usize;
+                sum += img.rgba[i..i + 3].iter().map(|c| u64::from(*c)).sum::<u64>();
+            }
+        }
+        sum
+    };
+    let mut v = plus_minus_matrix(true);
+    let plain = raw(v.clone());
+    v["interaction"] = json!({"selected": {"points": [[{"c": 0, "v": "West"}]]}});
+    let sel = raw(v);
+    assert!(ink(&sel, json!(["East"])) > ink(&plain, json!(["East"])));
+    assert_eq!(ink(&sel, json!(["West"])), ink(&plain, json!(["West"])));
+}
+
 #[test]
 fn an_axis_expanded_down_a_level_concatenates_its_labels() {
     // "Expand all down one level": two category columns, Desktop's concatenated labels

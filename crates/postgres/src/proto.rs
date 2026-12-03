@@ -1,0 +1,504 @@
+//! The messages of PostgreSQL's frontend/backend protocol, version 3.0 (PostgreSQL
+//! documentation, chapter "Frontend/Backend Protocol", sections "Message Formats" and "Message
+//! Flow"): the frontend messages BIcraft sends, built here, and the backend messages it reads,
+//! framed by [`read_message`] and parsed by [`Backend::parse`].
+//!
+//! Every backend message is a one-byte tag, a big-endian `Int32` length that counts itself, and
+//! the body. The length is checked against a cap before anything is read for it, and the body
+//! grows only with bytes that arrived; the parsers index with checked reads, so a malformed or
+//! hostile message is an error, never a panic.
+
+use std::io::Read;
+
+use bicraft_data::connect::{ConnectError, ConnectErrorKind};
+
+/// Protocol version 3.0 (`196608`) of the startup message.
+pub const PROTOCOL_3_0: i32 = 3 << 16;
+/// The request code of `SSLRequest`.
+pub const SSL_REQUEST: i32 = 80_877_103;
+
+/// A protocol error (a malformed or truncated message): the connection is not reused.
+pub fn protocol(message: impl Into<String>) -> ConnectError {
+    ConnectError::new(
+        ConnectErrorKind::Network,
+        format!("PostgreSQL: {}", message.into()),
+    )
+}
+
+pub fn io_error(e: &std::io::Error) -> ConnectError {
+    use std::io::ErrorKind;
+    match e.kind() {
+        ErrorKind::UnexpectedEof => protocol("the server's answer ended early"),
+        ErrorKind::TimedOut | ErrorKind::WouldBlock => protocol("the server did not answer in time"),
+        _ => protocol(format!("connection failed: {e}")),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Frontend messages
+
+/// Appends a C string (refused when it holds a NUL byte, which would end it early).
+fn cstr(out: &mut Vec<u8>, s: &str, what: &str) -> Result<(), ConnectError> {
+    if s.as_bytes().contains(&0) {
+        return Err(ConnectError::new(
+            ConnectErrorKind::Unsupported,
+            format!("PostgreSQL: the {what} contains a NUL character"),
+        ));
+    }
+    out.extend_from_slice(s.as_bytes());
+    out.push(0);
+    Ok(())
+}
+
+/// A message with a tag: the tag, the length (counting itself), the body.
+fn tagged(tag: u8, body: &[u8]) -> Result<Vec<u8>, ConnectError> {
+    let len = i32::try_from(body.len().saturating_add(4))
+        .map_err(|_| ConnectError::new(ConnectErrorKind::Limit, "PostgreSQL: the message is too long"))?;
+    let mut out = Vec::with_capacity(body.len() + 5);
+    out.push(tag);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(body);
+    Ok(out)
+}
+
+/// `StartupMessage`: protocol 3.0 and the run-time parameters (`user`, `database`, …).
+pub fn startup(params: &[(&str, &str)]) -> Result<Vec<u8>, ConnectError> {
+    let mut body = PROTOCOL_3_0.to_be_bytes().to_vec();
+    for (k, v) in params {
+        cstr(&mut body, k, "parameter name")?;
+        cstr(&mut body, v, "user or database name")?;
+    }
+    body.push(0);
+    let len = i32::try_from(body.len() + 4).map_err(|_| {
+        ConnectError::new(
+            ConnectErrorKind::Limit,
+            "PostgreSQL: the startup message is too long",
+        )
+    })?;
+    let mut out = len.to_be_bytes().to_vec();
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+/// `SSLRequest`.
+pub fn ssl_request() -> [u8; 8] {
+    let mut out = [0u8; 8];
+    out[..4].copy_from_slice(&8i32.to_be_bytes());
+    out[4..].copy_from_slice(&SSL_REQUEST.to_be_bytes());
+    out
+}
+
+/// `PasswordMessage`: a password (clear text or md5), as a C string.
+pub fn password(text: &str) -> Result<Vec<u8>, ConnectError> {
+    let mut body = Vec::new();
+    cstr(&mut body, text, "password")?;
+    tagged(b'p', &body)
+}
+
+/// `SASLInitialResponse`: the mechanism and the client's first message.
+pub fn sasl_initial(mechanism: &str, data: &[u8]) -> Result<Vec<u8>, ConnectError> {
+    let mut body = Vec::new();
+    cstr(&mut body, mechanism, "SASL mechanism")?;
+    let n = i32::try_from(data.len()).map_err(|_| protocol("the SASL message is too long"))?;
+    body.extend_from_slice(&n.to_be_bytes());
+    body.extend_from_slice(data);
+    tagged(b'p', &body)
+}
+
+/// `SASLResponse`.
+pub fn sasl_response(data: &[u8]) -> Result<Vec<u8>, ConnectError> {
+    tagged(b'p', data)
+}
+
+/// `Query`: a simple query (one or more statements).
+pub fn query(sql: &str) -> Result<Vec<u8>, ConnectError> {
+    let mut body = Vec::new();
+    cstr(&mut body, sql, "query")?;
+    tagged(b'Q', &body)
+}
+
+/// `Parse` of the unnamed statement, without parameters.
+pub fn parse(sql: &str) -> Result<Vec<u8>, ConnectError> {
+    let mut body = vec![0];
+    cstr(&mut body, sql, "query")?;
+    body.extend_from_slice(&0i16.to_be_bytes());
+    tagged(b'P', &body)
+}
+
+/// `Bind` of the unnamed statement to the unnamed portal, without parameters, each result
+/// column in the format given (0 text, 1 binary).
+pub fn bind(formats: &[i16]) -> Result<Vec<u8>, ConnectError> {
+    let mut body = vec![0, 0];
+    body.extend_from_slice(&0i16.to_be_bytes()); // parameter formats
+    body.extend_from_slice(&0i16.to_be_bytes()); // parameters
+    let n = i16::try_from(formats.len()).map_err(|_| protocol("too many result columns"))?;
+    body.extend_from_slice(&n.to_be_bytes());
+    for f in formats {
+        body.extend_from_slice(&f.to_be_bytes());
+    }
+    tagged(b'B', &body)
+}
+
+/// `Describe` of the unnamed statement (`S`) or portal (`P`).
+pub fn describe(what: u8) -> Result<Vec<u8>, ConnectError> {
+    tagged(b'D', &[what, 0])
+}
+
+/// `Execute` of the unnamed portal: at most `max_rows` rows (0: all).
+pub fn execute(max_rows: i32) -> Result<Vec<u8>, ConnectError> {
+    let mut body = vec![0];
+    body.extend_from_slice(&max_rows.to_be_bytes());
+    tagged(b'E', &body)
+}
+
+/// `Sync`.
+pub fn sync() -> [u8; 5] {
+    [b'S', 0, 0, 0, 4]
+}
+
+/// `Terminate`.
+pub fn terminate() -> [u8; 5] {
+    [b'X', 0, 0, 0, 4]
+}
+
+// ---------------------------------------------------------------------------------------------
+// Backend messages
+
+/// One framed backend message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Message {
+    pub tag: u8,
+    pub body: Vec<u8>,
+}
+
+/// Reads one message: at most `max` bytes of body (more is [`ConnectErrorKind::Limit`]).
+pub fn read_message<R: Read>(r: &mut R, max: usize) -> Result<Message, ConnectError> {
+    let mut head = [0u8; 5];
+    r.read_exact(&mut head).map_err(|e| io_error(&e))?;
+    let [tag, a, b, c, d] = head;
+    let len = i32::from_be_bytes([a, b, c, d]);
+    let body_len = usize::try_from(len)
+        .ok()
+        .and_then(|l| l.checked_sub(4))
+        .ok_or_else(|| protocol(format!("message `{}` has the length {len}", char::from(tag))))?;
+    if body_len > max {
+        return Err(ConnectError::new(
+            ConnectErrorKind::Limit,
+            format!("PostgreSQL: a message of {body_len} bytes is larger than the cap of {max} bytes"),
+        ));
+    }
+    let mut body = Vec::new();
+    r.take(body_len as u64)
+        .read_to_end(&mut body)
+        .map_err(|e| io_error(&e))?;
+    if body.len() != body_len {
+        return Err(protocol("the server's answer ended early"));
+    }
+    Ok(Message { tag, body })
+}
+
+/// A bounded reader of a message body.
+pub struct Rd<'a> {
+    data: &'a [u8],
+}
+
+impl<'a> Rd<'a> {
+    pub fn new(data: &'a [u8]) -> Self {
+        Self { data }
+    }
+
+    pub fn rest(&self) -> &'a [u8] {
+        self.data
+    }
+
+    pub fn bytes(&mut self, n: usize) -> Result<&'a [u8], ConnectError> {
+        let head = self
+            .data
+            .get(..n)
+            .ok_or_else(|| protocol("a message is shorter than its fields"))?;
+        self.data = self.data.get(n..).unwrap_or_default();
+        Ok(head)
+    }
+
+    pub fn u8(&mut self) -> Result<u8, ConnectError> {
+        Ok(self.bytes(1)?.first().copied().unwrap_or_default())
+    }
+
+    pub fn i16(&mut self) -> Result<i16, ConnectError> {
+        let b = self.bytes(2)?;
+        Ok(i16::from_be_bytes([b[0], b[1]]))
+    }
+
+    pub fn i32(&mut self) -> Result<i32, ConnectError> {
+        let b = self.bytes(4)?;
+        Ok(i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    pub fn u32(&mut self) -> Result<u32, ConnectError> {
+        Ok(self.i32()?.cast_unsigned())
+    }
+
+    /// A C string (UTF-8; invalid bytes replaced).
+    pub fn cstr(&mut self) -> Result<String, ConnectError> {
+        let end = self
+            .data
+            .iter()
+            .position(|b| *b == 0)
+            .ok_or_else(|| protocol("a text field has no terminator"))?;
+        let s = String::from_utf8_lossy(self.bytes(end)?).into_owned();
+        self.bytes(1)?;
+        Ok(s)
+    }
+}
+
+/// An `AuthenticationRequest` (`R`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Auth {
+    Ok,
+    Cleartext,
+    Md5([u8; 4]),
+    /// The SASL mechanisms the server offers.
+    Sasl(Vec<String>),
+    SaslContinue(Vec<u8>),
+    SaslFinal(Vec<u8>),
+    /// Kerberos, GSSAPI, SSPI, …: the code.
+    Other(i32),
+}
+
+/// A column of a `RowDescription`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Field {
+    pub name: String,
+    pub table_oid: u32,
+    pub column: i16,
+    pub type_oid: u32,
+    pub type_len: i16,
+    pub type_mod: i32,
+    /// 0 text, 1 binary.
+    pub format: i16,
+}
+
+/// The fields of an `ErrorResponse` or `NoticeResponse` BIcraft shows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServerError {
+    /// `S`/`V`: ERROR, FATAL, PANIC, WARNING, …
+    pub severity: String,
+    /// `C`: the SQLSTATE code.
+    pub code: String,
+    /// `M`: the primary message.
+    pub message: String,
+    /// `D`: the detail.
+    pub detail: String,
+}
+
+/// A backend message, parsed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Backend {
+    Auth(Auth),
+    ParameterStatus {
+        name: String,
+        value: String,
+    },
+    BackendKeyData,
+    ReadyForQuery(u8),
+    RowDescription(Vec<Field>),
+    /// The values of a row (`None`: SQL NULL), in the formats the row description says.
+    DataRow(Vec<Option<Vec<u8>>>),
+    CommandComplete(String),
+    EmptyQuery,
+    Error(ServerError),
+    Notice(ServerError),
+    ParseComplete,
+    BindComplete,
+    CloseComplete,
+    NoData,
+    PortalSuspended,
+    ParameterDescription(Vec<u32>),
+    Notification,
+    /// The newest minor version the server speaks and the options it did not recognise.
+    NegotiateProtocol {
+        minor: i32,
+        options: Vec<String>,
+    },
+    /// `CopyInResponse`, `CopyOutResponse`, `CopyBothResponse`: COPY is not supported.
+    Copy,
+}
+
+/// The most fields one error carries (each a code byte and a C string).
+const MAX_ERROR_FIELDS: usize = 64;
+
+fn error_fields(rd: &mut Rd<'_>) -> Result<ServerError, ConnectError> {
+    let mut e = ServerError::default();
+    for _ in 0..MAX_ERROR_FIELDS {
+        let code = rd.u8()?;
+        if code == 0 {
+            return Ok(e);
+        }
+        let v = rd.cstr()?;
+        match code {
+            b'V' => e.severity = v,
+            b'S' if e.severity.is_empty() => e.severity = v,
+            b'C' => e.code = v,
+            b'M' => e.message = v,
+            b'D' => e.detail = v,
+            _ => {}
+        }
+    }
+    Err(protocol("an error message has too many fields"))
+}
+
+impl Backend {
+    /// Parses one message.
+    pub fn parse(m: &Message) -> Result<Backend, ConnectError> {
+        let mut rd = Rd::new(&m.body);
+        Ok(match m.tag {
+            b'R' => Backend::Auth(match rd.i32()? {
+                0 => Auth::Ok,
+                3 => Auth::Cleartext,
+                5 => {
+                    let b = rd.bytes(4)?;
+                    Auth::Md5([b[0], b[1], b[2], b[3]])
+                }
+                10 => {
+                    let mut list = Vec::new();
+                    loop {
+                        let name = rd.cstr()?;
+                        if name.is_empty() {
+                            break;
+                        }
+                        if list.len() >= 16 {
+                            return Err(protocol("the server offers too many SASL mechanisms"));
+                        }
+                        list.push(name);
+                    }
+                    Auth::Sasl(list)
+                }
+                11 => Auth::SaslContinue(rd.rest().to_vec()),
+                12 => Auth::SaslFinal(rd.rest().to_vec()),
+                other => Auth::Other(other),
+            }),
+            b'S' => Backend::ParameterStatus {
+                name: rd.cstr()?,
+                value: rd.cstr()?,
+            },
+            b'K' => Backend::BackendKeyData,
+            b'Z' => Backend::ReadyForQuery(rd.u8()?),
+            b'T' => {
+                let n = usize::try_from(rd.i16()?).map_err(|_| protocol("a negative column count"))?;
+                // every field takes at least 19 bytes: the count cannot ask for more than the body
+                let mut fields = Vec::with_capacity(n.min(m.body.len() / 19));
+                for _ in 0..n {
+                    fields.push(Field {
+                        name: rd.cstr()?,
+                        table_oid: rd.u32()?,
+                        column: rd.i16()?,
+                        type_oid: rd.u32()?,
+                        type_len: rd.i16()?,
+                        type_mod: rd.i32()?,
+                        format: rd.i16()?,
+                    });
+                }
+                Backend::RowDescription(fields)
+            }
+            b'D' => {
+                let n = usize::try_from(rd.i16()?).map_err(|_| protocol("a negative value count"))?;
+                let mut values = Vec::with_capacity(n.min(m.body.len() / 4));
+                for _ in 0..n {
+                    let len = rd.i32()?;
+                    values.push(match usize::try_from(len) {
+                        Ok(l) => Some(rd.bytes(l)?.to_vec()),
+                        Err(_) if len == -1 => None,
+                        Err(_) => return Err(protocol(format!("a value has the length {len}"))),
+                    });
+                }
+                Backend::DataRow(values)
+            }
+            b'C' => Backend::CommandComplete(rd.cstr()?),
+            b'I' => Backend::EmptyQuery,
+            b'E' => Backend::Error(error_fields(&mut rd)?),
+            b'N' => Backend::Notice(error_fields(&mut rd)?),
+            b'1' => Backend::ParseComplete,
+            b'2' => Backend::BindComplete,
+            b'3' => Backend::CloseComplete,
+            b'n' => Backend::NoData,
+            b's' => Backend::PortalSuspended,
+            b't' => {
+                let n = usize::try_from(rd.i16()?).map_err(|_| protocol("a negative parameter count"))?;
+                let mut oids = Vec::with_capacity(n.min(m.body.len() / 4));
+                for _ in 0..n {
+                    oids.push(rd.u32()?);
+                }
+                Backend::ParameterDescription(oids)
+            }
+            b'A' => Backend::Notification,
+            b'v' => {
+                let minor = rd.i32()?;
+                let n = usize::try_from(rd.i32()?).map_err(|_| protocol("a negative option count"))?;
+                let mut options = Vec::new();
+                for _ in 0..n.min(64) {
+                    options.push(rd.cstr()?);
+                }
+                Backend::NegotiateProtocol { minor, options }
+            }
+            b'G' | b'H' | b'W' => Backend::Copy,
+            other => {
+                return Err(protocol(format!(
+                    "unexpected message `{}` (0x{other:02X})",
+                    char::from(other).escape_default()
+                )));
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frames_are_bounded_and_round_trip() {
+        let q = query("select 1").unwrap();
+        let m = read_message(&mut q.as_slice(), 1 << 10).unwrap();
+        assert_eq!(m.tag, b'Q');
+        assert_eq!(m.body, b"select 1\0");
+        // a length below 4, a body above the cap, a body cut short
+        assert!(read_message(&mut [b'Z', 0, 0, 0, 3].as_slice(), 64).is_err());
+        let e = read_message(&mut [b'D', 0x7F, 0, 0, 0].as_slice(), 64).unwrap_err();
+        assert_eq!(e.kind, ConnectErrorKind::Limit);
+        assert!(read_message(&mut [b'Z', 0, 0, 0, 9, 1].as_slice(), 64).is_err());
+        assert!(query("a\0b").is_err());
+    }
+
+    #[test]
+    fn rows_and_errors_parse() {
+        let mut body = 2i16.to_be_bytes().to_vec();
+        body.extend_from_slice(&1i32.to_be_bytes());
+        body.push(b'x');
+        body.extend_from_slice(&(-1i32).to_be_bytes());
+        let row = Backend::parse(&Message { tag: b'D', body }).unwrap();
+        assert_eq!(row, Backend::DataRow(vec![Some(b"x".to_vec()), None]));
+        let err = Backend::parse(&Message {
+            tag: b'E',
+            body: b"SERROR\0C42P01\0Mrelation \"t\" does not exist\0\0".to_vec(),
+        })
+        .unwrap();
+        let Backend::Error(e) = err else { panic!() };
+        assert_eq!((e.code.as_str(), e.severity.as_str()), ("42P01", "ERROR"));
+        // a count larger than the body, a negative length, an unknown tag
+        let short = Message {
+            tag: b'D',
+            body: 0x7FFFi16.to_be_bytes().to_vec(),
+        };
+        assert!(Backend::parse(&short).is_err());
+        let mut neg = 1i16.to_be_bytes().to_vec();
+        neg.extend_from_slice(&(-7i32).to_be_bytes());
+        assert!(Backend::parse(&Message { tag: b'D', body: neg }).is_err());
+        assert!(
+            Backend::parse(&Message {
+                tag: b'?',
+                body: vec![]
+            })
+            .is_err()
+        );
+    }
+}

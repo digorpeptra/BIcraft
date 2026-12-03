@@ -206,6 +206,25 @@ fn lenses_add_or_overwrite_one_measure_and_the_bar_updates_them_all() {
     assert_eq!(measure(&h, "Count").as_deref(), Some("COUNTROWS(Sales)"));
 }
 
+/// G97: a `DEFINE FUNCTION` gets its lens, which saves the function alone.
+#[test]
+fn a_function_lens_adds_the_function_then_overwrites_it() {
+    let mut h = view("en-US");
+    type_query(
+        &mut h,
+        "DEFINE\n    FUNCTION Half = (x : NUMERIC) => x / 2\n    MEASURE Sales[Halved] = Half([Total])\nEVALUATE ROW(\"H\", [Halved])",
+    );
+    h.get_by_label("Update model with changes (2)");
+    click(&mut h, "Update model: Add new function Half");
+    steps(&mut h, 6);
+    let p = last_sent(&h, "dax.apply_define").expect("the lens runs dax.apply_define");
+    assert_eq!(p["functions"], serde_json::json!(["Half"]));
+    assert_eq!(p.get("measures"), None::<&Value>);
+    h.get_by_label("Done");
+    h.get_by_label("Update model: Overwrite function Half");
+    assert_eq!(measure(&h, "Halved"), None, "the measure was not applied");
+}
+
 #[test]
 fn an_unknown_table_is_an_inline_error_and_changes_nothing() {
     let mut h = view("en-US");

@@ -206,7 +206,7 @@ Other editing commands, through `run_command` or `batch`:
 | `measure.rename` | `{name, new_name, table?, update_dax?}`: `measure.set` with only a new name |
 | `measure.remove` | `{name, force?}` |
 | `measure.move` | `{name, to_table, force?, update_dax?}`: `Table[Measure]` references follow |
-| `dax.apply_define` | `{query, measures?: [name], force?}`: the DAX query view's Update model. Each `DEFINE MEASURE Table[Name] = …` of the query (or those named) is added to Table, or replaces the expression of Table's measure of that name; one undo step, validated with every change made. Returns `{changes: [{table, measure, action: added\|updated\|unchanged}], added, updated, unchanged, changed}`; an unknown table, a measure of another table or a query that does not parse is an error |
+| `dax.apply_define` | `{query, measures?: [name], functions?: [name], force?}`: the DAX query view's Update model. Each `DEFINE MEASURE Table[Name] = …` and `DEFINE FUNCTION Name = …` of the query is added, or replaces the expression of the measure or the definition of the function of that name; without either list every definition is applied, with one only the definitions the lists name (functions first, so measures may call them); one undo step, validated with every change made. Returns `{changes: [{table, measure, action: added\|updated\|unchanged} \| {function, action}], added, updated, unchanged, changed}`; an unknown table, a measure of another table or a query that does not parse is an error |
 | `dax.format` | `{query, max_width? (20 to 1000, default 100), indent? (0 to 16, default 4), style? (`query`, default, or `formula`)}`: the DAX query view's Format query, for a query (`DEFINE`/`EVALUATE`) or an expression; `style: formula` is the formula bar's Format DAX, BIcraft's style following the DAX formatting conventions SQLBI describes publicly (function names and keywords in upper case, a space before each `(` and inside non-empty brackets, `SUM ( T[C] )`, the expression after `RETURN` on its own line one level in). Except that upper case, only white space changes (tokens, comments, names and texts stay as written, checked); `DEFINE`, `EVALUATE`, `ORDER BY` and `START AT` start a line, each definition one level in, a call or `{…}` that does not fit or holds `VAR` or a line comment gets one argument per line, `VAR` and `RETURN` start lines. Idempotent. Returns `{query, changed}`; text that does not parse is an error |
 | `dax.define_query` | `{table?, measure?, references? (default false)}`: the DAX query view's Define all measures and Define with references. `table`: every measure of that table; `measure`: that measure; with `references`, every measure they reference too, transitively (the binder's dependency graph), each before the measures that use it. Returns `{query, measures, evaluated}`: `DEFINE` with one `MEASURE 'Table'[Name] = expression` per measure as the model has it, then `EVALUATE ROW("Name", [Name], …)` of the measures asked for. Read-only |
 | `dax.cancel` | `{}`: stops every `dax.evaluate` of the session that started before it (they fail with `cancelled by the client`); read-only, so a server runs it beside the query. Returns `{running}`. The desktop app also raises the session's cancel flag as it sends it, so a local query stops before the command's turn |
@@ -291,9 +291,10 @@ Other editing commands, through `run_command` or `batch`:
 | `page.set_type` | `{page, type: "report"\|"tooltip"\|"drillthrough", fields?, keep_all_filters?, cross_report?, back_button?, width?, height?, hidden?}` |
 | `page.interactions` | `{page, rules: [{source, target, type: "filter"\|"highlight"\|"none"\|"default"}], clear?}` |
 | `report.settings` | `{default_interaction?: "highlight"\|"filter", drill_filters_other_visuals?, export_data?: "AllowSummarized"\|"AllowSummarizedAndUnderlying"\|"None", persistent_filters?, personalize_visuals?, cross_report_drillthrough?, filter_pane_visible?, allow_change_filter_types?}`: Desktop's Report settings of the current file (`docs/formats/pbir.md` "Report settings"): the report's interaction defaults, persistent filters, personalize visuals, cross-report drillthrough, the Filters pane's visibility to readers, whether readers may change filter types, and its Export data setting (`settings.exportDataMode`: what readers may export; a report without one allows summarized data, as Desktop's new reports; `visual.export_data` honours it, the snapshot shows it as `report.export_data_mode` and `report.settings.export_data_mode`); also `hide_visual_header` (a reader's window then has no visual header), `filter_pane_search` (false: the Filters pane has no search box), `comments`, `modern_visual_header`, `enhanced_tooltips`, `scaled_tooltips`, `filter_pane_hidden_in_edit_mode`, `pages_position`, `automated_insights`, `default_aggregate_names`, `developer_mode`, `query_limit`, `custom_memory_limit`, `custom_timeout_limit`, `default_perspective`, `locale`, `display_units_none`, `field_parameter_skip_levels` for the other `ExplorationSettings` keys (G63); no parameters reads them |
-| `report.pause_visuals` | `{paused?: bool (default true)}`: Optimize › Pause visuals (`settings.pauseQueries`, saved): paused visuals keep their last data, marked `pending`, until `report.refresh_visuals` or a resume |
+| `report.pause_visuals` | `{paused?: bool (default true)}`: Optimize › Pause visuals (`settings.pauseQueries`, saved): paused visuals keep their last data, marked `pending`, until `report.refresh_visuals` or a resume; a change of pure formatting (a literal or theme colour, a font size, bold) shows at once, not pending |
 | `report.refresh_visuals` | `{}`: Optimize › Refresh visuals: the next view evaluates every visual once; read-only |
 | `visual.refresh` | `{page, visual}`: a paused visual's own Refresh: the next view evaluates that visual once, the others staying paused; read-only |
+| `report.add_apply_all_slicers` | `{page, x?, y?, width?, height?}`: Optimize › Apply all slicers: an Apply all slicers button on the page, as `button.add {kind: apply_all_slicers}` inserts it |
 | `report.query_reduction` | `{preset?: "query_reduction"\|"interactivity", disable_cross_highlighting?, slicers?: "instantly"\|"apply_button", filters?: "instantly"\|"apply_buttons"\|"single_button"}`: Optimize › Optimization presets (`slowDataSourceSettings`); the viewer honours the default interactions being off |
 | `visual.drill_filter` | `{page, visual, apply_to: "page"\|"visual"\|"default"}`: Desktop's "Apply drill down filters to" (`drillFilterOtherVisuals`); `default` removes it, and the drill then stays in the visual (Desktop 2.160.1151.0 does not read the report's setting for it) |
 | `view.keep_drill` | `{page?, visual?}`: writes the reader's drill and matrix expansion into the report as Desktop saves them (`active` flags, `howCreated: Drill` filters, `expansionStates`) |
@@ -336,9 +337,10 @@ table is [commands-ui.md](commands-ui.md), generated by `cargo xtask commands-ui
 `params`:
 
 - `place`: `{kind: "ribbon", tab, contextual, group, label, icon}`, `{kind: "menu", menu: page |
-  visual | model_object, label, icon}` or `{kind: "palette", label, icon}`. Tabs: `file` (the
-  backstage), `home`, `report`, `model`, `data`, `analyze`, `view`, and the contextual `visual`,
-  `table`, `measure`.
+  visual | model_object | query_editor, label, icon}` (`query_editor`: the Power Query editor
+  window's own ribbon and menus) or `{kind: "palette", label, icon}`. Tabs: `file` (the
+  backstage), `home`, `insert`, `report`, `model`, `design`, `analyze`, `view`, `optimize`, and the
+  contextual `visual`, `table`, `measure`.
 - `shortcut`: a key chord such as `"Ctrl+S"` or `"F5"`, or null; unique across commands
   (Ctrl+Shift+P stays the palette's).
 - `needs`: what the session must hold before the button is enabled: `file`, `saved_report_file`,
@@ -401,6 +403,17 @@ way for both; where the rows go differs (*On a PBIX* below):
   with a programmatic access token from `BICRAFT_SNOWFLAKE_TOKEN` or the file
   `BICRAFT_SNOWFLAKE_TOKEN_FILE` names (the CLI also asks, masked), handled like the Databricks
   token ([formats/data-sources.md](formats/data-sources.md), *Snowflake*).
+- **PostgreSQL.** `allow_connectors: ["postgresql"]` runs `PostgreSQL.Database(server, database
+  [, [Query = …]])` over the PostgreSQL protocol (TLS by default), with the user and password
+  `source.credentials {kind: "postgresql"}` holds for the session or, without one,
+  `BICRAFT_POSTGRESQL_USER` and `BICRAFT_POSTGRESQL_PASSWORD`; the password is never written,
+  logged or returned ([formats/data-sources.md](formats/data-sources.md), *PostgreSQL*).
+- **MySQL.** `allow_connectors: ["mysql"]` runs `MySQL.Database(server, database [, [Query = …,
+  ReturnSingleDatabase = …]])` over MySQL's client/server protocol (TLS by default), with the user
+  and password `source.credentials {kind: "mysql"}` holds for the session or, without one,
+  `BICRAFT_MYSQL_USER` and `BICRAFT_MYSQL_PASSWORD`; `source.navigate {kind: "mysql"}` lists its
+  tables and views; the password is never written, logged or returned
+  ([formats/mysql.md](formats/mysql.md)).
 - Calculated tables and columns are then evaluated by BIcraft's DAX evaluator (PBIP:
   `not_computed` lists the ones it cannot evaluate; PBIX: nothing is written then).
 - **Where the rows go (PBIP).** `<Name>.SemanticModel/.pbi/bicraft-data.bin`, BIcraft's own format,
@@ -530,7 +543,9 @@ the compatibility level is raised to 1702.
   alone keep the body; `description: null` clears it. The model's DAX that calls the function and
   no longer validates is listed in `broken`.
 - **`function.rename {name, new_name}`**: calls in measures, calculated columns and tables, row
-  filters, calculation items and other functions follow (`calls_rewritten`).
+  filters, calculation items and other functions follow (`calls_rewritten`), and so do the
+  report's report-level measures (`report_calls_rewritten`). `model.validate` lists a function
+  whose definition no longer validates (`kind: "function"`).
 - **`function.remove {name, force?}`**: refused while DAX calls it (`used_by`), unless `force`.
 - Calls are checked by `dax.validate` and every measure edit: too few or too many arguments
   (`wrong-argument-count`), a table for a scalar parameter or a scalar for a table one
@@ -548,8 +563,19 @@ the compatibility level is raised to 1702.
   declared object is added, or replaces the model's object of that kind and name with all its
   descendants; members under `ref table T` replace or add T's. A script that does not parse, an
   unknown `ref` table, an object it cannot apply or DAX that does not validate (unless `force`)
-  changes nothing, and the error says `line L, column C: …` in the script. Returns `{applied:
-  [{kind, name, table?, action: added|replaced}], warnings, diagnostics}`.
+  changes nothing, and the error says `line L, column C: …` in the script. Under `ref table`,
+  `ref measure`, `ref column`, `ref hierarchy` and `ref calculationGroup` apply a KPI, an
+  annotation, a level or a calculation item alone. An object carrying the lineage tag of a model
+  object of another name renames it first (DAX and the report follow). Returns `{applied:
+  [{kind, name, table?, action: added|replaced|renamed, from?}], warnings, diagnostics}`.
+- **`tmdl.check {script}`** (read-only): what `tmdl.apply` would do, without changing the
+  session: `{problems: [{severity, line, column, message, object?}], applies, changes: [{kind,
+  name, table?, action, from?, before?, after?}], notes}` (the TMDL view's Problems pane and
+  Preview).
+- **`tmdl.scripts {}`** (read-only) and **`tmdl.set_scripts {tabs: [{name, text?}],
+  default_tab?}`**: the TMDL view's script tabs, saved by `file.save` in a PBIP project's
+  `<Name>.SemanticModel/TMDLScripts/` (one `.tmdl` file per tab, `.pbi/tmdlscripts.json`), as
+  `dax.queries` / `dax.set_queries` do for the DAX query tabs.
 - **`tmdl.format {script}`** (read-only): the script laid out anew by BIcraft's TMDL writer, as
   `tmdl.script` writes objects (a `database` or `model` entry: the whole model); the result must
   read back to the same objects and definitions, else an error. A script that does not parse is
@@ -1322,23 +1348,30 @@ What Home › Get data and Home › Enter data do in the app, as commands (`run_
 - **`source.sign_out {kind?, server | url}`**: forgets the source's sign-in in the session and
   the store: `{signed_out, forgotten}`. Denied in server mode.
 - **`source.privacy {kind, source, level?, clear?}`**: sets a data source's privacy level (`none`,
-  `public`, `organizational`, `private`), saved with the model (one undo step); a URL's or a
-  folder's level covers what is below it; `clear: true` forgets it. Every M evaluation of the
-  model then runs the privacy firewall: a request that may carry an organizational source's data
-  to a public source or one without a level, or a private source's data to any other source, is
-  not sent, and the evaluation fails with a `Formula.Firewall` error naming the query and the
-  step.
+  `public`, `organizational`, `private`): the user's, kept by the session, never written in or
+  read from the file (the desktop app keeps the levels in its settings and sets them again in
+  each session); not journaled. A URL's or a folder's level covers what is below it;
+  `clear: true` forgets it. Every M evaluation of the model runs the privacy firewall: a request
+  that may carry the data of a source without a level to another source, an organizational
+  source's data to a public source or one without a level, or a private source's data to any
+  other source, is not sent, and the evaluation fails with a `Formula.Firewall` error naming the
+  query and the step (for a source without a level, the sources to set and how).
 - **`source.firewall {ignore_privacy_levels}`**: the per-file option (File › Options and
-  settings › Privacy), saved as the model's `dataAccessOptions.fastCombine`; `true` combines
-  sources without the firewall. One undo step.
+  settings › Privacy), saved as the model's `dataAccessOptions.fastCombine` (one undo step).
+  Running it is the user's confirmation: `true` combines sources without the firewall in this
+  session. The option found in an opened file does not apply until it is confirmed; opening a
+  file or starting a new model forgets the confirmation.
 - **`source.settings {}`** (read): the model's data sources (literal URL, server and path
   arguments of its connector calls) and the stored ones: `{sources: [{kind, source, key,
   functions, credential, privacy, applies, applies_from, sign_in?}], firewall,
-  ignore_privacy_levels}`; `credential` is the kind stored (`basic`, `key`, `bearer`, `database`,
+  ignore_privacy_levels, file_ignores_privacy_levels, note?}`; `credential` is the kind stored (`basic`, `key`, `bearer`, `database`,
   `windows`, `organizational` when signed in, …), never the secret; `privacy` the source's own
   level, `applies` the one the firewall uses (from `applies_from` when a parent URL or folder sets
   it); `sign_in` is `{flow, state, account?, user_code?, verification_uri?, error?, …}` for a
-  source signed in or signing in; `firewall` whether it runs (levels set and not ignored).
+  source signed in or signing in; `firewall` whether it runs (unless the levels are ignored),
+  `ignore_privacy_levels` whether they are (the file asks and the user confirmed it),
+  `file_ignores_privacy_levels` whether the file asks, `note` what to do when it asks and the
+  user has not confirmed it.
   [formats/data-sources.md](formats/data-sources.md) *Privacy levels and the firewall*.
 - **`source.load {tables: [{name, m}], data_root?, allow_connectors?}`**: imports 1 to 100 items
   as import tables in one undo step; if one fails, none is kept and the error names it. With
@@ -1375,9 +1408,19 @@ the model, as the editor's steps stay in the editor until Close & Apply.
   of the model's (a merge or a reference sees them as the editor has them; `query.profile` takes
   them too). A date/time column says its M type (`date_kind`: `date`, `datetime`…), which the
   filter menu's value list writes as `#date` or `#datetime` literals.
-- **`query.apply_step {name? | expression?, after?, step: {kind, …}, step_name?}`**: one step
-  after `after` (default the last step), written as Power Query writes it, named as the editor
-  names it (`Filtered Rows`, a second `Changed Type` being `Changed Type1`). Kinds:
+- **`query.expand_columns {name? | expression?, partition?, step?, column, limit?, queries?}`**
+  (read): the columns Expand can offer for a column of nested values, read from the data as the
+  editor's Expand menu lists them: the nested tables' column names and the records' field names in
+  the order first seen, over the column's first `limit` values (default 1000, at most 100000),
+  `kind` (`table`, `record`, `mixed`, `none`), `kinds` (every kind seen), `rows_read` and
+  `complete` (false: more values than were read, the list may be incomplete; the app's Load
+  more reads 100000). `query.apply_step {kind: expand, column, columns, prefix?, record?}`
+  then expands it, `Table.ExpandTableColumn` or, with `record: true`, `Table.ExpandRecordColumn`.
+- **`query.apply_step {name? | expression?, after?, step: {kind, …}, step_name?, ui_language?}`**:
+  one step after `after` (default the last step), written as Power Query writes it, named as
+  the editor names it (`Filtered Rows`, a second `Changed Type` being `Changed Type1`; with
+  `ui_language` `fr`, BIcraft's own French names, `Lignes filtrées`, `Type modifié1`, which the
+  app's French editor passes). Kinds:
   `filter_rows`, `remove_columns`, `keep_columns`, `rename_columns`, `change_type`,
   `promote_headers`, `sort`, `remove_duplicates`, `replace_values`, `group_by`, `merge`,
   `expand`, `append`, `add_column`, `split_column`, `unpivot`, `pivot`, `custom` (Insert step
@@ -1428,30 +1471,53 @@ the model, as the editor's steps stay in the editor until Close & Apply.
   null; such a step is edited as M.
 - **`query.remove_step {…, step}`**: what read the step reads the step before it; the first step
   goes only when no step reads it.
-- **`query.apply {queries: [{name, expression}], data_root?, refresh?}`** (Close & Apply): writes
+- **`query.apply {queries: [{name, expression}], data_root?, refresh?, groups?, moves?, loads?}`**
+  (Close & Apply): writes
   the changed queries back in one undo step, all or nothing. A table loaded by one M partition is
   reloaded by BIcraft's M evaluator (its columns follow the query's; its partition keeps its name,
   mode and properties), and so is each table whose query reads a changed shared query; a new name
   becomes an import table, as `source.load` makes. `refresh: false` writes the text only, as
   `partition.set` and `expression.set` do. `renamed: [{name, new_name}]` renames model queries
   or tables first (the M of the other queries follows); `removed: [name]` deletes them last,
-  refused while another M query still reads one.
+  refused while another M query still reads one. The editor's queries list waits for it too:
+  `groups: [{op: add|rename|remove|order, folder, new_folder?, position?}]` (after the renames, in order),
+  `moves: [{name, group}]` and `loads: [{name, load}]` (Enable load; a new query with `load:
+  false` is written as a shared query), as `query_group.*`, `query.set_group` and
+  `query.set_load` do; closing the editor without applying drops them.
   A table of several partitions, all M, gets the text in its first M partition and every
   partition is run (the first last, so its columns' order and types win): they must give the
-  same columns, and `rows` is their sum; a table with a partition that is not M (an
-  incremental-refresh range) gets the text, not reloaded (a warning).
+  same columns, and `rows` is their sum. An incremental refresh range partition (`policyRange`)
+  runs the table's query with `RangeStart` and `RangeEnd` bound to its `start` and `end` (a
+  `let` around the query), and the policy's `sourceExpression` follows the query; a table with
+  another partition that is not M is refused while `refresh` is on, the error naming each such
+  partition and why BIcraft cannot run it from the query (a DAX partition's rows come from its
+  DAX expression, an entity partition's from another semantic model or a lakehouse; `refresh:
+  false` writes the text only). Each calculated table whose DAX reads a reloaded table
+  (directly, through a measure or through another such table) is listed with `source:
+  calculated`, `recalculated: true`: when the file's data is written (saving a PBIX with data),
+  every calculated table that reads a table given new rows is recalculated over them, as a
+  refresh recalculates it (one BIcraft cannot evaluate keeps its stored rows); a calculated
+  table that reads none is left as it is.
 - **`query.list {}`** also gives each query's `group` (a table's: its first M partition's
   `queryGroup`) and `load` (true for a table, false for a shared query), and `groups: [{folder,
   description}]`, the model's query groups (those it lists, then any a query names).
 - **`query_group.add {folder, description?}`**, **`query_group.rename {folder, new_folder}`**,
   **`query_group.remove {folder}`**, **`query.set_group {name, group}`**: the model's query
   groups (TMSL `queryGroups[]`, TMDL `queryGroup`, a PBIX's `QueryGroup` rows), one undo step
-  each, applied at once (not at Close & Apply). A nested group's folder is its path,
+  each, applied at once (the app's editor holds its changes until Close & Apply, `query.apply`). A nested group's folder is its path,
   `Parent\Child`; names compare without case. A rename moves its queries and subgroups; a
   removal moves them to the parent group (out of every group at the top level), no query is
   deleted. `query.set_group` sets a shared expression's `queryGroup`, or the `queryGroup` of each
   M partition of a table (refused on a PBIX with data, whose partitions are not edited in place),
   listing a new group and its parents.
+- **`query_group.order {folder, position}`**: the group moves to `position` (0-based, past the
+  end: the last) among the groups of its parent; each sibling keeps its place in a
+  `PBI_QueryGroupOrder` annotation on its `queryGroups[]` entry (BIcraft's reading of the
+  annotation: the place among the siblings; how Desktop writes and reads it, nested groups
+  included, was not observed). `query.list` gives the groups in that order, each
+  followed by its subgroups (those without the annotation after, in model order). One undo
+  step; the app's editor holds it until Close & Apply (`groups: [{op: order, folder,
+  position}]`).
 - **`query.set_load {name, load, data_root?}`** (Enable load): `load: false` turns a table of one
   M partition into a shared M query of the same name, text and group (the table goes; refused
   while it has measures, calculated columns, hierarchies or relationships, or DAX or the report

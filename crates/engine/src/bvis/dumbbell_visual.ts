@@ -5,8 +5,9 @@
 
 import powerbi from "powerbi-visuals-api";
 import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructorOptions;
-import { Unit, optColor, optFlag } from "./common";
-import { color as colorOf, lookOf } from "./runtime/style";
+import { Unit, optColor, optFlag, textAt } from "./common";
+import { paneText } from "./spec";
+import { Look, color as colorOf, lookOf } from "./runtime/style";
 import { colorsOf, layout } from "./dumbbell";
 import { BVisual, Def, rowTooltip } from "./host";
 import { card, color, group, toggle } from "./runtime/formatting";
@@ -26,6 +27,14 @@ const DEF: Def = {
     layout,
     tooltip: rowTooltip,
     idRows: (u: Unit) => u.rows,
+    shown(o: any, k: Look) {
+        return {
+            labels: paneText(textAt(o, "labels", optFlag(o, "style", "slope", false) ? k.tick : k.value, k.label), optFlag(o, "labels", "show", true), false),
+            x: paneText(textAt(o, "x", k.name, k.label), true, false),
+            y: paneText(textAt(o, "y", k.tick, k.text), true, false),
+            legend: paneText(textAt(o, "legend", k.name, k.text), true, false),
+        };
+    },
     cards(o: any, locale: string) {
         return [
             card("style", L(locale, "Style", "Style"), [

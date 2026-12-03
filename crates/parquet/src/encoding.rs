@@ -1,0 +1,531 @@
+//! Value and level encodings of the Parquet *Encodings* page (parquet.apache.org): `PLAIN`, the
+//! RLE / bit-packing hybrid (levels, booleans, dictionary indices), `DELTA_BINARY_PACKED`,
+//! `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY` and `BYTE_STREAM_SPLIT`.
+//!
+//! Each decoder is told how many values to produce (a count the caller has checked against the
+//! row counts) and fails rather than read past its buffer.
+
+use crate::{Budget, Error, Result};
+
+/// `Encoding` values of `parquet.thrift`.
+pub const PLAIN: i32 = 0;
+pub const PLAIN_DICTIONARY: i32 = 2;
+pub const RLE: i32 = 3;
+pub const BIT_PACKED: i32 = 4;
+pub const DELTA_BINARY_PACKED: i32 = 5;
+pub const DELTA_LENGTH_BYTE_ARRAY: i32 = 6;
+pub const DELTA_BYTE_ARRAY: i32 = 7;
+pub const RLE_DICTIONARY: i32 = 8;
+pub const BYTE_STREAM_SPLIT: i32 = 9;
+
+/// The encoding's name in messages.
+pub fn name(e: i32) -> String {
+    match e {
+        PLAIN => "PLAIN".into(),
+        PLAIN_DICTIONARY => "PLAIN_DICTIONARY".into(),
+        RLE => "RLE".into(),
+        BIT_PACKED => "BIT_PACKED".into(),
+        DELTA_BINARY_PACKED => "DELTA_BINARY_PACKED".into(),
+        DELTA_LENGTH_BYTE_ARRAY => "DELTA_LENGTH_BYTE_ARRAY".into(),
+        DELTA_BYTE_ARRAY => "DELTA_BYTE_ARRAY".into(),
+        RLE_DICTIONARY => "RLE_DICTIONARY".into(),
+        BYTE_STREAM_SPLIT => "BYTE_STREAM_SPLIT".into(),
+        other => format!("encoding {other}"),
+    }
+}
+
+fn bad(what: &str) -> Error {
+    Error::Malformed(what.to_string())
+}
+
+/// Physical types (`Type` of `parquet.thrift`); `Fixed` carries its length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhysType {
+    Boolean,
+    Int32,
+    Int64,
+    Int96,
+    Float,
+    Double,
+    ByteArray,
+    Fixed(usize),
+}
+
+/// Decoded physical values of one page (or a dictionary).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Phys {
+    Bool(Vec<bool>),
+    I32(Vec<i32>),
+    I64(Vec<i64>),
+    I96(Vec<[u8; 12]>),
+    F32(Vec<f32>),
+    F64(Vec<f64>),
+    Bytes(Vec<Vec<u8>>),
+}
+
+impl Phys {
+    pub fn len(&self) -> usize {
+        match self {
+            Phys::Bool(v) => v.len(),
+            Phys::I32(v) => v.len(),
+            Phys::I64(v) => v.len(),
+            Phys::I96(v) => v.len(),
+            Phys::F32(v) => v.len(),
+            Phys::F64(v) => v.len(),
+            Phys::Bytes(v) => v.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// A cursor over a buffer.
+pub struct Cur<'a> {
+    pub buf: &'a [u8],
+    pub pos: usize,
+}
+
+impl<'a> Cur<'a> {
+    pub fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    pub fn left(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
+    }
+
+    pub fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        let end = self.pos.checked_add(n).ok_or_else(|| bad("length overflow"))?;
+        let s = self
+            .buf
+            .get(self.pos..end)
+            .ok_or_else(|| bad("a page's values are truncated"))?;
+        self.pos = end;
+        Ok(s)
+    }
+
+    fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
+        let s = self.take(N)?;
+        s.try_into().map_err(|_| bad("a page's values are truncated"))
+    }
+
+    pub fn u32_le(&mut self) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.array()?))
+    }
+
+    pub fn uleb(&mut self) -> Result<u64> {
+        let mut out = 0u64;
+        for i in 0..10 {
+            let b = *self.take(1)?.first().ok_or_else(|| bad("truncated"))?;
+            out |= u64::from(b & 0x7f) << (7 * i);
+            if b & 0x80 == 0 {
+                return Ok(out);
+            }
+        }
+        Err(bad("a varint is longer than 10 bytes"))
+    }
+
+    pub fn zigzag(&mut self) -> Result<i64> {
+        let v = self.uleb()?;
+        Ok(((v >> 1) as i64) ^ -((v & 1) as i64))
+    }
+}
+
+/// The `w`-bit value at bit `bit` of `buf` (LSB first); bytes past the end read as zero.
+fn bits(buf: &[u8], bit: usize, w: u32) -> u64 {
+    if w == 0 {
+        return 0;
+    }
+    let first = bit / 8;
+    let shift = bit % 8;
+    let nbytes = (shift + w as usize).div_ceil(8);
+    let mut v: u128 = 0;
+    for i in 0..nbytes {
+        v |= u128::from(buf.get(first + i).copied().unwrap_or(0)) << (8 * i);
+    }
+    let mask = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
+    ((v >> shift) as u64) & mask
+}
+
+/// The RLE / bit-packing hybrid: `n` values of `w` bits (w ≤ 32).
+pub fn hybrid(cur: &mut Cur, w: u32, n: usize) -> Result<Vec<u32>> {
+    if w > 32 {
+        return Err(bad("an RLE bit width is over 32"));
+    }
+    let mut out = Vec::with_capacity(n.min(cur.left().saturating_mul(8).saturating_add(64)));
+    while out.len() < n {
+        if cur.left() == 0 {
+            return Err(bad("an RLE run is truncated"));
+        }
+        let header = cur.uleb()?;
+        let want = n - out.len();
+        if header & 1 == 0 {
+            let count = usize::try_from(header >> 1).unwrap_or(usize::MAX);
+            let bytes = cur.take((w as usize).div_ceil(8))?;
+            let mut v = 0u32;
+            for (i, b) in bytes.iter().enumerate() {
+                v |= u32::from(*b) << (8 * i);
+            }
+            if w < 32 && v >> w != 0 {
+                return Err(bad("an RLE value is wider than its bit width"));
+            }
+            out.extend(std::iter::repeat_n(v, count.min(want)));
+        } else {
+            let groups = usize::try_from(header >> 1).unwrap_or(usize::MAX);
+            let count = groups.saturating_mul(8);
+            let need = groups.saturating_mul(w as usize);
+            // a last bit-packed run may stop short of its padding
+            let avail = need.min(cur.left());
+            let data = cur.take(avail)?;
+            let have = if w == 0 {
+                count
+            } else {
+                (avail * 8 / w as usize).min(count)
+            };
+            let take = have.min(want);
+            if take == 0 {
+                return Err(bad("an RLE run is truncated"));
+            }
+            for i in 0..take {
+                out.push(bits(data, i * w as usize, w) as u32);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// `n` values of `PLAIN` data.
+pub fn plain(t: PhysType, cur: &mut Cur, n: usize) -> Result<Phys> {
+    let need = |size: usize| -> Result<()> {
+        if n.checked_mul(size).is_none_or(|b| b > cur.left()) {
+            return Err(bad("a page holds fewer values than it says"));
+        }
+        Ok(())
+    };
+    Ok(match t {
+        PhysType::Boolean => {
+            let data = cur.take(n.div_ceil(8))?;
+            Phys::Bool((0..n).map(|i| bits(data, i, 1) == 1).collect())
+        }
+        PhysType::Int32 => {
+            need(4)?;
+            Phys::I32(
+                cur.take(n * 4)?
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| i32::from_le_bytes(*b))
+                    .collect(),
+            )
+        }
+        PhysType::Int64 => {
+            need(8)?;
+            Phys::I64(
+                cur.take(n * 8)?
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|b| i64::from_le_bytes(*b))
+                    .collect(),
+            )
+        }
+        PhysType::Int96 => {
+            need(12)?;
+            Phys::I96(cur.take(n * 12)?.as_chunks::<12>().0.to_vec())
+        }
+        PhysType::Float => {
+            need(4)?;
+            Phys::F32(
+                cur.take(n * 4)?
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from_le_bytes(*b))
+                    .collect(),
+            )
+        }
+        PhysType::Double => {
+            need(8)?;
+            Phys::F64(
+                cur.take(n * 8)?
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|b| f64::from_le_bytes(*b))
+                    .collect(),
+            )
+        }
+        PhysType::ByteArray => {
+            need(4)?;
+            let mut v = Vec::with_capacity(n);
+            for _ in 0..n {
+                let len = cur.u32_le()? as usize;
+                v.push(cur.take(len)?.to_vec());
+            }
+            Phys::Bytes(v)
+        }
+        PhysType::Fixed(len) => {
+            need(len)?;
+            let mut v = Vec::with_capacity(n);
+            for _ in 0..n {
+                v.push(cur.take(len)?.to_vec());
+            }
+            Phys::Bytes(v)
+        }
+    })
+}
+
+/// `DELTA_BINARY_PACKED`: the integers of one stream (at most `max` of them); the cursor ends
+/// after the stream's last miniblock.
+pub fn delta_binary_packed(cur: &mut Cur, max: usize) -> Result<Vec<i64>> {
+    let block = usize::try_from(cur.uleb()?).map_err(|_| bad("bad delta block size"))?;
+    let minis = usize::try_from(cur.uleb()?).map_err(|_| bad("bad delta miniblock count"))?;
+    let total = usize::try_from(cur.uleb()?).map_err(|_| bad("bad delta value count"))?;
+    let first = cur.zigzag()?;
+    if block == 0 || !block.is_multiple_of(128) || minis == 0 || !block.is_multiple_of(minis) {
+        return Err(bad("bad DELTA_BINARY_PACKED block layout"));
+    }
+    let per_mini = block / minis;
+    if !per_mini.is_multiple_of(32) {
+        return Err(bad("bad DELTA_BINARY_PACKED miniblock size"));
+    }
+    if total > max {
+        return Err(bad(
+            "a DELTA_BINARY_PACKED stream holds more values than its page",
+        ));
+    }
+    let mut out = Vec::with_capacity(total);
+    if total == 0 {
+        return Ok(out);
+    }
+    out.push(first);
+    let mut prev = first;
+    while out.len() < total {
+        let min_delta = cur.zigzag()?;
+        let widths = cur.take(minis)?;
+        for &w in widths {
+            if out.len() >= total {
+                break;
+            }
+            if w > 64 {
+                return Err(bad("a DELTA_BINARY_PACKED bit width is over 64"));
+            }
+            let data = cur.take(per_mini * usize::from(w) / 8)?;
+            for j in 0..per_mini {
+                if out.len() >= total {
+                    break;
+                }
+                let d = bits(data, j * usize::from(w), u32::from(w));
+                prev = prev.wrapping_add(min_delta).wrapping_add(d as i64);
+                out.push(prev);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn lengths(v: Vec<i64>) -> Result<Vec<usize>> {
+    v.into_iter()
+        .map(|l| usize::try_from(l).map_err(|_| bad("a negative length")))
+        .collect()
+}
+
+/// `DELTA_LENGTH_BYTE_ARRAY`: `n` byte arrays.
+pub fn delta_length(cur: &mut Cur, n: usize) -> Result<Vec<Vec<u8>>> {
+    let lens = lengths(delta_binary_packed(cur, n)?)?;
+    if lens.len() != n {
+        return Err(bad(
+            "a DELTA_LENGTH_BYTE_ARRAY page holds another number of values",
+        ));
+    }
+    let mut out = Vec::with_capacity(n);
+    for l in lens {
+        out.push(cur.take(l)?.to_vec());
+    }
+    Ok(out)
+}
+
+/// `DELTA_BYTE_ARRAY`: `n` byte arrays (each the previous one's prefix and a suffix), charged
+/// to `budget` as they are built.
+pub fn delta_byte_array(cur: &mut Cur, n: usize, budget: &mut Budget) -> Result<Vec<Vec<u8>>> {
+    let prefixes = lengths(delta_binary_packed(cur, n)?)?;
+    let suffixes = delta_length(cur, n)?;
+    if prefixes.len() != n {
+        return Err(bad("a DELTA_BYTE_ARRAY page holds another number of values"));
+    }
+    let mut out: Vec<Vec<u8>> = Vec::with_capacity(n);
+    for (p, s) in prefixes.into_iter().zip(suffixes) {
+        let prev = out.last().map_or(&[][..], Vec::as_slice);
+        let head = prev
+            .get(..p)
+            .ok_or_else(|| bad("a DELTA_BYTE_ARRAY prefix is longer than the previous value"))?;
+        budget.value(head.len().saturating_add(s.len()))?;
+        let mut v = Vec::with_capacity(head.len() + s.len());
+        v.extend_from_slice(head);
+        v.extend_from_slice(&s);
+        out.push(v);
+    }
+    Ok(out)
+}
+
+/// `BYTE_STREAM_SPLIT`: `n` values whose bytes are stored as one stream per byte position.
+pub fn byte_stream_split(t: PhysType, cur: &mut Cur, n: usize) -> Result<Phys> {
+    let k = match t {
+        PhysType::Float | PhysType::Int32 => 4,
+        PhysType::Double | PhysType::Int64 => 8,
+        PhysType::Fixed(l) if l > 0 => l,
+        _ => {
+            return Err(Error::Unsupported(
+                "BYTE_STREAM_SPLIT on this physical type".into(),
+            ));
+        }
+    };
+    let size = n.checked_mul(k).ok_or_else(|| bad("length overflow"))?;
+    let data = cur.take(size)?;
+    let mut joined = vec![0u8; size];
+    for (j, stream) in data.chunks(n.max(1)).enumerate() {
+        for (i, b) in stream.iter().enumerate() {
+            if let Some(slot) = joined.get_mut(i * k + j) {
+                *slot = *b;
+            }
+        }
+    }
+    plain(t, &mut Cur::new(&joined), n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::write::{delta_binary_packed as dbp, pack};
+
+    fn uleb(out: &mut Vec<u8>, mut v: u64) {
+        loop {
+            let b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v == 0 {
+                out.push(b);
+                return;
+            }
+            out.push(b | 0x80);
+        }
+    }
+
+    #[test]
+    fn hybrid_rle_and_bit_packed_runs() {
+        // RLE run of 5 × 3 at width 3, then one bit-packed group of 8 values
+        let mut buf = vec![5 << 1, 3];
+        buf.push(1 << 1 | 1);
+        buf.extend(pack(&[0, 1, 2, 3, 4, 5, 6, 7], 3));
+        let got = hybrid(&mut Cur::new(&buf), 3, 11).unwrap();
+        assert_eq!(got, [3, 3, 3, 3, 3, 0, 1, 2, 3, 4, 5]);
+        // a run wanting more values than the buffer holds
+        assert!(hybrid(&mut Cur::new(&buf), 3, 20).is_err());
+        assert!(hybrid(&mut Cur::new(&[2, 9]), 3, 1).is_err());
+        // a huge RLE count is clipped to what is asked
+        let mut huge = Vec::new();
+        uleb(&mut huge, u64::MAX >> 1 << 1);
+        huge.push(1);
+        assert_eq!(hybrid(&mut Cur::new(&huge), 1, 4).unwrap(), [1, 1, 1, 1]);
+    }
+
+    #[test]
+    fn plain_values_of_every_physical_type() {
+        let p = |t, b: &[u8], n| plain(t, &mut Cur::new(b), n).unwrap();
+        assert_eq!(
+            p(PhysType::Boolean, &[0b101], 3),
+            Phys::Bool(vec![true, false, true])
+        );
+        assert_eq!(p(PhysType::Int32, &(-2i32).to_le_bytes(), 1), Phys::I32(vec![-2]));
+        assert_eq!(
+            p(PhysType::Double, &1.5f64.to_le_bytes(), 1),
+            Phys::F64(vec![1.5])
+        );
+        assert_eq!(
+            p(PhysType::ByteArray, &[2, 0, 0, 0, b'h', b'i', 0, 0, 0, 0], 2),
+            Phys::Bytes(vec![b"hi".to_vec(), vec![]])
+        );
+        assert_eq!(
+            p(PhysType::Fixed(2), b"abcd", 2),
+            Phys::Bytes(vec![b"ab".to_vec(), b"cd".to_vec()])
+        );
+        assert!(plain(PhysType::Int64, &mut Cur::new(&[0; 15]), 2).is_err());
+        assert!(plain(PhysType::ByteArray, &mut Cur::new(&[9, 0, 0, 0, 1]), 1).is_err());
+        assert!(plain(PhysType::Int32, &mut Cur::new(&[0; 4]), usize::MAX).is_err());
+    }
+
+    #[test]
+    fn delta_binary_packed_round_trips() {
+        let values: Vec<i64> = (0..300)
+            .map(|i| i * i - 7 * i + if i % 5 == 0 { 1000 } else { 0 })
+            .collect();
+        let mut buf = dbp(&values);
+        buf.extend(b"tail");
+        let mut cur = Cur::new(&buf);
+        assert_eq!(delta_binary_packed(&mut cur, 300).unwrap(), values);
+        assert_eq!(&buf[cur.pos..], b"tail");
+        // wrapping deltas (i64::MIN after i64::MAX) and a single value
+        let wrap = [i64::MAX, i64::MIN, 0];
+        assert_eq!(delta_binary_packed(&mut Cur::new(&dbp(&wrap)), 3).unwrap(), wrap);
+        assert_eq!(delta_binary_packed(&mut Cur::new(&dbp(&[42])), 1).unwrap(), [42]);
+        // more values than the page allows, a bad block size
+        assert!(delta_binary_packed(&mut Cur::new(&dbp(&values)), 10).is_err());
+        assert!(delta_binary_packed(&mut Cur::new(&[100, 4, 1, 0]), 10).is_err());
+    }
+
+    #[test]
+    fn delta_byte_arrays() {
+        let words: [&[u8]; 4] = [b"apple", b"applet", b"apply", b"b"];
+        let mut dl = dbp(&words.iter().map(|w| w.len() as i64).collect::<Vec<_>>());
+        for w in words {
+            dl.extend_from_slice(w);
+        }
+        assert_eq!(
+            delta_length(&mut Cur::new(&dl), 4).unwrap(),
+            words.map(<[u8]>::to_vec)
+        );
+        // prefixes 0, 5, 4, 0 and suffixes "apple", "t", "y", "b"
+        let mut da = dbp(&[0, 5, 4, 0]);
+        da.extend(dbp(&[5, 1, 1, 1]));
+        da.extend(b"appletyb");
+        let mut budget = Budget::new(1 << 20, 1 << 20);
+        assert_eq!(
+            delta_byte_array(&mut Cur::new(&da), 4, &mut budget).unwrap(),
+            words.map(<[u8]>::to_vec)
+        );
+        // a prefix longer than the previous value
+        let mut bad = dbp(&[3]);
+        bad.extend(dbp(&[1]));
+        bad.extend(b"x");
+        assert!(delta_byte_array(&mut Cur::new(&bad), 1, &mut budget).is_err());
+        // the budget stops a long prefix repeated many times
+        let n = 200;
+        let mut amp = dbp(&std::iter::once(0)
+            .chain(std::iter::repeat_n(1000, n - 1))
+            .collect::<Vec<_>>());
+        amp.extend(dbp(&std::iter::once(1000)
+            .chain(std::iter::repeat_n(0, n - 1))
+            .collect::<Vec<_>>()));
+        amp.extend(vec![b'z'; 1000]);
+        assert!(delta_byte_array(&mut Cur::new(&amp), n, &mut Budget::new(1 << 20, 50_000)).is_err());
+    }
+
+    #[test]
+    fn byte_stream_split_floats() {
+        let vals = [1.5f32, -2.25, 3.0];
+        let bytes: Vec<[u8; 4]> = vals.iter().map(|v| v.to_le_bytes()).collect();
+        let mut split = Vec::new();
+        for j in 0..4 {
+            for b in &bytes {
+                split.push(b[j]);
+            }
+        }
+        assert_eq!(
+            byte_stream_split(PhysType::Float, &mut Cur::new(&split), 3).unwrap(),
+            Phys::F32(vals.to_vec())
+        );
+        assert!(byte_stream_split(PhysType::Double, &mut Cur::new(&split), 3).is_err());
+    }
+}

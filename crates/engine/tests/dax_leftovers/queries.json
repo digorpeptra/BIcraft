@@ -3058,5 +3058,2687 @@
   "model": "win",
   "query": "EVALUATE ROW(\"v\", FORMAT(5, \"yyyyy 0\"))",
   "ordered": false
+ },
+ {
+  "id": "iss-01",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Region], \"S\", ISSUBTOTAL(Region[Region]))",
+  "ordered": false
+ },
+ {
+  "id": "iss-02",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Region[Region], \"IsR\"), \"T\", [Total], \"S\", ISSUBTOTAL(Region[Region]))",
+  "ordered": false
+ },
+ {
+  "id": "iss-03",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", ISSUBTOTAL(Region[Region]))",
+  "ordered": false
+ },
+ {
+  "id": "iss-04",
+  "model": "win",
+  "query": "EVALUATE ADDCOLUMNS(VALUES(Region[Region]), \"s\", ISSUBTOTAL(Region[Region]))",
+  "ordered": false
+ },
+ {
+  "id": "iss-05",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZE(Sales, ROLLUP(Sales[Product]), \"s\", ISSUBTOTAL(Sales[Product]))",
+  "ordered": false
+ },
+ {
+  "id": "iss-06",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZE(Sales, ROLLUP(Sales[Product]), \"s\", CALCULATE(ISSUBTOTAL(Sales[Product])))",
+  "ordered": false
+ },
+ {
+  "id": "iss-07",
+  "model": "win",
+  "query": "DEFINE MEASURE Sales[M] = ISSUBTOTAL(Sales[Product]) EVALUATE SUMMARIZE(Sales, ROLLUP(Sales[Product]), \"s\", [M])",
+  "ordered": false
+ },
+ {
+  "id": "iss-08",
+  "model": "win",
+  "query": "DEFINE MEASURE Sales[M] = ISSUBTOTAL(Sales[Product]) EVALUATE SUMMARIZECOLUMNS(Sales[Product], \"s\", [M])",
+  "ordered": false
+ },
+ {
+  "id": "iss-09",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Product], \"s\", IF(ISSUBTOTAL(Region[Region]), 1, 2))",
+  "ordered": false
+ },
+ {
+  "id": "iss-10",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Product], \"T\", [Total], \"s\", SUMX(VALUES(Region[Region]), IF(ISSUBTOTAL(Region[Region]), 1, 0)))",
+  "ordered": false
+ },
+ {
+  "id": "iss-11",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZE(Sales, Sales[Product], \"s\", ISSUBTOTAL(Sales[Product]))",
+  "ordered": false
+ },
+ {
+  "id": "iss-12",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZE(Sales, ROLLUP(Sales[Product]), \"s\", ISSUBTOTAL(Sales[Region]))",
+  "ordered": false
+ },
+ {
+  "id": "iss-13",
+  "model": "win",
+  "query": "EVALUATE ADDCOLUMNS(SUMMARIZE(Sales, ROLLUP(Sales[Product])), \"s\", ISSUBTOTAL(Sales[Product]))",
+  "ordered": false
+ },
+ {
+  "id": "iss-14",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Product], \"T\", [Total], \"s\", IGNORE(ISSUBTOTAL(Sales[Product])))",
+  "ordered": false
+ },
+ {
+  "id": "iss-15",
+  "model": "win",
+  "query": "DEFINE MEASURE Sales[M] = ISSUBTOTAL(Sales[Product]) EVALUATE ROW(\"v\", [M])",
+  "ordered": false
+ },
+ {
+  "id": "iss-16",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Product], \"T\", [Total], \"s\", ISINSCOPE(Sales[Product]))",
+  "ordered": false
+ },
+ {
+  "id": "iss-17",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Product], \"T\", [Total], \"s\", CALCULATE(COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region]), \"x\", ISSUBTOTAL(Sales[Region])))))",
+  "ordered": false
+ },
+ {
+  "id": "iss-18",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZE(Sales, ROLLUP(Sales[Product]), \"s\", COUNTROWS(SUMMARIZECOLUMNS(Region[Region], \"x\", ISSUBTOTAL(Region[Region]))))",
+  "ordered": false
+ },
+ {
+  "id": "iss-19",
+  "model": "win",
+  "query": "EVALUATE FILTER(SUMMARIZE(Sales, ROLLUP(Sales[Product]), \"T\", SUM(Sales[Amount])), ISSUBTOTAL(Sales[Product]))",
+  "ordered": false
+ },
+ {
+  "id": "iss-20",
+  "model": "win",
+  "query": "EVALUATE SELECTCOLUMNS(Region, \"r\", Region[Region], \"s\", ISSUBTOTAL(Region[Region]))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-001",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \". M 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-002",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1.25, \". M 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-003",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1.256, \". M 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-004",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(0, \". M 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-005",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(-3.5, \". M 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-006",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1234.5678, \". M 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-007",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"0. M 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-008",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1.25, \"0. M 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-009",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1.256, \"0. M 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-010",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(0, \"0. M 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-011",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(-3.5, \"0. M 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-012",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1234.5678, \"0. M 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-013",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"0.0 x 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-014",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1.25, \"0.0 x 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-015",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1.256, \"0.0 x 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-016",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(0, \"0.0 x 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-017",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(-3.5, \"0.0 x 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-018",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1234.5678, \"0.0 x 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-019",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"0.x0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-020",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1.25, \"0.x0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-021",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1.256, \"0.x0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-022",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(0, \"0.x0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-023",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(-3.5, \"0.x0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-024",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1234.5678, \"0.x0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-025",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"0.0x\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-026",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1.25, \"0.0x\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-027",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1.256, \"0.0x\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-028",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(0, \"0.0x\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-029",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(-3.5, \"0.0x\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-030",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1234.5678, \"0.0x\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-031",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"#.# a #\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-032",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1.25, \"#.# a #\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-033",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1.256, \"#.# a #\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-034",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(0, \"#.# a #\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-035",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(-3.5, \"#.# a #\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-036",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1234.5678, \"#.# a #\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-037",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"0.00 b\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-038",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1.25, \"0.00 b\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-039",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1.256, \"0.00 b\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-040",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(0, \"0.00 b\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-041",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(-3.5, \"0.00 b\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-042",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1234.5678, \"0.00 b\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-043",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"0 .0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-044",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1.25, \"0 .0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-045",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1.256, \"0 .0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-046",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(0, \"0 .0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-047",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(-3.5, \"0 .0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-048",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1234.5678, \"0 .0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-049",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"0.0 M 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-050",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1.25, \"0.0 M 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-051",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1.256, \"0.0 M 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-052",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(0, \"0.0 M 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-053",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(-3.5, \"0.0 M 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-054",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1234.5678, \"0.0 M 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-055",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \".x0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-056",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1.25, \".x0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-057",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1.256, \".x0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-058",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(0, \".x0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-059",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(-3.5, \".x0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-060",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1234.5678, \".x0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-061",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \".0x0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-062",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1.25, \".0x0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-063",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1.256, \".0x0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-064",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(0, \".0x0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-065",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(-3.5, \".0x0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-066",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1234.5678, \".0x0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-067",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"0.\\x0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-068",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1.25, \"0.\\x0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-069",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1.256, \"0.\\x0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-070",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(0, \"0.\\x0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-071",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(-3.5, \"0.\\x0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-072",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1234.5678, \"0.\\x0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-073",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"0.\"\"ab\"\"0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-074",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1.25, \"0.\"\"ab\"\"0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-075",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1.256, \"0.\"\"ab\"\"0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-076",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(0, \"0.\"\"ab\"\"0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-077",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(-3.5, \"0.\"\"ab\"\"0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-078",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1234.5678, \"0.\"\"ab\"\"0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-079",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"0.0,0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-080",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1.25, \"0.0,0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-081",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1.256, \"0.0,0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-082",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(0, \"0.0,0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-083",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(-3.5, \"0.0,0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-084",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1234.5678, \"0.0,0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-085",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"#,##0.0 q 00\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-086",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1.25, \"#,##0.0 q 00\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-087",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1.256, \"#,##0.0 q 00\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-088",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(0, \"#,##0.0 q 00\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-089",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(-3.5, \"#,##0.0 q 00\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-090",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1234.5678, \"#,##0.0 q 00\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-091",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"0.%0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-092",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1.25, \"0.%0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-093",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1.256, \"0.%0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-094",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(0, \"0.%0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-095",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(-3.5, \"0.%0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-096",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1234.5678, \"0.%0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-097",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"0.0%0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-098",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1.25, \"0.0%0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-099",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1.256, \"0.0%0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-100",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(0, \"0.0%0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-101",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(-3.5, \"0.0%0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-102",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1234.5678, \"0.0%0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-103",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"0. 0 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-104",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1.25, \"0. 0 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-105",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1.256, \"0. 0 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-106",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(0, \"0. 0 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-107",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(-3.5, \"0. 0 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-108",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1234.5678, \"0. 0 0\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-109",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"0.a#\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-110",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1.25, \"0.a#\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-111",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1.256, \"0.a#\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-112",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(0, \"0.a#\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-113",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(-3.5, \"0.a#\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-114",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1234.5678, \"0.a#\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-115",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(5, \"0.#a#\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-116",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1.25, \"0.#a#\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-117",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1.256, \"0.#a#\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-118",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(0, \"0.#a#\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-119",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(-3.5, \"0.#a#\"))",
+  "ordered": false
+ },
+ {
+  "id": "fmd-120",
+  "model": "win",
+  "query": "EVALUATE ROW(\"v\", FORMAT(1234.5678, \"0.#a#\"))",
+  "ordered": false
+ },
+ {
+  "id": "rusf-01",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(TREATAS({\"East\"}, Region[Region]), Region[Region], \"IsR\"), \"T\", [Total])",
+  "ordered": false
+ },
+ {
+  "id": "rusf-02",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Region[Region], \"IsR\", TREATAS({\"East\"}, Region[Region])), \"T\", [Total])",
+  "ordered": false
+ },
+ {
+  "id": "rusf-03",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Region[Region], \"IsR\", TREATAS({\"A\"}, Sales[Product])), \"T\", [Total])",
+  "ordered": false
+ },
+ {
+  "id": "rusf-04",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(TREATAS({\"A\"}, Sales[Product]), Region[Region], \"IsR\"), \"T\", [Total])",
+  "ordered": false
+ },
+ {
+  "id": "rusf-05",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Region[Region], \"IsR\", TREATAS({\"A\"}, Sales[Product]), Sales[Product], \"IsP\", TREATAS({\"East\"}, Region[Region])), \"T\", [Total])",
+  "ordered": false
+ },
+ {
+  "id": "rusf-06",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(TREATAS({\"B\"}, Sales[Product]), Region[Region], \"IsR\", Sales[Product], \"IsP\"), \"T\", [Total])",
+  "ordered": false
+ },
+ {
+  "id": "rusf-07",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Region[Region], \"IsR\", Sales[Product], \"IsP\", TREATAS({\"West\"}, Region[Region])), \"T\", [Total])",
+  "ordered": false
+ },
+ {
+  "id": "rusf-08",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(TREATAS({\"A\"}, Sales[Product]), Region[Region], \"IsR\", TREATAS({\"B\"}, Sales[Product])), \"T\", [Total])",
+  "ordered": false
+ },
+ {
+  "id": "rusf-09",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Product], ROLLUPADDISSUBTOTAL(TREATAS({\"A\"}, Sales[Product]), Region[Region], \"IsR\"), \"T\", [Total])",
+  "ordered": false
+ },
+ {
+  "id": "rusf-10",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Region[Region], \"IsR\", TREATAS({\"A\"}, Sales[Product])), TREATAS({\"East\",\"West\"}, Region[Region]), \"T\", [Total])",
+  "ordered": false
+ },
+ {
+  "id": "rusf-11",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Region[Region], \"IsR\", FILTER(ALL(Sales[Product]), Sales[Product] = \"B\")), \"T\", [Total], \"C\", COUNTROWS(Sales))",
+  "ordered": false
+ },
+ {
+  "id": "rusf-12",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(ROLLUPGROUP(Region[Region], Region[Manager]), \"IsG\"), \"T\", [Total])",
+  "ordered": false
+ },
+ {
+  "id": "rusf-13",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(ROLLUPGROUP(Region[Region], Region[Manager]), \"T\", [Total])",
+  "ordered": false
+ },
+ {
+  "id": "rusf-14",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(ROLLUPGROUP(Region[Region], Sales[Product]), \"IsG\"), \"T\", [Total])",
+  "ordered": false
+ },
+ {
+  "id": "rusf-15",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Sales[Product], \"IsP\", ROLLUPGROUP(Region[Region], Region[Manager]), \"IsG\"), \"T\", [Total])",
+  "ordered": false
+ },
+ {
+  "id": "rusf-16",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(ROLLUPGROUP(Region[Region], Region[Manager]), \"IsG\", Sales[Product], \"IsP\"), \"T\", [Total])",
+  "ordered": false
+ },
+ {
+  "id": "rusf-17",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(ROLLUPGROUP(Region[Region]), \"IsG\"), \"T\", [Total])",
+  "ordered": false
+ },
+ {
+  "id": "rusf-18",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Product], ROLLUPADDISSUBTOTAL(ROLLUPGROUP(Region[Region], Region[Manager]), \"IsG\"), \"T\", [Total])",
+  "ordered": false
+ },
+ {
+  "id": "rusf-19",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(TREATAS({\"East\"}, Region[Region]), ROLLUPGROUP(Region[Region], Region[Manager]), \"IsG\"), \"T\", [Total])",
+  "ordered": false
+ },
+ {
+  "id": "rusf-20",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(ROLLUPGROUP(Region[Region], Sales[Product]), \"T\", [Total])",
+  "ordered": false
+ },
+ {
+  "id": "rusf-21",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Region[Region], \"IsR\", TREATAS({\"A\"}, Sales[Product])))",
+  "ordered": false
+ },
+ {
+  "id": "rusf-22",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(TREATAS({\"East\"}, Region[Region]), Region[Region], \"IsR\"))",
+  "ordered": false
+ },
+ {
+  "id": "rusf-23",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Region[Region], \"IsR\", TREATAS({\"A\"}, Sales[Product])), \"T\", [Total], \"C\", IGNORE(COUNTROWS(Sales)))",
+  "ordered": false
+ },
+ {
+  "id": "rusf-24",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Region[Region], \"IsR\", Region[Manager], \"IsM\", TREATAS({\"A\"}, Sales[Product])), \"T\", [Total])",
+  "ordered": false
+ },
+ {
+  "id": "bidi-sc-cross-noexpr",
+  "model": "bidi",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Region], Sales[Product])",
+  "ordered": false
+ },
+ {
+  "id": "bidi-sc-cross-manager",
+  "model": "bidi",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Manager], Sales[Product])",
+  "ordered": false
+ },
+ {
+  "id": "bidi-sc-cross-date",
+  "model": "bidi",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Region], Date[Month])",
+  "ordered": false
+ },
+ {
+  "id": "bidi-sc-dim-only",
+  "model": "bidi",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Region], Region[Manager])",
+  "ordered": false
+ },
+ {
+  "id": "bidi-sc-cross-treatas",
+  "model": "bidi",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Region], Sales[Product], TREATAS({\"North\"}, Region[Region]))",
+  "ordered": false
+ },
+ {
+  "id": "bidi-sc-own-sc1",
+  "model": "bidi",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Product], TREATAS({\"North\"}, Region[Region]))",
+  "ordered": false
+ },
+ {
+  "id": "bidi-sc-own-sc2",
+  "model": "bidi",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Product], TREATAS({\"Ann\"}, Region[Manager]))",
+  "ordered": false
+ },
+ {
+  "id": "bidi-sc-own-sc3",
+  "model": "bidi",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Product], Sales[Region], TREATAS({\"North\"}, Region[Region]))",
+  "ordered": false
+ },
+ {
+  "id": "bidi-sc-own-sc5",
+  "model": "bidi",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Region], Sales[Product], TREATAS({\"North\"}, Region[Region]), \"T\", [Total])",
+  "ordered": false
+ },
+ {
+  "id": "bidi-sc-own-sc6",
+  "model": "bidi",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Region], Sales[Product], TREATAS({\"North\"}, Region[Region]), \"C\", IGNORE(1))",
+  "ordered": false
+ },
+ {
+  "id": "bidi-sc-own-sc7",
+  "model": "bidi",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Region], Sales[Product], TREATAS({\"B\"}, Sales[Product]))",
+  "ordered": false
+ },
+ {
+  "id": "bidi-sc-own-sc8",
+  "model": "bidi",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Manager], Sales[Product], TREATAS({\"North\"}, Region[Region]))",
+  "ordered": false
+ },
+ {
+  "id": "bidi-sc-own-sc9",
+  "model": "bidi",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Region], Sales[Product], TREATAS({\"Ann\"}, Region[Manager]))",
+  "ordered": false
+ },
+ {
+  "id": "bidi-sc-own-sc10",
+  "model": "bidi",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Region], TREATAS({\"B\"}, Sales[Product]))",
+  "ordered": false
+ },
+ {
+  "id": "bidi-sc-own-sc12",
+  "model": "bidi",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Product], Region[Region], TREATAS({\"North\"}, Region[Region]))",
+  "ordered": false
+ },
+ {
+  "id": "bidi-sc-own-sc13",
+  "model": "bidi",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Product], FILTER(ALL(Region), Region[Manager] = \"Cid\"))",
+  "ordered": false
+ },
+ {
+  "id": "bidi-sc-own-sc14",
+  "model": "bidi",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Product], TREATAS({\"North\"}, Sales[Region]))",
+  "ordered": false
+ },
+ {
+  "id": "bidi-sc-own-sc15",
+  "model": "bidi",
+  "query": "EVALUATE CALCULATETABLE(SUMMARIZECOLUMNS(Sales[Product]), TREATAS({\"North\"}, Region[Region]))",
+  "ordered": false
+ },
+ {
+  "id": "bidi-sc-own-sc16",
+  "model": "bidi",
+  "query": "EVALUATE CALCULATETABLE(SUMMARIZECOLUMNS(Region[Region], Sales[Product]), TREATAS({\"North\"}, Region[Region]))",
+  "ordered": false
+ },
+ {
+  "id": "bidi-sc-own-sc18",
+  "model": "bidi",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Region], Sales[Product], TREATAS({\"North\", \"East\"}, Region[Region]))",
+  "ordered": false
+ },
+ {
+  "id": "bidi-sc-own-sc19",
+  "model": "bidi",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Product], Sales[Id], TREATAS({\"North\", \"East\"}, Region[Region]))",
+  "ordered": false
+ },
+ {
+  "id": "bidi-sc-own-c1",
+  "model": "bidi",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Product], TREATAS({\"North\"}, Region[Region]), \"C\", 1)",
+  "ordered": false
+ },
+ {
+  "id": "bidi-sc-own-c2",
+  "model": "bidi",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Product], TREATAS({\"North\"}, Region[Region]), \"C\", COUNTROWS(Region))",
+  "ordered": false
+ },
+ {
+  "id": "bidi-sc-own-c3",
+  "model": "bidi",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Product], TREATAS({\"North\"}, Region[Region]), \"T\", [Total], \"C\", IGNORE(1))",
+  "ordered": false
+ },
+ {
+  "id": "bidi-sc-own-c4",
+  "model": "bidi",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Region], Sales[Product], TREATAS({\"North\"}, Region[Region]), \"C\", 1)",
+  "ordered": false
+ },
+ {
+  "id": "bidi-sc-own-c5",
+  "model": "bidi",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Product], Sales[Region], TREATAS({\"North\"}, Region[Region]), \"C\", 1)",
+  "ordered": false
+ },
+ {
+  "id": "bidi-sc-own-c6",
+  "model": "bidi",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Region], Sales[Product], \"C\", 1)",
+  "ordered": false
+ },
+ {
+  "id": "bidi-sc-own-c7",
+  "model": "bidi",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Product], TREATAS({\"North\"}, Region[Region]), \"C\", COUNTROWS(Sales))",
+  "ordered": false
+ },
+ {
+  "id": "bidi-sc-own-c8",
+  "model": "bidi",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Product], TREATAS({\"North\"}, Region[Region]), \"C\", COUNTROWS(Sales) + 0)",
+  "ordered": false
+ },
+ {
+  "id": "bidi-sc-own-d1",
+  "model": "bidi",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Product], TREATAS({DATE(2024,4,20)}, 'Date'[Date]))",
+  "ordered": false
+ },
+ {
+  "id": "bidi-sc-own-d2",
+  "model": "bidi",
+  "query": "EVALUATE SUMMARIZECOLUMNS('Date'[Month], Sales[Product], TREATAS({4}, 'Date'[Month]))",
+  "ordered": false
+ },
+ {
+  "id": "bidi-sc-own-d3",
+  "model": "bidi",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Region], Sales[Product], 'Date'[Month], TREATAS({\"North\"}, Region[Region]), TREATAS({4}, 'Date'[Month]))",
+  "ordered": false
+ },
+ {
+  "id": "bidi-x01",
+  "model": "bidi",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Region], TREATAS({\"A\"}, Sales[Product]))",
+  "ordered": false
+ },
+ {
+  "id": "uni-x01",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Region], TREATAS({\"A\"}, Sales[Product]))",
+  "ordered": false
+ },
+ {
+  "id": "bidi-x02",
+  "model": "bidi",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Manager], TREATAS({\"B\"}, Sales[Product]), \"C\", 1)",
+  "ordered": false
+ },
+ {
+  "id": "uni-x02",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Manager], TREATAS({\"B\"}, Sales[Product]), \"C\", 1)",
+  "ordered": false
+ },
+ {
+  "id": "bidi-x03",
+  "model": "bidi",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Region], TREATAS({\"A\"}, Sales[Product]), \"T\", [Total])",
+  "ordered": false
+ },
+ {
+  "id": "uni-x03",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Region], TREATAS({\"A\"}, Sales[Product]), \"T\", [Total])",
+  "ordered": false
+ },
+ {
+  "id": "bidi-x04",
+  "model": "bidi",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Region], 'Date'[Month], TREATAS({\"B\"}, Sales[Product]))",
+  "ordered": false
+ },
+ {
+  "id": "uni-x04",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Region], 'Date'[Month], TREATAS({\"B\"}, Sales[Product]))",
+  "ordered": false
+ },
+ {
+  "id": "bidi-x05",
+  "model": "bidi",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Region], 'Date'[Month], TREATAS({\"B\"}, Sales[Product]), \"T\", [Total])",
+  "ordered": false
+ },
+ {
+  "id": "uni-x05",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Region], 'Date'[Month], TREATAS({\"B\"}, Sales[Product]), \"T\", [Total])",
+  "ordered": false
+ },
+ {
+  "id": "bidi-x06",
+  "model": "bidi",
+  "query": "EVALUATE SUMMARIZECOLUMNS('Date'[Month], TREATAS({\"North\"}, Region[Region]))",
+  "ordered": false
+ },
+ {
+  "id": "uni-x06",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS('Date'[Month], TREATAS({\"North\"}, Region[Region]))",
+  "ordered": false
+ },
+ {
+  "id": "bidi-x07",
+  "model": "bidi",
+  "query": "EVALUATE SUMMARIZECOLUMNS('Date'[Month], TREATAS({\"East\"}, Region[Region]))",
+  "ordered": false
+ },
+ {
+  "id": "uni-x07",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS('Date'[Month], TREATAS({\"East\"}, Region[Region]))",
+  "ordered": false
+ },
+ {
+  "id": "bidi-x08",
+  "model": "bidi",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Region], TREATAS({4}, 'Date'[Month]))",
+  "ordered": false
+ },
+ {
+  "id": "uni-x08",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Region], TREATAS({4}, 'Date'[Month]))",
+  "ordered": false
+ },
+ {
+  "id": "bidi-x09",
+  "model": "bidi",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Region], TREATAS({4}, 'Date'[Month]), \"C\", 1)",
+  "ordered": false
+ },
+ {
+  "id": "uni-x09",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Region], TREATAS({4}, 'Date'[Month]), \"C\", 1)",
+  "ordered": false
+ },
+ {
+  "id": "bidi-x10",
+  "model": "bidi",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Region], FILTER(ALL(Sales[Amount]), Sales[Amount] > 20))",
+  "ordered": false
+ },
+ {
+  "id": "uni-x10",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Region], FILTER(ALL(Sales[Amount]), Sales[Amount] > 20))",
+  "ordered": false
+ },
+ {
+  "id": "bidi-x11",
+  "model": "bidi",
+  "query": "EVALUATE CALCULATETABLE(SUMMARIZECOLUMNS(Region[Region]), TREATAS({\"A\"}, Sales[Product]))",
+  "ordered": false
+ },
+ {
+  "id": "uni-x11",
+  "model": "win",
+  "query": "EVALUATE CALCULATETABLE(SUMMARIZECOLUMNS(Region[Region]), TREATAS({\"A\"}, Sales[Product]))",
+  "ordered": false
+ },
+ {
+  "id": "bidi-x12",
+  "model": "bidi",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Region], Region[Manager], TREATAS({\"B\"}, Sales[Product]))",
+  "ordered": false
+ },
+ {
+  "id": "uni-x12",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Region], Region[Manager], TREATAS({\"B\"}, Sales[Product]))",
+  "ordered": false
+ },
+ {
+  "id": "bidi-x13",
+  "model": "bidi",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Region], Sales[Product], TREATAS({\"B\"}, Sales[Product]))",
+  "ordered": false
+ },
+ {
+  "id": "uni-x13",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Region], Sales[Product], TREATAS({\"B\"}, Sales[Product]))",
+  "ordered": false
+ },
+ {
+  "id": "iss2-01",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZE(Sales, ROLLUP(Sales[Product]), \"s\", IF(ISSUBTOTAL(Sales[Product]), 1, 0))",
+  "ordered": false
+ },
+ {
+  "id": "iss2-02",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZE(Sales, ROLLUP(Sales[Product]), \"s\", SUMX(VALUES(Region[Region]), IF(ISSUBTOTAL(Sales[Product]), 1, 0)))",
+  "ordered": false
+ },
+ {
+  "id": "iss2-03",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZE(Sales, Sales[Region], ROLLUP(Sales[Product]), \"s\", ISSUBTOTAL(Sales[Region]))",
+  "ordered": false
+ },
+ {
+  "id": "iss2-04",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZE(Sales, ROLLUP(Sales[Product]), \"s\", VAR x = ISSUBTOTAL(Sales[Product]) RETURN x)",
+  "ordered": false
+ },
+ {
+  "id": "iss2-05",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZE(Sales, ROLLUP(Sales[Product]), \"s\", SUMX(Sales, IF(ISSUBTOTAL(Sales[Product]), 1, 0)))",
+  "ordered": false
+ },
+ {
+  "id": "iss2-06",
+  "model": "win",
+  "query": "EVALUATE GENERATE(SUMMARIZE(Sales, ROLLUP(Sales[Product])), ROW(\"s\", ISSUBTOTAL(Sales[Product])))",
+  "ordered": false
+ },
+ {
+  "id": "iss2-07",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZE(Region, Region[Region], \"s\", ISSUBTOTAL(Region[Region]))",
+  "ordered": false
+ },
+ {
+  "id": "iss2-08",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZE(Sales, ROLLUP(Sales[Product]), \"s\", ISSUBTOTAL(Region[Region]))",
+  "ordered": false
+ },
+ {
+  "id": "iss2-09",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZE(Sales, Region[Region], ROLLUP(Sales[Product]), \"s\", ISSUBTOTAL(Region[Region]))",
+  "ordered": false
+ },
+ {
+  "id": "iss2-10",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZE(Sales, ROLLUP(Sales[Product]), \"s\", COUNTROWS(FILTER(VALUES(Region[Region]), ISSUBTOTAL(Sales[Product]))))",
+  "ordered": false
+ },
+ {
+  "id": "iss2-11",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZE(Sales, ROLLUP(Sales[Product]), \"s\", ADDCOLUMNS(ROW(\"a\", 1), \"b\", ISSUBTOTAL(Sales[Product])))",
+  "ordered": false
+ },
+ {
+  "id": "iss2-12",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZE(Sales, ROLLUP(Sales[Product]), \"s\", MAXX(ADDCOLUMNS(ROW(\"a\", 1), \"b\", ISSUBTOTAL(Sales[Product])), [b]))",
+  "ordered": false
+ },
+ {
+  "id": "iss2-13",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZE(Sales, ROLLUP(Sales[Product]), \"s\", SUMX(SUMMARIZE(Sales, ROLLUP(Sales[Region]), \"x\", ISSUBTOTAL(Sales[Product])), 1))",
+  "ordered": false
+ },
+ {
+  "id": "iss2-14",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZE(SUMMARIZE(Sales, Sales[Product], Sales[Region]), ROLLUP(Sales[Product]), \"s\", ISSUBTOTAL(Sales[Product]))",
+  "ordered": false
+ },
+ {
+  "id": "cnt-01",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Product], \"s\", CALCULATE(COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region])))))",
+  "ordered": false
+ },
+ {
+  "id": "cnt-02",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region]))))",
+  "ordered": false
+ },
+ {
+  "id": "cnt-03",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZE(Sales, ROLLUP(Sales[Region]), \"x\", ISSUBTOTAL(Sales[Region]))",
+  "ordered": false
+ },
+ {
+  "id": "cnt-04",
+  "model": "win",
+  "query": "EVALUATE CALCULATETABLE(SUMMARIZE(Sales, ROLLUP(Sales[Region]), \"x\", ISSUBTOTAL(Sales[Region])), Sales[Product] = \"A\")",
+  "ordered": false
+ },
+ {
+  "id": "cnt-05",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region]), \"x\", 1)))",
+  "ordered": false
+ },
+ {
+  "id": "cnt-06",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", CALCULATE(COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region]), \"x\", ISSUBTOTAL(Sales[Region]))), Sales[Product] = \"A\"))",
+  "ordered": false
+ },
+ {
+  "id": "cnt-07",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region]), \"x\", ISSUBTOTAL(Sales[Region]))))",
+  "ordered": false
+ },
+ {
+  "id": "cnt-08",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, Sales[Region], \"x\", 1)))",
+  "ordered": false
+ },
+ {
+  "id": "cnt-09",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product]))))",
+  "ordered": false
+ },
+ {
+  "id": "cnt-10",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZE(Sales, ROLLUP(Sales[Region]))",
+  "ordered": false
+ },
+ {
+  "id": "cnt-11",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(ADDCOLUMNS(SUMMARIZE(Sales, ROLLUP(Sales[Region])), \"x\", 1)))",
+  "ordered": false
+ },
+ {
+  "id": "cnt-12",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTX(SUMMARIZE(Sales, ROLLUP(Sales[Region])), 1))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-001",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", CONCATENATEX(SUMMARIZE(Sales, ROLLUP(Sales[Region])), Sales[Region] & \"\", \"|\"))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-002",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", CONCATENATEX(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])), Sales[Region] & \"/\" & Sales[Product], \"|\"))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-003",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Product]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-004",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Day]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-005",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, Sales[Day])))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-006",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Day]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-007",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Day], Sales[Region]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-008",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, Sales[Region], ROLLUP(Sales[Product]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-009",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, Sales[Region], Sales[Day])))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-010",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, Sales[Region], Sales[Product])))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-011",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Product], Sales[Region]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-012",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region]), \"t\", [Total])))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-013",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", SUMX(SUMMARIZE(Sales, ROLLUP(Sales[Region]), \"t\", [Total]), [t]))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-014",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", CONCATENATEX(SUMMARIZE(Sales, ROLLUP(Sales[Region]), \"t\", [Total]), Sales[Region] & \":\" & [t], \"|\"))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-015",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", CONCATENATEX(SUMMARIZE(Sales, ROLLUP(Sales[Region]), \"x\", ISSUBTOTAL(Sales[Region])), Sales[Region] & \":\" & [x], \"|\"))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-016",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product]), \"t\", [Total])))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-017",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", CONCATENATEX(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product]), \"t\", [Total]), Sales[Region] & \"/\" & Sales[Product] & \":\" & [t], \"|\"))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-018",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUPGROUP(Sales[Region], Sales[Product]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-019",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(ROLLUPGROUP(Sales[Region], Sales[Product])))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-020",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, Sales[Product], ROLLUP(Sales[Region], Sales[Day]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-021",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product], Sales[Day]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-022",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Region[Manager]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-023",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Amount]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-024",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, Sales[Amount])))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-025",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(DISTINCT(SUMMARIZE(Sales, ROLLUP(Sales[Region])))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-026",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(FILTER(SUMMARIZE(Sales, ROLLUP(Sales[Region])), TRUE())))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-027",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(FILTER(SUMMARIZE(Sales, ROLLUP(Sales[Region])), ISBLANK(Sales[Region]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-028",
+  "model": "win",
+  "query": "EVALUATE VAR t = SUMMARIZE(Sales, ROLLUP(Sales[Region])) RETURN ROW(\"s\", COUNTROWS(t))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-029",
+  "model": "win",
+  "query": "EVALUATE VAR t = SUMMARIZE(Sales, ROLLUP(Sales[Region])) RETURN t",
+  "ordered": false
+ },
+ {
+  "id": "rlc-030",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product]), \"x\", ISSUBTOTAL(Sales[Product]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-031",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", CONCATENATEX(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product]), \"x\", ISSUBTOTAL(Sales[Product]), \"y\", ISSUBTOTAL(Sales[Region])), Sales[Region] & \"/\" & Sales[Product] & \":\" & [x] & [y], \"|\"))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-032",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", CONCATENATEX(SUMMARIZE(Sales, Sales[Region], ROLLUP(Sales[Product])), Sales[Region] & \"/\" & Sales[Product], \"|\"))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-033",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", CONCATENATEX(SUMMARIZE(Sales, ROLLUP(Sales[Day])), Sales[Day] & \"\", \"|\"))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-034",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", CONCATENATEX(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Day])), Sales[Region] & \"/\" & Sales[Day], \"|\"))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-035",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Id]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-036",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, Sales[Region], ROLLUP(Sales[Day]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-037",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Day], Sales[Product]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-038",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Day]), \"x\", 1)))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-039",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Region, ROLLUP(Region[Region]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-040",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Region, ROLLUP(Region[Region], Region[Manager]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-041",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Targets, ROLLUP(Targets[Area]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-042",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region]), \"t\", SUM(Sales[Amount]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-043",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region]), \"t\", Sales[Region])))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-044",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region]), \"t\", COUNTROWS(Sales))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-045",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region]), \"t\", 1, \"u\", [Total])))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-046",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region]), \"t\", BLANK())))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-047",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", SUMX(SUMMARIZE(Sales, ROLLUP(Sales[Region])), 1))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-048",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", SUMX(SUMMARIZE(Sales, ROLLUP(Sales[Region])), LEN(Sales[Region]) + 1))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-049",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTX(SUMMARIZE(Sales, ROLLUP(Sales[Region])), Sales[Region]))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-050",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTAX(SUMMARIZE(Sales, ROLLUP(Sales[Region])), 1))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-051",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", MAXX(SUMMARIZE(Sales, ROLLUP(Sales[Region])), 1))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-052",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(TOPN(10, SUMMARIZE(Sales, ROLLUP(Sales[Region])))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-053",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Day]), \"t\", [Total])))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-054",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUPGROUP(Sales[Region], Sales[Day]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-055",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUPGROUP(Sales[Day]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-056",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUPGROUP(Sales[Region]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-057",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUPGROUP(Sales[Product], Sales[Region]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-058",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, Sales[Region], ROLLUPGROUP(Sales[Product]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-059",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Id], Sales[Region]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-060",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Day], Sales[Id]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-061",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Amount], Sales[Day]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-062",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Day], Sales[Amount]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-063",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, Sales[Day], ROLLUP(Sales[Region]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-064",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, Sales[Id], ROLLUP(Sales[Region]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-065",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, Sales[Product], Sales[Region], ROLLUP(Sales[Day]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-066",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE('Date', ROLLUP('Date'[Month]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-067",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE('Date', ROLLUP('Date'[Date]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-068",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP('Date'[Month]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-069",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZE(Sales, ROLLUPGROUP(Sales[Region], Sales[Product]))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-070",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZE(Sales, ROLLUPGROUP(Sales[Region]))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-071",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(FILTER(Sales, Sales[Amount] > 100)))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-072",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(FILTER(Sales, Sales[Amount] > 100), ROLLUP(Sales[Region]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-073",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZE(FILTER(Sales, Sales[Amount] > 100), ROLLUP(Sales[Region]))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-074",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", CALCULATE(COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region]))), Sales[Region] = \"Nowhere\"))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-075",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(FILTER(Sales, Sales[Amount] > 12), ROLLUP(Sales[Region], Sales[Product]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-076",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(FILTER(Sales, Sales[Region] = \"East\"), ROLLUP(Sales[Region], Sales[Product]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-077",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Product]), ROLLUP(Sales[Region]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-078",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region], ROLLUPGROUP(Sales[Product], Sales[Day])))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-079",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region]), Sales[Product])))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-080",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, Sales[Region], ROLLUP(Sales[Product]), \"x\", 1)))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-081",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Region, ROLLUP(Region[Manager]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-082",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Day], Sales[Region]), \"x\", 1)))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-083",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Region[Region]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-084",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Region[Manager], Sales[Day]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-085",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Day]), \"x\", ISSUBTOTAL(Sales[Day]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-086",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Day]))), \"t\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-087",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", CALCULATE(COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Day]))), Sales[Product]=\"A\"))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-088",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", CALCULATE(COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Id]))), Sales[Product]=\"A\"))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-089",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(FILTER(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])), NOT ISBLANK(Sales[Region]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-090",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(FILTER(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])), NOT ISBLANK(Sales[Product]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-091",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(FILTER(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])), 1 = 1)))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-092",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(TOPN(1, SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-093",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(TOPN(100, SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])), Sales[Region])))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-094",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", SUMX(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])), 2))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-095",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(ADDCOLUMNS(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])), \"y\", Sales[Region])))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-096",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(ADDCOLUMNS(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])), \"y\", [Total])))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-097",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(ADDCOLUMNS(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])), \"y\", 1, \"z\", \"a\")))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-098",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(CALCULATETABLE(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])), Sales[Product] = \"A\")))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-099",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(UNION(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])), SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-100",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SELECTCOLUMNS(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])), \"r\", Sales[Region])))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-101",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SELECTCOLUMNS(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])), \"r\", 1)))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-102",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(GENERATE(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])), ROW(\"q\", 1))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-103",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(CROSSJOIN(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])), ROW(\"q\", 1))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-104",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(DISTINCT(SELECTCOLUMNS(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])), \"r\", Sales[Region]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-105",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(VALUES(Sales[Region])))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-106",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", AVERAGEX(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])), 1))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-107",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", MINX(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])), 1))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-108",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTBLANK(Sales[Region]))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-109",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", CONCATENATEX(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])), \"a\"))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-110",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", RANKX(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])), 1))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-111",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])), Sales[Region])))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-112",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(EXCEPT(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])), ROW(\"a\", \"East\", \"b\", \"A\"))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-113",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", ISEMPTY(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-114",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region]), \"x\", \"k\")))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-115",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region]), \"x\", ISBLANK(Sales[Region]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-116",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region]), \"x\", 1 + 2)))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-117",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region]), \"x\", TODAY())))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-118",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region]), \"x\", ISSUBTOTAL(Sales[Region]) + 0)))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-119",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region]), \"x\", IF(ISSUBTOTAL(Sales[Region]), 1, 2))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-120",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region]), \"x\", SELECTEDVALUE(Sales[Region]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-121",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region]), \"x\", COUNTROWS(Region))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-122",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region]), \"x\", HASONEVALUE(Sales[Region]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-123",
+  "model": "win",
+  "query": "DEFINE MEASURE Sales[One] = 1 EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region]), \"x\", [One])))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-124",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", SUMX(SUMMARIZE(Sales, ROLLUP(Sales[Region])), [Total]))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-125",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", SUMX(SUMMARIZE(Sales, ROLLUP(Sales[Region])), 1 + 0 * [Total]))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-126",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region]), \"x\", 1, \"y\", Sales[Region])))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-127",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product]), \"x\", Sales[Region])))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-128",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product]), \"x\", Sales[Product])))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-129",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product]), \"x\", ISBLANK(Sales[Product]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-130",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product]), \"x\", SELECTEDVALUE(Sales[Product]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-131",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product]), \"x\", SELECTEDVALUE(Sales[Region]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-132",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product]), \"x\", MAX(Sales[Region]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-133",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product]), \"x\", ISFILTERED(Sales[Region]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-134",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product]), \"x\", ISINSCOPE(Sales[Region]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-135",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product]), \"x\", CALCULATE(1))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-136",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product]), \"x\", COUNTROWS(VALUES(Sales[Region])))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-137",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product]), \"x\", CONCATENATEX(VALUES(Sales[Region]), Sales[Region]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-138",
+  "model": "win",
+  "query": "DEFINE MEASURE Sales[One] = 1 MEASURE Sales[Two] = [One] + 1 MEASURE Sales[SelR] = SELECTEDVALUE(Sales[Region]) MEASURE Sales[MaxR] = MAX(Sales[Region]) EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product]), \"x\", [Two])))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-139",
+  "model": "win",
+  "query": "DEFINE MEASURE Sales[One] = 1 MEASURE Sales[Two] = [One] + 1 MEASURE Sales[SelR] = SELECTEDVALUE(Sales[Region]) MEASURE Sales[MaxR] = MAX(Sales[Region]) EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product]), \"x\", [SelR])))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-140",
+  "model": "win",
+  "query": "DEFINE MEASURE Sales[One] = 1 MEASURE Sales[Two] = [One] + 1 MEASURE Sales[SelR] = SELECTEDVALUE(Sales[Region]) MEASURE Sales[MaxR] = MAX(Sales[Region]) EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product]), \"x\", [MaxR])))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-141",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTX(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])), Sales[Region]))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-142",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", SUMX(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])), IF(ISBLANK(Sales[Product]), 1, 0)))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-143",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", CONCATENATEX(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])), Sales[Region], \",\"))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-144",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(FILTER(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product]), \"x\", 1), [x] = 1)))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-145",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(FILTER(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product]), \"x\", 1), Sales[Region] = \"East\")))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-147",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", SUMX(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product]), \"x\", Sales[Region] = \"East\"), [x]))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-148",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product]), \"x\", Sales[Region] & Sales[Product])))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-149",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product]), \"x\", RELATED(Region[Manager]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-150",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product]), \"x\", LOOKUPVALUE(Region[Manager], Region[Region], \"East\"))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-152",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product]), \"x\", [Total] * 0)))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-153",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product]), \"x\", COUNTROWS(Sales))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-154",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product]), \"x\", COUNTROWS(ALL(Sales)))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-155",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product]), \"x\", SUM(Sales[Amount]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-157",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product]), \"x\", VAR v = 1 RETURN v)))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-158",
+  "model": "win",
+  "query": "EVALUATE SELECTCOLUMNS(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])), \"r\", Sales[Region])",
+  "ordered": false
+ },
+ {
+  "id": "rlc-159",
+  "model": "win",
+  "query": "EVALUATE SELECTCOLUMNS(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])), \"r\", 1)",
+  "ordered": false
+ },
+ {
+  "id": "rlc-160",
+  "model": "win",
+  "query": "EVALUATE TOPN(100, SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])), Sales[Region])",
+  "ordered": false
+ },
+ {
+  "id": "rlc-161",
+  "model": "win",
+  "query": "EVALUATE FILTER(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])), TRUE())",
+  "ordered": false
+ },
+ {
+  "id": "rlc-162",
+  "model": "win",
+  "query": "EVALUATE CROSSJOIN(SELECTCOLUMNS(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])), \"r\", 1), ROW(\"q\", 1))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-163",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(DISTINCT(SELECTCOLUMNS(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])), \"r\", 1))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-164",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SELECTCOLUMNS(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])), \"r\", Sales[Region], \"p\", Sales[Product])))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-165",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SELECTCOLUMNS(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])), \"r\", Sales[Region] & \"x\")))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-167",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(TOPN(100, SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])), Sales[Product])))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-168",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(TOPN(100, SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])), 1)))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-169",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(TOPN(2, SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])), Sales[Region])))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-170",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(UNION(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])), ROW(\"a\", \"Z\", \"b\", \"Z\"))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-171",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(GENERATE(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])), {1, 2})))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-172",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(GENERATE(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])), ROW(\"q\", Sales[Region]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-173",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(CROSSJOIN(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])), {1, 2})))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-174",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(ADDCOLUMNS(FILTER(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])), Sales[Region] = \"East\"), \"y\", 1)))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-175",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(FILTER(ADDCOLUMNS(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])), \"y\", Sales[Product]), Sales[Region] = \"East\")))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-176",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(FILTER(FILTER(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])), NOT ISBLANK(Sales[Region])), NOT ISBLANK(Sales[Product]))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-177",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(CALCULATETABLE(FILTER(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])), NOT ISBLANK(Sales[Region])))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-178",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(KEEPFILTERS(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-179",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", MAXX(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])), LEN(Sales[Product])))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-180",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product]), \"x\", NOW())))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-181",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product]), \"x\", COUNTROWS(ALL(Region)))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-182",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product]), \"x\", CALCULATE(1, Sales[Region] = \"East\"))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-183",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product]), \"x\", CALCULATE(COUNTROWS(Sales), ALL(Sales)))))",
+  "ordered": false
+ },
+ {
+  "id": "rlc-184",
+  "model": "win",
+  "query": "EVALUATE ROW(\"s\", COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product]), \"x\", FORMAT(Sales[Region], \"\"))))",
+  "ordered": false
+ },
+ {
+  "id": "smp-01",
+  "model": "win",
+  "query": "EVALUATE SAMPLE(3, Sales)",
+  "ordered": false
+ },
+ {
+  "id": "smp-02",
+  "model": "win",
+  "query": "EVALUATE SAMPLE(2, VALUES(Sales[Region]))",
+  "ordered": false
+ },
+ {
+  "id": "scr-03",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(ROLLUP(Sales[Region]), \"T\", [Total])",
+  "ordered": false
+ },
+ {
+  "id": "scr-04",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Product], ROLLUP(Sales[Region]), \"T\", [Total])",
+  "ordered": false
+ },
+ {
+  "id": "nv-05",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Sales[Region], \"IsT\"), NONVISUAL(TREATAS({\"East\"}, Sales[Region])), \"T\", [Total])",
+  "ordered": false
+ },
+ {
+  "id": "nv-06",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], NONVISUAL(TREATAS({\"East\"}, Sales[Region])), \"T\", [Total], \"S\", CALCULATE([Total], ALLSELECTED(Sales[Region])))",
+  "ordered": false
+ },
+ {
+  "id": "nv-07",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], Sales[Product], NONVISUAL(TREATAS({\"East\"}, Sales[Region])), \"T\", [Total], \"S\", CALCULATE([Total], ALLSELECTED()))",
+  "ordered": false
+ },
+ {
+  "id": "nv-08",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], NONVISUAL(TREATAS({\"East\"}, Sales[Region])), \"F\", ISFILTERED(Sales[Region]), \"C\", CALCULATE([Total], ALL(Sales[Region])))",
+  "ordered": false
+ },
+ {
+  "id": "nv-09",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Product], ROLLUPADDISSUBTOTAL(Sales[Region], \"IsT\"), NONVISUAL(TREATAS({\"East\"}, Sales[Region])), \"T\", [Total], \"S\", CALCULATE([Total], ALLSELECTED()))",
+  "ordered": false
+ },
+ {
+  "id": "nv-10",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Sales[Product], \"IsP\"), Sales[Region], NONVISUAL(TREATAS({\"East\"}, Sales[Region])), \"T\", [Total])",
+  "ordered": false
+ },
+ {
+  "id": "nv-11",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], NONVISUAL(Sales[Region] = \"East\"), \"T\", [Total])",
+  "ordered": false
+ },
+ {
+  "id": "nv-12",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], NONVISUAL(FILTER(ALL(Sales[Region]), Sales[Region] <> \"West\")), \"T\", [Total], \"S\", CALCULATE([Total], ALLSELECTED()))",
+  "ordered": false
+ },
+ {
+  "id": "nv-13",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], Sales[Product], NONVISUAL(TREATAS({(\"East\", \"A\")}, Sales[Region], Sales[Product])), \"T\", [Total], \"S\", CALCULATE([Total], ALLSELECTED()))",
+  "ordered": false
+ },
+ {
+  "id": "nv-14",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], Sales[Product], NONVISUAL(TREATAS({\"East\"}, Sales[Region])), TREATAS({\"A\"}, Sales[Product]), \"T\", [Total], \"S\", CALCULATE([Total], ALLSELECTED()))",
+  "ordered": false
+ },
+ {
+  "id": "nv-15",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Sales[Region], \"IsT\"), NONVISUAL(TREATAS({\"East\", \"West\"}, Sales[Region])), TREATAS({\"A\"}, Sales[Product]), \"T\", [Total])",
+  "ordered": false
+ },
+ {
+  "id": "nv-16",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Region[Manager], NONVISUAL(TREATAS({\"East\"}, Region[Region])), \"T\", [Total])",
+  "ordered": false
+ },
+ {
+  "id": "nv-17",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], NONVISUAL(TREATAS({\"East\"}, Sales[Region])))",
+  "ordered": false
+ },
+ {
+  "id": "nv-18",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Product], NONVISUAL(TREATAS({\"A\"}, Sales[Product])), TREATAS({\"East\"}, Sales[Region]), \"T\", [Total], \"S\", CALCULATE([Total], ALLSELECTED()))",
+  "ordered": false
+ },
+ {
+  "id": "nv-19",
+  "model": "win",
+  "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], Sales[Product], NONVISUAL(TREATAS({\"East\"}, Sales[Region])), NONVISUAL(TREATAS({\"B\"}, Sales[Product])), \"T\", [Total], \"S\", CALCULATE([Total], ALLSELECTED()))",
+  "ordered": false
  }
 ]

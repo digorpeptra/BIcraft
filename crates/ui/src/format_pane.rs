@@ -616,6 +616,34 @@ const GRID_STYLES: &[(&str, &str, &str)] = &[
     ("dashed", "Dashed", "Tirets"),
     ("dotted", "Dotted", "Pointillés"),
 ];
+/// The Gantt's enumerations (report theme schema 2.159, `visual-ganttChart`; docs/formats/gantt.md).
+const GANTT_SHAPES: &[(&str, &str, &str)] = &[
+    ("diamond", "Diamond", "Losange"),
+    ("circle", "Circle", "Cercle"),
+    ("square", "Square", "Carré"),
+    ("triangle", "Triangle", "Triangle"),
+];
+const GANTT_UNITS: &[(&str, &str, &str)] = &[
+    ("day", "Days", "Jours"),
+    ("month", "Months", "Mois"),
+    ("year", "Years", "Années"),
+];
+const GANTT_UNITS_NONE: &[(&str, &str, &str)] = &[
+    ("none", "None", "Aucune"),
+    ("day", "Days", "Jours"),
+    ("month", "Months", "Mois"),
+    ("year", "Years", "Années"),
+];
+const GANTT_AXIS_POSITIONS: &[(&str, &str, &str)] = &[
+    ("top", "Top", "Haut"),
+    ("bottom", "Bottom", "Bas"),
+    ("both", "Both", "Les deux"),
+];
+const GANTT_TOGGLES: &[(&str, &str, &str)] = &[
+    ("0", "Chevron", "Chevron"),
+    ("1", "Plus/minus", "Plus/moins"),
+    ("2", "Caret", "Caret"),
+];
 const LINE_TYPES: &[(&str, &str, &str)] = &[
     ("linear", "Linear", "Linéaire"),
     ("smooth", "Smooth", "Lissée"),
@@ -2010,6 +2038,13 @@ const VISUAL_OBJECTS: &[ObjSpec] = &[
                 Def::Num(0.0),
             ),
             row("size", "Size", "Taille", Ctl::Number(1.0, 100.0), Def::None),
+            row(
+                "shape",
+                "Shape",
+                "Forme",
+                Ctl::Choice(GANTT_SHAPES),
+                Def::Str("diamond"),
+            ),
             BORDER_SHOW,
         ],
     },
@@ -2066,6 +2101,20 @@ const VISUAL_OBJECTS: &[ObjSpec] = &[
                 Def::None,
             ),
             row("dividerShow", "Dividers", "Séparateurs", Ctl::Toggle, Def::None),
+            row(
+                "dividerStyle",
+                "Divider style",
+                "Style des séparateurs",
+                Ctl::Choice(GRID_STYLES),
+                Def::Str("solid"),
+            ),
+            row(
+                "expandCollapseToggleType",
+                "Expand/collapse icon",
+                "Icône Développer/Réduire",
+                Ctl::Numbered(GANTT_TOGGLES),
+                Def::Num(0.0),
+            ),
         ],
     },
     ObjSpec {
@@ -2082,6 +2131,27 @@ const VISUAL_OBJECTS: &[ObjSpec] = &[
                 Def::Bool(true),
             ),
             row(
+                "primaryUnit",
+                "Primary date unit",
+                "Unité de date principale",
+                Ctl::Choice(GANTT_UNITS),
+                Def::Str("month"),
+            ),
+            row(
+                "secondaryUnit",
+                "Secondary date unit",
+                "Unité de date secondaire",
+                Ctl::Choice(GANTT_UNITS_NONE),
+                Def::Str("none"),
+            ),
+            row(
+                "position",
+                "Axis position",
+                "Position de l'axe",
+                Ctl::Choice(GANTT_AXIS_POSITIONS),
+                Def::Str("top"),
+            ),
+            row(
                 "invertAxis",
                 "Invert range",
                 "Inverser la plage",
@@ -2089,6 +2159,13 @@ const VISUAL_OBJECTS: &[ObjSpec] = &[
                 Def::Bool(false),
             ),
             row("gridlineShow", "Gridlines", "Quadrillage", Ctl::Toggle, Def::None),
+            row(
+                "gridlineStyle",
+                "Gridline style",
+                "Style du quadrillage",
+                Ctl::Choice(GRID_STYLES),
+                Def::Str("solid"),
+            ),
             row(
                 "shadingShow",
                 "Shade days",

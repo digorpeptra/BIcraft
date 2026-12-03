@@ -74,8 +74,13 @@ pub const COMMANDS: &[&str] = &[
     "tmdl.script",
     "table.rename",
     "table.remove",
+    "partition.add",
+    "partition.set",
+    "partition.remove",
     "column.rename",
     "column.remove",
+    "hierarchy.add",
+    "column.group",
     "measure.rename",
     "measure.remove",
     "diagram.move",
@@ -860,6 +865,10 @@ impl Explorer {
         let menu = [
             ("table.rename", json!({"name": name}), Via::Invoke),
             ("table.remove", json!({"name": name}), Via::Invoke),
+            // BIcraft's own: Desktop shows no partitions (G127)
+            ("partition.add", json!({"table": name}), Via::Invoke),
+            ("partition.set", json!({"table": name}), Via::Invoke),
+            ("partition.remove", json!({"table": name}), Via::Invoke),
             (
                 "tmdl.script",
                 json!({"objects": [{"kind": "table", "name": name}]}),
@@ -1007,6 +1016,17 @@ impl Explorer {
                     (
                         "column.remove",
                         json!({"table": name, "name": cname}),
+                        Via::Invoke,
+                    ),
+                    // also on the Table tab; Desktop's column menu has them (G127)
+                    (
+                        "hierarchy.add",
+                        json!({"table": name, "levels": [cname]}),
+                        Via::Invoke,
+                    ),
+                    (
+                        "column.group",
+                        json!({"table": name, "column": cname}),
                         Via::Invoke,
                     ),
                 ],

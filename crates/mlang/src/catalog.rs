@@ -18,6 +18,7 @@ pub(crate) const FUNCTIONS: &str = "\
 #duration(days as number, hours as number, minutes as number, seconds as number) as duration | Builds a duration from days, hours, minutes and seconds.
 #table(columns as any, rows as any) as any | Builds a table from its column names (or a table type) and a list of rows, each row a list of values.
 #time(hour as number, minute as number, second as number) as time | Builds a time of day from its hour, minute and second.
+Action.WithErrorContext(action as any, context as any) as any | The action as it is; BIcraft keeps no error context.
 Binary.ApproximateLength(binary as nullable binary) as nullable number | The length of a binary value in bytes, which may be an estimate.
 Binary.Buffer(binary as nullable binary) as nullable binary | Reads a binary value into memory once, so later steps reuse it.
 Binary.Combine(binaries as list) as binary | Joins a list of binary values end to end.
@@ -26,6 +27,7 @@ Binary.Decompress(binary as nullable binary, compressionType as number) as nulla
 Binary.From(value as any, optional encoding as nullable number) as nullable binary | Converts text, a number or a binary value to a binary value.
 Binary.FromList(list as list) as binary | Makes a binary value from a list of byte numbers (0 to 255).
 Binary.FromText(text as nullable text, optional encoding as nullable number) as nullable binary | Decodes base-64 (the default) or hexadecimal text into a binary value.
+Binary.InferContentType(source as binary) as record | The MIME type of a binary value from its leading bytes, with the text encoding and the potential delimiters of delimited text.
 Binary.Length(binary as nullable binary) as nullable number | The number of bytes in a binary value.
 Binary.Range(binary as binary, offset as number, optional count as nullable number) as binary | The bytes from offset on: count of them, or all the rest.
 Binary.Split(binary as binary, pageSize as number) as list | Cuts a binary value into a list of pieces of pageSize bytes.
@@ -66,6 +68,8 @@ Combiner.CombineTextByPositions(positions as list, optional template as nullable
 Combiner.CombineTextByRanges(ranges as list, optional template as nullable text) as function | A function that writes each text of a list at its offset, cut to its length (whole when null).
 Comparer.Equals(comparer as function, x as any, y as any) as logical | Whether x and y are equal under the comparer.
 Comparer.FromCulture(culture as text, optional ignoreCase as nullable logical) as function | A comparer of texts by a culture's rules, ignoring case or not.
+Comparer.Ordinal(x as any, y as any) as number | Compares two values (texts by their UTF-16 code units): -1, 0 or 1.
+Comparer.OrdinalIgnoreCase(x as any, y as any) as number | Compares two values ignoring the case of texts: -1, 0 or 1.
 Csv.Document(source as any, optional columns as any, optional delimiter as any, optional extraValues as nullable number, optional encoding as nullable number) as table | Reads CSV text or a CSV file's bytes as a table of text columns.
 Cube.AddAndExpandDimensionColumn(cube as table, dimensionSelector as any, attributeNames as list, optional newColumnNames as any) as table | Groups the cube's view also by attributes of a dimension, each as a column.
 Cube.AddMeasureColumn(cube as table, column as text, measureSelector as any) as table | Adds a column with a measure of each row's facts.
@@ -182,6 +186,8 @@ DateTimeZone.UtcNow() as datetimezone | The current date and time in UTC.
 DateTimeZone.ZoneHours(dateTimeZone as nullable datetimezone) as nullable number | The hours of the value's offset.
 DateTimeZone.ZoneMinutes(dateTimeZone as nullable datetimezone) as nullable number | The minutes of the value's offset.
 Decimal.From(value as any, optional culture as nullable text) as nullable number | Converts a value to a decimal number.
+Diagnostics.ActivityId() as nullable text | An identifier of the running evaluation; null without a clock.
+Diagnostics.CorrelationId() as nullable text | An identifier relating the evaluation's requests; null without a clock.
 Diagnostics.Trace(traceLevel as number, message as anynonnull, value as any, optional delayed as nullable logical) as any | Writes a trace message and returns the value unchanged.
 Double.From(value as any, optional culture as nullable text) as nullable number | Converts a value to a double-precision number.
 Duration.Days(duration as nullable duration) as nullable number | The days part of a duration.
@@ -207,12 +213,22 @@ Folder.Files(path as text, optional options as nullable record) as table | Every
 Function.From(functionType as type, function as function) as function | A function of the given type that passes its arguments to a one-parameter function as a list.
 Function.Invoke(function as function, args as list) as any | Calls a function with a list of arguments.
 Function.InvokeAfter(function as function, delay as duration) as any | Calls a function with no argument after a delay; BIcraft calls it at once.
+Function.InvokeWithErrorContext(function as function, context as any) as any | Calls a function without arguments; BIcraft keeps no error context.
+Function.IsDataSource(function as function) as logical | Whether a function reads a data source (a file, a folder or a connector).
+Function.ScalarVector(scalarFunctionType as type, vectorFunction as function) as function | A function of the scalar type that passes its arguments to the vector function as a one-row table and gives the one result.
+Geography.FromWellKnownText(input as nullable text) as nullable record | Reads a geographic shape written as Well-Known Text into a record.
+Geography.ToWellKnownText(input as nullable record, optional omitSRID as nullable logical) as nullable text | Writes a geographic shape record as Well-Known Text.
+GeographyPoint.From(longitude as number, latitude as number, optional z as nullable number, optional m as nullable number, optional srid as nullable number) as record | A geographic point record from its coordinates.
+Geometry.FromWellKnownText(input as nullable text) as nullable record | Reads a planar shape written as Well-Known Text into a record.
+Geometry.ToWellKnownText(input as nullable record, optional omitSRID as nullable logical) as nullable text | Writes a planar shape record as Well-Known Text.
+GeometryPoint.From(x as number, y as number, optional z as nullable number, optional m as nullable number, optional srid as nullable number) as record | A planar point record from its coordinates.
 Guid.From(value as nullable text) as nullable text | A GUID written in one of its usual forms, as lower-case text with hyphens.
 Html.Table(html as any, columnNameSelectorPairs as list, optional options as nullable record) as table | A table from an HTML page: a column per name and CSS selector, a row per match (or per element the RowSelector option matches).
 Int16.From(value as any, optional culture as nullable text, optional roundingMode as nullable number) as nullable number | Converts a value to a 16-bit whole number.
 Int32.From(value as any, optional culture as nullable text, optional roundingMode as nullable number) as nullable number | Converts a value to a 32-bit whole number.
 Int64.From(value as any, optional culture as nullable text, optional roundingMode as nullable number) as nullable number | Converts a value to a 64-bit whole number.
 Int8.From(value as any, optional culture as nullable text, optional roundingMode as nullable number) as nullable number | Converts a value to an 8-bit whole number.
+ItemExpression.From(function as function) as record | The expression tree of a one-parameter function's body, its parameter being the list item.
 Json.Document(jsonText as any, optional encoding as nullable number) as any | Reads JSON text or bytes as M values (records, lists, texts, numbers).
 Json.FromValue(value as any, optional encoding as nullable number) as binary | Writes a value as JSON bytes.
 Lines.FromBinary(binary as binary, optional quoteStyle as any, optional includeLineSeparators as nullable logical, optional encoding as nullable number) as list | The lines of a binary value's text, as a list.
@@ -292,6 +308,7 @@ List.Zip(lists as list) as list | Pairs the items at the same position: a list o
 Logical.From(value as any) as nullable logical | Converts a number or text to true or false.
 Logical.FromText(text as nullable text) as nullable logical | Reads \"true\" or \"false\".
 Logical.ToText(logicalValue as nullable logical) as nullable text | Writes true or false as text.
+Module.Versions() as record | The versions of the loaded extension modules; BIcraft loads none.
 Number.Abs(number as nullable number) as nullable number | The absolute value.
 Number.Acos(number as nullable number) as nullable number | The arccosine, in radians.
 Number.Asin(number as nullable number) as nullable number | The arcsine, in radians.
@@ -334,6 +351,7 @@ Number.Sqrt(number as nullable number) as nullable number | The square root.
 Number.Tan(number as nullable number) as nullable number | The tangent of an angle in radians.
 Number.Tanh(number as nullable number) as nullable number | The hyperbolic tangent.
 Number.ToText(number as nullable number, optional format as nullable text, optional culture as nullable text) as nullable text | Writes a number as text, in a format and culture.
+Parquet.Document(binary as binary, optional options as nullable record) as table | Reads a flat Parquet file's bytes as a table, typed by the file; nested and repeated columns are refused.
 Percentage.From(value as any, optional culture as nullable text) as nullable number | Converts a value to a number; text such as \"15%\" reads as 0.15.
 Record.AddField(record as record, fieldName as text, value as any, optional delayed as nullable logical) as record | The record with one more field.
 Record.Combine(records as list) as record | Merges a list of records; a later field wins over an earlier one of the same name.
@@ -354,6 +372,8 @@ Record.ToTable(record as record) as table | A table of Name and Value columns, o
 Record.TransformFields(record as record, transformOperations as list, optional missingField as nullable number) as record | The record with {field, function} transforms applied.
 Replacer.ReplaceText(text as nullable text, old as text, new as text) as nullable text | Replaces every occurrence of old in a text; for the replacer of a replace step.
 Replacer.ReplaceValue(value as any, old as any, new as any) as any | Replaces a value equal to old; for the replacer of a replace step.
+RowExpression.Column(columnName as text) as record | The expression tree node that reads a column of the row.
+RowExpression.From(function as function) as record | The expression tree of a one-parameter function's body, its parameter being the row.
 Single.From(value as any, optional culture as nullable text) as nullable number | Converts a value to a single-precision number.
 Splitter.SplitByNothing() as function | A splitter that keeps the text whole, as a one-item list.
 Splitter.SplitTextByAnyDelimiter(delimiters as list, optional quoteStyle as nullable number, optional startAtEnd as nullable logical) as function | A splitter that cuts text at any of the delimiters.
@@ -445,6 +465,7 @@ Table.ReplaceErrorValues(table as table, errorReplacement as list) as table | Re
 Table.ReplaceKeys(table as table, keys as list) as table | Replaces the table's declared keys.
 Table.ReplaceMatchingRows(table as table, replacements as list, optional equationCriteria as any) as table | Replaces rows by {old, new} record pairs.
 Table.ReplacePartitionKey(table as table, partitionKey as nullable list) as table | The table with another partition key (or none).
+Table.ReplaceRelationshipIdentity(value as any, identity as any) as any | The table as it is; BIcraft keeps no relationship identities.
 Table.ReplaceRows(table as table, offset as number, count as number, rows as list) as table | Replaces count rows from offset with a list of records.
 Table.ReplaceValue(table as table, oldValue as any, newValue as any, replacer as function, columnsToSearch as list) as table | Replaces values in some columns through a replacer (Replacer.ReplaceValue or ReplaceText).
 Table.ReverseRows(table as table) as table | The rows in reverse order.
@@ -474,6 +495,7 @@ Table.UnpivotOtherColumns(table as table, pivotColumns as list, attributeColumn 
 Table.View(table as nullable table, handlers as record) as table | A table whose rows and type come from handler functions, the given table filling in for missing ones.
 Table.ViewError(errorRecord as record) as record | The error record marked so that a view's handler raising it does not fall back.
 Table.ViewFunction(function as function) as function | A function a view may handle in its own way; BIcraft always applies it.
+Table.WithErrorContext(value as any, context as any) as any | The table as it is; BIcraft keeps no error context.
 Text.AfterDelimiter(text as nullable text, delimiter as text, optional index as any) as any | The part of the text after a delimiter (the first one by default).
 Text.At(text as nullable text, index as number) as nullable text | The character at a position (from 0).
 Text.BeforeDelimiter(text as nullable text, delimiter as text, optional index as any) as any | The part of the text before a delimiter (the first one by default).
@@ -486,6 +508,7 @@ Text.EndsWith(text as nullable text, substring as text, optional comparer as nul
 Text.Format(formatString as text, arguments as any, optional culture as nullable text) as text | Fills #{0}, #[name] placeholders of a format with a list's or a record's values.
 Text.From(value as any, optional culture as nullable text) as nullable text | Writes a number, date, logical or other value as text.
 Text.FromBinary(binary as nullable binary, optional encoding as nullable number) as nullable text | Decodes bytes into text (UTF-8 by default).
+Text.InferNumberType(text as text, optional culture as nullable text) as type | The number type text is written as: Int64.Type, Double.Type or Percentage.Type.
 Text.Insert(text as nullable text, offset as number, newText as text) as nullable text | The text with newText inserted at offset.
 Text.Length(text as nullable text) as nullable number | The number of characters.
 Text.Lower(text as nullable text, optional culture as nullable text) as nullable text | The text in lower case.
@@ -556,6 +579,7 @@ Value.As(value as any, type as type) as any | The value when it is of the type, 
 Value.Compare(value1 as any, value2 as any, optional precision as nullable number) as number | -1, 0 or 1 as value1 is less than, equal to or greater than value2.
 Value.Divide(value1 as any, value2 as any, optional precision as nullable number) as any | value1 / value2.
 Value.Equals(value1 as any, value2 as any, optional precision as nullable number) as logical | Whether the values are equal.
+Value.Expression(value as any) as record | The expression tree of a value: a constant node holding it, BIcraft keeping no other expression.
 Value.FromText(text as any, optional culture as nullable text) as any | Reads a number, date, time, logical or other value from text, as Power Query guesses it.
 Value.Is(value as any, type as type) as logical | Whether the value is of the type.
 Value.Lineage(value as any) as any | The lineage of a value; null, BIcraft keeps none.
@@ -570,6 +594,7 @@ Value.Subtract(value1 as any, value2 as any, optional precision as nullable numb
 Value.Traits(value as any) as table | The traits of a value; an empty table, BIcraft keeps none.
 Value.Type(value as any) as type | The value's type.
 Value.VersionIdentity(value as any) as any | The version identity of a value; null, BIcraft's values have no versions.
+Value.Versions(value as any) as table | The versions of a value; BIcraft's values have none.
 Value.ViewError(errorRecord as record) as record | The error record marked so that a view's handler raising it does not fall back.
 Value.ViewFunction(function as function) as function | A function a view may handle in its own way; BIcraft always applies it.
 Variable.Value(identifier as text) as any | The value of a variable of the evaluation environment; BIcraft defines none.
@@ -603,7 +628,7 @@ How a percentile is interpolated | PercentileMode.ExcelInc PercentileMode.ExcelE
 A number constant | Number.PI Number.E Number.Epsilon Number.PositiveInfinity Number.NegativeInfinity Number.NaN
 A text encoding (code page) | TextEncoding.Utf8 TextEncoding.Utf16 TextEncoding.Unicode TextEncoding.BigEndianUnicode TextEncoding.Windows TextEncoding.Ascii
 The culture of the evaluation | Culture.Current
-A comparer of texts | Comparer.Ordinal Comparer.OrdinalIgnoreCase
+The parameter node of an expression tree | RowExpression.Row ItemExpression.Item
 A type | Any.Type None.Type Null.Type Logical.Type Number.Type Text.Type Date.Type DateTime.Type DateTimeZone.Type Time.Type Duration.Type Binary.Type List.Type Record.Type Table.Type Function.Type Type.Type Int64.Type Int32.Type Int16.Type Int8.Type Byte.Type Double.Type Single.Type Decimal.Type Currency.Type Percentage.Type RankKind.Type PercentileMode.Type
 ";
 

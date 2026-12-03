@@ -227,6 +227,8 @@ pub struct Ctx<'a> {
     pub pointer: Option<crate::states::Pointer>,
     /// The reader's view of each Gantt, by visual name (`RenderOptions::gantt`).
     pub gantt: HashMap<String, crate::gantt::View>,
+    /// The reader's today, a serial day (`RenderOptions::today`).
+    pub today: Option<f64>,
 }
 
 /// A page as a page navigator lists it.
@@ -360,6 +362,7 @@ impl<'a> Ctx<'a> {
             ix: crate::hits::Ix::default(),
             pointer: None,
             gantt: HashMap::new(),
+            today: None,
             bg,
             fg,
             classic,
@@ -2143,7 +2146,12 @@ pub fn chart_data(
             let Some(c) = cols.get(j) else { continue };
             let mut s = mk(c.name.clone(), c, true, Value::Null, Some(j));
             let mut n: Vec<usize> = Vec::new();
-            for r in rows {
+            // the line's error bars: its bounds summed over the legend's rows, as its value is
+            // (BIcraft's reading: exact for bounds that add up like the line's measure)
+            let bounds = ds.errs.iter().find(|e| e.column == j);
+            // per category: (sum, rows) of the upper and the lower bounds
+            let mut sums: Vec<[(f64, usize); 2]> = Vec::new();
+            for (ri, r) in rows.iter().enumerate() {
                 let Some(i) = cat_of(r, &mut cd) else { continue };
                 let x = r.get(j).unwrap_or(&Value::Null);
                 if fin(x).is_some() {
@@ -2154,13 +2162,40 @@ pub fn chart_data(
                     if let Some(k) = n.get_mut(i) {
                         *k += 1;
                     }
+                    if let Some(e) = bounds {
+                        if sums.len() <= i {
+                            sums.resize(i + 1, [(0.0, 0); 2]);
+                        }
+                        if let Some(slot) = sums.get_mut(i) {
+                            for (k, b) in [e.upper.get(ri), e.lower.get(ri)].into_iter().enumerate() {
+                                if let (Some(sl), Some(b)) = (slot.get_mut(k), b.copied().flatten()) {
+                                    *sl = (sl.0 + b, sl.1 + 1);
+                                }
+                            }
+                        }
+                    }
                 }
             }
+            // a bound shows only where every row of the category has it
+            s.err = sums
+                .iter()
+                .enumerate()
+                .map(|(i, [u, d])| {
+                    let rows_at = n.get(i).copied().unwrap_or(0);
+                    let whole = |b: &(f64, usize)| (b.1 > 0 && b.1 == rows_at).then_some(b.0);
+                    (whole(u), whole(d))
+                })
+                .collect();
             if fmt_parts(&c.fmt).pct {
+                let k = |i: usize| n.get(i).copied().unwrap_or(1).max(1) as f64;
                 for (i, x) in s.vals.iter_mut().enumerate() {
                     if let Some(v) = x {
-                        *v /= n.get(i).copied().unwrap_or(1).max(1) as f64;
+                        *v /= k(i);
                     }
+                }
+                for (i, (u, d)) in s.err.iter_mut().enumerate() {
+                    *u = u.map(|v| v / k(i));
+                    *d = d.map(|v| v / k(i));
                 }
             }
             series.push(s);

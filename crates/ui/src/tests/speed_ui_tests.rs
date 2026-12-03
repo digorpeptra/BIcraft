@@ -13,7 +13,16 @@
 //! - opening the Format visual pane;
 //! - typing in the DAX formula bar;
 //! - scrolling the Data view's grid over the whole table;
-//! - Home › Transform data: the Power Query editor's preview.
+//! - Home › Transform data: the Power Query editor's preview;
+//! - the process's memory after opening and at the end (working set and its peak);
+//! - the Model view's diagram over a model of [`DIAGRAM_TABLES`] tables (drawing it, panning,
+//!   zooming, dragging a card);
+//! - a soak of seeded random input (clicks, drags, keys, typing, wheel, page tabs, views) with a
+//!   mean frame budget and invariants every ten actions, as DeckCraft's `ui_soak_tests.rs`.
+//!
+//! `BICRAFT_UI_BENCH_OUT=FILE` saves a run's measures as JSON; `BICRAFT_UI_BASELINE=FILE`
+//! compares them with a saved run and prints the ones over 1.5 times slower (never a failure:
+//! the machine's load varies).
 //!
 //! Budgets are generous (the test profile, a machine shared with builds): they catch a frame
 //! that becomes seconds, not a few per cent. The numbers are printed (`--nocapture`); the
@@ -22,6 +31,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
@@ -46,6 +56,19 @@ const ROWS: usize = 100_000;
 const HEAVY_ROWS: usize = 1_000_000;
 /// Report pages, each with the visuals of [`page_visuals`].
 const PAGES: usize = 8;
+
+/// Tables of the Model view's diagram scenario.
+const DIAGRAM_TABLES: usize = 300;
+/// Random actions of the soak in the gate (`BICRAFT_UI_SOAK_ACTIONS` sets more).
+const SOAK_ACTIONS: usize = 150;
+/// Fact rows of the soak's report.
+const SOAK_ROWS: usize = 20_000;
+/// A measure this many times its baseline's is flagged (and at least [`FLAG_MS`] slower).
+const FLAG_RATIO: f64 = 1.5;
+const FLAG_MS: f64 = 2.0;
+
+/// Commands that failed with an internal error (a caught panic) in the worker of [`serve`].
+static INTERNAL_ERRORS: AtomicUsize = AtomicUsize::new(0);
 
 /// The longest wait for any one result (a hung source fails the test instead of the job).
 const WAIT: Duration = Duration::from_secs(180);
@@ -253,6 +276,9 @@ fn serve(mut session: Session, link: &Link) {
         match link.requests.recv_timeout(Duration::from_millis(50)) {
             Ok(Request::Interact(action)) => {
                 let r = session.execute("view.interact", &action);
+                if r.as_ref().is_err_and(|e| e.starts_with("internal error")) {
+                    INTERNAL_ERRORS.fetch_add(1, Ordering::Relaxed);
+                }
                 if r.is_ok() {
                     left = publish(&session, &mut seq, link);
                 }
@@ -261,6 +287,9 @@ fn serve(mut session: Session, link: &Link) {
             Ok(Request::Command { tag, id, params }) => {
                 let before = session.revision;
                 let result = session.execute(&id, &params);
+                if result.as_ref().is_err_and(|e| e.starts_with("internal error")) {
+                    INTERNAL_ERRORS.fetch_add(1, Ordering::Relaxed);
+                }
                 if session.revision != before {
                     left = publish(&session, &mut seq, link);
                 }
@@ -279,8 +308,15 @@ fn serve(mut session: Session, link: &Link) {
 
 /// A desktop shell whose source is [`serve`] over [`session`]`(rows)` on a worker thread.
 fn threaded_shell(rows: usize) -> Shell {
+    shell_of(move || session(rows))
+}
+
+/// A desktop shell whose source is [`serve`] over the session `make` builds, on a worker thread.
+fn shell_of(make: impl Fn() -> Session + Send + Sync + 'static) -> Shell {
+    let make = Arc::new(make);
     Shell::new(Caps::DESKTOP, move |_origin, link| {
-        source::spawn(link, move |link| serve(session(rows), link))
+        let make = Arc::clone(&make);
+        source::spawn(link, move |link| serve(make(), link))
     })
 }
 
@@ -309,13 +345,62 @@ impl Frames {
     }
 }
 
-/// What a run measured, printed as one table.
+/// What a run measured, printed as one table; each measure also by name, in milliseconds (or
+/// MiB for memory), for [`Report::save_and_compare`].
 #[derive(Default)]
 struct Report {
     lines: Vec<String>,
+    values: Vec<(String, f64)>,
 }
 
 impl Report {
+    /// The process's memory now: its working set and the working set's peak.
+    fn memory(&mut self, what: &str) {
+        let Some((now, peak)) = memory_mib() else {
+            println!("{what:<34} memory not available on this system");
+            return;
+        };
+        let line = format!("{what:<34} {now:>8.0} MiB, peak {peak:>8.0} MiB");
+        println!("{line}");
+        self.lines.push(line);
+        self.values.push((format!("{what} (MiB)"), now));
+        self.values.push((format!("{what}, peak (MiB)"), peak));
+    }
+
+    /// Saves the measures to `BICRAFT_UI_BENCH_OUT` and compares them with
+    /// `BICRAFT_UI_BASELINE`, both JSON `{"run": name, "measures": {name: value}}`: a measure over
+    /// [`FLAG_RATIO`] times its baseline (and [`FLAG_MS`] more) is printed as slower.
+    fn save_and_compare(&self, run: &str) {
+        let measures: serde_json::Map<String, Value> = self
+            .values
+            .iter()
+            .map(|(k, v)| (k.clone(), json!((v * 1000.0).round() / 1000.0)))
+            .collect();
+        if let Ok(path) = bicraft_env::var("BICRAFT_UI_BENCH_OUT") {
+            let doc = json!({"run": run, "measures": measures});
+            let text = serde_json::to_string_pretty(&doc).unwrap();
+            std::fs::write(&path, text).unwrap_or_else(|e| panic!("{path}: {e}"));
+            println!("measures saved to {path}");
+        }
+        let Ok(path) = bicraft_env::var("BICRAFT_UI_BASELINE") else {
+            return;
+        };
+        let base: Value = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_else(|| panic!("{path}: not a saved run"));
+        if base["run"] != run {
+            println!(
+                "baseline {path} is of run {}, not {run}: not compared",
+                base["run"]
+            );
+            return;
+        }
+        for line in compare(&base["measures"], &measures) {
+            println!("{line}");
+        }
+    }
+
     fn frames(&mut self, what: &str, f: &Frames, b: &Budget) {
         let line = format!(
             "{what:<34} {:>4} frames  median {:>7.2} ms  p95 {:>7.2} ms  max {:>7.2} ms",
@@ -326,6 +411,8 @@ impl Report {
         );
         println!("{line}");
         self.lines.push(line.clone());
+        self.values.push((format!("{what}, median"), ms(f.median())));
+        self.values.push((format!("{what}, max"), ms(f.max())));
         assert!(!f.0.is_empty(), "{what}: no frame measured");
         assert!(f.median() < b.frame, "{line}: median over {:?}", b.frame);
         assert!(
@@ -338,8 +425,54 @@ impl Report {
         let line = format!("{what:<34} {:>10.1} ms", ms(d));
         println!("{line}");
         self.lines.push(line.clone());
+        self.values.push((what.to_string(), ms(d)));
         assert!(d < budget, "{line}: over {budget:?}");
     }
+}
+
+/// Each measure of `now` against `base`: "slower" when over [`FLAG_RATIO`] times and
+/// [`FLAG_MS`] more, "new" when the baseline lacks it. A slowest frame (", max") is printed but
+/// never flagged: one frame varies with the machine's load more than any median.
+fn compare(base: &Value, now: &serde_json::Map<String, Value>) -> Vec<String> {
+    now.iter()
+        .map(|(k, v)| {
+            let v = v.as_f64().unwrap_or(0.0);
+            match base.get(k).and_then(Value::as_f64) {
+                Some(b) if !k.ends_with(", max") && v > b * FLAG_RATIO && v - b > FLAG_MS => {
+                    format!("slower  {k}: {b:.1} -> {v:.1} ({:.2}x)", v / b.max(1e-9))
+                }
+                Some(b) => format!("        {k}: {b:.1} -> {v:.1}"),
+                None => format!("new     {k}: {v:.1}"),
+            }
+        })
+        .collect()
+}
+
+/// This process's working set and its peak, in MiB: `VmRSS` and `VmHWM` on Linux; on Windows,
+/// PowerShell's `Get-Process` of this process (no unsafe code in the tests); `None` elsewhere.
+fn memory_mib() -> Option<(f64, f64)> {
+    const MIB: f64 = 1024.0 * 1024.0;
+    if let (Some(now), Some(peak)) = (
+        bicraft_mem::process_resident_bytes(),
+        bicraft_mem::process_peak_bytes(),
+    ) {
+        return Some((now as f64 / MIB, peak as f64 / MIB));
+    }
+    if !cfg!(windows) {
+        return None;
+    }
+    let pid = std::process::id();
+    let out = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-Command",
+            &format!("$p = Get-Process -Id {pid}; \"$($p.WorkingSet64) $($p.PeakWorkingSet64)\""),
+        ])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut it = text.split_whitespace().filter_map(|x| x.parse::<f64>().ok());
+    Some((it.next()? / MIB, it.next()? / MIB))
 }
 
 fn ms(d: Duration) -> f64 {
@@ -585,6 +718,7 @@ fn run(rows: usize, b: &Budget) -> Report {
     let open = t0.elapsed();
     r.latency("open: first page drawn with data", first + snap + page, b.open);
     assert!(open < b.open + Duration::from_secs(5), "opened in {open:?}");
+    r.memory("memory after opening");
 
     // --- idle
     idle(&mut h, 5);
@@ -793,17 +927,318 @@ fn run(rows: usize, b: &Budget) -> Report {
         .get_all_by(|n| n.role() == Role::Cell || n.role() == Role::Label)
         .count();
     println!("Power Query editor: {shown} nodes");
+    r.memory("memory at the end");
     r
 }
 
 /// The gate's run: a report of [`ROWS`] rows.
 #[test]
 fn a_large_report_stays_responsive() {
-    run(ROWS, &GATE);
+    run(ROWS, &GATE).save_and_compare("report-100000");
 }
 
 /// The nightly run (`cargo xtask heavy`): a report of [`HEAVY_ROWS`] rows.
 #[test]
 fn a_million_row_report_stays_responsive() {
-    run(HEAVY_ROWS, &HEAVY);
+    run(HEAVY_ROWS, &HEAVY).save_and_compare("report-1000000");
+}
+
+/// A model of `n` tables `T0`… of six columns, each but the first related to its parent in a
+/// tree (`T{i}[Parent]` many-to-one `T{(i-1)/2}[Key]`), no data and no report.
+fn big_model(n: usize) -> Session {
+    let mut s = Session::new();
+    s.execute("model.new", &json!({"name": "Wide"})).unwrap();
+    for i in 0..n {
+        let t = format!("T{i}");
+        s.execute("table.add", &json!({"name": t})).unwrap();
+        for (c, ty) in [
+            ("Key", "int64"),
+            ("Parent", "int64"),
+            ("Name", "string"),
+            ("Amount", "double"),
+            ("Day", "dateTime"),
+            ("Flag", "boolean"),
+        ] {
+            s.execute("column.add", &json!({"table": t, "name": c, "data_type": ty}))
+                .unwrap();
+        }
+        if i > 0 {
+            s.execute(
+                "relationship.add",
+                &json!({"from": format!("T{i}[Parent]"), "to": format!("T{}[Key]", (i - 1) / 2)}),
+            )
+            .unwrap_or_else(|e| panic!("T{i}: {e}"));
+        }
+    }
+    s.execute("report.new", &json!({})).unwrap();
+    s.dirty = false;
+    s.report_dirty = false;
+    s
+}
+
+/// A window of 1600 x 960 at 60 frames a second, drawing `app`.
+fn window(app: App) -> Harness<'static, App> {
+    Harness::builder()
+        .with_size(vec2(1600.0, 960.0))
+        .with_step_dt(1.0 / 60.0)
+        .build_ui_state(
+            |ui, app: &mut App| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        )
+}
+
+/// The Model view over [`DIAGRAM_TABLES`] tables: the diagram drawn, idle, panned, zoomed, a
+/// card dragged (each move lays the diagram out again).
+#[test]
+fn a_model_of_hundreds_of_tables_stays_responsive() {
+    let b = &GATE;
+    let mut r = Report::default();
+    println!("UI speed, the Model view over {DIAGRAM_TABLES} tables");
+    let mut app = App::new("en-US", shell_of(|| big_model(DIAGRAM_TABLES)));
+    app.tab = Tab::Report;
+    app.open_path(Path::new("wide.pbip"));
+    let mut h = window(app);
+    until(&mut h, "the model", |a| a.loaded.is_some());
+    idle(&mut h, 3);
+    let t = Instant::now();
+    h.state_mut().show_tab(Tab::Model);
+    let (_, f) = until(&mut h, "the diagram laid out", |a| {
+        a.model_view
+            .diagram()
+            .is_some_and(|d| d.cards.len() == DIAGRAM_TABLES)
+    });
+    let mut open = f;
+    open.0.push(frame(&mut h));
+    r.latency("Model view: switch to diagram", t.elapsed(), b.latency);
+    r.frames("Model view: first frames", &open, b);
+    let still = idle(&mut h, 60);
+    r.frames("Model view: idle", &still, b);
+    // a settled diagram asks for no more frames
+    assert!(!h.ctx.has_requested_repaint(), "an idle diagram keeps repainting");
+
+    // panning: a drag over the canvas's empty corner
+    let canvas = h.state().model_view.canvas;
+    let empty = canvas.max - vec2(30.0, 30.0);
+    h.hover_at(empty);
+    frame(&mut h);
+    press(&mut h, empty, true);
+    frame(&mut h);
+    let mut pan = Frames::default();
+    for k in 1..=60 {
+        h.event(Event::PointerMoved(empty - vec2(3.0 * k as f32, 2.0 * k as f32)));
+        pan.0.push(frame(&mut h));
+    }
+    press(&mut h, empty - vec2(180.0, 120.0), false);
+    r.frames("Model view: panning", &pan, b);
+    idle(&mut h, 3);
+
+    // zooming: Ctrl+wheel over the canvas
+    let mid = canvas.center();
+    h.hover_at(mid);
+    frame(&mut h);
+    let mut zoom = Frames::default();
+    for k in 0..30 {
+        h.event(Event::MouseWheel {
+            source: egui::MouseWheelSource::Wheel,
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, if k < 15 { 40.0 } else { -40.0 }),
+            modifiers: Modifiers::COMMAND,
+            phase: egui::TouchPhase::Move,
+        });
+        zoom.0.push(frame(&mut h));
+    }
+    r.frames("Model view: zooming", &zoom, b);
+    idle(&mut h, 3);
+
+    // dragging a card by its header
+    let (head, name) = {
+        let a = h.state();
+        let d = a.model_view.diagram().unwrap();
+        let c = d
+            .cards
+            .iter()
+            .find(|c| canvas.contains(a.model_view.screen_pos(c.head.center())))
+            .expect("a card on screen");
+        (a.model_view.screen_pos(c.head.center()), c.name.clone())
+    };
+    h.hover_at(head);
+    frame(&mut h);
+    press(&mut h, head, true);
+    frame(&mut h);
+    let mut drag = Frames::default();
+    for k in 1..=30 {
+        h.event(Event::PointerMoved(head + vec2(2.0 * k as f32, k as f32)));
+        drag.0.push(frame(&mut h));
+    }
+    press(&mut h, head + vec2(60.0, 30.0), false);
+    r.frames(&format!("Model view: dragging {name}"), &drag, b);
+    idle(&mut h, 3);
+    r.memory("memory at the end");
+    r.save_and_compare("diagram-300");
+}
+
+/// A tiny seeded generator (xorshift64*), so a failing soak replays from its seed.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n.max(1)
+    }
+    fn pos(&mut self, w: f32, h: f32) -> Pos2 {
+        Pos2::new(self.below(w as u64) as f32, self.below(h as u64) as f32)
+    }
+}
+
+/// Seeded random input over the window (DeckCraft's UI soak): clicks, drags, keys, typing,
+/// wheel, page tabs, undo and the views, [`SOAK_ACTIONS`] actions (`BICRAFT_UI_SOAK_ACTIONS`,
+/// `BICRAFT_UI_SOAK_SEED`). Every ten actions: no command and no page drawing ended in an
+/// internal error (a caught panic), and the mean frame is under the gate's frame budget. At the
+/// end the window has answered every call it made, and its memory is printed.
+#[test]
+fn random_input_keeps_the_window_responsive() {
+    let actions: usize = bicraft_env::var("BICRAFT_UI_SOAK_ACTIONS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(SOAK_ACTIONS);
+    let seed: u64 = bicraft_env::var("BICRAFT_UI_SOAK_SEED")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0x5EED_B1C4);
+    println!("UI soak: {actions} actions, seed {seed}, {SOAK_ROWS} rows");
+    let b = &GATE;
+    let mut r = Report::default();
+    let (w, hgt) = (1600.0, 960.0);
+    let mut app = App::new("en-US", threaded_shell(SOAK_ROWS));
+    app.tab = Tab::Report;
+    app.open_path(Path::new("soak.pbip"));
+    let mut h = window(app);
+    until(&mut h, "the first page with its data", |a| drawn(a, 0));
+    r.memory("memory after opening");
+    let errors0 = INTERNAL_ERRORS.load(Ordering::Relaxed);
+    let mut rng = Rng(seed | 1);
+    let mut all = Frames::default();
+    let mut recent = Frames::default();
+    let keys = [
+        egui::Key::Tab,
+        egui::Key::Escape,
+        egui::Key::Enter,
+        egui::Key::ArrowLeft,
+        egui::Key::ArrowRight,
+        egui::Key::ArrowUp,
+        egui::Key::ArrowDown,
+        egui::Key::PageDown,
+        egui::Key::Home,
+        egui::Key::Space,
+    ];
+    let mut log: Vec<String> = Vec::new();
+    for i in 0..actions {
+        match rng.below(10) {
+            0..=2 => {
+                let p = rng.pos(w, hgt);
+                log.push(format!("click {p:?}"));
+                h.hover_at(p);
+                recent.0.push(frame(&mut h));
+                press(&mut h, p, true);
+                press(&mut h, p, false);
+            }
+            3 => {
+                let (a, z) = (rng.pos(w, hgt), rng.pos(w, hgt));
+                log.push(format!("drag {a:?} -> {z:?}"));
+                h.hover_at(a);
+                recent.0.push(frame(&mut h));
+                press(&mut h, a, true);
+                for k in 1..=5 {
+                    h.event(Event::PointerMoved(a + (z - a) * (k as f32 / 5.0)));
+                    recent.0.push(frame(&mut h));
+                }
+                press(&mut h, z, false);
+            }
+            4 => {
+                let k = keys[rng.below(keys.len() as u64) as usize];
+                log.push(format!("key {k:?}"));
+                h.key_press(k);
+            }
+            5 => {
+                let n = 1 + rng.below(6);
+                let text: String = (0..n).map(|_| char::from(b'a' + rng.below(26) as u8)).collect();
+                log.push(format!("type {text:?}"));
+                h.event(Event::Text(text));
+            }
+            6 => {
+                let p = rng.pos(w, hgt);
+                let dy = rng.below(800) as f32 - 400.0;
+                log.push(format!("wheel {dy} at {p:?}"));
+                h.hover_at(p);
+                h.event(Event::MouseWheel {
+                    source: egui::MouseWheelSource::Wheel,
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0.0, dy),
+                    modifiers: Modifiers::NONE,
+                    phase: egui::TouchPhase::Move,
+                });
+            }
+            7 => {
+                let label = format!("P{}", 1 + rng.below(PAGES as u64));
+                log.push(format!("page tab {label}"));
+                h.state_mut().show_tab(Tab::Report);
+                recent.0.push(frame(&mut h));
+                let tab = h
+                    .query_all_by_label(&label)
+                    .map(|n| n.rect())
+                    .max_by(|a, b| a.center().y.total_cmp(&b.center().y));
+                if let Some(t) = tab {
+                    press(&mut h, t.center(), true);
+                    press(&mut h, t.center(), false);
+                }
+            }
+            8 => {
+                log.push("undo".into());
+                h.event(Event::Key {
+                    key: egui::Key::Z,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::COMMAND,
+                });
+            }
+            _ => {
+                let tab = [Tab::Report, Tab::Data, Tab::Model][rng.below(3) as usize];
+                log.push(format!("view {tab:?}"));
+                h.state_mut().show_tab(tab);
+            }
+        }
+        for _ in 0..3 {
+            recent.0.push(frame(&mut h));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if i % 10 == 9 {
+            let last = log[log.len().saturating_sub(10)..].join("; ");
+            let errors = INTERNAL_ERRORS.load(Ordering::Relaxed) - errors0;
+            assert_eq!(errors, 0, "an internal error after: {last}");
+            if let Some((_, Err(e))) = &h.state().shown {
+                assert!(!e.starts_with("internal error"), "{e} after: {last}");
+            }
+            let mean = recent.0.iter().sum::<Duration>() / recent.0.len().max(1) as u32;
+            assert!(
+                mean < b.frame,
+                "mean frame {mean:?} over {:?} after: {last}",
+                b.frame
+            );
+            all.0.append(&mut recent.0);
+        }
+    }
+    all.0.append(&mut recent.0);
+    r.frames("soak: every frame", &all, b);
+    until(&mut h, "the calls answered", |a| a.calls_pending() == 0);
+    r.memory("memory at the end");
+    r.save_and_compare(&format!("soak-{actions}"));
 }

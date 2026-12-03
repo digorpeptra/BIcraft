@@ -3,9 +3,34 @@
 //! a tick, on one scale shared by every row. The same layout is in
 //! `crates/engine/src/bvis/bullet.ts`.
 
-use super::{Data, Opts, PAD, Units, fit, label_width, scale, x_axis, y_labels};
+use super::{
+    Data, Opts, PAD, Units, fit, gutter_extra, label_width, lang_in, row_extra, scale, text_at, x_axis,
+    y_labels,
+};
 use crate::look::Look;
-use crate::spec::{Prim, domain, fmt_auto, inside, line, text};
+use crate::spec::{Prim, TextOpts, domain, dressed, fmt_auto, inside, line, local_num, text, unit_text};
+
+/// The text settings: the value labels, the category names (`x`), the value scale (`y`), and
+/// what the labels' numbers need (the language, the scale's largest magnitude).
+struct Texts {
+    l: TextOpts,
+    x: TextOpts,
+    y: TextOpts,
+    lang: String,
+    most: f64,
+}
+
+impl Texts {
+    fn value(&self, v: f64) -> String {
+        unit_text(
+            &self.l,
+            v,
+            self.most,
+            &self.lang,
+            local_num(&fmt_auto(v), &self.lang),
+        )
+    }
+}
 
 /// Most bullets drawn.
 pub const MAX_ROWS: usize = 100;
@@ -88,6 +113,7 @@ fn columns(
     has_cat: bool,
     (vcolor, tcolor): (&str, &str),
     labels: bool,
+    tt: &Texts,
     lk: &Look,
     w: f64,
     h: f64,
@@ -95,10 +121,17 @@ fn columns(
     u: &mut Units,
 ) {
     let n = names.len();
-    let left = PAD + 36.0;
+    let xsz = tt.x.set.size;
+    let left = PAD + 36.0 + gutter_extra(lk, &tt.y, dom, &tt.lang);
     let right = w - PAD;
     let top = PAD + 6.0;
-    let bottom = h - PAD - if has_cat { 18.0 } else { 0.0 };
+    let bottom = h
+        - PAD
+        - if has_cat {
+            18.0 + (xsz - lk.tick).max(0.0)
+        } else {
+            0.0
+        };
     if right - left < 8.0 || bottom - top < 8.0 {
         return;
     }
@@ -144,7 +177,10 @@ fn columns(
             if labels {
                 let side = if v >= 0.0 { 'n' } else { 's' };
                 let first = out.len();
-                lk.value_label(out, mid, y, fmt_auto(v), side, 7.0, lk.value);
+                let vi = lk.value_label(out, mid, y, tt.value(v), side, 7.0, tt.l.set.size);
+                if let Some(q) = out.get_mut(vi) {
+                    *q = dressed(q.clone(), &tt.l);
+                }
                 marks.extend(first..out.len());
             }
         }
@@ -162,15 +198,18 @@ fn columns(
             ));
         }
         if has_cat {
-            let s = fit(name, cw - 4.0, lk.tick);
-            out.push(text(
-                inside(mid, &s, lk.tick, w),
-                bottom + 9.0,
-                s,
-                lk.tick,
-                lk.label,
-                "middle",
-                0.0,
+            let s = fit(name, cw - 4.0, xsz);
+            out.push(dressed(
+                text(
+                    inside(mid, &s, xsz, w),
+                    bottom + 9.0 + (xsz - lk.tick) / 2.0,
+                    s,
+                    xsz,
+                    lk.label,
+                    "middle",
+                    0.0,
+                ),
+                &tt.x,
             ));
         }
         marks.extend(bands);
@@ -180,7 +219,7 @@ fn columns(
             &marks,
         );
     }
-    y_labels(out, lk, dom, left - 4.0, top, bottom);
+    y_labels(out, lk, dom, left - 4.0, top, bottom, &tt.y, &tt.lang);
     out.push(line(left, bottom, right, bottom, lk.axis, 1.0));
 }
 
@@ -194,8 +233,13 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     let lk = o.look();
     let vcolor = o.color("colors", "value", &lk.color(0));
     let tcolor = o.color("colors", "target", lk.label);
-    let labels = o.flag("labels", "show", false);
+    let tl = text_at(o.0, "labels", lk.value, lk.label);
+    let labels = tl.shown(o.flag("labels", "show", false));
     let vertical = o.flag("style", "vertical", false);
+    // the category names are the X axis's text, the value scale the Y axis's (whatever the
+    // orientation)
+    let tx = text_at(o.0, "x", if vertical { lk.tick } else { lk.name }, lk.label);
+    let ty = text_at(o.0, "y", lk.tick, lk.text);
     let n = d.rows().min(MAX_ROWS);
     if n == 0 {
         return;
@@ -211,7 +255,16 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         vals.extend(thresholds(d, i, &pct));
     }
     let dom = domain(&vals, true, None, None, 5.0);
+    let tt = Texts {
+        l: tl,
+        x: tx,
+        y: ty,
+        lang: lang_in(d).to_string(),
+        most: dom.lo.abs().max(dom.hi.abs()),
+    };
     let cat = d.col("category", 0);
+    let show_x = cat.is_some() && tt.x.shown(true);
+    let xsz = tt.x.set.size;
     let names: Vec<String> = (0..n)
         .map(|i| {
             cat.map(|c| crate::spec::clip(&c.label(i), 24))
@@ -224,9 +277,10 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
             &pct,
             &dom,
             &names,
-            cat.is_some(),
+            show_x,
             (vcolor.as_str(), tcolor.as_str()),
             labels,
+            &tt,
             &lk,
             w,
             h,
@@ -235,15 +289,15 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         );
         return;
     }
-    let lw = if cat.is_some() {
-        label_width(&names, lk.name, (w - 2.0 * PAD) * 0.4)
+    let lw = if show_x {
+        label_width(&names, xsz, (w - 2.0 * PAD) * 0.4)
     } else {
         0.0
     };
     let left = PAD + lw;
     let right = w - PAD;
     let top = PAD;
-    let bottom = h - PAD - 18.0;
+    let bottom = h - PAD - 18.0 - row_extra(&lk, &tt.y);
     if right - left < 8.0 || bottom - top < 8.0 {
         return;
     }
@@ -293,7 +347,10 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
             if labels {
                 let side = if v >= 0.0 { 'e' } else { 'w' };
                 let first = out.len();
-                lk.value_label(out, x, mid, fmt_auto(v), side, 4.0, lk.value);
+                let vi = lk.value_label(out, x, mid, tt.value(v), side, 4.0, tt.l.set.size);
+                if let Some(q) = out.get_mut(vi) {
+                    *q = dressed(q.clone(), &tt.l);
+                }
                 marks.extend(first..out.len());
             }
         }
@@ -309,15 +366,18 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
                 target_width(&lk),
             ));
         }
-        if let Some(name) = names.get(i).filter(|_| cat.is_some()) {
-            out.push(text(
-                left - 6.0,
-                mid,
-                fit(name, lw - 6.0, lk.name),
-                lk.name,
-                lk.label,
-                "end",
-                0.0,
+        if let Some(name) = names.get(i).filter(|_| show_x) {
+            out.push(dressed(
+                text(
+                    left - 6.0,
+                    mid,
+                    fit(name, lw - 6.0, xsz),
+                    xsz,
+                    lk.label,
+                    "end",
+                    0.0,
+                ),
+                &tt.x,
             ));
         }
         marks.extend(bands);
@@ -327,5 +387,5 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
             &marks,
         );
     }
-    x_axis(out, &lk, &dom, left, right, bottom, w);
+    x_axis(out, &lk, &dom, left, right, bottom, w, &tt.y, &tt.lang);
 }

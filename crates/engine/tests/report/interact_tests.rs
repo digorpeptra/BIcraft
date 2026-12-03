@@ -656,6 +656,57 @@ fn points_over_several_tables_select_exactly_the_clicked_points() {
 }
 
 #[test]
+fn points_over_tables_no_one_table_reaches_keep_each_tables_part_of_the_tuples() {
+    // G29: a matrix over Product[Category], a disconnected Channel[Name] and Region[Country]:
+    // no table reaches all three, so Sales is filtered by the clicked tuples' (Category,
+    // Country) parts, (Wheels, FR) and (Toys, DE): 1105, not every combination (1158.5)
+    let mut s = two_dimensions();
+    let channel = r#"#table({"Name"}, {{"Web"}, {"Shop"}})"#;
+    run(
+        &mut s,
+        "table.add",
+        json!({"name": "Channel", "partition": {"source_type": "m", "expression": channel}}),
+    );
+    run(
+        &mut s,
+        "column.add",
+        json!({"table": "Channel", "name": "Name", "data_type": "string"}),
+    );
+    let main = page_name(&s, "Main");
+    let matrix = add_visual(
+        &mut s,
+        "Main",
+        "pivotTable",
+        json!([{"role": "Rows", "field": "Product[Category]"}, {"role": "Rows", "field": "Channel[Name]"},
+               {"role": "Columns", "field": "Region[Country]"}, {"role": "Values", "field": "[Total]"}]),
+    );
+    let card = add_visual(
+        &mut s,
+        "Main",
+        "card",
+        json!([{"role": "Values", "field": "[Total]"}]),
+    );
+    act(
+        &mut s,
+        json!({"action": "select", "page": main, "visual": matrix,
+               "point": [{"c": 0, "v": "Wheels"}, {"c": 1, "v": "Web"}, {"c": 2, "v": "FR"}]}),
+    );
+    assert_eq!(rows(&s, &card), vec![json!([1100])]);
+    act(
+        &mut s,
+        json!({"action": "select", "page": main, "visual": matrix, "ctrl": true,
+               "point": [{"c": 0, "v": "Toys"}, {"c": 1, "v": "Shop"}, {"c": 2, "v": "DE"}]}),
+    );
+    let snap = s.snapshot();
+    assert!(
+        visual_json(&snap, &card)["data"]["note"].is_null(),
+        "{}",
+        visual_json(&snap, &card)["data"]
+    );
+    assert_eq!(rows(&s, &card), vec![json!([1105])]);
+}
+
+#[test]
 fn apply_and_clear_all_slicers_buttons() {
     let mut s = shop();
     let main = page_name(&s, "Main");

@@ -1,0 +1,595 @@
+//! PostgreSQL column types → the M types the connector gives a column, and the values of a
+//! `DataRow` in text or binary format → [`RemoteValue`]s.
+//!
+//! Types are known by their object ids, fixed for the built-in types (PostgreSQL's `pg_type`
+//! catalogue). The binary formats are those of the type's send/receive functions, described in
+//! the PostgreSQL documentation ("Message Data Types" and each type's chapter): integers and
+//! floats big-endian, `date` as days and `timestamp`/`timestamptz`/`time` as microseconds from
+//! 2000-01-01 (`timestamptz` in UTC), `numeric` as base-10000 digits, `uuid` as 16 bytes, `jsonb`
+//! as a version byte then its text. Text values follow `DateStyle = ISO` and `bytea_output = hex`,
+//! which the connection sets at startup.
+
+use bicraft_data::connect::{RemoteColumn, RemoteType, RemoteValue};
+use bicraft_locale::calendar::civil_from_days;
+
+/// Object ids of the built-in types BIcraft reads.
+pub mod oid {
+    pub const BOOL: u32 = 16;
+    pub const BYTEA: u32 = 17;
+    pub const CHAR: u32 = 18;
+    pub const NAME: u32 = 19;
+    pub const INT8: u32 = 20;
+    pub const INT2: u32 = 21;
+    pub const INT4: u32 = 23;
+    pub const TEXT: u32 = 25;
+    pub const OID: u32 = 26;
+    pub const JSON: u32 = 114;
+    pub const XML: u32 = 142;
+    pub const FLOAT4: u32 = 700;
+    pub const FLOAT8: u32 = 701;
+    pub const BPCHAR: u32 = 1042;
+    pub const VARCHAR: u32 = 1043;
+    pub const DATE: u32 = 1082;
+    pub const TIME: u32 = 1083;
+    pub const TIMESTAMP: u32 = 1114;
+    pub const TIMESTAMPTZ: u32 = 1184;
+    pub const INTERVAL: u32 = 1186;
+    pub const NUMERIC: u32 = 1700;
+    pub const UUID: u32 = 2950;
+    pub const JSONB: u32 = 3802;
+}
+
+/// Unix day of 2000-01-01, PostgreSQL's epoch.
+const PG_EPOCH_DAY: i64 = 10_957;
+const MICROS_PER_DAY: i64 = 86_400_000_000;
+
+/// The M type of a column of type `type_oid`, whether SQL compares its values as M does
+/// (equality of text under `COLLATE "C"`, numbers, logical values, dates), and whether it is text
+/// compared up to trailing spaces (`character(n)`).
+pub fn remote(type_oid: u32) -> (RemoteType, bool, bool) {
+    use oid::*;
+    match type_oid {
+        BOOL => (RemoteType::Logical, true, false),
+        INT2 => (RemoteType::Int16, true, false),
+        INT4 => (RemoteType::Int32, true, false),
+        INT8 | OID => (RemoteType::Int64, true, false),
+        // single precision: equality with a double literal is not M's
+        FLOAT4 => (RemoteType::Single, false, false),
+        FLOAT8 => (RemoteType::Double, true, false),
+        NUMERIC => (RemoteType::Decimal, true, false),
+        TEXT | VARCHAR => (RemoteType::Text, true, false),
+        BPCHAR => (RemoteType::Text, false, true),
+        DATE => (RemoteType::Date, true, false),
+        TIME => (RemoteType::Time, false, false),
+        TIMESTAMP => (RemoteType::DateTime, false, false),
+        TIMESTAMPTZ => (RemoteType::DateTimeZone, false, false),
+        BYTEA => (RemoteType::Binary, false, false),
+        // name, "char", uuid, json, jsonb, xml, interval, arrays, enums, …: their text
+        _ => (RemoteType::Text, false, false),
+    }
+}
+
+/// The column of a row description.
+pub fn column(name: &str, type_oid: u32) -> RemoteColumn {
+    let (ty, comparable, padded_text) = remote(type_oid);
+    RemoteColumn {
+        name: name.to_string(),
+        ty,
+        comparable,
+        padded_text,
+    }
+}
+
+/// Whether BIcraft asks for the values of `type_oid` in binary format (else text).
+pub fn binary(type_oid: u32) -> bool {
+    use oid::*;
+    matches!(
+        type_oid,
+        BOOL | BYTEA
+            | CHAR
+            | NAME
+            | INT8
+            | INT2
+            | INT4
+            | TEXT
+            | OID
+            | JSON
+            | FLOAT4
+            | FLOAT8
+            | BPCHAR
+            | VARCHAR
+            | DATE
+            | TIME
+            | TIMESTAMP
+            | TIMESTAMPTZ
+            | NUMERIC
+            | UUID
+            | JSONB
+    )
+}
+
+/// The value `bytes` of a column of type `type_oid` in `format` (0 text, 1 binary).
+pub fn decode(type_oid: u32, format: i16, bytes: &[u8]) -> Result<RemoteValue, String> {
+    if format == 1 {
+        decode_binary(type_oid, bytes)
+    } else {
+        let text = std::str::from_utf8(bytes).map_err(|_| "a text value is not UTF-8".to_string())?;
+        decode_text(type_oid, text)
+    }
+}
+
+fn short(t: &str) -> String {
+    t.chars().take(40).collect()
+}
+
+fn utf8(bytes: &[u8]) -> Result<String, String> {
+    String::from_utf8(bytes.to_vec()).map_err(|_| "a text value is not UTF-8".to_string())
+}
+
+fn fixed<const N: usize>(bytes: &[u8], what: &str) -> Result<[u8; N], String> {
+    <[u8; N]>::try_from(bytes).map_err(|_| format!("a binary {what} of {} bytes", bytes.len()))
+}
+
+fn date_of_days(days_since_2000: i64) -> Result<RemoteValue, String> {
+    let (y, m, d) = civil_from_days(days_since_2000.saturating_add(PG_EPOCH_DAY));
+    Ok(RemoteValue::Date {
+        year: i32::try_from(y).map_err(|_| "a date out of range".to_string())?,
+        month: u8::try_from(m).map_err(|_| "a date out of range".to_string())?,
+        day: u8::try_from(d).map_err(|_| "a date out of range".to_string())?,
+    })
+}
+
+/// (date, milliseconds of the day) of microseconds since 2000-01-01.
+fn split_micros(us: i64) -> Result<(RemoteValue, u32), String> {
+    if us == i64::MAX || us == i64::MIN {
+        return Err("an infinite timestamp cannot be read".into());
+    }
+    let days = us.div_euclid(MICROS_PER_DAY);
+    let millis =
+        u32::try_from(us.rem_euclid(MICROS_PER_DAY) / 1000).map_err(|_| "a time out of range".to_string())?;
+    Ok((date_of_days(days)?, millis))
+}
+
+fn date_time(us: i64) -> Result<RemoteValue, String> {
+    let (date, millis) = split_micros(us)?;
+    let RemoteValue::Date { year, month, day } = date else {
+        return Err("a date out of range".into());
+    };
+    Ok(RemoteValue::DateTime {
+        year,
+        month,
+        day,
+        millis,
+    })
+}
+
+fn with_zone(v: RemoteValue, offset_minutes: i16) -> RemoteValue {
+    match v {
+        RemoteValue::DateTime {
+            year,
+            month,
+            day,
+            millis,
+        } => RemoteValue::DateTimeZone {
+            year,
+            month,
+            day,
+            millis,
+            offset_minutes,
+        },
+        other => other,
+    }
+}
+
+/// The decimal text of a binary `numeric`.
+pub fn numeric_text(bytes: &[u8]) -> Result<String, String> {
+    let at = |i: usize| -> Result<i16, String> {
+        match bytes.get(i..i + 2) {
+            Some([a, b]) => Ok(i16::from_be_bytes([*a, *b])),
+            _ => Err("a binary numeric is cut short".into()),
+        }
+    };
+    let ndigits =
+        usize::try_from(at(0)?).map_err(|_| "a binary numeric has a negative length".to_string())?;
+    let weight = i64::from(at(2)?);
+    let sign = at(4)?.cast_unsigned();
+    let dscale = usize::try_from(at(6)?).map_err(|_| "a binary numeric has a negative scale".to_string())?;
+    match sign {
+        0x0000 | 0x4000 => {}
+        0xC000 => return Ok("NaN".into()),
+        0xD000 => return Ok("Infinity".into()),
+        0xF000 => return Ok("-Infinity".into()),
+        _ => return Err(format!("a binary numeric has the sign 0x{sign:04X}")),
+    }
+    if bytes.len() != 8 + 2 * ndigits {
+        return Err("a binary numeric's length does not match its digits".into());
+    }
+    let mut digits = Vec::with_capacity(ndigits);
+    for i in 0..ndigits {
+        let d = at(8 + 2 * i)?;
+        if !(0..10_000).contains(&d) {
+            return Err(format!("a binary numeric has the digit group {d}"));
+        }
+        digits.push(d);
+    }
+    let group = |i: i64| -> i16 {
+        usize::try_from(i)
+            .ok()
+            .and_then(|i| digits.get(i))
+            .copied()
+            .unwrap_or(0)
+    };
+    let mut out = String::new();
+    if sign == 0x4000 {
+        out.push('-');
+    }
+    if weight < 0 {
+        out.push('0');
+    } else {
+        out.push_str(&group(0).to_string());
+        for i in 1..=weight {
+            out.push_str(&format!("{:04}", group(i)));
+        }
+    }
+    if dscale > 0 {
+        out.push('.');
+        let mut frac = String::with_capacity(dscale + 4);
+        let mut i = weight + 1;
+        while frac.len() < dscale {
+            frac.push_str(&format!("{:04}", group(i)));
+            i += 1;
+        }
+        frac.truncate(dscale);
+        out.push_str(&frac);
+    }
+    Ok(out)
+}
+
+fn uuid_text(b: &[u8]) -> Result<String, String> {
+    let b: [u8; 16] = fixed(b, "uuid")?;
+    let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    Ok(format!(
+        "{}-{}-{}-{}-{}",
+        hex.get(0..8).unwrap_or_default(),
+        hex.get(8..12).unwrap_or_default(),
+        hex.get(12..16).unwrap_or_default(),
+        hex.get(16..20).unwrap_or_default(),
+        hex.get(20..32).unwrap_or_default()
+    ))
+}
+
+fn decode_binary(type_oid: u32, b: &[u8]) -> Result<RemoteValue, String> {
+    use oid::*;
+    Ok(match type_oid {
+        BOOL => RemoteValue::Logical(fixed::<1>(b, "boolean")?[0] != 0),
+        INT2 => RemoteValue::Int(i64::from(i16::from_be_bytes(fixed(b, "smallint")?))),
+        INT4 => RemoteValue::Int(i64::from(i32::from_be_bytes(fixed(b, "integer")?))),
+        INT8 => RemoteValue::Int(i64::from_be_bytes(fixed(b, "bigint")?)),
+        OID => RemoteValue::Int(i64::from(u32::from_be_bytes(fixed(b, "oid")?))),
+        FLOAT4 => RemoteValue::Double(f64::from(f32::from_be_bytes(fixed(b, "real")?))),
+        FLOAT8 => RemoteValue::Double(f64::from_be_bytes(fixed(b, "double precision")?)),
+        NUMERIC => RemoteValue::Decimal(numeric_text(b)?),
+        DATE => {
+            let d = i32::from_be_bytes(fixed(b, "date")?);
+            if d == i32::MAX || d == i32::MIN {
+                return Err("an infinite date cannot be read".into());
+            }
+            date_of_days(i64::from(d))?
+        }
+        TIME => {
+            let us = i64::from_be_bytes(fixed(b, "time")?);
+            if !(0..=MICROS_PER_DAY).contains(&us) {
+                return Err(format!("a time of {us} microseconds"));
+            }
+            // 24:00:00 is a valid PostgreSQL time; M's day ends just before it
+            let millis =
+                u32::try_from((us / 1000).min(86_399_999)).map_err(|_| "a time out of range".to_string())?;
+            RemoteValue::Time { millis }
+        }
+        TIMESTAMP => date_time(i64::from_be_bytes(fixed(b, "timestamp")?))?,
+        TIMESTAMPTZ => with_zone(date_time(i64::from_be_bytes(fixed(b, "timestamptz")?))?, 0),
+        UUID => RemoteValue::Text(uuid_text(b)?),
+        BYTEA => RemoteValue::Binary(b.to_vec()),
+        JSONB => match b.split_first() {
+            Some((1, text)) => RemoteValue::Text(utf8(text)?),
+            _ => return Err("a binary jsonb value of an unknown version".into()),
+        },
+        // text, varchar, character, name, "char", json: the text itself
+        _ => RemoteValue::Text(utf8(b)?),
+    })
+}
+
+fn num<T: std::str::FromStr>(t: &str) -> Option<T> {
+    t.parse::<T>().ok()
+}
+
+/// `YYYY-MM-DD` (years may be longer, ` BC` after them).
+fn parse_date(t: &str) -> Option<RemoteValue> {
+    let (t, bc) = match t.strip_suffix(" BC") {
+        Some(rest) => (rest, true),
+        None => (t, false),
+    };
+    let mut it = t.rsplitn(3, '-');
+    let d: u8 = num(it.next()?)?;
+    let m: u8 = num(it.next()?)?;
+    let y: i32 = num(it.next()?)?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || y < 1 {
+        return None;
+    }
+    Some(RemoteValue::Date {
+        year: if bc { 1 - y } else { y },
+        month: m,
+        day: d,
+    })
+}
+
+/// `HH:MM:SS[.ffffff]` → milliseconds.
+fn parse_time(t: &str) -> Option<u32> {
+    let mut it = t.splitn(3, ':');
+    let h: u32 = num(it.next()?)?;
+    let m: u32 = num(it.next()?)?;
+    let s = it.next()?;
+    let (whole, frac) = s.split_once('.').unwrap_or((s, ""));
+    let sec: u32 = num(whole)?;
+    if h > 24 || m > 59 || sec > 60 || !frac.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let ms: u32 = format!("{frac:0<3}").get(..3).and_then(num)?;
+    Some((h * 3_600_000 + m * 60_000 + sec * 1000 + ms).min(86_399_999))
+}
+
+/// A UTC offset `+HH[:MM[:SS]]` → minutes.
+fn parse_offset(t: &str) -> Option<i16> {
+    let (sign, rest) = match t.split_at_checked(1)? {
+        ("+", r) => (1, r),
+        ("-", r) => (-1, r),
+        _ => return None,
+    };
+    let mut it = rest.split(':');
+    let h: i16 = num(it.next()?)?;
+    let m: i16 = match it.next() {
+        Some(m) => num(m)?,
+        None => 0,
+    };
+    if h > 15 || m > 59 {
+        return None;
+    }
+    Some(sign * (h * 60 + m))
+}
+
+fn parse_timestamp(t: &str, zoned: bool) -> Option<RemoteValue> {
+    let (t, bc) = match t.strip_suffix(" BC") {
+        Some(rest) => (rest, true),
+        None => (t, false),
+    };
+    let (date, time) = t.split_once(' ')?;
+    let (time, offset) = if zoned {
+        let at = time.rfind(['+', '-'])?;
+        (time.get(..at)?, parse_offset(time.get(at..)?)?)
+    } else {
+        (time, 0)
+    };
+    let date = if bc {
+        format!("{date} BC")
+    } else {
+        date.to_string()
+    };
+    let RemoteValue::Date { year, month, day } = parse_date(&date)? else {
+        return None;
+    };
+    let millis = parse_time(time)?;
+    Some(if zoned {
+        RemoteValue::DateTimeZone {
+            year,
+            month,
+            day,
+            millis,
+            offset_minutes: offset,
+        }
+    } else {
+        RemoteValue::DateTime {
+            year,
+            month,
+            day,
+            millis,
+        }
+    })
+}
+
+fn hex_bytes(t: &str) -> Option<Vec<u8>> {
+    let h = t.strip_prefix("\\x")?.as_bytes();
+    if h.len() % 2 != 0 {
+        return None;
+    }
+    h.chunks(2)
+        .map(|p| {
+            let s = std::str::from_utf8(p).ok()?;
+            u8::from_str_radix(s, 16).ok()
+        })
+        .collect()
+}
+
+fn decode_text(type_oid: u32, t: &str) -> Result<RemoteValue, String> {
+    use oid::*;
+    let bad = || format!("unexpected value `{}` for the type {type_oid}", short(t));
+    Ok(match type_oid {
+        BOOL => match t {
+            "t" | "true" => RemoteValue::Logical(true),
+            "f" | "false" => RemoteValue::Logical(false),
+            _ => return Err(bad()),
+        },
+        INT2 | INT4 | INT8 | OID => RemoteValue::Int(num(t).ok_or_else(bad)?),
+        FLOAT4 | FLOAT8 => RemoteValue::Double(num(t).ok_or_else(bad)?),
+        NUMERIC => {
+            let ok = t
+                .strip_prefix('-')
+                .unwrap_or(t)
+                .bytes()
+                .all(|c| c.is_ascii_digit() || c == b'.')
+                || matches!(t, "NaN" | "Infinity" | "-Infinity");
+            if !ok || t.is_empty() {
+                return Err(bad());
+            }
+            RemoteValue::Decimal(t.to_string())
+        }
+        DATE => parse_date(t).ok_or_else(bad)?,
+        TIME => RemoteValue::Time {
+            millis: parse_time(t).ok_or_else(bad)?,
+        },
+        TIMESTAMP => parse_timestamp(t, false).ok_or_else(bad)?,
+        TIMESTAMPTZ => parse_timestamp(t, true).ok_or_else(bad)?,
+        BYTEA => RemoteValue::Binary(hex_bytes(t).ok_or_else(bad)?),
+        _ => RemoteValue::Text(t.to_string()),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn numeric(ndigits: i16, weight: i16, sign: u16, dscale: i16, digits: &[i16]) -> Vec<u8> {
+        let mut v = Vec::new();
+        for x in [ndigits, weight, sign.cast_signed(), dscale].iter().chain(digits) {
+            v.extend_from_slice(&x.to_be_bytes());
+        }
+        v
+    }
+
+    #[test]
+    fn binary_numerics() {
+        // 12345.678 = [1][2345].[6780], weight 1, scale 3
+        assert_eq!(
+            numeric_text(&numeric(3, 1, 0, 3, &[1, 2345, 6780])).unwrap(),
+            "12345.678"
+        );
+        // -0.00012 = [0001][2000] at weight -1, scale 5
+        assert_eq!(
+            numeric_text(&numeric(2, -1, 0x4000, 5, &[1, 2000])).unwrap(),
+            "-0.00012"
+        );
+        // 1e8: one group at weight 2, trailing zero groups dropped
+        assert_eq!(numeric_text(&numeric(1, 2, 0, 0, &[1])).unwrap(), "100000000");
+        assert_eq!(numeric_text(&numeric(0, 0, 0, 2, &[])).unwrap(), "0.00");
+        assert_eq!(numeric_text(&numeric(0, 0, 0xC000, 0, &[])).unwrap(), "NaN");
+        assert!(numeric_text(&numeric(1, 0, 0, 0, &[10_000])).is_err());
+        assert!(numeric_text(&numeric(2, 0, 0, 0, &[1])).is_err());
+        assert!(numeric_text(&numeric(1, 0, 0x1234, 0, &[1])).is_err());
+        assert!(numeric_text(&[0, 1]).is_err());
+    }
+
+    #[test]
+    fn binary_dates_and_times() {
+        let d = |v: i32| decode(oid::DATE, 1, &v.to_be_bytes()).unwrap();
+        assert_eq!(
+            d(0),
+            RemoteValue::Date {
+                year: 2000,
+                month: 1,
+                day: 1
+            }
+        );
+        assert_eq!(
+            d(-1),
+            RemoteValue::Date {
+                year: 1999,
+                month: 12,
+                day: 31
+            }
+        );
+        assert!(decode(oid::DATE, 1, &i32::MAX.to_be_bytes()).is_err());
+        // 2026-12-02 13:45:30.123456 UTC
+        let us: i64 = (9832 * 86_400 + 13 * 3600 + 45 * 60 + 30) * 1_000_000 + 123_456;
+        assert_eq!(
+            decode(oid::TIMESTAMPTZ, 1, &us.to_be_bytes()).unwrap(),
+            RemoteValue::DateTimeZone {
+                year: 2026,
+                month: 12,
+                day: 2,
+                millis: 49_530_123,
+                offset_minutes: 0
+            }
+        );
+        // before 2000: the day below, the time of day positive
+        assert_eq!(
+            decode(oid::TIMESTAMP, 1, &(-1i64).to_be_bytes()).unwrap(),
+            RemoteValue::DateTime {
+                year: 1999,
+                month: 12,
+                day: 31,
+                millis: 86_399_999
+            }
+        );
+        assert!(decode(oid::TIMESTAMP, 1, &i64::MAX.to_be_bytes()).is_err());
+        assert!(decode(oid::TIMESTAMP, 1, &[1, 2, 3]).is_err());
+        assert_eq!(
+            decode(oid::UUID, 1, &[0xA0; 16]).unwrap(),
+            RemoteValue::Text("a0a0a0a0-a0a0-a0a0-a0a0-a0a0a0a0a0a0".into())
+        );
+        assert_eq!(
+            decode(oid::JSONB, 1, b"\x01{}").unwrap(),
+            RemoteValue::Text("{}".into())
+        );
+        assert!(decode(oid::JSONB, 1, b"\x02{}").is_err());
+    }
+
+    #[test]
+    fn text_values() {
+        let t = |o: u32, s: &str| decode(o, 0, s.as_bytes());
+        assert_eq!(t(oid::BOOL, "t").unwrap(), RemoteValue::Logical(true));
+        assert_eq!(t(oid::INT8, "-9").unwrap(), RemoteValue::Int(-9));
+        assert_eq!(
+            t(oid::NUMERIC, "-1.50").unwrap(),
+            RemoteValue::Decimal("-1.50".into())
+        );
+        assert!(t(oid::NUMERIC, "1e5").is_err());
+        assert_eq!(
+            t(oid::DATE, "0044-03-15 BC").unwrap(),
+            RemoteValue::Date {
+                year: -43,
+                month: 3,
+                day: 15
+            }
+        );
+        assert_eq!(
+            t(oid::TIMESTAMPTZ, "2026-12-02 13:45:30.5+05:30").unwrap(),
+            RemoteValue::DateTimeZone {
+                year: 2026,
+                month: 12,
+                day: 2,
+                millis: 49_530_500,
+                offset_minutes: 330
+            }
+        );
+        assert_eq!(
+            t(oid::TIMESTAMPTZ, "2026-12-02 01:00:00-08").unwrap(),
+            RemoteValue::DateTimeZone {
+                year: 2026,
+                month: 12,
+                day: 2,
+                millis: 3_600_000,
+                offset_minutes: -480
+            }
+        );
+        assert_eq!(
+            t(oid::TIME, "24:00:00").unwrap(),
+            RemoteValue::Time { millis: 86_399_999 }
+        );
+        assert_eq!(
+            t(oid::BYTEA, "\\x00ff").unwrap(),
+            RemoteValue::Binary(vec![0, 255])
+        );
+        assert!(t(oid::BYTEA, "\\x0").is_err());
+        assert!(t(oid::DATE, "2026-13-01").is_err());
+        assert!(t(oid::TIMESTAMP, "2026-12-02").is_err());
+        assert!(decode(oid::TEXT, 0, &[0xFF]).is_err());
+    }
+
+    #[test]
+    fn types_map_to_m() {
+        assert_eq!(remote(oid::INT4), (RemoteType::Int32, true, false));
+        assert_eq!(remote(oid::BPCHAR), (RemoteType::Text, false, true));
+        assert_eq!(remote(oid::UUID), (RemoteType::Text, false, false));
+        assert_eq!(remote(9999), (RemoteType::Text, false, false));
+        assert!(binary(oid::NUMERIC) && !binary(oid::INTERVAL));
+    }
+}

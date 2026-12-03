@@ -2,9 +2,10 @@
 //! query's `DEFINE MEASURE`, and its "Update model with changes" button; Microsoft Learn, "DAX
 //! query view"). The query is parsed with `bicraft-dax`; each `MEASURE Table[Name] = …` of its
 //! DEFINE block (or the ones named) becomes a model measure: added when the model has none of that
-//! name, its expression replaced when it has one in that table. Every change is one edit (one undo
-//! step) through [`crate::edit::apply`], so the expressions are validated against the model with
-//! the other changes made, and nothing changes on an error.
+//! name, its expression replaced when it has one in that table. Each `FUNCTION Name = ( … ) => …`
+//! becomes a user-defined function the same way (`crate::udf::put_function`). Every change is one
+//! edit (one undo step) through [`crate::edit::apply`], so the expressions are validated against
+//! the model with the other changes made, and nothing changes on an error.
 
 use bicraft_dax::Severity;
 use bicraft_dax::ast::Define;
@@ -25,8 +26,15 @@ struct Defined {
     expression: String,
 }
 
-/// The query's `DEFINE MEASURE` entries, in order; an error for a query that does not parse.
-fn defined(query: &str) -> Result<Vec<Defined>, String> {
+/// One `DEFINE FUNCTION` of the query: its name and definition (`( params ) => body`).
+struct DefinedFunction {
+    name: String,
+    expression: String,
+}
+
+/// The query's `DEFINE MEASURE` and `DEFINE FUNCTION` entries, in order; an error for a query
+/// that does not parse.
+fn defined(query: &str) -> Result<(Vec<Defined>, Vec<DefinedFunction>), String> {
     let (parsed, diags) = bicraft_dax::parse_query(query);
     let errors: Vec<String> = diags
         .iter()
@@ -48,7 +56,27 @@ fn defined(query: &str) -> Result<Vec<Defined>, String> {
         }
     };
     let mut out = Vec::new();
+    let mut functions = Vec::new();
     for d in &parsed.defines {
+        if let Define::Function {
+            name,
+            name_span,
+            body_span,
+            ..
+        } = d
+        {
+            // the definition runs from the `=` after the name to the end of the body
+            let text = query
+                .get(name_span.end..body_span.end)
+                .ok_or_else(|| format!("internal: the definition of function `{name}` is out of the query"))?
+                .trim_start();
+            let text = text.strip_prefix('=').unwrap_or(text).trim();
+            functions.push(DefinedFunction {
+                name: name.clone(),
+                expression: text.to_string(),
+            });
+            continue;
+        }
         if let Define::Measure {
             table,
             name,
@@ -66,42 +94,59 @@ fn defined(query: &str) -> Result<Vec<Defined>, String> {
             });
         }
     }
-    Ok(out)
+    Ok((out, functions))
 }
 
-/// The names of `measures`, when given: a list of strings.
-fn wanted(p: &Value) -> Result<Option<Vec<String>>, String> {
-    match p.get("measures") {
+/// The names of `key` (`measures` or `functions`), when given: a list of strings.
+fn wanted(p: &Value, key: &str) -> Result<Option<Vec<String>>, String> {
+    match p.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Array(a)) => a
             .iter()
             .map(|v| {
                 v.as_str()
                     .map(str::to_string)
-                    .ok_or_else(|| "`measures` must be a list of measure names".to_string())
+                    .ok_or_else(|| format!("`{key}` must be a list of {} names", key.trim_end_matches('s')))
             })
             .collect::<Result<Vec<_>, _>>()
             .map(Some),
-        Some(_) => Err("`measures` must be a list of measure names".into()),
+        Some(_) => Err(format!(
+            "`{key}` must be a list of {} names",
+            key.trim_end_matches('s')
+        )),
     }
 }
 
-/// `dax.apply_define {query, measures?, force?}`.
+/// `dax.apply_define {query, measures?, functions?, force?}`.
 pub(crate) fn dax_apply_define(s: &mut Session, p: &Value) -> Result<Value, String> {
-    allow(p, &["query", "measures", "force"])?;
+    allow(p, &["query", "measures", "functions", "force"])?;
     let query = str_param(p, "query")?;
-    let all = defined(query)?;
-    if all.is_empty() {
-        return Err("the query defines no measure (DEFINE MEASURE Table[Name] = …)".into());
+    let (all, all_functions) = defined(query)?;
+    if all.is_empty() && all_functions.is_empty() {
+        return Err(
+            "the query defines no measure or function (DEFINE MEASURE Table[Name] = …, DEFINE FUNCTION \
+             Name = ( … ) => …)"
+                .into(),
+        );
     }
-    let picked: Vec<Defined> = match wanted(p)? {
+    let (want_measures, want_functions) = (wanted(p, "measures")?, wanted(p, "functions")?);
+    let named = want_measures.is_some() || want_functions.is_some();
+    // neither list: everything the query defines; else each list picks of its kind
+    let pick = |names: Option<Vec<String>>, key: &str, what: &str| -> Result<Option<Vec<String>>, String> {
+        match names {
+            Some(n) if n.is_empty() => Err(format!(
+                "`{key}` is empty: name the {what}s to apply, or leave it out"
+            )),
+            Some(n) => Ok(Some(n)),
+            None if named => Ok(Some(Vec::new())),
+            None => Ok(None),
+        }
+    };
+    let want_measures = pick(want_measures, "measures", "measure")?;
+    let want_functions = pick(want_functions, "functions", "function")?;
+    let picked: Vec<Defined> = match want_measures {
         None => all,
         Some(names) => {
-            if names.is_empty() {
-                return Err(
-                    "`measures` is empty: name the measures to apply, or leave it out for all".into(),
-                );
-            }
             for n in &names {
                 if !all.iter().any(|d| d.name.eq_ignore_ascii_case(n)) {
                     return Err(format!("the query defines no measure named `{n}`"));
@@ -112,8 +157,32 @@ pub(crate) fn dax_apply_define(s: &mut Session, p: &Value) -> Result<Value, Stri
                 .collect()
         }
     };
-    if picked.len() > MAX_MEASURES {
-        return Err(format!("at most {MAX_MEASURES} measures at once"));
+    let functions: Vec<DefinedFunction> = match want_functions {
+        None => all_functions,
+        Some(names) => {
+            for n in &names {
+                if !all_functions.iter().any(|d| d.name.eq_ignore_ascii_case(n)) {
+                    return Err(format!("the query defines no function named `{n}`"));
+                }
+            }
+            all_functions
+                .into_iter()
+                .filter(|d| names.iter().any(|n| d.name.eq_ignore_ascii_case(n)))
+                .collect()
+        }
+    };
+    if picked.len().saturating_add(functions.len()) > MAX_MEASURES {
+        return Err(format!("at most {MAX_MEASURES} measures and functions at once"));
+    }
+    for (i, f) in functions.iter().enumerate() {
+        crate::udf::check_function_name(&f.name)?;
+        if functions
+            .iter()
+            .take(i)
+            .any(|e| e.name.eq_ignore_ascii_case(&f.name))
+        {
+            return Err(format!("the query defines function `{}` twice", f.name));
+        }
     }
     for (i, d) in picked.iter().enumerate() {
         if d.table.trim().is_empty() {
@@ -158,6 +227,10 @@ pub(crate) fn dax_apply_define(s: &mut Session, p: &Value) -> Result<Value, Stri
         };
         changes.push(json!({"table": table, "measure": d.name, "action": action}));
     }
+    for f in &functions {
+        let action = crate::udf::put_action(current, &f.name, &f.expression);
+        changes.push(json!({"function": f.name, "action": action}));
+    }
     let count = |a: &str| changes.iter().filter(|c| c["action"] == a).count();
     let (added, updated, unchanged) = (count("added"), count("updated"), count("unchanged"));
     if added + updated == 0 {
@@ -167,6 +240,12 @@ pub(crate) fn dax_apply_define(s: &mut Session, p: &Value) -> Result<Value, Stri
     }
     let mut out = edit::apply(s, p, |m| {
         let mut e = Edit::new(json!({}));
+        // functions first: the measures may call them (all are validated after every change)
+        for f in &functions {
+            if crate::udf::put_action(m, &f.name, &f.expression) != "unchanged" {
+                crate::udf::put_function(m, &mut e, &f.name, &f.expression)?;
+            }
+        }
         for d in &picked {
             let ti = edit::table_index(m, &d.table)?;
             match edit::measure_position(m, &d.name) {

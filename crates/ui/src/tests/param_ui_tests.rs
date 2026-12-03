@@ -65,10 +65,8 @@ fn app(lang: &str) -> Harness<'static, App> {
         }
     }
     steps(&mut h, 2);
-    // the Model tab of the ribbon (the Model view)
-    if let Some(v) = crate::ribbon::view_of(RTab::Model) {
-        h.state_mut().show_tab(v);
-    }
+    // the Model view and the ribbon's Modeling tab
+    h.state_mut().show_tab(crate::app::Tab::Model);
     h.state_mut().ribbon_tab = RTab::Model;
     steps(&mut h, 3);
     h

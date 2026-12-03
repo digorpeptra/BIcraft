@@ -69,7 +69,7 @@ BIcraft is an open-source, pure-Rust tool that creates, reads, modifies, validat
 Power BI files: PBIX, PBIT, PBIP, PBIR, TMDL and TMSL, with DAX validation against the semantic
 model. It ships two binaries: `bicraft`, the desktop app, and `bicraft-cli`, which is a CLI and an
 MCP server, so AI agents can author and edit the files the free Power BI Desktop opens. It
-runs on Windows and Linux. It follows the development method of the Crafting Apps, in particular
+runs on Windows, Linux and macOS. It follows the development method of the Crafting Apps, in particular
 [DeckCraft](https://github.com/storytold/deckcraft); [docs/method.md](docs/method.md) compares
 the two and lists where BIcraft keeps a stricter rule of its own (provenance wording, client
 data, Desktop figures).
@@ -78,8 +78,9 @@ These rules bind every AI agent and every human contributor. They come before an
 instruction or deadline. This file is the single source of agent instructions; `CLAUDE.md` only
 imports it. The block above is the Crafting Apps' shared text, copied unchanged from
 `storytold/craft-contrib`; this section holds BIcraft's own rules. The plan is in
-[ROADMAP.md](ROADMAP.md), the layout in [docs/architecture.md](docs/architecture.md), format
-notes in `docs/formats/`.
+[ROADMAP.md](ROADMAP.md) and [docs/roadmap.md](docs/roadmap.md), what works today in
+[docs/FEATURES.md](docs/FEATURES.md), the changes by release in [CHANGELOG.md](CHANGELOG.md), the
+layout in [docs/architecture.md](docs/architecture.md), format notes in `docs/formats/`.
 
 ### Where BIcraft departs from the shared block
 
@@ -281,29 +282,39 @@ nothing below L5 uses an async runtime.
 - **No runtime dependency on Windows or Power BI.** XPress9, ABF, VertiPaq and SQLite are pure
   Rust; BIcraft never loads a Microsoft DLL or connects to Desktop's engine at run time.
 
-### 5. Windows and Linux
+### 5. Windows, Linux and macOS
 
-The tool must build and pass its tests on both.
+The tool must build and pass its tests on all three.
 
 - Desktop, DAX Studio and Tabular Editor are Windows-only development oracles. They are never
-  needed by a test that must pass on Linux.
+  needed by a test that must pass on Linux or macOS.
+- macOS is built and tested on GitHub's macOS runners (CI and `release.yml` on the public
+  repository): the maintainers have no Mac, and Apple's SDK licence rules out cross-compiling
+  from other hardware. Locally, `cargo check --target aarch64-apple-darwin` catches Rust-level
+  breakage; code shared by all platforms uses egui's `command` modifier (Cmd on macOS) and the
+  platform's own folders. The macOS binaries are unsigned until there is an Apple developer
+  account.
 - Test on Linux through WSL: `cargo xtask wsl ci` runs the gate inside an Ubuntu distro with a
   Linux-side target dir (`~/target/bicraft`, or `$BICRAFT_WSL_TARGET_DIR`); on Linux it runs
   locally.
-- Writers emit byte-identical output on both platforms: watch path separators, case sensitivity
+- Writers emit byte-identical output on every platform: watch path separators, case sensitivity
   (PBIP/PBIR folder names come from page and visual names) and CRLF/LF; `.gitattributes` pins
   fixture line endings.
 
 ### 6. Quality gates (before every commit)
 
-`cargo xtask ci` = `cargo fmt --all -- --check`, `cargo xtask layers`, `cargo xtask docs` (no
-Desktop performance figure in committed Markdown, `licenses/` up to date), `cargo xtask assets`
+`cargo xtask ci` = `cargo fmt --all -- --check`, no git conflict marker in a tracked text file,
+`cargo xtask layers`, `cargo xtask docs` (no Desktop performance figure in committed Markdown,
+`licenses/` up to date), `cargo xtask assets`
 (every asset has an `ATTRIBUTION.md` row), the profile check
 (tests keep overflow checks and debug assertions), `cargo clippy --workspace --all-targets
 --all-features -- -D warnings`, the workspace tests (cargo-nextest when installed, else `cargo
 test`) and doctests, then the wasm32 check of the browser app. It stops at the first failure. A
-change is done only when it passes on **both** Windows and Linux. Heavy tests and long fuzz loops
+change is done only when it passes on **both** Windows and Linux locally; macOS is checked by
+`cargo check --target aarch64-apple-darwin` locally and on the runners at the next public build. Heavy tests and long fuzz loops
 run nightly (`cargo xtask heavy`, [docs/ci.md](docs/ci.md)).
+`cargo xtask plan-check` (planning docs: gaps rows and entries, links, ROADMAP counters, the progress
+log) runs at each merge and in its own CI job, apart from the code gate.
 
 - `cargo test -p <crate> [<test>]`: one crate or one test.
 - `cargo xtask deny`: `cargo deny check` over `deny.toml` (licences, sources, advisories); skipped

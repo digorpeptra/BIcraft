@@ -11,7 +11,8 @@
 //! | `GET …/api/state?v=<view>` | the view's snapshot (JSON) |
 //! | `GET …/api/events?v=<view>` | SSE: an `event: snapshot` whenever the view should refetch |
 //! | `GET …/api/asset/<hash>?v=<view>` | an image of the view's snapshot |
-//! | `POST …/api/interact?v=<view>` | a slicer click, a selection, a page change on this view only |
+//! | `POST …/api/interact?v=<view>` | a slicer click, a selection, a page change on this view only; an export (`export_data`, `export_pdf`) of this view |
+//! | `GET …/api/download/<id>?v=<view>` | the file an export of this view made (the view's token) |
 //! | `POST /w/<id>/view/login` | with a bearer credential: a one-time login URL for a browser |
 //! | `GET /w/<id>/view/login/<code>` | sets the viewer's login cookie, then 303 to the page |
 //!
@@ -23,6 +24,14 @@
 //! ([`super::readview`]). Nothing here writes the project: interactions are view state only, and
 //! there is no open-in-Desktop route (the page offers a download of the saved file through the
 //! file route instead).
+//!
+//! **Exports.** A visual's Export data and the page's Export to PDF run `visual.export_data` and
+//! `report.export_pdf` under the view's own state (its slicers, selections and View as) on the
+//! session it reads, through `Session::export_view`: the file comes back to the server, never
+//! into the workspace, and is offered to that view only at `api/download/<id>` (10 minutes, a
+//! few files per workspace). A reader's export passes the commands' reader policy first
+//! (`Session::reader_check`: read-only without `out`), and the report's Export data setting
+//! holds for every role (docs/server-mode.md, "Exports from the viewer").
 //!
 //! **Browser credentials.** Behind an auth proxy (oauth2-proxy, the primary browser path) every
 //! request carries the proxy's identity headers. Without a proxy, a holder of a bearer credential
@@ -456,6 +465,21 @@ pub(super) fn serve(
         }
         CONTROL_ROUTE | CONTROL_EVENTS_ROUTE | CONTROL_REPLY_ROUTE => {
             control(stream, state, &views, &caller, head, body, host, rest)
+        }
+        r if r.starts_with(DOWNLOAD_ROUTE) => {
+            super::reqlog::view("download");
+            if let Some(r) = only(stream, "GET") {
+                return r;
+            }
+            download(
+                stream,
+                state,
+                &views,
+                &caller,
+                head,
+                host,
+                r.trim_start_matches(DOWNLOAD_ROUTE),
+            )
         }
         r if r.starts_with("/api/asset/") => {
             super::reqlog::view("asset");
@@ -967,6 +991,40 @@ fn interact(
             );
         }
     };
+    if bicraft_engine::is_view_export(&action) {
+        let reader = match &doc {
+            Some(DocView::Edit(_)) => false,
+            Some(DocView::Read(_)) => true,
+            None => caller.access < Access::Editor,
+        };
+        let (result, _) = on_view(state, views, caller, id, dir, &doc, |s, _| {
+            let (cmd, params) = bicraft_engine::view_export_request(&action)?;
+            if reader {
+                s.reader_check(cmd, &params)?;
+            }
+            s.export_view(&ix, cmd, &params)
+        })
+        .map_err(|e| view_error(state, e))?;
+        state.metrics.viewer_interactions.fetch_add(1, Ordering::Relaxed);
+        let offered = result.and_then(|e| {
+            let mut result = e.result;
+            let url = offer(views, &vid, caller, &e.name, e.bytes)?;
+            if let Some(o) = result.as_object_mut() {
+                o.insert("download".into(), json!(url));
+                o.insert("name".into(), json!(e.name));
+            }
+            Ok(result)
+        });
+        return match offered {
+            // an export changes nothing the view shows: no new snapshot
+            Ok(v) => reply(stream, Status::Ok, json!({"ok": true, "result": v})),
+            Err(e) => {
+                let mut body = json!({"ok": false, "error": e});
+                super::paths::scrub(&mut body, &super::paths::workspace_prefixes(dir, &state.root));
+                reply(stream, Status::BadRequest, body)
+            }
+        };
+    }
     let (result, _) = on_view(state, views, caller, id, dir, &doc, |s, _| {
         let r = s.interact_view(&mut ix, &action);
         (r, ix)
@@ -995,6 +1053,121 @@ fn interact(
             reply(stream, Status::BadRequest, body)
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Exports
+
+/// The download route of a view's exports, under `/w/<id>/view`.
+const DOWNLOAD_ROUTE: &str = "/api/download/";
+/// How long an export stays offered.
+const DOWNLOAD_TTL: Duration = Duration::from_secs(600);
+/// Exports offered at most per workspace, and their bytes at most (the oldest go first).
+const MAX_DOWNLOADS: usize = 8;
+const MAX_DOWNLOAD_TOTAL: usize = 128 << 20;
+
+/// A file an export of a view made, offered to that view only.
+pub(super) struct Offered {
+    id: String,
+    vid: String,
+    owner: String,
+    /// The name the browser saves it under (`bicraft_view::download_name`).
+    name: String,
+    mime: &'static str,
+    bytes: Arc<[u8]>,
+    at: Instant,
+}
+
+/// Offers `bytes` to view `vid` as file `name` (a `.pdf`, `.csv` or `.xlsx`); returns the URL
+/// the page fetches it from (`api/download/<id>`, relative to the page).
+fn offer(views: &Views, vid: &str, caller: &Caller, name: &str, bytes: Vec<u8>) -> Result<String, String> {
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let mime = bicraft_view::download_mime(&ext).ok_or("this file type cannot be offered to the page")?;
+    if bytes.len() > bicraft_view::MAX_DOWNLOAD_BYTES {
+        return Err("the file cannot be offered to the page (more than 64 MB)".into());
+    }
+    let id = bicraft_auth::tokens::random_hex(16).map_err(|_| "the random generator failed".to_string())?;
+    let mut list = views.downloads.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    list.retain(|d| now.saturating_duration_since(d.at) < DOWNLOAD_TTL);
+    let fits = |list: &Vec<Offered>| {
+        let total = list
+            .iter()
+            .map(|d| d.bytes.len())
+            .fold(bytes.len(), usize::saturating_add);
+        list.len() < MAX_DOWNLOADS && total <= MAX_DOWNLOAD_TOTAL
+    };
+    while !list.is_empty() && !fits(&list) {
+        list.remove(0);
+    }
+    list.push(Offered {
+        id: id.clone(),
+        vid: vid.to_string(),
+        owner: caller.key.clone(),
+        name: bicraft_view::download_name(name, &ext),
+        mime,
+        bytes: Arc::from(bytes),
+        at: now,
+    });
+    Ok(format!("{}{id}", DOWNLOAD_ROUTE.trim_start_matches('/')))
+}
+
+/// `GET …/api/download/<id>?v=<view>`: a file an export of that view made. Checks, in order:
+/// the view is the caller's (404), the request comes from its page (the token; 403), the id is
+/// well formed (400) and offered to that view (404).
+fn download(
+    stream: &mut TcpStream,
+    state: &State,
+    views: &Views,
+    caller: &Caller,
+    head: &Head,
+    host: &str,
+    id: &str,
+) -> Result<Done, Reject> {
+    let Found { vid, token, .. } = view_of(views, caller, head, state.now_ms())?;
+    if same_origin(state, head, host, &token).is_err() {
+        super::reqlog::error("forbidden");
+        return Err(err(Status::Forbidden, "missing or wrong token"));
+    }
+    if !hex32(id) {
+        return Err(err(Status::BadRequest, "malformed download id"));
+    }
+    let found = {
+        let list = views.downloads.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        list.iter()
+            .find(|d| {
+                bicraft_http::same_token(&d.id, id)
+                    && d.vid == vid
+                    && d.owner == caller.key
+                    && now.saturating_duration_since(d.at) < DOWNLOAD_TTL
+            })
+            .map(|d| (d.name.clone(), d.mime, Arc::clone(&d.bytes)))
+    };
+    let Some((name, mime, bytes)) = found else {
+        return Err(err(
+            Status::NotFound,
+            "no such download (it expires after 10 minutes)",
+        ));
+    };
+    let disposition = format!("attachment; filename=\"{name}\"");
+    let _ = bicraft_http::write_response(
+        stream,
+        Status::Ok,
+        mime,
+        &[
+            ("Cache-Control", "no-store"),
+            ("Content-Disposition", disposition.as_str()),
+            ("Content-Security-Policy", "default-src 'none'; sandbox"),
+            ("Cross-Origin-Resource-Policy", "same-origin"),
+        ],
+        &bytes,
+    );
+    Ok(Done::Answered)
 }
 
 // ---------------------------------------------------------------------------------------------

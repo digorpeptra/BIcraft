@@ -181,17 +181,24 @@ fn millis(t: &str) -> Option<i64> {
         return None;
     }
     let secs: i64 = int.parse().ok()?;
-    let mut ns: i64 = 0;
-    for b in frac.bytes().chain(std::iter::repeat(b'0')).take(9) {
-        ns = ns * 10 + i64::from(b - b'0');
+    // Whole milliseconds of the magnitude, and whether a fraction of one is left (counted in
+    // milliseconds: nanoseconds from 0001 to 9999 do not fit an i64).
+    let mut ms: i64 = 0;
+    for b in frac.bytes().chain(std::iter::repeat(b'0')).take(3) {
+        ms = ms * 10 + i64::from(b - b'0');
     }
-    let total_ns = secs.checked_mul(1_000_000_000)?.checked_add(ns)?;
-    let total_ns = if neg { total_ns.checked_neg()? } else { total_ns };
-    let s = total_ns.div_euclid(1_000_000_000);
+    let below_ms = frac.bytes().skip(3).any(|b| b != b'0');
+    let total = secs.checked_mul(1000)?.checked_add(ms)?;
+    let total = if neg {
+        total.checked_neg()?.checked_sub(i64::from(below_ms))?
+    } else {
+        total
+    };
+    let s = total.div_euclid(1000);
     if !(MIN_SECS..=MAX_SECS).contains(&s) {
         return None;
     }
-    Some(total_ns.div_euclid(1_000_000))
+    Some(total)
 }
 
 fn ymd(days: i64) -> Option<(i32, u8, u8)> {
@@ -352,5 +359,37 @@ mod tests {
         ] {
             assert!(value(&c, t).is_err(), "{c} as {t:?}");
         }
+    }
+
+    /// Regression (found by the fuzz smoke test's seeds): timestamps before 1677-09-21 or after
+    /// 2262-04-11, out of an i64 of nanoseconds, were refused although M dates reach 0001 and
+    /// 9999.
+    #[test]
+    fn timestamps_cover_the_m_date_range() {
+        let v = |c: &str, t| value(&json!(c), t).unwrap();
+        assert_eq!(v("-62135596800.000000000", RemoteType::DateTime), dt(1, 1, 1, 0));
+        assert_eq!(
+            v("253402300799.999999999", RemoteType::DateTime),
+            dt(9999, 12, 31, 86_399_999)
+        );
+        assert_eq!(v("-62135596799.9995", RemoteType::DateTime), dt(1, 1, 1, 0));
+        assert_eq!(
+            v("-11676096000.5", RemoteType::DateTime),
+            dt(1599, 12, 31, 86_399_500)
+        );
+        assert_eq!(
+            v("-11676096000.0005", RemoteType::DateTime),
+            dt(1599, 12, 31, 86_399_999)
+        );
+        assert_eq!(
+            v("-11676096000.000000000 1440", RemoteType::DateTimeZone),
+            RemoteValue::DateTimeZone {
+                year: 1600,
+                month: 1,
+                day: 1,
+                millis: 0,
+                offset_minutes: 0
+            }
+        );
     }
 }

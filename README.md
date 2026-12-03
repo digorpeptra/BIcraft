@@ -28,7 +28,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/bicraft-app-light.png" alt="The BIcraft desktop app in its light theme: the Home ribbon (open, reload, light, dark and high-contrast themes, Power Query, get data, new measure, format painter, undo history), the Filters, Visualizations and Data panes on the right, and on the canvas a sales dashboard for a fictional bike shop: a title and a Region dropdown slicer, three year-to-date KPI cards (revenue, gross margin, units) each with its change against last year and a sparkline, a margin-rate bullet gauge against a 38% target, a line chart of revenue by month this year and last, a bullet chart of revenue against target by category, a column chart of gross margin by category, a slope chart of revenue by region from last year to this year, and a matrix of categories with revenue, margin and year-on-year growth" width="100%">
+  <img src="docs/images/bicraft-app-light.png" alt="The BIcraft desktop app in its light theme: the view rail at the left edge (report, data, model, DAX query, TMDL and validation views), the Home ribbon (open, reload, light, dark and high-contrast themes, Power Query, get data, new measure, format painter, undo history), the Filters, Visualizations and Data panes on the right, and on the canvas a sales dashboard for a fictional bike shop: a title and a Region dropdown slicer, three year-to-date KPI cards (revenue, gross margin, units) each with its change against last year and a sparkline, a margin-rate bullet gauge against a 38% target, a line chart of revenue by month this year and last, a bullet chart of revenue against target by category, a column chart of gross margin by category, a slope chart of revenue by region from last year to this year, and a matrix of categories with revenue, margin and year-on-year growth" width="100%">
   <br><sub><b>BIcraft's own app</b> (<code>bicraft</code>) with a synthetic dashboard open, built by the recipe <a href="examples/ridgeline-cycles.json"><code>examples/ridgeline-cycles.json</code></a> and drawn by <code>bicraft --render</code>; every value is made up.</sub>
 </p>
 
@@ -76,8 +76,8 @@
   ([docs/benchmarks.md](docs/benchmarks.md), [docs/storage-engine.md](docs/storage-engine.md),
   [docs/beyond-ram.md](docs/beyond-ram.md)).
 - **Its own Power Query engine.** Refresh, previews and the Power Query editor run on an M
-  evaluator written in Rust, with folding to SQL Server, Snowflake and Databricks and the
-  privacy firewall, so a model can be refreshed on a Linux server with no Power BI installed
+  evaluator written in Rust, with folding to SQL Server, PostgreSQL, MySQL, Snowflake and Databricks
+  and the privacy firewall, so a model can be refreshed on a Linux server with no Power BI installed
   ([docs/formats/data-sources.md](docs/formats/data-sources.md)).
 - **Made for AI agents and pipelines.** Every operation is a command that the CLI, the MCP
   server and the UI share, so an agent can do anything a person can; `bicraft-cli test` gates a
@@ -106,7 +106,7 @@ BIcraft is pre-1.0 and under active development (see the [roadmap](ROADMAP.md)).
   a 20 M-row table BIcraft built opens in Power BI Desktop with the same answers.
 - **Load and refresh data with its own Power Query engine**: an M evaluator in Rust refreshes a
   model from CSV, Excel, JSON, XML and folders, and, when the caller allows it, from SQL Server,
-  Snowflake, Databricks, Web, OData and SharePoint, with query folding, sign-in with a Microsoft
+  PostgreSQL, MySQL, Snowflake, Databricks, Web, OData and SharePoint, with query folding, sign-in with a Microsoft
   Entra ID account or Windows authentication, privacy levels and the privacy firewall. The
   Power Query editor, the Navigator and `.pbids` files lead to the same queries; DirectQuery
   tables can be read live from allowed sources ([docs/formats/data-sources.md](docs/formats/data-sources.md),
@@ -139,14 +139,16 @@ BIcraft is pre-1.0 and under active development (see the [roadmap](ROADMAP.md)).
 - **Data sources: connectors tested against fake and test servers only.** SQL Server (with
   Entra ID and Windows NTLM logins), Web, OData and SharePoint are tested only against local
   test servers and a local sign-in provider, never a real tenant, Azure SQL, SharePoint Online
-  or a domain server; no Kerberos. Databricks has not been tried against a real workspace, and
-  Snowflake against one trial account only. The privacy firewall has not been compared with
+  or a domain server; no Kerberos. Databricks has not been tried against a real workspace,
+  Snowflake against one trial account only and PostgreSQL and MySQL against one local test server each. The privacy firewall has not been compared with
   Desktop's. Other connectors are reported, not run, and a connector runs only when the caller
   allows it: building a new PBIX without a data cache does not compute those tables.
 - **Server and Kubernetes are a preview.** OIDC is tested only against a local test provider,
   never a real identity provider; the Helm charts and the controller only in a local kind
   cluster, never on a managed cluster or under load; one controller replica.
-- **Platforms.** Windows and Linux on x86-64. macOS is neither built nor tested.
+- **Platforms.** Windows and Linux on x86-64, and macOS (Apple silicon and Intel) built and
+  tested on GitHub's macOS runners only: nobody has run BIcraft on a Mac by hand; macOS
+  archives since v0.3.0 (G133).
 - **Power BI.** Files and visuals are checked in Power BI Desktop; the Power BI service and
   Report Server are not tested. BIcraft's visuals are not certified, so they cannot be exported
   to PowerPoint or PDF from the service.
@@ -155,16 +157,16 @@ BIcraft is pre-1.0 and under active development (see the [roadmap](ROADMAP.md)).
   and the 100 M-row bench file BIcraft builds itself was measured once, not checked against
   reference results (G31, G50).
 - **Unsigned binaries.** The release archives are not code-signed (Windows SmartScreen may warn on
-  first run), and the Linux desktop app has not been run in a full desktop session.
+  first run; the macOS programs are not notarized, see [Downloads](#downloads)), and the Linux
+  desktop app has not been run in a full desktop session.
 
 Every known shortfall is listed in [docs/gaps.md](docs/gaps.md); the plan is in
 [ROADMAP.md](ROADMAP.md).
 
 ## Getting started
 
-Download a release archive ([Downloads](#downloads)), install the CLI from crates.io with
-`cargo install bicraft-cli` once 0.2.0 is published there, or build from source with Rust 1.95
-or newer:
+Download a release archive ([Downloads](#downloads)) or build from source with Rust 1.95 or
+newer (the CLI is not on crates.io yet):
 
 ```sh
 git clone <this repository> bicraft
@@ -217,7 +219,7 @@ bicraft ridgeline-cycles.pbip --render app.png --size 1920x1080 --set '{"ribbonT
 </p>
 
 <p align="center">
-  <img src="docs/images/bicraft-app-dark.png" alt="The BIcraft desktop app in its dark theme with the same example dashboard on the canvas, the Home ribbon with the Dark theme button selected, and the Filters, Visualizations and Data panes" width="100%">
+  <img src="docs/images/bicraft-app-dark.png" alt="The BIcraft desktop app in its dark theme with the same example dashboard on the canvas, the view rail at the left edge, the Home ribbon with the Dark theme button selected, and the Filters, Visualizations and Data panes" width="100%">
   <br><sub>The same app in its dark theme (<code>"theme": "dark"</code> in <code>--set</code>).</sub>
 </p>
 
@@ -281,22 +283,27 @@ development setup.
 
 Every item of milestones M0–M12 is done: PBIP models, PBIR reports, PBIT and PBIX writing, the
 `DataModel` reader and writer, DAX validation, distribution, the live viewer, languages, the one
-egui UI and BIcraft's fourteen Power BI visuals. [ROADMAP.md](ROADMAP.md) says what is left,
-[docs/gaps.md](docs/gaps.md) lists the open gaps and
+egui UI and BIcraft's fourteen Power BI visuals. [ROADMAP.md](ROADMAP.md) says what is left, with
+the headline numbers and readiness by audience; [docs/roadmap.md](docs/roadmap.md) has the core-workflow gate
+and the plan to the next release; [docs/FEATURES.md](docs/FEATURES.md) lists the supported formats,
+visuals, connectors and engines; [docs/gaps.md](docs/gaps.md) lists the open gaps, the top 15
+ranked; [CHANGELOG.md](CHANGELOG.md) has the changes by release and
 [docs/history/roadmap-log.md](docs/history/roadmap-log.md) is the progress log;
 [docs/benchmarks.md](docs/benchmarks.md) has BIcraft's performance numbers.
 
 ## Downloads
 
-The current release is **v0.2.0** (the first, v0.1.0, came out on 2026-11-28). Its archives are
+The current release is **v0.3.0**, the first with macOS archives (v0.1.0 came out on 2026-11-28,
+v0.2.0 on 2026-12-02). Its archives are
 on the [releases page](https://github.com/digorpeptra/BIcraft/releases), with `SHA256SUMS`, one
 checksum per archive. Each archive holds both programs: `bicraft`, the desktop app, and
 `bicraft-cli`, the command-line tool and MCP server.
 
 | Platform | Archive | Holds |
 |---|---|---|
-| Windows x64 (Windows 10 or later) | `bicraft-0.2.0-windows-x64.zip` | `bicraft.exe`, `bicraft-cli.exe` and `install.ps1` at the top; the README, `docs/mcp.md`, the visuals, the licences and the notices |
-| Linux x64 (glibc) | `bicraft-0.2.0-linux-x64.tar.gz` | `bin/bicraft`, `bin/bicraft-cli` and `install.sh`; under `share/`, the menu entry, icons, file types (.pbix, .pbit, .pbip) and AppStream metadata of the app, the README, the MCP reference, the licences and the notices (`share/doc/bicraft/`) and the visuals (`share/bicraft/visuals/`) |
+| Windows x64 (Windows 10 or later) | `bicraft-0.3.0-windows-x64.zip` | `bicraft.exe`, `bicraft-cli.exe` and `install.ps1` at the top; the README, `docs/mcp.md`, the visuals, the licences and the notices |
+| Linux x64 (glibc) | `bicraft-0.3.0-linux-x64.tar.gz` | `bin/bicraft`, `bin/bicraft-cli` and `install.sh`; under `share/`, the menu entry, icons, file types (.pbix, .pbit, .pbip) and AppStream metadata of the app, the README, the MCP reference, the licences and the notices (`share/doc/bicraft/`) and the visuals (`share/bicraft/visuals/`) |
+| macOS, Apple silicon or Intel | `bicraft-0.3.0-macos-arm64.tar.gz`, `bicraft-0.3.0-macos-x64.tar.gz` | `bin/bicraft`, `bin/bicraft-cli` and `install.sh`; the README, the MCP reference, the licences and the notices (`share/doc/bicraft/`) and the visuals (`share/bicraft/visuals/`) |
 
 Both run from the extracted folder. `install.ps1` copies the two programs to
 `%LOCALAPPDATA%\bicraft\bin`; `install.sh` copies `bin/` and `share/` under `~/.local` (or a
@@ -309,11 +316,24 @@ README states the oldest glibc they need. The desktop app needs a graphical sess
 X11) and a Vulkan or OpenGL driver. It has been built and checked in WSL Ubuntu (its offscreen
 render of a project, `bicraft FILE --render`), but not yet run in a full Linux desktop session.
 
+**macOS.** The macOS archives are built and smoke-tested on GitHub's macOS runners only; nobody
+has run them on a Mac by hand. They are not signed with an Apple Developer ID nor notarized, so
+macOS (Gatekeeper) refuses the first run of a downloaded program. Allow it once, either way:
+
+- in Terminal, in the extracted folder: `xattr -dr com.apple.quarantine .` (removes the download
+  mark from every file);
+- or run `bin/bicraft-cli --version`, open System Settings › Privacy & Security, click Open
+  Anyway, and run it again (the same for `bin/bicraft`); before macOS 15, a right click › Open on
+  the file in Finder does the same.
+
+`install.sh` copies `bin/` and `share/` under `~/.local` (or a prefix you give). There is no
+`.app` bundle yet: start the desktop app from Terminal (`bicraft Sales.pbix`).
+
 The archives are built by `cargo xtask dist`, locally or by the GitHub workflow
 `.github/workflows/release.yml` for a `v*` tag; [docs/releasing.md](docs/releasing.md) describes
 both. You can also build from source, as in [Getting started](#getting-started).
 
-**From crates.io.** Once 0.2.0 is published there, the command-line tool and MCP server will also
+**From crates.io.** Not published yet. Once it is, the command-line tool and MCP server will also
 install with Cargo (Rust 1.95 or newer):
 
 ```sh

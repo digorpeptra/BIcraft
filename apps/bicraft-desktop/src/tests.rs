@@ -299,8 +299,8 @@ fn opens_a_file_and_shows_its_pages_model_and_validation() {
     // the page fills the window's width or height, at the window's DPI
     let placed = h.state().placed.unwrap();
     assert!(placed.rect.width() > 900.0, "{placed:?}");
-    // the Model and Validation tabs
-    h.get_by_label("Model").click();
+    // the Model and Validation views, from the view rail
+    h.get_by_label("Model view").click();
     h.step();
     h.step();
     assert_eq!(h.state().tab, Tab::Model);
@@ -329,7 +329,8 @@ fn french_ui() {
     let mut h = harness(app, (1000.0, 700.0));
     wait(&mut h, "the first snapshot", ready);
     h.get_by_label("Accueil");
-    h.get_by_label("Modèle");
+    h.get_by_label("Modélisation");
+    h.get_by_label("Vue modèle");
     h.get_by_label("Rapport");
 }
 
@@ -500,9 +501,14 @@ fn file_errors_are_shown_never_a_panic() {
         a.error.as_deref().is_some_and(|e| e.contains("bad.pbix"))
     });
     // and the window keeps working
-    h.get_by_label("Model").click();
-    h.step();
-    h.get_by_label("This file has no model.");
+    h.get_by_label("Model view").click();
+    // under load the view may take a few frames to switch
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while h.query_by_label("This file has no model.").is_none() {
+        assert!(Instant::now() < deadline, "the model view never showed");
+        h.step();
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]

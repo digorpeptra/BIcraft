@@ -469,7 +469,7 @@ impl ViewHandle {
 }
 
 /// The `Content-Type` of a file offered for download, by its extension.
-fn download_mime(ext: &str) -> Option<&'static str> {
+pub fn download_mime(ext: &str) -> Option<&'static str> {
     match ext {
         "pdf" => Some("application/pdf"),
         "csv" => Some("text/csv; charset=utf-8"),
@@ -480,7 +480,7 @@ fn download_mime(ext: &str) -> Option<&'static str> {
 
 /// A file name safe in a `Content-Disposition` header: ASCII letters, digits, space, `.`, `_`
 /// and `-` kept, anything else `_`, at most 100 characters, ending in `.ext`.
-fn download_name(name: &str, ext: &str) -> String {
+pub fn download_name(name: &str, ext: &str) -> String {
     let stem = Path::new(name)
         .file_stem()
         .and_then(|s| s.to_str())

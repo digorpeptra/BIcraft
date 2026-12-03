@@ -12,10 +12,13 @@ use serde_json::{Value, json};
 
 use super::{
     Out, PAD, cell_label, cell_num, cell_text, compact, dashes, est, fit, highlighted, hl_num, is_fr, legend,
-    line, look_of, opt_bool, opt_enum, opt_num, opt_text, options_of, poly, rows_of, text,
+    legend_extra, line, look_of, opt_bool, opt_enum, opt_num, opt_num_or_none, opt_text, options_of,
+    pct_label, poly, rows_of, text, text_in,
 };
 use crate::look::{Look, dim, mix, text_w};
-use crate::spec::{Deco, Domain, Prim, domain, fmt_fixed, inside, r2, tick_decimals};
+use crate::spec::{
+    Deco, Domain, Prim, domain, dressed, fmt_fixed, inside, local_num, r2, tick_decimals, unit_text,
+};
 
 /// Most points drawn (every one of them; the rows after it are left out and the visual says
 /// so).
@@ -41,7 +44,7 @@ struct Pt {
     lit: bool,
 }
 
-/// The plot's frame: its domains and pixel bounds.
+/// The plot's frame: its domains and pixel bounds, and the language its numbers are written in.
 struct Frame {
     xd: Domain,
     yd: Domain,
@@ -49,6 +52,7 @@ struct Frame {
     x1: f64,
     y0: f64,
     y1: f64,
+    lang: &'static str,
 }
 
 impl Frame {
@@ -70,8 +74,8 @@ fn name_of(input: &Value, k: usize) -> String {
         .unwrap_or_default()
 }
 
-fn tick_text(t: f64, d: &Domain) -> String {
-    compact(t, Some(tick_decimals(d.step)))
+fn tick_text(t: f64, d: &Domain, lang: &str) -> String {
+    local_num(&compact(t, Some(tick_decimals(d.step))), lang)
 }
 
 fn cmp(a: f64, b: f64) -> Ordering {
@@ -179,10 +183,32 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let trend = opt_bool(o, "trendLine", false);
     let quadrants = opt_bool(o, "quadrants", false);
     let quadrant_at = opt_enum(o, "quadrantAt", &["average", "value"], "average");
-    let label_mode = opt_enum(o, "labelMode", &["none", "top", "selected"], "none");
+    let tl = text_in(
+        input,
+        "labels",
+        opt_num(o, "fontSize", 8.0, 20.0, k.tick),
+        k.label,
+    );
+    let mode_set = opt_enum(o, "labelMode", &["none", "top", "selected"], "none");
+    // the Data labels switch: off draws none, on draws the top points when no mode is set
+    let label_mode = if !tl.shown(mode_set != "none") {
+        "none"
+    } else if mode_set == "none" {
+        "top"
+    } else {
+        mode_set
+    };
     let label_count = opt_num(o, "labelCount", 1.0, MAX_LABELS as f64, 5.0).floor() as usize;
-    let show_legend = opt_bool(o, "showLegend", true);
-    let font_size = opt_num(o, "fontSize", 8.0, 20.0, k.tick);
+    let tg = text_in(input, "legend", k.name, k.label);
+    let show_legend = tg.shown(opt_bool(o, "showLegend", true));
+    let legend_top = opt_enum(o, "legendPosition", &["Top", "Bottom"], "Top") == "Top";
+    let font_size = tl.set.size;
+    let tx = text_in(input, "x", k.tick, k.text);
+    let ty = text_in(input, "y", k.tick, k.text);
+    let txt = text_in(input, "xTitle", k.tick, k.text);
+    let tyt = text_in(input, "yTitle", k.tick, k.text);
+    let (show_x, show_y) = (tx.shown(true), ty.shown(true));
+    let lang = if fr { "fr" } else { "en" };
     let (mut mx, mut my) = (0.0, 0.0);
     for q in &pts {
         mx += q.x;
@@ -204,37 +230,83 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         xs.push(qx);
         ys.push(qy);
     }
-    let xd = domain(&xs, false, None, None, 5.0);
-    let yd = domain(&ys, false, None, None, 5.0);
+    let xd = domain(
+        &xs,
+        false,
+        opt_num_or_none(o, "xStart"),
+        opt_num_or_none(o, "xEnd"),
+        5.0,
+    );
+    let yd = domain(
+        &ys,
+        false,
+        opt_num_or_none(o, "yStart"),
+        opt_num_or_none(o, "yEnd"),
+        5.0,
+    );
     let colors: Vec<String> = (0..groups.len()).map(|i| k.color(i)).collect();
     k.push_card(&mut out.prims, w, h);
     let with_legend = show_legend && !(groups.len() == 1 && groups.first().is_some_and(String::is_empty));
     let mut top = PAD;
-    if with_legend {
-        legend(&mut out.prims, &k, &groups, &colors, PAD, PAD + 4.0, w - PAD);
-        top = PAD + 20.0;
+    // the legend's row: at the top, or at the bottom under the x title
+    let legend_row = if with_legend {
+        20.0 + legend_extra(&k, &tg)
+    } else {
+        0.0
+    };
+    if with_legend && legend_top {
+        legend(&mut out.prims, &k, &groups, &colors, PAD, PAD + 4.0, w - PAD, &tg);
+        top = PAD + legend_row;
     }
-    let y_labels: Vec<String> = yd.ticks.iter().map(|t| tick_text(*t, &yd)).collect();
+    let bottom = if legend_top { 0.0 } else { legend_row };
+    let y_max = yd.lo.abs().max(yd.hi.abs());
+    let y_labels: Vec<String> = yd
+        .ticks
+        .iter()
+        .map(|t| unit_text(&ty, *t, y_max, lang, tick_text(*t, &yd, lang)))
+        .collect();
     let mut lw: f64 = 0.0;
-    for l in &y_labels {
-        lw = lw.max(est(l, k.tick));
+    for l in y_labels.iter().filter(|_| show_y) {
+        lw = lw.max(est(l, ty.set.size));
     }
     let x0 = PAD + lw.max(10.0) + 6.0;
-    let y_title = name_of(input, 3);
-    let x_title = name_of(input, 2);
+    let y_title = if tyt.shown(true) {
+        name_of(input, 3)
+    } else {
+        String::new()
+    };
+    let x_title = if txt.shown(true) {
+        name_of(input, 2)
+    } else {
+        String::new()
+    };
     if !y_title.is_empty() {
-        let s = fit(&y_title, k.tick, w - 2.0 * PAD);
+        let grow = (tyt.set.size - k.tick).max(0.0);
+        let s = fit(&y_title, tyt.set.size, w - 2.0 * PAD);
         if !s.is_empty() {
-            out.prims.push(text(PAD, top + 6.0, s, k.tick, k.text, "start"));
+            out.prims.push(dressed(
+                text(PAD, top + 6.0 + grow / 2.0, s, tyt.set.size, k.text, "start"),
+                &tyt,
+            ));
         }
-        top += 16.0;
+        top += 16.0 + grow;
     } else {
         top += 6.0;
     }
     let strips = marginals != "none";
     let y0 = top + if strips { STRIP } else { 0.0 };
     let x1 = w - PAD - if strips { STRIP } else { 0.0 };
-    let y1 = h - PAD - 18.0 - if x_title.is_empty() { 0.0 } else { 14.0 };
+    let x_row = if show_x {
+        18.0 + (tx.set.size - k.tick).max(0.0)
+    } else {
+        4.0
+    };
+    let title_row = if x_title.is_empty() {
+        0.0
+    } else {
+        14.0 + (txt.set.size - k.tick).max(0.0)
+    };
+    let y1 = h - PAD - x_row - title_row - bottom;
     if x1 - x0 < 20.0 || y1 - y0 < 20.0 {
         return out;
     }
@@ -245,17 +317,22 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         x1,
         y0,
         y1,
+        lang,
     };
     for (t, l) in f.yd.ticks.iter().zip(&y_labels) {
         let yy = f.sy(*t);
         out.prims.push(line(x0, yy, x1, yy, k.grid, 1.0));
-        out.prims
-            .push(text(x0 - 4.0, yy, l.clone(), k.tick, k.text, "end"));
+        if show_y {
+            out.prims.push(dressed(
+                text(x0 - 4.0, yy, l.clone(), ty.set.size, k.text, "end"),
+                &ty,
+            ));
+        }
     }
-    let x_labels: Vec<String> = f.xd.ticks.iter().map(|t| tick_text(*t, &f.xd)).collect();
+    let x_labels: Vec<String> = f.xd.ticks.iter().map(|t| tick_text(*t, &f.xd, f.lang)).collect();
     let mut widest: f64 = 0.0;
     for l in &x_labels {
-        widest = widest.max(est(l, k.tick));
+        widest = widest.max(est(l, tx.set.size));
     }
     let n_ticks = f.xd.ticks.len();
     let room = if n_ticks > 1 {
@@ -267,23 +344,41 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     for (i, (t, l)) in f.xd.ticks.iter().zip(&x_labels).enumerate() {
         let xx = f.sx(*t);
         out.prims.push(line(xx, y0, xx, y1, k.grid, 1.0));
-        if i % every == 0 {
-            out.prims.push(text(
-                inside(xx, l, k.tick, w),
-                y1 + 9.0,
-                l.clone(),
-                k.tick,
-                k.text,
-                "middle",
+        if i % every == 0 && show_x {
+            out.prims.push(dressed(
+                text(
+                    inside(xx, l, tx.set.size, w),
+                    y1 + 9.0 + (tx.set.size - k.tick) / 2.0,
+                    l.clone(),
+                    tx.set.size,
+                    k.text,
+                    "middle",
+                ),
+                &tx,
             ));
         }
     }
     out.prims.push(line(x0, y1, x1, y1, k.axis, 1.0));
     out.prims.push(line(x0, y0, x0, y1, k.axis, 1.0));
+    if with_legend && !legend_top {
+        legend(
+            &mut out.prims,
+            &k,
+            &groups,
+            &colors,
+            PAD,
+            h - PAD - legend_row + 4.0,
+            w - PAD,
+            &tg,
+        );
+    }
     // the notes: the points left out past the cap, the density view
     let mut notes: Vec<String> = Vec::new();
     if total > MAX_POINTS {
-        let (a, b) = (fmt_fixed(MAX_POINTS as f64, 0), fmt_fixed(total as f64, 0));
+        let (a, b) = (
+            local_num(&fmt_fixed(MAX_POINTS as f64, 0), lang),
+            local_num(&fmt_fixed(total as f64, 0), lang),
+        );
         notes.push(if fr {
             format!("{a} premiers points sur {b}")
         } else {
@@ -292,7 +387,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     }
     let use_density = density == "on" || (density == "auto" && pts.len() as f64 > threshold);
     if use_density {
-        let n = fmt_fixed(pts.len() as f64, 0);
+        let n = local_num(&fmt_fixed(pts.len() as f64, 0), lang);
         notes.push(if fr {
             format!("{n} points, vue de densité")
         } else {
@@ -308,7 +403,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         let s = fit(&notes.join(" · "), k.tick, room);
         if !s.is_empty() {
             out.prims
-                .push(text(x0, h - PAD - 5.0, s, k.tick, k.text, "start"));
+                .push(text(x0, h - PAD - 5.0 - bottom, s, k.tick, k.text, "start"));
         }
     }
     if !x_title.is_empty() {
@@ -317,9 +412,11 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         } else {
             (x1 - x0) / 2.0 - 6.0
         };
-        let s = fit(&x_title, k.tick, room);
+        let s = fit(&x_title, txt.set.size, room);
         if !s.is_empty() {
-            out.prims.push(text(x1, h - PAD - 5.0, s, k.tick, k.text, "end"));
+            let y = h - PAD - 5.0 - bottom - (txt.set.size - k.tick).max(0.0) / 2.0;
+            out.prims
+                .push(dressed(text(x1, y, s, txt.set.size, k.text, "end"), &txt));
         }
     }
     if quadrants {
@@ -451,15 +548,9 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         if r2box.is_some_and(|b| meets(&t.boxed, &b)) {
             continue;
         }
-        out.prims.push(text_w(
-            t.x,
-            t.y,
-            t.s,
-            font_size,
-            k.label,
-            t.anchor,
-            0.0,
-            k.value_weight(),
+        out.prims.push(dressed(
+            text_w(t.x, t.y, t.s, font_size, k.label, t.anchor, 0.0, k.value_weight()),
+            &tl,
         ));
     }
     out
@@ -517,7 +608,7 @@ fn quadrant_marks(p: &mut Vec<Prim>, k: &Look, o: &Value, pts: &[Pt], qx: f64, q
     ];
     for ((key, (x, y, anchor)), c) in keys.iter().zip(at).zip(n) {
         let label = opt_text(o, key, 60);
-        let share = format!("{}%", fmt_fixed((c as f64 / pts.len() as f64) * 100.0, 0));
+        let share = pct_label((c as f64 / pts.len() as f64) * 100.0, 0, f.lang == "fr");
         let full = if label.is_empty() {
             share
         } else {
@@ -728,7 +819,7 @@ fn trend_marks(
     let by = f.sy(ya + dyv * t1);
     p.push(line(ax, ay, bx, by, k.label, 1.5));
     let r2v = if syy > 0.0 { (sxy * sxy) / (sxx * syy) } else { 1.0 };
-    let s = format!("R² = {}", fmt_fixed(r2v, 2));
+    let s = format!("R² = {}", local_num(&fmt_fixed(r2v, 2), f.lang));
     let tw = est(&s, k.tick);
     // above the line's end, below it, a line further up and down, above and below its start,
     // then the plot's top left and bottom right corners: the first place clear of every point

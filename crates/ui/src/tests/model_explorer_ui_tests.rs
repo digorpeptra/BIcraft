@@ -327,3 +327,61 @@ fn a_thin_report_says_its_model_is_published() {
     h.get_by_label_contains("publié dans le service Power BI");
     h.get_by_label_contains("Sales Model");
 }
+
+/// G127: a table's menu holds BIcraft's own partition commands (Desktop shows no partitions):
+/// New partition and Delete partition open their forms on the table and run, Edit partition
+/// opens its form on the table; none is a ribbon button any more.
+#[test]
+fn a_tables_menu_adds_edits_and_deletes_a_partition() {
+    let mut h = model_view("en-US");
+    let partitions = |h: &Harness<'_, App>| -> Vec<String> {
+        snap(h, "/model/tables")
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .find(|t| t["name"] == "Sales")
+            .and_then(|t| t["partitions"].as_array().cloned())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|p| p.as_str().map(str::to_string))
+            .collect()
+    };
+    assert_eq!(partitions(&h).len(), 1);
+    let fill = |h: &mut Harness<'static, App>, id: &str, name: &str, text: &str| {
+        let f = h.state_mut().form.as_mut().expect("the command's form");
+        assert_eq!(f.id, id);
+        let table = f.inputs.iter().find(|i| i.field.name == "table").unwrap();
+        assert_eq!(table.text, "Sales", "the form opens on the table clicked");
+        if let Some(i) = f.inputs.iter_mut().find(|i| i.field.name == name) {
+            i.text = text.to_string();
+        }
+        crate::form::run(h.state_mut());
+        steps(h, 8);
+    };
+    menu(&mut h, "Sales", "New partition");
+    fill(
+        &mut h,
+        "partition.add",
+        "expression",
+        "#table(type table [ProductKey = number, Region = text, Amount = number], {{3, \"N\", 1}})",
+    );
+    assert_eq!(last_sent(&h, "partition.add").unwrap()["table"], "Sales");
+    let two = partitions(&h);
+    assert_eq!(two.len(), 2, "{:?}", h.state().form.as_ref().map(|f| &f.result));
+    h.state_mut().form = None;
+    steps(&mut h, 2);
+    menu(&mut h, "Sales", "Edit partition");
+    assert_eq!(h.state().form.as_ref().map(|f| f.id), Some("partition.set"));
+    h.state_mut().form = None;
+    steps(&mut h, 2);
+    menu(&mut h, "Sales", "Delete partition");
+    let added = two.last().cloned().unwrap();
+    fill(&mut h, "partition.remove", "name", &added);
+    assert_eq!(last_sent(&h, "partition.remove").unwrap()["name"], json!(added));
+    assert_eq!(partitions(&h).len(), 1);
+    let ribbon = crate::ribbon::ribbon_ids();
+    for id in ["partition.add", "partition.set", "partition.remove"] {
+        assert!(!ribbon.contains(&id), "{id} is a ribbon button");
+    }
+}

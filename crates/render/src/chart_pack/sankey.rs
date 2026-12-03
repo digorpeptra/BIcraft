@@ -1,5 +1,5 @@
-//! BIcraft Sankey (docs/formats/chart-pack.md "Sankey"): one level of weighted links from a
-//! source to a destination, nodes in columns by their longest path from a node without incoming
+//! BIcraft Sankey (docs/formats/chart-pack.md "Sankey"): weighted links from a source to a
+//! destination, through the row's steps when it has some (each consecutive pair a link), nodes in columns by their longest path from a node without incoming
 //! links, node heights proportional to the larger of their incoming and outgoing flows, links as
 //! ribbons between cubic Bézier edges, the order within each column set by a fixed number of
 //! barycentre sweeps. A link that skips columns runs through a waypoint in each column between
@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use super::{
     Out, PAD, cell_label, cell_num, cell_text, est, fit, highlighted, hl_num, is_fr, look_of, opt_bool,
-    opt_color, opt_num, options_of, poly, rect, rows_of, text,
+    opt_color, opt_num, options_of, poly, rect, rows_of, text, text_in,
 };
 use crate::look::text_w;
 
@@ -33,8 +33,37 @@ pub const SWEEPS: usize = 4;
 pub const STEPS: usize = 16;
 /// The colour of every link with `linkColor` `fixed` (unless `linkFill` says another).
 pub const FIXED_LINK: &str = "#8C8C8C";
+/// Most step fields (the `steps` role) between a row's source and destination.
+pub const MAX_STEPS: usize = 4;
 /// Nodes with a colour option (`nodeColor1` … `nodeColor12`), in the order seen.
 pub const NODE_COLORS: usize = 12;
+/// Most node colours by value read (`nodeColors`).
+pub const MAX_NAMED_COLORS: usize = 1000;
+
+/// The nodes' colours by value (`nodeColors`: `[[cell, "#RRGGBB"], …]`, the format pane's colour
+/// of a node, saved with the node's value as its selector): each node's text to its colour, the
+/// first one for a text kept.
+pub(crate) fn named_colors(o: &Value) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for pair in o
+        .get("nodeColors")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(MAX_NAMED_COLORS)
+    {
+        let Some(c) = pair.get(1).and_then(Value::as_str).filter(|c| {
+            c.len() == 7 && c.starts_with('#') && c.bytes().skip(1).all(|b| b.is_ascii_hexdigit())
+        }) else {
+            continue;
+        };
+        let name = cell_text(pair.get(0));
+        if !name.is_empty() {
+            out.entry(name).or_insert_with(|| c.to_ascii_uppercase());
+        }
+    }
+    out
+}
 
 struct Node {
     name: String,
@@ -236,7 +265,34 @@ fn note(n: usize, fr: bool) -> String {
     }
 }
 
-/// Lays out `{rows: [[source, destination, weight]], options, lang}` in a `w`×`h` visual.
+/// The path of a row: its source (cell 0), its non-empty steps (cells 3 …, at most
+/// [`MAX_STEPS`]), its destination (cell 1), each with its cell index and its text; empty when
+/// the source or the destination is.
+pub fn path_of(r: &[Value]) -> Vec<(usize, String)> {
+    let s = cell_text(r.first());
+    let d = cell_text(r.get(1));
+    if s.is_empty() || d.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![(0, s)];
+    for k in 3..3 + MAX_STEPS {
+        let t = cell_text(r.get(k));
+        if !t.is_empty() {
+            out.push((k, t));
+        }
+    }
+    out.push((1, d));
+    out
+}
+
+/// Whether the path of a row runs straight from `s` to `t` (one of its links).
+pub fn path_links(r: &[Value], s: &str, t: &str) -> bool {
+    path_of(r)
+        .windows(2)
+        .any(|w| matches!(w, [a, b] if a.1 == s && b.1 == t))
+}
+
+/// Lays out `{rows: [[source, destination, weight, step…]], options, lang}` in a `w`×`h` visual.
 pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let o = options_of(input);
     let node_w = opt_num(o, "nodeWidth", 2.0, 60.0, 12.0);
@@ -248,54 +304,70 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         _ => "source",
     };
     let fixed = opt_color(o, "linkFill", FIXED_LINK);
-    let show_labels = opt_bool(o, "showLabels", true);
     let fr = is_fr(input);
     let k = look_of(input);
-    // 11 in Minimal, a step larger with the modern look's value labels
-    let size = opt_num(o, "fontSize", 8.0, 20.0, 11.0 + k.value - 10.0);
+    // the nodes' names: 11 in Minimal, a step larger with the modern look's value labels
+    let tl = text_in(
+        input,
+        "labels",
+        opt_num(o, "fontSize", 8.0, 20.0, 11.0 + k.value - 10.0),
+        k.label,
+    );
+    let show_labels = tl.shown(opt_bool(o, "showLabels", true));
+    let size = tl.set.size;
     let mut out = Out::default();
     let mut nodes: Vec<Node> = Vec::new();
     let mut node_ix: HashMap<String, usize> = HashMap::new();
     let mut links: Vec<Link> = Vec::new();
     let mut link_ix: HashMap<(usize, usize), usize> = HashMap::new();
     for (i, r) in rows_of(input, MAX_ROWS).into_iter().enumerate() {
-        let s = cell_text(r.first());
-        let d = cell_text(r.get(1));
         let Some(v) = cell_num(r.get(2)) else { continue };
-        if s.is_empty() || d.is_empty() || v <= 0.0 {
+        if v <= 0.0 {
             continue;
         }
-        let Some(si) = node_of(&mut nodes, &mut node_ix, s, || cell_label(input, 0, r.first()), i) else {
-            continue;
-        };
-        let Some(ti) = node_of(&mut nodes, &mut node_ix, d, || cell_label(input, 1, r.get(1)), i) else {
-            continue;
-        };
-        let li = match link_ix.get(&(si, ti)) {
-            Some(&li) => li,
-            None => {
-                if links.len() >= MAX_LINKS {
-                    continue;
-                }
-                link_ix.insert((si, ti), links.len());
-                links.push(Link {
-                    s: si,
-                    t: ti,
-                    value: 0.0,
-                    first: i,
-                    kept: true,
-                    sy: 0.0,
-                    ty: 0.0,
-                    hops: Vec::new(),
-                    hl: None,
-                });
-                links.len() - 1
+        // the row's nodes in order, then each consecutive pair a link of its weight (a node
+        // past MAX_NODES ends the row's path there)
+        let mut hops: Vec<usize> = Vec::new();
+        for (k, name) in path_of(r) {
+            match node_of(
+                &mut nodes,
+                &mut node_ix,
+                name,
+                || cell_label(input, k, r.get(k)),
+                i,
+            ) {
+                Some(x) => hops.push(x),
+                None => break,
             }
-        };
-        if let Some(l) = links.get_mut(li) {
-            l.value += v;
-            if let Some(hv) = hl_num(input, i) {
-                l.hl = Some(l.hl.unwrap_or(0.0) + hv);
+        }
+        for pair in hops.windows(2) {
+            let &[si, ti] = pair else { continue };
+            let li = match link_ix.get(&(si, ti)) {
+                Some(&li) => li,
+                None => {
+                    if links.len() >= MAX_LINKS {
+                        continue;
+                    }
+                    link_ix.insert((si, ti), links.len());
+                    links.push(Link {
+                        s: si,
+                        t: ti,
+                        value: 0.0,
+                        first: i,
+                        kept: true,
+                        sy: 0.0,
+                        ty: 0.0,
+                        hops: Vec::new(),
+                        hl: None,
+                    });
+                    links.len() - 1
+                }
+            };
+            if let Some(l) = links.get_mut(li) {
+                l.value += v;
+                if let Some(hv) = hl_num(input, i) {
+                    l.hl = Some(l.hl.unwrap_or(0.0) + hv);
+                }
             }
         }
     }
@@ -571,10 +643,13 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         }
     }
     let x_of = |col: usize| x0 + col as f64 * step;
-    // a node takes the look's palette colour by its order seen, or its colour option when one is
-    // set (the first twelve); its links coloured by it follow
+    // a node takes its colour by value when one is set, else its colour option by place (the first
+    // twelve), else the look's palette colour by its order seen; its links coloured by it follow
+    let named = named_colors(o);
     let color = |i: usize| {
-        if i < NODE_COLORS {
+        if let Some(c) = nodes.get(i).and_then(|n| named.get(&n.name)) {
+            c.clone()
+        } else if i < NODE_COLORS {
             opt_color(o, &format!("nodeColor{}", i + 1), &k.color(i))
         } else {
             k.color(i)
@@ -783,8 +858,10 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             } else {
                 (nx + node_w + 4.0, "start")
             };
-            out.prims
-                .push(text_w(lx, y, label, size, k.label, anchor, 0.0, weight));
+            out.prims.push(crate::spec::dressed(
+                text_w(lx, y, label, size, k.label, anchor, 0.0, weight),
+                &tl,
+            ));
         }
     }
     if with_note {

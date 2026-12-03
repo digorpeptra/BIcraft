@@ -611,3 +611,163 @@ fn the_header_inside_a_visual_leaves_its_title_clear() {
     let node = h.get_by_label("More options");
     assert_eq!(node.accesskit_node().role(), egui::accesskit::Role::Button);
 }
+
+/// [`session`] with a key influencers visual (`ki`) under the chart.
+fn session_with_key_influencers() -> Session {
+    let mut s = session();
+    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    let r = s
+        .execute(
+            "visual.add",
+            &json!({"page": page, "visual_type": "keyDriversVisual", "x": 20, "y": 400, "width": 600,
+                    "height": 300, "fields": [{"role": "Target", "field": "Sum(Sales[Amount])"},
+                                              {"role": "ExplainBy", "field": "Sales[Region]"}]}),
+        )
+        .unwrap();
+    let made = r["visual"].as_str().unwrap_or_default().to_string();
+    if let Some(v) = s
+        .report
+        .as_mut()
+        .and_then(|r| r.pages.first_mut())
+        .and_then(|p| p.visuals.iter_mut().find(|v| v.name == made))
+    {
+        v.name = "ki".to_string();
+    }
+    s.dirty = false;
+    s.report_dirty = false;
+    s
+}
+
+#[test]
+fn more_options_toggles_the_key_influencers_estimate() {
+    let mut h = app_with(session_with_key_influencers);
+    let mode = |h: &Harness<'_, App>| {
+        h.state()
+            .loaded
+            .as_ref()
+            .and_then(|l| l.snap.pointer("/interaction/key_influencers"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
+    assert_eq!(mode(&h).as_deref(), Some("placeholder"));
+    // another visual's menu has no such entry
+    select(&mut h, "chart");
+    h.get_by_label("More options").click();
+    steps(&mut h, 2);
+    assert!(h.query_by_label("Show BIcraft's estimate").is_none());
+    h.key_press(egui::Key::Escape);
+    steps(&mut h, 2);
+    select(&mut h, "ki");
+    let before = h.state().sent.len();
+    h.get_by_label("More options").click();
+    steps(&mut h, 2);
+    assert!(!marked(&h, "Show BIcraft's estimate"));
+    h.get_by_label("Show BIcraft's estimate").click();
+    steps(&mut h, 4);
+    assert_eq!(
+        last_action(&h),
+        json!({"action": "key_influencers", "mode": "estimate"})
+    );
+    assert_eq!(mode(&h).as_deref(), Some("estimate"));
+    // checked while on; a second click goes back to the placeholder; the report never changes
+    h.get_by_label("More options").click();
+    steps(&mut h, 2);
+    assert!(marked(&h, "Show BIcraft's estimate"));
+    h.get_by_label("Show BIcraft's estimate").click();
+    steps(&mut h, 4);
+    assert_eq!(mode(&h).as_deref(), Some("placeholder"));
+    assert_eq!(h.state().sent.len(), before, "{:?}", sent(&h));
+}
+
+/// Score by Region and Channel, 240 rows: North and Web raise the score (two influencers); on
+/// the page a key influencers visual (`ki`) of Score explained by both.
+fn session_with_influencers() -> Session {
+    let mut csv = String::from("Region,Channel,Score\n");
+    for i in 0..240 {
+        let region = ["North", "South", "East", "West"][i % 4];
+        let channel = ["Web", "Store", "Phone"][(i / 4) % 3];
+        let score = 50
+            + if region == "North" { 20 } else { 0 }
+            + if channel == "Web" { 10 } else { 0 }
+            + (i * 37) % 11;
+        csv.push_str(&format!("{region},{channel},{score}\n"));
+    }
+    let mut s = Session::new();
+    let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+    run(&mut s, "model.new", json!({"name": "Ki"}));
+    run(&mut s, "table.import", json!({"name": "T", "csv": csv}));
+    run(&mut s, "report.new", json!({}));
+    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    let r = run(
+        &mut s,
+        "visual.add",
+        json!({"page": page, "visual_type": "keyDriversVisual", "x": 20, "y": 20, "width": 900,
+               "height": 500, "fields": [{"role": "Target", "field": "Sum(T[Score])"},
+                                         {"role": "ExplainBy", "field": "T[Region]"},
+                                         {"role": "ExplainBy", "field": "T[Channel]"}]}),
+    );
+    let made = r["visual"].as_str().unwrap_or_default().to_string();
+    if let Some(v) = s
+        .report
+        .as_mut()
+        .and_then(|r| r.pages.first_mut())
+        .and_then(|p| p.visuals.iter_mut().find(|v| v.name == made))
+    {
+        v.name = "ki".to_string();
+    }
+    s.dirty = false;
+    s.report_dirty = false;
+    s
+}
+
+/// G33: each influencer row of the estimate is a button in the accessibility tree, named by the
+/// text it shows and marked while drilled into; it takes the keyboard's focus and Enter drills
+/// into it, as a click does.
+#[test]
+fn influencer_rows_are_focusable_buttons_named_by_their_text() {
+    let mut h = app_with(session_with_influencers);
+    h.state_mut()
+        .interact(json!({"action": "key_influencers", "mode": "estimate"}));
+    steps(&mut h, 8);
+    let rows: Vec<String> = h
+        .query_all_by_label_contains(" is ")
+        .filter(|n| n.accesskit_node().role() == egui::accesskit::Role::Button)
+        .map(|n| n.accesskit_node().label().unwrap_or_default().to_string())
+        .collect();
+    assert!(
+        rows.iter().any(|r| r.starts_with("Region is North"))
+            && rows.iter().any(|r| r.starts_with("Channel is Web")),
+        "{rows:?}"
+    );
+    let selected = |h: &Harness<'_, App>| {
+        h.state()
+            .loaded
+            .as_ref()
+            .and_then(|l| l.snap.pointer("/report/pages/0/visuals"))
+            .and_then(Value::as_array)
+            .and_then(|vs| vs.iter().find(|v| v["name"] == "ki"))
+            .map(|v| v["key_influencers"]["selected"].clone())
+            .unwrap_or(Value::Null)
+    };
+    // the first row is marked; another is reached by focus and drilled into with Enter
+    assert!(marked(&h, &rows[0]), "{rows:?}");
+    let other = rows[1].clone();
+    assert!(!marked(&h, &other));
+    h.get_by_label(&other).focus();
+    h.step();
+    assert!(h.get_by_label(&other).is_focused());
+    h.key_press(egui::Key::Enter);
+    steps(&mut h, 6);
+    assert_eq!(
+        last_action(&h)["action"],
+        json!("key_influencers_select"),
+        "{}",
+        last_action(&h)
+    );
+    assert_eq!(selected(&h), json!(1));
+    assert!(marked(&h, &other));
+    assert!(!marked(&h, &rows[0]));
+    // the focus stays on the row, and the change is announced
+    assert!(h.get_by_label(&other).is_focused());
+    assert!(h.state().status.contains(&other), "{}", h.state().status);
+}

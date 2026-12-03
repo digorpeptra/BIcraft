@@ -164,6 +164,8 @@ pub struct Def {
     /// The layout module (`src/<kind>.ts`) and the visual's entry (`src/visual.ts`).
     pub layout_ts: &'static str,
     pub visual_ts: &'static str,
+    /// The text elements whose text cards it has (`crate::visual_runtime::TEXT_PROPS`'s parts).
+    pub text: &'static [&'static str],
 }
 
 /// The TypeScript every visual bundles besides its own.
@@ -187,6 +189,8 @@ fn kinds() -> String {
 
 /// The visual's `capabilities.json`.
 pub(crate) fn capabilities(d: &Def) -> Value {
+    let mut objects = objects_of(props(d));
+    crate::visual_runtime::add_text_objects(&mut objects, d.text);
     let roles: Vec<Value> = d
         .roles
         .iter()
@@ -195,7 +199,7 @@ pub(crate) fn capabilities(d: &Def) -> Value {
     let caps = json!({
         "dataRoles": roles,
         "dataViewMappings": (d.mappings)(),
-        "objects": objects_of(props(d)),
+        "objects": objects,
         "privileges": []
     });
     // `supportsHighlight` where highlights can reach the visual: they come on value columns
@@ -416,10 +420,12 @@ pub(crate) fn values_of<'a>(list: impl Iterator<Item = &'a Prop>, v: &Visual) ->
 /// Adds `bicraft_visual: {kind, options}` to the snapshot object of one of these visuals.
 pub(crate) fn snapshot_fields(o: &mut Map<String, Value>, v: &Visual) {
     if let Some(d) = v.visual_type.as_deref().and_then(def_of_type) {
-        o.insert(
-            "bicraft_visual".into(),
-            json!({"kind": d.kind, "options": options_of(d, v)}),
-        );
+        let mut bv = json!({"kind": d.kind, "options": options_of(d, v)});
+        let text = crate::visual_runtime::text_of(v);
+        if !text.is_empty() {
+            bv["text"] = Value::Object(text);
+        }
+        o.insert("bicraft_visual".into(), bv);
     }
 }
 

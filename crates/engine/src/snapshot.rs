@@ -144,6 +144,13 @@ fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits) -> Va
         .as_ref()
         .map(|m| model_json(m, model_validation.as_ref(), limits))
         .map(|mut v| {
+            // the file's option to ignore the privacy levels applies only once confirmed
+            if let Some(o) = v.as_object_mut() {
+                o.insert(
+                    "ignore_privacy_levels_confirmed".into(),
+                    json!(s.privacy.ignore_confirmed),
+                );
+            }
             // where the Model view's cards sit (diagram_layout.rs)
             if let (Some(o), Some(d)) = (v.as_object_mut(), crate::diagram_layout::snapshot(s)) {
                 o.insert("diagram".into(), d);
@@ -250,6 +257,7 @@ fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits) -> Va
         "source": source_json(s),
         "dirty": {"model": s.dirty, "report": s.report_dirty, "queries": crate::dax_queries::unsaved(s)},
         "dax_queries": crate::dax_queries::snapshot(s),
+        "tmdl_scripts": crate::dax_queries::snapshot_of(s, crate::dax_queries::View::Tmdl),
         "last_command": s.last_command_now(),
         "ui": s.ui_language_now().snapshot_json(),
         "display_culture": null,
@@ -417,10 +425,11 @@ fn model_json(
         .find(|a| a.name == "__PBI_TimeIntelligenceEnabled")
         .map(|a| a.value.trim() == "1");
     o.insert("auto_date_time".into(), json!(auto_date));
-    // Options › Privacy: the file ignores the privacy levels (`source.firewall`)
+    // Options › Privacy: the file asks to ignore the privacy levels (`source.firewall`); the
+    // session says whether the user confirmed it (`Session::snapshot`)
     o.insert(
         "ignore_privacy_levels".into(),
-        json!(crate::source_settings::ignores_levels(m)),
+        json!(crate::source_settings::file_ignores_levels(m)),
     );
     o.insert("tables".into(), Value::Array(tables));
     o.insert("relationships".into(), Value::Array(relationships));
@@ -1164,7 +1173,7 @@ fn page_json(
                 o.insert("data_state".into(), ds);
                 details::add(o, v, extras.model);
                 // after the details: a button's state images go into its `button` object
-                images::visual_fields(o, p, v, extras.images.as_deref());
+                images::visual_fields(o, p, v, extras.images.as_deref(), extras.theme.as_ref());
                 // a shape map's custom map, decoded (docs/formats/maps.md)
                 if let Some(m) = crate::shape_maps::snapshot(r, v) {
                     o.insert("shape_map".into(), m);

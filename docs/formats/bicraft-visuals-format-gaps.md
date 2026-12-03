@@ -136,6 +136,52 @@ labels, axis text and titles, legend position, then the rest.
 - The 13 other visuals were rebuilt with the new runtime (versions raised), their cards unchanged:
   the per-visual lists above remain open (G119).
 
+## Added on 2026-12-02 (G119, the 13 other visuals)
+
+Every BIcraft visual now has the shared text cards for the text it draws, with the same property
+names as the Spec visual; each layout reads them in both its TypeScript and its Rust twin
+(`textOpts` / `text_opts`, BIcraft's own code), and the golden files hold a "text" case per
+visual (`text_*`). A card the visual already had (Data labels, Legend) keeps its name and its
+own rows, and takes the text rows; a row of the visual that wrote the same property (the label
+size, the legend switch) gives way to the text card's.
+
+| Visual | Data labels | X axis | Y axis | Legend | Also |
+|---|---|---|---|---|---|
+| Histogram | counts: show, font, colour, units, decimals | bin edges | counts | – | – |
+| Bullet | values | category names | value scale | – | – |
+| Box plot | – | category names | value scale | – | – |
+| Dumbbell / slope | values (slope: name and value) | category names | value scale | start and end names (slope: the column heads) | – |
+| Org chart | values (show, colour, units, decimals) and the font of names and values | – | – | – | – |
+| Venn | counts | – | – | set names (show, font, colour) | legend position |
+| Marimekko | shares (decimals of the percentage) | category names | percentage scale | series names | legend position |
+| Calendar heatmap | – | month and weekday names | – | the scale's end values | – |
+| Sankey | node names (no units or decimals rows) | – | – | – | – |
+| Scatter+ | point names (no units or decimals rows) | values, title | values (units, decimals), title | groups | legend position, X and Y axis start and end |
+| Line / Area+ | values | dates or categories | values | series names | legend position, Y axis start and end |
+| Waterfall+ | values (before the `+` sign of a step) | category names | values | – | Y axis start and end |
+| Gauge / KPI+ | the value (callout) | – | – | – | – |
+
+- **Defaults unchanged.** Without a setting each text keeps the size and colour the look gives
+  it, so every earlier golden case draws the same. A larger size takes room beyond the look's:
+  an axis row, a legend row or a label gutter grows by what the larger text needs, never less.
+- **Display units and decimals** apply only when set (the field's format string otherwise,
+  "Kept on purpose"); automatic units follow the largest magnitude of the axis or of the
+  labelled values.
+- **Show switches.** A hidden axis drops its labels and the room they took; a hidden legend
+  drops its row; hidden data labels are the same as the visual's own labels switch off. Turning
+  the Data labels switch on where the visual's mode is none draws the top points on Scatter+ and
+  the values on Waterfall+; Line / Area+ keeps its mode (none stays none, as its own Labels card
+  sets it).
+- **Legend position** (`legend.position`, Top or Bottom) on Line / Area+, Scatter+, Marimekko
+  and Venn; **axis range** (`valueAxis.start` / `end`, Scatter+'s `categoryAxis.start` / `end`):
+  BIcraft's own reading is that marks outside a fixed range are not clipped, as the Spec
+  visual's `min` / `max` already behaved.
+- **Left.** Legend position on the calendar and the dumbbell; axis titles beyond Scatter+;
+  gridline options; the bullet's scale as constants; box plot value labels; legend titles; the
+  Spec visual's legend position and axis range in the pane (in its spec JSON only); measured
+  text widths for a font family (widths are estimated from character counts). Not yet opened in
+  Power BI Desktop: the 13 visuals' new cards and options.
+
 ## Kept on purpose
 
 - **Small sizes.** BIcraft's visuals keep drawing at very small sizes: axes, labels and legends
@@ -150,3 +196,26 @@ labels, axis text and titles, legend position, then the rest.
   ([visual-look.md](visual-look.md)); a font family option names a font, it does not embed one.
 - **General cards stay Desktop's.** Title, background, border, shadow, header icons and tooltips
   are not duplicated as visual options.
+
+## Seen in Desktop
+
+Power BI Desktop 2.160.1151.0 (Store edition, French UI), 2026-12-02, from a PBIX `bicraft` wrote
+(synthetic data), each visual selected and its Format visual tab opened by input events, the
+card headers read from the pane's DOM text:
+
+| Visual | Cards listed |
+|---|---|
+| Spec | Spécification, Étiquettes de données, Axe X, Axe Y, Légende, Style |
+| Line / Area+ | Lignes, Couleurs des séries, Aire, Bande, Seuil (three), Règle de couleur (three), Prévision, Étiquettes, Axes, Légende, Axe Y, Axe X, Style |
+| Waterfall+ | Cascade, Couleurs, Étiquettes, Cible, Axe Y, Axe X, Style |
+| Gauge / KPI+ | Jauge, Échelle, Couleurs, Étiquettes de données, Style |
+| Sankey | Nœuds, Couleurs des nœuds (a swatch per node, named after it), Liens, Étiquettes, Style |
+| Org chart | Nœuds, Arbre, Étiquettes de données, Style |
+| Histogram | Intervalles, Couleurs, Étiquettes de données, Axe X, Axe Y, Style |
+| Box plot | Boîtes, Couleurs, Axe X, Axe Y, Style |
+| Venn | Ensembles, Nombres, Légende, Style |
+
+On the Gauge / KPI+, Italique and Décimales 1 set in the Étiquettes de données card drew the value
+as `15,0` in italics; Desktop's save wrote them in `labels` as `italic` `true` and
+`labelPrecision` `1L` (literals), and `bicraft-cli render` drew the saved file the same. The
+bullet, dumbbell, Marimekko, calendar and Scatter+ were not opened in this round.

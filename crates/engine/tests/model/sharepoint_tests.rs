@@ -182,7 +182,7 @@ fn data_source_settings_list_credentials_and_privacy_levels() {
     let mut s = session();
     let v = run(&mut s, "source.settings", json!({}));
     assert_eq!(v["sources"], json!([]), "{v}");
-    assert_eq!(v["firewall"], false);
+    assert_eq!(v["firewall"], true, "the firewall runs with no level set");
     // a credential for the parent path covers the site
     token(&mut s, &srv.url("/sites"));
     run(

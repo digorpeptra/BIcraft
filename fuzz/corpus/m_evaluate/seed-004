@@ -1,0 +1,1 @@
+Text.Combine(List.Generate(() => 1, each _ < 20, each _ * 3, each Text.From(_)), ",")

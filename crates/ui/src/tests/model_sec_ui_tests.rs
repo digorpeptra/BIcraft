@@ -58,9 +58,7 @@ pub(super) fn app_with(lang: &str, session: fn() -> Session) -> Harness<'static,
         }
     }
     steps(&mut h, 2);
-    if let Some(v) = crate::ribbon::view_of(RTab::Model) {
-        h.state_mut().show_tab(v);
-    }
+    h.state_mut().show_tab(crate::app::Tab::Model);
     h.state_mut().ribbon_tab = RTab::Model;
     steps(&mut h, 3);
     h

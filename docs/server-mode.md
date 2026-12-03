@@ -234,6 +234,35 @@ runs every engine command (with no parameters and with existing, missing, broken
 output paths), the path-naming tools, the viewer's state and the file routes, and fails on any
 answer containing the server's folder.
 
+## Exports from the viewer (2026-12-02)
+
+`visual.export_data` and `report.export_pdf` take `out` as an option: without it nothing is
+written and the answer carries the file (`name`, `media_type`, `data` in base64, at most
+64 MB). Their policy is read-only unless `out` (`docs/auth.md`, "Roles"), so a reader may run
+them over MCP without `out`, never into the workspace; with `out` they write under the
+workspace root and are editor-only, as before.
+
+The viewer page (`/w/<id>/view/`) offers a visual's More options › Export data and the page
+bar's Export to PDF to editors and readers. The page posts `{action: "export_data" |
+"export_pdf", …}` to `POST …/api/interact?v=<view>` (token and origin checks as for any
+interaction); the server maps it to the command (`bicraft_engine::view_export_request`), runs
+`Session::reader_check` for a reader (and for a reader's document view), then
+`Session::export_view` on the session the view reads (a reader: the saved state) under the
+view's own state: its slicers, selections and View as, so a reader who chose View as exports
+only the role's rows. The report's Export data setting (`exportDataMode`) holds for every
+role. The file is kept in memory and offered to that view only at `GET
+…/api/download/<id>?v=<view>` (the view's owner, its token; 10 minutes; at most 8 files and
+128 MB per workspace, the oldest dropped first); nothing is written into the workspace.
+Code: `crates/mcp/src/http/viewer.rs` ("Exports"), `crates/engine/src/export_data.rs`; test
+`readers_export_data_and_pdf_from_their_own_view_within_the_policy`
+(`crates/mcp/tests/http_viewer.rs`).
+
+Not there: the server has no row-level security of its own (a reader's View as is the reader's
+choice, as in Desktop's View as, not an enforced role); the browser app (`…/view/app/`) still
+exports by writing into the workspace (`out`), so its exports are an editor's; Desktop's
+per-visual switch that turns Export data off is not documented in the public PBIR schemas or
+`docs/formats/`, so it is neither read nor written (the report-level `exportDataMode` is).
+
 ## Left for later lots
 - A memory budget mandatory in server mode, caps on DAX `timeout_ms` and batch length (security
   item 3) are separate.

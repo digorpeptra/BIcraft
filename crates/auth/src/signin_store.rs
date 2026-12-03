@@ -5,8 +5,9 @@
 //! - **Windows**: the Windows Credential Manager (generic credentials of the user, protected by
 //!   the OS with the user's logon), through `windows-native-keyring-store`. A record is cut into
 //!   chunks of at most [`CHUNK`] bytes, the Credential Manager's limit for one credential.
-//! - **Elsewhere**: one file per source in `$XDG_CONFIG_HOME/bicraft/sign-ins` (else
-//!   `~/.config/bicraft/sign-ins`), the folder created `0700` and each file written `0600`, so
+//! - **Elsewhere**: one file per source in `~/Library/Application Support/BIcraft/sign-ins`
+//!   on macOS, `$XDG_CONFIG_HOME/bicraft/sign-ins` (else `~/.config/bicraft/sign-ins`) on Linux,
+//!   the folder created `0700` and each file written `0600`, so
 //!   only the user (and root) can read it. The file is not encrypted: a key stored beside it
 //!   would protect nothing more than its permissions do.
 //! - [`MemoryStore`] for tests and for callers that keep nothing.
@@ -294,19 +295,12 @@ pub mod files {
     }
 
     impl FileStore {
-        /// `$XDG_CONFIG_HOME/bicraft/sign-ins`, else `$HOME/.config/bicraft/sign-ins`.
+        /// `sign-ins` in the settings folder: `~/Library/Application Support/BIcraft/sign-ins` on
+        /// macOS, `$XDG_CONFIG_HOME/bicraft/sign-ins` (else `$HOME/.config/bicraft/sign-ins`)
+        /// elsewhere.
         pub fn default_dir() -> Self {
-            let base = bicraft_env::var_os("XDG_CONFIG_HOME")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .or_else(|| {
-                    bicraft_env::var_os("HOME")
-                        .filter(|v| !v.is_empty())
-                        .map(|h| PathBuf::from(h).join(".config"))
-                });
             Self {
-                dir: base.map(|b| b.join("bicraft").join("sign-ins")),
+                dir: bicraft_env::app_dir(bicraft_env::Folder::Config).map(|b| b.join("sign-ins")),
             }
         }
 

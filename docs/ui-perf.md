@@ -244,8 +244,106 @@ What changed:
   with the result instead: at most 2,000,000 groups a visual, the reason naming that cap. View as
   keeps its own 2,000,000-row cap.
 
+## Measured on 2026-12-02: the release build, memory, the diagram and a soak (G70)
+
+**Measured** on the same Windows 11 laptop (AMD Ryzen AI 9 365, 20 threads, 31 GB, about 16 GB
+free), rustc 1.99.0, egui_kittest 0.37.0, in the **release profile itself** (`cargo test
+--release`: opt-level 3, thin LTO, one codegen unit), each test alone (`--test-threads 1`); two
+or three other agents' `rustc` processes were running, the processor at 4–22 % before the runs
+(66 % before the 1,500-action soak and the open runs). Two runs each unless said. BIcraft's own
+numbers only; frames are egui's pass and tessellation (no GPU).
+
+New in `speed_ui_tests.rs`:
+
+- **Memory**: the process's working set and its peak after opening and at the end (Linux:
+  `VmRSS`, `VmHWM`; Windows: `Get-Process` of the test process).
+- **A saved baseline**: `BICRAFT_UI_BENCH_OUT=FILE` writes a run's measures as JSON;
+  `BICRAFT_UI_BASELINE=FILE` compares the next run with it and prints each measure, "slower"
+  when over 1.5 times its baseline and 2 ms more (slowest frames printed, never flagged). It never
+  fails a run: the load of a shared machine moves the numbers more than that (a run at 66 %
+  load flagged a slowest page tab at 2.1 times and the Power Query preview at 1.6 times).
+- **The Model view's diagram** (`a_model_of_hundreds_of_tables_stays_responsive`): a model of
+  300 tables of six columns related in a tree, the diagram drawn whole, idle (and asking for no
+  further frame), panned, zoomed, a card dragged.
+- **A soak** (`random_input_keeps_the_window_responsive`): seeded random clicks, drags, keys,
+  typing, wheel, page tabs, undo and view switches over the 8-page report (20,000 rows); every
+  ten actions no command or page drawing ended in an internal error and the mean frame is under
+  250 ms; at the end every call is answered. 150 actions in the gate, 1,500 nightly
+  (`BICRAFT_UI_SOAK_ACTIONS`, `BICRAFT_UI_SOAK_SEED`; [ci.md](ci.md)). Its first long run found
+  a fault of the test itself (a page renamed or deleted by the random input), not of the app.
+
+| Measure (release) | 100,000 rows | 1,000,000 rows |
+|---|---|---|
+| First snapshot | 60–62 ms | 60–63 ms |
+| First page drawn with its data | 0.69–0.71 s | 6.9–7.1 s |
+| Idle frame, median (max) | 2.0–2.7 ms (25–45 ms) | 3.9–4.0 ms (7–29 ms) |
+| Page tab, click to drawn (median of 3) | 72–82 ms | 105–115 ms |
+| Drag frame, median; release to drawn | 2.1–2.3 ms; 78 ms | 4.5–5.1 ms; 103–107 ms |
+| Resize frame, median; release to drawn | 1.7–2.3 ms; 51–72 ms | 3.7 ms; 76–79 ms |
+| Field dragged onto a visual: release to bound; to drawn | 31–34 ms; 51–59 ms | 47–49 ms; 80–83 ms |
+| Format visual, click to read | 9.5–10 ms | 15 ms |
+| Formula bar frame while typing, median | 1.5–1.7 ms | 3.0–3.2 ms |
+| Data view: switch to first rows; scroll frame, median; scrolled rows read | 33 ms; 1.1 ms; 14–17 ms | 284–289 ms; 1.1–1.2 ms; 36–45 ms |
+| Transform data, click to preview; editor frame, median | 29–30 ms; 3.6–5.1 ms | 45–51 ms; 5.9–6.7 ms |
+| Working set after opening (peak) | 62–76 MiB (82–96 MiB) | 102 MiB (597–605 MiB) |
+| Working set at the end (peak) | 111–119 MiB (111–139 MiB) | 177 MiB (597–605 MiB) |
+
+The million-row peak is the generated table's M evaluation at open (the report has no stored
+data); the window itself holds about 100–180 MiB.
+
+| Model view, 300 tables (release) | |
+|---|---|
+| Switch to the diagram, drawn | 59–68 ms |
+| Idle frame, median (p95) | 13.1–13.5 ms (17–19 ms) |
+| Panning frame, median | 12.1–12.2 ms |
+| Zooming frame, median | 8.6–9.5 ms |
+| Dragging a card (laid out again each move), median | 13.3–13.6 ms |
+| Working set at the end (peak) | 186 MiB (188 MiB) |
+
+| Soak (release) | 150 actions (two runs) | 1,500 actions (one run, 66 % load) |
+|---|---|---|
+| Frames | 609 | 6,012 |
+| Frame median, p95, max | 3.1–3.8 ms, 8.9 ms, 53–62 ms | 8.4 ms, 34 ms, 118 ms |
+| Working set after opening → at the end (peak) | 58–59 → 91 MiB (93–94 MiB) | 73 → 112 MiB (115 MiB) |
+
+Opening from disk (`open_speed_tests`, release, `BICRAFT_OPEN_BENCH_ROWS=1000000,10000000`):
+
+| File | First snapshot | Page 1 drawn (no data yet) | Page 1 drawn with its data | Rendering page 1 |
+|---|---|---|---|---|
+| 1,000,000 rows, `.pbix` | 48–74 ms | 46–57 ms | 99–137 ms | 61–83 ms |
+| 1,000,000 rows, `.pbip` | 50–67 ms | 36–42 ms | 162–220 ms | 58–81 ms |
+| 10,000,000 rows, `.pbix` | 112–151 ms | 171–178 ms | 294–364 ms | 68–115 ms |
+| 10,000,000 rows, `.pbip` | 293–296 ms | 35 ms | 392–457 ms | 61–77 ms |
+
+Reading the tables:
+
+- **No regression** against the release-like numbers of 2026-11-19 and 2026-11-25: every frame
+  of the report stays under 10 ms at the median at both sizes; latencies are lower in the release
+  build (Transform data 0.55–0.99 s in the test profile on 2026-11-19, 29–51 ms now with the
+  first-rows preview of 2026-12-01).
+- **The diagram is the heaviest view**: an idle frame of 13 ms with 300 tables in view, against
+  2–4 ms for the report. Timed by hand in the test profile, about a quarter is the Model pane on
+  the right, which lays out every row of its tree each frame, a third the canvas (cards and
+  relationship lines in view only), the rest the tessellation of the cards' shapes and text.
+  It stays under a 60 Hz frame at the median and asks for no frame when idle, so it was not
+  changed; laying out only the Model pane's rows in view would take its quarter off.
+- **Memory** grows with what was opened and shown (pages, the Data view's rows, the Power Query
+  preview), then stays: the soak's working set is the same order after 150 and 1,500 actions
+  (91 and 112 MiB).
+
+The row-by-row fallback's cap (`crates/engine/src/preview.rs`, `count_group`): without a memory
+limit it still makes at most 2,000,000 groups a visual (what grows per group is kept, not
+streamed); **under a memory limit** (`BICRAFT_MEMORY_LIMIT`, [beyond-ram.md](beyond-ram.md))
+each group is counted against it instead (512 bytes a group, an estimate of its key, index,
+values and output row, reserved 16,384 groups at a time in the session's pool as query memory and
+given back after the evaluation), so a visual makes as many groups as the limit admits, up to the
+group numbers' range; over it the reason names the limit
+(`under_a_memory_limit_the_fallback_makes_the_groups_it_admits`, seen failing with the old cap).
+A top N kept while grouping would not lift the cap: every group's aggregate needs every row.
+
 ## Not covered
 
-See [gaps.md](gaps.md) G70: release-build numbers, the GPU and the OS event loop, the browser shell,
-the Model view's diagram on a large model, memory, a saved baseline to compare runs, a soak of
-random input as DeckCraft's, Linux numbers.
+See [gaps.md](gaps.md) G70: the GPU and the OS event loop (kittest has neither), the browser
+shell (wasm32), the soak driven through the running desktop app's control channel (the soak runs
+in kittest), Linux numbers, the row-by-row fallback's groups without a memory limit and View as's
+2,000,000-row cap.

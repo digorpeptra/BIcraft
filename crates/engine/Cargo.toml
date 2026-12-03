@@ -21,6 +21,8 @@ bicraft-data.workspace = true
 bicraft-mlang.workspace = true
 bicraft-databricks.workspace = true
 bicraft-snowflake.workspace = true
+bicraft-postgres.workspace = true
+bicraft-mysql.workspace = true
 bicraft-sqlserver.workspace = true
 bicraft-webdata.workspace = true
 # the OAuth 2.0 sign-in of the connectors and where sign-ins are remembered (signin.rs)
@@ -63,6 +65,10 @@ memchr = "2.8"
 roxmltree = "0.21"
 # the scripted TDS server of the SQL Server connector tests
 bicraft-sqlserver = { workspace = true, features = ["fake-server"] }
+# the scripted PostgreSQL server of the PostgreSQL connector tests
+bicraft-postgres = { workspace = true, features = ["fake-server"] }
+# the scripted MySQL server of the MySQL connector tests
+bicraft-mysql = { workspace = true, features = ["fake-server"] }
 # the test HTTP server of the Web and OData connector tests
 bicraft-webdata = { workspace = true, features = ["fake-server"] }
 # the local OAuth 2.0 provider of the sign-in tests

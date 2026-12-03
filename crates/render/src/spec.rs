@@ -45,6 +45,10 @@ const TEXT: &str = "#555555";
 const MS_PER_DAY: f64 = 86_400_000.0;
 /// Most axis ticks.
 const MAX_TICKS: usize = 50;
+/// Most small-multiple panels drawn (the rest are named in the notice line).
+pub const MAX_PANELS: usize = 36;
+/// Most columns of a small-multiple grid.
+pub const MAX_FACET_COLUMNS: usize = 12;
 /// Most points of a line drawn with a marker on each (Modern and Bold).
 const MAX_LINE_DOTS: usize = 40;
 
@@ -104,6 +108,12 @@ pub struct Mark {
     pub label: Option<Ref>,
     pub opacity: f64,
     pub decimals: Option<u32>,
+    /// A bar stacked on the stacked bars before it (positive values above, negative below).
+    pub stack: bool,
+    /// A stacked bar of a 100 % stack: segments are shares of the row's stacked values.
+    pub percent: bool,
+    /// `y` (and `y2`) read on the right axis (`spec.y2`).
+    pub right: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,6 +133,32 @@ pub struct Axis {
     pub max: Option<f64>,
     pub zero: bool,
     pub padding: f64,
+    /// The order of a band scale's rows (none: the data view's).
+    pub sort: Option<Sort>,
+}
+
+/// A band scale's row order: by a field or by the stacked bars' total, ascending or
+/// descending.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sort {
+    pub by: SortBy,
+    pub descending: bool,
+}
+
+/// What a band scale's rows are sorted by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortBy {
+    Field(Ref),
+    /// The sum of the stacked bars' values at the row.
+    Stack,
+}
+
+/// Small multiples (docs/formats/spec-visual.md "Small multiples"): the grid's columns (none:
+/// about a square grid) and whether each panel has scales of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Facet {
+    pub columns: Option<usize>,
+    pub independent: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -139,8 +175,12 @@ pub struct Spec {
     pub text: Value,
     pub x: Axis,
     pub y: Axis,
+    /// The right axis of the marks whose `y` says `"axis": "right"`.
+    pub y2: Axis,
     pub legend: Option<bool>,
     pub marks: Vec<Mark>,
+    /// The small multiples' options (panels are drawn when the `facet` role has a field).
+    pub facet: Facet,
 }
 
 impl Spec {
@@ -286,11 +326,17 @@ fn ref_of(v: &Value, at: &str) -> Result<Ref, String> {
     })
 }
 
-fn enc_of(v: &Value, at: &str) -> Result<Enc, String> {
+/// A position encoding; `axis`: whether it may name its y axis (a mark's `y`).
+fn enc_of(v: &Value, at: &str, axis: bool) -> Result<Enc, String> {
     match v {
         Value::String(_) => Ok(Enc::Field(ref_of(v, at)?)),
         Value::Object(o) => {
-            keys(o, &["field", "value"], at)?;
+            let allowed: &[&str] = if axis {
+                &["field", "value", "axis"]
+            } else {
+                &["field", "value"]
+            };
+            keys(o, allowed, at)?;
             match (o.get("field"), o.get("value")) {
                 (Some(f), None) => Ok(Enc::Field(ref_of(f, &format!("{at}.field"))?)),
                 (None, Some(Value::String(s))) => Ok(Enc::Text(text_of(&Value::String(s.clone()), at)?)),
@@ -310,7 +356,7 @@ fn mark_of(v: &Value, i: usize) -> Result<Mark, String> {
     keys(
         o,
         &[
-            "type", "name", "x", "y", "x2", "y2", "color", "size", "label", "opacity", "decimals",
+            "type", "name", "x", "y", "x2", "y2", "color", "size", "label", "opacity", "decimals", "stack",
         ],
         &at,
     )?;
@@ -327,7 +373,9 @@ fn mark_of(v: &Value, i: usize) -> Result<Mark, String> {
         }
     };
     let enc = |k: &str| -> Result<Option<Enc>, String> {
-        o.get(k).map(|v| enc_of(v, &format!("{at}.{k}"))).transpose()
+        o.get(k)
+            .map(|v| enc_of(v, &format!("{at}.{k}"), k == "y"))
+            .transpose()
     };
     let rule = kind == MarkType::Rule;
     let x = match enc("x")? {
@@ -425,6 +473,29 @@ fn mark_of(v: &Value, i: usize) -> Result<Mark, String> {
         .get("name")
         .map(|v| text_of(v, &format!("{at}.name")))
         .transpose()?;
+    let (stack, percent) = match o.get("stack") {
+        None => (false, false),
+        Some(Value::String(s)) if s == "percent" => (true, true),
+        Some(Value::Bool(b)) => (*b, false),
+        Some(_) => return Err(format!("{at}.stack: true, false or \"percent\" (a 100 % stack)")),
+    };
+    let right = match o.get("y").and_then(|y| y.get("axis")) {
+        None => false,
+        Some(a) => match a.as_str() {
+            Some("left") => false,
+            Some("right") => true,
+            _ => return Err(format!("{at}.y.axis: left or right")),
+        },
+    };
+    if right && stack {
+        return Err(format!("{at}.y.axis: stacked bars use the left axis"));
+    }
+    if stack && kind != MarkType::Bar {
+        return Err(format!("{at}.stack: only bars stack"));
+    }
+    if stack && (!matches!(y, Some(Enc::Field(Ref::Value(_)))) || o.contains_key("y2")) {
+        return Err(format!("{at}: a stacked bar takes `y` as a measure and no `y2`"));
+    }
     Ok(Mark {
         kind,
         name: name.filter(|n| !n.trim().is_empty()),
@@ -437,6 +508,9 @@ fn mark_of(v: &Value, i: usize) -> Result<Mark, String> {
         label,
         opacity,
         decimals,
+        stack,
+        percent,
+        right,
     })
 }
 
@@ -450,6 +524,7 @@ fn axis_of(v: Option<&Value>, at: &str, is_x: bool) -> Result<Axis, String> {
         max: None,
         zero: !is_x,
         padding: 0.2,
+        sort: None,
     };
     let Some(v) = v else {
         return Ok(a);
@@ -459,7 +534,9 @@ fn axis_of(v: Option<&Value>, at: &str, is_x: bool) -> Result<Axis, String> {
         .ok_or_else(|| format!("{at}: an object is needed"))?;
     keys(
         o,
-        &["scale", "axis", "title", "grid", "min", "max", "zero", "padding"],
+        &[
+            "scale", "axis", "title", "grid", "min", "max", "zero", "padding", "sort",
+        ],
         at,
     )?;
     if let Some(s) = o.get("scale") {
@@ -492,7 +569,60 @@ fn axis_of(v: Option<&Value>, at: &str, is_x: bool) -> Result<Axis, String> {
     if let Some(v) = o.get("padding") {
         a.padding = num_of(v, &format!("{at}.padding"), 0.0, 0.9)?;
     }
+    if let Some(v) = o.get("sort") {
+        let sat = format!("{at}.sort");
+        if !is_x {
+            return Err(format!("{sat}: only the x axis sorts its categories"));
+        }
+        let so = v
+            .as_object()
+            .ok_or_else(|| format!("{sat}: {{field, order?}} is needed"))?;
+        keys(so, &["field", "order"], &sat)?;
+        let by = match so.get("field") {
+            Some(Value::String(f)) if f == "stack" => SortBy::Stack,
+            f => SortBy::Field(
+                f.and_then(Value::as_str)
+                    .and_then(parse_ref)
+                    .ok_or_else(|| {
+                        format!(
+                            "{sat}.field: `category`, `value`, `value.N` (N from 0 to {}) or `stack` (the stacked bars' total)",
+                            MAX_VALUES - 1
+                        )
+                    })?,
+            ),
+        };
+        let descending = match so.get("order").map(Value::as_str) {
+            None | Some(Some("ascending")) => false,
+            Some(Some("descending")) => true,
+            Some(_) => return Err(format!("{sat}.order: ascending or descending")),
+        };
+        a.sort = Some(Sort { by, descending });
+    }
     Ok(a)
+}
+
+/// The spec's `facet` (small multiples' options), checked.
+fn facet_of(v: Option<&Value>) -> Result<Facet, String> {
+    let Some(v) = v else {
+        return Ok(Facet::default());
+    };
+    let o = v.as_object().ok_or("spec.facet: an object is needed")?;
+    keys(o, &["columns", "scales"], "spec.facet")?;
+    let columns = match o.get("columns") {
+        None => None,
+        Some(c) => Some(
+            c.as_f64()
+                .filter(|n| n.fract() == 0.0 && *n >= 1.0 && *n <= MAX_FACET_COLUMNS as f64)
+                .map(|n| n as usize)
+                .ok_or_else(|| format!("spec.facet.columns: a whole number from 1 to {MAX_FACET_COLUMNS}"))?,
+        ),
+    };
+    let independent = match o.get("scales").map(Value::as_str) {
+        None | Some(Some("shared")) => false,
+        Some(Some("independent")) => true,
+        Some(_) => return Err("spec.facet.scales: shared or independent".into()),
+    };
+    Ok(Facet { columns, independent })
 }
 
 /// Parses and checks a spec (docs/formats/spec-visual.md).
@@ -501,7 +631,8 @@ pub fn parse(v: &Value) -> Result<Spec, String> {
     keys(
         o,
         &[
-            "$schema", "version", "padding", "palette", "style", "text", "x", "y", "legend", "marks",
+            "$schema", "version", "padding", "palette", "style", "text", "x", "y", "y2", "legend", "marks",
+            "facet",
         ],
         "spec",
     )?;
@@ -530,6 +661,17 @@ pub fn parse(v: &Value) -> Result<Spec, String> {
     let text = text_set_of(o.get("text"))?;
     let x = axis_of(o.get("x"), "spec.x", true)?;
     let y = axis_of(o.get("y"), "spec.y", false)?;
+    let mut y2 = axis_of(o.get("y2"), "spec.y2", false)?;
+    if o.get("y2").and_then(|v| v.get("grid")).is_none() {
+        // the left axis draws the gridlines
+        y2.grid = false;
+    }
+    let facet = facet_of(o.get("facet"))?;
+    if x.sort.is_some() && x.scale != ScaleKind::Band {
+        return Err(
+            "spec.x.sort: only a band scale sorts (a linear or time scale places rows by their value)".into(),
+        );
+    }
     let legend = match o.get("legend") {
         None => None,
         Some(v) => Some(bool_of(v, "spec.legend")?),
@@ -586,6 +728,32 @@ pub fn parse(v: &Value) -> Result<Spec, String> {
             return Err(format!("{at}: a rect on a linear or time x scale needs `x2`"));
         }
     }
+    // a 100 % stack: every stacked bar stacks the same way, and the left axis is in percent
+    let percent = marks.iter().find(|m| m.stack).is_some_and(|m| m.percent);
+    for (i, m) in marks.iter().enumerate() {
+        if m.stack && m.percent != percent {
+            return Err(format!(
+                "marks[{i}].stack: every stacked bar of a spec stacks the same way (true or \"percent\")"
+            ));
+        }
+        let measure = |e: &Option<Enc>| matches!(e, Some(Enc::Field(Ref::Value(_))));
+        if percent && !m.stack && !m.right && (measure(&m.y) || measure(&m.y2)) {
+            return Err(format!(
+                "marks[{i}]: the left axis of a 100 % stack is in percent: put this mark on the right axis (\"y\": {{\"field\": …, \"axis\": \"right\"}})"
+            ));
+        }
+    }
+    if o.contains_key("y2") && !marks.iter().any(|m| m.right) {
+        return Err(
+            "spec.y2: no mark reads the right axis (give a mark \"y\": {\"field\": …, \"axis\": \"right\"})"
+                .into(),
+        );
+    }
+    if x.sort.is_some_and(|s| s.by == SortBy::Stack) && !marks.iter().any(|m| m.stack) {
+        return Err(
+            "spec.x.sort.field: `stack` sorts by the stacked bars' total, and no mark has `stack`".into(),
+        );
+    }
     Ok(Spec {
         padding,
         palette,
@@ -594,8 +762,10 @@ pub fn parse(v: &Value) -> Result<Spec, String> {
         text,
         x,
         y,
+        y2,
         legend,
         marks,
+        facet,
     })
 }
 
@@ -740,11 +910,14 @@ pub struct SpecData {
     /// titles).
     pub cat_name: String,
     pub names: Vec<String>,
+    /// The `facet` role's value of each row (empty: no small multiples).
+    pub facets: Vec<Cat>,
 }
 
 impl SpecData {
     /// The golden tests' form: `{categories: [text | number | {date: "2024-01-31"}], values:
-    /// [[number | null]], highlights?: [[number | null]], categoryFormat?, locale?}`.
+    /// [[number | null]], highlights?: [[number | null]], categoryFormat?, locale?, facets?:
+    /// [text | number | {date}]}`.
     pub fn from_json(v: &Value) -> SpecData {
         let cats = v
             .get("categories")
@@ -786,6 +959,11 @@ impl SpecData {
                         .map(|x| x.as_str().map(|s| clip(s, MAX_TEXT)).unwrap_or_default())
                         .collect()
                 })
+                .unwrap_or_default(),
+            facets: v
+                .get("facets")
+                .and_then(Value::as_array)
+                .map(|l| l.iter().take(MAX_ROWS).map(cat_from_json).collect())
                 .unwrap_or_default(),
         }
     }
@@ -855,7 +1033,11 @@ pub(crate) fn data_of(ds: &Dataset, lang: &str) -> SpecData {
         .cols
         .iter()
         .position(|c| c.role.eq_ignore_ascii_case("category"))
-        .or_else(|| ds.cols.iter().position(|c| !is_measure(&c.kind)));
+        .or_else(|| {
+            ds.cols
+                .iter()
+                .position(|c| !is_measure(&c.kind) && !c.role.eq_ignore_ascii_case("facet"))
+        });
     let mut vals: Vec<usize> = ds
         .cols
         .iter()
@@ -864,13 +1046,24 @@ pub(crate) fn data_of(ds: &Dataset, lang: &str) -> SpecData {
         .map(|(i, _)| i)
         .collect();
     if vals.is_empty() {
-        vals = (0..ds.cols.len()).filter(|i| Some(*i) != cat).collect();
+        vals = (0..ds.cols.len())
+            .filter(|i| {
+                Some(*i) != cat
+                    && ds
+                        .cols
+                        .get(*i)
+                        .is_none_or(|c| !c.role.eq_ignore_ascii_case("facet"))
+            })
+            .collect();
     }
-    let date = cat.and_then(|c| ds.cols.get(c)).is_some_and(|c| c.is_date());
+    let facet = ds.cols.iter().position(|c| c.role.eq_ignore_ascii_case("facet"));
     let rows = ds.rows.iter().take(MAX_ROWS);
-    let cats = match cat {
-        Some(c) => rows
-            .clone()
+    let column = |at: Option<usize>| -> Vec<Cat> {
+        let Some(c) = at else {
+            return Vec::new();
+        };
+        let date = ds.cols.get(c).is_some_and(|c| c.is_date());
+        rows.clone()
             .map(|r| match r.get(c) {
                 Some(Value::String(s)) if date => {
                     parse_iso(s).map_or_else(|| Cat::Text(s.clone()), Cat::Date)
@@ -878,9 +1071,10 @@ pub(crate) fn data_of(ds: &Dataset, lang: &str) -> SpecData {
                 Some(v) => cat_from_json(v),
                 None => Cat::Text(String::new()),
             })
-            .collect(),
-        None => Vec::new(),
+            .collect()
     };
+    let cats = column(cat);
+    let facets = column(facet);
     let values = vals
         .iter()
         .take(MAX_VALUES)
@@ -918,6 +1112,7 @@ pub(crate) fn data_of(ds: &Dataset, lang: &str) -> SpecData {
                     .unwrap_or_default()
             })
             .collect(),
+        facets,
     }
 }
 
@@ -1332,6 +1527,34 @@ impl Deco {
 }
 
 impl Prim {
+    /// The primitive moved by (`dx`, `dy`) (a small multiple into its place in the grid).
+    fn shifted(mut self, dx: f64, dy: f64) -> Prim {
+        let mv = |v: &mut f64, d: f64| *v = r2(*v + d);
+        match &mut self {
+            Prim::Rect { x, y, .. } | Prim::Text { x, y, .. } => {
+                mv(x, dx);
+                mv(y, dy);
+            }
+            Prim::Circle { cx, cy, .. } => {
+                mv(cx, dx);
+                mv(cy, dy);
+            }
+            Prim::Line { x1, y1, x2, y2, .. } => {
+                mv(x1, dx);
+                mv(y1, dy);
+                mv(x2, dx);
+                mv(y2, dy);
+            }
+            Prim::Path { points, .. } | Prim::Poly { points, .. } => {
+                for (x, y) in points {
+                    mv(x, dx);
+                    mv(y, dy);
+                }
+            }
+        }
+        self
+    }
+
     /// The golden tests' form (spec.ts writes the same objects).
     pub fn json(&self) -> Value {
         let pts = |p: &[(f64, f64)]| Value::Array(p.iter().map(|(x, y)| json!([x, y])).collect());
@@ -1511,11 +1734,19 @@ struct Frame<'a> {
     look: crate::look::Look,
     /// The palette drawn with: the spec's, else the look's.
     pal: Vec<String>,
+    /// By mark, a stacked bar's segment at each row: where it starts, its length and whether it
+    /// is the outermost of its side (empty for a mark that is not a stacked bar).
+    stack: Vec<Vec<Seg>>,
 }
 
 impl Frame<'_> {
     fn ys(&self, v: f64) -> f64 {
-        self.bottom - (v - self.y.lo) / (self.y.hi - self.y.lo) * (self.bottom - self.top)
+        self.ys_in(&self.y, v)
+    }
+
+    /// `v`'s position on domain `d` (the right axis's ticks).
+    fn ys_in(&self, d: &Domain, v: f64) -> f64 {
+        self.bottom - (v - d.lo) / (d.hi - d.lo) * (self.bottom - self.top)
     }
 
     fn xs(&self, v: f64) -> f64 {
@@ -1537,22 +1768,12 @@ impl Frame<'_> {
     }
 
     fn cat_num(&self, i: usize) -> Option<f64> {
-        match self.data.cats.get(i)? {
-            Cat::Num(n) => Some(*n),
-            Cat::Date(ms) => Some(*ms),
-            Cat::Text(s) if self.spec.x.scale == ScaleKind::Time => parse_iso(s),
-            Cat::Text(_) => None,
-        }
+        cat_num_of(self.spec, self.data, i)
     }
 
     /// An x encoding's value at row `i` on a linear or time scale.
     fn x_value(&self, e: &Enc, i: usize) -> Option<f64> {
-        match e {
-            Enc::Field(Ref::Category) => self.cat_num(i),
-            Enc::Field(Ref::Value(k)) => self.data.value(*k, i),
-            Enc::Num(v) => Some(*v),
-            Enc::Text(t) => parse_iso(t),
-        }
+        x_value_of(self.spec, self.data, e, i)
     }
 
     /// An x encoding's position at row `i` (a band's middle on the band scale).
@@ -1574,6 +1795,11 @@ impl Frame<'_> {
             Enc::Num(v) => Some(*v),
             _ => None,
         }
+    }
+
+    /// Stacked bar `mi`'s segment at row `i`.
+    fn stack_at(&self, mi: usize, i: usize) -> Option<Seg> {
+        self.stack.get(mi)?.get(i).copied()
     }
 
     /// The baseline of a bar, area or rect: `y2`, else 0, inside the domain.
@@ -1775,6 +2001,82 @@ pub(crate) fn styled(mut p: Prim, t: &TextSet) -> Prim {
     p
 }
 
+/// A text element's settings as BIcraft's other visuals take them
+/// (docs/formats/bicraft-visuals-format-gaps.md; `spec.ts` `TextOpts`): the font of
+/// [`TextSet`], whether the colour was set (else the layout keeps its own ink), the show switch
+/// (none: the visual's own default), and the display units and decimals (none: not set).
+#[derive(Debug, Clone)]
+pub(crate) struct TextOpts {
+    pub(crate) set: TextSet,
+    pub(crate) inked: bool,
+    pub(crate) show: Option<bool>,
+    pub(crate) units: Option<f64>,
+    pub(crate) decimals: Option<u32>,
+}
+
+impl TextOpts {
+    /// Whether the element is drawn: its show switch, else `def`.
+    pub(crate) fn shown(&self, def: bool) -> bool {
+        self.show.unwrap_or(def)
+    }
+}
+
+/// Element `part` of `text` (`{part: {key: value}}`, the text cards' settings; hostile: a value
+/// out of range is ignored), `size` and `color` by default (`spec.ts` `textOpts`).
+pub(crate) fn text_opts(text: &Value, part: &str, size: f64, color: &str) -> TextOpts {
+    let o = text.get(part).filter(|o| o.is_object());
+    let get = |k: &str| o.and_then(|o| o.get(k));
+    let family = get("family")
+        .and_then(Value::as_str)
+        .filter(|f| f.chars().count() <= MAX_TEXT && !f.chars().any(char::is_control))
+        .unwrap_or("")
+        .to_string();
+    let ink = get("color")
+        .and_then(Value::as_str)
+        .filter(|c| c.len() == 7 && c.starts_with('#') && c.bytes().skip(1).all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_ascii_uppercase);
+    let size = get("size")
+        .and_then(Value::as_f64)
+        .filter(|s| s.is_finite() && (6.0..=60.0).contains(s))
+        .unwrap_or(size);
+    TextOpts {
+        inked: ink.is_some(),
+        set: TextSet {
+            size,
+            family,
+            color: ink.unwrap_or_else(|| color.to_string()),
+            bold: get("bold").and_then(Value::as_bool),
+            italic: get("italic").and_then(Value::as_bool) == Some(true),
+            underline: get("underline").and_then(Value::as_bool) == Some(true),
+        },
+        show: get("show").and_then(Value::as_bool),
+        units: get("units").and_then(Value::as_f64).filter(|u| UNITS.contains(u)),
+        decimals: get("decimals")
+            .and_then(Value::as_f64)
+            .filter(|d| d.is_finite() && (0.0..=6.0).contains(d))
+            .map(|d| d.floor() as u32),
+    }
+}
+
+/// Text primitive `p` in the element's colour (when set) and font (`spec.ts` `dressed`).
+pub(crate) fn dressed(mut p: Prim, t: &TextOpts) -> Prim {
+    if t.inked
+        && let Prim::Text { fill, .. } = &mut p
+    {
+        fill.clone_from(&t.set.color);
+    }
+    styled(p, &t.set)
+}
+
+/// `v` as the element's display units and decimals write it (units automatic from `max_abs`)
+/// when either is set, else `fallback` (`spec.ts` `unitText`).
+pub(crate) fn unit_text(t: &TextOpts, v: f64, max_abs: f64, lang: &str, fallback: String) -> String {
+    if t.units.is_none() && t.decimals.is_none() {
+        return fallback;
+    }
+    num_text(v, t.decimals, unit_of(t.units, max_abs), lang)
+}
+
 /// Whether mark `m` draws the first measure as one plain series (so it can be repeated for each
 /// other measure).
 fn plain_series(m: &Mark) -> bool {
@@ -1849,6 +2151,9 @@ pub fn resolve(spec: &Spec, data: &SpecData, pal: &[String]) -> (Spec, usize) {
                     label: m.label.map(|_| Ref::Value(k)),
                     opacity: m.opacity,
                     decimals: m.decimals,
+                    stack: m.stack,
+                    percent: m.percent,
+                    right: m.right,
                 });
             }
         }
@@ -1895,6 +2200,11 @@ pub fn resolve(spec: &Spec, data: &SpecData, pal: &[String]) -> (Spec, usize) {
     };
     out.x.axis = show("x").unwrap_or(spec.x.axis);
     out.y.axis = show("y").unwrap_or(spec.y.axis);
+    // the right axis takes the y axis's switches
+    out.y2.axis = show("y").unwrap_or(spec.y2.axis);
+    if yt == Some(false) {
+        out.y2.title = None;
+    }
     if let Some(l) = show("legend") {
         out.legend = Some(l);
     }
@@ -1910,8 +2220,348 @@ fn notice_text(hidden: usize, cols: usize, lang: &str) -> String {
     }
 }
 
-/// [`layout_themed`] with the data points drawn (the primitives are the same).
+/// The rows of `data` in the order `sort` gives (stable; a row without the value last). A sort
+/// by the stack reads the stacked bars of `spec` as drawn over `data` ([`resolve`]).
+fn sort_order(spec: &Spec, data: &SpecData, sort: Sort) -> Vec<usize> {
+    let n = data.rows();
+    let mut order: Vec<usize> = (0..n).collect();
+    let keyed = |order: &mut Vec<usize>, keys: Vec<Option<f64>>| {
+        order.sort_by(
+            |a, b| match (keys.get(*a).copied().flatten(), keys.get(*b).copied().flatten()) {
+                (Some(x), Some(y)) if sort.descending => y.total_cmp(&x),
+                (Some(x), Some(y)) => x.total_cmp(&y),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            },
+        );
+    };
+    match sort.by {
+        SortBy::Field(Ref::Value(k)) => keyed(&mut order, (0..n).map(|i| data.value(k, i)).collect()),
+        SortBy::Stack => {
+            // the sum of the stacked bars' values at each row (none: no stacked value)
+            let ks: Vec<usize> = resolve(spec, data, &[])
+                .0
+                .marks
+                .iter()
+                .filter(|m| m.stack)
+                .filter_map(|m| match m.y {
+                    Some(Enc::Field(Ref::Value(k))) => Some(k),
+                    _ => None,
+                })
+                .collect();
+            let total = |i: usize| {
+                ks.iter()
+                    .filter_map(|k| data.value(*k, i))
+                    .fold(None, |a: Option<f64>, v| Some(a.unwrap_or(0.0) + v))
+            };
+            keyed(&mut order, (0..n).map(total).collect());
+        }
+        SortBy::Field(Ref::Category) => order.sort_by(|a, b| {
+            // numbers and dates before texts; texts by code point
+            let key = |i: usize| match data.cats.get(i) {
+                Some(Cat::Num(n) | Cat::Date(n)) => (0, *n, String::new()),
+                Some(Cat::Text(s)) => (1, 0.0, s.clone()),
+                None => (1, 0.0, String::new()),
+            };
+            let (x, y) = (key(*a), key(*b));
+            let o =
+                x.0.cmp(&y.0)
+                    .then(x.1.total_cmp(&y.1))
+                    .then_with(|| x.2.cmp(&y.2));
+            if sort.descending { o.reverse() } else { o }
+        }),
+    }
+    order
+}
+
+/// `data`'s rows `rows` (none: a row without values) under categories `cats`.
+fn subset(data: &SpecData, cats: Vec<Cat>, rows: &[Option<usize>]) -> SpecData {
+    let cols = |c: &[Vec<Option<f64>>]| -> Vec<Vec<Option<f64>>> {
+        c.iter()
+            .map(|col| {
+                rows.iter()
+                    .map(|i| i.and_then(|i| col.get(i).copied().flatten()))
+                    .collect()
+            })
+            .collect()
+    };
+    SpecData {
+        cats,
+        values: cols(&data.values),
+        highlights: cols(&data.highlights),
+        facets: Vec::new(),
+        ..data.clone()
+    }
+}
+
+/// `data` with its rows in `order`.
+fn reordered(data: &SpecData, order: &[usize]) -> SpecData {
+    let cats = order
+        .iter()
+        .map(|i| data.cats.get(*i).cloned().unwrap_or(Cat::Text(String::new())))
+        .collect();
+    let rows: Vec<Option<usize>> = order.iter().map(|i| Some(*i)).collect();
+    subset(data, cats, &rows)
+}
+
+/// What a layout draws besides its spec: a small multiple's title (in place of the notice and
+/// the legend) and the grid's shared scales.
+#[derive(Debug, Clone, Default)]
+struct Panel {
+    title: Option<String>,
+    y: Option<Domain>,
+    y2: Option<Domain>,
+    x: Option<Domain>,
+}
+
+/// [`layout_themed`] with the data points drawn (the primitives are the same). A sorted band
+/// scale lays out the rows in its order; the hits keep the data's row numbers. With a field in
+/// the `facet` role, a grid of small multiples.
 pub fn layout_hits(given: &Spec, data: &SpecData, w: f64, h: f64, theme: &Value) -> (Vec<Prim>, Vec<Hit>) {
+    if data.facets.is_empty() {
+        layout_sorted(given, data, w, h, theme, &Panel::default())
+    } else {
+        layout_facets(given, data, w, h, theme)
+    }
+}
+
+/// One chart (or panel) with its rows sorted.
+fn layout_sorted(
+    given: &Spec,
+    data: &SpecData,
+    w: f64,
+    h: f64,
+    theme: &Value,
+    panel: &Panel,
+) -> (Vec<Prim>, Vec<Hit>) {
+    let Some(sort) = given.x.sort.filter(|_| given.x.scale == ScaleKind::Band) else {
+        return layout_rows(given, data, w, h, theme, panel);
+    };
+    let order = sort_order(given, data, sort);
+    let (out, mut hits) = layout_rows(given, &reordered(data, &order), w, h, theme, panel);
+    for h in &mut hits {
+        if let Some(r) = order.get(h.row) {
+            h.row = *r;
+        }
+    }
+    (out, hits)
+}
+
+/// A stacked bar's segment at a row: where it starts, its length (the value, or its share of
+/// the row's stacked sizes in a 100 % stack) and whether it is the outermost of its side.
+type Seg = (f64, f64, bool);
+
+/// Where each stacked bar's segment starts at each row, its length and whether it is the
+/// outermost of its side: positive values pile up from 0, negative ones down, in the marks'
+/// order.
+fn stack_bases(spec: &Spec, data: &SpecData, n: usize) -> Vec<Vec<Seg>> {
+    let mut out: Vec<Vec<Seg>> = vec![Vec::new(); spec.marks.len()];
+    let stacked = |m: &Mark| match (m.stack, m.kind, &m.y) {
+        (true, MarkType::Bar, Some(Enc::Field(Ref::Value(k)))) => Some(*k),
+        _ => None,
+    };
+    // a 100 % stack: the sizes of each row's stacked values make 100
+    let mut sizes = vec![0.0f64; n];
+    for m in spec.marks.iter().filter(|m| m.percent) {
+        if let Some(k) = stacked(m) {
+            for (i, s) in sizes.iter_mut().enumerate() {
+                if let Some(v) = data.value(k, i) {
+                    *s += v.abs();
+                }
+            }
+        }
+    }
+    let (mut pos, mut neg) = (vec![0.0f64; n], vec![0.0f64; n]);
+    // the mark of the last segment on each side of each row
+    let (mut last_pos, mut last_neg): (Vec<Option<usize>>, Vec<Option<usize>>) =
+        (vec![None; n], vec![None; n]);
+    for (mi, m) in spec.marks.iter().enumerate() {
+        let Some(k) = stacked(m) else {
+            continue;
+        };
+        let mut col = vec![(0.0, 0.0, false); n];
+        for i in 0..n {
+            let Some(v) = data.value(k, i) else { continue };
+            let len = if m.percent {
+                match sizes.get(i) {
+                    Some(t) if *t > 0.0 => v / t * 100.0,
+                    _ => 0.0,
+                }
+            } else {
+                v
+            };
+            let (sum, last) = if v < 0.0 {
+                (&mut neg, &mut last_neg)
+            } else {
+                (&mut pos, &mut last_pos)
+            };
+            if let (Some(b), Some(c), Some(l)) = (sum.get_mut(i), col.get_mut(i), last.get_mut(i)) {
+                *c = (*b, len, false);
+                *b += len;
+                *l = Some(mi);
+            }
+        }
+        if let Some(c) = out.get_mut(mi) {
+            *c = col;
+        }
+    }
+    for last in [&last_pos, &last_neg] {
+        for (i, l) in last.iter().enumerate() {
+            if let Some(c) = l.and_then(|mi| out.get_mut(mi)).and_then(|c| c.get_mut(i)) {
+                c.2 = true;
+            }
+        }
+    }
+    out
+}
+
+/// The values a y domain holds: every y and y2 of the marks on the left (or right) axis, a
+/// stacked bar's end.
+fn y_values(spec: &Spec, data: &SpecData, stack: &[Vec<Seg>], right: bool) -> Vec<f64> {
+    let n = data.rows();
+    let mut yv: Vec<f64> = Vec::new();
+    for (mi, m) in spec.marks.iter().enumerate() {
+        if m.right != right {
+            continue;
+        }
+        let seg = |i: usize| stack.get(mi).and_then(|c| c.get(i));
+        for e in [&m.y, &m.y2].into_iter().flatten() {
+            match e {
+                Enc::Field(Ref::Value(k)) => yv.extend((0..n).filter_map(|i| {
+                    data.value(*k, i).map(|v| match seg(i) {
+                        Some(s) => s.0 + s.1,
+                        None => 0.0 + v,
+                    })
+                })),
+                Enc::Num(v) => yv.push(*v),
+                _ => {}
+            }
+        }
+    }
+    yv
+}
+
+/// Row `i`'s category as a number on a linear or time scale.
+fn cat_num_of(spec: &Spec, data: &SpecData, i: usize) -> Option<f64> {
+    match data.cats.get(i)? {
+        Cat::Num(n) => Some(*n),
+        Cat::Date(ms) => Some(*ms),
+        Cat::Text(s) if spec.x.scale == ScaleKind::Time => parse_iso(s),
+        Cat::Text(_) => None,
+    }
+}
+
+/// An x encoding's value at row `i` on a linear or time scale.
+fn x_value_of(spec: &Spec, data: &SpecData, e: &Enc, i: usize) -> Option<f64> {
+    match e {
+        Enc::Field(Ref::Category) => cat_num_of(spec, data, i),
+        Enc::Field(Ref::Value(k)) => data.value(*k, i),
+        Enc::Num(v) => Some(*v),
+        Enc::Text(t) => parse_iso(t),
+    }
+}
+
+/// The values a linear or time x domain holds.
+fn x_values(spec: &Spec, data: &SpecData) -> Vec<f64> {
+    let mut xv: Vec<f64> = Vec::new();
+    for m in &spec.marks {
+        for e in [&m.x, &m.x2].into_iter().flatten() {
+            xv.extend((0..data.rows()).filter_map(|i| x_value_of(spec, data, e, i)));
+        }
+    }
+    xv
+}
+
+/// The legend's items: the named marks, else the categories of a mark coloured by category.
+fn legend_items(spec: &Spec, data: &SpecData, pal: &[String]) -> Vec<(String, String)> {
+    let items: Vec<(String, String)> = spec
+        .marks
+        .iter()
+        .enumerate()
+        .filter_map(|(mi, m)| {
+            let name = m.name.as_ref()?;
+            let c = match &m.color {
+                Some(Color::Fixed(c)) => c.clone(),
+                _ => pal.get(mi % pal.len().max(1)).cloned().unwrap_or_default(),
+            };
+            Some((name.clone(), c))
+        })
+        .collect();
+    if items.is_empty() && spec.marks.iter().any(|m| m.color == Some(Color::ByCategory)) {
+        return (0..data.rows().min(20))
+            .map(|i| {
+                (
+                    cat_label(data, i),
+                    pal.get(i % pal.len().max(1)).cloned().unwrap_or_default(),
+                )
+            })
+            .collect();
+    }
+    items
+}
+
+/// The legend row at `head`: a swatch and a name per item, as many as fit in the width.
+#[allow(clippy::too_many_arguments)]
+fn push_legend(
+    out: &mut Vec<Prim>,
+    look: &crate::look::Look,
+    items: &[(String, String)],
+    pad: f64,
+    head: f64,
+    w: f64,
+    tl: &TextSet,
+    size: f64,
+) {
+    let mut x = pad;
+    let ly = head + (tl.size - size) / 2.0;
+    for (j, (name, c)) in items.iter().enumerate() {
+        let name = clip(name, 30);
+        let wd = 14.0 + est(&name, tl.size) + 12.0;
+        if j > 0 && x + wd - 12.0 > w - pad {
+            break;
+        }
+        out.push(look.swatch(x, ly + 4.0, 10.0, c));
+        out.push(styled(
+            text(x + 14.0, ly + 9.0, name, tl.size, &tl.color, "start", 0.0),
+            tl,
+        ));
+        x += wd;
+    }
+}
+
+/// The notice line (which measures or small multiples are not drawn).
+fn push_notice(out: &mut Vec<Prim>, look: &crate::look::Look, s: &str, pad: f64, w: f64) {
+    let fit = ((w - 2.0 * pad) / (look.tick * 0.55)).floor().max(1.0) as usize;
+    out.push(text(
+        pad,
+        pad + 6.0,
+        clip(s, fit),
+        look.tick,
+        look.text,
+        "start",
+        0.0,
+    ));
+}
+
+/// A tick label of a 100 % stack's axis: the share with a percent sign.
+fn percent_text(s: String, lang: &str) -> String {
+    if lang == "fr" {
+        format!("{s}\u{a0}%")
+    } else {
+        format!("{s}%")
+    }
+}
+
+/// [`layout_hits`] over the rows in the data's order.
+fn layout_rows(
+    given: &Spec,
+    data: &SpecData,
+    w: f64,
+    h: f64,
+    theme: &Value,
+    panel: &Panel,
+) -> (Vec<Prim>, Vec<Hit>) {
     let mut out = Vec::new();
     let mut hits = Vec::new();
     if !(w.is_finite() && h.is_finite()) {
@@ -1933,39 +2583,30 @@ pub fn layout_hits(given: &Spec, data: &SpecData, w: f64, h: f64, theme: &Value)
     let tl = text_set(spec, "legend", size, look.text);
     let n = data.rows();
     let pad = spec.padding;
-    // the legend: the named marks, else the categories of a mark coloured by category
-    let mut items: Vec<(String, String)> = spec
-        .marks
-        .iter()
-        .enumerate()
-        .filter_map(|(mi, m)| {
-            let name = m.name.as_ref()?;
-            let c = match &m.color {
-                Some(Color::Fixed(c)) => c.clone(),
-                _ => pal.get(mi % pal.len().max(1)).cloned().unwrap_or_default(),
-            };
-            Some((name.clone(), c))
-        })
-        .collect();
-    if items.is_empty() && spec.marks.iter().any(|m| m.color == Some(Color::ByCategory)) {
-        items = (0..n.min(20))
-            .map(|i| {
-                (
-                    cat_label(data, i),
-                    pal.get(i % pal.len().max(1)).cloned().unwrap_or_default(),
-                )
-            })
-            .collect();
-    }
+    // the legend (none in a small multiple: the grid has it)
+    let items = if panel.title.is_some() {
+        Vec::new()
+    } else {
+        legend_items(spec, data, &pal)
+    };
     let mut legend = spec.legend.unwrap_or(true) && !items.is_empty();
-    // a line saying which measures are not drawn, then the legend row, then half the top y tick
-    // label (10 px text centred on its tick) and 1 px; larger text takes more room
-    let mut notice = (hidden > 0).then(|| notice_text(hidden, data.values.len().min(MAX_VALUES), &data.lang));
+    // the right axis: its ticks and title take room on the right
+    let right_marks = spec.marks.iter().any(|m| m.right);
+    let raxis = right_marks && spec.y2.axis;
+    let rtitle = if right_marks { spec.y2.title.clone() } else { None };
+    let percent = spec.marks.iter().any(|m| m.stack && m.percent);
+    // a line saying which measures are not drawn (a small multiple: its title), then the legend
+    // row, then half the top y tick label (10 px text centred on its tick) and 1 px; larger text
+    // takes more room
+    let mut notice = match &panel.title {
+        Some(t) => Some(t.clone()),
+        None => (hidden > 0).then(|| notice_text(hidden, data.values.len().min(MAX_VALUES), &data.lang)),
+    };
     let head_of = |n: bool| pad + if n { 14.0 } else { 0.0 };
     let top_of = |n: bool, legend: bool| {
         head_of(n)
             + if legend { 18.0 + (tl.size - size) } else { 0.0 }
-            + if (legend || n) && spec.y.axis {
+            + if (legend || n) && (spec.y.axis || raxis) {
                 6.0 + (ty.size - tick) / 2.0
             } else {
                 0.0
@@ -1988,7 +2629,14 @@ pub fn layout_hits(given: &Spec, data: &SpecData, w: f64, h: f64, theme: &Value)
         } else {
             0.0
         };
-    let right = w - pad;
+    let right = w
+        - pad
+        - if raxis { 36.0 * ty.size / tick } else { 0.0 }
+        - if rtitle.is_some() {
+            14.0 + (tyt.size - size)
+        } else {
+            0.0
+        };
     if notice.is_some() && (right - left < 8.0 || bottom - top < 8.0) {
         // a visual too small for the notice still draws its plot
         notice = None;
@@ -2004,18 +2652,29 @@ pub fn layout_hits(given: &Spec, data: &SpecData, w: f64, h: f64, theme: &Value)
         return (out, hits);
     }
     look.push_card(&mut out, w, h);
-    // the y domain: every y and y2, and the baseline of bars, areas and rects
-    let mut yv: Vec<f64> = Vec::new();
-    for m in &spec.marks {
-        for e in [&m.y, &m.y2].into_iter().flatten() {
-            match e {
-                Enc::Field(Ref::Value(k)) => yv.extend((0..n).filter_map(|i| data.value(*k, i))),
-                Enc::Num(v) => yv.push(*v),
-                _ => {}
-            }
-        }
-    }
-    let ydom = domain(&yv, spec.y.zero, spec.y.min, spec.y.max, 5.0);
+    // the y domains: every y and y2 (a stacked bar's end) of the marks on each axis, unless the
+    // grid of small multiples shares them
+    let stack = stack_bases(spec, data, n);
+    let ydom = panel.y.clone().unwrap_or_else(|| {
+        domain(
+            &y_values(spec, data, &stack, false),
+            spec.y.zero,
+            spec.y.min,
+            spec.y.max,
+            5.0,
+        )
+    });
+    let mut y2dom = right_marks.then(|| {
+        panel.y2.clone().unwrap_or_else(|| {
+            domain(
+                &y_values(spec, data, &stack, true),
+                spec.y2.zero,
+                spec.y2.min,
+                spec.y2.max,
+                5.0,
+            )
+        })
+    });
     let mut f = Frame {
         spec,
         data,
@@ -2028,16 +2687,14 @@ pub fn layout_hits(given: &Spec, data: &SpecData, w: f64, h: f64, theme: &Value)
         x: None,
         look,
         pal,
+        stack,
     };
     if spec.x.scale != ScaleKind::Band {
-        let mut xv: Vec<f64> = Vec::new();
-        for m in &spec.marks {
-            for e in [&m.x, &m.x2].into_iter().flatten() {
-                xv.extend((0..n).filter_map(|i| f.x_value(e, i)));
-            }
-        }
         let count = if spec.x.scale == ScaleKind::Time { 4.0 } else { 5.0 };
-        f.x = Some(domain(&xv, spec.x.zero, spec.x.min, spec.x.max, count));
+        f.x =
+            Some(panel.x.clone().unwrap_or_else(|| {
+                domain(&x_values(spec, data), spec.x.zero, spec.x.min, spec.x.max, count)
+            }));
     }
     // gridlines
     if spec.y.grid {
@@ -2054,38 +2711,95 @@ pub fn layout_hits(given: &Spec, data: &SpecData, w: f64, h: f64, theme: &Value)
             out.push(line(xx, top, xx, bottom, f.look.grid, 1.0));
         }
     }
-    // marks, each followed by its labels
-    let bars: Vec<usize> = spec
-        .marks
-        .iter()
-        .enumerate()
-        .filter(|(_, m)| m.kind == MarkType::Bar)
-        .map(|(i, _)| i)
-        .collect();
+    if spec.y2.grid
+        && let Some(d) = &y2dom
+    {
+        for t in &d.ticks {
+            let yy = f.ys_in(d, *t);
+            out.push(line(left, yy, right, yy, f.look.grid, 1.0));
+        }
+    }
+    // marks, each followed by its labels; each bar mark has its slot of the band, the stacked
+    // ones share the slot of the first
+    let mut slots = vec![0usize; spec.marks.len()];
+    let (mut nb, mut stacked) = (0usize, None);
     for (mi, m) in spec.marks.iter().enumerate() {
-        mark(&f, m, mi, &bars, &mut out, &mut hits);
+        if m.kind != MarkType::Bar {
+            continue;
+        }
+        let slot = match (m.stack, stacked) {
+            (true, Some(s)) => s,
+            _ => {
+                nb += 1;
+                nb - 1
+            }
+        };
+        if m.stack {
+            stacked = Some(slot);
+        }
+        if let Some(s) = slots.get_mut(mi) {
+            *s = slot;
+        }
+    }
+    for (mi, m) in spec.marks.iter().enumerate() {
+        let slot = (nb.max(1), slots.get(mi).copied().unwrap_or(0));
+        match y2dom.as_mut().filter(|_| m.right) {
+            // a mark on the right axis is drawn on its scale
+            Some(d) => {
+                std::mem::swap(&mut f.y, d);
+                mark(&f, m, mi, slot, &mut out, &mut hits);
+                std::mem::swap(&mut f.y, d);
+            }
+            None => mark(&f, m, mi, slot, &mut out, &mut hits),
+        }
     }
     // axes
     if spec.y.axis {
         let yt = spec.text.get("y");
-        let u = unit_of(
-            yt.and_then(|t| t.get("units")).and_then(Value::as_f64),
-            f.y.lo.abs().max(f.y.hi.abs()),
-        );
+        let u = if percent {
+            1.0
+        } else {
+            unit_of(
+                yt.and_then(|t| t.get("units")).and_then(Value::as_f64),
+                f.y.lo.abs().max(f.y.hi.abs()),
+            )
+        };
         let d = yt
             .and_then(|t| t.get("decimals"))
             .and_then(Value::as_u64)
             .and_then(|d| u32::try_from(d).ok())
             .unwrap_or_else(|| tick_decimals(f.y.step / u));
         for t in &f.y.ticks {
+            let mut s = num_text(*t, Some(d), u, &data.lang);
+            if percent {
+                s = percent_text(s, &data.lang);
+            }
+            out.push(styled(
+                text(left - 4.0, f.ys(*t), s, ty.size, &ty.color, "end", 0.0),
+                &ty,
+            ));
+        }
+    }
+    if raxis && let Some(d2) = &y2dom {
+        let yt = spec.text.get("y");
+        let u = unit_of(
+            yt.and_then(|t| t.get("units")).and_then(Value::as_f64),
+            d2.lo.abs().max(d2.hi.abs()),
+        );
+        let d = yt
+            .and_then(|t| t.get("decimals"))
+            .and_then(Value::as_u64)
+            .and_then(|d| u32::try_from(d).ok())
+            .unwrap_or_else(|| tick_decimals(d2.step / u));
+        for t in &d2.ticks {
             out.push(styled(
                 text(
-                    left - 4.0,
-                    f.ys(*t),
+                    right + 4.0,
+                    f.ys_in(d2, *t),
                     num_text(*t, Some(d), u, &data.lang),
                     ty.size,
                     &ty.color,
-                    "end",
+                    "start",
                     0.0,
                 ),
                 &ty,
@@ -2140,6 +2854,20 @@ pub fn layout_hits(given: &Spec, data: &SpecData, w: f64, h: f64, theme: &Value)
             &tyt,
         ));
     }
+    if let Some(t) = &rtitle {
+        out.push(styled(
+            text(
+                w - pad - 7.0 - (tyt.size - size) / 2.0,
+                (top + bottom) / 2.0,
+                clip(t, 60),
+                tyt.size,
+                &tyt.color,
+                "middle",
+                90.0,
+            ),
+            &tyt,
+        ));
+    }
     if let Some(t) = &spec.x.title {
         out.push(styled(
             text(
@@ -2154,40 +2882,235 @@ pub fn layout_hits(given: &Spec, data: &SpecData, w: f64, h: f64, theme: &Value)
             &txt,
         ));
     }
-    if let Some(s) = notice {
-        let fit = ((w - 2.0 * pad) / (tick * 0.55)).floor().max(1.0) as usize;
-        out.push(text(
-            pad,
-            pad + 6.0,
-            clip(&s, fit),
-            tick,
-            f.look.text,
-            "start",
-            0.0,
-        ));
+    match (&notice, &panel.title) {
+        (Some(s), Some(_)) => {
+            // a small multiple's title, centred above its plot
+            let fit = ((w - 2.0 * pad) / (size * 0.55)).floor().max(1.0) as usize;
+            out.push(text(
+                w / 2.0,
+                pad + 7.0,
+                clip(s, fit),
+                size,
+                f.look.text,
+                "middle",
+                0.0,
+            ));
+        }
+        (Some(s), None) => push_notice(&mut out, &f.look, s, pad, w),
+        _ => {}
     }
     if legend {
-        let mut x = pad;
-        let ly = head + (tl.size - size) / 2.0;
-        for (j, (name, c)) in items.iter().enumerate() {
-            let name = clip(name, 30);
-            let wd = 14.0 + est(&name, tl.size) + 12.0;
-            if j > 0 && x + wd - 12.0 > w - pad {
-                break;
-            }
-            out.push(f.look.swatch(x, ly + 4.0, 10.0, c));
-            out.push(styled(
-                text(x + 14.0, ly + 9.0, name, tl.size, &tl.color, "start", 0.0),
-                &tl,
-            ));
-            x += wd;
-        }
+        push_legend(&mut out, &f.look, &items, pad, head, w, &tl, size);
     }
     (out, hits)
 }
 
-/// The primitives of one mark.
-fn mark(f: &Frame<'_>, m: &Mark, mi: usize, bars: &[usize], out: &mut Vec<Prim>, hits: &mut Vec<Hit>) {
+/// A small multiple's title: its `facet` value.
+fn facet_label(c: &Cat, lang: &str) -> String {
+    match c {
+        Cat::Num(n) => local_num(&fmt_auto(*n), lang),
+        c => cat_text(Some(c)),
+    }
+}
+
+/// The line saying how many small multiples are left out.
+fn panels_notice(hidden: usize, total: usize, lang: &str) -> String {
+    if lang == "fr" {
+        format!("{hidden} petit(s) multiple(s) sur {total} non dessiné(s) : au plus {MAX_PANELS}")
+    } else {
+        format!("{hidden} of {total} small multiples not drawn: at most {MAX_PANELS}")
+    }
+}
+
+/// Small multiples (docs/formats/spec-visual.md "Small multiples"): one panel per value of the
+/// `facet` role (in the order the values first come, at most [`MAX_PANELS`]) in a grid, each
+/// laid out as the spec over its rows and titled with its value; the notice line and the legend
+/// above the grid. With shared scales every panel has every category (each once, in the data's
+/// order, sorted by the totals over the panels) and the same y, right y and x domains.
+fn layout_facets(given: &Spec, data: &SpecData, w: f64, h: f64, theme: &Value) -> (Vec<Prim>, Vec<Hit>) {
+    let mut out = Vec::new();
+    let mut hits = Vec::new();
+    if !(w.is_finite() && h.is_finite()) {
+        return (out, hits);
+    }
+    let n = data.rows();
+    let blank = Cat::Text(String::new());
+    let cat = |i: usize| data.cats.get(i).unwrap_or(&blank);
+    // the panels, in the order their values first come
+    let mut keys: Vec<Cat> = Vec::new();
+    let mut panel_of: Vec<usize> = Vec::with_capacity(n);
+    for i in 0..n {
+        let c = data.facets.get(i).unwrap_or(&blank);
+        let k = match keys.iter().position(|x| x == c) {
+            Some(k) => k,
+            None => {
+                keys.push(c.clone());
+                keys.len() - 1
+            }
+        };
+        panel_of.push(k);
+    }
+    let shown = keys.len().min(MAX_PANELS);
+    let drawn = |i: usize| panel_of.get(i).is_some_and(|p| *p < shown);
+    let independent = given.facet.independent;
+    let look = crate::look::Look::of(Some(&given.style), Some(theme));
+    let size = look.name;
+    let pal = if given.own_palette {
+        given.palette.clone()
+    } else {
+        look.palette.clone()
+    };
+    let (spec, hidden) = resolve(given, data, &pal);
+    let tl = text_set(&spec, "legend", size, look.text);
+    let pad = spec.padding;
+    // the categories every panel shares: each once, in the data's order, sorted by their totals
+    let mut union: Vec<Cat> = Vec::new();
+    for i in (0..n).filter(|i| drawn(*i)) {
+        let c = cat(i);
+        if !union.contains(c) {
+            union.push(c.clone());
+        }
+    }
+    let sort = given.x.sort.filter(|_| given.x.scale == ScaleKind::Band);
+    if !independent && let Some(sort) = sort {
+        let sums = (0..data.values.len())
+            .map(|k| {
+                union
+                    .iter()
+                    .map(|u| {
+                        (0..n)
+                            .filter(|i| drawn(*i) && cat(*i) == u)
+                            .filter_map(|i| data.value(k, i))
+                            .fold(None, |a: Option<f64>, v| Some(a.unwrap_or(0.0) + v))
+                    })
+                    .collect()
+            })
+            .collect();
+        let totals = SpecData {
+            cats: union.clone(),
+            values: sums,
+            highlights: Vec::new(),
+            facets: Vec::new(),
+            ..data.clone()
+        };
+        let order = sort_order(given, &totals, sort);
+        union = order.iter().filter_map(|i| union.get(*i).cloned()).collect();
+    }
+    // each panel's data and the data row of each of its rows
+    let mut panels: Vec<(SpecData, Vec<Option<usize>>)> = Vec::new();
+    for p in 0..shown {
+        let rows: Vec<usize> = (0..n).filter(|i| panel_of.get(*i) == Some(&p)).collect();
+        let (cats, map): (Vec<Cat>, Vec<Option<usize>>) = if independent {
+            (
+                rows.iter().map(|i| cat(*i).clone()).collect(),
+                rows.iter().map(|i| Some(*i)).collect(),
+            )
+        } else {
+            (
+                union.clone(),
+                union
+                    .iter()
+                    .map(|u| rows.iter().copied().find(|i| cat(*i) == u))
+                    .collect(),
+            )
+        };
+        let d = subset(data, cats, &map);
+        panels.push((d, map));
+    }
+    // shared scales: the domains over every panel
+    let mut shared = Panel::default();
+    if !independent {
+        let (mut yl, mut yr, mut xv) = (Vec::new(), Vec::new(), Vec::new());
+        for (d, _) in &panels {
+            let st = stack_bases(&spec, d, d.rows());
+            yl.extend(y_values(&spec, d, &st, false));
+            yr.extend(y_values(&spec, d, &st, true));
+            if spec.x.scale != ScaleKind::Band {
+                xv.extend(x_values(&spec, d));
+            }
+        }
+        shared.y = Some(domain(&yl, spec.y.zero, spec.y.min, spec.y.max, 5.0));
+        if spec.marks.iter().any(|m| m.right) {
+            shared.y2 = Some(domain(&yr, spec.y2.zero, spec.y2.min, spec.y2.max, 5.0));
+        }
+        if spec.x.scale != ScaleKind::Band {
+            let count = if spec.x.scale == ScaleKind::Time { 4.0 } else { 5.0 };
+            shared.x = Some(domain(&xv, spec.x.zero, spec.x.min, spec.x.max, count));
+        }
+    }
+    // the notice line and the legend above the grid
+    let mut notes = Vec::new();
+    if hidden > 0 {
+        notes.push(notice_text(hidden, data.values.len().min(MAX_VALUES), &data.lang));
+    }
+    if keys.len() > shown {
+        notes.push(panels_notice(keys.len() - shown, keys.len(), &data.lang));
+    }
+    let mut notice = (!notes.is_empty()).then(|| notes.join("; "));
+    let none: Vec<Option<usize>> = vec![None; union.len()];
+    let items = legend_items(&spec, &subset(data, union.clone(), &none), &pal);
+    let mut legend = spec.legend.unwrap_or(true) && !items.is_empty();
+    let head_of = |n: bool| pad + if n { 14.0 } else { 0.0 };
+    let top_of = |n: bool, legend: bool| head_of(n) + if legend { 18.0 + (tl.size - size) } else { 0.0 };
+    if h - top_of(notice.is_some(), legend) < 8.0 {
+        notice = None;
+        legend = false;
+    }
+    let head = head_of(notice.is_some());
+    let top = top_of(notice.is_some(), legend);
+    // the grid: about square unless the spec gives its columns; panels inset by half the padding
+    let cols = given
+        .facet
+        .columns
+        .unwrap_or_else(|| (shown as f64).sqrt().ceil() as usize)
+        .clamp(1, shown.max(1));
+    let rows = shown.div_ceil(cols).max(1);
+    let half = pad / 2.0;
+    let gy = top - half;
+    let cw = (w - pad) / cols as f64;
+    let ch = (h - half - gy) / rows as f64;
+    let mut pspec = given.clone();
+    pspec.padding = half;
+    if !independent {
+        // the shared categories are already in order
+        pspec.x.sort = None;
+    }
+    for (p, (d, map)) in panels.iter().enumerate() {
+        let px = half + cw * (p % cols) as f64;
+        let py = gy + ch * (p / cols) as f64;
+        let panel = Panel {
+            title: Some(
+                keys.get(p)
+                    .map_or_else(String::new, |k| facet_label(k, &data.lang)),
+            ),
+            ..shared.clone()
+        };
+        let (prims, phits) = layout_sorted(&pspec, d, cw, ch, theme, &panel);
+        let base = out.len();
+        for hit in phits {
+            if let Some(Some(row)) = map.get(hit.row) {
+                hits.push(Hit {
+                    row: *row,
+                    prim: hit.prim.map(|k| k + base),
+                    at: hit.at.map(|(x, y)| (r2(x + px), r2(y + py))),
+                    ..hit
+                });
+            }
+        }
+        out.extend(prims.into_iter().map(|q| q.shifted(px, py)));
+    }
+    if let Some(s) = &notice {
+        push_notice(&mut out, &look, s, pad, w);
+    }
+    if legend {
+        push_legend(&mut out, &look, &items, pad, head, w, &tl, size);
+    }
+    (out, hits)
+}
+
+// The primitives of one mark.
+/// `slot`: how many bar slots a band has, and this mark's.
+fn mark(f: &Frame<'_>, m: &Mark, mi: usize, slot: (usize, usize), out: &mut Vec<Prim>, hits: &mut Vec<Hit>) {
     let n = f.n;
     let mut labels: Vec<(Prim, usize)> = Vec::new();
     // the data labels' text settings (their colour by default: the look's ink, on a chip when it
@@ -2221,11 +3144,7 @@ fn mark(f: &Frame<'_>, m: &Mark, mi: usize, bars: &[usize], out: &mut Vec<Prim>,
     let hit = |hits: &mut Vec<Hit>, out: &[Prim], i: usize| hit_as(hits, out, i, f.data.faded(i));
     match m.kind {
         MarkType::Bar | MarkType::Rect => {
-            let (nb, j) = if m.kind == MarkType::Bar {
-                (bars.len().max(1), bars.iter().position(|b| *b == mi).unwrap_or(0))
-            } else {
-                (1, 0)
-            };
+            let (nb, j) = if m.kind == MarkType::Bar { slot } else { (1, 0) };
             for i in 0..n {
                 let Some(v) = m.y.as_ref().and_then(|e| f.y_value(e, i)) else {
                     continue;
@@ -2245,10 +3164,19 @@ fn mark(f: &Frame<'_>, m: &Mark, mi: usize, bars: &[usize], out: &mut Vec<Prim>,
                     }
                     _ => continue,
                 };
-                let base = f.base(m, i);
+                // a stacked segment starts where the one below it ends; only the outermost of
+                // its side keeps the rounded end
+                let seg = f.stack_at(mi, i);
+                let base = match seg {
+                    Some((b, _, _)) => f.ys(b.clamp(f.y.lo, f.y.hi)),
+                    None => f.base(m, i),
+                };
+                let from = seg.map_or(0.0, |s| s.0);
+                // the segment's length: the value, or its share in a 100 % stack
+                let len = seg.map_or(v, |s| s.1);
                 let c = f.color_at(m, mi, i);
                 let draw = |v: f64| {
-                    let yv = f.ys(v);
+                    let yv = f.ys(from + v);
                     let (y0, y1) = (yv.min(base), yv.max(base));
                     let mut p = if m.kind == MarkType::Bar {
                         f.look
@@ -2257,8 +3185,12 @@ fn mark(f: &Frame<'_>, m: &Mark, mi: usize, bars: &[usize], out: &mut Vec<Prim>,
                         f.look
                             .tile(x0, y0, x1 - x0, y1 - y0, &c, f.look.radius() / 2.0, false)
                     };
-                    if let Prim::Rect { opacity, .. } = &mut p {
+                    if let Prim::Rect { opacity, deco, .. } = &mut p {
                         *opacity = m.opacity;
+                        if seg.is_some_and(|s| !s.2) {
+                            deco.rx = 0.0;
+                            deco.sq = "";
+                        }
                     }
                     p
                 };
@@ -2270,21 +3202,26 @@ fn mark(f: &Frame<'_>, m: &Mark, mi: usize, bars: &[usize], out: &mut Vec<Prim>,
                 };
                 match partial {
                     Some(k) => {
-                        out.push(crate::look::dim(draw(v)));
+                        out.push(crate::look::dim(draw(len)));
                         hit_as(hits, out, i, false);
-                        if let Some(pv) = crate::look::part(v, f.data.highlight(k, i)) {
+                        let pv = crate::look::part(v, f.data.highlight(k, i))
+                            .map(|p| if m.percent { p * len / v } else { p });
+                        if let Some(pv) = pv {
                             out.push(draw(pv));
                             hit_as(hits, out, i, false);
                         }
                     }
                     None => {
-                        out.push(draw(v));
+                        out.push(draw(len));
                         hit(hits, out, i);
                     }
                 }
-                let yv = f.ys(v);
+                let yv = f.ys(from + len);
                 let (y0, y1) = (yv.min(base), yv.max(base));
-                if yv <= base {
+                if seg.is_some() {
+                    // a stacked segment's label sits in its middle
+                    label(f, i, (x0 + x1) / 2.0, (y0 + y1) / 2.0, 'c', 0.0);
+                } else if yv <= base {
                     label(f, i, (x0 + x1) / 2.0, y0, 'n', 7.0);
                 } else {
                     label(f, i, (x0 + x1) / 2.0, y1, 's', 7.0);
@@ -2693,7 +3630,7 @@ pub(crate) fn spec_body(
             t.at.extend(h.at);
         }
     }
-    let ids = crate::own_hits::id_cols(ds, &["category"]);
+    let ids = crate::own_hits::id_cols(ds, &["category", "facet"]);
     crate::own_hits::draw(cv, &prims, &targets, v, ds, &ids, ctx);
     Ok(())
 }

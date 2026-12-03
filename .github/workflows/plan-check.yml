@@ -1,0 +1,61 @@
+# Plan check: the planning documents agree with each other (`cargo xtask plan-check`,
+# docs/ci.md): gaps.md rows against the entries of gaps-open.md and history/gaps-done.md, every
+# relative Markdown link and anchor, ROADMAP.md's open-gap counts, and a new progress-log line
+# when gaps.md changed. A workflow of its own, apart from the code gate (ci.yml), so a docs
+# failure shows as its own check and never hides a code result.
+name: Plan check
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: plan-check-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Keep in sync with RUST_TOOLCHAIN in ci.yml.
+  RUST_TOOLCHAIN: "1.99.1"
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "10"
+
+jobs:
+  plan-check:
+    name: plan check (gaps, links, counters, progress log)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # the progress-log check compares with the merge base
+          fetch-depth: 0
+
+      - name: Install Rust
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: plan-check
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
+      - name: cargo xtask plan-check
+        shell: bash
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ -n "$BASE_REF" ]; then
+            cargo xtask plan-check --base "origin/$BASE_REF"
+          else
+            # a push: compare with the commit before it
+            cargo xtask plan-check --base HEAD~1
+          fi

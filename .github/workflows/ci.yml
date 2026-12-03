@@ -1,19 +1,24 @@
 # CI: the gate of a local `cargo xtask ci` (docs/ci.md), split into jobs that run side by side:
 #
-# - lint (Linux): fmt --check, layers, docs, assets, profiles, clippy -D warnings (`cargo xtask ci lint`);
-# - test (Linux, Windows): the tests with cargo-nextest, then the doctests (`cargo xtask ci test`);
+# - lint (Linux): fmt --check, conflicts, layers, docs, assets, profiles, clippy -D warnings, the
+#   fuzz-target check (`cargo xtask ci lint`);
+# - test (Linux, Windows, macOS on Apple silicon): the tests with cargo-nextest, then the doctests
+#   (`cargo xtask ci test`); macOS is built and tested here only, never by hand (no Mac);
 # - webui (Linux): the wasm32 check of the browser app (`cargo xtask ci webui`);
 # - msrv (Linux): build and test on the `rust-version` of the root Cargo.toml;
 # - deny (Linux): licences, sources, advisories and duplicates of the dependencies (deny.toml,
 #   `cargo xtask deny` locally); a new advisory fails it without any change here.
+#
+# The planning documents are checked apart, by .github/workflows/plan-check.yml
+# (`cargo xtask plan-check`), so a docs failure never hides a code result.
 #
 # The heavy tests (big-volume variants, long fuzz loops) run nightly instead
 # (.github/workflows/nightly.yml, `cargo xtask heavy`), together with the gate on the latest
 # stable Rust.
 #
 # Tests never need Power BI Desktop or local test data: `BICRAFT_TESTDATA` is unset here, so
-# the real-file tests print a note and skip. The SQLite tests use real SQLite as their oracle
-# (the `rusqlite` dev-dependency, compiled from its bundled source).
+# the real-file tests print a note and skip (on macOS as on Linux). The SQLite tests use real
+# SQLite as their oracle (the `rusqlite` dev-dependency, compiled from its bundled source).
 #
 # Caches (Swatinem/rust-cache, compiled dependencies): only pushes to main save them; pull
 # requests restore main's. Each job has its own entry, keyed on the OS, the toolchain, Cargo.lock,
@@ -116,7 +121,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -139,7 +144,9 @@ jobs:
         id: profiles
         shell: bash
         run: |
-          key=$(awk '/^\[/{p=($0 ~ /^\[profile[.]/)} p' Cargo.toml | sha256sum | cut -c1-16)
+          # macOS has shasum; sha256sum elsewhere (the same digest)
+          sum=sha256sum; command -v sha256sum > /dev/null || sum="shasum -a 256"
+          key=$(awk '/^\[/{p=($0 ~ /^\[profile[.]/)} p' Cargo.toml | $sum | cut -c1-16)
           echo "key=$key" >> "$GITHUB_OUTPUT"
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

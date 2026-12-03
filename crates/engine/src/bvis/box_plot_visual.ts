@@ -5,8 +5,9 @@
 import powerbi from "powerbi-visuals-api";
 import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructorOptions;
 import { layout } from "./box_plot";
-import { Data, Unit, col, labelOf, optColor, optFlag } from "./common";
-import { color as colorOf, lookOf } from "./runtime/style";
+import { Data, Unit, col, labelOf, optColor, optFlag, textAt } from "./common";
+import { paneText } from "./spec";
+import { Look, color as colorOf, lookOf } from "./runtime/style";
 import { BVisual, Def } from "./host";
 import { formatValue } from "./runtime/format";
 import { card, color, group, toggle } from "./runtime/formatting";
@@ -45,6 +46,12 @@ const DEF: Def = {
     // so the box selects all its rows (seen in Power BI Desktop 2.159.1231.0: the first row's id
     // selected one sample)
     idRows: (u: Unit) => u.rows,
+    shown(o: any, k: Look) {
+        return {
+            x: paneText(textAt(o, "x", k.tick, k.text), true, false),
+            y: paneText(textAt(o, "y", k.tick, k.text), true, false),
+        };
+    },
     cards(o: any, locale: string) {
         return [
             card("box", L(locale, "Boxes", "Boîtes"), [
@@ -52,6 +59,8 @@ const DEF: Def = {
                     toggle("box", "mean", L(locale, "Show the mean", "Afficher la moyenne"), optFlag(o, "box", "mean", true)),
                     toggle("box", "outliers", L(locale, "Show outliers", "Afficher les valeurs aberrantes"), optFlag(o, "box", "outliers", true)),
                     toggle("box", "horizontal", L(locale, "Horizontal", "Horizontal"), optFlag(o, "box", "horizontal", false)),
+                    toggle("box", "notch", L(locale, "Notches", "Encoches"), optFlag(o, "box", "notch", false)),
+                    toggle("box", "violin", L(locale, "Violins", "Violons"), optFlag(o, "box", "violin", false)),
                 ]),
             ]),
             card("colors", L(locale, "Colors", "Couleurs"), [

@@ -286,7 +286,14 @@ fn options(
         max_millis: MAX_MILLIS,
         ..bicraft_data::Limits::default()
     };
-    let mut opts = crate::datasrc::source_options(Some(model), &t.name, text, s.data_root.as_deref(), limits);
+    let mut opts = crate::datasrc::source_options(
+        Some(model),
+        &s.privacy,
+        &t.name,
+        text,
+        s.data_root.as_deref(),
+        limits,
+    );
     opts.connectors = connectors;
     // the rows' text is stored as the model stores it (`run`) and the filters applied again
     opts.stored_text = true;

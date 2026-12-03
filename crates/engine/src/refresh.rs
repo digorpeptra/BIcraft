@@ -46,6 +46,8 @@ pub const CONNECTORS: &[&str] = &[
     "databricks",
     "snowflake",
     "sqlserver",
+    "postgresql",
+    "mysql",
     "web",
     "odata",
     "sharepoint",
@@ -57,6 +59,8 @@ pub(crate) fn family_of(function: &str) -> Option<&'static str> {
         "DatabricksMultiCloud.Catalogs" | "Databricks.Catalogs" => "databricks",
         "Snowflake.Databases" => "snowflake",
         "Sql.Database" | "Sql.Databases" => "sqlserver",
+        "PostgreSQL.Database" => "postgresql",
+        "MySQL.Database" => "mysql",
         "Web.Contents" => "web",
         "OData.Feed" => "odata",
         "SharePoint.Files" | "SharePoint.Contents" | "SharePoint.Tables" => "sharepoint",
@@ -354,6 +358,8 @@ pub(crate) fn connectors(
                 logs.snowflake = Some(c);
             }
             "sqlserver" => out.push(crate::sqlserver::connector(s)?),
+            "postgresql" => out.push(crate::postgres::connector(s)?),
+            "mysql" => out.push(crate::mysql::connector(s)?),
             "web" => out.push(crate::webdata::web(s)?),
             "odata" => out.push(crate::webdata::odata(s)?),
             "sharepoint" => out.push(crate::webdata::sharepoint(s)?),
@@ -482,6 +488,7 @@ fn refresh_tables(s: &mut Session, p: &Value) -> Result<Value, String> {
                 wanted,
                 root,
                 connectors: conns,
+                privacy: s.privacy.clone(),
                 connector_names,
                 logs,
                 clock,
@@ -565,8 +572,14 @@ fn refresh_tables(s: &mut Session, p: &Value) -> Result<Value, String> {
                 max_millis: 0,
                 ..Limits::default()
             };
-            let mut opts =
-                crate::datasrc::source_options(Some(model), &t.name, expr, root.as_deref(), limits);
+            let mut opts = crate::datasrc::source_options(
+                Some(model),
+                &s.privacy,
+                &t.name,
+                expr,
+                root.as_deref(),
+                limits,
+            );
             opts.connectors = conns.clone();
             opts.clock_utc_ms = Some(clock);
             opts.clock_local_offset_minutes =

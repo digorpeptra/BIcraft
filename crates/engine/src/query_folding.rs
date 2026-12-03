@@ -128,8 +128,14 @@ impl Probing {
             max_millis: left,
             ..Limits::default()
         };
-        let mut o =
-            crate::datasrc::source_options(s.model.as_ref(), &self.name, text, self.root.as_deref(), limits);
+        let mut o = crate::datasrc::source_options(
+            s.model.as_ref(),
+            &s.privacy,
+            &self.name,
+            text,
+            self.root.as_deref(),
+            limits,
+        );
         o.connectors = self.connectors.clone();
         Ok(o)
     }

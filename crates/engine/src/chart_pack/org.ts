@@ -3,7 +3,8 @@
 // each node a box with its label (and value), collapsible. The TypeScript twin of crates/render/src/chart_pack/org.rs.
 "use strict";
 
-import { Out, PAD, Prim, cellLabel, cellNum, cellText, circle, fit, fmtAuto, highlighted, hlNum, line, lookOfInput, optBool, optColor, optNum, optTexts, optionsOf, rect, rowsOf, text } from "./kit";
+import { Hit, Out, PAD, Prim, cellLabel, cellNum, cellText, circle, dressed, fit, fmtAuto, highlighted, hlNum, line, localNum, lookOfInput, optBool, optColor, optNum, optTexts, optionsOf, rect, rowsOf, shownOr, text, textIn, unitText } from "./kit";
+import { styled } from "./spec";
 import { accent, bold, card, color as colorOf, dot, gradTop, minimal, mix, onColor, pushCard, textW, valueWeight } from "./runtime/style";
 
 /** Most nodes read. */
@@ -22,6 +23,21 @@ interface OrgNode {
     depth: number;
     shown: number[];
     x: number;
+    /** Its image cell is a non-empty text (the `image` role). */
+    image: boolean;
+}
+
+/**
+ * The avatar of a node with an image in a box `bw` × `bh` whose left edge is `left`: its circle's
+ * centre and radius, or null when the box is too small (less than 20 px high, or less than 24 px
+ * left for the text beside it).
+ */
+export function avatarOf(left: number, top: number, bw: number, bh: number, strip: number): { cx: number; cy: number; r: number } | null {
+    const r = Math.min(16, (bh - 8) / 2);
+    if (bh < 20 || bw - 8 - strip - (2 * r + 6) < 24) {
+        return null;
+    }
+    return { cx: left + strip + 6 + r, cy: top + bh / 2, r };
 }
 
 /**
@@ -132,8 +148,10 @@ export function layoutOrg(input: any, w: number, h: number): Out {
     };
     const labelWeight = minimal(lk) ? 400 : valueWeight(lk);
     const link = minimal(lk) ? 1 : 1.5;
-    const size = optNum(o, "fontSize", 8, 24, lk.name);
-    const showValues = optBool(o, "showValues", true);
+    // the Data labels card: the values (show, colour, units, decimals) and the font of names and values
+    const tl = textIn(input, "labels", optNum(o, "fontSize", 8, 24, lk.name), lk.text);
+    const size = tl.set.size;
+    const showValues = shownOr(tl, optBool(o, "showValues", true));
     const levels = Math.floor(optNum(o, "levels", 0, 20, 0));
     const toggled = optTexts(o, "toggled", MAX_TOGGLED);
     const compact = optBool(o, "compact", true);
@@ -152,7 +170,7 @@ export function layoutOrg(input: any, w: number, h: number): Out {
         const label = cellLabel(input, 2, r[2]);
         index.set(id, nodes.length);
         parents.push(cellText(r[1]));
-        nodes.push({ id, label: label === "" ? cellLabel(input, 0, r[0]) : label, value: cellNum(r[3]), row: i, parent: -1, kids: [], tree: [], depth: 0, shown: [], x: 0 });
+        nodes.push({ id, label: label === "" ? cellLabel(input, 0, r[0]) : label, value: cellNum(r[3]), row: i, parent: -1, kids: [], tree: [], depth: 0, shown: [], x: 0, image: cellText(r[4]) !== "" });
     }
     if (nodes.length === 0) {
         return out;
@@ -294,6 +312,14 @@ export function layoutOrg(input: any, w: number, h: number): Out {
             p.push(line(cx(nodes[k]), mid, cx(nodes[k]), top(nodes[k]), lk.axis, link));
         }
     }
+    // the values' largest size, for automatic display units
+    const lang = input && input.lang === "fr" ? "fr" : "en";
+    let most = 0;
+    for (const nd of nodes) {
+        if (nd.value !== null) {
+            most = Math.max(most, Math.abs(nd.value));
+        }
+    }
     const toggles = bw >= 16 && bh >= 12;
     for (const n of vis) {
         const node = nodes[n];
@@ -301,12 +327,16 @@ export function layoutOrg(input: any, w: number, h: number): Out {
         const y = top(node);
         const b = branch.get(n);
         const pc = paint(byBranch && b !== undefined ? colorOf(lk, b + 1) : color0);
+        // a node with an image: a round avatar at the box's left (the picture drawn over it by the
+        // visual in Power BI), the texts centred in the rest of the box
+        const strip = modern && bw >= 16 ? 4 : 0;
+        const av = node.image ? avatarOf(x - bw / 2, y, bw, bh, strip) : null;
         // highlighted: a node whose row is not is dimmed (docs/formats/bicraft-visuals.md "Highlights")
+        const hit: Hit = { row: node.row, prim: p.length, id: node.id };
         if (highlighted(input) && hlNum(input, node.row) === null) {
-            out.hits.push({ row: node.row, prim: p.length, id: node.id, fade: true });
-        } else {
-            out.hits.push({ row: node.row, prim: p.length, id: node.id });
+            hit.fade = true;
         }
+        out.hits.push(hit);
         if (minimal(lk) && !lk.rounded && !lk.shadow) {
             p.push(rect(x - bw / 2, y, bw, bh, pc.color, 1));
         } else {
@@ -319,20 +349,33 @@ export function layoutOrg(input: any, w: number, h: number): Out {
                 p.push(accent(lk, x - bw / 2, y, 4, bh, pc.color));
             }
         }
-        const tw = bw - 8;
+        let tx0 = x;
+        let tw = bw - 8;
+        if (av !== null) {
+            // the avatar: a tint of the node's colour with the label's first letter, the picture's
+            // place (its circle's primitive in the hit)
+            hit.avatar = p.length;
+            const avFill = mix(pc.color, tint, 0.55);
+            p.push(circle(av.cx, av.cy, av.r, avFill, 1));
+            const first = Array.from(node.label)[0];
+            p.push(text(av.cx, av.cy, first === undefined ? "" : first.toUpperCase(), Math.round(av.r), onColor(lk, avFill, avFill), "middle"));
+            const used = av.cx + av.r + 2 - (x - bw / 2);
+            tx0 = x + used / 2;
+            tw = bw - 8 - used;
+        }
         if (bh >= size + 2) {
-            const value = showValues && node.value !== null && bh >= 2 * size + 6 ? fmtAuto(node.value) : "";
+            const value = showValues && node.value !== null && bh >= 2 * size + 6 ? unitText(tl, node.value, most, lang, localNum(fmtAuto(node.value), lang)) : "";
             const label = fit(node.label, size, tw);
             if (value !== "") {
                 if (label !== "") {
-                    p.push(textW(x, y + bh / 2 - size * 0.55, label, size, pc.ink, "middle", 0, labelWeight));
+                    p.push(styled(textW(tx0, y + bh / 2 - size * 0.55, label, size, pc.ink, "middle", 0, labelWeight), tl.set));
                 }
                 const vt = fit(value, size - 1, tw);
                 if (vt !== "") {
-                    p.push(text(x, y + bh / 2 + size * 0.6, vt, size - 1, pc.valueInk, "middle"));
+                    p.push(dressed(text(tx0, y + bh / 2 + size * 0.6, vt, size - 1, pc.valueInk, "middle"), tl));
                 }
             } else if (label !== "") {
-                p.push(textW(x, y + bh / 2, label, size, pc.ink, "middle", 0, labelWeight));
+                p.push(styled(textW(tx0, y + bh / 2, label, size, pc.ink, "middle", 0, labelWeight), tl.set));
             }
         }
         if (toggles && node.tree.length > 0) {

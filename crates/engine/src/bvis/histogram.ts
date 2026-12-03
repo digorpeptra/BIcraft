@@ -2,11 +2,13 @@
 // crates/render/src/bvis_histogram.rs.
 "use strict";
 
-import { Prim, domain, fmtAuto } from "./spec";
-import { Data, Out, fade, PAD, col, num, optColor, optFlag, optInt, optNum, rows, scale, xAxis, yGrid, yLabels } from "./common";
-import { bar, color, lookOf, minimal, pushCard, valueLabel } from "./runtime/style";
+import { Prim, domain, dressed, fmtAuto, localNum, shownOr, unitText } from "./spec";
+import { Data, Out, fade, PAD, col, density, gutterExtra, langIn, num, optColor, optFlag, optInt, optNum, path, rowExtra, rows, scale, textAt, xAxis, yGrid, yLabels } from "./common";
+import { bar, color, lookOf, minimal, mix, pushCard, valueLabel } from "./runtime/style";
 
 export const MAX_BINS = 200;
+/** Points of the density curve. */
+const CURVE_POINTS = 64;
 /** Most rows a cumulative bin selects. */
 const MAX_UNIT_ROWS = 5000;
 
@@ -101,18 +103,29 @@ export function layout(d: Data, o: any, w: number, h: number, out?: Out): Prim[]
     return prims;
 }
 
-/** Lays the histogram out; `out` gets one unit per bin (stats: from, to, count). */
+/** Lays the histogram out; `out` gets one unit per bin (stats: from, to, count, cumulative and, with `bins.density`, the bar's density or cumulative share). */
 function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
     const prims: Prim[] = [];
     const count = optInt(o, "bins", "count", 10, 1, MAX_BINS);
     const size = optNum(o, "bins", "size", 0, 0, 1e15);
     const k = lookOf(o && o.style, o && o.$theme);
     const fill = optColor(o, "colors", "fill", color(k, 0));
-    const labels = optFlag(o, "labels", "show", false);
+    const lang = langIn(d);
+    const tl = textAt(o, "labels", k.value, k.label);
+    const tx = textAt(o, "x", k.tick, k.text);
+    const ty = textAt(o, "y", k.tick, k.text);
+    const labels = shownOr(tl, optFlag(o, "labels", "show", false));
     const cumulative = optFlag(o, "bins", "cumulative", false);
-    const b = bins(values(d), count, size);
+    const dens = optFlag(o, "bins", "density", false);
+    const showCurve = optFlag(o, "bins", "curve", false) && !cumulative;
+    const vals = values(d);
+    const b = bins(vals, count, size);
     if (!b) {
         return prims;
+    }
+    let total = 0;
+    for (const c of b.counts) {
+        total += c;
     }
     if (cumulative) {
         // each bar counts its bin and every bin before it
@@ -125,23 +138,37 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
             b.members[k] = acc;
         }
     }
-    const left = PAD + 36;
+    const n = b.counts.length;
+    const end = b.start + b.size * n;
+    // the bars' heights: counts, or densities (areas adding up to 1; cumulative: shares of the total)
+    const per = cumulative ? total : total * b.size;
+    const heights = dens && per > 0 ? b.counts.map((c) => c / per) : b.counts.slice();
+    // the density curve on the bars' scale
+    let curve: number[] = [];
+    if (showCurve) {
+        const f = dens ? 1 : total * b.size;
+        curve = (density(vals, b.start, end, CURVE_POINTS) || []).map((y) => y * f);
+    }
+    const xd = domain([], false, b.start, end, 5);
+    const yd = domain(heights.concat(curve), true, null, null, 5);
+    const most = Math.max(Math.abs(yd.lo), Math.abs(yd.hi));
+    const left = PAD + 36 + gutterExtra(k, ty, yd, lang);
     const right = w - PAD;
     const top = PAD + 6;
-    const bottom = h - PAD - 18;
+    const bottom = h - PAD - 18 - rowExtra(k, tx);
     if (right - left < 8 || bottom - top < 8) {
         return prims;
     }
-    const n = b.counts.length;
-    const end = b.start + b.size * n;
-    const xd = domain([], false, b.start, end, 5);
-    const yd = domain(b.counts, true, null, null, 5);
     pushCard(prims, k, w, h);
     yGrid(prims, k, yd, left, right, top, bottom);
     for (let j = 0; j < n; j++) {
-        const c = b.counts[j];
+        const c = heights[j];
         if (out) {
-            out.units.push({ rows: b.members[j], stats: [cumulative ? b.start : b.start + b.size * j, b.start + b.size * (j + 1), c, cumulative ? 1 : 0] });
+            const stats = [cumulative ? b.start : b.start + b.size * j, b.start + b.size * (j + 1), b.counts[j], cumulative ? 1 : 0];
+            if (dens) {
+                stats.push(c);
+            }
+            out.units.push({ rows: b.members[j], stats });
         }
         if (c <= 0) {
             continue;
@@ -157,13 +184,22 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
         }
         prims.push(bar(k, x0 + gap / 2, y, bw - gap, bottom - y, fill, "b"));
         if (labels) {
-            const t = valueLabel(prims, k, (x0 + x1) / 2, y, fmtAuto(c), "n", 7, k.value);
+            const t = valueLabel(prims, k, (x0 + x1) / 2, y, unitText(tl, c, most, lang, localNum(fmtAuto(c), lang)), "n", 7, tl.set.size);
+            prims[t] = dressed(prims[t], tl);
             if (out) {
                 out.hits.push({ unit: j, prim: t });
             }
         }
     }
-    yLabels(prims, k, yd, left - 4, top, bottom);
-    xAxis(prims, k, xd, left, right, bottom, w);
+    if (curve.length >= 2) {
+        const pts: number[][] = [];
+        for (let i = 0; i < curve.length; i++) {
+            const x = b.start + ((end - b.start) * i) / (curve.length - 1);
+            pts.push([scale(xd, left, right, x), scale(yd, bottom, top, curve[i])]);
+        }
+        prims.push(path(pts, mix(fill, "#000000", 0.35), minimal(k) ? 1.5 : 2));
+    }
+    yLabels(prims, k, yd, left - 4, top, bottom, ty, lang);
+    xAxis(prims, k, xd, left, right, bottom, w, tx, lang);
     return prims;
 }

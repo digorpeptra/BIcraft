@@ -394,3 +394,55 @@ fn the_filter_panes_single_apply_button_applies_every_waiting_change() {
     assert_eq!(page_filter(&h)["condition"], json!({"not_in": ["South"]}));
     assert!(h.query_by_label("Apply all").is_none());
 }
+
+/// The shop with an advanced page filter card (Region contains "o") and the single Apply all.
+fn advanced_single() -> Session {
+    let mut s = filtered("single_button");
+    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    s.execute(
+        "page.filter",
+        &json!({"page": page, "field": "Sales[Region]", "op": "contains", "value": "o"}),
+    )
+    .unwrap();
+    s.dirty = false;
+    s.report_dirty = false;
+    s
+}
+
+#[test]
+fn the_single_apply_button_holds_an_advanced_cards_apply_filter_too() {
+    let mut h = filters_app(advanced_single);
+    let before = h.state().sent.len();
+    h.get_by_label_contains("Apply filter on").click();
+    steps(&mut h, 4);
+    assert!(
+        h.state().sent[before..].iter().all(|c| c.id != "page.filter"),
+        "the Apply filter waits"
+    );
+    h.get_by_label("Not applied");
+    h.get_by_label("1 change not applied");
+    h.get_by_label("Apply all").click();
+    steps(&mut h, 4);
+    assert_eq!(last(&h, "page.filter")["op"], "contains");
+    assert!(h.query_by_label("Not applied").is_none());
+}
+
+#[test]
+fn apply_all_slicers_inserts_its_button_on_the_page_shown() {
+    for (lang, label) in [
+        ("en-US", "Apply all slicers"),
+        ("fr-FR", "Appliquer tous les segments"),
+    ] {
+        let mut h = app(lang);
+        h.get_by_label(label).click();
+        steps(&mut h, 4);
+        let page = h.state().page_names().first().map(|p| p.0.clone()).unwrap();
+        assert_eq!(
+            last(&h, "report.add_apply_all_slicers"),
+            json!({"page": page}),
+            "{lang}"
+        );
+        let snap = &h.state().loaded.as_ref().unwrap().snap;
+        assert_eq!(snap["interaction"]["apply_pages"], json!([page]), "{lang}");
+    }
+}

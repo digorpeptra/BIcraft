@@ -4,20 +4,21 @@
 //! every N steps) and a final total; vertical or horizontal; steps coloured by sign, by category
 //! or by a rule; connectors between bars; value and percent labels; a target drawn as a marker
 //! across the final bar with the variance of the total from it. Several measures in the value
-//! role become the steps themselves (each measure's total over the rows). Drawn with BIcraft's
-//! look (docs/formats/visual-look.md). The Rust twin of
+//! role become the steps themselves (each measure's total over the rows), or, broken down, a
+//! step for each category of each measure with a subtotal after each measure. Drawn with
+//! BIcraft's look (docs/formats/visual-look.md). The Rust twin of
 //! `crates/engine/src/chart_pack/waterfall.ts`.
 
 use serde_json::{Value, json};
 
 use super::{
     Out, PAD, cell_label, cell_num, cell_text, est, fit, highlighted, is_fr, line, look_of, opt_bool,
-    opt_color, opt_num, options_of, rows_of, text,
+    opt_color, opt_num, opt_num_or_none, options_of, rows_of, text, text_in,
 };
 use crate::data::{Ctx, Dataset};
 use crate::look::{Look, dim, mix, part};
 use crate::own_hits::{Target, num_text, role_col, tip_line, word};
-use crate::spec::{domain, fmt_auto, fmt_fixed, tick_decimals};
+use crate::spec::{TextOpts, domain, dressed, fmt_auto, fmt_fixed, local_num, tick_decimals, unit_text};
 
 /// Most rows read.
 pub const MAX_ROWS: usize = 1000;
@@ -64,7 +65,7 @@ pub(crate) fn num_of(v: Option<&Value>) -> Option<f64> {
 pub(crate) fn fmt_num(v: f64, f: &str, fr: bool) -> String {
     let g: String = f.chars().take(200).collect();
     if g.trim().is_empty() {
-        return fmt_auto(v);
+        return local_num(&fmt_auto(v), if fr { "fr" } else { "en" });
     }
     let loc = crate::fmt::Locale::new(if fr { "fr-FR" } else { "en-US" });
     if let Some(s) = super::gauge::full_format(v, &g, &loc) {
@@ -237,6 +238,33 @@ fn items_of(input: &Value, o: &Value, fr: bool) -> Vec<Item> {
                 sub(&mut items, sub_name.to_string(), run);
             }
         }
+    } else if nm > 1 && opt_bool(o, "breakdown", false) {
+        // each measure broken down by category: a step per row, a subtotal after each measure
+        // named after it
+        for (m, name) in names.iter().enumerate() {
+            for (i, r) in rows.iter().enumerate() {
+                if !room(&items) {
+                    break;
+                }
+                let Some(v) = num_of(r.get(FIRST_MEASURE + m)) else {
+                    continue;
+                };
+                let n = step(
+                    &mut items,
+                    &mut run,
+                    cell_label(input, 0, r.first()),
+                    v,
+                    i as i64,
+                    m,
+                    hl_at(input, i, m),
+                );
+                if every > 0 && n.is_multiple_of(every) {
+                    sub(&mut items, sub_name.to_string(), run);
+                }
+            }
+            let label = if name.is_empty() { sub_name } else { name.as_str() };
+            sub(&mut items, label.to_string(), run);
+        }
     } else if nm > 1 {
         for (m, name) in names.iter().enumerate() {
             if !room(&items) {
@@ -310,15 +338,18 @@ fn fill_of(k: &Look, o: &Value, it: &Item) -> String {
 }
 
 /// The label of an item for the label mode (`value`, `percent`, `both`, `none`).
-fn label_of(input: &Value, it: &Item, mode: &str, fr: bool) -> String {
+fn label_of(input: &Value, it: &Item, mode: &str, fr: bool, t: &TextOpts, max_abs: f64) -> String {
     if mode == "none" {
         return String::new();
     }
     let f = format_at(input, FIRST_MEASURE + it.measure);
+    // the Data labels card's display units and decimals, when set, over the field's format
+    let lang = if fr { "fr" } else { "en" };
+    let num = unit_text(t, it.value, max_abs, lang, fmt_num(it.value, &f, fr));
     let v = if it.kind == "step" {
-        signed(it.value, fmt_num(it.value, &f, fr))
+        signed(it.value, num)
     } else {
-        fmt_num(it.value, &f, fr)
+        num
     };
     let p = if it.kind == "step" && it.start != 0.0 {
         pct_text(it.value / it.start.abs(), fr)
@@ -358,12 +389,29 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             has_target = true;
         }
     }
-    let size = opt_num(o, "fontSize", 8.0, 20.0, k.value);
-    let mode = o
+    let tl = text_in(
+        input,
+        "labels",
+        opt_num(o, "fontSize", 8.0, 20.0, k.value),
+        k.label,
+    );
+    let tcat = text_in(input, "x", k.tick, k.text);
+    let tval = text_in(input, "y", k.tick, k.text);
+    let (show_x, show_y) = (tcat.shown(true), tval.shown(true));
+    let size = tl.set.size;
+    let mode_set = o
         .get("labelMode")
         .and_then(Value::as_str)
         .filter(|m| matches!(*m, "percent" | "both" | "none"))
         .unwrap_or("value");
+    // the Data labels switch: off draws none, on draws the values when the mode is none
+    let mode = if !tl.shown(mode_set != "none") {
+        "none"
+    } else if mode_set == "none" {
+        "value"
+    } else {
+        mode_set
+    };
     let horizontal = o.get("orientation").and_then(Value::as_str) == Some("horizontal");
     let connectors = opt_bool(o, "showConnectors", true);
     let lit = highlighted(input);
@@ -375,15 +423,30 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     if has_target {
         levels.push(target);
     }
-    let dom = domain(&levels, true, None, None, 5.0);
+    let dom = domain(
+        &levels,
+        true,
+        opt_num_or_none(o, "yStart"),
+        opt_num_or_none(o, "yEnd"),
+        5.0,
+    );
     let span = if dom.hi - dom.lo > 0.0 {
         dom.hi - dom.lo
     } else {
         1.0
     };
     let dec = tick_decimals(dom.step);
-    let ticks: Vec<String> = dom.ticks.iter().map(|t| tick_text(*t, dec, fr)).collect();
-    let labels: Vec<String> = items.iter().map(|it| label_of(input, it, mode, fr)).collect();
+    let max_abs = dom.lo.abs().max(dom.hi.abs());
+    let lang = if fr { "fr" } else { "en" };
+    let ticks: Vec<String> = dom
+        .ticks
+        .iter()
+        .map(|t| unit_text(&tval, *t, max_abs, lang, tick_text(*t, dec, fr)))
+        .collect();
+    let labels: Vec<String> = items
+        .iter()
+        .map(|it| label_of(input, it, mode, fr, &tl, max_abs))
+        .collect();
     k.push_card(&mut out.prims, w, h);
     let fin = last.end;
     // the variance of the total from the target, in the header
@@ -423,13 +486,13 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let target_w = if k.minimal() { 2.0 } else { 3.0 };
     if !horizontal {
         let mut gutter: f64 = 0.0;
-        for t in &ticks {
-            gutter = gutter.max(est(t, k.tick));
+        for t in ticks.iter().filter(|_| show_y) {
+            gutter = gutter.max(est(t, tval.set.size));
         }
         let x0 = PAD + gutter + 6.0;
         let x1 = w - PAD;
         let y0 = top + if mode == "none" { 4.0 } else { size + 8.0 };
-        let y1 = h - PAD - k.tick - 6.0;
+        let y1 = h - PAD - if show_x { tcat.set.size } else { 0.0 } - 6.0;
         let pw = x1 - x0;
         let ph = y1 - y0;
         if !(pw >= 20.0 && ph >= 20.0) {
@@ -439,8 +502,12 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         for (t, s) in dom.ticks.iter().zip(&ticks) {
             let y = y_of(*t);
             out.prims.push(line(x0, y, x1, y, k.grid, 1.0));
-            out.prims
-                .push(text(x0 - 4.0, y, s.clone(), k.tick, k.text, "end"));
+            if show_y {
+                out.prims.push(dressed(
+                    text(x0 - 4.0, y, s.clone(), tval.set.size, k.text, "end"),
+                    &tval,
+                ));
+            }
         }
         let slot = pw / n as f64;
         let bw = slot * if k.minimal() { 0.6 } else { 0.68 };
@@ -474,16 +541,32 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                     .push(line(cx + bw / 2.0, ly, cx + slot - bw / 2.0, ly, k.axis, 1.0));
             }
             if !s.is_empty() && lw(s) <= slot {
-                if it.value >= 0.0 {
-                    k.value_label(&mut out.prims, cx, y, s.clone(), 'n', 4.0, size);
+                let at = if it.value >= 0.0 {
+                    k.value_label(&mut out.prims, cx, y, s.clone(), 'n', 4.0, size)
                 } else {
-                    k.value_label(&mut out.prims, cx, y + bh, s.clone(), 's', 4.0, size);
+                    k.value_label(&mut out.prims, cx, y + bh, s.clone(), 's', 4.0, size)
+                };
+                if let Some(q) = out.prims.get_mut(at) {
+                    *q = dressed(q.clone(), &tl);
                 }
             }
-            let name = fit(&it.label, k.tick, slot - 2.0);
+            let name = if show_x {
+                fit(&it.label, tcat.set.size, slot - 2.0)
+            } else {
+                String::new()
+            };
             if !name.is_empty() {
-                out.prims
-                    .push(text(cx, y1 + 4.0 + k.tick / 2.0, name, k.tick, k.text, "middle"));
+                out.prims.push(dressed(
+                    text(
+                        cx,
+                        y1 + 4.0 + tcat.set.size / 2.0,
+                        name,
+                        tcat.set.size,
+                        k.text,
+                        "middle",
+                    ),
+                    &tcat,
+                ));
             }
             if has_target && i == n - 1 {
                 let ty = y_of(target);
@@ -504,8 +587,8 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     }
     // horizontal: the steps top to bottom, the values along x
     let mut gutter: f64 = 0.0;
-    for it in &items {
-        gutter = gutter.max(est(&it.label, k.tick));
+    for it in items.iter().filter(|_| show_x) {
+        gutter = gutter.max(est(&it.label, tcat.set.size));
     }
     gutter = gutter.min(w * 0.3);
     let mut right: f64 = 0.0;
@@ -516,7 +599,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let x0 = PAD + gutter + 6.0;
     let x1 = w - PAD - if right > 0.0 { right + 6.0 } else { 0.0 };
     let y0 = top + 2.0;
-    let y1 = h - PAD - k.tick - 6.0;
+    let y1 = h - PAD - if show_y { tval.set.size } else { 0.0 } - 6.0;
     let pw = x1 - x0;
     let ph = y1 - y0;
     if !(pw >= 20.0 && ph >= 20.0) {
@@ -526,15 +609,20 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     for (t, s) in dom.ticks.iter().zip(&ticks) {
         let x = x_of(*t);
         out.prims.push(line(x, y0, x, y1, k.grid, 1.0));
-        let half = est(s, k.tick) / 2.0;
-        out.prims.push(text(
-            x.max(half).min(w - half),
-            y1 + 4.0 + k.tick / 2.0,
-            s.clone(),
-            k.tick,
-            k.text,
-            "middle",
-        ));
+        let half = est(s, tval.set.size) / 2.0;
+        if show_y {
+            out.prims.push(dressed(
+                text(
+                    x.max(half).min(w - half),
+                    y1 + 4.0 + tval.set.size / 2.0,
+                    s.clone(),
+                    tval.set.size,
+                    k.text,
+                    "middle",
+                ),
+                &tval,
+            ));
+        }
     }
     let slot = ph / n as f64;
     let bh = slot * if k.minimal() { 0.6 } else { 0.68 };
@@ -571,17 +659,29 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         // keeps clear of the category names, else after the bar's other end
         let room = |from: f64| from + 4.0 + lw(s) <= w - 2.0;
         if !s.is_empty() && slot >= size + 2.0 {
-            if it.value >= 0.0 && room(x + bw) {
-                k.value_label(&mut out.prims, x + bw, cy, s.clone(), 'e', 4.0, size);
+            let at = if it.value >= 0.0 && room(x + bw) {
+                Some(k.value_label(&mut out.prims, x + bw, cy, s.clone(), 'e', 4.0, size))
             } else if it.value < 0.0 && x - 4.0 - lw(s) >= x0 + 2.0 {
-                k.value_label(&mut out.prims, x, cy, s.clone(), 'w', 4.0, size);
+                Some(k.value_label(&mut out.prims, x, cy, s.clone(), 'w', 4.0, size))
             } else if it.value < 0.0 && room(x + bw) {
-                k.value_label(&mut out.prims, x + bw, cy, s.clone(), 'e', 4.0, size);
+                Some(k.value_label(&mut out.prims, x + bw, cy, s.clone(), 'e', 4.0, size))
+            } else {
+                None
+            };
+            if let Some(q) = at.and_then(|at| out.prims.get_mut(at)) {
+                *q = dressed(q.clone(), &tl);
             }
         }
-        let name = fit(&it.label, k.tick, gutter + 2.0);
-        if !name.is_empty() && slot >= k.tick {
-            out.prims.push(text(x0 - 6.0, cy, name, k.tick, k.text, "end"));
+        let name = if show_x {
+            fit(&it.label, tcat.set.size, gutter + 2.0)
+        } else {
+            String::new()
+        };
+        if !name.is_empty() && slot >= tcat.set.size {
+            out.prims.push(dressed(
+                text(x0 - 6.0, cy, name, tcat.set.size, k.text, "end"),
+                &tcat,
+            ));
         }
         if has_target && i == n - 1 {
             let tx = x_of(target);
@@ -650,7 +750,17 @@ pub(crate) fn targets(input: &Value, out: &Out, ds: &Dataset, ctx: &Ctx<'_>) -> 
             .and_then(|x| usize::try_from(x).ok())
             .unwrap_or(0);
         let col = measure_cols.get(m).copied().or(first);
-        let value = |x: f64| num_text(ds, col, x, ctx);
+        // without a format string, as the labels write numbers (`1 490` in French)
+        let unformatted = col
+            .and_then(|c| ds.cols.get(c))
+            .is_none_or(|c| c.fmt.trim().is_empty());
+        let value = |x: f64| {
+            if unformatted && x.is_finite() {
+                fmt_num(x, "", fr)
+            } else {
+                num_text(ds, col, x, ctx)
+            }
+        };
         let kind = h.get("kind").and_then(Value::as_str).unwrap_or("");
         let mut tip: Vec<(String, String)> = Vec::new();
         match kind {
@@ -762,6 +872,10 @@ mod tests {
     #[test]
     fn numbers_take_their_format() {
         assert_eq!(fmt_num(1234.5, "", false), "1,234.50");
+        // without a format string, French marks in French (Desktop 2.160.1151.0 showed the
+        // English `1,490` on a French canvas, 2026-12-02)
+        assert_eq!(fmt_num(1490.0, "", true), "1 490");
+        assert_eq!(fmt_num(-1234.5, "", true), "-1 234,50");
         assert_eq!(fmt_num(1234.5, "#,0", false), "1,235");
         // scaling commas, at the end of the digits or after the decimals, and quoted text
         assert_eq!(fmt_num(1_234_567.0, "#,##0,\"K\"", false), "1,235K");

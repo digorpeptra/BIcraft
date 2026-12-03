@@ -459,6 +459,7 @@ fn merge_expand_and_append() {
             column: "Cities".into(),
             columns: vec!["Country".into()],
             prefix: true,
+            record: false,
         },
     );
     let t = with_cities(&expanded);

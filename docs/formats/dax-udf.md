@@ -52,6 +52,20 @@ mutual; no overloading.
   rightmost parameter without a default, or more than the parameters, is
   `wrong-argument-count`; a table where a scalar parameter is declared, or a scalar where a
   `Table`/`…Ref` parameter is, is `argument-type`.
+- Report-level measures (a PBIR report's `reportExtensions.json`) follow `function.rename` too;
+  `function.rename` lists them in `report_calls_rewritten` (`{kind: "report measure", table,
+  name}`) and the report is saved with the model.
+- `model.validate` validates every function's definition against the current model, as
+  `function.add` does: a function whose body no longer validates (a renamed column, a removed
+  table) counts in `invalid_count` and is listed in `objects_with_diagnostics` as `{table: "",
+  kind: "function", name, valid, diagnostics, result_type}`.
+- The DAX query view's Update model (`dax.apply_define`) saves a `DEFINE FUNCTION Name = …` of
+  the query: added, or replacing the function's definition (its other properties kept), validated
+  like `function.add` (recursion refused, a name that is a DAX function refused). Without
+  `measures` and `functions` every defined measure and function is applied; naming one list
+  applies only the definitions it names. Functions are applied before measures, so a measure of
+  the same query may call one. The view shows "Update model: Add new function" or "Overwrite
+  function" over a `FUNCTION` line. Desktop's own lens over a `DEFINE FUNCTION` was not compared.
 
 ## Evaluation
 

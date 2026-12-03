@@ -9,7 +9,7 @@
 //! `Table.Unpivot`, `Table.UnpivotOtherColumns`, `Table.Pivot`), written the way queries saved by
 //! Power BI Desktop read (black-box observation of saved queries). The English step names follow
 //! those queries; a Desktop in another language names its steps in that language (unchecked
-//! here: BIcraft always writes the English names).
+//! here: BIcraft writes the English names, or its own French ones, `step_names.rs`).
 
 use super::catalog::identifier;
 
@@ -431,11 +431,13 @@ pub enum Transform {
         kind: JoinKind,
         column: String,
     },
-    /// Expand a table column (a merge's) into these columns, named `column.name` when `prefix`.
+    /// Expand a table column (a merge's) into these columns, named `column.name` when `prefix`;
+    /// a column of records (`record`) into these fields (`Table.ExpandRecordColumn`).
     Expand {
         column: String,
         columns: Vec<String>,
         prefix: bool,
+        record: bool,
     },
     /// Append queries: this table then the `others`.
     Append(Vec<String>),
@@ -688,6 +690,7 @@ impl Transform {
                 column,
                 columns,
                 prefix,
+                record,
             } => {
                 nonempty("expand", columns)?;
                 if column.is_empty() {
@@ -703,8 +706,13 @@ impl Transform {
                         }
                     })
                     .collect();
+                let function = if *record {
+                    "Table.ExpandRecordColumn"
+                } else {
+                    "Table.ExpandTableColumn"
+                };
                 format!(
-                    "Table.ExpandTableColumn({p}, {}, {}, {})",
+                    "{function}({p}, {}, {}, {})",
                     text(column),
                     texts(columns),
                     texts(&names)

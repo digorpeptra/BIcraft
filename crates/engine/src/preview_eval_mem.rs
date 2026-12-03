@@ -68,7 +68,7 @@ pub(super) fn tab_bytes(t: &Tab) -> usize {
             }
             b
         }
-        Tab::Tuples { cols, rows } => tuples_bytes(rows, cols.len()),
+        Tab::Tuples { cols, rows, .. } => tuples_bytes(rows, cols.len()),
     }
 }
 

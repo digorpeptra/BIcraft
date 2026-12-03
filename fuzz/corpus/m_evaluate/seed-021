@@ -1,0 +1,1 @@
+Table.TransformColumnTypes(#table({"A"}, {{"1"}, {"x"}, {"2026-01-05"}}), {{"A", Int64.Type}})

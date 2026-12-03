@@ -233,12 +233,30 @@ pub fn script(model: &SemanticModel, objects: &[Scripted]) -> Result<String, Str
 /// A member under a `ref table` entry of a script.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScriptMember {
-    /// `column`, `measure`, `hierarchy`, `partition`, … (lower case).
+    /// `column`, `measure`, `hierarchy`, `partition`, `calculationgroup`, … (lower case).
     pub kind: String,
     pub name: Option<String>,
     /// 1-based line in the script.
     pub line: usize,
+    /// `ref measure M` (and the like): the member is not replaced, only the nested objects under
+    /// it ([`ScriptMember::children`]); a `ref calculationGroup` likewise.
+    pub is_ref: bool,
+    /// The nested objects under a `ref` member (`kpi`, `annotation`, `level`,
+    /// `calculationitem`, …): each is applied alone.
+    pub children: Vec<ScriptMember>,
 }
+
+/// Nested objects a `ref` member of a script may hold, applied alone (lower case).
+const NESTED: &[&str] = &[
+    "kpi",
+    "annotation",
+    "level",
+    "calculationitem",
+    "extendedproperty",
+    "changedproperty",
+    "variation",
+    "formatstringdefinition",
+];
 
 /// An object declared (or a table referenced) under the script's command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -315,17 +333,54 @@ pub fn read_script(text: &str) -> Result<Script, Error> {
                 ),
             ));
         }
-        let members: Vec<ScriptMember> = n
-            .children
-            .iter()
-            .filter_map(|&c| doc.node(c))
-            .filter(|c| c.name.is_some() && !c.is_ref)
-            .map(|c| ScriptMember {
+        let mut members: Vec<ScriptMember> = Vec::new();
+        for c in n.children.iter().filter_map(|&c| doc.node(c)) {
+            let group = c.kind == "calculationgroup";
+            if !c.is_ref && (c.name.is_some() || (group && n.is_ref)) {
+                members.push(ScriptMember {
+                    kind: c.kind.clone(),
+                    name: c.name.clone(),
+                    line: c.line,
+                    is_ref: false,
+                    children: Vec::new(),
+                });
+                continue;
+            }
+            // `ref measure M` with nested objects, under `ref table` only (a whole table's
+            // `ref` children only fix the order of its members)
+            if !c.is_ref || !n.is_ref || c.children.is_empty() || (c.name.is_none() && !group) {
+                continue;
+            }
+            let mut children = Vec::new();
+            for g in c.children.iter().filter_map(|&g| doc.node(g)) {
+                if !NESTED.contains(&g.kind.as_str()) {
+                    return Err(syntax(
+                        g.line,
+                        format!(
+                            "`{}` under `ref {}`: only nested objects (kpi, annotations, levels, \
+                             calculation items, …) can be applied under a `ref`; script the whole {} \
+                             to change its properties",
+                            g.keyword, c.keyword, c.keyword
+                        ),
+                    ));
+                }
+                children.push(ScriptMember {
+                    kind: g.kind.clone(),
+                    name: g.name.clone(),
+                    line: g.line,
+                    is_ref: g.is_ref,
+                    children: Vec::new(),
+                });
+            }
+            ref_lines.push(c.line);
+            members.push(ScriptMember {
                 kind: c.kind.clone(),
                 name: c.name.clone(),
                 line: c.line,
-            })
-            .collect();
+                is_ref: true,
+                children,
+            });
+        }
         if n.is_ref && n.kind == "table" && !members.is_empty() {
             ref_lines.push(n.line);
         }
@@ -372,7 +427,18 @@ fn entry_objects(e: &ScriptEntry) -> Result<Vec<Scripted>, String> {
         let table = name()?;
         let mut out = Vec::new();
         for m in &e.members {
-            let Some(n) = m.name.clone() else { continue };
+            if m.is_ref {
+                return Err(format!(
+                    "line {}: the objects under `ref {}` cannot be laid out alone",
+                    m.line, m.kind
+                ));
+            }
+            let Some(n) = m.name.clone() else {
+                return Err(format!(
+                    "line {}: a `{}` under `ref table` cannot be laid out",
+                    m.line, m.kind
+                ));
+            };
             let t = table.clone();
             out.push(match m.kind.as_str() {
                 "column" => Scripted::Column { table: t, name: n },

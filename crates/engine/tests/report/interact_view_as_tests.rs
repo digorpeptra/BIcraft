@@ -200,6 +200,11 @@ fn filters_cross_relationships_back_only_with_both_directions() {
     assert_eq!(value(&snap, &total), 1000.0);
     // Product filters Sales; Sales does not filter Region one way
     assert_eq!(value(&snap, &regions), 2.0);
+    // the engine refuses a model whose roles filter the one side of a relationship that applies
+    // security both ways (Desktop 2.160), so the roles on Region go first
+    for role in ["East", "Managers", "Custom"] {
+        run(&mut s, "role.remove", json!({ "name": role }));
+    }
     run(
         &mut s,
         "relationship.set",

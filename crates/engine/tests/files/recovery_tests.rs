@@ -746,6 +746,8 @@ fn every_command_declares_how_it_is_journaled() {
         // sign-ins: tokens in memory and the user's credential store, never journaled
         "source.sign_in",
         "source.sign_out",
+        // privacy levels are the user's, kept by the session, never in the file
+        "source.privacy",
         // which connectors DirectQuery tables may query: a session setting, never saved
         "view.set_direct_query",
     ];

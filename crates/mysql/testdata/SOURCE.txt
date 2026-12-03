@@ -1,0 +1,8 @@
+Test certificates of the fake MySQL server (src/fake.rs, feature `fake-server`): byte-for-byte
+copies of crates/sqlserver/testdata/{ca.pem,server.pem,server.key}, generated for BIcraft with
+OpenSSL on 2026-11-18 (the commands are in crates/sqlserver/testdata/SOURCE.txt). They secure
+nothing: the key is public on purpose.
+
+- ca.pem: a self-signed test CA ("bicraft test CA", EC P-256, 100 years).
+- server.pem / server.key: a certificate for localhost and 127.0.0.1 signed by that CA
+  (serverAuth, 100 years), and its PKCS#8 key.

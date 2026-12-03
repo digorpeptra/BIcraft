@@ -10,7 +10,8 @@ on this machine:
 The names and the Linux layout follow the sibling app DeckCraft. Nothing is uploaded: `dist` has
 no release step. The GitHub workflow `.github/workflows/release.yml` runs the same `cargo xtask
 dist` for a pushed `v*` tag and attaches the archives to a draft GitHub release
-([below](#github-release-workflow)). The first release was v0.1.0 (2026-11-28); v0.2.0 is the second.
+([below](#github-release-workflow)). The first release was v0.1.0 (2026-11-28); v0.2.0 and v0.3.0 (2026-12-02, the first with macOS)
+followed.
 
 ## Building a release
 
@@ -38,7 +39,11 @@ What it does:
 | Package | `bicraft-<version>-windows-x64.zip` | `bicraft-<version>-linux-x64.tar.gz` |
 | Smoke test | extracted with Windows' own `tar.exe` | extracted with `tar` in WSL |
 
-On Linux, `cargo xtask dist` builds the Linux archive only (the Windows binaries need MSVC).
+On Linux, `cargo xtask dist` builds the Linux archive only (the Windows binaries need MSVC). On a
+Mac it builds the macOS archive of that Mac's architecture (`--only macos`: `aarch64-apple-darwin`
+on Apple silicon, `x86_64-apple-darwin` on Intel). The maintainers have no Mac, and Apple's SDK
+licence rules out building macOS binaries on other hardware, so the macOS archives are built only
+by the release workflow on GitHub's macOS runners ([below](#github-release-workflow)).
 
 Every release `bicraft-cli` embeds the browser app ([webui.md](webui.md)): `cargo xtask dist`
 first runs `cargo xtask webui` (needs the `wasm32-unknown-unknown` target and the wasm-bindgen
@@ -54,7 +59,8 @@ manifests.
 
 ## What is inside
 
-Each archive holds one folder, `bicraft-<version>-<os>-x64/`.
+Each archive holds one folder, `bicraft-<version>-<os>-<arch>/` (`windows-x64`, `linux-x64`,
+`macos-arm64`, `macos-x64`).
 
 **Windows** (`bicraft-<version>-windows-x64.zip`), everything at the top of that folder:
 
@@ -88,7 +94,16 @@ and the X11 class, `DESKTOP_ID` in `apps/bicraft-desktop/src/register.rs`), so t
 matches the window with its menu entry and icon; on Windows the window keeps the
 AppUserModelID `BIcraft.Desktop` of its Start menu shortcut.
 
-Common to both:
+**macOS** (`bicraft-<version>-macos-arm64.tar.gz`, `bicraft-<version>-macos-x64.tar.gz`): the
+Linux layout without the freedesktop files: `bin/bicraft`, `bin/bicraft-cli`, `share/doc/bicraft/`
+and `share/bicraft/visuals/`, and `install.sh` from `packaging/macos/`, which copies `bin/` and
+`share/` under a prefix (default `~/.local`), runs `bicraft-cli --version` and prints how to add
+`PREFIX/bin` to `PATH`. No `.app` bundle: the desktop app starts from a terminal. The binaries are
+not signed with a Developer ID nor notarized (there is no Apple developer account); the README in
+the archive says how to allow their first run (`xattr -dr com.apple.quarantine .` in the extracted
+folder, or System Settings › Privacy & Security › Open Anyway).
+
+Common to all:
 
 - **Visuals.** BIcraft's fourteen Power BI visuals as `.pbiviz` files (ROADMAP M12.5), written
   by the release `bicraft-cli visual export --all` while the archive is made, for Desktop's
@@ -119,12 +134,13 @@ Archives are byte-stable for the same inputs: entries in a fixed order, timestam
 
 ```sh
 sha256sum -c --ignore-missing SHA256SUMS                                   # Linux
+shasum -a 256 -c --ignore-missing SHA256SUMS                               # macOS
 Get-FileHash .\bicraft-0.2.0-windows-x64.zip -Algorithm SHA256            # Windows
 ```
 
 ## Smoke test
 
-Unless `--no-smoke`, each archive is extracted into `<out>/.smoke-<os>-x64/` and checked from
+Unless `--no-smoke`, each archive is extracted into `<out>/.smoke-<os>-<arch>/` and checked from
 there; the folder is removed when every check passes and kept otherwise:
 
 1. `bicraft-cli --version` prints `bicraft-cli <version>` (and the commit), `bicraft --version`
@@ -138,29 +154,33 @@ there; the folder is removed when every check passes and kept otherwise:
 5. The install script installs into a scratch folder (never the real `%LOCALAPPDATA%\bicraft\bin`
    or `~/.local`), and both installed programs run. On Linux, the installed menu entry runs the
    installed app by its absolute path, and the icon, the MIME package, the metainfo file, the
-   README and the visuals are in place.
+   README and the visuals are in place; on macOS, the README and the visuals are.
 6. The visuals folder holds its README and `.pbiviz` packages (ZIP files).
 
 ## GitHub release workflow
 
 `.github/workflows/release.yml` runs on a pushed `v*` tag (or by hand for an existing tag). One
-job per archive runs `cargo xtask dist --only windows|linux --out "$RUNNER_TEMP/dist"`, so CI
+job per archive runs `cargo xtask dist --only windows|linux|macos --out "$RUNNER_TEMP/dist"`, so CI
 and a local release build, package and smoke-test the same archives:
 
 - **windows** on `windows-latest` (MSVC);
 - **linux** on `ubuntu-22.04`, so the binaries need only the glibc of that release (2.35) or
   older; `x86_64-unknown-linux-gnu` needs no system development package: the window libraries
   (Wayland, X11, xkbcommon) and the graphics drivers (Vulkan, OpenGL) are loaded at run time, and
-  the file dialog talks to the XDG desktop portal over D-Bus in Rust.
+  the file dialog talks to the XDG desktop portal over D-Bus in Rust;
+- **macos** twice: on `macos-latest` (Apple silicon, `aarch64-apple-darwin`) and on
+  `macos-15-intel` (Intel, `x86_64-apple-darwin`; GitHub's Intel macOS label, to drop when GitHub
+  retires it). These are the only builds of the macOS archives; nobody has run them on a Mac by
+  hand.
 
 Each job installs the stable toolchain with the target and `wasm32-unknown-unknown`, then the
 wasm-bindgen CLI of Cargo.lock's version, which `dist` finds through `BICRAFT_WEBUI_TOOLS`, and
-checks that the archive carries the tag's version. The release job collects both archives,
+checks that the archive carries the tag's version. The release job collects the four archives,
 writes `SHA256SUMS` and creates a **draft** release for the tag; a maintainer publishes it.
 
 ## crates.io
 
-`bicraft-cli` and the 40 library crates it uses are publishable to crates.io, all at the
+`bicraft-cli` and the 43 library crates it uses are publishable to crates.io, all at the
 workspace version (the internal dependencies in the workspace `Cargo.toml` carry it next to
 their `path`; move both together). `bicraft-desktop`, `bicraft-ui`, `bicraft-web`, `xtask` and
 `fuzz/` set `publish = false`, and no published crate depends on them. Packages leave out
@@ -178,14 +198,22 @@ cargo publish --workspace --exclude bicraft-desktop --exclude bicraft-ui \
 ```
 
 Cargo publishes in dependency order: `env`, `http`, `locale`, `mem`, `mlang`, `model`,
-`report`, `tsbuild`, `versions`, `xpress8`, then `abf`, `auth`, `dax`, `layout`, `opc`,
+`parquet`, `report`, `tsbuild`, `versions`, `xpress8`, then `abf`, `auth`, `dax`, `layout`, `opc`,
 `pbir`, `render`, `scan`, `sqlite`, `tmdl`, `tmsl`, `vertipaq`, `visuals`, `xpress9`, then
 `bpa`, `controller`, `data`, `diff`, `metadata`, `pbip`, `pbixwriter`, `powerpivot`, `view`,
-then `databricks`, `pbix`, `snowflake`, `sqlserver`, `webdata`, then `engine`, `mcp`, `cli`
+then `databricks`, `mysql`, `pbix`, `postgres`, `snowflake`, `sqlserver`, `webdata`, then `engine`, `mcp`, `cli`
 (each `bicraft-`). A run stopped half way resumes with `-p` on the crates not yet published; a
 published version cannot be replaced, only yanked. A `bicraft-cli` built from crates.io has no
 browser app (`/app/` says so: `BICRAFT_WEBUI_DIR` is unset) and normally no commit in `--version`; the
 test-only `fake-server` feature of `bicraft-sqlserver` needs the repository's `testdata/`.
+
+## Changelog
+
+[CHANGELOG.md](../CHANGELOG.md) at the root lists the notable changes by release, in the Keep a
+Changelog form. Changes land under `[Unreleased]`. A release moves that section into a new
+`[X.Y.Z] - YYYY-MM-DD` section (the tag's version and the day it is published), starts an empty
+`[Unreleased]` above it, updates the compare links at the bottom, and takes the GitHub release
+notes from that section. Figures there are BIcraft's own, never Desktop's.
 
 ## Version and commit
 
@@ -232,6 +260,8 @@ yet run in a full Linux desktop session.
 
 ## Not done
 
-- No arm64 or macOS archive.
+- No Linux arm64 archive.
+- macOS: built and smoke-tested on GitHub's runners only, never run by hand on a Mac; not signed
+  nor notarized, no `.app` bundle, no Homebrew formula (gap G133).
 - No code signing of the Windows binaries (SmartScreen may warn on first run).
 - No distribution package (`.deb`, `.rpm`, Flatpak): the Linux archive and its `install.sh` only.

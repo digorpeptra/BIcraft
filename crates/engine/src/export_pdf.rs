@@ -138,8 +138,25 @@ fn pick(
         .collect())
 }
 
-/// `report.export_pdf {out, pages?, hidden?, …}`.
+/// `report.export_pdf {out?, pages?, hidden?, …}`.
 pub(crate) fn report_export_pdf(s: &Session, p: &Value) -> Result<Value, String> {
+    let out = crate::export_data::out_param(p, ".pdf file")?;
+    if let Some(out) = &out
+        && out.is_dir()
+    {
+        return Err(format!("`out` is a folder ({}): give a .pdf file", out.display()));
+    }
+    let e = pdf_on(s, &s.interactions, p)?;
+    crate::export_data::deliver(e, out.as_deref())
+}
+
+/// `report.export_pdf` under view state `view` (the session's, or a viewer's own): the PDF's
+/// bytes and the answer, nothing written (`out` is the caller's).
+pub(crate) fn pdf_on(
+    s: &Session,
+    view: &crate::Interactions,
+    p: &Value,
+) -> Result<crate::export_data::ViewExport, String> {
     allow(
         p,
         &[
@@ -162,15 +179,6 @@ pub(crate) fn report_export_pdf(s: &Session, p: &Value) -> Result<Value, String>
         ua: opt_bool(p, "pdf_ua")?.unwrap_or(true),
         archive: opt_bool(p, "pdf_a")?.unwrap_or(false),
     };
-    let out = match opt_str(p, "out")? {
-        None => return Err("missing parameter `out` (the .pdf file to write)".into()),
-        // "" would name the working directory: never a silent write there
-        Some(o) if o.trim().is_empty() => return Err("`out` is empty: give the .pdf file to write".into()),
-        Some(o) => PathBuf::from(o),
-    };
-    if out.is_dir() {
-        return Err(format!("`out` is a folder ({}): give a .pdf file", out.display()));
-    }
     let hidden = opt_bool(p, "hidden")?.unwrap_or(false);
     let ui_language = crate::ui_lang::param(p)?;
     let as_of = opt_str(p, "as_of")?
@@ -236,9 +244,10 @@ pub(crate) fn report_export_pdf(s: &Session, p: &Value) -> Result<Value, String>
         data_budget_ms: DATA_BUDGET_MS,
         ..SnapshotLimits::default()
     };
+    // the view's own state (snapshot_view also applies its View as)
     let snap = {
         let _view = crate::call_scope::view(ui_language, None, as_of);
-        s.snapshot_with(&limits)
+        s.snapshot_view_with(view, &limits)
     };
     let pages = snapshot_pages(&snap);
     let picked = pick(&pages, p.get("pages"), hidden, active.as_deref())?;
@@ -261,12 +270,6 @@ pub(crate) fn report_export_pdf(s: &Session, p: &Value) -> Result<Value, String>
     };
     let doc = bicraft_render::render_pdf_as(&snap, &picked, &assets, &fonts, &opts, &title, conf)
         .map_err(|e| e.to_string())?;
-    if let Some(dir) = out.parent()
-        && !dir.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    }
-    std::fs::write(&out, &doc.bytes).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
     let mut warnings: Vec<String> = Vec::new();
     let not_embedded: Vec<&str> = doc
         .fonts
@@ -295,7 +298,6 @@ pub(crate) fn report_export_pdf(s: &Session, p: &Value) -> Result<Value, String>
         ));
     }
     let mut r = json!({
-        "path": out.display().to_string(),
         "bytes": doc.bytes.len(),
         "title": title,
         "pages": doc.pages.iter().map(|pg| json!({
@@ -314,7 +316,11 @@ pub(crate) fn report_export_pdf(s: &Session, p: &Value) -> Result<Value, String>
     if !warnings.is_empty() {
         r["warnings"] = json!(warnings);
     }
-    Ok(r)
+    Ok(crate::export_data::ViewExport {
+        result: r,
+        name: format!("{title}.pdf"),
+        bytes: doc.bytes,
+    })
 }
 
 /// Most print files tried in the print folder before giving up (earlier ones may be open in a

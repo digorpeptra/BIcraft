@@ -210,7 +210,7 @@ pub(crate) fn sort_param(p: &Value) -> Result<Option<(String, bool)>, String> {
 
 /// An M text literal of `t` (`"` doubled, `#(` written as an escape, control characters as
 /// their code).
-fn m_text(t: &str) -> String {
+pub(crate) fn m_text(t: &str) -> String {
     let mut out = String::with_capacity(t.len() + 2);
     out.push('"');
     let mut chars = t.chars().peekable();
@@ -292,7 +292,14 @@ pub(crate) fn evaluate(
     };
     let drafts = drafts(p)?;
     let opts = |text: &str| -> SourceOptions {
-        let mut o = crate::datasrc::source_options(s.model.as_ref(), &name, text, root.as_deref(), limits);
+        let mut o = crate::datasrc::source_options(
+            s.model.as_ref(),
+            &s.privacy,
+            &name,
+            text,
+            root.as_deref(),
+            limits,
+        );
         o.connectors = connectors.clone();
         if !drafts.is_empty()
             && let Some(m) = s.model.as_ref()

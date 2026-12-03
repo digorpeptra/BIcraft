@@ -1102,7 +1102,49 @@ pub(crate) fn rename_references(
     (changed.then_some(PendingDoc { store, doc }), listed)
 }
 
-/// Stores a document from [`rename_references`].
+/// Rewrites the calls of the user-defined function `old` in the report measures' DAX to `new`
+/// (`function.rename`), as [`crate::import::rename_calls`] rewrites the model's. `None` when no
+/// report measure calls it; the list has one entry per rewritten measure.
+pub(crate) fn rename_function_calls(r: &Report, old: &str, new: &str) -> (Option<PendingDoc>, Vec<Value>) {
+    let Ok(Some((store, mut doc))) = load(r) else {
+        return (None, Vec::new());
+    };
+    let mut listed = Vec::new();
+    for ext in extensions_mut(store, &mut doc) {
+        let Some(entities) = ext.get_mut("entities").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for entity in entities {
+            let Some(e) = entity.as_object_mut() else { continue };
+            let key = if e.contains_key("name") { "name" } else { "extends" };
+            let table = e.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
+            for m in e
+                .get_mut("measures")
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
+                let Some(o) = m.as_object_mut() else { continue };
+                let Some(text) = o
+                    .get("expression")
+                    .and_then(Value::as_str)
+                    .and_then(|x| crate::import::rename_calls(x, old, new))
+                else {
+                    continue;
+                };
+                listed.push(json!({
+                    "kind": "report measure",
+                    "table": table,
+                    "name": o.get("name").and_then(Value::as_str).unwrap_or_default(),
+                }));
+                o.insert("expression".into(), Value::String(text));
+            }
+        }
+    }
+    ((!listed.is_empty()).then_some(PendingDoc { store, doc }), listed)
+}
+
+/// Stores a document from [`rename_references`] or [`rename_function_calls`].
 pub(crate) fn commit_doc(r: &mut Report, pending: PendingDoc) -> Result<(), String> {
     store_doc(r, pending.store, pending.doc)
 }

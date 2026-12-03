@@ -8,10 +8,10 @@ use serde_json::{Value, json};
 
 use super::{
     Out, PAD, cell_label, cell_num, cell_text, circle, fit, highlighted, hl_num, line, look_of, opt_bool,
-    opt_color, opt_num, opt_texts, options_of, rect, rows_of, text,
+    opt_color, opt_num, opt_texts, options_of, rect, rows_of, text, text_in,
 };
 use crate::look::{mix, text_w};
-use crate::spec::{Prim, fmt_auto};
+use crate::spec::{Prim, dressed, fmt_auto, local_num, styled, unit_text};
 
 /// Most nodes read.
 pub const MAX_NODES: usize = 1000;
@@ -38,7 +38,20 @@ struct Node {
     tree: Vec<usize>,
     depth: usize,
     shown: Vec<usize>,
+    /// Its image cell is a non-empty text (the `image` role).
+    image: bool,
     x: f64,
+}
+
+/// The avatar of a node with an image in a box `bw` × `bh` whose left edge is `left`: its
+/// circle's centre and radius, or `None` when the box is too small (less than 20 px high, or less
+/// than 24 px left for the text beside it).
+pub(crate) fn avatar_of(left: f64, top: f64, bw: f64, bh: f64, strip: f64) -> Option<(f64, f64, f64)> {
+    let r = f64::min(16.0, (bh - 8.0) / 2.0);
+    if bh < 20.0 || bw - 8.0 - strip - (2.0 * r + 6.0) < 24.0 {
+        return None;
+    }
+    Some((left + strip + 6.0 + r, top + bh / 2.0, r))
 }
 
 /// Places the subtrees of `list` left to right, each as far left as its contour allows: one unit
@@ -198,8 +211,16 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     } else {
         (lk.value_weight(), 1.5)
     };
-    let size = opt_num(o, "fontSize", 8.0, 24.0, lk.name);
-    let show_values = opt_bool(o, "showValues", true);
+    // the Data labels card: the values (show, colour, units, decimals) and the font of names and
+    // values
+    let tl = text_in(
+        input,
+        "labels",
+        opt_num(o, "fontSize", 8.0, 24.0, lk.name),
+        lk.text,
+    );
+    let size = tl.set.size;
+    let show_values = tl.shown(opt_bool(o, "showValues", true));
     let levels = opt_num(o, "levels", 0.0, 20.0, 0.0).floor() as usize;
     let toggled: HashSet<String> = opt_texts(o, "toggled", MAX_TOGGLED).into_iter().collect();
     let compact = opt_bool(o, "compact", true);
@@ -224,6 +245,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             },
             id,
             value: cell_num(r.get(3)),
+            image: !cell_text(r.get(4)).is_empty(),
             row: i,
             parent: None,
             kids: Vec::new(),
@@ -425,6 +447,12 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             }
         }
     }
+    // the values' largest size, for automatic display units
+    let lang = if super::is_fr(input) { "fr" } else { "en" };
+    let most = nodes
+        .iter()
+        .filter_map(|n| n.value)
+        .fold(0.0_f64, |m, v| m.max(v.abs()));
     let toggles = bw >= 16.0 && bh >= 12.0;
     for &n in &vis {
         let Some(node) = nodes.get(n) else { continue };
@@ -433,12 +461,22 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             Some(b) if by_branch => paint(lk.color((b + 1).max(0) as usize)),
             _ => paint(color0.clone()),
         };
+        // a node with an image: a round avatar at the box's left (the picture drawn over it by the
+        // visual in Power BI; BIcraft's renderer draws the avatar only), the texts centred in the
+        // rest of the box
+        let strip = if modern && bw >= 16.0 { 4.0 } else { 0.0 };
+        let av = if node.image {
+            avatar_of(x - bw / 2.0, y, bw, bh, strip)
+        } else {
+            None
+        };
         // highlighted: a node whose row is not is dimmed (docs/formats/bicraft-visuals.md "Highlights")
         if highlighted(input) && hl_num(input, node.row).is_none() {
             out.hit(node.row as i64, json!({"id": node.id, "fade": true}));
         } else {
             out.hit(node.row as i64, json!({"id": node.id}));
         }
+        let hit_at = out.hits.len() - 1;
         if lk.minimal() && !lk.rounded && !lk.shadow {
             out.prims.push(rect(x - bw / 2.0, y, bw, bh, &pc.color, 1.0));
         } else {
@@ -451,47 +489,85 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 out.prims.push(lk.accent(x - bw / 2.0, y, 4.0, bh, &pc.color));
             }
         }
-        let tw = bw - 8.0;
+        let mut tx0 = x;
+        let mut tw = bw - 8.0;
+        if let Some((ax, ay, ar)) = av {
+            // the avatar: a tint of the node's colour with the label's first letter, the picture's
+            // place (its circle's primitive in the hit)
+            if let Some(Value::Object(h)) = out.hits.get_mut(hit_at) {
+                h.insert("avatar".into(), json!(out.prims.len()));
+            }
+            let av_fill = mix(&pc.color, &tint, 0.55);
+            out.prims.push(circle(ax, ay, ar, &av_fill, 1.0));
+            let first: String = node
+                .label
+                .chars()
+                .next()
+                .map(|c| c.to_uppercase().collect())
+                .unwrap_or_default();
+            out.prims.push(text(
+                ax,
+                ay,
+                first,
+                ar.round(),
+                &lk.on(&av_fill, &av_fill),
+                "middle",
+            ));
+            let used = ax + ar + 2.0 - (x - bw / 2.0);
+            tx0 = x + used / 2.0;
+            tw = bw - 8.0 - used;
+        }
         if bh >= size + 2.0 {
             let value = match node.value {
-                Some(v) if show_values && bh >= 2.0 * size + 6.0 => fmt_auto(v),
+                Some(v) if show_values && bh >= 2.0 * size + 6.0 => {
+                    unit_text(&tl, v, most, lang, local_num(&fmt_auto(v), lang))
+                }
                 _ => String::new(),
             };
             let label = fit(&node.label, size, tw);
             if !value.is_empty() {
                 if !label.is_empty() {
-                    out.prims.push(text_w(
-                        x,
-                        y + bh / 2.0 - size * 0.55,
+                    out.prims.push(styled(
+                        text_w(
+                            tx0,
+                            y + bh / 2.0 - size * 0.55,
+                            label,
+                            size,
+                            &pc.ink,
+                            "middle",
+                            0.0,
+                            label_weight,
+                        ),
+                        &tl.set,
+                    ));
+                }
+                let vt = fit(&value, size - 1.0, tw);
+                if !vt.is_empty() {
+                    out.prims.push(dressed(
+                        text(
+                            tx0,
+                            y + bh / 2.0 + size * 0.6,
+                            vt,
+                            size - 1.0,
+                            &pc.value_ink,
+                            "middle",
+                        ),
+                        &tl,
+                    ));
+                }
+            } else if !label.is_empty() {
+                out.prims.push(styled(
+                    text_w(
+                        tx0,
+                        y + bh / 2.0,
                         label,
                         size,
                         &pc.ink,
                         "middle",
                         0.0,
                         label_weight,
-                    ));
-                }
-                let vt = fit(&value, size - 1.0, tw);
-                if !vt.is_empty() {
-                    out.prims.push(text(
-                        x,
-                        y + bh / 2.0 + size * 0.6,
-                        vt,
-                        size - 1.0,
-                        &pc.value_ink,
-                        "middle",
-                    ));
-                }
-            } else if !label.is_empty() {
-                out.prims.push(text_w(
-                    x,
-                    y + bh / 2.0,
-                    label,
-                    size,
-                    &pc.ink,
-                    "middle",
-                    0.0,
-                    label_weight,
+                    ),
+                    &tl.set,
                 ));
             }
         }

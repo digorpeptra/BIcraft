@@ -43,6 +43,16 @@ decimal comma reads as a point) and sends it through the same `slicer_set`, Esca
 the box puts the shown value back; a value refused stays in the box with the reason in the
 status line. The drawing's sizes are the range slicer's, not measured on Desktop's.
 
+The live viewer's HTML page (`bicraft-cli view`, `crates/view/src/page.html`) draws the same
+slider at the renderer's positions since 2026-12-02 (before, a list of the values). With
+interactions on, its track is an element with the `slider` role, named after the column, with
+the value range, the value and its formatted text: the arrow keys move one value, Page Up and
+Page Down a tenth of them, Home and End to the ends (sent 300 ms after the last key, the focus
+kept across the redraw); a drag or a click on the track picks the nearest value. Its value box
+is a button that opens a number input: Enter takes a value between the ends on one of the steps
+and sends `slicer_set`, a value refused leaves the selection and says why in the page's status
+line.
+
 ## Field parameter
 
 Desktop's dialog takes a name, an ordered list of columns and measures (with editable labels)

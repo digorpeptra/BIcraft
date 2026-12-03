@@ -9,7 +9,7 @@ pub(crate) const DEF: Def = Def {
     guid: "bicraftSankey7B3D5F1A9C2E4B6D8F0A1C3E",
     name: "bicraftSankey",
     display_name: "BIcraft Sankey",
-    version: "1.3.8.0",
+    version: "1.4.3.0",
     description: "A Sankey diagram: weighted links from sources to destinations as ribbons between nodes in columns (BIcraft, docs/formats/chart-pack.md)",
     roles: &[
         Role {
@@ -29,6 +29,14 @@ pub(crate) const DEF: Def = Def {
             kind: "Measure",
             display: "Weight",
             required: true,
+        },
+        // the nodes between a row's source and destination, in order (several fields,
+        // `bicraft_render::chart_pack::multi_role`)
+        Role {
+            name: "steps",
+            kind: "Grouping",
+            display: "Steps",
+            required: false,
         },
     ],
     objects: &[
@@ -67,6 +75,15 @@ pub(crate) const DEF: Def = Def {
                 node_color("node10", "Node 10", "nodeColor10"),
                 node_color("node11", "Node 11", "nodeColor11"),
                 node_color("node12", "Node 12", "nodeColor12"),
+                // a node's own colour, saved with the identity of the node's first row as its
+                // selector, under the property of the node's place in that row (the layout's
+                // `nodeColors`, `super::node_colors`); no option without a selector
+                node_color("sourceFill", "Source node color", ""),
+                node_color("destinationFill", "Destination node color", ""),
+                node_color("step1Fill", "Step 1 node color", ""),
+                node_color("step2Fill", "Step 2 node color", ""),
+                node_color("step3Fill", "Step 3 node color", ""),
+                node_color("step4Fill", "Step 4 node color", ""),
             ],
         },
         Object {
@@ -116,6 +133,7 @@ pub(crate) const DEF: Def = Def {
             ],
         },
     ],
+    text: &["labels"],
     visual_ts: include_str!("sankey_visual.ts"),
     layout_ts: ("sankey.ts", include_str!("sankey.ts")),
     categorical,
@@ -124,7 +142,7 @@ pub(crate) const DEF: Def = Def {
 fn categorical() -> Value {
     json!({
         "categories": {
-            "select": [{"bind": {"to": "source"}}, {"bind": {"to": "destination"}}],
+            "select": [{"bind": {"to": "source"}}, {"bind": {"to": "destination"}}, {"bind": {"to": "steps"}}],
             "dataReductionAlgorithm": {"top": {"count": bicraft_render::chart_pack::sankey::MAX_ROWS}}
         },
         "values": {"select": [{"bind": {"to": "weight"}}]}
@@ -132,7 +150,7 @@ fn categorical() -> Value {
 }
 
 /// A node colour of the format pane: `colors.<name>`, the layout's `<key>` (none set: the look's
-/// palette colour of that node, by its order seen).
+/// palette colour of that node, by its order seen; an empty key: read per node, not as an option).
 const fn node_color(name: &'static str, display: &'static str, key: &'static str) -> Prop {
     Prop {
         name,

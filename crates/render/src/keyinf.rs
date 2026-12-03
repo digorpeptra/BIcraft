@@ -16,13 +16,14 @@
 //! 12 px from its bottom) with the sentence, the columns (dark, the selected one in the
 //! accent) and a red dashed reference line.
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::canvas::{Anchor, Base, Canvas, Rgb, Text};
 use crate::charts::{Bx, fit, font, tw};
 use crate::data::{Ctx, arr, clip, field_label, get, nk, sk};
 use crate::fmt::{fmt_cell, fmt_val};
 use crate::fonts::Font;
+use crate::hits::{HitAction, HitShape};
 
 const PANEL: Rgb = Rgb(0xF3, 0xF3, 0xF3);
 const DARK_BAR: Rgb = Rgb(0x37, 0x46, 0x49);
@@ -186,6 +187,7 @@ pub fn key_influencers_body(cv: &mut Canvas, v: &Value, b: Bx, ctx: &Ctx<'_>) ->
                 &target,
                 is_class,
                 sk(ki, "goal"),
+                get(ki, "selected").as_u64().unwrap_or(0),
             );
         }
     } else {
@@ -412,7 +414,10 @@ fn condition(ctx: &Ctx<'_>, i: &Value, field: &str) -> String {
 }
 
 /// The key influencers tab: the ranked list (bubbles placed by the size of the effect) on the
-/// left, the first influencer's columns in the card.
+/// left, the selected influencer's columns in the card (`selected`: its rank, the snapshot's
+/// `key_influencers.selected`, 0 or out of range: the first). A click on a row drills into it
+/// (`view.interact` `key_influencers_select`).
+#[allow(clippy::too_many_arguments)]
 fn influencers(
     cv: &mut Canvas,
     est: &Value,
@@ -422,9 +427,14 @@ fn influencers(
     target: &str,
     is_class: bool,
     goal: &str,
+    selected: u64,
 ) {
     let accent = ctx.color(0);
     let list = arr(get(est, "influencers"));
+    let sel = usize::try_from(selected)
+        .ok()
+        .filter(|i| *i < list.len())
+        .unwrap_or(0);
     let right = card(cv, b);
     let left_w = right.map_or(b.w, |r| r.0);
     if list.is_empty() {
@@ -494,7 +504,23 @@ fn influencers(
         } else {
             num(ctx, eff.abs(), 2)
         };
-        let selected = n == 0;
+        let selected = n == sel;
+        if ctx.ix.on() {
+            let (page, visual) = ctx.ix.page_visual();
+            cv.hit(ctx.ix.hit(
+                HitShape::Rect {
+                    x: 0.0,
+                    y: y - pitch / 2.0,
+                    w: left_w,
+                    h: pitch,
+                },
+                HitAction::Send {
+                    action: json!({"action": "key_influencers_select", "page": page, "visual": visual, "index": n}),
+                    ctrl: false,
+                },
+                vec![(field.clone(), text.clone())],
+            ));
+        }
         if selected {
             cv.rect(13.0, y - 9.0, 4.0, 18.0, accent, 1.0);
         }
@@ -527,9 +553,9 @@ fn influencers(
         );
         y += pitch;
     }
-    // the card: the first influencer's field
+    // the card: the selected influencer's field
     let Some((x0, y0, w, h)) = right else { return };
-    let Some(first) = list.first() else { return };
+    let Some(first) = list.get(sel) else { return };
     let fi = get(first, "field");
     let field = label(fi);
     let sentence = sentence(ctx, first, &field, target, sk(est, "class"), is_class, goal);

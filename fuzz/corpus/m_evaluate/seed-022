@@ -1,0 +1,1 @@
+Table.PromoteHeaders(Csv.Document("a,b\n1,2\n3,4", [Delimiter = ",", Encoding = 65001]))

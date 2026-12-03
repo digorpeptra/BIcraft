@@ -1194,7 +1194,7 @@ fn is_grouping_modifier(e: &Expr) -> bool {
 /// State saved by [`Engine::take_dynamic`].
 pub(super) struct Dynamic {
     group_cols: Vec<ColId>,
-    rolled: Vec<ColId>,
+    rolled: Vec<(super::Cols, Vec<ColId>)>,
     type_scope: Vec<TCol>,
     outer: FCtx,
     selected: Vec<Rc<MeasureDef>>,

@@ -274,3 +274,240 @@ fn format_lays_a_script_out_as_script_writes_it() {
         assert!(s.execute("tmdl.format", &bad).is_err(), "{bad}");
     }
 }
+
+/// G98: `tmdl.check` lists a script's problems on their lines and previews what Apply would
+/// change, without changing the session.
+#[test]
+fn check_lists_problems_and_previews_the_changes() {
+    let mut s = shop();
+    let rev = s.revision;
+    let ok = "createOrReplace\n\tref table Sales\n\t\tmeasure Total = SUM(Sales[Amount]) * 2\n\t\tmeasure Twice = [Total] * 2\n";
+    let r = run(&mut s, "tmdl.check", json!({"script": ok}));
+    assert_eq!(r["applies"], true, "{r}");
+    assert_eq!(r["problems"], json!([]));
+    let total = &r["changes"][0];
+    assert_eq!(total["action"], "replaced");
+    assert!(
+        total["before"]
+            .as_str()
+            .unwrap()
+            .contains("measure Total = SUM(Sales[Amount])\n"),
+        "{total}"
+    );
+    assert!(
+        total["after"]
+            .as_str()
+            .unwrap()
+            .contains("SUM(Sales[Amount]) * 2"),
+        "{total}"
+    );
+    assert_eq!(r["changes"][1]["action"], "added");
+    assert!(r["changes"][1].get("before").is_none());
+    assert_eq!(s.revision, rev, "nothing applied");
+    assert_eq!(expression(&mut s, "Total").as_deref(), Some("SUM(Sales[Amount])"));
+    // invalid DAX: a problem on its line, Apply would refuse
+    let bad = "createOrReplace\n\tref table Sales\n\t\tmeasure Bad = SUM(Nope[X])\n";
+    let r = run(&mut s, "tmdl.check", json!({"script": bad}));
+    assert_eq!(r["applies"], false, "{r}");
+    assert_eq!(r["problems"][0]["severity"], "error");
+    assert_eq!(r["problems"][0]["line"], 3, "{r}");
+    // an unknown ref and a syntax error: one problem each, at their line
+    let r = run(
+        &mut s,
+        "tmdl.check",
+        json!({"script": "createOrReplace\n\tref table Nope\n\t\tmeasure X = 1\n"}),
+    );
+    assert_eq!(r["problems"][0]["line"], 2, "{r}");
+    assert!(
+        r["problems"][0]["message"].as_str().unwrap().contains("Nope"),
+        "{r}"
+    );
+    let r = run(&mut s, "tmdl.check", json!({"script": "table X\n"}));
+    assert_eq!(r["applies"], false, "{r}");
+    assert_eq!(r["problems"][0]["line"], 1, "{r}");
+}
+
+/// G98: an object of the script carrying the lineage tag of a model object of another name is a
+/// rename: the old one goes and the DAX that used it follows, in one undo step.
+#[test]
+fn a_renamed_object_is_detected_by_its_lineage_tag() {
+    let mut s = shop();
+    run(
+        &mut s,
+        "measure.add",
+        json!({"table": "Sales", "name": "Double", "expression": "[Total] * 2"}),
+    );
+    let script = run(
+        &mut s,
+        "tmdl.script",
+        json!({"objects": [{"kind": "measure", "table": "Sales", "name": "Total"}]}),
+    )["script"]
+        .as_str()
+        .unwrap()
+        .replace("measure Total =", "measure 'Sales Total' =");
+    let r = run(&mut s, "tmdl.check", json!({"script": script}));
+    assert_eq!(r["changes"][0]["action"], "renamed", "{r}");
+    assert_eq!(r["changes"][0]["from"], "Total");
+    assert!(
+        r["changes"][0]["before"]
+            .as_str()
+            .unwrap()
+            .contains("measure Total"),
+        "{r}"
+    );
+    assert_eq!(
+        expression(&mut s, "Total").as_deref(),
+        Some("SUM(Sales[Amount])"),
+        "check changes nothing"
+    );
+    let r = run(&mut s, "tmdl.apply", json!({"script": script}));
+    assert_eq!(r["applied"][0]["action"], "renamed", "{r}");
+    assert_eq!(expression(&mut s, "Total"), None, "the old name is gone");
+    assert_eq!(
+        expression(&mut s, "Sales Total").as_deref(),
+        Some("SUM(Sales[Amount])")
+    );
+    assert_eq!(expression(&mut s, "Double").as_deref(), Some("[Sales Total] * 2"));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(expression(&mut s, "Total").as_deref(), Some("SUM(Sales[Amount])"));
+    assert_eq!(expression(&mut s, "Sales Total"), None);
+    assert_eq!(expression(&mut s, "Double").as_deref(), Some("[Total] * 2"));
+    // a whole table renamed: its old name goes
+    let table = run(
+        &mut s,
+        "tmdl.script",
+        json!({"objects": [{"kind": "table", "name": "Sales"}]}),
+    )["script"]
+        .as_str()
+        .unwrap()
+        .replace("table Sales", "table Orders")
+        .replace("Sales[Amount]", "Orders[Amount]")
+        .replace("COUNTROWS(Sales)", "COUNTROWS(Orders)");
+    let r = run(&mut s, "tmdl.apply", json!({"script": table}));
+    assert_eq!(r["applied"][0]["action"], "renamed", "{r}");
+    let names: Vec<String> = s
+        .model
+        .as_ref()
+        .unwrap()
+        .tables
+        .iter()
+        .map(|t| t.name.clone())
+        .collect();
+    assert_eq!(names, ["Orders"]);
+    // a rename followed by invalid DAX changes nothing
+    let failing = run(
+        &mut s,
+        "tmdl.script",
+        json!({"objects": [{"kind": "measure", "table": "Orders", "name": "Count"}]}),
+    )["script"]
+        .as_str()
+        .unwrap()
+        .replace("measure Count = COUNTROWS(Orders)", "measure Rows = SUM(Nope[X])");
+    assert!(s.execute("tmdl.apply", &json!({"script": failing})).is_err());
+    assert_eq!(expression(&mut s, "Count").as_deref(), Some("COUNTROWS(Orders)"));
+    assert_eq!(expression(&mut s, "Rows"), None);
+}
+
+/// G98: a KPI or an annotation under `ref measure`, a calculation item under `ref
+/// calculationGroup`, applied alone.
+#[test]
+fn nested_objects_are_applied_alone() {
+    let mut s = shop();
+    let kpi = "createOrReplace\n\tref table Sales\n\t\tref measure Total\n\t\t\tkpi\n\t\t\t\ttargetExpression = 30\n\n\t\t\tannotation Note = checked\n";
+    let r = run(&mut s, "tmdl.apply", json!({"script": kpi}));
+    assert_eq!(r["applied"][0]["kind"], "kpi", "{r}");
+    assert_eq!(r["applied"][0]["action"], "added");
+    let total = |s: &Session| {
+        s.model.as_ref().unwrap().tables[0]
+            .measures
+            .iter()
+            .find(|m| m.name == "Total")
+            .unwrap()
+            .clone()
+    };
+    let m = total(&s);
+    assert_eq!(m.expression, "SUM(Sales[Amount])", "the measure itself is kept");
+    assert_eq!(m.format_string.as_deref(), Some("0"));
+    assert!(m.extra.get("kpi").is_some());
+    assert_eq!(
+        m.annotations.iter().find(|a| a.name == "Note").unwrap().value,
+        "checked"
+    );
+    // an invalid KPI expression is refused
+    let bad = kpi.replace("= 30", "= SUM(Nope[X])");
+    assert!(s.execute("tmdl.apply", &json!({"script": bad})).is_err());
+    // an unknown measure under ref, at its line
+    let e = s
+        .execute(
+            "tmdl.apply",
+            &json!({"script": kpi.replace("ref measure Total", "ref measure Nope")}),
+        )
+        .unwrap_err();
+    assert!(e.contains("line 3"), "{e}");
+    // calculation items of a calculation group, one at a time
+    run(&mut s, "calculation_group.add", json!({"name": "Time"}));
+    run(
+        &mut s,
+        "calculation_item.add",
+        json!({"group": "Time", "name": "Current", "expression": "SELECTEDMEASURE()"}),
+    );
+    let items = "createOrReplace\n\tref table Time\n\t\tref calculationGroup\n\t\t\tcalculationItem Double = SELECTEDMEASURE() * 2\n";
+    let r = run(&mut s, "tmdl.apply", json!({"script": items}));
+    assert_eq!(r["applied"][0]["action"], "added", "{r}");
+    let t = s
+        .model
+        .as_ref()
+        .unwrap()
+        .tables
+        .iter()
+        .find(|t| t.name == "Time")
+        .unwrap()
+        .clone();
+    let list = t.extra["calculationGroup"]["calculationItems"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let names: Vec<&str> = list.iter().map(|i| i["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["Current", "Double"], "the other item stays");
+    assert_ne!(list[0]["ordinal"], list[1]["ordinal"]);
+}
+
+/// G98: the script tabs are saved in a PBIP project's TMDLScripts folder and read back.
+#[test]
+fn script_tabs_are_saved_in_the_project() {
+    let tmp = TempDir::new("engine-tmdl-scripts");
+    let mut s = shop();
+    let path = tmp.join("Shop.pbip");
+    run(
+        &mut s,
+        "file.save_as",
+        json!({"path": path, "format": "pbip-tmdl"}),
+    );
+    let tabs = json!({"tabs": [{"name": "Script 1", "text": "createOrReplace\n"},
+                               {"name": "Measures", "text": "createOrReplace\n\tref table Sales\n"}],
+                      "default_tab": "Measures"});
+    run(&mut s, "tmdl.set_scripts", tabs.clone());
+    assert_eq!(s.snapshot()["dirty"]["queries"], true);
+    run(&mut s, "file.save", json!({"backup": false}));
+    assert_eq!(s.snapshot()["dirty"]["queries"], false);
+    let dir = tmp.join("Shop.SemanticModel/TMDLScripts");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("Measures.tmdl")).unwrap(),
+        "createOrReplace\n\tref table Sales\n"
+    );
+    assert!(dir.join(".pbi/tmdlscripts.json").is_file());
+    assert!(
+        !tmp.join("Shop.SemanticModel/DAXQueries").exists(),
+        "not the DAX queries"
+    );
+    let mut back = Session::new();
+    run(&mut back, "file.open", json!({"path": path}));
+    let r = run(&mut back, "tmdl.scripts", json!({}));
+    assert_eq!(r["tabs"], tabs["tabs"]);
+    assert_eq!(r["default_tab"], "Measures");
+    assert_eq!(back.snapshot()["tmdl_scripts"]["tabs"][1]["name"], "Measures");
+    assert!(
+        back.execute("tmdl.set_scripts", &json!({"tabs": [{"name": "a/b"}]}))
+            .is_err()
+    );
+}

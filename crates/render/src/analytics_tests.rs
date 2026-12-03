@@ -315,3 +315,55 @@ fn combo_charts_draw_error_bars_on_their_columns_and_their_line() {
         );
     }
 }
+
+#[test]
+fn a_combo_line_with_a_legend_draws_its_error_bars() {
+    // columns by legend (a, b), one line (Other) summed over the legend's rows: 20 + 30 = 50 in
+    // N; its bounds summed too, 60-40, drawn as green caps
+    let cols = json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
+                      {"name": "Kind", "role": "Series", "kind": "column", "data_type": "string"},
+                      {"name": "Total", "role": "Y", "kind": "measure"},
+                      {"name": "Other", "role": "Y2", "kind": "measure"}]);
+    let rows = json!([
+        ["N", "a", 10.0, 20.0],
+        ["N", "b", 15.0, 30.0],
+        ["S", "a", 12.0, 10.0],
+        ["S", "b", 8.0, 10.0]
+    ]);
+    let errs = json!([{"column": 3, "upper": [25.0, 35.0, 12.0, 12.0], "lower": [15.0, 25.0, 8.0, 8.0]}]);
+    let lines = json!([{"kind": "error_bars", "column": 3, "color": "#00FF00", "bar": false, "width": 3}]);
+    let combo = |e: Option<Value>| {
+        let mut d = data(cols.clone(), rows.clone());
+        if let (Some(e), Some(o)) = (e, d.as_object_mut()) {
+            o.insert("error_bars".into(), e);
+        }
+        snap(
+            json!([{"name": "c", "type": "lineClusteredColumnComboChart", "x": 0, "y": 0, "width": 600, "height": 330,
+                     "data": d, "format": {"reference_lines": lines.clone(), "legend": {"show": false}}}]),
+        )
+    };
+    let img = render(&combo(Some(errs.clone())));
+    assert_eq!(pixels_of(&render(&combo(None)), GREEN), 0, "none without bounds");
+    let caps = where_is(&img, GREEN);
+    assert!(caps.len() > 20, "the line's caps are drawn ({})", caps.len());
+    // N's caps (summed bounds 60 and 40, around the line's 50) are further apart than S's
+    // (24 and 16, around 20): the left half's spread is wider than the right half's
+    let spread = |lo: u32, hi: u32| {
+        let ys: Vec<u32> = caps
+            .iter()
+            .filter(|p| p.0 >= lo && p.0 < hi)
+            .map(|p| p.1)
+            .collect();
+        ys.iter().max().unwrap_or(&0) - ys.iter().min().unwrap_or(&0)
+    };
+    assert!(
+        spread(0, 300) > spread(300, 600),
+        "{} vs {}",
+        spread(0, 300),
+        spread(300, 600)
+    );
+    // a category where a row lacks its bound draws no cap there
+    let partial = json!([{"column": 3, "upper": [25.0, null, 12.0, 12.0], "lower": [15.0, null, 8.0, 8.0]}]);
+    let img = render(&combo(Some(partial)));
+    assert!(where_is(&img, GREEN).iter().all(|p| p.0 >= 300), "no cap in N");
+}

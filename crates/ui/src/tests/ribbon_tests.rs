@@ -188,6 +188,10 @@ fn every_command_has_a_button() {
                 ..
             } => file.contains(c.id),
             bicraft_engine::At::Ribbon { .. } => ribbon.contains(c.id),
+            // the Power Query editor's own ribbon, queries list and steps' menus
+            bicraft_engine::At::Menu(bicraft_engine::Menu::QueryEditor) => {
+                crate::pq_editor::COMMANDS.contains(&c.id)
+            }
             bicraft_engine::At::Menu(_) => menus.contains(c.id),
             bicraft_engine::At::Palette => palette.contains(c.id),
         };
@@ -276,6 +280,13 @@ fn every_ribbon_button_is_drawn() {
             for (g, cmds) in registry::ribbon_groups(tab) {
                 // Model › Parameters is one button whose menu holds the commands
                 let menu = tab == RTab::Model && g == crate::param_dialog::GROUP;
+                let before = h.state().tab;
+                // Model › TMDL shows with the TMDL view
+                if tab == RTab::Model && g == crate::tmdl_view::GROUP {
+                    h.state_mut().show_tab(crate::app::Tab::Tmdl);
+                    h.state_mut().ribbon_tab = RTab::Model;
+                    steps(&mut h, 3);
+                }
                 if menu {
                     let new = if l == crate::i18n::Lang::Fr {
                         "Nouveau paramètre"
@@ -295,6 +306,11 @@ fn every_ribbon_button_is_drawn() {
                 }
                 if menu {
                     h.key_press(egui::Key::Escape);
+                    steps(&mut h, 3);
+                }
+                if h.state().tab != before {
+                    h.state_mut().show_tab(before);
+                    h.state_mut().ribbon_tab = RTab::Model;
                     steps(&mut h, 3);
                 }
             }
@@ -494,7 +510,7 @@ fn the_ribbon_tabs_draw_the_same_frames_in_both_shells() {
         for tab in [
             RTab::Report,
             RTab::Model,
-            RTab::Data,
+            RTab::Design,
             RTab::Analyze,
             RTab::View,
             RTab::Visual,
@@ -543,8 +559,10 @@ fn the_ribbon_tabs_draw_the_same_frames_in_both_shells() {
 fn the_ribbon_follows_the_view() {
     assert_eq!(ribbon::tab_of(Tab::Validation), RTab::Analyze);
     assert_eq!(ribbon::view_of(RTab::Visual), Some(Tab::Report));
-    // the Data tab shows the Data view (M11.17); Analyze keeps the view shown
-    assert_eq!(ribbon::view_of(RTab::Data), Some(Tab::Data));
+    // the Design tab shows the Report view (themes, the page); the view rail shows the Data view;
+    // Analyze keeps the view shown
+    assert_eq!(ribbon::view_of(RTab::Design), Some(Tab::Report));
+    assert_eq!(ribbon::tab_of(Tab::Data), RTab::Home);
     assert_eq!(ribbon::view_of(RTab::Analyze), None);
     let mut h = rich_app("en-US");
     h.state_mut().show_tab(Tab::Validation);
@@ -570,4 +588,41 @@ fn tab_node<'a>(h: &'a Harness<'_, App>, caption: &'a str) -> egui_kittest::Node
     h.get_all_by_label(caption)
         .min_by(|a, b| a.rect().center().y.total_cmp(&b.rect().center().y))
         .unwrap()
+}
+
+/// G127: Desktop's places that BIcraft draws besides the registry's: New page on Insert (Pages),
+/// Mark as date table on Modeling (Calendars, `table.set`'s form with the date category on the
+/// selected table); the Data tab is gone and Design holds the themes and the page format.
+#[test]
+fn insert_and_modeling_show_new_page_and_mark_as_date_table() {
+    assert!(
+        !ribbon::TABS
+            .iter()
+            .any(|t| t.caption(crate::i18n::Lang::En) == "Data")
+    );
+    for (id, tab) in [("theme.set", RTab::Design), ("page.format", RTab::Design)] {
+        assert!(
+            matches!(registry::find(id).map(|c| c.at), Some(At::Ribbon { tab: t, .. }) if t == tab),
+            "{id}"
+        );
+    }
+    let mut h = rich_app("en-US");
+    show_ribbon(&mut h, RTab::Insert);
+    let pages = h.state().page_names().len();
+    // the ribbon's button (the topmost: the page tabs' + is lower)
+    h.get_all_by_label("New page")
+        .min_by(|a, b| a.rect().center().y.total_cmp(&b.rect().center().y))
+        .expect("Insert › New page")
+        .click();
+    steps(&mut h, 6);
+    assert_eq!(h.state().page_names().len(), pages + 1);
+    h.state_mut().show_tab(Tab::Model);
+    h.state_mut().model_view.sel = Some(Sel::Table("Sales".into()));
+    show_ribbon(&mut h, RTab::Model);
+    h.get_by_label("Mark as date table").click();
+    steps(&mut h, 3);
+    let f = h.state().form.as_ref().expect("table.set's form");
+    assert_eq!(f.id, "table.set");
+    assert_eq!(f.prefill["name"], "Sales");
+    assert_eq!(f.prefill["data_category"], "Time");
 }

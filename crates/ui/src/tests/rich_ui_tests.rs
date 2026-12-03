@@ -422,8 +422,8 @@ fn buttons_their_action_and_ctrl_click_navigation() {
 #[test]
 fn page_background_and_size() {
     let mut h = open();
-    // the Report tab is the one shown (a click on it would collapse the ribbon)
-    h.state_mut().select_ribbon_tab(RTab::Report);
+    // the Design tab is the one shown (a click on it would collapse the ribbon)
+    h.state_mut().select_ribbon_tab(RTab::Design);
     steps(&mut h, 3);
     h.get_by_label("Page format").click();
     steps(&mut h, 3);
@@ -495,7 +495,7 @@ fn rich_content_draws_the_same_frames_in_both_shells() {
     assert!(a.1 == b.1, "the font atlases differ");
     for h in [&mut desktop, &mut browser] {
         press(h, Key::Escape, Modifiers::NONE);
-        tab(h, "Report");
+        tab(h, "Design");
         h.get_by_label("Page format").click();
         steps(h, 4);
     }

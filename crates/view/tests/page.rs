@@ -254,6 +254,40 @@ fn slicers_and_buttons_follow_the_renderer() {
     assert!(function(js, "blankVisual").contains("tx(34 - ox, 22 - oy,"));
 }
 
+/// G64: a what-if parameter's slicer (`mode: single`) is drawn as the renderer's single-value
+/// slider (value box, track, one handle), not as a list; with interactions on, its track is a
+/// keyboard slider and its value box takes a typed value, both sending `slicer_set`.
+#[test]
+fn the_what_if_slicer_is_a_keyboard_slider() {
+    let js = script();
+    assert!(function(js, "slicerBody").contains("else if (mode === 'single') {"));
+    let s = function(js, "slSingle");
+    for needle in [
+        // the renderer's positions (slicers.rs `single`)
+        "Math.min(Math.max(tw(text, px) + 16, 72.7), Math.max(b.w - 18, 10))",
+        "const ty = top + (top > 0 ? 48 : 46.3);",
+        "const xa = 8.3, xb = Math.max(b.w - 10, 9), span = xb - xa;",
+        "svg('rect', { y: rd(ty - 7.5), width: 4.5, height: 15, rx: 2.2, fill: SLC.item })",
+        // the selected value, else the default, else the smallest
+        "picked != null ? picked : finite(st.def) ? st.def : vals.length ? vals[0] : null",
+        // an accessible slider: role, value range and text, keys, focus kept across redraws
+        "role: 'slider'",
+        "aria-valuetext",
+        "ArrowLeft: i - 1",
+        "Home: 0, End: vals.length - 1",
+        "if (SL_FOCUS === key) requestAnimationFrame(",
+        // one value sent, as the app's slider does
+        "A.send('slicer_set', { values: [x] })",
+        // a typed value off the ends or between two steps is refused with its reason
+        "else if (x < lo0 || x > hi0) why =",
+        "if (why) { ixMsg('✕ ' + why); return; }",
+    ] {
+        assert!(s.contains(needle), "slSingle lacks {needle}");
+    }
+    assert!(function(js, "slState").contains("def: sl.default"));
+    assert!(PAGE.contains(".tl .slh:focus-visible { outline: 2px solid var(--accent);"));
+}
+
 #[test]
 fn column_formats_follow_the_renderer() {
     // crates/render/src/data.rs and fmt.rs: column format strings on columns and their implicit
@@ -1066,8 +1100,8 @@ fn server_mode_uses_relative_urls_a_private_view_and_a_download_link() {
 #[test]
 fn exports_go_through_the_interaction_route_and_the_download_route() {
     let js = script();
-    // only with interactions, never in server mode (the commands write into the workspace there)
-    assert!(js.contains("const exportOn = () => !!IX_TOKEN && !DOWNLOAD;"));
+    // with interactions, on a server too (the export runs under the page's view there)
+    assert!(js.contains("const exportOn = () => !!IX_TOKEN;"));
     let menu = function(js, "dataMenu");
     for want in [
         "'export_data'",
@@ -1083,6 +1117,8 @@ fn exports_go_through_the_interaction_route_and_the_download_route() {
     let export = function(js, "ixExport");
     assert!(export.contains(r"/^api\/download\/[0-9a-f]{32}$/"), "{export}");
     assert!(export.contains("'X-Bicraft-Token': IX_TOKEN"));
+    // on a server, from this page's own view
+    assert!(export.contains("fetch(url + VQ,"), "{export}");
     assert!(export.contains("URL.createObjectURL(blob)"));
     // the More options button is labelled and does not select the visual
     let shell = function(js, "visualShell");

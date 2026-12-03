@@ -34,7 +34,7 @@ pub struct Row {
     pub id: &'static str,
     /// The button's label in the window's language.
     pub label: &'static str,
-    /// `Model › Relationships`.
+    /// `Modeling › Relationships`.
     pub path: String,
     pub shortcut: Option<&'static str>,
     /// `Err`: why it cannot run now.

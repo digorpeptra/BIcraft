@@ -22,6 +22,11 @@ The estimate is turned on per render or per viewer:
   viewer's reader state. It is per viewer in server mode, `reset` keeps it, and the snapshot
   shows it as `interaction.key_influencers`. The desktop and web apps can offer it as a toggle.
   The render parameter wins over the viewer state for that render.
+- `view.interact {action: "key_influencers_select", page, visual, index}` drills into the
+  influencer of that rank (0 the first; `null` goes back to the first): its row is highlighted and
+  the detail card on the right shows its field. A click on a row of the list sends it (the
+  renderer's hit map). It is per viewer, display only, cleared by `reset`; the snapshot shows it
+  as `key_influencers.selected` and `view.interactions` as `key_influencers_selected`.
 
 The drawing lives in `bicraft-render` (`crates/render/src/keyinf.rs`), so `bicraft-cli render`, the
 desktop app and the web app show the same picture. The analysis lives in the engine
@@ -39,6 +44,7 @@ Every `keyDriversVisual` in the snapshot carries `key_influencers` ([view-snapsh
   "goal": "increase | decrease | class",
   "class": "Yes" | null,                             // objects.keyDrivers.targetValue
   "mode": "placeholder | estimate",
+  "selected": 1,                                     // the reader's drilled influencer (absent: the first)
   "estimate": {                                      // only in estimate mode
     "status": "ok | pending | unsupported | unavailable | no_rows | error", "reason": "…",
     "method": "bicraft-1", "rows": 1200, "overall": 71.4, "class": "Yes", "classes": 2,
@@ -83,7 +89,18 @@ any visual.
 - Categorical target: rows are counted per (explain-by value, target value). The target is
   analysed as a 0/1 indicator of the selected class, so a group's mean is its class rate.
 
-**Influencers, per explain-by column** (at most 12 fields; measures in Explain by are skipped):
+**Measures in Explain by.** A measure (or a summarized column) in Explain by is evaluated per
+row of the Expand by fields, and each row's value is a numeric explain-by value: it is analysed
+like a numeric column below (slope and bins for a numeric target, five equal-count bins for a
+categorical one). For a numeric target, one query groups by the Expand by fields and reads the
+target and the measure. For a categorical target, the measure per Expand by row is joined with
+the class counts per (Expand by row, class), so every row of the target's table counts once,
+valued with its Expand by row's measure: this is how Expand by applies to a categorical target
+(its column explain-by fields stay counted per row of the target's table). Without Expand by, a
+measure in Explain by is not analysed and `notes` says why. A measure is not a field of the top
+segments' joint query (it cannot be grouped by).
+
+**Influencers, per explain-by column** (at most 12 fields):
 
 | Explain-by field | Numeric target | Categorical target |
 |---|---|---|
@@ -130,13 +147,15 @@ query has more than 20 000 cells, the last field is dropped and the query is ret
 - Desktop's models, binning, thresholds and segment algorithm are not public and are not
   reproduced. BIcraft's method is the one above. The numbers can differ, and an influencer
   Desktop shows can be missing or ranked differently.
-- Desktop analyses a measure target, or measures in Explain by, at the Expand by level with its
-  own rules. BIcraft needs Expand by for a measure target and skips measures in Explain by.
-- Expand by is ignored for a categorical target. Hierarchy levels and other non-column fields
-  in Explain by are skipped.
-- Desktop's "Counts", sorting by count, "Only show values that are influencers", the
-  continuous/categorical toggle UI and the drill into a selected influencer are not drawn. The
-  first influencer is the selected one.
+- Desktop analyses a measure target, or measures in Explain by, with its own rules. BIcraft
+  needs Expand by for a measure target and for measures in Explain by (above); it does not
+  evaluate them at the target table's row level without one.
+- For a categorical target, Expand by only sets the rows at which Explain by measures are
+  evaluated (BIcraft's reading). Hierarchy levels and other non-column, non-measure fields in
+  Explain by are skipped.
+- Desktop's "Counts", sorting by count, "Only show values that are influencers" and the
+  continuous/categorical toggle UI are not drawn. The drill into an influencer shows its row
+  highlighted and its detail card; Desktop's own drill layout was not compared.
 - The layout follows the arrangement observed in Desktop 2.159.883.0 on a synthetic report:
   tabs, question line, grey panel, list with bubbles, white card with columns and the dashed
   reference line. The positions are measured from a screenshot of that report

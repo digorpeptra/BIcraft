@@ -349,7 +349,6 @@ fn hostile_and_missing_params_are_errors() {
     let v = add_visual(&mut s, "card", json!([{"role": "Values", "field": "[Total]"}]));
     let out = tmp("card.csv").display().to_string();
     for p in [
-        json!({"visual": v}),
         json!({"visual": v, "out": ""}),
         json!({"visual": v, "out": "  "}),
         json!({"visual": v, "out": "x.txt"}),
@@ -609,5 +608,94 @@ fn an_xlsx_export_starts_with_the_applied_filters_row() {
     assert_eq!(
         read_csv(&csv_out)[0],
         vec!["Product".to_string(), "Total".to_string()]
+    );
+}
+
+/// The file of an answer without `out`: `data` in base64.
+fn inline(r: &Value) -> Vec<u8> {
+    assert!(r.get("path").is_none(), "{r}");
+    crate::images::base64(r["data"].as_str().unwrap()).unwrap()
+}
+
+#[test]
+fn without_out_the_file_comes_back_in_the_answer_and_nothing_is_written() {
+    let mut s = shop();
+    let v = add_visual(&mut s, "card", json!([{"role": "Values", "field": "[Total]"}]));
+    let r = run(&mut s, "visual.export_data", json!({"visual": v}));
+    assert_eq!(
+        (r["name"].as_str(), r["media_type"].as_str()),
+        (Some("data.csv"), Some("text/csv"))
+    );
+    let csv = String::from_utf8(inline(&r)).unwrap();
+    assert!(csv.contains("Total") && csv.contains("1162.5"), "{csv}");
+    let r = run(
+        &mut s,
+        "visual.export_data",
+        json!({"visual": v, "format": "xlsx"}),
+    );
+    assert_eq!(r["name"], "data.xlsx");
+    assert!(inline(&r).starts_with(b"PK"));
+    let r = run(&mut s, "report.export_pdf", json!({"pages": "all"}));
+    assert_eq!(r["media_type"], "application/pdf");
+    assert!(inline(&r).starts_with(b"%PDF-"));
+    // without `out`, both commands are open to readers; `out` writes and is not
+    let dir = std::env::temp_dir().join(format!("bicraft-export-roles-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let server = Session::server(crate::ServerConfig::new(&dir).unwrap());
+    for id in crate::VIEW_EXPORTS {
+        assert!(server.reader_check(id, &json!({"visual": v})).is_ok(), "{id}");
+        assert!(server.reader_check(id, &json!({"out": "x"})).is_err(), "{id}");
+    }
+}
+
+#[test]
+fn a_views_export_follows_its_own_state_and_view_as() {
+    let mut s = shop();
+    run(&mut s, "role.add", json!({"name": "Toys"}));
+    run(
+        &mut s,
+        "role.set_filter",
+        json!({"role": "Toys", "table": "Product", "filter_expression": "Product[Category] = \"Toys\""}),
+    );
+    let v = add_visual(&mut s, "card", json!([{"role": "Values", "field": "[Total]"}]));
+    let revision = s.revision;
+    // a viewer's own View as: its export holds the role's rows only; the session's does not
+    let mut view = crate::Interactions::default();
+    s.interact_view(&mut view, &json!({"action": "view_as", "roles": ["Toys"]}))
+        .unwrap();
+    let e = s
+        .export_view(&view, "visual.export_data", &json!({"visual": v}))
+        .unwrap();
+    assert_eq!(e.name, "data.csv");
+    let csv = String::from_utf8(e.bytes).unwrap();
+    assert!(csv.contains('5') && !csv.contains("1162.5"), "{csv}");
+    let r = run(&mut s, "visual.export_data", json!({"visual": v}));
+    assert!(String::from_utf8(inline(&r)).unwrap().contains("1162.5"));
+    // a PDF of the view; nothing else is an export, and `out` is never taken
+    let pdf = s
+        .export_view(&view, "report.export_pdf", &json!({"pages": "all"}))
+        .unwrap();
+    assert!(pdf.bytes.starts_with(b"%PDF-") && pdf.name.ends_with(".pdf"));
+    assert!(s.export_view(&view, "file.save", &json!({})).is_err());
+    let out = tmp("view.csv");
+    let e = s
+        .export_view(
+            &view,
+            "visual.export_data",
+            &json!({"visual": v, "out": out.display().to_string()}),
+        )
+        .unwrap_err();
+    assert!(e.contains("`out`"), "{e}");
+    assert!(!out.exists());
+    // the report's export setting holds for a view too
+    run(&mut s, "report.settings", json!({"export_data": "None"}));
+    let e = s
+        .export_view(&view, "visual.export_data", &json!({"visual": v}))
+        .unwrap_err();
+    assert!(e.contains("does not allow exporting"), "{e}");
+    assert_eq!(
+        s.revision,
+        revision + 1,
+        "only report.settings changed the session"
     );
 }

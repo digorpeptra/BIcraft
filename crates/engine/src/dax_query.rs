@@ -619,6 +619,7 @@ fn query_table(eng: &mut Engine<'_, '_>, expr: &Expr, scope: &Scope<'_>) -> Resu
     Ok(Tab::Tuples {
         cols: Arc::new(cols),
         rows,
+        levels: None,
     })
 }
 

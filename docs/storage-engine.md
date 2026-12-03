@@ -671,11 +671,15 @@ each visual of each page:
   their dependency closure (measures referenced by measures, to a depth of 32). In a measure's
   DAX:
   - a column under an aggregation function (`SUM`, `AVERAGE`, `MIN`, `MAX`, `COUNT`, `COUNTA`,
-    `COUNTBLANK`, …) is a **value column** of its table, which becomes a **fact**;
+    `COUNTBLANK`, …) is a **value column** of its table, which becomes a **fact**; under
+    `MEDIAN`, `STDEV.S`, `STDEV.P`, `VAR.S`, `VAR.P` (or a PBIR `Median`, `StandardDeviation`,
+    `Variance`) it is also a **spread column**;
     `COUNTROWS(T)` makes `T` a fact; `DISTINCTCOUNT(T[c])` (and a PBIR `Count`) makes `c` a
     **distinct column** of its table, and so does `COUNTROWS(SUMMARIZECOLUMNS(T[c], "n", …))`
     (possibly under `CALCULATETABLE` filters, which are read as grain columns): the storage
-    engine counts the distinct values of `c` there;
+    engine counts the distinct values of `c` there; when the item is `SUM(T[s])` (directly or
+    through measures), the groups whose sum is blank are not counted, so the pair (`c`, `s`) is
+    a **distinct column over the rows where `s` is not blank**;
   - a row iterator over a table (`SUMX(T, …)`, `AVERAGEX`, `MINX`, `MAXX`, `COUNTX`,
     `FILTER(T, …)`) makes `T` a fact; its own columns read in the body are value columns, columns
     of other tables (`RELATED`) and its `FILTER` predicate's columns are grain columns;
@@ -701,7 +705,12 @@ map) plus, per row (one non-empty combination of classes): the fact's rows, and 
 column its non-blank count, its exact sum (Currency and whole-number columns whose sums the
 storage engine computes exactly; kept in 64 bits when every sum fits, and the count of the
 values summed kept only when it differs from the non-blank count) and its lowest and highest
-value; for each distinct column, a **bitmap of the column's codes** met in the row's rows.
+value; for each distinct column, a **bitmap of the column's codes** met in the row's rows; for
+each value column that is a spread column or holds real numbers (no exact sums), the **rows per
+code** of the column in the row's rows (sorted `(code, rows)` pairs), when the dense histogram
+that builds them fits the storage engine's histogram cap (groups × codes ≤ 2^22) and they take
+at most a tenth of the fact's rows in pairs and what the byte budget leaves (else the
+aggregation keeps none for that column, and the fact answers what needs them).
 
 A distinct column of the fact is not part of a visual's grain: the visual's grain is what it
 groups and filters on, and the distinct count is answered by the bitmaps of an aggregation at
@@ -728,7 +737,10 @@ grain as before).
   (`'Magasin'[Region] (distinct 'Ventes'[ClientKey])`), when its bitmaps take at most half a byte
   per fact row (estimated rows × the column's codes / 8), all of them at most one byte per fact
   row and what is left of the memory budget, at most 8 such aggregations, and its dense build
-  scan fits the storage engine's state cap.
+  scan fits the storage engine's state cap. A distinct column over the rows where a summed
+  column `s` is not blank gets bitmaps of its own in that aggregation
+  (`(distinct 'Ventes'[ClientKey] where 'Ventes'[Montant])`), under the same caps, only when
+  `s` has blank values (otherwise the rows are all of them and the plain bitmaps answer).
 - Candidates: every visual's grain, the union of every pair of them and the union of all.
   Greedy choice (Harinarayan, Rajaraman and Ullman, SIGMOD 1996): at each step the candidate of
   largest benefit, the benefit being the sum over the visuals it covers of the rows saved (rows
@@ -752,10 +764,19 @@ Every grouped scan of the storage engine (`compute_with`: the cached aggregation
 2. each grouping column maps from a grain fact column through a code table that is **constant on
    each class**;
 3. the aggregation is derivable: `COUNTROWS`, `COUNT`, `COUNTBLANK`, `MIN`, `MAX`, `SUM` and
-   `AVERAGE` (exact sum and count: not real-number columns); `DISTINCTCOUNT` of a grain fact
-   column whose class is its code, or of a distinct column of the aggregation (the bitmaps of
-   the rows selected, per group, are OR-ed: the codes met in a union of rows are the union of
-   the codes met in its parts); never `MEDIAN`, `STDEV`, `VAR`;
+   `AVERAGE` (exact sum and count); `DISTINCTCOUNT` of a grain fact column whose class is its
+   code, or of a distinct column of the aggregation (the bitmaps of the rows selected, per
+   group, are OR-ed: the codes met in a union of rows are the union of the codes met in its
+   parts), and a distinct count whose rows are also selected by "the summed column `s` is not
+   blank" (the predicate `COUNTROWS(SUMMARIZECOLUMNS(c, "n", SUM(s)))` adds: a bitmap equal to
+   "the codes of `s` whose value is not blank") from the bitmaps kept over those rows, that
+   predicate set aside and the others constant on the classes; `SUM` and `AVERAGE` of a
+   real-number column, and `MEDIAN`, `STDEV.S`, `STDEV.P`,
+   `VAR.S`, `VAR.P` of any column, from the aggregation's rows per code, **only when the scan
+   itself would compute them from a histogram** (groups × codes ≤ 2^22): the rows per code of
+   the rows selected, per group, are the sums of the aggregation rows' counts, so the histogram
+   is the scan's, and the value computed from it (the same function, `finish`) has the same
+   bits;
 4. its columns are the columns the aggregation was built from (same model column, same
    dictionary, same data generation).
 
@@ -769,6 +790,18 @@ whose class is its code counts the classes present. The answer is the entry the 
 produced (same sums, counts, ranks, bitmaps), so everything above it (folding of code sets,
 totals, caches) is unchanged. A whole-column sum without filter or grouping keeps the segments'
 statistics (faster).
+
+**What stays on the fact, and why.** A sum of real numbers whose histogram would not fit (a
+column of many values under a grouping: groups × codes over 2^22) is computed by the scan with
+compensated (Neumaier) sums in row order, morsel by morsel; that result depends on the order of
+the values, and no per-row summary of an aggregation (a sum, a compensated pair, a count and a
+sum of squares) gives the same bits for every input, so it is not answered from aggregations.
+For the same reason `STDEV` and `VAR` are not computed from a count, a sum and a sum of squares:
+the storage engine computes them from the histogram in two passes (the mean, then the squared
+deviations), and the one-pass formula rounds differently (it can even differ in the leading
+digits when the mean is large against the spread). `MEDIAN`, `STDEV`, `VAR` of a column of many
+values have no histogram in the scan either (they go to the reference path), and keep none in
+the aggregations.
 
 ### Building and keeping
 
@@ -809,7 +842,8 @@ statistics (faster).
   and those no longer selected are dropped. At 10 M rows, adding one visual with a new grain to
   the bench report: 5 of 8 kept, 3 built, 0.75 s instead of 1.55 s (median of 3; 0.57 s of it is
   the re-run selection, which recomputes its class maps). `dax.aggregations` reports
-  `built_tables`, `reused_tables`, `rebuild_ms` and, per aggregation, its `id` and `reused`. The columns are recognized by model column and
+  `built_tables`, `reused_tables`, `rebuild_ms` and, per aggregation, its `id`, `reused`,
+  `spread` (its spread columns) and `histograms` (the columns whose rows per code it keeps). The columns are recognized by model column and
   dictionary size: the same model and data generation decode the same codes (decoding is
   deterministic), so an aggregation built by a job serves the columns a query decoded itself.
 - `dax.clear_cache` keeps them: they are data, like Power BI's aggregation tables, and the bench
@@ -833,11 +867,11 @@ statistics (faster).
 
 The aggregations a session builds for a fact are written to one file of a per-user cache
 folder: `BICRAFT_AGG_CACHE` (`off` or `0`: nothing kept), else `%LOCALAPPDATA%\bicraft\aggregations`
-on Windows and `$XDG_CACHE_HOME/bicraft/aggregations` (else `~/.cache/bicraft/aggregations`)
-elsewhere. A later session over the same data reads them back instead of building them: the
+on Windows, `~/Library/Caches/BIcraft/aggregations` on macOS and `$XDG_CACHE_HOME/bicraft/aggregations`
+(else `~/.cache/bicraft/aggregations`) elsewhere. A later session over the same data reads them back instead of building them: the
 background job (or `dax.aggregations {build}`) plans as usual, then takes from the file every
-aggregation the plan selects (same grain, value and distinct columns, as a report change does
-within a session), and builds only the others; the file is written again when it built any.
+aggregation the plan selects (same grain, value and distinct columns, spread columns and
+conditioned distinct columns, as a report change does within a session), and builds only the others; the file is written again when it built any.
 
 - **The file's name is its key**: a hash of the **data's identity** (the size and CRC-32 of the
   PBIX's `DataModel` part, the ZIP's own for a part left in the file and computed once
@@ -851,7 +885,10 @@ within a session), and builds only the others; the file is written again when it
 - **Read as hostile input**: every count is checked against the bytes left before anything is
   allocated, every column must exist in the model with the dictionary size it was built with,
   every class, key and code must be in range, each aggregation's rows must add up to the
-  fact's, and a CRC-32 of the whole file must match. A file that does not match is deleted and
+  fact's, the rows per code of each row must be increasing codes of the dictionary with positive
+  counts adding up to the row's fact rows, and a CRC-32 of the whole file must match (the
+  format's version, in its first bytes and its name, changed on 2026-12-02 for the rows per
+  code and the conditioned bitmaps: older files are not read). A file that does not match is deleted and
   the aggregations are built again.
 - Written whole to a temporary name, then renamed; the folder is kept under 8 GiB
   (`BICRAFT_AGG_CACHE_MAX_MB`) by deleting the least recently used files (a file read is marked

@@ -9,7 +9,7 @@ pub(crate) const DEF: Def = Def {
     guid: "bicraftMarimekko5D7F9B1E3A6C8E0B2D4F6A",
     name: "bicraftMarimekko",
     display_name: "BIcraft Marimekko",
-    version: "1.3.6.0",
+    version: "1.3.9.0",
     description: "A Marimekko chart: 100 % stacked columns whose widths are the categories' shares of the total (BIcraft, docs/formats/chart-pack.md)",
     roles: &[
         Role {
@@ -66,12 +66,20 @@ pub(crate) const DEF: Def = Def {
         Object {
             name: "legend",
             display: "Legend",
-            props: &[Prop {
-                name: "show",
-                display: "Show",
-                kind: PropKind::Bool,
-                key: "showLegend",
-            }],
+            props: &[
+                Prop {
+                    name: "show",
+                    display: "Show",
+                    kind: PropKind::Bool,
+                    key: "showLegend",
+                },
+                Prop {
+                    name: "position",
+                    display: "Position",
+                    kind: PropKind::Enum(&[("Top", "Top"), ("Bottom", "Bottom")]),
+                    key: "legendPosition",
+                },
+            ],
         },
         Object {
             name: "columns",
@@ -92,6 +100,7 @@ pub(crate) const DEF: Def = Def {
             ],
         },
     ],
+    text: &["labels", "x", "y", "legend"],
     visual_ts: include_str!("mekko_visual.ts"),
     layout_ts: ("mekko.ts", include_str!("mekko.ts")),
     categorical,

@@ -1,0 +1,268 @@
+{
+ "name": "BicraftRls",
+ "compatibilityLevel": 1567,
+ "model": {
+  "culture": "en-US",
+  "tables": [
+   {
+    "name": "Region",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "Region",
+      "dataType": "string",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Region]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Manager",
+      "dataType": "string",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Manager]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Region",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"Region\", STRING, \"Manager\", STRING, {{\"East\", \"Ann\"}, {\"West\", \"Bob\"}, {\"North\", \"Cid\"}})"
+      }
+     }
+    ]
+   },
+   {
+    "name": "Product",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "Product",
+      "dataType": "string",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Product]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Cat",
+      "dataType": "string",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Cat]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Product",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"Product\", STRING, \"Cat\", STRING, {{\"A\", \"X\"}, {\"B\", \"Y\"}, {\"C\", \"X\"}})"
+      }
+     }
+    ]
+   },
+   {
+    "name": "Sales",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "Id",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Id]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Region",
+      "dataType": "string",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Region]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Product",
+      "dataType": "string",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Product]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Amount",
+      "dataType": "double",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Amount]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Sales",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"Id\", INTEGER, \"Region\", STRING, \"Product\", STRING, \"Amount\", DOUBLE, {{1, \"East\", \"A\", 10}, {2, \"East\", \"B\", 20}, {3, \"West\", \"A\", 5}, {4, \"West\", \"C\", 15}, {5, \"South\", \"A\", 7}, {6, \"North\", \"B\", 1}, {7, BLANK(), \"B\", 3}, {8, \"East\", \"D\", 4}})"
+      }
+     }
+    ],
+    "measures": [
+     {
+      "name": "Total",
+      "expression": "SUM(Sales[Amount])"
+     }
+    ]
+   },
+   {
+    "name": "Info",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "Region",
+      "dataType": "string",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Region]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Note",
+      "dataType": "string",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Note]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Info",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"Region\", STRING, \"Note\", STRING, {{\"East\", \"n1\"}, {\"West\", \"n2\"}, {\"North\", \"n3\"}})"
+      }
+     }
+    ]
+   },
+   {
+    "name": "Info2",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "Region",
+      "dataType": "string",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Region]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Note2",
+      "dataType": "string",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Note2]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Info2",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"Region\", STRING, \"Note2\", STRING, {{\"East\", \"m1\"}, {\"West\", \"m2\"}, {\"South\", \"m4\"}})"
+      }
+     }
+    ]
+   }
+  ],
+  "relationships": [
+   {
+    "name": "Sales_Region",
+    "fromTable": "Sales",
+    "fromColumn": "Region",
+    "toTable": "Region",
+    "toColumn": "Region"
+   },
+   {
+    "name": "Sales_Product",
+    "fromTable": "Sales",
+    "fromColumn": "Product",
+    "toTable": "Product",
+    "toColumn": "Product"
+   },
+   {
+    "name": "Info_Region",
+    "fromTable": "Info",
+    "fromColumn": "Region",
+    "toTable": "Region",
+    "toColumn": "Region",
+    "fromCardinality": "one",
+    "crossFilteringBehavior": "bothDirections"
+   },
+   {
+    "name": "Info2_Region",
+    "fromTable": "Info2",
+    "fromColumn": "Region",
+    "toTable": "Region",
+    "toColumn": "Region",
+    "fromCardinality": "one",
+    "crossFilteringBehavior": "bothDirections",
+    "securityFilteringBehavior": "bothDirections"
+   }
+  ],
+  "roles": [
+   {
+    "name": "CatX",
+    "modelPermission": "read",
+    "tablePermissions": [
+     {
+      "name": "Product",
+      "filterExpression": "[Cat] = \"X\""
+     }
+    ]
+   },
+   {
+    "name": "SalesBig",
+    "modelPermission": "read",
+    "tablePermissions": [
+     {
+      "name": "Sales",
+      "filterExpression": "[Amount] >= 10"
+     }
+    ]
+   },
+   {
+    "name": "SalesSouth",
+    "modelPermission": "read",
+    "tablePermissions": [
+     {
+      "name": "Sales",
+      "filterExpression": "[Region] = \"South\""
+     }
+    ]
+   },
+   {
+    "name": "Info2M4",
+    "modelPermission": "read",
+    "tablePermissions": [
+     {
+      "name": "Info2",
+      "filterExpression": "[Note2] = \"m4\""
+     }
+    ]
+   },
+   {
+    "name": "Info2M1",
+    "modelPermission": "read",
+    "tablePermissions": [
+     {
+      "name": "Info2",
+      "filterExpression": "[Note2] = \"m1\""
+     }
+    ]
+   }
+  ]
+ }
+}

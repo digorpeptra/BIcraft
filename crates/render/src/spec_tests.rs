@@ -170,7 +170,22 @@ fn hostile_layouts_are_bounded() {
         assert!(p.len() <= MAX_ROWS * 2 + 4 * MAX_TICKS, "{w}x{h}: {}", p.len());
     }
     let one = parse(&json!({"marks": [{"type": "bar"}], "y": {"min": 5, "max": 5}})).unwrap();
-    assert!(!layout(&one, &data(), 300.0, 200.0).is_empty());
+    assert!(!layout(&one, &data(), 300.0, 200.0).is_empty()); // a facet value per row: at most MAX_PANELS panels, each over every shared category
+    let many = SpecData {
+        cats: (0..MAX_ROWS).map(|i| Cat::Text(format!("c{i}"))).collect(),
+        values: vec![(0..MAX_ROWS).map(|i| Some(i as f64)).collect()],
+        facets: (0..MAX_ROWS).map(|i| Cat::Num(i as f64)).collect(),
+        ..SpecData::default()
+    };
+    let sorted = parse(&json!({"x": {"sort": {"field": "value"}}, "marks": [{"type": "bar"}]})).unwrap();
+    for (w, h) in [(1e9, 1e9), (f64::NAN, 10.0), (300.0, 200.0), (2.0, 2.0)] {
+        let p = layout(&sorted, &many, w, h);
+        assert!(
+            p.len() <= MAX_PANELS * (MAX_ROWS * 3 + 4 * MAX_TICKS + 4) + 4,
+            "{w}x{h}: {}",
+            p.len()
+        );
+    }
 }
 
 /// A dimmed mark's edge fades with it, as the element opacity fades the SVG stroke in Power BI
@@ -203,4 +218,322 @@ fn a_dimmed_mark_fades_its_edge_too() {
     assert!(darkest(1.0) < 40, "{}", darkest(1.0));
     // at 0.4 the black edge is at most 40 % dark over white
     assert!(darkest(0.4) > 140, "{}", darkest(0.4));
+}
+
+/// The bars of a layout that are marks (not the card), as (x, y, w, h, rx).
+fn bar_rects(p: &[Prim]) -> Vec<(f64, f64, f64, f64, f64)> {
+    p.iter()
+        .filter_map(|x| match x {
+            Prim::Rect { x, y, w, h, deco, .. } if deco.role.is_empty() => Some((*x, *y, *w, *h, deco.rx)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// G105: stacked bars share one slot of their band; each segment starts where the one below it
+/// ends (negative values below zero); only the outermost segment of a side keeps its rounding.
+#[test]
+fn stacked_bars_pile_up_in_one_slot() {
+    let d =
+        SpecData::from_json(&json!({"categories": ["a", "b"], "values": [[100, 50], [30, -20], [60, 40]]}));
+    let s = parse(&json!({"marks": [
+        {"type": "bar", "y": "value", "stack": true},
+        {"type": "bar", "y": "value.1", "stack": true},
+        {"type": "bar", "y": "value.2", "stack": true}
+    ]}))
+    .unwrap();
+    let r = bar_rects(&layout(&s, &d, 300.0, 200.0));
+    assert_eq!(r.len(), 6);
+    // marks in order, rows in order: a0 b0 a1 b1 a2 b2
+    let (a0, a1, a2) = (r[0], r[2], r[4]);
+    // one slot: the three segments of row a are as wide as the band's bar and aligned
+    assert!(a0.0 == a1.0 && a1.0 == a2.0 && a0.2 == a2.2);
+    // a1 sits on a0, a2 on a1 (y grows downwards)
+    assert!((a1.1 + a1.3 - a0.1).abs() < 0.02, "{a0:?} {a1:?}");
+    assert!((a2.1 + a2.3 - a1.1).abs() < 0.02, "{a1:?} {a2:?}");
+    // only the top segment is rounded (Modern rounds bars)
+    assert!(a2.4 > 0.0 && a0.4 == 0.0 && a1.4 == 0.0, "{r:?}");
+    // row b: the negative segment hangs below zero, where b0 starts
+    let (b0, b1) = (r[1], r[3]);
+    let zero = b0.1 + b0.3;
+    assert!((b1.1 - zero).abs() < 0.02, "{b0:?} {b1:?}");
+    // the y domain holds the stacked total (190 for a), not only the largest value
+    let top = |v: &(f64, f64, f64, f64, f64)| v.1;
+    assert!(top(&a2) < top(&a0) - 50.0);
+    // grouped bars beside a stack take a slot of their own
+    let g = parse(&json!({"marks": [
+        {"type": "bar", "y": "value", "stack": true},
+        {"type": "bar", "y": "value.1", "stack": true},
+        {"type": "bar", "y": "value.2"}
+    ]}))
+    .unwrap();
+    let r = bar_rects(&layout(&g, &d, 300.0, 200.0));
+    assert!(r[0].0 == r[2].0 && r[4].0 > r[0].0 + r[0].2 - 0.02, "{r:?}");
+}
+
+/// G105: a sorted band scale lays its rows out in the sort's order (a row without the value
+/// last), and the data points it draws keep their data row.
+#[test]
+fn a_sorted_band_scale_orders_its_rows_and_keeps_their_points() {
+    let d = SpecData::from_json(&json!({"categories": ["a", "b", "c", "d"], "values": [[5, null, 9, 1]]}));
+    let s =
+        parse(&json!({"x": {"sort": {"field": "value", "order": "descending"}}, "marks": [{"type": "bar"}]}))
+            .unwrap();
+    let (p, hits) = layout_hits(&s, &d, 300.0, 200.0, &crate::look::theme_json(&[]));
+    let r = bar_rects(&p);
+    assert_eq!(r.len(), 3);
+    // left to right: c (9), a (5), d (1)
+    assert!(r[0].0 < r[1].0 && r[1].0 < r[2].0);
+    assert!(r[0].3 > r[1].3 && r[1].3 > r[2].3, "{r:?}");
+    let rows: Vec<usize> = hits.iter().filter(|h| !h.label).map(|h| h.row).collect();
+    assert_eq!(rows, [2, 0, 3]);
+    // the band labels follow: c, a, d, then b (no value) last
+    let labels: Vec<String> = p
+        .iter()
+        .filter_map(|x| match x {
+            Prim::Text {
+                text,
+                anchor: "middle",
+                ..
+            } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(labels, ["c", "a", "d", "b"]);
+    // by category, ascending: numbers before texts
+    let mixed = SpecData::from_json(&json!({"categories": ["b", 3, "a", 1], "values": [[1, 2, 3, 4]]}));
+    let s = parse(&json!({"x": {"sort": {"field": "category"}}, "marks": [{"type": "bar"}]})).unwrap();
+    let (_, hits) = layout_hits(&s, &mixed, 300.0, 200.0, &crate::look::theme_json(&[]));
+    let rows: Vec<usize> = hits.iter().filter(|h| !h.label).map(|h| h.row).collect();
+    assert_eq!(rows, [3, 1, 2, 0]);
+}
+
+#[test]
+fn stacking_and_sorting_are_checked() {
+    for (sp, want) in [
+        (
+            json!({"marks": [{"type": "line", "stack": true}]}),
+            "marks[0].stack: only bars stack",
+        ),
+        (
+            json!({"marks": [{"type": "bar", "y2": 5, "stack": true}]}),
+            "marks[0]: a stacked bar takes",
+        ),
+        (
+            json!({"marks": [{"type": "bar", "y": {"value": 5}, "stack": true}]}),
+            "marks[0]: a stacked bar takes",
+        ),
+        (json!({"marks": [{"type": "bar", "stack": 1}]}), "marks[0].stack"),
+        (
+            json!({"x": {"scale": "linear", "sort": {"field": "value"}}, "marks": [{"type": "point"}]}),
+            "spec.x.sort: only a band scale",
+        ),
+        (
+            json!({"y": {"sort": {"field": "value"}}, "marks": [{"type": "bar"}]}),
+            "spec.y.sort: only the x axis",
+        ),
+        (
+            json!({"x": {"sort": {"field": "value", "order": "up"}}, "marks": [{"type": "bar"}]}),
+            "spec.x.sort.order",
+        ),
+        (json!({"x": {"sort": "value"}}), "spec.x.sort: {field, order?}"),
+    ] {
+        let e = parse(&sp).unwrap_err();
+        assert!(e.starts_with(want), "{sp}: {e}");
+    }
+}
+
+/// The text primitives whose anchor is `anchor`.
+fn texts(p: &[Prim], anchor: &str) -> Vec<(f64, f64, String)> {
+    p.iter()
+        .filter_map(|x| match x {
+            Prim::Text {
+                x,
+                y,
+                text,
+                anchor: a,
+                ..
+            } if *a == anchor => Some((*x, *y, text.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// G105: with a field in the `facet` role the spec is drawn once per value, in a grid of titled
+/// panels; shared scales give equal values equal bars across panels, independent ones fit each
+/// panel; the points keep their data row.
+#[test]
+fn small_multiples_draw_a_panel_per_facet_value() {
+    let d = SpecData::from_json(
+        &json!({"categories": ["a", "b", "a", "b"], "values": [[1, 2, 100, 200]],
+        "facets": ["East", "East", "West", "West"]}),
+    );
+    let theme = crate::look::theme_json(&[]);
+    let s = parse(&json!({"marks": [{"type": "bar"}]})).unwrap();
+    let (p, hits) = layout_hits(&s, &d, 400.0, 200.0, &theme);
+    let r = bar_rects(&p);
+    assert_eq!(r.len(), 4, "{r:?}");
+    // two panels side by side, each titled with its value
+    let titles: Vec<String> = texts(&p, "middle").into_iter().map(|t| t.2).collect();
+    assert!(
+        titles.contains(&"East".to_string()) && titles.contains(&"West".to_string()),
+        "{titles:?}"
+    );
+    assert!(r[0].0 < 200.0 && r[2].0 > 200.0, "{r:?}");
+    // the bars keep their data row
+    let rows: Vec<usize> = hits.iter().filter(|h| !h.label).map(|h| h.row).collect();
+    assert_eq!(rows, [0, 1, 2, 3]);
+    // shared: West's 200 is far taller than East's 2
+    assert!(r[3].3 > 20.0 * r[1].3, "{r:?}");
+    // independent: each panel's tallest bar fills its plot alike
+    let s = parse(&json!({"facet": {"scales": "independent"}, "marks": [{"type": "bar"}]})).unwrap();
+    let r = bar_rects(&layout_hits(&s, &d, 400.0, 200.0, &theme).0);
+    assert!((r[1].3 - r[3].3).abs() < 1.0, "{r:?}");
+    // one column: the second panel lies below the first
+    let s = parse(&json!({"facet": {"columns": 1}, "marks": [{"type": "bar"}]})).unwrap();
+    let r = bar_rects(&layout_hits(&s, &d, 400.0, 300.0, &theme).0);
+    assert!(r[2].1 > r[0].1 + r[0].3, "{r:?}");
+}
+
+/// G105: a mark whose `y` names the right axis is drawn on a scale of its own, with its ticks on
+/// the right of the plot.
+#[test]
+fn a_mark_on_the_right_axis_has_its_own_scale() {
+    let d = SpecData::from_json(&json!({"categories": ["a", "b"], "values": [[100, 200], [0.1, 0.2]]}));
+    let point_y = |s: &Spec| -> Vec<f64> {
+        layout(s, &d, 300.0, 200.0)
+            .iter()
+            .filter_map(|x| match x {
+                Prim::Circle { cy, .. } => Some(*cy),
+                _ => None,
+            })
+            .collect()
+    };
+    let left = parse(&json!({"marks": [{"type": "bar"}, {"type": "point", "y": "value.1"}]})).unwrap();
+    let right = parse(
+        &json!({"marks": [{"type": "bar"}, {"type": "point", "y": {"field": "value.1", "axis": "right"}}]}),
+    )
+    .unwrap();
+    let (l, r) = (point_y(&left), point_y(&right));
+    // on the left scale both points lie on the baseline; on their own scale they spread
+    assert!((l[0] - l[1]).abs() < 1.0, "{l:?}");
+    assert!(r[0] - r[1] > 50.0, "{r:?}");
+    // the right ticks start right of the plot, the left ones end left of it
+    let p = layout(&right, &d, 300.0, 200.0);
+    let (ends, starts) = (texts(&p, "end"), texts(&p, "start"));
+    assert!(
+        !starts.is_empty() && starts.iter().all(|t| t.0 > 250.0),
+        "{starts:?}"
+    );
+    assert!(ends.iter().all(|t| t.0 < 50.0), "{ends:?}");
+}
+
+/// G105: a 100 % stack draws each row's segments as shares, so every row's stack is as tall,
+/// and its axis is written in percent.
+#[test]
+fn a_percent_stack_fills_every_row_alike() {
+    let d = SpecData::from_json(
+        &json!({"categories": ["a", "b"], "values": [[10, 300], [30, 100]], "locale": "fr"}),
+    );
+    let s = parse(&json!({"marks": [
+        {"type": "bar", "y": "value", "stack": "percent"},
+        {"type": "bar", "y": "value.1", "stack": "percent"}
+    ]}))
+    .unwrap();
+    let p = layout(&s, &d, 300.0, 200.0);
+    let r = bar_rects(&p);
+    let total = |i: usize| r[i].3 + r[i + 2].3;
+    assert!((total(0) - total(1)).abs() < 0.05, "{r:?}");
+    // a's first segment is a quarter of its stack, b's three quarters
+    assert!(r[1].3 > 2.5 * r[0].3, "{r:?}");
+    assert!(
+        texts(&p, "end").iter().all(|t| t.2.ends_with("\u{a0}%")),
+        "{:?}",
+        texts(&p, "end")
+    );
+}
+
+/// G105: `x.sort {field: "stack"}` orders the rows by their stacked bars' total.
+#[test]
+fn sorting_by_the_stack_orders_rows_by_their_total() {
+    let d = SpecData::from_json(
+        &json!({"categories": ["a", "b", "c"], "values": [[5, 1, 2], [1, 1, 9], [0, 100, 0]]}),
+    );
+    let s = parse(
+        &json!({"x": {"sort": {"field": "stack", "order": "descending"}}, "marks": [
+            {"type": "bar", "y": "value", "stack": true},
+            {"type": "bar", "y": "value.1", "stack": true},
+            {"type": "bar", "y": "value.2"}
+        ]}),
+    )
+    .unwrap();
+    let (_, hits) = layout_hits(&s, &d, 300.0, 200.0, &crate::look::theme_json(&[]));
+    let rows: Vec<usize> = hits.iter().filter(|h| !h.label).map(|h| h.row).collect();
+    // totals of the stack: a 6, b 2, c 11 (the grouped bar is not in it)
+    assert_eq!(rows.get(..3), Some(&[2, 0, 1][..]), "{rows:?}");
+}
+
+#[test]
+fn small_multiples_axes_and_percent_stacks_are_checked() {
+    for (sp, want) in [
+        (
+            json!({"facet": {"columns": 0}, "marks": [{"type": "bar"}]}),
+            "spec.facet.columns",
+        ),
+        (
+            json!({"facet": {"scales": "own"}, "marks": [{"type": "bar"}]}),
+            "spec.facet.scales",
+        ),
+        (
+            json!({"facet": 3, "marks": [{"type": "bar"}]}),
+            "spec.facet: an object",
+        ),
+        (
+            json!({"y2": {}, "marks": [{"type": "bar"}]}),
+            "spec.y2: no mark reads the right axis",
+        ),
+        (
+            json!({"y2": {"sort": {"field": "value"}}, "marks": [{"type": "bar"}]}),
+            "spec.y2.sort",
+        ),
+        (
+            json!({"marks": [{"type": "line", "y": {"field": "value", "axis": 1}}]}),
+            "marks[0].y.axis: left or right",
+        ),
+        (
+            json!({"marks": [{"type": "line", "y2": {"value": 1, "axis": "right"}}]}),
+            "marks[0].y2: unknown key `axis`",
+        ),
+        (
+            json!({"marks": [{"type": "bar", "stack": true, "y": {"field": "value", "axis": "right"}}]}),
+            "marks[0].y.axis: stacked bars use the left axis",
+        ),
+        (
+            json!({"marks": [{"type": "bar", "stack": true}, {"type": "bar", "y": "value.1", "stack": "percent"}]}),
+            "marks[1].stack: every stacked bar",
+        ),
+        (
+            json!({"marks": [{"type": "bar", "stack": "percent"}, {"type": "point", "y": "value.1"}]}),
+            "marks[1]: the left axis of a 100 % stack is in percent",
+        ),
+        (
+            json!({"marks": [{"type": "bar", "stack": "yes"}]}),
+            "marks[0].stack: true, false or \"percent\"",
+        ),
+        (
+            json!({"x": {"sort": {"field": "stack"}}, "marks": [{"type": "bar"}]}),
+            "spec.x.sort.field: `stack` sorts",
+        ),
+        (
+            json!({"x": {"sort": {"field": "sum"}}, "marks": [{"type": "bar"}]}),
+            "spec.x.sort.field: `category`",
+        ),
+    ] {
+        let e = parse(&sp).unwrap_err();
+        assert!(e.starts_with(want), "{sp}: {e}");
+    }
+    // allowed: a percent stack with a mark on the right axis and a rule at a share
+    parse(&json!({"marks": [{"type": "bar", "stack": "percent"}, {"type": "line", "y": {"field": "value.1", "axis": "right"}},
+        {"type": "rule", "y": {"value": 50}}]}))
+    .unwrap();
 }

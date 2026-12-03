@@ -1,0 +1,4 @@
+let
+    Source = #table(type table [Date = date, ProduitID = Int64.Type, Montant = number], {{#date(2026,1,5), 1, 450}, {#date(2026,1,7), 2, 60}, {#date(2026,2,3), 1, 520}})
+in
+    Source

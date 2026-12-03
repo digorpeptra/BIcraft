@@ -1,18 +1,20 @@
 // BIcraft Sankey (docs/formats/chart-pack.md "Sankey"): the `IVisual` class. The roles source,
-// destination and weight; ./sankey lays out the nodes in columns and the links as ribbons. A
-// link selects its source and destination rows; a node selects every row it is in.
+// destination, weight and steps (the nodes between, up to four fields); ./sankey lays out the
+// nodes in columns and the links as ribbons. A link selects the rows whose path runs through it;
+// a node selects every row it is in.
 "use strict";
 
 import powerbi from "powerbi-visuals-api";
 import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructorOptions;
 import IVisual = powerbi.extensibility.visual.IVisual;
 import { Point, PackVisual, RoleColumn, formatsOf, idOf, roleColumn, rowsOf } from "./base";
-import { Hit, Out, cellText } from "./kit";
-import { FIXED_LINK, MAX_ROWS, NODE_COLORS, layoutSankey } from "./sankey";
+import { Hit, Out, cellText, optNum } from "./kit";
+import { TextShown } from "./runtime/textsettings";
+import { FIXED_LINK, MAX_NAMED_COLORS, MAX_ROWS, MAX_STEPS, NODE_COLORS, layoutSankey, namedColors, pathLinks, pathOf } from "./sankey";
 import { objectValue } from "./runtime/data";
 import { formatValue } from "./runtime/format";
-import { Slice, card, color, group, model, number, toggle, withLook } from "./runtime/formatting";
-import { color as colorOf } from "./runtime/style";
+import { Slice, card, color, group, number, toggle } from "./runtime/formatting";
+import { Look, color as colorOf } from "./runtime/style";
 import { pick } from "./runtime/strings";
 import { TooltipItem } from "./runtime/tooltips";
 
@@ -44,6 +46,44 @@ function dropdown(objectName: string, propertyName: string, displayName: string,
     };
 }
 
+/** The category columns of the `steps` role, in the data view's order (at most MAX_STEPS). */
+function stepColumns(dv: any): RoleColumn[] {
+    const cats: any[] = dv && dv.categorical && Array.isArray(dv.categorical.categories) ? dv.categorical.categories : [];
+    const out: RoleColumn[] = [];
+    for (const c of cats) {
+        if (out.length < MAX_STEPS && c && c.source && c.source.roles && c.source.roles.steps) {
+            const src = c.source;
+            out.push({
+                name: typeof src.displayName === "string" ? src.displayName : "",
+                format: typeof src.format === "string" ? src.format : "",
+                values: Array.isArray(c.values) ? c.values.slice(0, MAX_ROWS) : [],
+                source: c,
+            });
+        }
+    }
+    return out;
+}
+
+/**
+ * The `colors` property of a node's own colour by its place `k` in a row (source, destination,
+ * weight, step…): saved with the row's identity as its selector, it colours the node at that place.
+ */
+function fillOf(k: number): string {
+    return k === 0 ? "sourceFill" : k === 1 ? "destinationFill" : "step" + (k - 2) + "Fill";
+}
+
+/** The `colors` object Power BI gives row `r` (on any of the row's category columns). */
+function rowColors(cols: (RoleColumn | null)[], r: number): any {
+    for (const c of cols) {
+        const objs: any[] = c && c.source && Array.isArray(c.source.objects) ? c.source.objects : [];
+        const o = objs[r];
+        if (o && o.colors && typeof o.colors === "object") {
+            return o.colors;
+        }
+    }
+    return null;
+}
+
 function colorBy(dv: any): string {
     const v = objectValue(dv, "links", "colorBy", "source");
     return v === "destination" || v === "fixed" ? v : "source";
@@ -52,8 +92,10 @@ function colorBy(dv: any): string {
 export class Visual extends PackVisual implements IVisual {
     private cols: (RoleColumn | null)[] = [];
     private rows: any[][] = [];
-    /** The drawn nodes' labels by their order seen, for the format pane's node colours. */
-    private names: string[] = [];
+    /** The drawn nodes (their texts and labels) by their order seen, for the format pane's node colours. */
+    private drawn: { name: string; label: string }[] = [];
+    /** Each node's first cell (its row and its place in the row), for its selection id. */
+    private firstCell: { [name: string]: { r: number; k: number } } = Object.create(null);
 
     constructor(options: VisualConstructorOptions) {
         super(options, "bicraft-sankey");
@@ -76,8 +118,29 @@ export class Visual extends PackVisual implements IVisual {
     }
 
     protected input(dv: any): any {
+        // the steps' cells after the weight (the layout's input: source, destination, weight, step…)
         this.cols = [roleColumn(dv, "source"), roleColumn(dv, "destination"), roleColumn(dv, "weight")];
+        for (const c of stepColumns(dv)) {
+            this.cols.push(c);
+        }
         this.rows = rowsOf(this.cols);
+        // each node's first cell, and each node's own colour: the `colors` property of its place
+        // in a row that Power BI gives that row (saved with the row's identity as its selector)
+        const nodeColors: any[] = [];
+        this.firstCell = Object.create(null);
+        for (let r = 0; r < this.rows.length && r < MAX_ROWS; r++) {
+            const colors = rowColors(this.cols, r);
+            for (const p of pathOf(this.rows[r] || [])) {
+                if (!(p.text in this.firstCell)) {
+                    this.firstCell[p.text] = { r, k: p.cell };
+                }
+                const f = colors ? colors[fillOf(p.cell)] : undefined;
+                const fill = f && f.solid ? f.solid.color : undefined;
+                if (typeof fill === "string" && nodeColors.length < MAX_NAMED_COLORS) {
+                    nodeColors.push([this.rows[r][p.cell], fill]);
+                }
+            }
+        }
         const options: any = {
             nodeWidth: objectValue(dv, "nodes", "width", 12),
             nodePadding: objectValue(dv, "nodes", "padding", 10),
@@ -92,26 +155,29 @@ export class Visual extends PackVisual implements IVisual {
         for (let i = 1; i <= NODE_COLORS; i++) {
             options["nodeColor" + i] = objectValue(dv, "colors", "node" + i, "");
         }
+        if (nodeColors.length > 0) {
+            options.nodeColors = nodeColors;
+        }
         return { rows: this.rows, formats: formatsOf(this.cols), options };
     }
 
     protected layout(input: any, w: number, h: number): Out {
         const out = layoutSankey(input, w, h);
-        this.names = [];
+        this.drawn = [];
         for (const hit of out.hits) {
-            if (typeof hit.node === "number" && hit.node < NODE_COLORS) {
-                this.names[hit.node] = String(hit.label);
+            if (typeof hit.node === "number") {
+                this.drawn[hit.node] = { name: cellText(hit.name), label: String(hit.label) };
             }
         }
         return out;
     }
 
-    /** The rows whose source and destination texts pass `keep`. */
-    private rowsWhere(keep: (s: string, d: string) => boolean): number[] {
+    /** The rows that pass `keep`. */
+    private rowsWhere(keep: (row: any[]) => boolean): number[] {
         const out: number[] = [];
         for (let r = 0; r < this.rows.length && r < MAX_ROWS; r++) {
             const row = this.rows[r];
-            if (row && keep(cellText(row[0]), cellText(row[1]))) {
+            if (row && keep(row)) {
                 out.push(r);
             }
         }
@@ -125,14 +191,16 @@ export class Visual extends PackVisual implements IVisual {
         let rows: number[];
         let tip: TooltipItem[];
         if (typeof hit.link === "number") {
-            rows = this.rowsWhere((s, d) => s === hit.source && d === hit.target);
+            // the rows whose path runs through the link (through their steps)
+            rows = this.rowsWhere((row) => pathLinks(row, cellText(hit.source), cellText(hit.target)));
             tip = [
                 { displayName: name(source, SOURCE), value: String(hit.sourceLabel) },
                 { displayName: name(destination, DESTINATION), value: String(hit.targetLabel) },
                 { displayName: name(weight, WEIGHT), value: value(hit.value) },
             ];
         } else {
-            rows = this.rowsWhere((s, d) => s === hit.name || d === hit.name);
+            const nodeName = cellText(hit.name);
+            rows = this.rowsWhere((row) => pathOf(row).some((p) => p.text === nodeName));
             tip = [{ displayName: pick(this.locale, NODE), value: String(hit.label) }];
             if (hit.inflow > 0) {
                 tip.push({ displayName: pick(this.locale, INFLOW), value: value(hit.inflow) });
@@ -143,9 +211,18 @@ export class Visual extends PackVisual implements IVisual {
         }
         // the host gives one identity per row (source and destination), so a link or a node is
         // all its rows
-        const ids = rows.map((r) => idOf(this.host, [source, destination], r)).filter((id) => id !== undefined);
+        const idCols = [source, destination].concat(this.cols.slice(3));
+        const ids = rows.map((r) => idOf(this.host, idCols, r)).filter((id) => id !== undefined);
         const id = ids.length === 0 ? undefined : ids.length === 1 ? ids[0] : ids;
         return { id, tip };
+    }
+
+    protected textShown(text: any, k: Look): { [part: string]: TextShown } {
+        const input = this.input(this.dataView);
+        const o = (input && input.options) || {};
+        return {
+            labels: this.shownText(text, "labels", optNum(o, "fontSize", 8, 20, 11 + k.value - 10), k.label, o.showLabels !== false, false),
+        };
     }
 
     public getFormattingModel(): powerbi.visuals.FormattingModel {
@@ -171,14 +248,35 @@ export class Visual extends PackVisual implements IVisual {
                 number("labels", "fontSize", fr ? "Taille du texte" : "Text size", objectValue(dv, "labels", "fontSize", 11 + this.look().value - 10), 8, 20),
             ]),
         ]);
-        // a swatch per node, named after the node drawn in that place of the order seen
+        // a swatch per drawn node, named after it, saved with the identity of the node's first row
+        // as its selector under the property of the node's place in that row; its colour as drawn:
+        // its own, else its colour by place (the first twelve, from earlier versions), else the look's
         const k = this.look();
+        const input = this.input(dv);
+        const named = namedColors((input && input.options) || {});
         const swatches: Slice[] = [];
-        for (let i = 1; i <= NODE_COLORS; i++) {
-            const name = this.names[i - 1] ? this.names[i - 1] : (fr ? "Nœud " : "Node ") + i;
-            swatches.push(color("colors", "node" + i, name, objectValue(dv, "colors", "node" + i, colorOf(k, i - 1))));
+        for (let i = 0; i < this.drawn.length; i++) {
+            const n = this.drawn[i];
+            const at = n ? this.firstCell[n.name] : undefined;
+            // the category columns come in one select, so each carries the row's identity: built from
+            // one, the selector names the row once. Built from every column, it held the identity
+            // once per column, and Power BI Desktop 2.160.1151.0 saved it so but gave the row no
+            // colour back (2026-12-02)
+            const id = at ? idOf(this.host, [this.cols[0]], at.r) : undefined;
+            if (!n || !id || typeof id.getSelector !== "function") {
+                continue;
+            }
+            const byPlace = i < NODE_COLORS ? objectValue(dv, "colors", "node" + (i + 1), colorOf(k, i)) : colorOf(k, i);
+            const swatch = color("colors", fillOf(at ? at.k : 0), n.label, n.name in named ? named[n.name] : byPlace);
+            swatch.uid = "colors_fill_" + i;
+            swatch.control.properties.descriptor.selector = id.getSelector();
+            swatches.push(swatch);
         }
         const colors = card("colors", fr ? "Couleurs des nœuds" : "Node colors", [group("colors_group", fr ? "Couleurs des nœuds" : "Node colors", swatches)]);
-        return model(withLook([nodes, colors, links, labels], this.locale, k, this.paletteOption())) as any;
+        // the reset button clears the colours by place too
+        for (let i = 1; i <= NODE_COLORS; i++) {
+            colors.revertToDefaultDescriptors.push({ objectName: "colors", propertyName: "node" + i });
+        }
+        return this.pane([nodes, colors, links, labels]) as any;
     }
 }

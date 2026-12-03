@@ -7,8 +7,8 @@
 // (docs/formats/visual-look.md). The TypeScript twin of crates/render/src/chart_pack/gauge.rs.
 "use strict";
 
-import { Out, PAD, Prim, cellLabel, cellNum, circle, est, fit, fmtAuto, fmtFixed, hlNum, highlighted, line, lookOfInput, optBool, optColor, optionsOf, poly, rowsOf, text } from "./kit";
-import { domain, inside } from "./spec";
+import { Out, PAD, Prim, cellLabel, cellNum, circle, dressed, est, fit, fmtAuto, fmtFixed, hlNum, highlighted, line, lookOfInput, optBool, optColor, optionsOf, poly, r2, rowsOf, shownOr, text, textIn, unitText } from "./kit";
+import { TextOpts, domain, inside, localNum } from "./spec";
 import { Look, band, bar, color, dim, dot, lineWidth, minimal, mix, part, pushCard, textW } from "./runtime/style";
 import { formatNumber } from "./runtime/format";
 
@@ -18,6 +18,12 @@ export const MAX_ROWS = 1000;
 export const MAX_DOTS = 60;
 /** Values beyond this size are not read. */
 export const MAX_ABS = 1e15;
+/** Most small multiples drawn (a gauge each); the rows of later ones are left out. */
+export const MAX_CELLS = 36;
+/** The input cell of the `multiples` role. */
+const MULTIPLES = 9;
+/** The space between two small multiples. */
+const GAP = 8;
 /** The band colours' bases, worst to best (drawn softened unless a band colour is set). */
 export const BAND_BASES = ["#D64545", "#E0A100", "#2E9E5B", "#1C7A45"];
 /** The bases each band count takes, worst to best. */
@@ -41,9 +47,9 @@ function optVal(o: any, k: string): number | null {
 }
 
 /** A value written with its field's whole format string (scaling commas included); without one, as the pack writes numbers. */
-function fmtNum(v: number, f: string, lang: string): string {
+export function fmtNum(v: number, f: string, lang: string): string {
     const g = Array.from(f).slice(0, 200).join("");
-    return g.trim() === "" ? fmtAuto(v) : formatNumber(v, g.trim(), lang === "fr" ? "fr-FR" : "en-US");
+    return g.trim() === "" ? localNum(fmtAuto(v), lang) : formatNumber(v, g.trim(), lang === "fr" ? "fr-FR" : "en-US");
 }
 
 export function signed(v: number, s: string): string {
@@ -97,6 +103,9 @@ interface G {
     valueFill: string;
     targetFill: string;
     valText: string;
+    /** The Data labels card's settings of the value, and its size when set (else each style's own). */
+    tl: TextOpts;
+    vsOwn: number | null;
     minText: string;
     maxText: string;
     /** The variance line ("" without a target or previous value) and its ink. */
@@ -121,12 +130,17 @@ function frac(g: G, v: number): number {
     return Math.min(Math.max((v - g.min) / (g.max - g.min), 0), 1);
 }
 
-function prepare(input: any, k: Look): G | null {
+function prepare(input: any, k: Look, keep: number[]): G | null {
     const o = optionsOf(input);
     const lang = input && input.lang === "fr" ? "fr" : "en";
+    // the value's text: the Data labels card (its size -1 when not set)
+    const tl = textIn(input, "labels", -1, k.label);
     const rows = rowsOf(input, MAX_ROWS);
     const pts: Pt[] = [];
-    for (let i = 0; i < rows.length; i++) {
+    for (const i of keep) {
+        if (i < 0 || i >= rows.length) {
+            continue;
+        }
         const v = numOf(rows[i][1]);
         if (v !== null) {
             pts.push({ row: i, v, label: cellLabel(input, 0, rows[i][0]) });
@@ -247,7 +261,9 @@ function prepare(input: any, k: Look): G | null {
         bands,
         valueFill,
         targetFill: optColor(o, "targetFill", k.label),
-        valText: fmtNum(val, f, lang),
+        valText: !shownOr(tl, true) ? "" : unitText(tl, val, Math.abs(val), lang, fmtNum(val, f, lang)),
+        tl,
+        vsOwn: tl.set.size > 0 ? tl.set.size : null,
         minText: fmtNum(min, f, lang),
         maxText: fmtNum(max, f, lang),
         varText,
@@ -347,11 +363,11 @@ function arcStyle(out: Out, k: Look, g: G, input: any, trend: boolean, w: number
         R = withR;
     }
     if (!(R >= 16)) {
-        const vs = Math.min(Math.max(h * 0.3, 10), 28);
+        const vs = g.vsOwn !== null ? g.vsOwn : Math.min(Math.max(h * 0.3, 10), 28);
         const s = fit(g.valText, vs, w - 2 * PAD);
         if (s !== "") {
             out.hits.push(valueHit(g, p.length));
-            p.push(textW(w / 2, h / 2, s, vs, k.label, "middle", 0, 700));
+            p.push(dressed(textW(w / 2, h / 2, s, vs, k.label, "middle", 0, 700), g.tl));
         }
         return;
     }
@@ -410,7 +426,7 @@ function arcStyle(out: Out, k: Look, g: G, input: any, trend: boolean, w: number
     const minX = inside(cx - R + thick / 2, g.minText, k.tick, w);
     const maxX = inside(cx + R - thick / 2, g.maxText, k.tick, w);
     const inner = R - thick;
-    const vs = Math.min(Math.max(R * 0.3, 12), 40);
+    const vs = g.vsOwn !== null ? g.vsOwn : Math.min(Math.max(R * 0.3, 12), 40);
     const vy = cy - inner * 0.35;
     const s = fit(g.valText, vs, 2 * inner - 8);
     // the variance under the value: the most of it that fits whole inside the ring, and between
@@ -461,7 +477,7 @@ function arcStyle(out: Out, k: Look, g: G, input: any, trend: boolean, w: number
     p.push(text(maxX, ly, g.maxText, k.tick, k.text, "middle"));
     if (s !== "") {
         out.hits.push(valueHit(g, p.length));
-        p.push(textW(cx, vy, s, vs, k.label, "middle", 0, 700));
+        p.push(dressed(textW(cx, vy, s, vs, k.label, "middle", 0, 700), g.tl));
     }
     if (pick !== null) {
         p.push(textW(cx, varY(pick[1]), pick[0], pick[1], g.varInk, "middle", 0, 600));
@@ -473,12 +489,12 @@ function arcStyle(out: Out, k: Look, g: G, input: any, trend: boolean, w: number
 
 function bulletStyle(out: Out, k: Look, g: G, input: any, trend: boolean, w: number, h: number): void {
     const p = out.prims;
-    const vs = Math.min(Math.max(h * 0.2, 12), 30);
+    const vs = g.vsOwn !== null ? g.vsOwn : Math.min(Math.max(h * 0.2, 12), 30);
     const hy = PAD + vs / 2 + 2;
     const s = fit(g.valText, vs, (w - 2 * PAD) * 0.6);
     if (s !== "") {
         out.hits.push(valueHit(g, p.length));
-        p.push(textW(PAD + 2, hy, s, vs, k.label, "start", 0, 700));
+        p.push(dressed(textW(PAD + 2, hy, s, vs, k.label, "start", 0, 700), g.tl));
     }
     const room = w - 2 * PAD - est(s, vs) - 12;
     const v = fit(g.varText, k.name, room);
@@ -530,7 +546,7 @@ function kpiStyle(out: Out, k: Look, g: G, input: any, trend: boolean, w: number
     const p = out.prims;
     let trendH = trend && h >= 80 ? Math.min(h * 0.3, 60) : 0;
     const areaOf = (t: number) => h - 2 * PAD - (t > 0 ? t + 6 : 0);
-    const vs = Math.min(Math.max(Math.min(areaOf(trendH) * 0.42, w * 0.16), 12), 48);
+    const vs = g.vsOwn !== null ? g.vsOwn : Math.min(Math.max(Math.min(areaOf(trendH) * 0.42, w * 0.16), 12), 48);
     let showVar = g.varText !== "";
     let showRef = g.refText !== "";
     const blockOf = (v: boolean, r: boolean) => vs + (v ? k.name + 6 : 0) + (r ? k.tick + 4 : 0);
@@ -555,7 +571,7 @@ function kpiStyle(out: Out, k: Look, g: G, input: any, trend: boolean, w: number
     const s = fit(g.valText, vs, w - 2 * PAD);
     if (s !== "") {
         out.hits.push(valueHit(g, p.length));
-        p.push(textW(cx, y + vs / 2, s, vs, g.lit && g.hv === null ? mix(k.label, k.surface, 0.6) : k.label, "middle", 0, 700));
+        p.push(dressed(textW(cx, y + vs / 2, s, vs, g.lit && g.hv === null ? mix(k.label, k.surface, 0.6) : k.label, "middle", 0, 700), g.tl));
     }
     y += vs;
     // the most of the variance that fits whole, else the whole line shortened
@@ -574,16 +590,9 @@ function kpiStyle(out: Out, k: Look, g: G, input: any, trend: boolean, w: number
     }
 }
 
-/** Lays out `{rows: [[trend, value, target, min, max, threshold1, threshold2, threshold3, previous]], formats, options}` in a `w`×`h` visual. */
-export function layoutGauge(input: any, w: number, h: number): Out {
+/** The gauge `g` in a `w`×`h` box at the origin, in its style. */
+function drawOne(out: Out, k: Look, g: G, input: any, w: number, h: number): void {
     const o = optionsOf(input);
-    const k = lookOfInput(input);
-    const out: Out = { prims: [], hits: [] };
-    const g = prepare(input, k);
-    if (!g || !(w >= 24 && h >= 24)) {
-        return out;
-    }
-    pushCard(out.prims, k, w, h);
     const trend = g.pts.length >= 2 && optBool(o, "showTrend", true);
     const style = o.gaugeStyle === "bullet" || o.gaugeStyle === "kpi" ? o.gaugeStyle : "arc";
     if (style === "bullet") {
@@ -592,6 +601,126 @@ export function layoutGauge(input: any, w: number, h: number): Out {
         kpiStyle(out, k, g, input, trend, w, h);
     } else {
         arcStyle(out, k, g, input, trend, w, h);
+    }
+}
+
+/** The rows of each small multiple, by the `multiples` cell's text in the order first seen (at most MAX_CELLS; rows of a later one are left out), a blank one named (Blank); null when no row has a `multiples` value (one gauge of every row). */
+function multiples(input: any, rows: any[][]): [string, number[]][] | null {
+    if (!rows.some((r) => r.length > MULTIPLES && r[MULTIPLES] !== null && r[MULTIPLES] !== undefined)) {
+        return null;
+    }
+    const groups: [string, number[]][] = [];
+    for (let i = 0; i < rows.length; i++) {
+        let name = cellLabel(input, MULTIPLES, rows[i][MULTIPLES]);
+        if (name === "") {
+            name = input && input.lang === "fr" ? "(Vide)" : "(Blank)";
+        }
+        const g = groups.find((x) => x[0] === name);
+        if (g) {
+            g[1].push(i);
+        } else if (groups.length < MAX_CELLS) {
+            groups.push([name, [i]]);
+        }
+    }
+    return groups;
+}
+
+/** The grid of `n` cells in a `w`×`h` visual: its columns, and each cell's width and height. The columns give the largest of a cell's width and 1.5 times its height, whichever is the smaller (the fewest columns on a tie). */
+function grid(n: number, w: number, h: number): number[] {
+    const size = (c: number) => {
+        const r = Math.ceil(n / Math.max(c, 1));
+        return [(w - GAP * (c - 1)) / c, (h - GAP * (r - 1)) / r];
+    };
+    let best = 1;
+    let score = -Infinity;
+    for (let c = 1; c <= Math.max(n, 1); c++) {
+        const s = size(c);
+        const v = Math.min(s[0], s[1] * 1.5);
+        if (v > score) {
+            best = c;
+            score = v;
+        }
+    }
+    const s = size(best);
+    return [best, s[0], s[1]];
+}
+
+/** Primitive `p` moved by (`dx`, `dy`). */
+function shifted(p: Prim, dx: number, dy: number): Prim {
+    const q: Prim = Object.assign({}, p);
+    const mv = (key: string, d: number) => {
+        if (typeof q[key] === "number") {
+            q[key] = r2(q[key] + d);
+        }
+    };
+    if (q.t === "line") {
+        mv("x1", dx);
+        mv("y1", dy);
+        mv("x2", dx);
+        mv("y2", dy);
+    } else if (q.t === "circle") {
+        mv("cx", dx);
+        mv("cy", dy);
+    } else if (Array.isArray(q.points)) {
+        q.points = q.points.map((pt: number[]) => [r2(pt[0] + dx), r2(pt[1] + dy)]);
+    } else {
+        mv("x", dx);
+        mv("y", dy);
+    }
+    return q;
+}
+
+/** Lays out `{rows: [[trend, value, target, min, max, threshold1, threshold2, threshold3, previous, multiples]], formats, options}` in a `w`×`h` visual: one gauge, or with a `multiples` field a grid of gauges, one per value, each named above it. */
+export function layoutGauge(input: any, w: number, h: number): Out {
+    const k = lookOfInput(input);
+    const out: Out = { prims: [], hits: [] };
+    const rows = rowsOf(input, MAX_ROWS);
+    const groups = multiples(input, rows);
+    if (groups === null) {
+        const all: number[] = [];
+        for (let i = 0; i < rows.length; i++) {
+            all.push(i);
+        }
+        const g = prepare(input, k, all);
+        if (!g || !(w >= 24 && h >= 24)) {
+            return out;
+        }
+        pushCard(out.prims, k, w, h);
+        drawOne(out, k, g, input, w, h);
+        return out;
+    }
+    const gauges: [string, G | null][] = groups.map((x) => [x[0], prepare(input, k, x[1])] as [string, G | null]);
+    if (!(w >= 24 && h >= 24) || gauges.every((x) => x[1] === null)) {
+        return out;
+    }
+    pushCard(out.prims, k, w, h);
+    const gr = grid(gauges.length, w, h);
+    const cols = gr[0];
+    const cw = gr[1];
+    const ch = gr[2];
+    // the name's band over each gauge
+    const band = k.name + 6;
+    for (let j = 0; j < gauges.length; j++) {
+        const name = gauges[j][0];
+        const g = gauges[j][1];
+        const ox = (j % cols) * (cw + GAP);
+        const oy = Math.floor(j / cols) * (ch + GAP);
+        const s = fit(name, k.name, cw - 2 * PAD);
+        if (s !== "" && ch >= band) {
+            out.prims.push(textW(ox + cw / 2, oy + 3 + k.name / 2, s, k.name, k.label, "middle", 0, 600));
+        }
+        if (g === null || !(cw >= 24 && ch - band >= 24)) {
+            continue;
+        }
+        const one: Out = { prims: [], hits: [] };
+        drawOne(one, k, g, input, cw, ch - band);
+        const base = out.prims.length;
+        for (const p of one.prims) {
+            out.prims.push(shifted(p, ox, oy + band));
+        }
+        for (const hit of one.hits) {
+            out.hits.push(Object.assign({}, hit, { prim: hit.prim + base }));
+        }
     }
     return out;
 }

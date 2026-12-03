@@ -1736,6 +1736,7 @@ pub(crate) fn literal_key(t: &Table) -> u64 {
 pub(crate) fn load_literal(
     t: &Table,
     model: &SemanticModel,
+    privacy: &crate::source_settings::UserPrivacy,
     root: Option<&Path>,
     max_rows: usize,
 ) -> Result<LiteralTable, Miss> {
@@ -1755,7 +1756,7 @@ pub(crate) fn load_literal(
     for p in &t.partitions {
         let expr = p.expression.as_deref().unwrap_or_default();
         imported |= p.source_type.eq_ignore_ascii_case("m");
-        let opts = crate::datasrc::source_options(Some(model), &t.name, expr, root, limits);
+        let opts = crate::datasrc::source_options(Some(model), privacy, &t.name, expr, root, limits);
         let data = bicraft_data::load_partition_opts(p, &t.columns, &opts).map_err(|e| {
             let text = crate::datasrc::describe(&e, root);
             match e {

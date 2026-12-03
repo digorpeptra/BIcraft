@@ -198,6 +198,38 @@ fn ctrl_f6_cycles_the_sections_and_back() {
     assert_eq!(section_of_focus(&h), Some(Section::Status));
 }
 
+/// On macOS the app's Ctrl chords are Cmd chords: egui reports Cmd as `mac_cmd` + `command` and
+/// Ctrl as `ctrl` alone, so a key read through egui's `command` modifier follows the platform.
+/// The palette (Ctrl+Shift+P) and a registry chord (New page, Ctrl+M) open on Cmd, not on Ctrl.
+#[test]
+fn on_macos_the_chords_take_cmd_not_ctrl() {
+    let mut h = app("en-US", Tab::Report, RTab::Home);
+    h.ctx.set_os(egui::os::OperatingSystem::Mac);
+    let cmd = Modifiers::MAC_CMD | Modifiers::COMMAND;
+    let mac_ctrl = Modifiers::CTRL;
+
+    press(&mut h, Key::P, mac_ctrl | Modifiers::SHIFT);
+    assert!(
+        h.state().palette.is_none(),
+        "Ctrl+Shift+P opened the palette on macOS"
+    );
+    press(&mut h, Key::P, cmd | Modifiers::SHIFT);
+    assert!(
+        h.state().palette.is_some(),
+        "Cmd+Shift+P did not open the palette"
+    );
+    press(&mut h, Key::Escape, Modifiers::NONE);
+    assert!(h.state().palette.is_none());
+
+    // New page runs or asks for its name
+    let new_page =
+        |h: &Harness<'_, App>| h.state().form.is_some() || h.state().sent.iter().any(|c| c.id == "page.add");
+    press(&mut h, Key::M, mac_ctrl);
+    assert!(!new_page(&h), "Ctrl+M added a page on macOS");
+    press(&mut h, Key::M, cmd);
+    assert!(new_page(&h), "Cmd+M did not add a page");
+}
+
 #[test]
 fn f6_activates_the_selection_pane() {
     let mut h = app("en-US", Tab::Report, RTab::Home);
@@ -451,7 +483,11 @@ fn alt_shows_key_tips_that_select_a_tab_and_press_its_buttons() {
         // the tab's letter selects it and shows its buttons' letters
         type_code(&mut h, &model_code);
         assert_eq!(h.state().ribbon_tab, RTab::Model);
-        assert_eq!(h.state().tab, Tab::Model);
+        assert_eq!(
+            h.state().tab,
+            Tab::Report,
+            "the Modeling tab keeps the view shown"
+        );
         assert_eq!(h.state().keyboard.tips.level, Level::Buttons(RTab::Model));
         let codes = key_tips::button_codes(RTab::Model, l);
         let (_, rel) = codes.iter().find(|(id, _)| *id == "relationship.list").unwrap();
@@ -632,7 +668,7 @@ fn every_control_has_an_accessible_name() {
         steps(&mut h, 6);
         assert_labelled(&h, "Report view, a visual selected");
         for (view, rtab) in [
-            (Tab::Data, RTab::Data),
+            (Tab::Data, RTab::Home),
             (Tab::Model, RTab::Model),
             (Tab::Query, RTab::Home),
         ] {

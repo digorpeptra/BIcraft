@@ -1,0 +1,1 @@
+let Source = Json.Document("[{\"name\":\"a\",\"age\":3,\"tags\":[1,2,{\"x\":null}]},{\"name\":\"b\",\"age\":1.5e3}]"), T = Table.FromList(Source, Splitter.SplitByNothing(), null, null, ExtraValues.Error), E = Table.ExpandRecordColumn(T, "Column1", {"name", "age"}, {"name", "age"}), Typed = Table.TransformColumnTypes(E, {{"name", type text}, {"age", Int64.Type}}) in Typed

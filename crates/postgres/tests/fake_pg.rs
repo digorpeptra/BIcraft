@@ -1,0 +1,559 @@
+//! The PostgreSQL connector end to end against the scripted fake server (src/fake.rs): TLS after
+//! `SSLRequest`, the sign-in methods, navigation, folding into the SELECT sent, binary and text
+//! values, native queries, errors as M errors, hostile answers. No real PostgreSQL is needed;
+//! `real_server_opt_in` runs against one only when `BICRAFT_POSTGRESQL_TEST_SERVER` is set.
+
+use std::sync::Arc;
+
+use bicraft_data::connect::{Arg, ConnectErrorKind, Connector, RemoteQuery, RemoteValue};
+use bicraft_data::m::load_m_with;
+use bicraft_data::{CellValue, DataType, Error, SourceOptions, TableData};
+use bicraft_postgres::fake::{self, FakeServer, Method, Reply, Script};
+use bicraft_postgres::types::oid;
+use bicraft_postgres::{Credential, Password, PostgresConnector, Settings, sql, tls};
+
+const USER: &str = "reader";
+const PASSWORD: &str = "s3cret!";
+
+const ORDERS: &str = "\"public\".\"orders\"";
+
+fn orders_columns() -> Vec<(&'static str, u32)> {
+    vec![
+        ("id", oid::INT4),
+        ("day", oid::DATE),
+        ("qty", oid::INT2),
+        ("amount", oid::NUMERIC),
+        ("city", oid::TEXT),
+        ("stamp", oid::TIMESTAMPTZ),
+        ("tag", oid::UUID),
+        ("raw", oid::BYTEA),
+        ("doc", oid::JSONB),
+        ("ratio", oid::FLOAT8),
+        ("flag", oid::BOOL),
+        ("big", oid::INT8),
+        ("span", oid::INTERVAL),
+    ]
+}
+
+fn orders() -> Reply {
+    Reply::rows(
+        &orders_columns(),
+        &[
+            &[
+                Some("1"),
+                Some("2026-01-05"),
+                Some("3"),
+                Some("12.50"),
+                Some("Paris"),
+                Some("2026-12-02 13:45:30.25+00"),
+                Some("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"),
+                Some("\\x00ff"),
+                Some("{\"a\": 1}"),
+                Some("0.5"),
+                Some("t"),
+                Some("-9000000000"),
+                Some("1 day"),
+            ],
+            &[
+                Some("2"),
+                Some("1999-12-31"),
+                Some("1"),
+                Some("-3.25"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("f"),
+                None,
+                None,
+            ],
+        ],
+    )
+}
+
+fn objects() -> Reply {
+    Reply::rows(
+        &[
+            ("nspname", oid::NAME),
+            ("relname", oid::NAME),
+            ("relkind", oid::TEXT),
+        ],
+        &[
+            &[Some("public"), Some("orders"), Some("r")],
+            &[Some("public"), Some("recent"), Some("v")],
+            &[Some("sales"), Some("targets"), Some("p")],
+        ],
+    )
+}
+
+fn all_orders() -> String {
+    let cols: Vec<String> = orders_columns().iter().map(|(n, _)| format!("\"{n}\"")).collect();
+    format!("SELECT {} FROM {ORDERS}", cols.join(", "))
+}
+
+const FOLDED: &str = "SELECT \"id\", \"qty\" FROM \"public\".\"orders\" WHERE \"qty\" >= 2 AND \"day\" >= make_date(2026, 1, 1) \
+     AND \"city\" COLLATE \"C\" = 'Paris' ORDER BY \"qty\" DESC NULLS LAST, \"id\" ASC NULLS FIRST LIMIT 2";
+
+/// The answers of the fake `sales` database.
+fn answer(q: &str) -> Reply {
+    match q {
+        s if s == sql::OBJECTS => objects(),
+        s if s == sql::columns(ORDERS) || s == all_orders() => orders(),
+        s if s == all_orders().replace(", \"raw\"", "") => match orders() {
+            Reply::Rows {
+                mut columns,
+                mut rows,
+            } => {
+                columns.remove(7);
+                rows.iter_mut().for_each(|r| {
+                    r.remove(7);
+                });
+                Reply::Rows { columns, rows }
+            }
+            other => other,
+        },
+        FOLDED => Reply::rows(
+            &[("id", oid::INT4), ("qty", oid::INT2)],
+            &[&[Some("1"), Some("3")]],
+        ),
+        "SELECT 42 AS n, 'é' AS t, now() AS ts" => Reply::rows(
+            &[("n", oid::INT4), ("t", oid::TEXT), ("ts", oid::TIMESTAMPTZ)],
+            &[&[Some("42"), Some("é"), Some("2026-12-02 10:00:00+01")]],
+        ),
+        "SELECT 1/0" => Reply::Error("22012".into(), "division by zero".into()),
+        "SELECT huge" => Reply::Raw(vec![b'D', 0x7F, 0xFF, 0xFF, 0xFF]),
+        "SELECT garbage" => Reply::Raw(b"?\0\0\0\x04".to_vec()),
+        _ => Reply::Error("42P01".into(), format!("relation in `{q}` does not exist")),
+    }
+}
+
+fn start(method: Method, tls: bool) -> FakeServer {
+    fake::start(Script {
+        method,
+        tls,
+        ..Script::new(USER, PASSWORD, Arc::new(answer))
+    })
+    .unwrap()
+}
+
+fn connector_with(user: &str, password: &str, settings: Settings) -> Arc<PostgresConnector> {
+    let (u, p) = (user.to_string(), password.to_string());
+    Arc::new(PostgresConnector::new(
+        Arc::new(move |_| {
+            Ok(Credential {
+                user: u.clone(),
+                password: Password::new(&p),
+            })
+        }),
+        settings,
+    ))
+}
+
+fn trusted() -> Settings {
+    Settings {
+        extra_roots: tls::pem_certificates(fake::CA_PEM).unwrap(),
+        ..Settings::default()
+    }
+}
+
+fn connector(user: &str, password: &str) -> Arc<PostgresConnector> {
+    connector_with(user, password, trusted())
+}
+
+fn options(c: &Arc<PostgresConnector>) -> SourceOptions {
+    let mut connectors = bicraft_data::connect::Connectors::new();
+    connectors.push(c.clone());
+    SourceOptions {
+        connectors,
+        ..SourceOptions::default()
+    }
+}
+
+/// Desktop's navigation query of `public.orders`, then `body`.
+fn load(srv: &FakeServer, body: &str) -> Result<TableData, Error> {
+    let m = format!(
+        "let\n    Source = PostgreSQL.Database(\"{}\", \"sales\"),\n    public_orders = Source{{[Schema=\"public\",Item=\"orders\"]}}[Data]{body}",
+        srv.server()
+    );
+    load_m_with(&m, &options(&connector(USER, PASSWORD)))
+}
+
+fn col<'t>(t: &'t TableData, name: &str) -> &'t [CellValue] {
+    &t.column(name).unwrap().values
+}
+
+#[test]
+fn desktop_navigation_query_loads_a_table_in_binary() {
+    let srv = start(Method::Scram, true);
+    // a binary column does not load into a model table: it is removed (folded)
+    let t = load(
+        &srv,
+        ",\n    NoRaw = Table.RemoveColumns(public_orders, {\"raw\"})\nin\n    NoRaw",
+    )
+    .unwrap();
+    assert_eq!(t.row_count(), 2);
+    assert_eq!(col(&t, "id"), [CellValue::Int(1), CellValue::Int(2)]);
+    assert_eq!(col(&t, "big"), [CellValue::Int(-9_000_000_000), CellValue::Null]);
+    assert_eq!(t.column("amount").unwrap().data_type, DataType::Double);
+    assert_eq!(col(&t, "amount"), [CellValue::Real(12.5), CellValue::Real(-3.25)]);
+    // 2026-01-05 is OLE day 46027, 1999-12-31 is 36525
+    assert_eq!(t.column("day").unwrap().data_type, DataType::DateTime);
+    assert_eq!(
+        col(&t, "day"),
+        [CellValue::DateTime(46_027.0), CellValue::DateTime(36_525.0)]
+    );
+    assert_eq!(
+        col(&t, "tag")[0],
+        CellValue::Text("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11".into())
+    );
+    assert_eq!(col(&t, "doc")[0], CellValue::Text("{\"a\": 1}".into()));
+    assert_eq!(col(&t, "flag"), [CellValue::Bool(true), CellValue::Bool(false)]);
+    assert_eq!(col(&t, "ratio")[0], CellValue::Real(0.5));
+    // an interval is read as its text
+    assert_eq!(col(&t, "span")[0], CellValue::Text("1 day".into()));
+    assert_eq!(col(&t, "city")[1], CellValue::Null);
+    let seen = srv.seen();
+    assert_eq!(seen.logins, [(USER.to_string(), "sales".to_string(), true)]);
+    assert_eq!(seen.auth, ["ok Scram"]);
+    // one connection: the listing (simple query), the columns (described only), the rows
+    assert_eq!(seen.queries, [sql::OBJECTS]);
+    assert_eq!(
+        seen.prepared,
+        [sql::columns(ORDERS), all_orders().replace(", \"raw\"", "")]
+    );
+    // every column in binary, but the interval in text
+    let mut want = vec![1i16; 12];
+    want[11] = 0;
+    assert_eq!(seen.formats, [want]);
+}
+
+#[test]
+fn common_steps_fold_into_one_select() {
+    let srv = start(Method::Scram, true);
+    let t = load(
+        &srv,
+        ",\n    Rows = Table.SelectRows(public_orders, each [qty] >= 2 and [day] >= #date(2026, 1, 1) and [city] = \"Paris\"),\n    \
+         Cols = Table.SelectColumns(Rows, {\"id\", \"qty\"}),\n    \
+         Sorted = Table.Sort(Cols, {{\"id\", Order.Ascending}}),\n    \
+         Resorted = Table.Sort(Sorted, {\"qty\", Order.Descending}),\n    \
+         Top = Table.FirstN(Resorted, 2)\nin\n    Top",
+    )
+    .unwrap();
+    assert_eq!(col(&t, "id"), [CellValue::Int(1)]);
+    assert_eq!(srv.seen().prepared.last().unwrap(), FOLDED);
+}
+
+#[test]
+fn navigation_table_and_native_query() {
+    let srv = start(Method::Scram, true);
+    let c = connector(USER, PASSWORD);
+    let m = format!(
+        "Table.RemoveColumns(PostgreSQL.Database(\"{}\", \"sales\"), {{\"Data\"}})",
+        srv.server()
+    );
+    let t = load_m_with(&m, &options(&c)).unwrap();
+    let names: Vec<&str> = t.columns().iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["Name", "Schema", "Item", "Kind"]);
+    assert_eq!(
+        col(&t, "Name"),
+        [
+            CellValue::Text("public.orders".into()),
+            CellValue::Text("public.recent".into()),
+            CellValue::Text("sales.targets".into())
+        ]
+    );
+    assert_eq!(
+        col(&t, "Kind"),
+        [
+            CellValue::Text("Table".into()),
+            CellValue::Text("View".into()),
+            CellValue::Text("Table".into())
+        ]
+    );
+    // a native query: a simple query sent as written, values in text, the filter local
+    let m = format!(
+        "Table.SelectRows(PostgreSQL.Database(\"{}\", \"sales\", [Query=\"SELECT 42 AS n, 'é' AS t, now() AS ts\"]), each [n] > 0)",
+        srv.server()
+    );
+    let t = load_m_with(&m, &options(&c)).unwrap();
+    assert_eq!(col(&t, "n"), [CellValue::Int(42)]);
+    assert_eq!(col(&t, "t"), [CellValue::Text("é".into())]);
+    assert_eq!(
+        srv.seen().queries.last().unwrap(),
+        "SELECT 42 AS n, 'é' AS t, now() AS ts"
+    );
+}
+
+#[test]
+fn every_sign_in_method() {
+    let q = |srv: &FakeServer| {
+        format!(
+            "PostgreSQL.Database(\"{}\", \"sales\", [Query=\"SELECT 42 AS n, 'é' AS t, now() AS ts\"])",
+            srv.server()
+        )
+    };
+    for (method, tls) in [
+        (Method::Scram, true),
+        (Method::Md5, true),
+        (Method::Cleartext, true),
+        (Method::Trust, true),
+        (Method::Scram, false),
+        (Method::Md5, false),
+    ] {
+        let srv = start(method, tls);
+        let settings = Settings {
+            encrypt: tls,
+            ..trusted()
+        };
+        let t = load_m_with(&q(&srv), &options(&connector_with(USER, PASSWORD, settings))).unwrap();
+        assert_eq!(col(&t, "n"), [CellValue::Int(42)], "{method:?}");
+        assert_eq!(srv.seen().auth, [format!("ok {method:?}")]);
+        assert_eq!(srv.seen().logins[0].2, tls);
+    }
+}
+
+#[test]
+fn refused_sign_ins_and_connections() {
+    let q = |srv: &FakeServer| {
+        format!(
+            "PostgreSQL.Database(\"{}\", \"sales\", [Query=\"SELECT 1\"])",
+            srv.server()
+        )
+    };
+    // a wrong password: a credentials error `try` does not catch, without the password
+    for method in [Method::Scram, Method::Md5, Method::Cleartext] {
+        let srv = start(method, true);
+        let e = load_m_with(
+            &format!("try Table.RowCount({}) otherwise null", q(&srv)),
+            &options(&connector(USER, "wrong-pw")),
+        )
+        .unwrap_err();
+        let text = e.to_string();
+        assert!(
+            matches!(e, Error::Connector(_)) && text.contains("28P01"),
+            "{method:?}: {text}"
+        );
+        assert!(!text.contains("wrong-pw"));
+        assert_eq!(srv.seen().auth, ["refused"]);
+    }
+    // the password in clear text over an unencrypted connection is never sent
+    let srv = start(Method::Cleartext, false);
+    let plain = Settings {
+        encrypt: false,
+        ..Settings::default()
+    };
+    let e = load_m_with(&q(&srv), &options(&connector_with(USER, PASSWORD, plain))).unwrap_err();
+    assert!(e.to_string().contains("clear text"), "{e}");
+    assert!(srv.seen().cleartext.is_empty());
+    // a server without TLS, while encryption is asked for
+    let srv = start(Method::Scram, false);
+    let e = load_m_with(&q(&srv), &options(&connector(USER, PASSWORD))).unwrap_err();
+    assert!(e.to_string().contains("encrypted"), "{e}");
+    assert!(srv.seen().logins.is_empty());
+    // a certificate of an unknown CA
+    let srv = start(Method::Scram, true);
+    let e = load_m_with(
+        &q(&srv),
+        &options(&connector_with(USER, PASSWORD, Settings::default())),
+    )
+    .unwrap_err();
+    assert!(e.to_string().contains("TLS"), "{e}");
+    // ... accepted when the certificate is trusted on purpose
+    let any = Settings {
+        trust_server_certificate: true,
+        ..Settings::default()
+    };
+    let e = load_m_with(&q(&srv), &options(&connector_with(USER, PASSWORD, any))).unwrap_err();
+    assert!(e.to_string().contains("42P01"), "{e}");
+    // no credentials
+    let none = Arc::new(PostgresConnector::new(
+        Arc::new(|_| Err("no credentials for this server".into())),
+        trusted(),
+    ));
+    let e = load_m_with(&q(&srv), &options(&none)).unwrap_err();
+    assert!(e.to_string().contains("no credentials"), "{e}");
+    // a closed port
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let q3 = format!("PostgreSQL.Database(\"127.0.0.1:{port}\", \"sales\", [Query=\"SELECT 1\"])");
+    assert!(load_m_with(&q3, &options(&connector(USER, PASSWORD))).is_err());
+}
+
+#[test]
+fn server_errors_are_catchable_m_errors() {
+    let srv = start(Method::Scram, true);
+    let c = connector(USER, PASSWORD);
+    let m = format!(
+        "let r = try Table.RowCount(PostgreSQL.Database(\"{}\", \"sales\", [Query=\"SELECT 1/0\"])) in #table({{\"reason\", \"message\"}}, {{{{r[Error][Reason], r[Error][Message]}}}})",
+        srv.server()
+    );
+    let t = load_m_with(&m, &options(&c)).unwrap();
+    assert_eq!(col(&t, "reason"), [CellValue::Text("DataSource.Error".into())]);
+    assert_eq!(
+        col(&t, "message"),
+        [CellValue::Text("PostgreSQL: 22012: division by zero".into())]
+    );
+}
+
+/// A source of the fake database, outside the evaluator.
+fn source(srv: &FakeServer, query: Option<&str>) -> Box<dyn bicraft_data::connect::Source> {
+    let mut args = vec![Arg::Text(srv.server()), Arg::Text("sales".into())];
+    if let Some(q) = query {
+        args.push(Arg::Record(vec![("Query".into(), Arg::Text(q.into()))]));
+    }
+    connector(USER, PASSWORD)
+        .open("PostgreSQL.Database", &args)
+        .unwrap()
+}
+
+#[test]
+fn row_caps_and_hostile_answers_are_errors() {
+    let srv = start(Method::Scram, true);
+    // more rows than asked for: the extended query asks for one more and stops there
+    let mut s = source(&srv, None);
+    let q = RemoteQuery {
+        table: vec!["public.orders".into()],
+        ..RemoteQuery::default()
+    };
+    let e = s.fetch(&q, 1).unwrap_err();
+    assert_eq!(e.kind, ConnectErrorKind::Limit);
+    assert_eq!(srv.seen().limits, [2]);
+    // the connection stays usable after the cap
+    let r = s.fetch(&q, 10).unwrap();
+    assert_eq!(r.rows.len(), 2);
+    assert_eq!(
+        r.rows[0][1],
+        RemoteValue::Date {
+            year: 2026,
+            month: 1,
+            day: 5
+        }
+    );
+    assert_eq!(r.rows[0][7], RemoteValue::Binary(vec![0, 255]));
+    // a native query with more rows than the cap
+    let mut s = source(&srv, Some(&all_orders()));
+    assert_eq!(
+        s.fetch(&RemoteQuery::default(), 1).unwrap_err().kind,
+        ConnectErrorKind::Limit
+    );
+    // a message announcing 2 GiB, and an unknown message: errors, never a panic or an allocation
+    let mut s = source(&srv, Some("SELECT huge"));
+    assert_eq!(
+        s.fetch(&RemoteQuery::default(), 10).unwrap_err().kind,
+        ConnectErrorKind::Limit
+    );
+    let mut s = source(&srv, Some("SELECT garbage"));
+    let e = s.fetch(&RemoteQuery::default(), 10).unwrap_err();
+    assert!(e.message.contains("unexpected message"), "{}", e.message);
+}
+
+/// A value with a zone as the UTC instant it stands for (text answers use the session's time
+/// zone, binary ones UTC).
+fn utc(v: &RemoteValue) -> RemoteValue {
+    match v {
+        RemoteValue::DateTimeZone {
+            year,
+            month,
+            day,
+            millis,
+            offset_minutes,
+        } => {
+            let days = bicraft_locale::calendar::days_from_civil(
+                i64::from(*year),
+                i64::from(*month),
+                i64::from(*day),
+            );
+            let ms = days * 86_400_000 + i64::from(*millis) - i64::from(*offset_minutes) * 60_000;
+            RemoteValue::Int(ms)
+        }
+        other => other.clone(),
+    }
+}
+
+/// Against a real PostgreSQL, only when `BICRAFT_POSTGRESQL_TEST_SERVER` (host or host:port) and
+/// `BICRAFT_POSTGRESQL_USER` / `BICRAFT_POSTGRESQL_PASSWORD` are set; optionally
+/// `BICRAFT_POSTGRESQL_TEST_DATABASE` (default `postgres`) and the settings of
+/// [`Settings::from_env`] (`BICRAFT_POSTGRESQL_TRUST_SERVER_CERTIFICATE=1` for a self-signed
+/// certificate, `BICRAFT_POSTGRESQL_ENCRYPT=0` for a server without TLS). It creates the table
+/// `public.bicraft_live_types` in that database and drops it at the end: point it at a test
+/// database.
+#[test]
+fn real_server_opt_in() {
+    let Ok(server) = std::env::var("BICRAFT_POSTGRESQL_TEST_SERVER") else {
+        eprintln!("note: BICRAFT_POSTGRESQL_TEST_SERVER is unset; the real PostgreSQL test is skipped");
+        return;
+    };
+    let (Ok(user), Ok(password)) = (
+        std::env::var(bicraft_postgres::USER_ENV),
+        std::env::var(bicraft_postgres::PASSWORD_ENV),
+    ) else {
+        eprintln!("note: BICRAFT_POSTGRESQL_USER / _PASSWORD are unset; the real PostgreSQL test is skipped");
+        return;
+    };
+    let db = std::env::var("BICRAFT_POSTGRESQL_TEST_DATABASE").unwrap_or_else(|_| "postgres".into());
+    let c = connector_with(&user, &password, Settings::from_env().unwrap());
+    let open = |query: Option<&str>| {
+        let mut args = vec![Arg::Text(server.clone()), Arg::Text(db.clone())];
+        if let Some(q) = query {
+            args.push(Arg::Record(vec![("Query".into(), Arg::Text(q.into()))]));
+        }
+        c.open("PostgreSQL.Database", &args).unwrap()
+    };
+    let values = "1::int2 AS s, 2::int4 AS i, 3000000000::int8 AS b, 12.3400::numeric AS n, \
+                  -0.000120::numeric AS n2, 123456789012345678901234567890.5::numeric AS n3, 0.5::float4 AS r, \
+                  0.25::float8 AS d, true AS t, 'é'::text AS x, 'v'::varchar(5) AS v, 'c'::char(3) AS c, \
+                  DATE '2026-12-02' AS dt, DATE '1999-12-31' AS dt0, TIMESTAMP '2026-12-02 10:20:30.123' AS ts, \
+                  TIMESTAMPTZ '2026-12-02 10:20:30+02' AS tz, TIME '10:20:30.5' AS tm, \
+                  'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid AS u, '\\x00ff'::bytea AS by, \
+                  '{\"a\": 1}'::json AS j, '{\"a\": 1}'::jsonb AS jb, NULL::int4 AS z, \
+                  '1 day'::interval AS iv";
+    // a table of every type, created by a native query (several statements in one simple query)
+    let setup = format!(
+        "DROP TABLE IF EXISTS public.bicraft_live_types; CREATE TABLE public.bicraft_live_types AS SELECT {values}; SELECT 1 AS ok"
+    );
+    open(Some(&setup)).fetch(&RemoteQuery::default(), 1).unwrap();
+    // text format: a native query (simple query)
+    let text = open(Some("SELECT * FROM public.bicraft_live_types"))
+        .fetch(&RemoteQuery::default(), 10)
+        .unwrap();
+    // binary format: the table through navigation (extended query)
+    let mut nav = open(None);
+    let table = RemoteQuery {
+        table: vec!["public.bicraft_live_types".into()],
+        ..RemoteQuery::default()
+    };
+    let binary = nav.fetch(&table, 10).unwrap();
+    assert_eq!(text.columns, binary.columns);
+    let a: Vec<RemoteValue> = text.rows[0].iter().map(utc).collect();
+    let b: Vec<RemoteValue> = binary.rows[0].iter().map(utc).collect();
+    for ((x, y), c) in a.iter().zip(&b).zip(&text.columns) {
+        assert_eq!(x, y, "column {}", c.name);
+    }
+    eprintln!(
+        "columns: {:?}",
+        text.columns.iter().map(|c| (&c.name, c.ty)).collect::<Vec<_>>()
+    );
+    eprintln!("row: {:?}", binary.rows[0]);
+    // folded steps through the evaluator
+    let m = format!(
+        "let S = PostgreSQL.Database(\"{server}\", \"{db}\"), T = S{{[Schema=\"public\",Item=\"bicraft_live_types\"]}}[Data], \
+         F = Table.SelectRows(T, each [i] = 2 and [x] = \"é\" and [dt] >= #date(2026, 1, 1)), \
+         C = Table.SelectColumns(F, {{\"i\", \"b\", \"x\"}}) in C"
+    );
+    let t = load_m_with(&m, &options(&c)).unwrap();
+    assert_eq!(col(&t, "b"), [CellValue::Int(3_000_000_000)]);
+    let native = nav
+        .native(&RemoteQuery {
+            columns: Some(vec!["i".into()]),
+            limit: Some(1),
+            ..table.clone()
+        })
+        .unwrap();
+    eprintln!("native: {native:?}");
+    open(Some("DROP TABLE public.bicraft_live_types; SELECT 1 AS ok"))
+        .fetch(&RemoteQuery::default(), 1)
+        .unwrap();
+}

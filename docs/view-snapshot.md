@@ -733,7 +733,9 @@ matrix `row_expansion`/`column_expansion` member by member with a header row per
 levels and the 10 px stepped indent, clipped last row and scrollbar thumbs, column scrolling,
 conditional formats), `slicers.rs`'s slicers (classic list with "Select all", search
 row and hierarchy chevrons, tiles, dropdown, between/before/after inputs and slider with the
-short date and `#,0.00` input formats, relative date with its covered days, `listSlicer`,
+short date and `#,0.00` input formats, relative date with its covered days, the what-if
+single-value slider (`single`: the value box and one handle; with interactions on, a keyboard
+slider and a typed value box, both sending `slicer_set`, since 2026-12-02), `listSlicer`,
 `advancedSlicerVisual`, `textSlicer`), `bodies.rs`'s buttons (`button`, `format.button_fill` /
 `button_text`, else Desktop's blank 2 px outline) and the empty-visual prompt by hand: an SVG for shapes plus absolutely placed text spans whose
 baseline lands where the renderer's does (Base::Central = 0.414 em under the centre; Chrome's
@@ -762,7 +764,7 @@ session's UI language, so the viewer and the PNG renderer only draw it.
                        "multiple_selections": "Plusieurs sélections", "select_all": "Sélectionner tout", "open_in_desktop": "Ouvrir dans Power BI Desktop",
                        "search": "Rechercher", "other": "Autre", "increase": "Augmenter", "decrease": "Diminuer", "goal": "Objectif",
                        "empty_visual": "Ajoutez des champs pour afficher des données dans ce visuel", "no_filters_applied": "Aucun filtre actif",
-                       "year": "Année", "quarter": "Trimestre", "month": "Mois", "day": "Jour",
+                       "year": "Année", "quarter": "Trimestre", "month": "Mois", "day": "Jour", "today": "Aujourd'hui",
                        "aggregations": { "sum": "Somme de {0}", "avg": "Moyenne de {0}", "min": "Min de {0}",
                                          "max": "Max de {0}", "countnonnull": "Nombre de {0}", "count": "Nombre de {0}",
                                          "median": "Médiane de {0}", "standarddeviation": "Écart type de {0}",
@@ -1152,7 +1154,8 @@ Every `keyDriversVisual` carries `key_influencers`: what it analyses (`target`, 
 {key_influencers: "estimate"}` asks for it). In estimate mode it also carries `estimate`,
 BIcraft's own analysis of the data (influencers, detail bars, top segments; `status` +
 `reason` when there is none). The estimate is never Power BI's result: renderers badge it.
-Fields, method and thresholds: [key-influencers.md](key-influencers.md). Its `data` stays
+`selected` (2026-12-02) is the rank of the influencer the reader drilled into
+(`view.interact {action: "key_influencers_select"}`; absent: the first). Fields, method and thresholds: [key-influencers.md](key-influencers.md). Its `data` stays
 `unsupported` (the visual is not a grouped query).
 
 ### Interactions (M8.3; still version 1; every field optional)
@@ -1302,6 +1305,8 @@ states agree too (171 / 171).
 - *Data points* (rules 9, 12, 13, 14, 15). A click selects the point (a chart's category and
   legend value, a table row's grouping columns, a slice, a treemap tile, a funnel stage, a line
   point; since 2026-12-01 a matrix value cell: its row and column members, fewer in a subtotal;
+  since 2026-12-02 a matrix row header: its member's path, the right click still opening its
+  menu; a multi-row card's card: its grouping columns; a new card's category row;
   a scatter point: its row's grouping columns, not X, Y and size; a waterfall step: its
   category, the total being none; a small-multiple panel's mark: its point and the panel's
   value); Ctrl+click adds or removes points; a plain click on one of several selected points
@@ -1323,9 +1328,14 @@ states agree too (171 / 171).
   tuple condition on each table whose active many-to-one relationships reach every one of the
   tables (a fact table under two dimensions), keeping its rows whose related values form a
   clicked tuple; a table that reaches another such table takes the filter from it. With no table
-  reaching them all the condition is listed in `filters_ignored_reason` and the per-table `In`s
-  (a superset of the points) still apply. Not compared with Desktop: no oracle state clicks
-  several points over two tables.
+  reaching them all (2026-12-02), each table is filtered by the tuples' part over the columns its
+  relationships reach, as the expanded-table rule applies a filter table to a table holding some
+  of its columns: a fact table under two dimensions keeps its rows whose two related values come
+  from one clicked tuple, whatever the third, unrelated column's value (a condition of the filter
+  pane over such tables likewise: a row is kept when some values of the columns it does not reach
+  meet the condition with its own, `preview_eval_cross.rs`; past 1,000,000 combinations tested
+  the condition is listed in `filters_ignored_reason`). Not compared with Desktop: no oracle
+  state clicks several points over two tables.
 - *Apply all slicers, Clear all slicers* (rules 16, 17). While a page has a visible action button
   of type `ApplyAllSlicers`, slicer clicks on that page wait for it, whatever the storage mode
   (Import included): `slicer.pending`, the page's other visuals keep the applied selection.
@@ -1411,21 +1421,21 @@ could highlight, unless their rule says `HighlightFilter`; an explicit `Highligh
 visual that cannot highlight still filters (rule 14). `drill_filters_other_visuals` is stored and
 shown only: the viewer has no drill yet (G29).
 
-**Gaps** ([gaps.md](gaps.md) G29): a highlight costs a second evaluation of the visual (until
-BIcraft's DAX evaluator takes `IGNORE`); the pie highlight's drawing (share of the slice's area)
+**Gaps** ([gaps.md](gaps.md) G29): a highlight costs a second evaluation of the visual (the DAX evaluator now takes `IGNORE`,
+but the visuals are evaluated by the visual evaluator, whose full values stay cached across
+clicks: only the highlighted part is computed at each click); the pie highlight's drawing (share of the slice's area)
 and the highlight of ribbon charts, line series of combos, decomposition trees and Q&A visuals are
 not checked against Desktop's drawing; a multi-point selection over columns of several tables
-is exact only where a table's relationships reach them all (else a superset), and is not compared
-with Desktop; no point selection in gauges, KPIs and cards, nor on a matrix's row headers (their
-click opens the drill menu); no bookmarks (drill, drillthrough and report-page tooltips: see "Drill,
+is not compared with Desktop; no point selection in classic cards and gauges (one value, no
+grouping column) nor in KPIs (their trend axis is drawn as a backdrop, not as points); no bookmarks (drill, drillthrough and report-page tooltips: see "Drill,
 drillthrough and page tooltips");
 hierarchy slicers select on their first column; `strictSingleSelect` / `singleSelect` are not in
 the oracle corpus.
 
 ### Exports (2026-12-01; still version 1; no new field)
 
-With interactions on (`bicraft-cli view` without `--read-only`; not `mcp --view`, not server
-mode), the page offers the report's exports. Each visual with fields has a More options (⋯)
+With interactions on (`bicraft-cli view` without `--read-only`, and `bicraft-cli serve`'s viewer
+since 2026-12-02; not `mcp --view`), the page offers the report's exports. Each visual with fields has a More options (⋯)
 button (top right, shown on hover and on keyboard focus, labelled "More options" and the
 visual's title; on a drillable visual it sits in one header row after the drill icons, which
 Tab reaches first) that opens Export data: the data (Summarized data; Underlying data when the
@@ -1435,14 +1445,16 @@ exports. The page bar has Export to PDF (the current page or every page that is 
 The page posts `{action: "export_data", page, visual, kind, format}` or `{action:
 "export_pdf", page, pages: "current"|"all"}` to `POST /api/interact`; the front end runs
 `visual.export_data` or `report.export_pdf` on the session (so the reader's slicers and
-selections, the report's export setting and the commands' checks apply) into a temporary file,
-reads and removes it, and offers it at `GET /api/download/<id>` (a random id, 10 minutes, the
+selections, the report's export setting and the commands' checks apply) through
+`Session::export_view`, which returns the file instead of writing it, and offers it at
+`GET /api/download/<id>` (a random id, 10 minutes, the
 last 8 files; the page's token and origin required). The answer is the command's result
 without its local `path`, plus `download` (that URL) and `name` (`data.csv`, `data.xlsx`, or the
 report's title `.pdf`). The page fetches the file with its token and saves it; the status line
 says what was exported, with the command's warnings, or why not. Nothing is written to the
-project. Server mode's viewer has no export yet: there the commands write into the workspace
-and are editor-only ([auth.md](auth.md) "Roles").
+project. On a server the export runs under the page's private view (its slicers, selections
+and View as) and is fetched at `api/download/<id>?v=<view>` by that view only
+([server-mode.md](server-mode.md) "Exports from the viewer").
 
 ### View as (2026-11-18, row-level security; still version 1; every field optional)
 
@@ -1462,16 +1474,31 @@ slicers and cards of the snapshot (and `report.render`), `dax.evaluate`, `table.
 (`crates/engine/src/preview_eval_rls.rs`, from Microsoft Learn's row-level security pages and the
 tabular model's `TablePermission.FilterExpression` / `securityFilteringBehavior`):
 
-- each table filter is a DAX boolean evaluated in the row context of each row of its table, with
-  no filter context; `USERPRINCIPALNAME()` and `USERNAME()` return the "Other user" (empty text
+- each table filter is a DAX boolean evaluated in the row context of each row of its table, and
+  of its virtual blank row (every column blank), with no filter context; it reads other tables
+  unsecured; `USERPRINCIPALNAME()` and `USERNAME()` return the "Other user" (empty text
   without one; outside View as they stay unsupported: there is no signed-in user);
 - the rows kept filter the many side of every active relationship whose one side they are on,
   and the one side back from the many side when the relationship's `securityFilteringBehavior`
-  is `bothDirections` (`none`: no security filter crosses it); a filtered table loses its rows
-  whose key matches no kept row;
+  is `bothDirections` (`none`: no security filter crosses it); a one-to-one relationship carries
+  them both ways whatever that setting; a filtered table loses its rows whose key matches no
+  kept row, and keeps the rows matching none (or a one-to-one row without a partner) only when
+  the other side's blank row is kept; each table filter spreads on its own, never back into its
+  table, and the spreads intersect;
 - several roles: the rows each role keeps are united per table; a role that filters nothing (or
-  an `administrator` role) keeps every row, a `none` role keeps none; "Other user" with no role
-  applies no filter;
+  an `administrator` role) keeps every row, a `none` role chosen with others reads like a role
+  with its filters, and choosing only `none` roles is an error (the engine refuses their
+  connection); "Other user" with no role applies no filter;
+- several roles: a table narrowed from the many side of a relationship shows its blank row only
+  when a kept row's key is blank (not for an unmatched key that is not blank, even when each role
+  alone keeps it), a one-to-one partner's rows without a partner following that; the facts whose
+  key matches nothing are kept and group under the hidden blank row in `SUMMARIZECOLUMNS` with a
+  measure and in `CALCULATE` filter arguments, while `VALUES`, `ALL`, the table and
+  `SUMMARIZECOLUMNS` without a measure list no blank row;
+- a table no role restricts keeps its blank row as the data has it (a role on the facts leaves a
+  dimension's blank row); a restricted table shows it when some role keeps it;
+- a model where a role filters the one side of a relationship that applies security filters in
+  both directions fails every read under View as, as the engine refuses to load it;
 - the rows are removed before any query, so `ALL`, `REMOVEFILTERS` and a relationship's blank
   row never bring the others back. Evaluations run on a state of their own (its own caches, no
   report-derived aggregations) that never merges into the session's;
@@ -1491,9 +1518,12 @@ fails with "cannot find table 'T' (object-level security)" or "cannot find colum
 filter rows and roles that secure objects chosen together fail every read, as the engine refuses
 that mix at query time (docs/formats/model-objects.md, "Object-level security").
 
-Not checked against Analysis Services: whether a filter that reads another secured table sees it
-filtered (here it reads every row), a one-to-one relationship (treated like one-to-many), and
-the blank row of a table whose rows are all kept. Under a memory budget the secured columns are
+These rules were checked against Analysis Services on 2026-12-02 (Power BI Desktop
+2.160.1151.0, `crates/engine/tests/dax_rls`, [dax-oracle.md](dax-oracle.md) "Row-level
+security"): 510 of 510 queries agree. Both tables of a one-to-one relationship have a blank
+row when either has one (also without roles), going together; a row without a partner goes with
+the other side's blank row. Several roles were probed further on our own roles (2026-12-02,
+`rls_several_roles_keep_a_blank_row_only_for_a_blank_key`). Under a memory budget the secured columns are
 copies of the kept rows, counted with the state's own columns.
 
 ### Mobile layout (2026-11-19; still version 1; every field optional)

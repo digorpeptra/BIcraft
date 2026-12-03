@@ -48,6 +48,10 @@ pub const TABLE: &[&str] = &[
     "table.entered_data",
     "table.set_refresh_policy",
     "table.remove",
+    // BIcraft's own: Desktop shows no partitions (G127)
+    "partition.add",
+    "partition.set",
+    "partition.remove",
     "hierarchy.remove",
     "calculation_group.remove",
     "calculation_item.remove",

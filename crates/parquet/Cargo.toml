@@ -1,0 +1,22 @@
+[package]
+name = "bicraft-parquet"
+description = "Reader of the flat subset of Apache Parquet files (Parquet.Document); part of BIcraft"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
+keywords = ["parquet", "power-query", "columnar"]
+categories = ["parser-implementations"]
+
+[dependencies]
+thiserror.workspace = true
+# GZIP pages (already in the dependency tree through `zip`)
+flate2.workspace = true
+# ZSTD pages: a pure-Rust decoder (MIT), no C, builds for wasm32; checksums (`hash`) left out
+ruzstd = { version = "0.9", default-features = false, features = ["std"] }
+
+[lints]
+workspace = true

@@ -1,7 +1,8 @@
 //! BIcraft Venn (docs/formats/chart-pack.md "Venn diagram"): two to four sets read from an
 //! item and set membership table, drawn as fixed overlapping circles, or four ellipses (the layout does not depend
 //! on the counts, so it never moves; two sets can be drawn area-proportional) with the count of
-//! items in each region. The Rust twin of
+//! items in each region; five sets or more as a combination matrix (the eight largest sets, a
+//! column per combination of sets holding items). The Rust twin of
 //! `crates/engine/src/chart_pack/venn.ts`.
 
 use std::collections::{HashMap, HashSet};
@@ -9,10 +10,10 @@ use std::collections::{HashMap, HashSet};
 use serde_json::{Value, json};
 
 use super::{
-    Out, PAD, cell_label, cell_text, is_fr, legend, look_of, opt_bool, opt_color, opt_num, options_of, poly,
-    rows_of, text,
+    Out, PAD, cell_label, cell_text, circle, est, fit, is_fr, legend, legend_extra, line, look_of, opt_bool,
+    opt_color, opt_enum, opt_num, options_of, poly, rows_of, text, text_in,
 };
-use crate::spec::{Prim, fmt_fixed, r2};
+use crate::spec::{Prim, dressed, fmt_fixed, local_num, r2, unit_text};
 
 /// A polyline (a four-set ellipse's edge).
 fn path_p(points: &[(f64, f64)], stroke: &str, width: f64) -> Prim {
@@ -27,6 +28,186 @@ fn path_p(points: &[(f64, f64)], stroke: &str, width: f64) -> Prim {
 pub const MAX_ROWS: usize = 5000;
 /// Most distinct sets counted (four are drawn).
 pub const MAX_SETS: usize = 50;
+
+/// Most sets the combination matrix draws (five sets or more).
+pub const MATRIX_SETS: usize = 8;
+/// Most combinations (columns) the matrix draws.
+pub const MATRIX_COMBOS: usize = 40;
+
+/// The note of what is left out: `more` sets, `cut` combinations.
+fn left_out(more: usize, cut: usize, fr: bool) -> String {
+    let mut parts = Vec::new();
+    if more > 0 {
+        parts.push(match (fr, more) {
+            (true, 1) => "1 autre ensemble non dessiné".to_string(),
+            (true, n) => format!("{n} autres ensembles non dessinés"),
+            (false, 1) => "1 more set not drawn".to_string(),
+            (false, n) => format!("{n} more sets not drawn"),
+        });
+    }
+    if cut > 0 {
+        parts.push(match (fr, cut) {
+            (true, 1) => "1 autre combinaison non dessinée".to_string(),
+            (true, n) => format!("{n} autres combinaisons non dessinées"),
+            (false, 1) => "1 more combination not drawn".to_string(),
+            (false, n) => format!("{n} more combinations not drawn"),
+        });
+    }
+    parts.join("; ")
+}
+
+/// Five sets or more as a combination matrix (docs/formats/chart-pack.md "Venn diagram"): the
+/// eight largest sets as rows (name, size bar), each combination of sets that holds items as a
+/// column (its bar, its count, a dot per set, filled for the sets it is in), largest first.
+#[allow(clippy::too_many_arguments)]
+fn matrix(
+    sets: &[VennSet],
+    colors: &[String; 4],
+    lk: &crate::look::Look,
+    tl: &crate::spec::TextOpts,
+    tg: &crate::spec::TextOpts,
+    show_counts: bool,
+    fr: bool,
+    w: f64,
+    h: f64,
+) -> Out {
+    let mut out = Out::default();
+    // the eight largest sets (ties: the first seen), in the order they were seen
+    let mut ranked: Vec<usize> = (0..sets.len()).collect();
+    ranked.sort_by(|a, b| {
+        let n = |i: &usize| sets.get(*i).map_or(0, |s| s.items.len());
+        n(b).cmp(&n(a)).then(a.cmp(b))
+    });
+    let mut drawn: Vec<usize> = ranked.into_iter().take(MATRIX_SETS).collect();
+    drawn.sort_unstable();
+    let more = sets.len() - drawn.len();
+    let n = drawn.len();
+    let mut masks: HashMap<&str, usize> = HashMap::new();
+    for (j, &d) in drawn.iter().enumerate() {
+        if let Some(s) = sets.get(d) {
+            for item in &s.items {
+                *masks.entry(item.as_str()).or_insert(0) |= 1 << j;
+            }
+        }
+    }
+    let mut counts = vec![0usize; 1 << MATRIX_SETS];
+    for m in masks.values() {
+        if let Some(c) = counts.get_mut(*m) {
+            *c += 1;
+        }
+    }
+    // the combinations holding items, largest first (ties: the smaller mask)
+    let mut combos: Vec<(usize, usize)> = counts
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter(|(_, c)| **c > 0)
+        .map(|(m, c)| (m, *c))
+        .collect();
+    combos.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let color = |j: usize| colors.get(j).cloned().unwrap_or_else(|| lk.color(j));
+    let names: Vec<String> = drawn
+        .iter()
+        .filter_map(|d| sets.get(*d).map(|s| s.name.clone()))
+        .collect();
+    let sizes: Vec<usize> = drawn
+        .iter()
+        .filter_map(|d| sets.get(*d).map(|s| s.items.len()))
+        .collect();
+    lk.push_card(&mut out.prims, w, h);
+    let ns = tg.set.size;
+    let (ax, aw, ay) = (PAD, w - 2.0 * PAD, PAD + 2.0);
+    // the names' column, the sizes' bars, then the combinations' columns
+    let widest = names.iter().map(|s| est(s, ns)).fold(0.0, f64::max);
+    let lw = (widest + 6.0).min(aw * 0.3);
+    let sw = (aw * 0.15).min(60.0);
+    let mx = ax + lw + sw + 6.0;
+    let avail = ax + aw - mx;
+    let fits = if avail > 0.0 {
+        (avail / 12.0).floor() as usize
+    } else {
+        0
+    };
+    let shown = combos.len().min(fits).min(MATRIX_COMBOS);
+    let cut = combos.len() - shown;
+    let note = left_out(more, cut, fr);
+    if !note.is_empty() {
+        out.prims
+            .push(text(PAD, h - PAD - 6.0, note, lk.tick, lk.text, "start"));
+    }
+    let ah = h - ay - PAD - if more > 0 || cut > 0 { 14.0 } else { 0.0 };
+    if shown == 0 || n == 0 || ah < 40.0 {
+        return out;
+    }
+    let rh = (ah * 0.55 / n as f64).min(18.0);
+    let my = ay + ah - rh * n as f64;
+    let size = tl.set.size;
+    let bt = ay + if show_counts { size + 4.0 } else { 0.0 };
+    let bb = my - 4.0;
+    if bb - bt < 8.0 {
+        return out;
+    }
+    let cw = (avail / shown as f64).min(28.0);
+    let most = combos.first().map_or(1, |c| c.1).max(1) as f64;
+    let lang = if fr { "fr" } else { "en" };
+    let row_y = |j: usize| my + rh * (j as f64 + 0.5);
+    for (c, (m, count)) in combos.iter().take(shown).enumerate() {
+        let xc = mx + cw * (c as f64 + 0.5);
+        let bw = cw * 0.6;
+        let bh = *count as f64 / most * (bb - bt);
+        let y = bb - bh;
+        out.hit(-1, json!({"region": m, "n": count}));
+        out.prims.push(lk.bar(xc - bw / 2.0, y, bw, bh, lk.text, "b"));
+        if show_counts {
+            let s = unit_text(
+                tl,
+                *count as f64,
+                most,
+                lang,
+                local_num(&fmt_fixed(*count as f64, 0), lang),
+            );
+            let t = lk.value_label(&mut out.prims, xc, y, s, 'n', 7.0, size);
+            if let Some(q) = out.prims.get_mut(t) {
+                *q = dressed(q.clone(), tl);
+            }
+            out.hit_at(-1, t, json!({"region": m, "n": count}));
+        }
+        // the dots: a line from the first set of the combination to its last, then a dot per set
+        let inside: Vec<usize> = (0..n).filter(|j| m & (1 << j) != 0).collect();
+        if let (Some(&a), Some(&b)) = (inside.first(), inside.last())
+            && b > a
+        {
+            out.prims.push(line(xc, row_y(a), xc, row_y(b), lk.text, 2.0));
+        }
+        let r = rh.min(cw) * 0.3;
+        for j in 0..n {
+            if m & (1 << j) != 0 {
+                out.prims.push(lk.dot(xc, row_y(j), r, &color(j), 1.0));
+            } else {
+                out.prims.push(circle(xc, row_y(j), r, lk.grid, 1.0));
+            }
+        }
+    }
+    // a row per set: its name and a bar of its size, which select the set
+    let biggest = sizes.iter().copied().max().unwrap_or(1).max(1) as f64;
+    for (j, &d) in drawn.iter().enumerate() {
+        let Some(s) = sets.get(d) else { continue };
+        let y = row_y(j);
+        let name = fit(&s.name, ns, lw - 5.5);
+        out.prims
+            .push(dressed(text(ax + lw - 4.0, y, name, ns, lk.text, "end"), tg));
+        let bw = s.items.len() as f64 / biggest * (sw - 4.0);
+        out.hit(d_first(s), json!({"set": j, "n": s.items.len()}));
+        out.prims
+            .push(lk.bar(ax + lw, y - rh * 0.3, bw, rh * 0.6, &color(j), "l"));
+    }
+    out
+}
+
+/// The first row of a set (its hit's row).
+fn d_first(s: &VennSet) -> i64 {
+    i64::try_from(s.first).unwrap_or(-1)
+}
 
 struct VennSet {
     name: String,
@@ -125,9 +306,18 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         opt_color(o, "color3", &lk.color(2)),
         opt_color(o, "color4", &lk.color(3)),
     ];
-    let show_counts = opt_bool(o, "showCounts", true);
+    let tl = text_in(
+        input,
+        "labels",
+        opt_num(o, "fontSize", 8.0, 24.0, 12.0 + lk.value - 10.0),
+        lk.label,
+    );
+    let tg = text_in(input, "legend", lk.name, lk.label);
+    let show_counts = tl.shown(opt_bool(o, "showCounts", true));
+    let show_legend = tg.shown(true);
+    let legend_top = opt_enum(o, "legendPosition", &["Top", "Bottom"], "Top") == "Top";
     let proportional = opt_bool(o, "proportional", false);
-    let size = opt_num(o, "fontSize", 8.0, 24.0, 12.0 + lk.value - 10.0);
+    let size = tl.set.size;
     let fr = is_fr(input);
     let mut out = Out::default();
     let mut sets: Vec<VennSet> = Vec::new();
@@ -160,6 +350,10 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     if sets.is_empty() {
         return out;
     }
+    // five sets or more: the combination matrix, unless the four largest are asked for
+    if sets.len() >= 5 && opt_enum(o, "manySets", &["matrix", "largest"], "matrix") == "matrix" {
+        return matrix(&sets, &colors, &lk, &tl, &tg, show_counts, fr, w, h);
+    }
     // the four largest sets (ties: the first seen), in the order they were seen
     let mut ranked: Vec<usize> = (0..sets.len()).collect();
     ranked.sort_by(|a, b| {
@@ -189,7 +383,21 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         .filter_map(|d| sets.get(*d).map(|s| s.name.clone()))
         .collect();
     lk.push_card(&mut out.prims, w, h);
-    legend(&mut out.prims, &lk, &names, &colors, PAD, PAD + 4.0, w - PAD);
+    // the legend's row (the sets' names): at the top, or at the bottom
+    let legend_row = if show_legend {
+        20.0 + legend_extra(&lk, &tg)
+    } else {
+        0.0
+    };
+    let bottom = if legend_top { 0.0 } else { legend_row };
+    if show_legend {
+        let y = if legend_top {
+            PAD + 4.0
+        } else {
+            h - PAD - legend_row + 4.0
+        };
+        legend(&mut out.prims, &lk, &names, &colors, PAD, y, w - PAD, &tg);
+    }
     if more > 0 {
         let note = match (fr, more) {
             (true, 1) => "1 autre ensemble non dessiné".to_string(),
@@ -198,12 +406,12 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             (false, n) => format!("{n} more sets not drawn"),
         };
         out.prims
-            .push(text(PAD, h - PAD - 6.0, note, lk.tick, lk.text, "start"));
+            .push(text(PAD, h - PAD - 6.0 - bottom, note, lk.tick, lk.text, "start"));
     }
     let ax = PAD;
     let aw = w - 2.0 * PAD;
-    let ay = PAD + 22.0;
-    let ah = h - ay - PAD - if more > 0 { 14.0 } else { 0.0 };
+    let ay = PAD + if legend_top { legend_row } else { 0.0 } + 2.0;
+    let ah = h - ay - PAD - if more > 0 { 14.0 } else { 0.0 } - bottom;
     if aw < 16.0 || ah < 16.0 {
         return out;
     }
@@ -327,10 +535,22 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         }
     }
     if show_counts {
+        let most = counts.iter().skip(1).copied().max().unwrap_or(0) as f64;
+        let lang = if fr { "fr" } else { "en" };
         for (m, p) in at.iter().enumerate().skip(1) {
             if let Some((x, y)) = p {
                 let n = counts.get(m).copied().unwrap_or(0);
-                let t = lk.value_label(&mut out.prims, *x, *y, fmt_fixed(n as f64, 0), 'c', 0.0, size);
+                let s = unit_text(
+                    &tl,
+                    n as f64,
+                    most,
+                    lang,
+                    local_num(&fmt_fixed(n as f64, 0), lang),
+                );
+                let t = lk.value_label(&mut out.prims, *x, *y, s, 'c', 0.0, size);
+                if let Some(q) = out.prims.get_mut(t) {
+                    *q = dressed(q.clone(), &tl);
+                }
                 out.hit_at(-1, t, json!({"region": m, "n": n}));
             }
         }

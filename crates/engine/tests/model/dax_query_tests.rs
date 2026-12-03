@@ -447,17 +447,8 @@ fn coverage_oracle_matches_the_engine() {
 /// An engine error must be an error here; refusals are counted and capped.
 #[test]
 fn leftovers_oracle_matches_the_engine() {
-    const KNOWN: &[(&str, &str)] = &[
-        (
-            "rus-sc-r10",
-            "ISSUBTOTAL in a SUMMARIZECOLUMNS expression: the engine fails, bicraft returns rows",
-        ),
-        (
-            "fmt-lead-g06",
-            "FORMAT \". M 0\": the engine keeps a literal between the decimal point and a fraction \
-             digit placeholder in place (5. M 0), bicraft puts it after the fraction",
-        ),
-    ];
+    // differences left (none)
+    const KNOWN: &[(&str, &str)] = &[];
     // refused, not wrong (none left)
     const REFUSED: &[&str] = &[];
     let doc: Value = serde_json::from_str(include_str!("../dax_leftovers/expected.json")).unwrap();
@@ -472,6 +463,8 @@ fn leftovers_oracle_matches_the_engine() {
     let mut win = session("win", include_str!("../window_functions/model.bim"));
     let mut cal = session("cal", include_str!("../dax_leftovers/calendar.bim"));
     let mut week = session("week", include_str!("../dax_leftovers/weekly.bim"));
+    // the window model with Sales–Region filtering both directions
+    let mut bidi = session("bidi", include_str!("../dax_leftovers/bidi.bim"));
     let (mut agree, mut refused, mut known, mut wrong) = (0usize, Vec::new(), 0usize, Vec::new());
     let entries = doc["queries"].as_array().unwrap();
     for q in entries {
@@ -481,6 +474,7 @@ fn leftovers_oracle_matches_the_engine() {
             "win" => &mut win,
             "cal" => &mut cal,
             "week" => &mut week,
+            "bidi" => &mut bidi,
             other => panic!("{id}: unknown model {other}"),
         };
         let got = s.execute("dax.evaluate", &json!({"query": query, "max_rows": 100_000}));
@@ -737,4 +731,212 @@ fn a_raised_cancel_flag_stops_the_evaluation() {
     );
     s.set_cancel(None);
     assert!(!s.is_cancelled());
+}
+
+/// Row-level security under View as against the engine (`tests/dax_rls`, Power BI Desktop
+/// 2.160.1151.0 connected with the role names, docs/dax-oracle.md "Row-level security"): the
+/// queries of each role (and of no role) give the engine's rows, or fail where it refuses.
+#[test]
+fn rls_oracle_matches_the_engine() {
+    // differences left, by query id, each with its reason (docs/gaps.md G65)
+    const KNOWN: &[(&str, &str)] = &[];
+    let known_reason = |id: &str| KNOWN.iter().find(|(k, _)| *k == id).map(|(_, r)| *r);
+    let doc: Value = serde_json::from_str(include_str!("../dax_rls/expected.json")).unwrap();
+    let dir = TempDir::new("engine-dax-rls-oracle");
+    let models = [
+        ("rls", include_str!("../dax_rls/rls.bim")),
+        ("rlsi2", include_str!("../dax_rls/rls_i2.bim")),
+        ("rlssr", include_str!("../dax_rls/rls_sr.bim")),
+    ];
+    let mut sessions: std::collections::HashMap<String, Session> = std::collections::HashMap::new();
+    let (mut agree, mut known, mut wrong) = (0usize, 0usize, Vec::new());
+    let entries = doc["queries"].as_array().unwrap();
+    for q in entries {
+        let id = q["id"].as_str().unwrap();
+        let model = q["model"].as_str().unwrap();
+        let roles = q["roles"].as_str().unwrap_or("");
+        let s = sessions.entry(format!("{model}|{roles}")).or_insert_with(|| {
+            let bim = models.iter().find(|(n, _)| *n == model).map(|(_, b)| *b).unwrap();
+            let path = dir.path().join(format!("{model}.bim"));
+            std::fs::write(&path, bim).unwrap();
+            let mut s = Session::new();
+            s.execute("file.open", &json!({ "path": path })).unwrap();
+            if !roles.is_empty() {
+                let r: Vec<&str> = roles.split(',').collect();
+                s.execute("view.interact", &json!({"action": "view_as", "roles": r}))
+                    .unwrap();
+            }
+            s
+        });
+        let query = q["query"].as_str().unwrap();
+        let got = s.execute("dax.evaluate", &json!({"query": query, "max_rows": 100_000}));
+        let verdict = match (q.get("error").is_some(), got) {
+            (true, Err(_)) => Ok(()),
+            (true, Ok(_)) => Err("the engine fails, bicraft returns rows".to_string()),
+            (false, Err(e)) => Err(format!("bicraft fails: {e}")),
+            (false, Ok(v)) => match compare(&v["results"], &q["results"], false) {
+                Ok(types) if types.is_empty() => Ok(()),
+                Ok(types) => Err(types.join(", ")),
+                Err(d) => Err(d),
+            },
+        };
+        match verdict {
+            Ok(()) => agree += 1,
+            Err(_) if known_reason(id).is_some() => known += 1,
+            Err(d) => wrong.push(format!(
+                "{id} ({roles}): {d}
+    {query}"
+            )),
+        }
+    }
+    println!(
+        "dax rls oracle: {agree}/{} agree, {known} known differences",
+        entries.len()
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} results differ from the engine:
+{}",
+        wrong.len(),
+        wrong.join(
+            "
+"
+        )
+    );
+}
+
+/// The engine refuses a model where a table some role filters is the one side of a relationship
+/// applying security filters in both directions: View as fails there, whichever role is chosen.
+#[test]
+fn rls_on_the_one_side_of_a_both_direction_security_filter_is_refused() {
+    let mut bim: Value = serde_json::from_str(include_str!("../dax_rls/rls.bim")).unwrap();
+    for r in bim["model"]["relationships"].as_array_mut().unwrap() {
+        if r["name"] == "Sales_Region" {
+            r["securityFilteringBehavior"] = json!("bothDirections");
+            r["crossFilteringBehavior"] = json!("bothDirections");
+        }
+    }
+    let dir = TempDir::new("engine-dax-rls-refused");
+    let path = dir.path().join("refused.bim");
+    std::fs::write(&path, bim.to_string()).unwrap();
+    let mut s = Session::new();
+    s.execute("file.open", &json!({ "path": path })).unwrap();
+    // without View as the model reads as usual
+    s.execute(
+        "dax.evaluate",
+        &json!({"query": "EVALUATE VALUES(Region[Region])"}),
+    )
+    .unwrap();
+    for role in ["CatX", "East"] {
+        s.execute("view.interact", &json!({"action": "view_as", "roles": [role]}))
+            .unwrap();
+        let e = err(&mut s, "EVALUATE VALUES(Region[Region])");
+        assert!(e.contains("both directions"), "{role}: {e}");
+    }
+}
+
+/// Several roles on `rls_sr.bim` (Region narrowed from Sales both ways), with values the engine
+/// returned for the same roles and queries (Power BI Desktop 2.160.1151.0, 2026-12-02,
+/// docs/dax-oracle.md "Row-level security"): the union lists Region's blank row only for a sale
+/// whose key is blank, even when each role alone keeps it (same filter twice included), the
+/// one-to-one partner's unmatched row going with it; the unmatched sales still group and filter
+/// under blank; a `none` role chosen with another reads like a role without filters.
+#[test]
+fn rls_several_roles_keep_a_blank_row_only_for_a_blank_key() {
+    let mut bim: Value = serde_json::from_str(include_str!("../dax_rls/rls_sr.bim")).unwrap();
+    let roles = bim["model"]["roles"].as_array_mut().unwrap();
+    let read = |n: &str, t: &str, f: &str| {
+        json!({"name": n, "modelPermission": "read",
+               "tablePermissions": [{"name": t, "filterExpression": f}]})
+    };
+    roles.push(read("CatX2", "Product", "[Cat] = \"X\""));
+    roles.push(read("SalesSouth2", "Sales", "[Region] = \"South\""));
+    roles.push(json!({"name": "NoneRole", "modelPermission": "none"}));
+    let dir = TempDir::new("engine-dax-rls-several");
+    let path = dir.path().join("several.bim");
+    std::fs::write(&path, bim.to_string()).unwrap();
+    let byreg = "EVALUATE SUMMARIZECOLUMNS(Region[Region], \"T\", [Total])";
+    let cases: &[(&[&str], &str, Value)] = &[
+        (
+            &["CatX", "CatX2"],
+            "EVALUATE VALUES(Region[Region])",
+            json!([["East"], ["West"]]),
+        ),
+        (
+            &["CatX", "CatX2"],
+            byreg,
+            json!([[null, 7.0], ["East", 10.0], ["West", 20.0]]),
+        ),
+        (
+            &["SalesSouth", "SalesSouth2"],
+            "EVALUATE VALUES(Region[Region])",
+            json!([]),
+        ),
+        (
+            &["SalesSouth", "SalesSouth2"],
+            "EVALUATE VALUES(Info2[Region])",
+            json!([]),
+        ),
+        (&["SalesSouth", "SalesSouth2"], byreg, json!([[null, 7.0]])),
+        (
+            &["SalesSouth", "SalesBlank"],
+            "EVALUATE VALUES(Region[Region])",
+            json!([[null]]),
+        ),
+        (
+            &["SalesSouth", "SalesBlank"],
+            "EVALUATE VALUES(Info2[Region])",
+            json!([["South"], [null]]),
+        ),
+        (
+            &["SalesBig", "CatX"],
+            "EVALUATE ROW(\"v\", CALCULATE([Total], VALUES(Region[Region])), \"f\", \
+             CALCULATE([Total], FILTER(ALL(Region[Region]), ISBLANK(Region[Region]))))",
+            json!([[57.0, 7.0]]),
+        ),
+        (
+            &["CatX", "NoneRole"],
+            "EVALUATE ROW(\"s\", COUNTROWS(Sales), \"t\", [Total])",
+            json!([[8, 65.0]]),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (roles, query, want) in cases {
+        let mut s = Session::new();
+        s.execute("file.open", &json!({ "path": path })).unwrap();
+        s.execute("view.interact", &json!({"action": "view_as", "roles": roles}))
+            .unwrap();
+        let v = s.execute("dax.evaluate", &json!({"query": query})).unwrap();
+        let r = &v["results"][0];
+        let cols: Vec<String> = r["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["name"].as_str().unwrap().to_string())
+            .collect();
+        let mut got: Vec<Value> = r["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| Value::Array(cols.iter().map(|c| row[c.as_str()].clone()).collect()))
+            .collect();
+        let mut want = want.as_array().unwrap().clone();
+        let key = |v: &Value| v.to_string();
+        got.sort_by_key(key);
+        want.sort_by_key(key);
+        // numbers compared as numbers (an integer total may come back as 7 or 7.0)
+        let same = got.len() == want.len()
+            && got.iter().zip(&want).all(|(a, b)| {
+                let (a, b) = (a.as_array().unwrap(), b.as_array().unwrap());
+                a.len() == b.len()
+                    && a.iter().zip(b).all(|(x, y)| match (x.as_f64(), y.as_f64()) {
+                        (Some(x), Some(y)) => x == y,
+                        _ => x == y,
+                    })
+            });
+        if !same {
+            wrong.push(format!("{roles:?} {query}: {got:?}, engine {want:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

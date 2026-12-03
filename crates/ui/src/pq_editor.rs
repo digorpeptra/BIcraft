@@ -63,6 +63,9 @@ pub const FORMAT: &str = "m.format";
 pub const GROUP_ADD: &str = "query_group.add";
 pub const GROUP_RENAME: &str = "query_group.rename";
 pub const GROUP_REMOVE: &str = "query_group.remove";
+pub const GROUP_ORDER: &str = "query_group.order";
+/// Expand's list of the nested columns, read from the data.
+pub const EXPAND_COLUMNS: &str = "query.expand_columns";
 pub const SET_GROUP: &str = "query.set_group";
 pub const SET_LOAD: &str = "query.set_load";
 /// The commands the window runs (the coverage test reads it).
@@ -85,8 +88,10 @@ pub const COMMANDS: &[&str] = &[
     GROUP_ADD,
     GROUP_RENAME,
     GROUP_REMOVE,
+    GROUP_ORDER,
     SET_GROUP,
     SET_LOAD,
+    EXPAND_COLUMNS,
     crate::pq_deps::DEPENDENCIES,
 ];
 /// Rows a preview shows.
@@ -127,10 +132,15 @@ pub struct Query {
     pub connectors: Vec<String>,
     /// Its steps' folding indicators (`query.folding`; none while read).
     pub folding: Option<Result<Vec<Fold>, String>>,
-    /// Its query group (`query.list` `group`; a nested group is `ParentChild`).
+    /// Its query group (`query.list` `group`; a nested group is `ParentChild`), as the window
+    /// has it: Close & Apply moves it.
     pub group: Option<String>,
-    /// Enable load: whether it loads into the model as a table (`query.list` `load`).
+    /// Enable load: whether it loads into the model as a table (`query.list` `load`), as the
+    /// window has it: Close & Apply turns it on or off.
     pub load: bool,
+    /// Its group and Enable load in the model (a new query: none, loaded).
+    pub model_group: Option<String>,
+    pub model_load: bool,
 }
 
 /// One step's folding indicator.
@@ -180,6 +190,19 @@ impl Query {
     pub fn renamed(&self) -> bool {
         self.model_name.as_ref().is_some_and(|m| m != &self.name)
     }
+
+    /// Whether Close & Apply moves it to another group (or out of every group).
+    pub fn regrouped(&self) -> bool {
+        match (&self.group, &self.model_group) {
+            (Some(a), Some(b)) => !a.eq_ignore_ascii_case(b),
+            (a, b) => a.is_some() != b.is_some(),
+        }
+    }
+
+    /// Whether Close & Apply turns its Enable load on or off.
+    pub fn load_changed(&self) -> bool {
+        self.load != self.model_load
+    }
 }
 
 /// A column's filter menu: its values with their check boxes.
@@ -205,6 +228,8 @@ pub enum EditorTab {
     Transform,
     AddColumn,
     View,
+    /// The step tools: diagnose the step, view its native query (G127; the step's menu has them too).
+    Tools,
 }
 
 /// One column's quality and distribution (`query.profile`).
@@ -272,6 +297,8 @@ pub enum Confirm {
     Delete(usize),
     /// Close with changes not applied.
     Close,
+    /// Leave the Advanced editor without its changes.
+    DiscardAdvanced,
 }
 
 /// A transform's values, asked in the window before its step is added.
@@ -309,7 +336,15 @@ pub enum Form {
     },
     Expand {
         column: String,
-        columns: String,
+        /// The nested columns read from the data (`query.expand_columns`), each ticked or not;
+        /// none while they are read.
+        names: Option<Result<Vec<(String, bool)>, String>>,
+        /// Use the original column name as prefix.
+        prefix: bool,
+        /// The values are records (`Table.ExpandRecordColumn`), not tables.
+        record: bool,
+        /// The column has more values than were read: the list may be incomplete.
+        incomplete: bool,
     },
     Split {
         delimiter: String,
@@ -377,6 +412,9 @@ pub struct Editor {
     pub groups: Vec<String>,
     /// The group name field open (new group, rename group, move to a new group) and its text.
     pub group_edit: Option<(GroupEdit, String)>,
+    /// The groups added, renamed and deleted in the window, in order (`query.apply` `groups`):
+    /// held until Close & Apply, dropped when the window closes without applying.
+    pub group_ops: Vec<Value>,
     pub selected: Option<usize>,
     /// The step shown (its name).
     pub step: Option<String>,
@@ -436,7 +474,12 @@ impl Editor {
 
     /// Whether Close & Apply would change the model.
     pub fn has_changes(&self) -> bool {
-        !self.removed.is_empty() || self.queries.iter().any(|q| q.changed() || q.renamed())
+        !self.removed.is_empty()
+            || !self.group_ops.is_empty()
+            || self
+                .queries
+                .iter()
+                .any(|q| q.changed() || q.renamed() || q.regrouped() || q.load_changed())
     }
 }
 
@@ -478,11 +521,8 @@ pub enum Step {
     Profile(u64, usize, String),
     /// The formatted text for the Advanced editor (`true`) or the formula bar.
     Format(u64, bool),
-    /// A query group or Enable load changed in the model (`query_group.*`, `query.set_group`,
-    /// `query.set_load`): the list is read again.
-    Model(u64),
-    /// The list read again after [`Step::Model`]: groups and load merged into the drafts.
-    Groups(u64),
+    /// Expand's nested columns of (query, column).
+    ExpandNames(u64, usize, String),
 }
 
 /// The types of Change type: (command value, English, French).
@@ -569,6 +609,7 @@ pub fn open(app: &mut App, new: Vec<(String, String)>, data_root: Option<String>
         queries: Vec::new(),
         groups: Vec::new(),
         group_edit: None,
+        group_ops: Vec::new(),
         selected: None,
         step: None,
         formula: String::new(),
@@ -616,7 +657,7 @@ pub fn intercept(app: &mut App, id: &str, params: &Value) -> bool {
         STEPS => params.get("name").is_none() && params.get("expression").is_none(),
         APPLY_STEP => params.get("step").is_none(),
         EDIT_STEP | REMOVE_STEP => params.get("step").is_none(),
-        APPLY => ["queries", "renamed", "removed"]
+        APPLY => ["queries", "renamed", "removed", "groups", "moves", "loads"]
             .iter()
             .all(|k| params.get(*k).is_none()),
         NEW => params.get("names").is_none() && params.get("of").is_none(),
@@ -626,7 +667,9 @@ pub fn intercept(app: &mut App, id: &str, params: &Value) -> bool {
         }
         crate::pq_deps::DEPENDENCIES => params.get("queries").is_none(),
         // the queries list holds their buttons
-        GROUP_ADD | GROUP_RENAME | GROUP_REMOVE => params.get("folder").is_none(),
+        GROUP_ADD | GROUP_RENAME | GROUP_REMOVE | GROUP_ORDER => params.get("folder").is_none(),
+        // Expand column's form reads them
+        EXPAND_COLUMNS => params.get("column").is_none(),
         SET_GROUP | SET_LOAD => params.get("name").is_none(),
         _ => false,
     };
@@ -649,6 +692,12 @@ pub fn intercept(app: &mut App, id: &str, params: &Value) -> bool {
             } else if let Some(e) = app.cmd.pq.as_mut() {
                 e.deps = Some(crate::pq_deps::Deps::new());
             }
+        }
+        // Query diagnostics and View native query: the editor's Tools tab
+        if matches!(id, NATIVE | DIAGNOSE)
+            && let Some(e) = app.cmd.pq.as_mut()
+        {
+            e.tab = EditorTab::Tools;
         }
         // Column profile: the editor with its View tab's profiling on
         if id == PROFILE
@@ -707,6 +756,8 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                             folding: None,
                             group: q.get("group").and_then(Value::as_str).map(str::to_string),
                             load: q.get("load").and_then(Value::as_bool).unwrap_or(true),
+                            model_group: q.get("group").and_then(Value::as_str).map(str::to_string),
+                            model_load: q.get("load").and_then(Value::as_bool).unwrap_or(true),
                         })
                         .collect();
                     e.groups = group_names(&v);
@@ -814,6 +865,49 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                 Err(err) => f.values = Some(Err(clip(&err, 600))),
             }
         }
+        Step::ExpandNames(g, qi, column) if g == e.generation => {
+            if e.selected != Some(qi) {
+                return;
+            }
+            let Some(Form::Expand {
+                column: c,
+                names,
+                record,
+                incomplete,
+                ..
+            }) = e.form.as_mut()
+            else {
+                return;
+            };
+            if *c != column {
+                return;
+            }
+            match r {
+                Ok(v) => {
+                    // Load more keeps what was unticked; a new name comes ticked
+                    let before: Vec<(String, bool)> = match names.take() {
+                        Some(Ok(list)) => list,
+                        _ => Vec::new(),
+                    };
+                    let list = v
+                        .get("columns")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .take(MAX_QUERIES)
+                        .map(|n| {
+                            let on = before.iter().find(|b| b.0 == n).is_none_or(|b| b.1);
+                            (n.to_string(), on)
+                        })
+                        .collect();
+                    *names = Some(Ok(list));
+                    *record = v.get("kind").and_then(Value::as_str) == Some("record");
+                    *incomplete = v.get("complete").and_then(Value::as_bool) == Some(false);
+                }
+                Err(err) => *names = Some(Err(clip(&err, 600))),
+            }
+        }
         Step::New(g) if g == e.generation => {
             e.busy = false;
             match r {
@@ -913,29 +1007,6 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                 Err(err) => e.problem = Some(clip(&err, 800)),
             }
         }
-        Step::Model(_) => {
-            e.busy = false;
-            match r {
-                Ok(_) => {
-                    e.problem = None;
-                    e.group_edit = None;
-                    let g = e.generation;
-                    app.run(
-                        Call {
-                            id: LIST,
-                            params: json!({}),
-                        },
-                        Then::Pq(Step::Groups(g)),
-                    );
-                }
-                Err(err) => e.problem = Some(clip(&err, 800)),
-            }
-        }
-        Step::Groups(_) => {
-            if let Ok(v) = r {
-                merge_groups(e, &v);
-            }
-        }
         _ => {}
     }
 }
@@ -952,77 +1023,268 @@ fn group_names(v: &Value) -> Vec<String> {
         .collect()
 }
 
-/// A `query.list` answer read after a group or load change: each query of the model keeps its
-/// draft and takes its group, load and source from the model.
-fn merge_groups(e: &mut Editor, v: &Value) {
-    e.groups = group_names(v);
-    for q in v.get("queries").and_then(Value::as_array).into_iter().flatten() {
-        let name = s(q, "name");
-        if let Some(x) = e
-            .queries
-            .iter_mut()
-            .find(|x| x.model_name.as_deref() == Some(name.as_str()))
+/// Whether the window lists group `folder` (names compare without case, as the engine's).
+fn has_group(e: &Editor, folder: &str) -> bool {
+    e.groups.iter().any(|g| g.eq_ignore_ascii_case(folder))
+}
+
+/// `name` with its leading group path `from` replaced by `to` (none: the path dropped), when it
+/// is `from` or one of its subgroups.
+fn moved_path(name: &str, from: &str, to: Option<&str>) -> Option<Option<String>> {
+    let rest = if name.eq_ignore_ascii_case(from) {
+        ""
+    } else {
+        let head = name.get(..from.len())?;
+        let tail = name.get(from.len()..)?;
+        if !head.eq_ignore_ascii_case(from) || !tail.starts_with('\\') {
+            return None;
+        }
+        tail
+    };
+    Some(match (to, rest.strip_prefix('\\')) {
+        (Some(t), _) => Some(format!("{t}{rest}")),
+        (None, Some(r)) => Some(r.to_string()),
+        (None, None) => None,
+    })
+}
+
+/// Group `from` and its subgroups renamed to `to` (none: moved up to the top level), in the
+/// window's list and in its queries' groups.
+fn move_groups(e: &mut Editor, from: &str, to: Option<&str>) {
+    let mut groups: Vec<String> = Vec::with_capacity(e.groups.len());
+    for g in std::mem::take(&mut e.groups) {
+        let g = match moved_path(&g, from, to) {
+            Some(Some(n)) => n,
+            Some(None) => continue,
+            None => g,
+        };
+        if !groups.iter().any(|x| x.eq_ignore_ascii_case(&g)) {
+            groups.push(g);
+        }
+    }
+    e.groups = tree_order(&groups);
+    for q in &mut e.queries {
+        if let Some(g) = q.group.as_deref()
+            && let Some(n) = moved_path(g, from, to)
         {
-            x.group = q.get("group").and_then(Value::as_str).map(str::to_string);
-            x.load = q.get("load").and_then(Value::as_bool).unwrap_or(true);
-            x.source = s(q, "source");
+            q.group = n;
         }
     }
 }
 
-/// Runs a query group or Enable load command on the model (one undo step each, applied at once,
-/// not at Close & Apply); the list's groups follow ([`Step::Model`]).
-pub fn run_model(app: &mut App, id: &'static str, params: Value) {
-    let Some(e) = app.cmd.pq.as_mut() else { return };
-    e.busy = true;
-    e.problem = None;
-    let g = e.generation;
-    app.run(Call { id, params }, Then::Pq(Step::Model(g)));
-}
-
-/// Moves query `qi` (of the model) to `group` (`None`: out of every group).
-pub fn move_to_group(app: &mut App, qi: usize, group: Option<String>) {
-    let Some(name) = app
-        .cmd
-        .pq
-        .as_ref()
-        .and_then(|e| e.queries.get(qi))
-        .and_then(|q| q.model_name.clone())
-    else {
-        return;
-    };
-    run_model(app, SET_GROUP, json!({"name": name, "group": group}));
-}
-
-/// Enable load of query `qi` (of the model) on or off.
-pub fn set_load(app: &mut App, qi: usize, load: bool) {
-    let Some(e) = app.cmd.pq.as_ref() else { return };
-    let Some(name) = e.queries.get(qi).and_then(|q| q.model_name.clone()) else {
-        return;
-    };
-    let mut p = json!({"name": name, "load": load});
-    if let Some(r) = &e.data_root {
-        p["data_root"] = json!(r);
+/// Lists group `folder` and its parents in the window (as the engine creates them).
+fn ensure_group(e: &mut Editor, folder: &str) {
+    let mut path = String::new();
+    for part in folder.split('\\') {
+        if !path.is_empty() {
+            path.push('\\');
+        }
+        path.push_str(part);
+        if !has_group(e, &path) {
+            e.groups.push(path.clone());
+        }
     }
-    run_model(app, SET_LOAD, p);
+    e.groups = tree_order(&e.groups);
 }
 
-/// The group name field's OK: a new group, a renamed group or a move to a new group.
+/// Moves query `qi` to `group` (`None`: out of every group) in the window; Close & Apply
+/// writes it (`query.apply` `moves`).
+pub fn move_to_group(app: &mut App, qi: usize, group: Option<String>) {
+    let Some(e) = app.cmd.pq.as_mut() else { return };
+    // a group named in another case is that group
+    let group = group.map(|g| {
+        e.groups
+            .iter()
+            .find(|x| x.eq_ignore_ascii_case(&g))
+            .cloned()
+            .unwrap_or(g)
+    });
+    if let Some(g) = &group {
+        ensure_group(e, g);
+    }
+    if let Some(q) = e.queries.get_mut(qi) {
+        q.group = group;
+    }
+    e.group_edit = None;
+}
+
+/// Values Expand's Load more reads.
+const EXPAND_MORE: u64 = 100_000;
+
+/// Expand column's list: the nested columns of `column` at the step shown, read from the data
+/// (`query.expand_columns`; `more`: Load more).
+fn read_expand(app: &mut App, column: &str, more: bool) {
+    let Some(e) = app.cmd.pq.as_ref() else { return };
+    let Some(qi) = e.selected else { return };
+    let Some(q) = e.queries.get(qi) else { return };
+    let mut p = json!({"expression": q.draft, "column": column});
+    if let Some(st) = &e.step {
+        p["step"] = json!(st);
+    }
+    if more {
+        p["limit"] = json!(EXPAND_MORE);
+    }
+    let p = with_drafts(e, qi, eval_params(e, q, p));
+    let g = e.generation;
+    app.run(
+        Call {
+            id: EXPAND_COLUMNS,
+            params: p,
+        },
+        Then::Pq(Step::ExpandNames(g, qi, column.to_string())),
+    );
+}
+
+/// The groups of the same parent as `folder` (none: the top level), in the window's order.
+fn siblings(e: &Editor, folder: &str) -> Vec<String> {
+    let parent = |f: &str| f.rsplit_once('\\').map(|(p, _)| p.to_ascii_lowercase());
+    let mine = parent(folder);
+    e.groups.iter().filter(|g| parent(g) == mine).cloned().collect()
+}
+
+/// The window's groups as a tree: each group followed by its subgroups, siblings in the list's
+/// order (a group whose parent is not listed at the top level).
+fn tree_order(groups: &[String]) -> Vec<String> {
+    let lower: Vec<String> = groups.iter().map(|g| g.to_ascii_lowercase()).collect();
+    let parents: Vec<Option<usize>> = lower
+        .iter()
+        .map(|k| {
+            let (p, _) = k.rsplit_once('\\')?;
+            lower.iter().position(|x| x == p)
+        })
+        .collect();
+    let children = |of: Option<usize>| -> Vec<usize> {
+        (0..groups.len())
+            .rev()
+            .filter(|&j| parents.get(j).copied().flatten() == of)
+            .collect()
+    };
+    let mut out = Vec::with_capacity(groups.len());
+    let mut stack = children(None);
+    while let Some(i) = stack.pop() {
+        if out.len() >= groups.len() {
+            break;
+        }
+        if let Some(g) = groups.get(i) {
+            out.push(g.clone());
+        }
+        stack.extend(children(Some(i)));
+    }
+    out
+}
+
+/// Moves group `folder` to place `at` among its sibling groups in the window; Close & Apply
+/// writes it (`query.apply` `groups` `order`).
+pub fn order_group(app: &mut App, folder: &str, at: usize) {
+    let Some(e) = app.cmd.pq.as_mut() else { return };
+    let Some(actual) = e.groups.iter().find(|g| g.eq_ignore_ascii_case(folder)).cloned() else {
+        return;
+    };
+    let mut sibs = siblings(e, &actual);
+    let Some(from) = sibs.iter().position(|g| *g == actual) else {
+        return;
+    };
+    let at = at.min(sibs.len().saturating_sub(1));
+    if from == at {
+        return;
+    }
+    let g = sibs.remove(from);
+    sibs.insert(at, g);
+    // the siblings take their new order in the places they held in the list
+    let mut next = sibs.into_iter();
+    let parent = |f: &str| f.rsplit_once('\\').map(|(p, _)| p.to_ascii_lowercase());
+    let mine = parent(&actual);
+    let reordered: Vec<String> = e
+        .groups
+        .iter()
+        .map(|g| {
+            if parent(g) == mine {
+                next.next().unwrap_or_else(|| g.clone())
+            } else {
+                g.clone()
+            }
+        })
+        .collect();
+    e.groups = tree_order(&reordered);
+    e.group_ops
+        .push(json!({"op": "order", "folder": actual, "position": at}));
+}
+
+/// Enable load of query `qi` on or off in the window; Close & Apply writes it (`query.apply`
+/// `loads`).
+pub fn set_load(app: &mut App, qi: usize, load: bool) {
+    if let Some(q) = app.cmd.pq.as_mut().and_then(|e| e.queries.get_mut(qi)) {
+        q.load = load;
+    }
+}
+
+/// Deletes group `folder` in the window: its queries and subgroups move up a level, none is
+/// deleted; Close & Apply writes it (`query.apply` `groups`).
+pub fn remove_group(app: &mut App, folder: &str) {
+    let Some(e) = app.cmd.pq.as_mut() else { return };
+    let parent = folder.rsplit_once('\\').map(|(p, _)| p.to_string());
+    move_groups(e, folder, parent.as_deref());
+    if let Some(pa) = &parent {
+        ensure_group(e, pa);
+    }
+    e.group_ops.push(json!({"op": "remove", "folder": folder}));
+}
+
+/// The group name field's OK: a new group, a renamed group or a move to a new group, in the
+/// window until Close & Apply.
 pub fn group_done(app: &mut App) {
-    let Some((what, text)) = app.cmd.pq.as_ref().and_then(|e| e.group_edit.clone()) else {
+    let l = app.lang;
+    let Some(e) = app.cmd.pq.as_mut() else { return };
+    let Some((what, text)) = e.group_edit.clone() else {
         return;
     };
     let text = text.trim().to_string();
     if text.is_empty() {
         return;
     }
+    let taken = format!(
+        "{} `{text}`",
+        l.t(
+            "A query group already has the name",
+            "Un groupe de requêtes porte déjà le nom"
+        )
+    );
     match what {
-        GroupEdit::New => run_model(app, GROUP_ADD, json!({"folder": text})),
-        GroupEdit::Rename(folder) => {
-            run_model(app, GROUP_RENAME, json!({"folder": folder, "new_folder": text}));
+        GroupEdit::New => {
+            if has_group(e, &text) {
+                e.problem = Some(taken);
+                return;
+            }
+            ensure_group(e, &text);
+            e.group_ops.push(json!({"op": "add", "folder": text}));
         }
-        GroupEdit::MoveNew(qi) => move_to_group(app, qi, Some(text)),
+        GroupEdit::Rename(folder) => {
+            if !folder.eq_ignore_ascii_case(&text) && has_group(e, &text) {
+                e.problem = Some(taken);
+                return;
+            }
+            if moved_path(&text, &folder, None).is_some() && !folder.eq_ignore_ascii_case(&text) {
+                e.problem = Some(format!(
+                    "{} `{folder}`",
+                    l.t(
+                        "A group cannot move under itself:",
+                        "Un groupe ne peut pas aller sous lui-même :"
+                    )
+                ));
+                return;
+            }
+            move_groups(e, &folder, Some(&text));
+            ensure_group(e, &text);
+            e.group_ops
+                .push(json!({"op": "rename", "folder": folder, "new_folder": text}));
+        }
+        GroupEdit::MoveNew(qi) => {
+            move_to_group(app, qi, Some(text));
+            return;
+        }
     }
+    e.problem = None;
+    e.group_edit = None;
 }
 
 /// Format (Advanced editor, formula bar): the text laid out by `m.format`, nothing applied.
@@ -1123,6 +1385,8 @@ fn new_query(name: String, m: String) -> Query {
         folding: None,
         group: None,
         load: true,
+        model_group: None,
+        model_load: true,
     }
 }
 
@@ -1671,6 +1935,10 @@ fn edit(app: &mut App, id: &'static str, mut params: Value) {
 pub fn transform(app: &mut App, step: Value) {
     let after = app.cmd.pq.as_ref().and_then(|e| e.step.clone());
     let mut p = json!({"step": step});
+    // the step named in the window's language (BIcraft's own French names)
+    if app.lang == Lang::Fr {
+        p["ui_language"] = json!("fr");
+    }
     if let Some(a) = after {
         p["after"] = json!(a);
     }
@@ -1696,12 +1964,39 @@ pub fn apply_call(app: &App) -> Option<Call> {
                 .map(|m| json!({"name": m, "new_name": q.name}))
         })
         .collect();
-    if queries.is_empty() && renamed.is_empty() && e.removed.is_empty() {
+    let moves: Vec<Value> = e
+        .queries
+        .iter()
+        .filter(|q| q.regrouped())
+        .map(|q| json!({"name": q.name, "group": q.group}))
+        .collect();
+    let loads: Vec<Value> = e
+        .queries
+        .iter()
+        .filter(|q| q.load_changed())
+        .map(|q| json!({"name": q.name, "load": q.load}))
+        .collect();
+    if queries.is_empty()
+        && renamed.is_empty()
+        && e.removed.is_empty()
+        && e.group_ops.is_empty()
+        && moves.is_empty()
+        && loads.is_empty()
+    {
         return None;
     }
     let mut p = json!({"queries": queries});
     if !renamed.is_empty() {
         p["renamed"] = json!(renamed);
+    }
+    if !e.group_ops.is_empty() {
+        p["groups"] = json!(e.group_ops);
+    }
+    if !moves.is_empty() {
+        p["moves"] = json!(moves);
+    }
+    if !loads.is_empty() {
+        p["loads"] = json!(loads);
     }
     if !e.removed.is_empty() {
         p["removed"] = json!(e.removed);
@@ -1815,6 +2110,10 @@ enum Act {
     MoveTo(usize, Option<String>),
     /// Enable load of query `n`.
     SetLoad(usize, bool),
+    /// Expand's Load more: the names of more of the column's values.
+    ExpandMore(String),
+    /// Moves a query group to this place among its sibling groups.
+    OrderGroup(String, usize),
 }
 
 impl Act {
@@ -1889,13 +2188,22 @@ fn form_step(e: &Editor, f: &Form) -> Result<Value, String> {
                 "join": join, "column": other})
         }
         Form::Append { other } => json!({"kind": "append", "others": [other]}),
-        Form::Expand { column, columns } => {
-            let names: Vec<&str> = columns
-                .split(',')
-                .map(str::trim)
-                .filter(|x| !x.is_empty())
-                .collect();
-            json!({"kind": "expand", "column": column, "columns": names, "prefix": true})
+        Form::Expand {
+            column,
+            names,
+            prefix,
+            record,
+            ..
+        } => {
+            let picked: Vec<&str> = match names {
+                Some(Ok(list)) => list.iter().filter(|x| x.1).map(|x| x.0.as_str()).collect(),
+                _ => Vec::new(),
+            };
+            if picked.is_empty() {
+                return Err("columns".into());
+            }
+            json!({"kind": "expand", "column": column, "columns": picked, "prefix": prefix,
+                "record": record})
         }
         Form::Split { delimiter, parts } => {
             let n: u64 = parts.trim().parse().map_err(|_| "parts".to_string())?;
@@ -1988,6 +2296,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         acts.extend(more.into_iter().map(Act::of));
                     }
                     EditorTab::View => view_ribbon(ui, &e, l, &mut acts),
+                    EditorTab::Tools => tools_ribbon(ui, &e, l, &mut acts),
                 });
             ui.separator();
             if let Some(c) = e.confirm.clone() {
@@ -2074,11 +2383,18 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             Act::Step(n) => select_step(app, &n),
             Act::Run(step) => transform(app, step),
             Act::Form(f) => {
+                let expand = match &f {
+                    Form::Expand { column, .. } => Some(column.clone()),
+                    _ => None,
+                };
                 if let Some(e) = app.cmd.pq.as_mut() {
                     e.form = Some(f);
                     e.editing = None;
                     e.filter = None;
                     e.problem = None;
+                }
+                if let Some(c) = expand {
+                    read_expand(app, &c, false);
                 }
             }
             Act::SubmitForm => {
@@ -2214,9 +2530,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     e.group_edit = None;
                 }
             }
-            Act::RemoveGroup(folder) => run_model(app, GROUP_REMOVE, json!({"folder": folder})),
+            Act::RemoveGroup(folder) => remove_group(app, &folder),
             Act::MoveTo(qi, group) => move_to_group(app, qi, group),
             Act::SetLoad(qi, load) => set_load(app, qi, load),
+            Act::ExpandMore(c) => read_expand(app, &c, true),
+            Act::OrderGroup(folder, at) => order_group(app, &folder, at),
             Act::Reprofile => {
                 if app.cmd.pq.as_ref().is_some_and(|e| e.profile) {
                     refresh_profile(app);
@@ -2280,6 +2598,29 @@ fn confirm_ui(ui: &mut Ui, e: &mut Editor, c: &Confirm, l: Lang, t: &Tokens, act
                         e.confirm = None;
                     }
                 }
+                Confirm::DiscardAdvanced => {
+                    ui.label(
+                        RichText::new(format!(
+                            "⚠ {}",
+                            l.t(
+                                "The query was changed in the Advanced editor. Discard these changes?",
+                                "La requête a été modifiée dans l'éditeur avancé. Abandonner ces modifications ?"
+                            )
+                        ))
+                        .color(t.text),
+                    );
+                    if ui
+                        .button(l.t("Discard", "Abandonner les modifications"))
+                        .clicked()
+                    {
+                        e.confirm = None;
+                        e.advanced = None;
+                        e.problem = None;
+                    }
+                    if ui.button(l.t("Keep editing", "Continuer l'édition")).clicked() {
+                        e.confirm = None;
+                    }
+                }
             });
         });
 }
@@ -2316,6 +2657,11 @@ fn advanced_ui(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, acts: &mut Vec<
         .unwrap_or_default();
     let busy = e.busy;
     let names = m_names(e, false);
+    let draft = e
+        .selected
+        .and_then(|i| e.queries.get(i))
+        .map(|q| q.draft.clone())
+        .unwrap_or_default();
     let assist = &mut e.m_advanced;
     let Some(text) = e.advanced.as_mut() else { return };
     ui.horizontal(|ui| {
@@ -2358,6 +2704,7 @@ fn advanced_ui(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, acts: &mut Vec<
             );
         });
     let can_format = !busy && !text.trim().is_empty();
+    let unchanged = *text == draft;
     ui.horizontal(|ui| {
         if widgets::primary(ui, l.t("Done", "Terminé"), !busy, "").clicked() && !busy {
             acts.push(Act::AdvancedDone);
@@ -2373,8 +2720,13 @@ fn advanced_ui(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, acts: &mut Vec<
             acts.push(Act::Format(true));
         }
         if ui.button(l.t("Cancel", "Annuler")).clicked() {
-            e.advanced = None;
-            e.problem = None;
+            // changes made here are lost: asked first
+            if unchanged {
+                e.advanced = None;
+                e.problem = None;
+            } else {
+                e.confirm = Some(Confirm::DiscardAdvanced);
+            }
         }
     });
 }
@@ -2815,7 +3167,10 @@ fn ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<Act>) {
                 ) {
                     acts.push(Act::Form(Form::Expand {
                         column: first.clone(),
-                        columns: String::new(),
+                        names: None,
+                        prefix: true,
+                        record: false,
+                        incomplete: false,
                     }));
                 }
                 if tbutton(
@@ -2902,6 +3257,7 @@ fn editor_tabs(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<Act>) {
             (EditorTab::Transform, l.t("Transform", "Transformer")),
             (EditorTab::AddColumn, l.t("Add column", "Ajouter une colonne")),
             (EditorTab::View, l.t("View", "Affichage")),
+            (EditorTab::Tools, l.t("Tools", "Outils")),
         ] {
             let r = ui.selectable_label(e.tab == tab, RichText::new(label).font(theme::bold(13.0)));
             if r.clicked() && e.tab != tab {
@@ -3015,6 +3371,62 @@ fn view_ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<Act>) {
     });
 }
 
+/// The Tools tab: the selected step's diagnostics and native query (`query.diagnose`,
+/// `query.native`), as the step's menu runs them.
+fn tools_ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<Act>) {
+    let step = e.step.clone().filter(|_| !e.busy && e.advanced.is_none());
+    let pick = l.t("Pick a step.", "Choisissez une étape.");
+    // the step's folding indicator says whether a native query is sent
+    let fold = step.as_ref().and_then(|s| {
+        let q = e.selected.and_then(|i| e.queries.get(i))?;
+        match &q.folding {
+            Some(Ok(f)) => f.iter().find(|x| &x.name == s).cloned(),
+            _ => None,
+        }
+    });
+    let native = step.is_some() && fold.as_ref().is_some_and(|f| f.native);
+    ui.horizontal(|ui| {
+        ui.set_height(widgets::RIBBON_H);
+        widgets::group(ui, |ui| {
+            if tbutton(
+                ui,
+                (Icon::Play, BIG),
+                l.t("Diagnose\nstep", "Diagnostiquer\nl'étape"),
+                l.t(
+                    "Evaluate the query at the selected step as a refresh does: time, rows and the requests sent to its sources",
+                    "Évalue la requête à l'étape choisie comme une actualisation : durée, lignes et requêtes envoyées à ses sources",
+                ),
+                step.is_some(),
+                pick,
+            ) && let Some(s) = &step
+            {
+                acts.push(Act::Diagnose(s.clone()));
+            }
+            if tbutton(
+                ui,
+                (Icon::Server, BIG),
+                l.t("View native\nquery", "Afficher la\nrequête native"),
+                l.t(
+                    "The query the source is sent for the selected step",
+                    "La requête envoyée à la source pour l'étape choisie",
+                ),
+                native,
+                if step.is_none() {
+                    pick
+                } else {
+                    l.t(
+                        "This step sends no native query to its source.",
+                        "Cette étape n'envoie pas de requête native à sa source.",
+                    )
+                },
+            ) && let Some(s) = &step
+            {
+                acts.push(Act::Native(s.clone()));
+            }
+        });
+    });
+}
+
 fn formula_bar(ui: &mut Ui, e: &mut Editor, l: Lang, acts: &mut Vec<Act>) {
     let has = e.step.is_some();
     let names = m_names(e, true);
@@ -3102,6 +3514,88 @@ fn field(ui: &mut Ui, label: &str, value: &mut String, width: f32) {
             .desired_width(width),
     )
     .labelled_by(r.id);
+}
+
+/// Expand's list of the nested columns read from the data, each with its check box, "(Select all
+/// columns)" first; "Load more" reads further values when the list may be incomplete.
+fn expand_list(
+    ui: &mut Ui,
+    column: &str,
+    names: &mut Option<Result<Vec<(String, bool)>, String>>,
+    incomplete: bool,
+    l: Lang,
+    t: &Tokens,
+    acts: &mut Vec<Act>,
+) {
+    ui.vertical(|ui| match names {
+        None => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(l.t("Reading the nested columns…", "Lecture des colonnes imbriquées…"));
+            });
+        }
+        Some(Err(err)) => {
+            ui.label(RichText::new(format!("✕ {}", clip(err, 400))).color(t.err));
+        }
+        Some(Ok(list)) if list.is_empty() => {
+            ui.label(
+                RichText::new(format!(
+                    "⚠ {}",
+                    l.t(
+                        "The column holds no nested tables or records to expand.",
+                        "La colonne ne contient aucune table ni aucun enregistrement imbriqué à développer.",
+                    )
+                ))
+                .color(t.warn),
+            );
+        }
+        Some(Ok(list)) => {
+            let mut all = list.iter().all(|x| x.1);
+            if ui
+                .checkbox(
+                    &mut all,
+                    l.t("(Select all columns)", "(Sélectionner toutes les colonnes)"),
+                )
+                .changed()
+            {
+                for x in list.iter_mut() {
+                    x.1 = all;
+                }
+            }
+            egui::ScrollArea::vertical()
+                .id_salt("bicraft-pq-expand")
+                .max_height(160.0)
+                .show(ui, |ui| {
+                    for (name, on) in list.iter_mut() {
+                        ui.checkbox(on, clip(name, 60));
+                    }
+                });
+            if incomplete {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "⚠ {}",
+                            l.t(
+                                "The list may be incomplete.",
+                                "La liste est peut-être incomplète.",
+                            )
+                        ))
+                        .color(t.text_dim),
+                    );
+                    if ui
+                        .button(l.t("Load more", "Charger plus"))
+                        .on_hover_text(l.t(
+                            "Read the names in more of the column's values",
+                            "Lire les noms dans davantage de valeurs de la colonne",
+                        ))
+                        .clicked()
+                    {
+                        acts.push(Act::ExpandMore(column.to_string()));
+                    }
+                });
+            }
+        }
+    });
 }
 
 fn form_ui(ui: &mut Ui, e: &Editor, f: &mut Form, l: Lang, t: &Tokens, acts: &mut Vec<Act>) {
@@ -3224,20 +3718,25 @@ fn form_ui(ui: &mut Ui, e: &Editor, f: &mut Form, l: Lang, t: &Tokens, acts: &mu
                             other,
                         );
                     }
-                    Form::Expand { column, columns } => {
+                    Form::Expand {
+                        column,
+                        names,
+                        prefix,
+                        incomplete,
+                        ..
+                    } => {
                         ui.label(
                             RichText::new(l.t("Expand column", "Développer la colonne"))
                                 .font(theme::bold(13.0)),
                         );
                         ui.label(clip(column, 60));
-                        field(
-                            ui,
+                        expand_list(ui, column, names, *incomplete, l, t, acts);
+                        ui.checkbox(
+                            prefix,
                             l.t(
-                                "Columns (comma-separated)",
-                                "Colonnes (séparées par des virgules)",
+                                "Use original column name as prefix",
+                                "Utiliser le nom de colonne d'origine comme préfixe",
                             ),
-                            columns,
-                            220.0,
                         );
                     }
                     Form::Split { delimiter, parts } => {
@@ -3519,14 +4018,19 @@ fn queries_pane(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, h: f32, acts: 
                 let indent = if e.groups.is_empty() {
                     0.0
                 } else {
-                    ui.label(
-                        RichText::new(format!(
-                            "{} [{}]",
-                            l.t("Other queries", "Autres requêtes"),
-                            others.len()
-                        ))
-                        .font(theme::bold(12.0)),
+                    let r = ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "{} [{}]",
+                                l.t("Other queries", "Autres requêtes"),
+                                others.len()
+                            ))
+                            .font(theme::bold(12.0)),
+                        )
+                        .sense(egui::Sense::hover()),
                     );
+                    // a query dropped here leaves its group
+                    drop_target(ui, e, &r, None, &[], t, acts);
                     12.0
                 };
                 for i in others {
@@ -3596,7 +4100,67 @@ fn group_header(
                 l.t("Query group:", "Groupe de requêtes :")
             ));
         let free = !e.busy;
+        // its place among its sibling groups: Move up / Move down, Alt+Shift+↑ / ↓, or a drag
+        let sibs = siblings(e, folder);
+        let at = sibs.iter().position(|g| g == folder).unwrap_or(0);
+        let last = sibs.len().saturating_sub(1);
+        let r = r.interact(egui::Sense::click_and_drag());
+        r.dnd_set_drag_payload(GroupDrag(folder.to_string()));
+        drop_target(ui, e, &r, Some(folder), &sibs, t, acts);
+        if free && r.has_focus() {
+            let (up, down) = ui.input_mut(|i| {
+                (
+                    i.consume_key(egui::Modifiers::ALT | egui::Modifiers::SHIFT, egui::Key::ArrowUp),
+                    i.consume_key(
+                        egui::Modifiers::ALT | egui::Modifiers::SHIFT,
+                        egui::Key::ArrowDown,
+                    ),
+                )
+            });
+            if up && at > 0 {
+                acts.push(Act::OrderGroup(folder.to_string(), at - 1));
+            }
+            if down && at < last {
+                acts.push(Act::OrderGroup(folder.to_string(), at + 1));
+            }
+        }
         crate::keyboard::context_menu(&r, |ui| {
+            if widgets::small_button(
+                ui,
+                Icon::ChevronUp,
+                l.t("Move up", "Monter"),
+                free && at > 0,
+                false,
+            )
+            .on_hover_text(l.t(
+                "Before the group above it (Alt+Shift+↑)",
+                "Avant le groupe au-dessus (Alt+Maj+↑)",
+            ))
+            .clicked()
+                && free
+                && at > 0
+            {
+                acts.push(Act::OrderGroup(folder.to_string(), at - 1));
+                ui.close();
+            }
+            if widgets::small_button(
+                ui,
+                Icon::ChevronDown,
+                l.t("Move down", "Descendre"),
+                free && at < last,
+                false,
+            )
+            .on_hover_text(l.t(
+                "After the group below it (Alt+Shift+↓)",
+                "Après le groupe en dessous (Alt+Maj+↓)",
+            ))
+            .clicked()
+                && free
+                && at < last
+            {
+                acts.push(Act::OrderGroup(folder.to_string(), at + 1));
+                ui.close();
+            }
             if widgets::small_button(
                 ui,
                 Icon::Rename,
@@ -3631,6 +4195,62 @@ fn group_header(
     });
 }
 
+/// A query row dragged in the queries list (its index).
+#[derive(Debug, Clone, Copy)]
+struct QueryDrag(usize);
+
+/// A query group's row dragged in the queries list (its folder).
+#[derive(Debug, Clone)]
+struct GroupDrag(String);
+
+/// A group's row (`folder`) or the "Other queries" row (none) as a drop target: a query dropped
+/// there moves to that group (out of every group); a sibling group dropped on a group's row takes
+/// its place. The target is outlined while something that can go there hovers it.
+fn drop_target(
+    ui: &Ui,
+    e: &Editor,
+    r: &egui::Response,
+    folder: Option<&str>,
+    sibs: &[String],
+    t: &Tokens,
+    acts: &mut Vec<Act>,
+) {
+    if e.busy {
+        return;
+    }
+    let query_fits = |d: &QueryDrag| {
+        e.queries.get(d.0).is_some_and(|q| match folder {
+            Some(f) => !in_group(q, f),
+            None => q.group.is_some(),
+        })
+    };
+    let group_fits = |d: &GroupDrag| folder.is_some_and(|f| d.0 != f) && sibs.contains(&d.0);
+    let hovered = r.dnd_hover_payload::<QueryDrag>().is_some_and(|d| query_fits(&d))
+        || r.dnd_hover_payload::<GroupDrag>().is_some_and(|d| group_fits(&d));
+    if hovered {
+        ui.painter().rect_stroke(
+            r.rect.expand(1.0),
+            2.0,
+            egui::Stroke::new(2.0, t.ring),
+            egui::StrokeKind::Outside,
+        );
+    }
+    // a release takes whatever is dragged: each kind is taken only when it is the one dragged
+    if r.dnd_hover_payload::<QueryDrag>().is_some()
+        && let Some(d) = r.dnd_release_payload::<QueryDrag>()
+        && query_fits(&d)
+    {
+        acts.push(Act::MoveTo(d.0, folder.map(str::to_string)));
+    }
+    if r.dnd_hover_payload::<GroupDrag>().is_some()
+        && let Some(d) = r.dnd_release_payload::<GroupDrag>()
+        && group_fits(&d)
+        && let Some(at) = folder.and_then(|f| sibs.iter().position(|g| g == f))
+    {
+        acts.push(Act::OrderGroup(d.0.clone(), at));
+    }
+}
+
 /// One query's row of the list, indented by `indent` points.
 fn query_row(ui: &mut Ui, e: &Editor, i: usize, indent: f32, l: Lang, t: &Tokens, acts: &mut Vec<Act>) {
     let Some(q) = e.queries.get(i) else { return };
@@ -3644,7 +4264,7 @@ fn query_row(ui: &mut Ui, e: &Editor, i: usize, indent: f32, l: Lang, t: &Tokens
         };
         icons::paint(ui.painter(), rect, icon, t.text, false);
         let mut label = clip(&q.name, 40);
-        if q.changed() || q.renamed() {
+        if q.changed() || q.renamed() || q.regrouped() || q.load_changed() {
             label.push_str(" *");
         }
         let mut text = RichText::new(label);
@@ -3674,6 +4294,10 @@ fn query_row(ui: &mut Ui, e: &Editor, i: usize, indent: f32, l: Lang, t: &Tokens
         let r = ui
             .selectable_label(e.selected == Some(i), text)
             .on_hover_text(tip);
+        // dragged onto a group's row (or Other queries) it moves there; Move to group is the
+        // keyboard's way
+        let r = r.interact(egui::Sense::click_and_drag());
+        r.dnd_set_drag_payload(QueryDrag(i));
         if r.clicked() {
             acts.push(Act::Query(i));
         }
@@ -3685,15 +4309,12 @@ fn query_row(ui: &mut Ui, e: &Editor, i: usize, indent: f32, l: Lang, t: &Tokens
     });
 }
 
-/// Move to group and Enable load of a query's menu, for a query of the model (a new query is in
-/// the model after Close & Apply). Both change the model at once, one undo step each.
+/// Move to group and Enable load of a query's menu. Both wait in the window (the query marked
+/// changed) until Close & Apply writes them; closing without applying drops them.
 fn group_menu(ui: &mut Ui, e: &Editor, i: usize, l: Lang, acts: &mut Vec<Act>) {
     let Some(q) = e.queries.get(i) else { return };
-    let in_model = !e.busy && q.model_name.is_some();
-    let why = l.t(
-        "Close & Apply first: the query is not in the model yet",
-        "Fermer et appliquer d'abord : la requête n'est pas encore dans le modèle",
-    );
+    let in_model = !e.busy;
+    let why = l.t("The window is busy", "La fenêtre est occupée");
     let _ = ui
         .add_enabled_ui(in_model, |ui| {
             ui.menu_button(l.t("Move to group", "Déplacer vers le groupe"), |ui| {

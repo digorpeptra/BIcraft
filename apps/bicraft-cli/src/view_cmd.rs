@@ -17,8 +17,8 @@
 //! The page's exports (a visual's More options › Export data, the page bar's Export to PDF) come
 //! the same way as `export_data` and `export_pdf` actions: they run `visual.export_data` and
 //! `report.export_pdf` on the session (so the report's export setting and the reader's slicers
-//! and selections apply) into a temporary file, which the viewer then offers to the page at
-//! `/api/download/<id>` ([`export`]).
+//! and selections apply; `Session::export_view`), which return the file instead of writing it,
+//! and the viewer offers it to the page at `/api/download/<id>` ([`export`]).
 //!
 //! The page has an "Open in Power BI Desktop" button (`--no-open-button` removes it): it asks the
 //! viewer to open the session's saved file with the OS default application
@@ -33,7 +33,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bicraft_engine::watch::{POLL, Watcher, data_pending};
@@ -509,10 +509,7 @@ fn serve_interactions(
     let mut left = None;
     let mut next = handle.next_interaction(wait);
     while let Some(i) = next {
-        if matches!(
-            i.action.get("action").and_then(Value::as_str),
-            Some("export_data" | "export_pdf")
-        ) {
+        if bicraft_engine::is_view_export(&i.action) {
             // an export changes nothing the page shows: answered without a new snapshot
             let result = export(handle, session, &i.action);
             i.respond(result);
@@ -532,78 +529,20 @@ fn serve_interactions(
     left
 }
 
-/// Exports run so far (each one's temporary file has its own name).
-static EXPORTS: AtomicU64 = AtomicU64::new(0);
-
-/// An export the page asked for: `{action: "export_data", page?, visual, kind?, format?}` runs
-/// `visual.export_data`, `{action: "export_pdf", page?, pages?: "current"|"all"}` runs
-/// `report.export_pdf` (the page given, or every page that is not hidden), each into a file of
-/// the temporary folder that is read, removed and offered to the page. Answers the command's
-/// result without its local `path`, plus `download` (the URL the page fetches) and `name`.
+/// An export the page asked for (`bicraft_engine::view_export_request`: `export_data` runs
+/// `visual.export_data`, `export_pdf` runs `report.export_pdf`) under the session's view state,
+/// returned instead of written and offered to the page. Answers the command's result plus
+/// `download` (the URL the page fetches) and `name`.
 fn export(handle: &ViewHandle, session: &mut Session, a: &Value) -> Result<Value, String> {
-    let text = |k: &str| -> Result<Option<&str>, String> {
-        match a.get(k) {
-            None | Some(Value::Null) => Ok(None),
-            Some(Value::String(t)) => Ok(Some(t.as_str())),
-            Some(_) => Err(format!("`{k}` must be a string")),
-        }
-    };
-    let (id, ext, mut params) = match text("action")? {
-        Some("export_data") => {
-            let visual = text("visual")?.ok_or("`visual` is required")?;
-            let format = match text("format")? {
-                None | Some("csv") => "csv",
-                Some("xlsx") => "xlsx",
-                Some(_) => return Err("`format` must be \"csv\" or \"xlsx\"".into()),
-            };
-            let mut p = json!({"visual": visual, "format": format});
-            if let Some(page) = text("page")? {
-                p["page"] = json!(page);
-            }
-            if let Some(kind) = text("kind")? {
-                p["kind"] = json!(kind);
-            }
-            ("visual.export_data", format, p)
-        }
-        Some("export_pdf") => {
-            let pages = match (text("pages")?, text("page")?) {
-                (Some("all"), _) => json!("all"),
-                (None | Some("current"), Some(page)) => json!([page]),
-                (None | Some("current"), None) => json!("current"),
-                (Some(_), _) => return Err("`pages` must be \"current\" or \"all\"".into()),
-            };
-            ("report.export_pdf", "pdf", json!({"pages": pages}))
-        }
-        _ => return Err("unknown export (`export_data` or `export_pdf`)".into()),
-    };
-    let dir = std::env::temp_dir().join(format!("bicraft-view-export-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create the export folder: {e}"))?;
-    let n = EXPORTS.fetch_add(1, Ordering::Relaxed);
-    let out = dir.join(format!("export-{n}.{ext}"));
-    params["out"] = json!(out.display().to_string());
-    let result = session.execute(id, &params);
-    let bytes = std::fs::read(&out);
-    let _ = std::fs::remove_file(&out);
-    let mut result = result?;
-    let bytes = bytes.map_err(|e| format!("cannot read the exported file: {e}"))?;
-    // Desktop's own default names: `data` for a visual's data, the report's title for a PDF
-    let stem = match id {
-        "report.export_pdf" => result
-            .get("title")
-            .and_then(Value::as_str)
-            .filter(|t| !t.trim().is_empty())
-            .unwrap_or("report")
-            .to_string(),
-        _ => "data".to_string(),
-    };
-    let name = format!("{stem}.{ext}");
+    let (id, params) = bicraft_engine::view_export_request(a)?;
+    let e = session.export_view(&session.interactions, id, &params)?;
+    let mut result = e.result;
     let url = handle
-        .offer_download(&name, bytes)
+        .offer_download(&e.name, e.bytes)
         .ok_or("the file cannot be offered to the page (more than 64 MB)")?;
     if let Some(o) = result.as_object_mut() {
-        o.remove("path");
         o.insert("download".into(), json!(url));
-        o.insert("name".into(), json!(name));
+        o.insert("name".into(), json!(e.name));
     }
     Ok(result)
 }

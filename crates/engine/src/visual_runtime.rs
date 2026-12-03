@@ -91,6 +91,10 @@ const FR: &[(&str, &str)] = &[
     ("Bin size", "Largeur d'un intervalle"),
     ("Bins", "Intervalles"),
     ("Bold", "Affirmé"),
+    (
+        "Break each measure down by category",
+        "Détailler chaque mesure par catégorie",
+    ),
     ("Boxes", "Boîtes"),
     ("By category", "Par catégorie"),
     ("By rule", "Par règle"),
@@ -107,6 +111,21 @@ const FR: &[(&str, &str)] = &[
     ("Connectors", "Connecteurs"),
     ("Counts", "Nombres"),
     ("Cumulative", "Cumulé"),
+    ("Combination matrix", "Matrice des combinaisons"),
+    ("Five sets or more", "Cinq ensembles ou plus"),
+    ("Four largest sets", "Les quatre plus grands ensembles"),
+    ("Steps", "Étapes"),
+    ("Small multiples", "Petits multiples"),
+    ("Image URL", "URL de l'image"),
+    ("Source node color", "Couleur du nœud source"),
+    ("Destination node color", "Couleur du nœud de destination"),
+    ("Step 1 node color", "Couleur du nœud de l'étape 1"),
+    ("Step 2 node color", "Couleur du nœud de l'étape 2"),
+    ("Step 3 node color", "Couleur du nœud de l'étape 3"),
+    ("Step 4 node color", "Couleur du nœud de l'étape 4"),
+    ("Density curve", "Courbe de densité"),
+    ("Notches", "Encoches"),
+    ("Violins", "Violons"),
     ("Data labels", "Étiquettes de données"),
     ("Date", "Date"),
     ("Dates", "Dates"),
@@ -195,6 +214,13 @@ const FR: &[(&str, &str)] = &[
     ("Series 4", "Série 4"),
     ("Series 5", "Série 5"),
     ("Series 6", "Série 6"),
+    ("Series 7", "Série 7"),
+    ("Series 8", "Série 8"),
+    ("Series 9", "Série 9"),
+    ("Series 10", "Série 10"),
+    ("Series 11", "Série 11"),
+    ("Series 12", "Série 12"),
+    ("Series colors", "Couleurs des séries"),
     ("Set", "Ensemble"),
     ("Sets", "Ensembles"),
     ("Shadow", "Ombre"),
@@ -205,11 +231,13 @@ const FR: &[(&str, &str)] = &[
     ("Show the trend", "Afficher la tendance"),
     ("Show values", "Afficher les valeurs"),
     ("Slope chart", "Graphique de pente"),
+    ("Small multiples", "Multiples"),
     ("Source", "Source"),
     ("Spacing", "Espacement"),
     ("Spec", "Spécification"),
     ("Spec (JSON)", "Spécification (JSON)"),
     ("Stack the series", "Empiler les séries"),
+    ("Stack to 100 %", "Empiler à 100 %"),
     ("Start", "Début"),
     ("Style", "Style"),
     (
@@ -262,6 +290,8 @@ const FR: &[(&str, &str)] = &[
     ("Categories", "Catégories"),
     ("Cell size", "Taille des cellules"),
     ("Color rule", "Règle de couleur"),
+    ("Second color rule", "Deuxième règle de couleur"),
+    ("Third color rule", "Troisième règle de couleur"),
     ("Density", "Densité"),
     ("Details", "Détails"),
     ("Emphasized series", "Série mise en avant"),
@@ -305,6 +335,9 @@ const FR: &[(&str, &str)] = &[
     ("X axis", "Axe X"),
     ("X value", "Valeur X"),
     ("Y axis", "Axe Y"),
+    ("Position", "Position"),
+    ("Top", "Haut"),
+    ("Bottom", "Bas"),
     ("Y value", "Valeur Y"),
     // the text settings (`textsettings.ts`)
     ("Bold text", "Texte en gras"),
@@ -512,7 +545,19 @@ pub(crate) const TEXT_PROPS: &[(&str, &str, &str, &str, TextKind, &str)] = {
 /// [`localize`]).
 pub(crate) fn text_objects() -> serde_json::Map<String, Value> {
     let mut objects = serde_json::Map::new();
-    for (object, property, _, _, kind, display) in TEXT_PROPS {
+    add_text_objects(&mut objects, &["labels", "x", "xTitle", "y", "yTitle", "legend"]);
+    objects
+}
+
+/// Adds to `objects` (a visual's `capabilities.json` objects) the text settings' properties of
+/// the text elements `parts` (`labels`, `x`, `xTitle`, `y`, `yTitle`, `legend`): an object the
+/// visual already has (its own Data labels or Legend) keeps its name and its own properties,
+/// and takes the ones it lacks.
+pub(crate) fn add_text_objects(objects: &mut serde_json::Map<String, Value>, parts: &[&str]) {
+    for (object, property, part, _, kind, display) in TEXT_PROPS {
+        if !parts.contains(part) {
+            continue;
+        }
         let o = objects.entry((*object).to_string()).or_insert_with(|| {
             let name = match *object {
                 "labels" => "Data labels",
@@ -531,10 +576,11 @@ pub(crate) fn text_objects() -> serde_json::Map<String, Value> {
             TextKind::Decimals => json!({"integer": true}),
         };
         if let Some(props) = o.get_mut("properties").and_then(Value::as_object_mut) {
-            props.insert((*property).into(), json!({"displayName": display, "type": ty}));
+            props
+                .entry((*property).to_string())
+                .or_insert_with(|| json!({"displayName": display, "type": ty}));
         }
     }
-    objects
 }
 
 /// A text setting's value as the Spec layout takes it (`textsettings.ts` `valueOf`), from its

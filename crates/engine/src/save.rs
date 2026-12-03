@@ -510,7 +510,7 @@ pub(crate) fn file_save_as(s: &mut Session, p: &Value) -> Result<Value, String> 
     // The new file holds its own data (or none): an explicit cache_abf belonged to the old one.
     s.cache_abf = None;
     // a new project gets the DAX query tabs (a project saved under another name included)
-    if let Some(w) = crate::dax_queries::into_new_project(s) {
+    for w in crate::dax_queries::into_new_project(s) {
         push_warning(&mut out, w);
     }
     Ok(out)
@@ -571,6 +571,11 @@ fn file_save_inner(s: &mut Session, p: &Value) -> Result<Value, String> {
                     format!("the model and the report were saved, but the DAX queries could not be: {e}")
                 })?;
             }
+            if s.tmdl_scripts.dirty {
+                bicraft_pbip::write_tmdl_scripts(project, &s.tmdl_scripts.queries).map_err(|e| {
+                    format!("the model and the report were saved, but the TMDL scripts could not be: {e}")
+                })?;
+            }
             match project.model_format {
                 ModelFormat::Tmsl => "pbip-tmsl",
                 _ => "pbip-tmdl",
@@ -603,6 +608,7 @@ fn file_save_inner(s: &mut Session, p: &Value) -> Result<Value, String> {
     }
     if matches!(s.source, Some(Source::Project { .. })) {
         s.dax_queries.dirty = false;
+        s.tmdl_scripts.dirty = false;
     } else {
         warnings.extend(crate::dax_queries::save(s)?);
     }
@@ -784,7 +790,7 @@ pub(crate) fn project_new(s: &mut Session, p: &Value) -> Result<Value, String> {
         }
         o.insert("warnings".into(), warnings);
     }
-    if let Some(w) = queries_warning {
+    for w in queries_warning {
         push_warning(&mut out, w);
     }
     Ok(out)

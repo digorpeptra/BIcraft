@@ -1,5 +1,5 @@
-// BIcraft Sankey (docs/formats/chart-pack.md "Sankey"): one level of weighted links from a
-// source to a destination, nodes in columns by their longest path from a node without incoming
+// BIcraft Sankey (docs/formats/chart-pack.md "Sankey"): weighted links from a source to a
+// destination, through the row's steps when it has some (each consecutive pair a link), nodes in columns by their longest path from a node without incoming
 // links, node heights proportional to the larger of their incoming and outgoing flows, links as
 // ribbons between cubic Bézier edges, the order within each column set by a fixed number of
 // barycentre sweeps. A link that skips columns runs through a waypoint in each column between
@@ -12,11 +12,13 @@
 // bars, labels bolder in Bold. The TypeScript twin of crates/render/src/chart_pack/sankey.rs.
 "use strict";
 
-import { Out, PAD, cellLabel, cellNum, cellText, est, fit, highlighted, hlNum, lookOfInput, optBool, optColor, optNum, optionsOf, poly, rect, rowsOf, text } from "./kit";
+import { Out, PAD, cellLabel, cellNum, cellText, dressed, est, fit, highlighted, hlNum, lookOfInput, optBool, optColor, optNum, optionsOf, poly, rect, rowsOf, shownOr, text, textIn } from "./kit";
 import { bar, bold, color as colorOf, dim, part, pushCard, textW } from "./runtime/style";
 
 /** Most link rows read. */
 export const MAX_ROWS = 3000;
+/** Most step fields (the `steps` role) between a row's source and destination. */
+export const MAX_STEPS = 4;
 /** Most distinct nodes (sources and destinations). */
 export const MAX_NODES = 100;
 /** Most distinct source and destination pairs. */
@@ -29,6 +31,30 @@ export const STEPS = 16;
 export const FIXED_LINK = "#8C8C8C";
 /** Nodes with a colour option (`nodeColor1` … `nodeColor12`), in the order seen. */
 export const NODE_COLORS = 12;
+/** Most node colours by value read (`nodeColors`). */
+export const MAX_NAMED_COLORS = 1000;
+
+/**
+ * The nodes' colours by value (`nodeColors`: `[[cell, "#RRGGBB"], …]`, the format pane's colour
+ * of a node, saved with the node's value as its selector): each node's text to its colour, the
+ * first one for a text kept.
+ */
+export function namedColors(o: any): { [name: string]: string } {
+    const out: { [name: string]: string } = Object.create(null);
+    const list: any[] = Array.isArray(o.nodeColors) ? o.nodeColors : [];
+    for (let i = 0; i < list.length && i < MAX_NAMED_COLORS; i++) {
+        const pair = list[i];
+        const c = Array.isArray(pair) ? pair[1] : undefined;
+        if (typeof c !== "string" || !/^#[0-9A-Fa-f]{6}$/.test(c)) {
+            continue;
+        }
+        const name = cellText(pair[0]);
+        if (name !== "" && !(name in out)) {
+            out[name] = c.toUpperCase();
+        }
+    }
+    return out;
+}
 
 interface SNode {
     name: string;
@@ -173,7 +199,40 @@ function note(n: number, fr: boolean): string {
     return n === 1 ? "1 link in a cycle not drawn" : `${n} links in cycles not drawn`;
 }
 
-/** Lays out `{rows: [[source, destination, weight]], options, lang}` in a `w`×`h` visual. */
+/**
+ * The path of a row: its source (cell 0), its non-empty steps (cells 3 …, at most MAX_STEPS), its
+ * destination (cell 1), each with its cell index and its text; empty when the source or the
+ * destination is.
+ */
+export function pathOf(r: any[]): { cell: number; text: string }[] {
+    const s = cellText(r[0]);
+    const d = cellText(r[1]);
+    if (s === "" || d === "") {
+        return [];
+    }
+    const out = [{ cell: 0, text: s }];
+    for (let k = 3; k < 3 + MAX_STEPS; k++) {
+        const t = cellText(r[k]);
+        if (t !== "") {
+            out.push({ cell: k, text: t });
+        }
+    }
+    out.push({ cell: 1, text: d });
+    return out;
+}
+
+/** Whether the path of a row runs straight from `s` to `t` (one of its links). */
+export function pathLinks(r: any[], s: string, t: string): boolean {
+    const p = pathOf(r);
+    for (let k = 0; k + 1 < p.length; k++) {
+        if (p[k].text === s && p[k + 1].text === t) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/** Lays out `{rows: [[source, destination, weight, step…]], options, lang}` in a `w`×`h` visual. */
 export function layoutSankey(input: any, w: number, h: number): Out {
     const o = optionsOf(input);
     const nodeW = optNum(o, "nodeWidth", 2, 60, 12);
@@ -181,11 +240,12 @@ export function layoutSankey(input: any, w: number, h: number): Out {
     const opacity = optNum(o, "linkOpacity", 5, 100, 40) / 100;
     const mode = o.linkColor === "destination" ? "destination" : o.linkColor === "fixed" ? "fixed" : "source";
     const fixed = optColor(o, "linkFill", FIXED_LINK);
-    const showLabels = optBool(o, "showLabels", true);
     const fr = !!input && input.lang === "fr";
     const k = lookOfInput(input);
-    // 11 in Minimal, a step larger with the modern look's value labels
-    const size = optNum(o, "fontSize", 8, 20, 11 + k.value - 10);
+    // the nodes' names: 11 in Minimal, a step larger with the modern look's value labels
+    const tl = textIn(input, "labels", optNum(o, "fontSize", 8, 20, 11 + k.value - 10), k.label);
+    const showLabels = shownOr(tl, optBool(o, "showLabels", true));
+    const size = tl.set.size;
     const out: Out = { prims: [], hits: [] };
     const p = out.prims;
     const nodes: SNode[] = [];
@@ -206,35 +266,39 @@ export function layoutSankey(input: any, w: number, h: number): Out {
     };
     const rows = rowsOf(input, MAX_ROWS);
     for (let i = 0; i < rows.length; i++) {
-        const s = cellText(rows[i][0]);
-        const d = cellText(rows[i][1]);
         const v = cellNum(rows[i][2]);
-        if (v === null || s === "" || d === "" || v <= 0) {
+        if (v === null || v <= 0) {
             continue;
         }
-        const si = nodeOf(s, () => cellLabel(input, 0, rows[i][0]), i);
-        if (si === undefined) {
-            continue;
-        }
-        const ti = nodeOf(d, () => cellLabel(input, 1, rows[i][1]), i);
-        if (ti === undefined) {
-            continue;
-        }
-        const key = si + "|" + ti;
-        let li = linkIx.get(key);
-        if (li === undefined) {
-            if (links.length >= MAX_LINKS) {
-                continue;
+        // the row's nodes in order, then each consecutive pair a link of its weight (a node past
+        // MAX_NODES ends the row's path there)
+        const hops: number[] = [];
+        for (const step of pathOf(rows[i])) {
+            const x = nodeOf(step.text, () => cellLabel(input, step.cell, rows[i][step.cell]), i);
+            if (x === undefined) {
+                break;
             }
-            li = links.length;
-            linkIx.set(key, li);
-            links.push({ s: si, t: ti, value: 0, first: i, kept: true, sy: 0, ty: 0, hops: [], hl: null });
+            hops.push(x);
         }
-        links[li].value += v;
-        const hv = hlNum(input, i);
-        if (hv !== null) {
-            const q = links[li].hl;
-            links[li].hl = (q === null ? 0 : q) + hv;
+        for (let k = 0; k + 1 < hops.length; k++) {
+            const si = hops[k];
+            const ti = hops[k + 1];
+            const key = si + "|" + ti;
+            let li = linkIx.get(key);
+            if (li === undefined) {
+                if (links.length >= MAX_LINKS) {
+                    continue;
+                }
+                li = links.length;
+                linkIx.set(key, li);
+                links.push({ s: si, t: ti, value: 0, first: i, kept: true, sy: 0, ty: 0, hops: [], hl: null });
+            }
+            links[li].value += v;
+            const hv = hlNum(input, i);
+            if (hv !== null) {
+                const q = links[li].hl;
+                links[li].hl = (q === null ? 0 : q) + hv;
+            }
         }
     }
     const lit = highlighted(input);
@@ -444,9 +508,16 @@ export function layoutSankey(input: any, w: number, h: number): Out {
         }
     }
     const xOf = (col: number) => x0 + col * step;
-    // a node takes the look's palette colour by its order seen, or its colour option when one is
-    // set (the first twelve); its links coloured by it follow
-    const color = (i: number) => (i < NODE_COLORS ? optColor(o, "nodeColor" + (i + 1), colorOf(k, i)) : colorOf(k, i));
+    // a node takes its colour by value when one is set, else its colour option by place (the first
+    // twelve), else the look's palette colour by its order seen; its links coloured by it follow
+    const named = namedColors(o);
+    const color = (i: number) => {
+        const n = nodes[i];
+        if (n && n.name in named) {
+            return named[n.name];
+        }
+        return i < NODE_COLORS ? optColor(o, "nodeColor" + (i + 1), colorOf(k, i)) : colorOf(k, i);
+    };
     pushCard(p, k, w, h);
     // each ribbon's column-to-column pieces, their bounding boxes first: the labels keep clear
     const pieces: { box: number[]; pts: number[][] }[] = [];
@@ -597,9 +668,9 @@ export function layoutSankey(input: any, w: number, h: number): Out {
                 p.push(rect(pick[0] - 2, pick[1] - 1, wd + 4, size + 2, k.surface, 0.85));
             }
             if (pick === left) {
-                p.push(textW(nx - 4, lb.y, lb.label, size, k.label, "end", 0, weight));
+                p.push(dressed(textW(nx - 4, lb.y, lb.label, size, k.label, "end", 0, weight), tl));
             } else {
-                p.push(textW(nx + nodeW + 4, lb.y, lb.label, size, k.label, "start", 0, weight));
+                p.push(dressed(textW(nx + nodeW + 4, lb.y, lb.label, size, k.label, "start", 0, weight), tl));
             }
         }
     }

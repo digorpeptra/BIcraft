@@ -58,7 +58,7 @@ fn type_arg(v: &Value) -> Res<MType> {
 }
 
 /// A type argument of the given kind (`record type`, `table type`, …).
-fn kind_arg(v: &Value, kind: Kind, what: &str) -> Res<MType> {
+pub(crate) fn kind_arg(v: &Value, kind: Kind, what: &str) -> Res<MType> {
     let t = type_arg(v)?;
     if t.kind == kind { Ok(t) } else { conv_err(v, what) }
 }
@@ -102,7 +102,7 @@ pub(crate) fn function_type(f: &Func) -> MType {
                 .collect(),
             returns: MType::any(),
         }),
-        Func::Native(Native::Typed(t, _)) => (**t).clone(),
+        Func::Native(Native::Typed(t, _) | Native::ScalarVector(t, _)) => (**t).clone(),
         Func::Native(_) | Func::Connector(_) => MType::prim(Kind::Function),
     }
 }

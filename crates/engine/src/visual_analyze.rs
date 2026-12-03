@@ -477,7 +477,10 @@ impl Ctx<'_> {
         let rows: Vec<Vec<Value>> = match cand {
             Cand::Measure(m) => return self.score_measure(&name, m),
             Cand::Column(f) => {
-                let ty = column_type(self.model, f);
+                // a bin or group column already holds ranges: never cut into bins again
+                let grouped = matches!(f, FieldRef::Column { table, column }
+                    if crate::groups::is_group_column(self.model, table, column));
+                let ty = column_type(self.model, f).filter(|_| !grouped);
                 let int = ty == Some(DataType::Int64);
                 let decimal = matches!(ty, Some(DataType::Double | DataType::Decimal));
                 if decimal && self.bins > 0 {
@@ -897,7 +900,8 @@ fn opt_num(p: &Value, key: &str) -> Result<Option<f64>, String> {
 /// distribution shows the field's share under every point (100% stacked columns, the field as
 /// the legend); another measure is shown beside the analyzed one by the axis. A pair is its first
 /// field filtered to its second field's member; the point's other columns (a legend) filter the
-/// visual to their values. A field grouped into bins has no field a visual can show: refused.
+/// visual to their values. A field grouped into bins is shown through a bin group column of as
+/// many equal ranges (`column.group`), added in the same edit unless the table has it.
 pub(crate) fn visual_add_analysis(s: &mut Session, p: &Value) -> Result<Value, String> {
     allow(
         p,
@@ -946,35 +950,49 @@ pub(crate) fn visual_add_analysis(s: &mut Session, p: &Value) -> Result<Value, S
             (r, c)
         }
         None => list
-            .iter()
-            .enumerate()
-            .find(|(_, c)| c.get("kind").and_then(Value::as_str) != Some("binned"))
-            .map(|(i, c)| (i as u64 + 1, c.clone()))
-            .ok_or_else(|| {
-                format!(
-                    "the analysis found {found} explanation(s), none a visual can show (a field grouped \
-                     into bins has no field that shows its ranges)"
-                )
-            })?,
+            .first()
+            .map(|c| (1, c.clone()))
+            .ok_or_else(|| format!("the analysis found {found} explanation(s)"))?,
     };
     let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
     let ckind = text(&c, "kind");
     let field = text(&c, "field");
-    if ckind == "binned" {
-        return Err(format!(
-            "the explanation ranked {rank} groups {field} into bins, which no field of a visual can \
-             show: add the visual of another rank, or pass bins: 0"
-        ));
-    }
     let fields: Vec<String> = c
         .get("fields")
         .and_then(Value::as_array)
         .map(|l| l.iter().filter_map(Value::as_str).map(str::to_string).collect())
         .unwrap_or_default();
-    let first = fields
+    let mut first = fields
         .first()
         .cloned()
         .ok_or("internal: an explanation without its field")?;
+    // a field grouped into bins is shown through a bin group column (column.group) of as many
+    // equal ranges between the column's own minimum and maximum: (table, column, bin column,
+    // bins, whether the table already has it)
+    let binned = if ckind == "binned" {
+        let count = c
+            .pointer("/bins/bins")
+            .and_then(Value::as_u64)
+            .filter(|n| *n >= 1)
+            .ok_or("internal: a binned explanation without its number of bins")?;
+        let model = s.model.as_ref().ok_or("no model is open")?;
+        let Some(FieldRef::Column { table, column: col }) = crate::refs::resolve_field(Some(model), &first)
+            .ok()
+            .map(|r| r.field)
+        else {
+            return Err(format!("internal: the binned field {first} is not a column"));
+        };
+        let name = format!("{col} ({count} bins)");
+        let exists = model.table(&table).is_some_and(|t| {
+            t.columns
+                .iter()
+                .any(|x| !x.is_row_number() && x.name.eq_ignore_ascii_case(&name))
+        });
+        first = crate::refs::field_text(&column(&table, &name));
+        Some((table, col, name, count, exists))
+    } else {
+        None
+    };
     let measure = text(&a, "measure");
     let axis = text(&a, "axis");
     let page = text(&a, "page");
@@ -1033,6 +1051,12 @@ pub(crate) fn visual_add_analysis(s: &mut Session, p: &Value) -> Result<Value, S
         None => format!("{measure} · {field} · {axis}"),
     };
     let out = crate::parameters::atomic(s, |s| {
+        if let Some((table, col, name, count, false)) = &binned {
+            crate::groups::group(
+                s,
+                &json!({"table": table, "column": col, "name": name, "kind": "bin", "bin_count": count}),
+            )?;
+        }
         let (px, py) = match (x, y) {
             (Some(x), Some(y)) => (x, y),
             _ => {
@@ -1082,6 +1106,13 @@ pub(crate) fn visual_add_analysis(s: &mut Session, p: &Value) -> Result<Value, S
                       "measure": measure, "point": a.get("point")},
         "rank": rank,
         "explanation": c,
+        "bin_column": binned.as_ref().map(|(table, col, name, count, exists)| json!({
+            "column": crate::refs::field_text(&column(table, name)),
+            "grouped_column": crate::refs::field_text(&column(table, col)),
+            "bins": count,
+            "added": !exists,
+            "note": "equal ranges between the column's own minimum and maximum: they can differ from the analysis's ranges, taken under the analyzed visual's filters",
+        })),
         "estimate": "BIcraft's own ranking and choice of chart (docs/analyze-point.md), not Power BI's result",
     }))
 }

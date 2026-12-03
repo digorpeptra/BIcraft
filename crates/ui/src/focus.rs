@@ -399,6 +399,22 @@ pub fn menu(app: &mut App, ui: &mut Ui, visual: &str) {
         app.interact(json!({"action": "spotlight", "page": page, "visual": target}));
         ui.close();
     }
+    // key influencers: BIcraft's own estimate instead of the placeholder (checked while on;
+    // every key influencers visual of the view follows it)
+    if ty == "keyDriversVisual" {
+        let on = app
+            .loaded
+            .as_ref()
+            .and_then(|l| l.snap.pointer("/interaction/key_influencers"))
+            .and_then(Value::as_str)
+            == Some("estimate");
+        let label = l.t("Show BIcraft's estimate", "Afficher l'estimation de BIcraft");
+        if ui.selectable_label(on, label).clicked() {
+            let mode = if on { "placeholder" } else { "estimate" };
+            app.interact(json!({"action": "key_influencers", "mode": mode}));
+            ui.close();
+        }
+    }
     // Show as a table: a visual with data (not a slicer)
     let has_fields = v
         .get("fields")

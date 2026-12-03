@@ -10,8 +10,18 @@
 //! anew by the TMDL writer, as Script writes one; a script that does not parse gets its error and
 //! Go to, as Apply's).
 //!
-//! The tabs and their text are pure view state, kept per document ([`crate::ribbon::DocUi`]);
-//! only Script, Apply and Format reach the engine.
+//! Problems (`tmdl.check`, run a moment after typing stops): the script's syntax errors, unknown
+//! `ref`s and DAX diagnostics, each with its line and column (a click puts the cursor there; the
+//! first error underlined in the editor). Preview (`tmdl.check` too): what Apply would change,
+//! each object with the lines it loses (`-`) and gains (`+`) against the model. The editor colours
+//! the script ([`crate::tmdl_text`]) with the theme's syntax tokens.
+//!
+//! The tabs are kept per document ([`crate::ribbon::DocUi`]) and handed to the session a moment
+//! after they change (`tmdl.set_scripts`), so a save writes them into a PBIP project's
+//! `TMDLScripts` folder; a project's saved tabs come back when it opens (`tmdl_scripts` of the
+//! snapshot).
+
+use std::hash::{Hash, Hasher};
 
 use egui::text::{CCursor, CCursorRange};
 use egui::{CornerRadius, Id, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
@@ -27,10 +37,25 @@ use crate::widgets;
 
 /// Script TMDL (the model, or the objects picked).
 pub const SCRIPT: &str = "tmdl.script";
+/// The Model ribbon's group of the view's commands, shown while the view is.
+pub const GROUP: &str = "TMDL";
 /// Apply.
 pub const APPLY: &str = "tmdl.apply";
 /// Format.
 pub const FORMAT: &str = "tmdl.format";
+/// Problems and Preview.
+pub const CHECK: &str = "tmdl.check";
+/// The tabs to the session (what a save writes).
+pub const SET: &str = "tmdl.set_scripts";
+/// How long the text stays unchanged before it is checked, and the tabs before they are handed
+/// to the session.
+const CHECK_AFTER: f64 = 0.5;
+const SYNC_AFTER: f64 = 1.5;
+/// Height of the Problems and Preview pane.
+const PANE_H: f32 = 190.0;
+/// Most problems listed, and lines a preview diffs.
+const MAX_PROBLEMS: usize = 200;
+const MAX_DIFF_LINES: usize = 2000;
 /// Most script tabs of one document.
 pub const MAX_TABS: usize = 64;
 /// Longest tab name, in characters.
@@ -50,6 +75,51 @@ pub enum Step {
     Apply(u64),
     /// Format of the tab (by id) whose text had this hash.
     Format(u64, u64),
+    /// `tmdl.check` of the tab (by id) whose text had this hash.
+    Check(u64, u64),
+    /// The tabs handed to the session.
+    Sync,
+}
+
+/// The Problems or the Preview pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pane {
+    Problems,
+    Preview,
+}
+
+/// A problem of the script (`tmdl.check`): an error or a warning, where it is (from 1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Problem {
+    pub error: bool,
+    pub line: usize,
+    pub column: usize,
+    pub message: String,
+}
+
+/// What Apply would do to one object (`tmdl.check`'s `changes`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Change {
+    /// The TMDL object type (`measure`, `kpi`, …).
+    pub kind: String,
+    pub name: String,
+    pub table: Option<String>,
+    /// `added`, `replaced` or `renamed`.
+    pub action: String,
+    /// The old name of a renamed object.
+    pub from: Option<String>,
+    /// The object as the model has it, and as Apply would leave it.
+    pub before: Option<String>,
+    pub after: Option<String>,
+}
+
+/// The last check of a tab's text.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Checked {
+    pub problems: Vec<Problem>,
+    pub changes: Vec<Change>,
+    /// Apply would succeed without `force`.
+    pub applies: bool,
 }
 
 /// The answer of the last Apply.
@@ -69,6 +139,22 @@ pub struct ScriptTab {
     pub text: String,
     pub applying: bool,
     pub note: Option<Note>,
+    /// The last `tmdl.check` of the text, and the text hash it was for.
+    pub check: Option<(u64, Checked)>,
+    /// The text hash being checked (or checked), and the hash and time of the last change seen.
+    checking: Option<u64>,
+    seen: Option<u64>,
+    changed_at: f64,
+}
+
+impl ScriptTab {
+    /// The last check, while the text is the one checked.
+    pub fn current_check(&self) -> Option<&Checked> {
+        self.check
+            .as_ref()
+            .filter(|(h, _)| *h == crate::dax_query::hash_of(&self.text))
+            .map(|(_, c)| c)
+    }
 }
 
 /// The view's state for one document.
@@ -93,6 +179,17 @@ pub struct TmdlView {
     pub sel: Option<(u64, std::ops::Range<usize>)>,
     /// A Paste waiting for the clipboard (tab id, the read's slot).
     pub paste: Option<(u64, crate::canvas::ClipSlot)>,
+    /// The Problems or Preview pane shown.
+    pub pane: Option<Pane>,
+    /// The snapshot's `tmdl_scripts.generation` the tabs were loaded from (`None`: not yet; the
+    /// tabs are then not handed to the session).
+    pub loaded: Option<u64>,
+    /// The tabs hash the session has, and the hash and time of the last change seen.
+    synced: Option<u64>,
+    seen: Option<u64>,
+    changed_at: f64,
+    /// The editor's coloured text, by the hash of what it was laid out from.
+    job: Option<(u64, egui::text::LayoutJob)>,
 }
 
 impl TmdlView {
@@ -126,10 +223,67 @@ impl TmdlView {
             text,
             applying: false,
             note: None,
+            check: None,
+            checking: None,
+            seen: None,
+            changed_at: 0.0,
         });
         self.active = self.tabs.len() - 1;
         self.focus = true;
         true
+    }
+
+    /// A hash of the tabs' names and texts and of the tab shown.
+    pub fn tabs_hash(&self) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for t in &self.tabs {
+            t.name.hash(&mut h);
+            t.text.hash(&mut h);
+        }
+        self.active_tab().map(|t| t.name.as_str()).hash(&mut h);
+        h.finish()
+    }
+
+    /// `tmdl.set_scripts`'s parameters for the tabs.
+    pub fn set_params(&self) -> Value {
+        json!({
+            "tabs": self.tabs.iter().map(|t| json!({"name": t.name, "text": t.text})).collect::<Vec<_>>(),
+            "default_tab": self.active_tab().map(|t| t.name.clone()),
+        })
+    }
+
+    /// Replaces the tabs with the file's (`tmdl_scripts` of a snapshot), the default one shown;
+    /// an empty first tab when it has none.
+    pub fn load(&mut self, ts: &Value, l: Lang) {
+        self.tabs.clear();
+        self.renaming = None;
+        self.job = None;
+        for t in ts
+            .get("tabs")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .take(MAX_TABS)
+        {
+            let Some(name) = t.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let text = t.get("text").and_then(Value::as_str).unwrap_or("");
+            if self.add(l, text.to_string())
+                && let Some(last) = self.tabs.last_mut()
+            {
+                last.name = name.chars().take(MAX_NAME).collect();
+            }
+        }
+        self.ensure(l);
+        let default = ts.get("default_tab").and_then(Value::as_str);
+        self.active = default
+            .and_then(|d| self.tabs.iter().position(|t| t.name.eq_ignore_ascii_case(d)))
+            .unwrap_or(0);
+        self.loaded = ts.get("generation").and_then(Value::as_u64);
+        let h = self.tabs_hash();
+        self.synced = Some(h);
+        self.seen = Some(h);
     }
 
     /// A script: in the tab shown when its text is blank, else in a new tab (Desktop's rule).
@@ -221,12 +375,183 @@ pub fn char_at(text: &str, line: usize, col: usize) -> usize {
     text.chars().count()
 }
 
+/// Loads the file's tabs when the snapshot comes from a newly opened file.
+pub fn adopt(app: &mut App) {
+    let Some(ts) = app
+        .loaded
+        .as_ref()
+        .and_then(|x| x.snap.get("tmdl_scripts").cloned())
+    else {
+        return;
+    };
+    let generation = ts.get("generation").and_then(Value::as_u64);
+    if generation.is_none() || app.cmd.tmdl.loaded == generation {
+        return;
+    }
+    app.cmd.tmdl.load(&ts, app.lang);
+}
+
+/// Hands the tabs to the session when they differ from what it has (before a save, and a moment
+/// after they change).
+pub fn flush(app: &mut App) {
+    adopt(app);
+    let v = &app.cmd.tmdl;
+    if v.loaded.is_none() || v.tabs.is_empty() || crate::ribbon::state(app, SET).is_err() {
+        return;
+    }
+    let h = v.tabs_hash();
+    if v.synced == Some(h) {
+        return;
+    }
+    let params = v.set_params();
+    app.cmd.tmdl.synced = Some(h);
+    app.run(Call { id: SET, params }, Then::Tmdl(Step::Sync));
+}
+
+/// The timed work of the view: the tabs to the session [`SYNC_AFTER`] after they change, the
+/// shown tab's text checked [`CHECK_AFTER`] after it changes.
+fn tick(app: &mut App, now: f64, ctx: &egui::Context) {
+    let v = &mut app.cmd.tmdl;
+    let h = v.tabs_hash();
+    if v.seen != Some(h) {
+        v.seen = Some(h);
+        v.changed_at = now;
+    }
+    if v.loaded.is_some() && v.synced != Some(h) {
+        let wait = SYNC_AFTER - (now - v.changed_at);
+        if wait > 0.0 {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait.min(2.0)));
+        } else {
+            flush(app);
+        }
+    }
+    let check_ok = crate::ribbon::state(app, CHECK).is_ok();
+    let v = &mut app.cmd.tmdl;
+    let Some(tab) = v.tabs.get_mut(v.active) else {
+        return;
+    };
+    let th = crate::dax_query::hash_of(&tab.text);
+    if tab.seen != Some(th) {
+        tab.seen = Some(th);
+        tab.changed_at = now;
+    }
+    if tab.checking == Some(th) {
+        return;
+    }
+    if tab.text.trim().is_empty() || !check_ok {
+        tab.checking = Some(th);
+        tab.check = Some((th, Checked::default()));
+        return;
+    }
+    let wait = CHECK_AFTER - (now - tab.changed_at);
+    if wait > 0.0 {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait.min(1.0)));
+        return;
+    }
+    check_now(app);
+}
+
+/// Checks the tab shown now (`tmdl.check`), unless its text was checked already.
+fn check_now(app: &mut App) {
+    let v = &mut app.cmd.tmdl;
+    let Some(tab) = v.tabs.get_mut(v.active) else {
+        return;
+    };
+    let th = crate::dax_query::hash_of(&tab.text);
+    if tab.checking == Some(th) || tab.text.trim().is_empty() {
+        return;
+    }
+    tab.checking = Some(th);
+    let (id, script) = (tab.id, tab.text.clone());
+    let sent = app.run(
+        Call {
+            id: CHECK,
+            params: json!({"script": script}),
+        },
+        Then::Tmdl(Step::Check(id, th)),
+    );
+    if !sent && let Some(t) = app.cmd.tmdl.by_id(id) {
+        t.checking = None;
+    }
+}
+
+/// Preview: the pane showing what Apply would change, the tab shown checked now when its text
+/// was not.
+pub fn preview(app: &mut App) {
+    let l = app.lang;
+    app.cmd.tmdl.ensure(l);
+    if app.cmd.tmdl.active_tab().is_none_or(|t| t.text.trim().is_empty()) {
+        app.status = l
+            .t(
+                "Script objects or write a TMDL script first.",
+                "Scriptez d'abord des objets ou écrivez un script TMDL.",
+            )
+            .to_string();
+        return;
+    }
+    app.cmd.tmdl.pane = Some(Pane::Preview);
+    check_now(app);
+}
+
+/// `tmdl.check`'s answer as a [`Checked`].
+fn checked_of(v: &Value) -> Checked {
+    let s = |o: &Value, k: &str| o.get(k).and_then(Value::as_str).map(str::to_string);
+    let n = |o: &Value, k: &str| {
+        o.get(k)
+            .and_then(Value::as_u64)
+            .and_then(|x| usize::try_from(x).ok())
+            .unwrap_or(1)
+    };
+    let list = |k: &str| v.get(k).and_then(Value::as_array).cloned().unwrap_or_default();
+    Checked {
+        problems: list("problems")
+            .iter()
+            .take(MAX_PROBLEMS)
+            .map(|p| Problem {
+                error: p.get("severity").and_then(Value::as_str) != Some("warning"),
+                line: n(p, "line"),
+                column: n(p, "column"),
+                message: match (s(p, "object"), s(p, "message")) {
+                    (Some(o), Some(m)) => format!("{o}: {m}"),
+                    (_, m) => m.unwrap_or_default(),
+                },
+            })
+            .collect(),
+        changes: list("changes")
+            .iter()
+            .map(|c| Change {
+                kind: s(c, "kind").unwrap_or_default(),
+                name: s(c, "name").unwrap_or_default(),
+                table: s(c, "table"),
+                action: s(c, "action").unwrap_or_default(),
+                from: s(c, "from"),
+                before: s(c, "before"),
+                after: s(c, "after"),
+            })
+            .collect(),
+        applies: v.get("applies").and_then(Value::as_bool).unwrap_or(false),
+    }
+}
+
 /// Script TMDL and Apply, from the ribbon, the palette and the menus: Script fills the view (the
-/// whole model without objects), Apply without a script applies the tab shown.
+/// whole model without objects), Apply without a script applies the tab shown; Preview without a
+/// script previews it; Keep TMDL script tabs without tabs hands the view's tabs over.
 pub fn intercept(app: &mut App, id: &str, params: &Value) -> bool {
     match id {
+        SET if params.get("tabs").is_none() => {
+            app.cmd.tmdl.synced = None;
+            flush(app);
+            true
+        }
+        CHECK if params.get("script").is_none() => {
+            app.show_tab(View::Tmdl);
+            adopt(app);
+            preview(app);
+            true
+        }
         SCRIPT => {
             app.show_tab(View::Tmdl);
+            adopt(app);
             app.run(
                 Call {
                     id: SCRIPT,
@@ -238,11 +563,13 @@ pub fn intercept(app: &mut App, id: &str, params: &Value) -> bool {
         }
         APPLY if params.get("script").is_none() => {
             app.show_tab(View::Tmdl);
+            adopt(app);
             apply(app);
             true
         }
         FORMAT if params.get("script").is_none() => {
             app.show_tab(View::Tmdl);
+            adopt(app);
             format(app);
             true
         }
@@ -314,8 +641,38 @@ pub fn format(app: &mut App) {
 pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
     let l = app.lang;
     match step {
+        Step::Sync => {
+            if let Err(e) = r {
+                // sent again after the next change
+                app.cmd.tmdl.synced = None;
+                app.status = crate::app::clip(&e, 400);
+            }
+        }
+        Step::Check(id, h) => {
+            let Some(t) = app.cmd.tmdl.by_id(id) else {
+                return;
+            };
+            match r {
+                Ok(v) => t.check = Some((h, checked_of(&v))),
+                Err(e) => {
+                    t.check = Some((
+                        h,
+                        Checked {
+                            problems: vec![Problem {
+                                error: true,
+                                line: 1,
+                                column: 1,
+                                message: crate::app::clip(&e, 400),
+                            }],
+                            ..Checked::default()
+                        },
+                    ));
+                }
+            }
+        }
         Step::Script => match r {
             Ok(v) => {
+                adopt(app);
                 let text = v.get("script").and_then(Value::as_str).unwrap_or("").to_string();
                 if !app.cmd.tmdl.put(l, text) {
                     app.status = l
@@ -436,18 +793,32 @@ enum Act {
     ScriptModel,
     Copy,
     Format,
+    Preview,
+    Problems,
 }
 
 /// The view: the tool bar, the editor, the last Apply's answer, the tab strip.
 pub fn show(app: &mut App, ui: &mut Ui) {
     let l = app.lang;
     let t = Tokens::of(app.prefs.theme);
+    adopt(app);
     app.cmd.tmdl.ensure(l);
+    let now = ui.input(|i| i.time);
+    tick(app, now, ui.ctx());
     crate::dax_query_tools::poll_paste(app, crate::dax_query_tools::Pad::Tmdl);
     let find_h = if app.cmd.tmdl.find.is_some() { FIND_H } else { 0.0 };
     let rect = ui.max_rect();
     let bar = Rect::from_min_size(rect.min, vec2(rect.width(), BAR_H));
     let strip = Rect::from_min_max(pos2(rect.min.x, rect.max.y - TABS_H), rect.max);
+    let pane_h = if app.cmd.tmdl.pane.is_some() {
+        PANE_H.min((rect.height() * 0.45).max(60.0))
+    } else {
+        0.0
+    };
+    let pane = Rect::from_min_max(
+        pos2(rect.min.x, strip.min.y - pane_h),
+        pos2(rect.max.x, strip.min.y),
+    );
     let note_h = if app.cmd.tmdl.active_tab().is_some_and(|q| q.note.is_some()) {
         64.0
     } else {
@@ -457,7 +828,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         pos2(rect.min.x + 12.0, bar.max.y + 8.0 + find_h),
         pos2(
             (rect.max.x - 12.0).max(rect.min.x + 52.0),
-            (strip.min.y - 8.0 - note_h).max(bar.max.y + 48.0 + find_h),
+            (pane.min.y - 8.0 - note_h).max(bar.max.y + 48.0 + find_h),
         ),
     );
     let mut act = Act::None;
@@ -479,10 +850,17 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     if note_h > 0.0 {
         let r = Rect::from_min_max(
             pos2(editor.min.x, editor.max.y + 6.0),
-            pos2(editor.max.x, strip.min.y - 4.0),
+            pos2(editor.max.x, pane.min.y - 4.0),
         );
         let mut nui = ui.new_child(egui::UiBuilder::new().max_rect(r));
         note_ui(app, &mut nui);
+    }
+    if pane_h > 0.0 {
+        ui.painter().rect_filled(pane, CornerRadius::ZERO, t.chrome);
+        ui.painter()
+            .hline(pane.x_range(), pane.min.y + 0.5, Stroke::new(1.0, t.separator));
+        let mut pui = ui.new_child(egui::UiBuilder::new().max_rect(pane.shrink2(vec2(12.0, 4.0))));
+        pane_ui(app, &mut pui);
     }
     ui.painter().rect_filled(strip, CornerRadius::ZERO, t.chrome);
     ui.painter()
@@ -491,6 +869,15 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     tab_strip(app, &mut sui);
     match act {
         Act::None => {}
+        Act::Preview => preview(app),
+        Act::Problems => {
+            let v = &mut app.cmd.tmdl;
+            v.pane = if v.pane == Some(Pane::Problems) {
+                None
+            } else {
+                Some(Pane::Problems)
+            };
+        }
         Act::Apply => apply(app),
         Act::Format => format(app),
         Act::ScriptModel => crate::ribbon::invoke(app, SCRIPT, json!({})),
@@ -510,6 +897,14 @@ fn tool_bar(app: &mut App, ui: &mut Ui, act: &mut Act) {
     let apply_ok = crate::ribbon::state(app, APPLY);
     let script_ok = crate::ribbon::state(app, SCRIPT);
     let format_ok = crate::ribbon::state(app, FORMAT);
+    let check_ok = crate::ribbon::state(app, CHECK);
+    let pane = app.cmd.tmdl.pane;
+    let problems = app
+        .cmd
+        .tmdl
+        .active_tab()
+        .and_then(ScriptTab::current_check)
+        .map_or(0, |c| c.problems.len());
     let empty = app.cmd.tmdl.active_tab().is_none_or(|q| q.text.trim().is_empty());
     let applying = app.cmd.tmdl.active_tab().is_some_and(|q| q.applying);
     ui.horizontal_centered(|ui| {
@@ -572,6 +967,40 @@ fn tool_bar(app: &mut App, ui: &mut Ui, act: &mut Act) {
         if r.on_hover_text(tip).clicked() && can {
             *act = Act::Format;
         }
+        let can = check_ok.is_ok() && !empty;
+        let r = widgets::small_button(
+            ui,
+            Icon::Compare,
+            l.t("Preview", "Aperçu"),
+            can,
+            pane == Some(Pane::Preview),
+        );
+        let tip = match &check_ok {
+            Err(e) => e.clone(),
+            Ok(()) => l
+                .t(
+                    "What Apply would change in the model, object by object",
+                    "Ce qu'Appliquer changerait dans le modèle, objet par objet",
+                )
+                .to_string(),
+        };
+        if r.on_hover_text(tip).clicked() && can {
+            *act = Act::Preview;
+        }
+        let label = match l {
+            Lang::En => format!("Problems ({problems})"),
+            Lang::Fr => format!("Problèmes ({problems})"),
+        };
+        let icon = if problems > 0 { Icon::Warning } else { Icon::Check };
+        let r = widgets::small_button(ui, icon, &label, true, pane == Some(Pane::Problems));
+        if r.on_hover_text(l.t(
+            "Show or hide the script's problems",
+            "Afficher ou masquer les problèmes du script",
+        ))
+        .clicked()
+        {
+            *act = Act::Problems;
+        }
         crate::dax_query_tools::edit_buttons(app, ui, crate::dax_query_tools::Pad::Tmdl);
         if applying {
             ui.spinner();
@@ -586,34 +1015,32 @@ pub fn editor_id(tab_id: u64) -> Id {
     Id::unique(("bicraft-tmdl-editor", tab_id))
 }
 
-/// The text of `text` in the code font, the find row's matches marked.
-fn marked_job(text: &str, t: &Tokens, wrap: f32, marks: &[crate::formula::Mark]) -> egui::text::LayoutJob {
-    let mut job = egui::text::LayoutJob::default();
-    job.wrap.max_width = wrap;
-    let plain = egui::TextFormat {
-        font_id: crate::formula::mono(),
-        color: t.text,
-        ..Default::default()
-    };
-    let mut from = 0;
-    for m in marks {
-        let (Some(before), Some(hit)) = (text.get(from..m.range.start), text.get(m.range.clone())) else {
-            continue;
-        };
-        job.append(before, 0.0, plain.clone());
-        job.append(
-            hit,
-            0.0,
-            egui::TextFormat {
-                background: m.background,
-                underline: Stroke::new(1.0, m.line),
-                ..plain.clone()
-            },
-        );
-        from = m.range.end;
+/// The script in the code font with the TMDL colours ([`crate::tmdl_text`]), the first error
+/// underlined and the find row's matches marked.
+fn tmdl_job(
+    text: &str,
+    t: &Tokens,
+    under: Option<std::ops::Range<usize>>,
+    wrap: f32,
+    marks: &[crate::formula::Mark],
+) -> egui::text::LayoutJob {
+    crate::formula::job_pieces(text, crate::tmdl_text::pieces(text), t, under, wrap, marks)
+}
+
+/// The bytes the first error of `check` underlines in `text`: from its line and column to the
+/// end of the word there (one character at least).
+fn first_error(text: &str, check: Option<&Checked>) -> Option<std::ops::Range<usize>> {
+    let p = check?.problems.iter().find(|p| p.error)?;
+    let start = crate::dax_text::byte_of_char(text, char_at(text, p.line, p.column));
+    let rest = text.get(start..)?;
+    let mut len = rest
+        .char_indices()
+        .find(|(_, c)| c.is_whitespace())
+        .map_or(rest.len(), |(i, _)| i);
+    if len == 0 {
+        len = rest.chars().next().map_or(0, char::len_utf8);
     }
-    job.append(text.get(from..).unwrap_or(""), 0.0, plain);
-    job
+    (len > 0).then(|| start..start + len)
 }
 
 /// The editor of the tab shown, in the code font; the find row's matches marked.
@@ -642,12 +1069,20 @@ fn editor_ui(app: &mut App, ui: &mut Ui, rect: Rect) {
     let reveal = v.reveal.take();
     let focused = ctx.memory(|m| m.has_focus(id));
     let find = v.find.clone().filter(|f| !f.needle.is_empty());
+    let dark = t.dark;
     let TmdlView {
-        tabs, active, sel, ..
+        tabs,
+        active,
+        sel,
+        job,
+        ..
     } = v;
     let Some(tab) = tabs.get_mut(*active) else {
         return;
     };
+    // the first error of the last check, while the text is the one checked
+    let checked_hash = tab.check.as_ref().map(|(h, _)| *h);
+    let under = first_error(&tab.text, tab.current_check());
     egui::Frame::NONE
         .fill(t.field_bg)
         .stroke(Stroke::new(1.0, if focused { t.ring } else { t.border }))
@@ -660,13 +1095,28 @@ fn editor_ui(app: &mut App, ui: &mut Ui, rect: Rect) {
                 .max_height(rect.height() - 14.0)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    // the coloured text, laid out again only when the text, the width, the theme,
+                    // the underline or the find changes
                     let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
                         let s = buf.as_str();
-                        let tk = Tokens::get(ui.ctx());
-                        let marks = crate::dax_query_tools::marks(find.as_ref(), s, &tk);
-                        ui.fonts_mut(|f| f.layout_job(marked_job(s, &tk, wrap, &marks)))
+                        let sh = crate::dax_query::hash_of(s);
+                        let under = under.clone().filter(|u| u.end <= s.len() && checked_hash == Some(sh));
+                        let mut hs = std::collections::hash_map::DefaultHasher::new();
+                        sh.hash(&mut hs);
+                        wrap.to_bits().hash(&mut hs);
+                        dark.hash(&mut hs);
+                        under.hash(&mut hs);
+                        find.hash(&mut hs);
+                        let key = hs.finish();
+                        if job.as_ref().is_none_or(|(k, _)| *k != key) {
+                            let tk = Tokens::get(ui.ctx());
+                            let marks = crate::dax_query_tools::marks(find.as_ref(), s, &tk);
+                            *job = Some((key, tmdl_job(s, &tk, under, wrap, &marks)));
+                        }
+                        let laid = job.as_ref().map(|(_, j)| j.clone()).unwrap_or_default();
+                        ui.fonts_mut(|f| f.layout_job(laid))
                     };
-                    let mut edit = egui::TextEdit::multiline(&mut tab.text)
+                    let o = egui::TextEdit::multiline(&mut tab.text)
                         .id(id)
                         .font(crate::formula::mono())
                         .code_editor()
@@ -676,12 +1126,9 @@ fn editor_ui(app: &mut App, ui: &mut Ui, rect: Rect) {
                         .hint_text(l.t(
                             "Script TMDL from the Data pane or the Model explorer, or write createOrReplace and the objects under it",
                             "Scriptez du TMDL depuis le volet Données ou l'Explorateur de modèle, ou écrivez createOrReplace et les objets dessous",
-                        ));
-                    // the plain editor unless matches are to be marked
-                    if find.is_some() {
-                        edit = edit.layouter(&mut layouter);
-                    }
-                    let o = edit.show(ui);
+                        ))
+                        .layouter(&mut layouter)
+                        .show(ui);
                     o.response.response.widget_info(|| {
                         egui::WidgetInfo::labeled(egui::Role::TextInput, true, l.t("TMDL script", "Script TMDL"))
                     });
@@ -744,6 +1191,262 @@ fn note_ui(app: &mut App, ui: &mut Ui) {
             });
         });
     if let Some((line, col)) = go {
+        v.goto = Some(char_at(&tab.text, line, col));
+        v.focus = true;
+    }
+}
+
+/// One line of a preview: kept (` `), lost (`-`) or gained (`+`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffSign {
+    Same,
+    Removed,
+    Added,
+}
+
+/// The lines `before` loses and `after` gains, in order (a longest common subsequence of the
+/// lines; past [`MAX_DIFF_LINES`] lines on either side, every line of `before` lost and every
+/// line of `after` gained).
+pub fn diff_lines<'a>(before: &'a str, after: &'a str) -> Vec<(DiffSign, &'a str)> {
+    let a: Vec<&str> = before.lines().collect();
+    let b: Vec<&str> = after.lines().collect();
+    if a.len() > MAX_DIFF_LINES || b.len() > MAX_DIFF_LINES {
+        let mut out: Vec<(DiffSign, &str)> = a.iter().map(|l| (DiffSign::Removed, *l)).collect();
+        out.extend(b.iter().map(|l| (DiffSign::Added, *l)));
+        return out;
+    }
+    // lengths of the common subsequences of the suffixes
+    let w = b.len() + 1;
+    let mut table = vec![0u32; (a.len() + 1) * w];
+    for i in (0..a.len()).rev() {
+        for j in (0..b.len()).rev() {
+            let v = if a.get(i) == b.get(j) {
+                table
+                    .get((i + 1) * w + j + 1)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_add(1)
+            } else {
+                let down = table.get((i + 1) * w + j).copied().unwrap_or(0);
+                let right = table.get(i * w + j + 1).copied().unwrap_or(0);
+                down.max(right)
+            };
+            if let Some(slot) = table.get_mut(i * w + j) {
+                *slot = v;
+            }
+        }
+    }
+    let at = |i: usize, j: usize| table.get(i * w + j).copied().unwrap_or(0);
+    let (mut i, mut j) = (0, 0);
+    let mut out = Vec::with_capacity(a.len().max(b.len()));
+    while i < a.len() || j < b.len() {
+        match (a.get(i), b.get(j)) {
+            (Some(x), Some(y)) if x == y => {
+                out.push((DiffSign::Same, *x));
+                i += 1;
+                j += 1;
+            }
+            (Some(x), Some(_)) if at(i + 1, j) >= at(i, j + 1) => {
+                out.push((DiffSign::Removed, *x));
+                i += 1;
+            }
+            (_, Some(y)) => {
+                out.push((DiffSign::Added, *y));
+                j += 1;
+            }
+            (Some(x), None) => {
+                out.push((DiffSign::Removed, *x));
+                i += 1;
+            }
+            (None, None) => break,
+        }
+    }
+    out
+}
+
+/// `added`, `replaced`, `renamed` in the window's language.
+fn action_word(action: &str, l: Lang) -> &'static str {
+    match action {
+        "added" => l.t("Added", "Ajouté"),
+        "renamed" => l.t("Renamed", "Renommé"),
+        _ => l.t("Replaced", "Remplacé"),
+    }
+}
+
+/// A change's title: `Added measure Sales[Total]`, `Renamed table Orders (was Sales)`.
+pub fn change_title(c: &Change, l: Lang) -> String {
+    let name = match &c.table {
+        Some(t) if c.kind != "table" && !c.name.is_empty() => format!("{t}[{}]", c.name),
+        Some(t) if c.name.is_empty() => t.clone(),
+        _ => c.name.clone(),
+    };
+    let mut s = format!("{} {} {name}", action_word(&c.action, l), c.kind);
+    if let Some(from) = &c.from {
+        s.push_str(&match l {
+            Lang::En => format!(" (was {from})"),
+            Lang::Fr => format!(" (avant : {from})"),
+        });
+    }
+    s
+}
+
+/// The Problems or the Preview pane of the tab shown: its header (the two panes and Close),
+/// then the problems (a click goes to the line) or the changes with their lines.
+fn pane_ui(app: &mut App, ui: &mut Ui) {
+    let l = app.lang;
+    let t = Tokens::of(app.prefs.theme);
+    let v = &mut app.cmd.tmdl;
+    let Some(pane) = v.pane else { return };
+    let Some(tab) = v.tabs.get(v.active) else {
+        return;
+    };
+    let check = tab.current_check().cloned();
+    let pending = check.is_none() && !tab.text.trim().is_empty();
+    let count = check.as_ref().map_or(0, |c| c.problems.len());
+    let mut go = None;
+    let mut show = Some(pane);
+    ui.horizontal(|ui| {
+        let label = match l {
+            Lang::En => format!("Problems ({count})"),
+            Lang::Fr => format!("Problèmes ({count})"),
+        };
+        if widgets::tab(ui, &label, pane == Pane::Problems, false).clicked() {
+            show = Some(Pane::Problems);
+        }
+        if widgets::tab(ui, l.t("Preview", "Aperçu"), pane == Pane::Preview, false).clicked() {
+            show = Some(Pane::Preview);
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let (cr, cresp) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
+            if cresp.hovered() {
+                ui.painter().rect_filled(cr, CornerRadius::same(4), t.hover);
+            }
+            icons::paint(ui.painter(), cr.shrink(5.0), Icon::Close, t.text_dim, false);
+            let tip = l.t("Close the pane", "Fermer le volet");
+            cresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
+            if cresp.on_hover_text(tip).clicked() {
+                show = None;
+            }
+        });
+    });
+    egui::ScrollArea::vertical()
+        .id_salt(("bicraft-tmdl-pane", tab.id, pane == Pane::Preview))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            if pending {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new(l.t("Checking…", "Vérification…")).color(t.text_dim));
+                });
+                return;
+            }
+            let Some(c) = check else {
+                ui.label(RichText::new(l.t("Nothing to check.", "Rien à vérifier.")).color(t.text_dim));
+                return;
+            };
+            match pane {
+                Pane::Problems => {
+                    if c.problems.is_empty() {
+                        ui.horizontal(|ui| {
+                            let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                            icons::paint(ui.painter(), r, Icon::Check, t.ok, false);
+                            ui.label(
+                                RichText::new(l.t("No problems found.", "Aucun problème détecté."))
+                                    .color(t.text),
+                            );
+                        });
+                    }
+                    for p in &c.problems {
+                        let (icon, ink, word) = if p.error {
+                            (Icon::Warning, t.err, l.t("Error", "Erreur"))
+                        } else {
+                            (Icon::Info, t.warn, l.t("Warning", "Avertissement"))
+                        };
+                        let at = match l {
+                            Lang::En => format!("Line {}, column {}", p.line, p.column),
+                            Lang::Fr => format!("Ligne {}, colonne {}", p.line, p.column),
+                        };
+                        let row = ui.horizontal(|ui| {
+                            let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                            icons::paint(ui.painter(), r, icon, ink, false);
+                            ui.label(RichText::new(word).font(theme::bold(12.0)).color(t.text));
+                            ui.label(RichText::new(&at).color(t.text_dim));
+                            ui.add(egui::Label::new(RichText::new(&p.message).color(t.text)).truncate());
+                        });
+                        let full = format!("{word}: {at}: {}", p.message);
+                        let r = ui.interact(
+                            row.response.rect,
+                            ui.scope_id().with((
+                                "bicraft-tmdl-problem",
+                                tab.id,
+                                p.line,
+                                p.column,
+                                &p.message,
+                            )),
+                            Sense::click(),
+                        );
+                        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &full));
+                        if r.hovered() {
+                            ui.painter().rect_stroke(
+                                row.response.rect.expand(1.0),
+                                CornerRadius::same(3),
+                                Stroke::new(1.0, t.border),
+                                egui::StrokeKind::Outside,
+                            );
+                        }
+                        if r.on_hover_text(&full).clicked() {
+                            go = Some((p.line, p.column));
+                        }
+                    }
+                }
+                Pane::Preview => {
+                    if !c.applies {
+                        ui.horizontal(|ui| {
+                            let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                            icons::paint(ui.painter(), r, Icon::Warning, t.err, false);
+                            ui.label(
+                                RichText::new(l.t(
+                                    "Apply would fail: see Problems.",
+                                    "Appliquer échouerait : voir Problèmes.",
+                                ))
+                                .color(t.err_text),
+                            );
+                        });
+                    }
+                    if c.changes.is_empty() && c.applies {
+                        ui.label(RichText::new(l.t("No change.", "Aucune modification.")).color(t.text_dim));
+                    }
+                    for ch in &c.changes {
+                        ui.label(
+                            RichText::new(change_title(ch, l))
+                                .font(theme::bold(12.0))
+                                .color(t.text),
+                        );
+                        let before = ch.before.as_deref().unwrap_or("");
+                        let after = ch.after.as_deref().unwrap_or("");
+                        for (sign, line) in diff_lines(before, after) {
+                            let (mark, color) = match sign {
+                                DiffSign::Same => ("  ", t.text_dim),
+                                DiffSign::Removed => ("- ", t.err_text),
+                                DiffSign::Added => ("+ ", t.text),
+                            };
+                            let text = format!("{mark}{line}");
+                            let mut rt = RichText::new(text).font(crate::formula::mono()).color(color);
+                            if sign == DiffSign::Removed {
+                                rt = rt.strikethrough();
+                            }
+                            ui.label(rt);
+                        }
+                        ui.add_space(6.0);
+                    }
+                }
+            }
+        });
+    let v = &mut app.cmd.tmdl;
+    v.pane = show;
+    if let Some((line, col)) = go
+        && let Some(tab) = v.tabs.get(v.active)
+    {
         v.goto = Some(char_at(&tab.text, line, col));
         v.focus = true;
     }

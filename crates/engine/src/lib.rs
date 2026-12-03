@@ -75,6 +75,7 @@ mod m_assist;
 mod model_get;
 mod model_props;
 mod mquery;
+mod mysql;
 mod obs;
 mod optimize;
 mod parameters;
@@ -86,9 +87,11 @@ mod pbix_struct;
 mod perf;
 mod perspective_edit;
 mod perspectives;
+mod postgres;
 mod preview;
 mod query_deps;
 mod query_diagnose;
+mod query_expand;
 mod query_export;
 mod query_folding;
 mod query_groups;
@@ -178,6 +181,10 @@ use serde_json::Value;
 
 pub use about::licenses_text;
 pub use bicraft_databricks::Token as DatabricksToken;
+pub use bicraft_mysql::{
+    Credential as MySqlCredential, Password as MySqlPassword, Settings as MySqlSettings,
+};
+pub use bicraft_postgres::{Credential as PgCredential, Password as PgPassword, Settings as PgSettings};
 pub use bicraft_report;
 pub use bicraft_report::Report;
 pub use bicraft_snowflake::{Token as SnowflakeToken, token_from_env as snowflake_token_from_env};
@@ -186,10 +193,15 @@ pub use clock::{LocalClock, MAX_OFFSET_MINUTES, OffsetFn, local_clock, set_local
 pub use command_ui::{At, Caller, Kind, Menu, Need, Obj, Param, Place, Tab, UI_SHORTCUTS};
 pub use commands::COMMANDS;
 pub use desktop_open::{DESKTOP_EXTENSIONS, DesktopTarget, ExternalOpener, Opener, open_with_default_app};
+pub use export_data::{
+    MAX_EXPORT_RETURN_BYTES, VIEW_EXPORTS, ViewExport, is_view_export, view_export_request,
+};
 pub use history::{DEFAULT_MAX_BYTES, DEFAULT_MAX_STEPS, HistoryLimits};
 pub use images::SnapshotAsset;
 pub use interact::{Interactions, ViewAs};
+pub use mysql::MySqlCredentials;
 pub use obs::{EngineGauges, engine_gauges};
+pub use postgres::PgCredentials;
 pub use recovery::{
     DEFAULT_MAX_JOURNAL_BYTES, PendingEdits, RECOVERY_DIR_ENV, RecoveryConfig, Replay, recovery_held,
     recovery_offers,
@@ -201,7 +213,7 @@ pub use sandbox::{
 };
 pub use shared::{SharedFn, runs_shared, shared_fn};
 pub use snapshot::{SNAPSHOT_VERSION, SnapshotLimits};
-pub use source_settings::PrivacyLevel;
+pub use source_settings::{PrivacyLevel, UserPrivacy};
 pub use sqlserver::SqlCredentials;
 pub use ui_lang::{SUPPORTED_LANGUAGES, UiLanguage};
 
@@ -291,6 +303,10 @@ pub struct Session {
     /// (`source.credentials {kind: web}`, `source_settings.rs`): in memory only, never saved,
     /// journaled or returned.
     pub web_credentials: bicraft_webdata::auth::Store,
+    /// The user's privacy levels of data sources (`source.privacy`) and their confirmation of a
+    /// file's option to ignore them (`source.firewall`), `source_settings.rs`: in memory, never
+    /// read from or saved with a file; `file.open` and `model.new` keep the levels.
+    pub privacy: source_settings::UserPrivacy,
     /// Sign-ins to data sources with an organizational account (`source.sign_in`, `signin.rs`):
     /// their access tokens in memory, their refresh tokens also in the user's credential store
     /// when remembered; never saved with the model, journaled or returned.
@@ -298,6 +314,18 @@ pub struct Session {
     /// How the SQL Server connector connects; `None` (the default): [`SqlSettings::from_env`]
     /// (`BICRAFT_SQLSERVER_CA_FILE`, `BICRAFT_SQLSERVER_TRUST_SERVER_CERTIFICATE`).
     pub sql_settings: Option<SqlSettings>,
+    /// Credentials of PostgreSQL sources for this session (`source.credentials {kind:
+    /// postgresql}`, `postgres.rs`): in memory only, never saved, journaled or returned.
+    pub pg_credentials: PgCredentials,
+    /// How the PostgreSQL connector connects; `None` (the default): [`PgSettings::from_env`]
+    /// (`BICRAFT_POSTGRESQL_CA_FILE`, `_TRUST_SERVER_CERTIFICATE`, `_ENCRYPT`).
+    pub pg_settings: Option<PgSettings>,
+    /// Credentials of MySQL sources for this session (`source.credentials {kind: mysql}`,
+    /// `mysql.rs`): in memory only, never saved, journaled or returned.
+    pub mysql_credentials: MySqlCredentials,
+    /// How the MySQL connector connects; `None` (the default): [`MySqlSettings::from_env`]
+    /// (`BICRAFT_MYSQL_CA_FILE`, `_TRUST_SERVER_CERTIFICATE`, `_ENCRYPT`).
+    pub mysql_settings: Option<MySqlSettings>,
     /// Which DirectQuery tables' sources the session queries live (`view.set_direct_query`,
     /// `direct_query.rs`): in memory only, never saved or journaled.
     pub(crate) direct_query: direct_query::Settings,
@@ -333,6 +361,8 @@ pub struct Session {
     cancel: Option<Arc<AtomicBool>>,
     /// The DAX query view's tabs of the open file (`dax_queries.rs`).
     pub(crate) dax_queries: dax_queries::State,
+    /// The TMDL view's script tabs of the open file (`dax_queries.rs`).
+    pub(crate) tmdl_scripts: dax_queries::State,
     /// What `dax.cancel` moves on to stop the running `dax.evaluate` runs (`dax_queries.rs`).
     dax_cancel: dax_queries::Cancel,
     /// The order of [`Session::last_command`] among the session's runs (shared runs included).
@@ -376,6 +406,7 @@ pub const READ_ONLY_COMMANDS: &[&str] = &[
     "table.rows",
     "query.preview",
     "query.profile",
+    "query.expand_columns",
     "query.dependencies",
     "query.list",
     "query.steps",
@@ -409,6 +440,8 @@ pub const READ_ONLY_COMMANDS: &[&str] = &[
     "dax.evaluate",
     "tmdl.script",
     "tmdl.format",
+    "tmdl.check",
+    "tmdl.scripts",
     "report.summary",
     "report.validate",
     "report.check",

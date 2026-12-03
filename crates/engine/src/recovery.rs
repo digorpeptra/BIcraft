@@ -2,7 +2,8 @@
 //!
 //! **Off by default.** A host turns it on with [`Session::set_recovery`] and a per-user folder
 //! ([`RecoveryConfig::default_dir`]: `%LOCALAPPDATA%\bicraft\recovery` on Windows,
-//! `$XDG_STATE_HOME/bicraft/recovery` elsewhere; `bicraft-cli serve` uses its own `--recovery-dir`).
+//! `~/Library/Application Support/BIcraft/recovery` on macOS, `$XDG_STATE_HOME/bicraft/recovery`
+//! elsewhere; `bicraft-cli serve` uses its own `--recovery-dir`).
 //! The journal is never written next to the user's file.
 //!
 //! **The journal.** Every successful command that edits the open file and whose registry row
@@ -153,27 +154,14 @@ impl RecoveryConfig {
     }
 
     /// The per-user recovery folder: `BICRAFT_RECOVERY_DIR` when set, else
-    /// `%LOCALAPPDATA%\bicraft\recovery` on Windows, `$XDG_STATE_HOME/bicraft/recovery` (else
-    /// `~/.local/state/bicraft/recovery`) elsewhere. `None` when none of them is known.
+    /// `%LOCALAPPDATA%\bicraft\recovery` on Windows, `~/Library/Application Support/BIcraft/recovery`
+    /// on macOS, `$XDG_STATE_HOME/bicraft/recovery` (else `~/.local/state/bicraft/recovery`)
+    /// elsewhere. `None` when none of them is known.
     pub fn default_dir() -> Option<PathBuf> {
         if let Some(d) = bicraft_env::var_os(RECOVERY_DIR_ENV).filter(|d| !d.is_empty()) {
             return Some(PathBuf::from(d));
         }
-        let base = if cfg!(windows) {
-            bicraft_env::var_os("LOCALAPPDATA")
-                .filter(|d| !d.is_empty())
-                .map(PathBuf::from)
-        } else {
-            bicraft_env::var_os("XDG_STATE_HOME")
-                .filter(|d| !d.is_empty())
-                .map(PathBuf::from)
-                .or_else(|| {
-                    bicraft_env::var_os("HOME")
-                        .filter(|d| !d.is_empty())
-                        .map(|h| PathBuf::from(h).join(".local").join("state"))
-                })
-        };
-        base.map(|b| b.join("bicraft").join("recovery"))
+        bicraft_env::app_dir(bicraft_env::Folder::State).map(|b| b.join("recovery"))
     }
 }
 

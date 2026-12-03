@@ -446,13 +446,17 @@ pub struct Layout {
     /// A matrix's row headers, per body row: the member path and its +/- state (`None` inside:
     /// no button); `None`: a total row. Each becomes a menu hit (and a button hit).
     pub row_menu: Vec<Option<(Vec<Value>, Option<bool>)>>,
+    /// A matrix's row headers as data points, per body row: the member's point (its row
+    /// members' values) and its tooltip; a click selects it, the right click opens the menu.
+    pub row_heads: Vec<Option<(crate::hits::Point, Vec<(String, String)>)>>,
     /// A matrix's value cells as data points, per body row: each cell's grid column, its point
     /// (the row members' and the column members' values) and its tooltip.
     pub cell_hits: Vec<Vec<CellHit>>,
 }
 
-/// A matrix value cell as a data point: (grid column, point, tooltip rows).
-pub type CellHit = (usize, crate::hits::Point, Vec<(String, String)>);
+/// A matrix value cell as a data point: (grid column, point, tooltip rows, the data column of
+/// its value, which See records follows).
+pub type CellHit = (usize, crate::hits::Point, Vec<(String, String)>, Option<usize>);
 
 impl Layout {
     /// Reads `format.table`; `col_of` maps a data column to its grid column.
@@ -501,6 +505,7 @@ impl Layout {
             row_hits: Vec::new(),
             value_cols: Vec::new(),
             row_menu: Vec::new(),
+            row_heads: Vec::new(),
             cell_hits: Vec::new(),
         }
     }
@@ -983,7 +988,7 @@ pub fn grid_table(
             }
             // a matrix's value cells: each one a point (a cell the selection leaves out fades
             // under the white veil, as a table row does)
-            for (i, pt, tip) in lay.cell_hits.get(k).into_iter().flatten() {
+            for (i, pt, tip, m) in lay.cell_hits.get(k).into_iter().flatten() {
                 let (Some(x), Some(w)) = (col_x.get(*i).copied(), col_w.get(*i).copied()) else {
                     continue;
                 };
@@ -999,7 +1004,7 @@ pub fn grid_table(
                     w,
                     h: row_h,
                 };
-                target.hit(ctx.ix.hit(shape, ctx.ix.select(pt), tip.clone()));
+                target.hit(ctx.ix.hit(shape, ctx.ix.select_value(pt, *m), tip.clone()));
             }
             if let Some(Some((path, btn))) = lay.row_menu.get(k) {
                 // the row header: its menu (expand, collapse, drill); then its +/- button on top
@@ -1013,8 +1018,20 @@ pub fn grid_table(
                     w: w0,
                     h: row_h,
                 };
-                let info = serde_json::json!({"path": path, "open": btn});
-                target.hit(ctx.ix.hit(shape, ctx.ix.menu("matrix_row", info), Vec::new()));
+                // a click selects the member (its point; the selection fades the others), the
+                // right click opens the menu
+                let mut info = serde_json::json!({"path": path, "open": btn});
+                let mut tip = Vec::new();
+                if let Some(Some((pt, t))) = lay.row_heads.get(k) {
+                    if ctx.ix.selected(pt) == Some(false) {
+                        target.rect(x0, ry, w0, row_h, Rgb::WHITE, 1.0 - crate::hits::DIM);
+                    }
+                    if let crate::hits::HitAction::Send { action, .. } = ctx.ix.select(pt) {
+                        info["select"] = action;
+                    }
+                    tip = t.clone();
+                }
+                target.hit(ctx.ix.hit(shape, ctx.ix.menu("matrix_row", info), tip));
                 if let Some(open) = btn {
                     let ind = r.first().map_or(0, |c| c.ind) as f32;
                     let bx = x0 + pad + ind * STEP_INDENT - px * 0.2;
@@ -1739,10 +1756,25 @@ pub fn matrix_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
                     value_name(*j),
                     cells.get(g).map(|c| c.t.clone()).unwrap_or_default(),
                 ));
-                Some((g + 1, pt, tip))
+                Some((g + 1, pt, tip, v_i.get(*j).copied()))
             })
             .collect()
     };
+    // a row header is a data point too: its row members' values
+    let head_of = |p: &[Value]| -> Option<(crate::hits::Point, Vec<(String, String)>)> {
+        if !ix_on || p.is_empty() {
+            return None;
+        }
+        let pt: crate::hits::Point = r_i.iter().zip(p).map(|(c, v)| (*c, v.clone())).collect();
+        let tip = r_i
+            .iter()
+            .zip(p)
+            .enumerate()
+            .map(|(d, (c, v))| (field_name(c), label(d, v)))
+            .collect();
+        Some((pt, tip))
+    };
+    let mut heads_pt: Vec<Option<(crate::hits::Point, Vec<(String, String)>)>> = Vec::new();
     let mut menu: Vec<Option<(Vec<Value>, Option<bool>)>> = Vec::new();
     let mut cell_hits: Vec<Vec<CellHit>> = Vec::new();
     let mut body: Vec<Vec<Cell>> = Vec::new();
@@ -1753,6 +1785,7 @@ pub fn matrix_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
         row.extend(cells);
         body.push(row);
         menu.push(None);
+        heads_pt.push(None);
     }
     for (p, kind) in &items {
         let d = p.len();
@@ -1770,12 +1803,14 @@ pub fn matrix_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
                 row.extend(cells);
                 body.push(row);
                 menu.push(None);
+                heads_pt.push(None);
             }
             RowKind::Open | RowKind::Shut => {
                 let bold = d < deepest;
                 let expandable = d < nr || (d == nr && more_levels);
                 let btn = (buttons && expandable).then_some(matches!(kind, RowKind::Open));
                 menu.push(Some((p.clone(), btn)));
+                heads_pt.push(head_of(p));
                 let mut row = vec![Cell {
                     t: label(d.saturating_sub(1), p.last().unwrap_or(&Value::Null)),
                     bold,
@@ -1807,6 +1842,7 @@ pub fn matrix_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
     let mut lay = Layout::of(f, &|c| (Some(c) == first_row).then_some(0));
     lay.widths.clear();
     lay.row_menu = menu;
+    lay.row_heads = heads_pt;
     lay.cell_hits = cell_hits;
     grid_table(cv, ctx, b, &heads, &body, total.as_deref(), &tops, true, &lay);
 }

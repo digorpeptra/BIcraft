@@ -28,7 +28,8 @@
 //!   and the last and rows evenly spaced between them (row `round(i·(len−1)/(n−1))` for
 //!   `i = 0…n−1`); all rows when `n` is at least the row count, the first row when `n` is 1, an
 //!   empty table when `n` is 0 or less. The reference gives no default order: ascending here.
-//!   Without an order key the reference's sample is random: refused.
+//!   Without an order key the reference describes a random sample; the engine refuses it
+//!   (Desktop 2.160: at least 3 arguments), so it is an error here too.
 //! - `TOPNSKIP(n, skip, table [, order_by [, order]]…)` (no Learn page; the engine's function
 //!   list names its parameters): the rows after the first `skip` of `table` sorted by the keys
 //!   (descending when the order is left out, as `TOPN`), at most `n` of them; unlike `TOPN`, rows
@@ -186,10 +187,11 @@ impl Engine<'_, '_> {
         let f = "SAMPLE";
         let n = count(num(&self.scalar(need(args, 0, f)?, s)?)?);
         let source = need(args, 1, f)?;
-        let keys = self.order_args(args, 2, false, s)?;
-        if keys.is_empty() {
-            return unsupported("SAMPLE() without an order key (a random sample)");
+        // the engine wants at least one order key (Desktop 2.160): two arguments are an error
+        if arg(args, 2).is_none() {
+            return dax_error("SAMPLE() needs at least 3 arguments: an order key");
         }
+        let keys = self.order_args(args, 2, false, s)?;
         let t = self.table(source, s)?;
         if n == 0 {
             return Ok(subset(&t, &[]));

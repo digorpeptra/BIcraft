@@ -2,11 +2,17 @@
 //! column, each weighted by its `frequency` (else 1), counted in bins of equal width (or
 //! cumulatively). The same layout is in `crates/engine/src/bvis/histogram.ts`.
 
-use super::{Data, Opts, PAD, Unit, Units, scale, x_axis, y_grid, y_labels};
-use crate::spec::{Prim, domain, fmt_auto};
+use super::{
+    Data, Opts, PAD, Unit, Units, density, gutter_extra, lang_in, path, row_extra, scale, text_at, x_axis,
+    y_grid, y_labels,
+};
+use crate::look::mix;
+use crate::spec::{Prim, domain, dressed, fmt_auto, local_num, unit_text};
 
 /// Most bins drawn.
 pub const MAX_BINS: usize = 200;
+/// Points of the density curve.
+const CURVE_POINTS: usize = 64;
 /// Most rows a cumulative bin selects.
 const MAX_UNIT_ROWS: usize = 5_000;
 
@@ -88,20 +94,28 @@ pub fn bins(vals: &[(f64, f64)], count: usize, size: f64) -> Option<Bins> {
     Some(Bins { start, size, counts })
 }
 
-/// Lays the histogram out; `u` gets one unit per bin (stats: from, to, count, cumulative).
+/// Lays the histogram out; `u` gets one unit per bin (stats: from, to, count, cumulative and,
+/// with `bins.density`, the bar's density or cumulative share).
 pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>, u: &mut Units) {
     let count = o.int("bins", "count", 10.0, 1.0, MAX_BINS as f64) as usize;
     let size = o.num("bins", "size", 0.0, 0.0, 1e15);
     let k = o.look();
     let fill = o.color("colors", "fill", &k.color(0));
-    let labels = o.flag("labels", "show", false);
+    let lang = lang_in(d);
+    let tl = text_at(o.0, "labels", k.value, k.label);
+    let tx = text_at(o.0, "x", k.tick, k.text);
+    let ty = text_at(o.0, "y", k.tick, k.text);
+    let labels = tl.shown(o.flag("labels", "show", false));
     let cumulative = o.flag("bins", "cumulative", false);
+    let dens = o.flag("bins", "density", false);
+    let show_curve = o.flag("bins", "curve", false) && !cumulative;
     let vals = rows_values(d);
     let weighted: Vec<(f64, f64)> = vals.iter().map(|(v, f, _)| (*v, *f)).collect();
     let Some(mut b) = bins(&weighted, count, size) else {
         return;
     };
     let mut rows = members(&vals, &b);
+    let total: f64 = b.counts.iter().sum();
     if cumulative {
         // each bar counts its bin and every bin before it
         let mut acc = 0.0;
@@ -116,33 +130,57 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
             *m = acc.clone();
         }
     }
-    let left = PAD + 36.0;
+    let n = b.counts.len();
+    let end = b.start + b.size * n as f64;
+    // the bars' heights: counts, or densities (areas adding up to 1; cumulative: shares of the total)
+    let per = if cumulative { total } else { total * b.size };
+    let heights: Vec<f64> = if dens && per > 0.0 {
+        b.counts.iter().map(|c| c / per).collect()
+    } else {
+        b.counts.clone()
+    };
+    // the density curve on the bars' scale
+    let curve: Vec<f64> = if show_curve {
+        let f = if dens { 1.0 } else { total * b.size };
+        density(&weighted, b.start, end, CURVE_POINTS)
+            .unwrap_or_default()
+            .iter()
+            .map(|y| y * f)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let xd = domain(&[], false, Some(b.start), Some(end), 5.0);
+    let ys: Vec<f64> = heights.iter().chain(&curve).copied().collect();
+    let yd = domain(&ys, true, None, None, 5.0);
+    let most = yd.lo.abs().max(yd.hi.abs());
+    let left = PAD + 36.0 + gutter_extra(&k, &ty, &yd, lang);
     let right = w - PAD;
     let top = PAD + 6.0;
-    let bottom = h - PAD - 18.0;
+    let bottom = h - PAD - 18.0 - row_extra(&k, &tx);
     if right - left < 8.0 || bottom - top < 8.0 {
         return;
     }
-    let n = b.counts.len();
-    let end = b.start + b.size * n as f64;
-    let xd = domain(&[], false, Some(b.start), Some(end), 5.0);
-    let yd = domain(&b.counts, true, None, None, 5.0);
     k.push_card(out, w, h);
     y_grid(out, &k, &yd, left, right, top, bottom);
-    for (j, c) in b.counts.iter().enumerate() {
+    for (j, (count, c)) in b.counts.iter().zip(&heights).enumerate() {
         let from = if cumulative {
             b.start
         } else {
             b.start + b.size * j as f64
         };
+        let mut stats = vec![
+            from,
+            b.start + b.size * (j + 1) as f64,
+            *count,
+            if cumulative { 1.0 } else { 0.0 },
+        ];
+        if dens {
+            stats.push(*c);
+        }
         u.units.push(Unit {
             rows: rows.get(j).cloned().unwrap_or_default(),
-            stats: vec![
-                from,
-                b.start + b.size * (j + 1) as f64,
-                *c,
-                if cumulative { 1.0 } else { 0.0 },
-            ],
+            stats,
         });
         if *c <= 0.0 {
             continue;
@@ -163,10 +201,26 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         out.push(k.bar(x0 + gap / 2.0, y, bw - gap, bottom - y, &fill, "b"));
         if labels {
             let first = out.len();
-            k.value_label(out, (x0 + x1) / 2.0, y, fmt_auto(*c), 'n', 7.0, k.value);
+            let s = unit_text(&tl, *c, most, lang, local_num(&fmt_auto(*c), lang));
+            let at = k.value_label(out, (x0 + x1) / 2.0, y, s, 'n', 7.0, tl.set.size);
+            if let Some(q) = out.get_mut(at) {
+                *q = dressed(q.clone(), &tl);
+            }
             u.hits.extend((first..out.len()).map(|p| (j, p)));
         }
     }
-    y_labels(out, &k, &yd, left - 4.0, top, bottom);
-    x_axis(out, &k, &xd, left, right, bottom, w);
+    if curve.len() >= 2 {
+        let pts: Vec<(f64, f64)> = curve
+            .iter()
+            .enumerate()
+            .map(|(i, y)| {
+                let x = b.start + (end - b.start) * i as f64 / (curve.len() - 1) as f64;
+                (scale(&xd, left, right, x), scale(&yd, bottom, top, *y))
+            })
+            .collect();
+        let width = if k.minimal() { 1.5 } else { 2.0 };
+        out.push(path(&pts, &mix(&fill, "#000000", 0.35), width));
+    }
+    y_labels(out, &k, &yd, left - 4.0, top, bottom, &ty, lang);
+    x_axis(out, &k, &xd, left, right, bottom, w, &tx, lang);
 }

@@ -43,10 +43,20 @@ impl Level {
     }
 }
 
+/// Whether the evaluator follows the data of a source at `level`: a protected one, or one
+/// without a level (its data may go nowhere else until the user sets one).
+pub fn followed(level: Option<Level>) -> bool {
+    level.is_none_or(Level::protected)
+}
+
 /// Whether data read from a source at level `from` may be sent to a *different* source at level
-/// `to` (`None`: no level set, read as [`Level::None`]).
+/// `to` (`None`: no level set). The data of a source without a level goes nowhere else: the user
+/// must set its level first.
 pub fn may_send(from: Option<Level>, to: Option<Level>) -> bool {
-    match from.unwrap_or(Level::None) {
+    let Some(from) = from else {
+        return false;
+    };
+    match from {
         Level::None | Level::Public => true,
         Level::Organizational => matches!(to, Some(Level::Organizational | Level::Private)),
         Level::Private => false,
@@ -79,14 +89,44 @@ pub struct Privacy {
 
 impl Privacy {
     /// The key and level of the source `kind`/`name` (a URL, a server, a path): the longest set
-    /// source that covers it, else its own normalized name with no level.
+    /// source that covers it, else its [`place`] with no level.
     pub fn level_of(&self, kind: &str, name: &str) -> (String, Option<Level>) {
         let n = normalize(kind, name);
         self.levels
             .iter()
             .filter(|l| l.kind == kind && covers(kind, &l.source, &n))
             .max_by_key(|l| l.source.len())
-            .map_or((n.clone(), None), |l| (l.source.clone(), Some(l.level)))
+            .map_or_else(|| (place(kind, &n), None), |l| (l.source.clone(), Some(l.level)))
+    }
+}
+
+/// The key of a source without a level (`name` normalized): a URL's scheme and host, a path's
+/// drive, share (`//server/share`) or root, a server's name. Requests to one place count as one
+/// source, and a level set for that key covers them all.
+pub fn place(kind: &str, name: &str) -> String {
+    match kind {
+        "web" => match name.split_once("://") {
+            Some((scheme, rest)) => {
+                let host = rest.split('/').next().unwrap_or(rest);
+                format!("{scheme}://{host}")
+            }
+            None => name.to_string(),
+        },
+        "file" => {
+            if let Some(unc) = name.strip_prefix("//") {
+                let mut parts = unc.split('/');
+                let server = parts.next().unwrap_or("");
+                let share = parts.next().unwrap_or("");
+                format!("//{server}/{share}").to_ascii_lowercase()
+            } else if name.as_bytes().get(1) == Some(&b':') {
+                name.get(..2).unwrap_or(name).to_ascii_uppercase()
+            } else if name.starts_with('/') {
+                "/".to_string()
+            } else {
+                name.to_string()
+            }
+        }
+        _ => name.to_string(),
     }
 }
 
@@ -177,6 +217,14 @@ mod tests {
         assert_eq!(p.level_of("file", "C:/data/a.csv").1, Some(Level::Private));
         assert_eq!(p.level_of("file", "C:\\database\\a.csv").1, None);
         assert_eq!(p.level_of("sqlserver", "SRV").1, None);
+        // a source without a level is keyed by its place
+        assert_eq!(
+            p.level_of("web", "https://Other.example.com:8080/a/b?x").0,
+            "https://other.example.com:8080"
+        );
+        assert_eq!(p.level_of("file", "D:\\x\\y.csv").0, "D:");
+        assert_eq!(p.level_of("file", "\\\\Srv\\Share\\a.csv").0, "//srv/share");
+        assert_eq!(p.level_of("file", "/home/a.csv").0, "/");
 
         let all = [
             None,
@@ -186,7 +234,7 @@ mod tests {
             Some(Level::Private),
         ];
         for to in all {
-            assert!(may_send(None, to));
+            assert!(!may_send(None, to));
             assert!(may_send(Some(Level::None), to));
             assert!(may_send(Some(Level::Public), to));
             assert!(!may_send(Some(Level::Private), to));

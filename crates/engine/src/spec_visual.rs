@@ -27,18 +27,21 @@ pub const SPEC_GUID: &str = "bicraftSpecVisual7F3A9C2E5B1D4E6F8A0C2B4D";
 /// Its name in the Visualizations pane.
 pub const SPEC_DISPLAY_NAME: &str = "BIcraft Spec";
 /// Its version; raised with every change of its TypeScript.
-pub const SPEC_PACKAGE_VERSION: &str = "1.5.1.0";
+pub const SPEC_PACKAGE_VERSION: &str = "1.7.0.0";
 /// The data roles and their capabilities.json names.
 pub const CATEGORY_ROLE: &str = "category";
 pub const VALUES_ROLE: &str = "values";
+/// The small multiples' field: one panel per value (docs/formats/spec-visual.md "Small
+/// multiples").
+pub const FACET_ROLE: &str = "facet";
 
 /// The visual's sources.
 pub(crate) const VISUAL_TS: &str = include_str!("spec_visual/visual.ts");
 pub(crate) const SPEC_TS: &str = include_str!("spec_visual/spec.ts");
 pub(crate) const CSS: &str = include_str!("spec_visual/visual.css");
 
-/// The visual's `capabilities.json`: a category and up to 16 measures in one categorical
-/// mapping (1,000 categories at most), the `spec.json` text property, and what BIcraft's visual
+/// The visual's `capabilities.json`: a category, a small multiples' field and up to 16 measures
+/// in one categorical mapping (1,000 rows at most), the `spec.json` text property, and what BIcraft's visual
 /// runtime needs (tooltips, landing page, keyboard focus, and `supportsHighlight`: another
 /// visual's selection highlights this one, its bars drawing their highlighted part over the
 /// dimmed full value and its other marks dimmed where nothing is highlighted, as the renderer
@@ -47,12 +50,16 @@ pub(crate) fn capabilities() -> Value {
     let caps = json!({
         "dataRoles": [
             {"displayName": "Category", "name": CATEGORY_ROLE, "kind": "Grouping"},
-            {"displayName": "Values", "name": VALUES_ROLE, "kind": "Measure"}
+            {"displayName": "Values", "name": VALUES_ROLE, "kind": "Measure"},
+            {"displayName": "Small multiples", "name": FACET_ROLE, "kind": "Grouping"}
         ],
         "dataViewMappings": [{
-            "conditions": [{CATEGORY_ROLE: {"max": 1}, VALUES_ROLE: {"max": spec::MAX_VALUES}}],
+            "conditions": [{CATEGORY_ROLE: {"max": 1}, VALUES_ROLE: {"max": spec::MAX_VALUES}, FACET_ROLE: {"max": 1}}],
             "categorical": {
-                "categories": {"for": {"in": CATEGORY_ROLE}, "dataReductionAlgorithm": {"top": {"count": spec::MAX_ROWS}}},
+                "categories": {
+                    "select": [{"bind": {"to": CATEGORY_ROLE}}, {"bind": {"to": FACET_ROLE}}],
+                    "dataReductionAlgorithm": {"top": {"count": spec::MAX_ROWS}}
+                },
                 "values": {"select": [{"bind": {"to": VALUES_ROLE}}]}
             }
         }],
@@ -89,6 +96,7 @@ pub(crate) fn roles_json() -> Vec<Value> {
     vec![
         json!({"name": CATEGORY_ROLE, "kind": "Grouping", "display_name": "Category"}),
         json!({"name": VALUES_ROLE, "kind": "Measure", "display_name": "Values"}),
+        json!({"name": FACET_ROLE, "kind": "Grouping", "display_name": "Small multiples"}),
     ]
 }
 
@@ -148,6 +156,7 @@ pub(crate) const SPEC: BuiltinVisual = BuiltinVisual {
         vec![
             (CATEGORY_ROLE, RoleKind::Grouping, 1),
             (VALUES_ROLE, RoleKind::Measure, spec::MAX_VALUES),
+            (FACET_ROLE, RoleKind::Grouping, 1),
         ]
     },
     package: |_| built(),

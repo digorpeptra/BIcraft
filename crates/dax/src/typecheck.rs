@@ -1848,6 +1848,13 @@ impl<'s, 'm> Checker<'s, 'm> {
         let got = match arg {
             Expr::Column { .. } if info.shape == Shape::Measure => Some("a measure"),
             Expr::Column { .. } => None,
+            // `ROLLUP(Sales[Region], ROLLUPGROUP(Sales[Product], Sales[Day]))`: columns rolled up
+            // together (the engine of Desktop 2.160 takes it)
+            Expr::Call { name, .. }
+                if fname.eq_ignore_ascii_case("ROLLUP") && name.eq_ignore_ascii_case("ROLLUPGROUP") =>
+            {
+                None
+            }
             Expr::Name { .. } if info.shape == Shape::TableName => (!table_ok).then_some("a table"),
             Expr::Name { .. } => match info.ty {
                 ValueType::Scalar(_) => Some("a variable holding a value"),

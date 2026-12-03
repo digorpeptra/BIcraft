@@ -135,6 +135,16 @@ export function decorate(svg: Element, p: Prim, el: Element | null): Element | n
     if (p.t === "text" && p.weight && p.weight !== 400) {
         out.setAttribute("font-weight", String(p.weight));
     }
+    // the text cards' font (docs/formats/spec-visual.md "Text")
+    if (p.t === "text" && typeof p.family === "string" && p.family !== "") {
+        out.setAttribute("font-family", p.family);
+    }
+    if (p.t === "text" && p.italic) {
+        out.setAttribute("font-style", "italic");
+    }
+    if (p.t === "text" && p.underline) {
+        out.setAttribute("text-decoration", "underline");
+    }
     if (p.t === "rect" || p.t === "circle" || p.t === "poly") {
         // the entry animation: marks grow from their baseline (a dot from its centre)
         const side = p.sq || "";

@@ -16,10 +16,10 @@ built the same way, have their own note ([waterfall-gauge.md](waterfall-gauge.md
 |---|---|---|---|---|---|
 | display name | BIcraft Org Chart | BIcraft Venn | BIcraft Marimekko | BIcraft Calendar Heatmap | BIcraft Sankey |
 | guid (visual type) | `bicraftOrgChart3C8E1A6F2D4B9E7A5C1F0D2B` | `bicraftVenn9A2E4C6B8D1F3A5E7C9B0D2F` | `bicraftMarimekko5D7F9B1E3A6C8E0B2D4F6A` | `bicraftCalendarHeatmap1E3B5D7F9A2C4E6B8D0F` | `bicraftSankey7B3D5F1A9C2E4B6D8F0A1C3E` |
-| version | 1.3.6.0 | 1.3.6.0 (four sets, 2026-12-01) | 1.3.6.0 | 1.3.5.0 (week ranges and fiscal years, 2026-12-01) | 1.3.8.0 (each raised on 2026-11-25 for the runtime's text settings it bundles, G119, nothing it draws changed; the Sankey's 1.3.7.0, 2026-11-26, places its labels beside the plot, below; each raised again on 2026-11-27 for the runtime's number formatting, which reads commas right after the last decimal placeholder as scaling commas) |
-| data roles (at most one field each) | `id`, `parent` (Grouping, required), `label` (Grouping), `value` (Measure) | `item`, `set` (Grouping, required) | `category` (Grouping, required), `series` (Grouping), `value` (Measure, required) | `date` (Grouping, required), `value` (Measure, required) | `source`, `destination` (Grouping, required), `weight` (Measure, required) |
-| data view | categorical: categories `id`, `parent`, `label` (top 1,000), values `value` | categorical: categories `item`, `set` (top 5,000) | categorical: categories `category`, `series` (top 3,000), values `value` | categorical: category `date` (top 4,000), values `value` | categorical: categories `source`, `destination` (top 3,000), values `weight` |
-| format objects | `nodes`: `fill`, `fontColor`, `fontSize`, `showValues`; `tree`: `levels`, `toggled`, `compact`, `leftToRight` | `sets`: `color1`–`color4` (`color4` since 1.3.6.0), `proportional`; `labels`: `show`, `fontSize` | `colors`: `series1`–`series6`; `labels`: `show`, `fontSize`; `legend`: `show`; `columns`: `sort`, `widthAxis` | `colors`: `low`, `high`, `empty`; `legend`: `show`; `range`: `months`, `sundayFirst`, `weeks`, `fiscalStart` (both since 1.3.5.0) | `nodes`: `width`, `padding`; `colors` (since 1.3.4.0): `node1`–`node12`; `links`: `colorBy` (enumeration `source`, `destination`, `fixed`), `fill`, `opacity`; `labels`: `show`, `fontSize` |
+| version | 1.4.2.0 (1.4.2.0, 2026-12-02, French marks in its values and in numeric ids, "French marks" below; 1.4.1.0, 2026-12-02, only the runtime it bundles, whose tooltips write a date field in its format; 1.4.0.0 images, 2026-12-02) | 1.4.2.0 (1.4.2.0 French marks in its counts; 1.4.1.0 as the org chart; 1.4.0.0 the combination matrix of five sets or more, 2026-12-02; 1.3.7.0 four sets, 2026-12-01) | 1.3.9.0 (1.3.9.0 French marks in its shares and percent axes, `25 %`; 1.3.8.0 as the org chart) | 1.3.8.0 (1.3.8.0 French marks in its legend's values; 1.3.7.0 as the org chart; 1.3.6.0 week ranges and fiscal years, 2026-12-01) | 1.4.3.0 (1.4.3.0, 2026-12-02, only the shared code it bundles, whose numeric node names take French marks; 1.4.2.0, 2026-12-02, a node swatch selector of one identity and the runtime as the org chart, "The 2026-12-02 changes in Desktop"; 1.4.1.0 a colour per node, 2026-12-02; 1.4.0.0 steps, multi-level paths, 2026-12-02; 1.3.9.0 and before: each raised again on 2026-12-02 for the text cards, G119, [bicraft-visuals-format-gaps.md](bicraft-visuals-format-gaps.md) "Added on 2026-12-02"; each raised on 2026-11-25 for the runtime's text settings it bundles, G119, nothing it draws changed; the Sankey's 1.3.7.0, 2026-11-26, places its labels beside the plot, below; each raised again on 2026-11-27 for the runtime's number formatting, which reads commas right after the last decimal placeholder as scaling commas) |
+| data roles (at most one field each) | `id`, `parent` (Grouping, required), `label` (Grouping), `value` (Measure), `image` (Grouping, since 1.4.0.0) | `item`, `set` (Grouping, required) | `category` (Grouping, required), `series` (Grouping), `value` (Measure, required) | `date` (Grouping, required), `value` (Measure, required) | `source`, `destination` (Grouping, required), `weight` (Measure, required), `steps` (Grouping, up to four fields, since 1.4.0.0) |
+| data view | categorical: categories `id`, `parent`, `label`, `image` (top 1,000), values `value` | categorical: categories `item`, `set` (top 5,000) | categorical: categories `category`, `series` (top 3,000), values `value` | categorical: category `date` (top 4,000), values `value` | categorical: categories `source`, `destination`, `steps` (top 3,000), values `weight` |
+| format objects | `nodes`: `fill`, `fontColor`, `fontSize`, `showValues`; `tree`: `levels`, `toggled`, `compact`, `leftToRight` | `sets`: `color1`–`color4` (`color4` since 1.3.6.0), `proportional`, `many` (since 1.4.0.0: enumeration `matrix`, `largest`); `labels`: `show`, `fontSize` | `colors`: `series1`–`series6`; `labels`: `show`, `fontSize`; `legend`: `show`; `columns`: `sort`, `widthAxis` | `colors`: `low`, `high`, `empty`; `legend`: `show`; `range`: `months`, `sundayFirst`, `weeks`, `fiscalStart` (both since 1.3.5.0) | `nodes`: `width`, `padding`; `colors` (since 1.3.4.0): `node1`–`node12`, and since 1.4.1.0 `sourceFill`, `destinationFill`, `step1Fill`–`step4Fill` (set with a row's identity as selector); `links`: `colorBy` (enumeration `source`, `destination`, `fixed`), `fill`, `opacity`; `labels`: `show`, `fontSize` |
 | look (all five, since 1.1.0.0) | `style`: `preset`, `palette`, `rounded`, `gradient`, `shadow`, `animation`, `card`, `pills` (since 1.2.0.0), the layouts' options `stylePreset` … `stylePills`, and the input's `theme` (`{colors, background?}`); see [visual-look.md](visual-look.md). A colour left unset is the look's (the theme's first colours); Minimal draws what 1.0.3.0 drew | | | | |
 
 Each package holds `src/visual.ts` (the `IVisual` class, `chart_pack/<kind>_visual.ts` in the
@@ -71,7 +71,7 @@ Each layout exists twice, in `crates/render/src/chart_pack/<kind>.rs` and
 `rows` holds one array per data row with the cells of the kind's roles in the order of the table
 above (null for an unbound role); `options` the format properties under their layout keys
 (`color`, `textColor`, `fontSize`, `showValues`, `levels`, `toggled`, `compact`, `leftToRight`; `color1`–`color4`,
-`proportional`, `showCounts`, `fontSize`; `color1`–`color6`, `showLabels`, `fontSize`, `showLegend`, `sortColumns`,
+`proportional`, `manySets`, `showCounts`, `fontSize`; `color1`–`color6`, `showLabels`, `fontSize`, `showLegend`, `sortColumns`,
 `widthAxis`; `low`, `high`, `empty`, `showLegend`, `monthsOnly`, `sundayFirst`, `weeksOnly`, `fiscalStart`; `nodeWidth`,
 `nodePadding`, `nodeColor1`–`nodeColor12`, `linkColor`, `linkFill`, `linkOpacity`, `showLabels`, `fontSize`); `lang` is `fr` for a French host locale (BIcraft's renderer: the snapshot's UI
 language), else `en`. In Power BI the visual builds it from the data view (a `Date` as ISO text on
@@ -89,6 +89,18 @@ are still told apart by their value. The calendar draws its own month and day na
 Since 1.0.3.0 the data roles and format names have a `displayNameKey` and the package carries
 their English and French `stringResources` ([bicraft-visuals.md](bicraft-visuals.md) "Names in
 English and French").
+
+**French marks** (2026-12-02): every number a layout writes takes the marks of `lang`, as the
+Waterfall+ axis did since 1.0.1.0: a no-break space between thousands and a decimal comma in
+French (`1 400`, `40,50`, `R² = 0,71`), a percentage `38 %` with a no-break space. Before,
+the org chart's values, the calendar legend's lowest and highest values, the Venn's counts, the
+Scatter+'s axes, notes, quadrant shares and R², the Line / Area+'s value and numeric axes,
+threshold values and labels, the Marimekko's shares and percent axes and numeric category, series,
+node and set names in every pack visual were written with English marks on a French canvas
+(`1,400`, `0.71`, `38%`). Both drawers changed alike (`localNum` / `local_num`, and
+`pctLabel` / `pct_label` for percentages); the golden cases `*_fr` and the test
+`french_layouts_write_french_marks` check that no French text writes a point between digits or
+a comma grouping thousands, seen failing on both drawers first. Not yet opened in Desktop.
 
 Both return the same primitives (`rect`, `line`, `poly`, `circle`, `text`, rounded half up to hundredths)
 and hits (`{row, prim, …}`: the drawn element of a data point, its first data row). Text widths
@@ -125,6 +137,21 @@ eight palette colours with a text colour per colour of at least 4.5:1 contrast.
   with an ellipsis to the box width less 8 px.
 - A node with children gets a round button (radius 6, `#605E5C`, `+` closed, `−` open) on its
   bottom edge when boxes are at least 16 × 12 px.
+- Images (since 1.4.0.0, 2026-12-02): the optional `image` role (Image URL / URL de l'image, one
+  field, the input's fifth cell). A node whose image cell is a non-empty text gets an avatar at
+  its box's left when the box is at least 20 px high and keeps at least 24 px for its texts: a
+  circle of radius `min(16, (box height − 8) / 2)`, 6 px in from the box's left edge (past the
+  4 px accent strip under Modern), filled with the node's colour mixed 55% toward the card's
+  tint, holding the label's first letter capitalised (size the radius, white or dark as reads
+  best). The label and value are then centred in the box right of the circle (2 px past it) and
+  cut to that width. The node's hit names the circle's primitive (`avatar`). In Power BI the
+  visual draws the picture over the circle, clipped round, when the cell is a `data:` URL of a
+  PNG, JPEG, GIF or WebP picture in Base64 (at most 500,000 characters): such a picture needs no
+  web access, so the package keeps `privileges: []`. Any other text (an `https` address, which a
+  custom visual may fetch only with the WebAccess privilege the pack does not ask for, an SVG
+  picture, a name) keeps the placeholder. BIcraft's renderer (`report.render`, PDF export, the app)
+  draws the placeholder for every image, pictures inside the URL included: its primitives have no
+  picture yet, and it never fetches anything from the network.
 - Left to right (`tree.leftToRight`, off by default, since 1.3.3.0): the same placement with the
   axes swapped. The slots run down (slot height `(h − 16) / units`) and the levels across (level
   width `(w − 16) / levels`); boxes `min(160, 0.75 × level)` × `min(44, 0.85 × slot)`, at the left
@@ -159,7 +186,33 @@ list in its view state, as the visual does where the host persists nothing.
   drawers (`REGION_POINTS`). The ellipses (half-widths `√((a² + b²) / 2)` beyond their centres)
   are scaled to fit the area and centred, each a 72-point polygon at opacity 0.35 (Minimal) or
   0.28 with a 1.5 px (Bold 2 px) outline of its colour; `color4` (Fourth set, Quatrième ensemble)
-  defaults to the look's fourth colour. Five sets or more draw the four largest and the note.
+  defaults to the look's fourth colour. Five sets or more draw a combination matrix (below), or
+  with `sets.many` `largest` (Four largest sets / Les quatre plus grands ensembles) the four
+  largest and the note.
+- Combination matrix (five sets or more, since 1.4.0.0, `sets.many` `matrix`, the default; Five
+  sets or more / Cinq ensembles ou plus, Combination matrix / Matrice des combinaisons): BIcraft's
+  own drawing of the usual set-intersection matrix, chosen because no Venn drawing of five sets
+  or more keeps every region readable and areas would suggest proportions they do not have. The
+  eight largest sets (ties: the first seen) are rows in the order seen; the others are counted in
+  the note. Each item counts once, in the combination of exactly the drawn sets it belongs to;
+  each combination holding items is a column, by count (largest first, ties: the smaller bit
+  mask, bit j for drawn set j), at most 40 and as many as the width holds at 12 px a column; the
+  ones left out are counted in the note (`N more combinations not drawn` / `N autres
+  combinaisons non dessinées`, after the sets' note, `; ` between). Layout: the area is the visual
+  less 8 px (2 px more at the top, 14 px at the bottom with a note), no legend (the rows name the
+  sets); a names column as wide as the widest name (0.55 of the legend's text size a character)
+  plus 6 px, at most 30 % of the width, names cut to fit and anchored at its end less 4 px; a
+  column of set-size bars, 15 % of the width at most 60 px (each bar `size / largest size ×
+  (that − 4)` long, 0.6 of a row high, in the set's colour: `color1`–`color4`, then the look's
+  colours); then the combination columns, `min(28, room / columns)` wide. Rows are `min(18,
+  0.55 × area height / sets)` high at the bottom of the area; above them each combination's bar
+  (0.6 of its column wide, in the look's text colour, its height its count over the largest
+  count, up to 4 px above the rows and, with counts, the text size plus 4 px below the area's top),
+  its count above it (`showCounts`, 7 px), and below it a dot per set (radius 0.3 of the smaller
+  of the row height and column width): in the set's colour for a set of the combination, in the
+  look's grid colour otherwise, with a 2 px line from its first set's dot to its last. A set's
+  bar is its data point (tooltip and selection as a circle's); a combination's bar and count are
+  focusable points with the region's tooltip (`P ∩ Q (not R, …)`), not selectable.
 - By default the circles never depend on the counts, so the drawing does not move when the data
   changes: with the area below the legend (`w − 16` × `h − 38`, 14 px less with the note) of centre
   (cx, cy), one set is a circle of radius `min(w, h) / 2`; two sets have radius
@@ -266,6 +319,18 @@ Sankey visual's code, text or drawing was looked at.
   read); rows of the same source and destination add up into one link (at most 1,000 links);
   nodes are the distinct texts, in the order seen, a row's source before its destination (at most
   100: a row with a new node beyond them is skipped).
+- Steps (multi-level paths, since 1.4.0.0, 2026-12-02): the optional `steps` role (Steps /
+  Étapes, up to four fields, in the categorical mapping after `source` and `destination`; its
+  cells come after the weight in the input, `[source, destination, weight, step…]`) puts nodes
+  between a row's source and destination. A row's path is its source, its non-empty steps in
+  field order, then its destination; each consecutive pair is a link carrying the row's weight
+  (so `North, Bikes, 40, Online` gives North → Online and Online → Bikes, and no North → Bikes);
+  a row whose steps are empty links its source to its destination as before. Nodes are added
+  along the path; a new node beyond the hundredth ends the row's path there. Nodes are still
+  told apart by their text, so a step named as a source is the same node (a path back to it is
+  a cycle, left out as below). In Power BI and in BIcraft's renderer a link selects the rows
+  whose path runs through it and a node every row whose path holds it; the selection ids are
+  made of the source, destination and step columns.
 - Cycles: a depth-first walk from each node not yet reached, in the order seen, follows the
   links in the order seen; a link to a node still on the walk's path (a link to itself too) is
   left out. A note at the bottom left says how many (`2 links in cycles not drawn`, `2 liens en
@@ -305,10 +370,30 @@ Sankey visual's code, text or drawing was looked at.
   percent (default 40, 5–100). Links are drawn first, then the nodes in BIcraft's palette by
   their order seen. Since 1.3.4.0 each of the first twelve nodes seen takes its colour option
   (`colors.node1`–`node12`, layout keys `nodeColor1`–`nodeColor12`) when one is set, and the
-  links coloured by that node (`links.colorBy` source or destination) follow it. In Power BI the
-  format pane's Node colors card (Couleurs des nœuds) names each swatch after the node drawn in
-  that place (Node 1 … Node 12, Nœud 1 … Nœud 12, for a place without a drawn node); BIcraft's
-  format pane lists them as Node 1 … Node 12.
+  links coloured by that node (`links.colorBy` source or destination) follow it. Up to 1.4.0.0, in
+  Power BI the format pane's Node colors card (Couleurs des nœuds) named each swatch after the node drawn in
+  that place (Node 1 … Node 12, Nœud 1 … Nœud 12, for a place without a drawn node); since
+  1.4.1.0 the card lists a swatch per node instead (below), and the colours by place are still
+  read and cleared by its reset. BIcraft's format pane lists them as Node 1 … Node 12.
+- A colour per node (since 1.4.1.0, 2026-12-02): every node, past the twelfth too, takes its own
+  colour, kept with the node rather than its place. Power BI gives a custom visual one identity
+  per row of its categories (above), not one per value of a column, so the Node colors card
+  lists a swatch per drawn node (named after it, at most 100) whose selector is the identity of
+  the node's first row and whose property says the node's place in that row: `sourceFill`,
+  `destinationFill` or `step1Fill`–`step4Fill` (Source node color / Couleur du nœud source …,
+  in `displayNameKey`). The visual reads the `colors` object Power BI gives each row and colours
+  the node at the property's place; the layouts take the result as `nodeColors`, a list of
+  `[cell, "#RRGGBB"]` (at most 1,000, the first for a node kept), matched to the nodes by their
+  text. A colour per node comes before the colour by place, which comes before the look's. The
+  card's reset clears both. BIcraft's snapshot reads the same entries from the saved report: an
+  entry of `colors` whose selector holds `Comparison` (kind 0) of a column with a literal, alone
+  or under `And`, colours the value it gives the field bound at the property's place (texts,
+  numbers and booleans; a date value is not read yet). `visual.series {series: [{target:
+  "Table[Column]=value", objects: [{object: "colors", property: "sourceFill", value: {color: "#RRGGBB"}}]}]}` writes
+  such an entry. A colour is kept with its row: a filter that removes the node's first row drops
+  it (the swatch then shows the colour by place). Not yet seen in Power BI Desktop: how Desktop
+  writes the selector of a row of several category columns is assumed to be the `And` of their
+  comparisons.
 - Labels (`labels.show`, `labels.fontSize` default 11 in Minimal, 12 in Modern, 13 in Bold,
   8–20, the look's name ink): each node's name beside it, 4 px off, at the node's centre kept
   inside the visual. Since 1.3.7.0 the labels sit on the outer side: the first column's on the
@@ -335,7 +420,7 @@ identity per row of the categories, as for the Venn diagram); both cross-filter 
 Added 2026-11-24 at the user's request: a scatter chart for many points, with the textbook
 additions (hexagonal binning, marginal distributions, least-squares fit, quadrants); no scatter
 visual's code, text or drawing was looked at. Display name BIcraft Scatter+, guid
-`bicraftScatterPlus4E8A2C6F0B3D5A7C9E1F`, version 1.0.4.0 (1.0.1.0 and 1.0.0.0 until
+`bicraftScatterPlus4E8A2C6F0B3D5A7C9E1F`, version 1.0.7.0 (1.0.7.0, 2026-12-02, French marks in its axes, notes, quadrant shares and R², "French marks"; 1.0.6.0, 2026-12-02, only the runtime it bundles, as the org chart; 1.0.5.0, 2026-12-02, the text cards, legend position and axis ranges, G119; 1.0.1.0 and 1.0.0.0 until
 2026-11-25; 1.0.2.0 changes only its package icon, G111; 1.0.3.0 only the runtime it bundles, G119; 1.0.4.0,
 2026-11-27, only the runtime's scaling commas after the decimals).
 
@@ -392,7 +477,7 @@ visual's code, text or drawing was looked at. Display name BIcraft Scatter+, gui
 Added 2026-11-24 at the user's request: lines and areas with the additions report authors
 build by hand (bands, thresholds, forecast stretches, line-end names); no line visual's code,
 text or drawing was looked at. Display name BIcraft Line / Area+, guid
-`bicraftLineAreaPlus9D2B6F4A8C0E3B5D7F1A`, version 1.0.5.0 (1.0.5.0, 2026-11-27, only the runtime's scaling commas after the decimals; 1.0.4.0 only the runtime it bundles, G119; 1.0.3.0, 1.0.2.0, 1.0.1.0 and 1.0.0.0 until
+`bicraftLineAreaPlus9D2B6F4A8C0E3B5D7F1A`, version 1.0.9.0 (1.0.9.0, 2026-12-02, French marks in its value and numeric axes, threshold values and labels, "French marks"; 1.0.8.0, 2026-12-02, only the runtime it bundles, as the org chart; 1.0.7.0, 2026-12-02, stacking to 100 %, the band when stacked, three thresholds and three rules, a colour per series, G116; 1.0.6.0, 2026-12-02, the text cards, legend position and the value axis range, G119; 1.0.5.0, 2026-11-27, only the runtime's scaling commas after the decimals; 1.0.4.0 only the runtime it bundles, G119; 1.0.3.0, 1.0.2.0, 1.0.1.0 and 1.0.0.0 until
 2026-11-25; 1.0.3.0 changes only its package icon, G111).
 
 - Roles: `axis` (Grouping, required), `series` (Grouping: one line per value, at most 12),
@@ -406,6 +491,11 @@ text or drawing was looked at. Display name BIcraft Line / Area+, guid
   data's smallest gap skipped), labelled with the axis column's date format or the culture's
   short month names (EN, FR). `axes.zero` starts the value axis at zero (on by default with an
   area).
+- `seriesColors` (since 1.0.7.0; Series colors, Couleurs des séries): `series1`–`series12`
+  (layout keys `seriesColor1`–`seriesColor12`), a colour for each series in the order seen; in
+  Power BI each swatch is named after its series. A series without one takes the look's palette
+  colour (or `lines.color` for a single unnamed series); lines, markers, areas, the legend and
+  the line-end names follow it.
 - `lines`: `color` (one series only; else the look's colours), `width` 0.5–8 (the look's line
   width when unset), `markers`, `emphasize` (a series name: that line 1.6 times wider, the others
   0.7 times and muted). Gaps (a point without a value) break the line; a lone point is a dot.
@@ -417,17 +507,33 @@ text or drawing was looked at. Display name BIcraft Line / Area+, guid
   without a value there adds nothing); lines, markers, hits, the threshold, rule and end labels
   follow the tops; an area runs down to the tops below it (the series' own bases, kept inside the
   axis) instead of to zero; value labels write each point's own value (`minmax` picks a series'
-  own highest and lowest); highlighted parts stand on the same bases; the `value2` measure is not
-  drawn (no band); `axes.zero` is on by default, as with an area.
+  own highest and lowest); highlighted parts stand on the same bases; `axes.zero` is on by
+  default, as with an area. Since 1.0.7.0 the `value2` measure stands on the same base as its
+  series' `value`, so the band and the second line run inside the series' layer (1.0.2.0 to
+  1.0.6.0 left `value2` out when stacked: no band); where a series has no `value`, its `value2`
+  is not drawn. `percent` (since 1.0.7.0, layout key `percent`; Stack to 100 %, Empiler à 100 %),
+  with `stacked`: each value, its `value2` and its highlighted part become their share of the
+  sum of the values' sizes at that axis value (0 when that sum is 0), so the positive tops reach
+  100 %; the value ticks, the value labels and the thresholds' values are written in percent
+  (`42%`, `42,5 %` in French; labels with one decimal unless within 0.05 of a whole number), the
+  thresholds and rules compare with the shares, and the text cards' display units are not
+  applied to them.
 - `band` (on by default, drawn when `value2` has a field): between `value` and `value2`, shaded
   `up` (default `#0E9F84`) where the first is above and `down` (default `#E23D4F`) where it is
   below, split exactly at the crossings, at `opacity` (default 30 %); `value2` is drawn as a
   thinner, lighter line.
 - `threshold`: `show`, `value`, `side` (`above`, `below`), `color`: the area between the line and
   the value on that side is shaded at 25 %, split at the crossings, with a dashed line and its
-  value.
+  value. Since 1.0.7.0 `threshold2` and `threshold3` (Second threshold, Third threshold; layout
+  keys `threshold2`, `thresholdValue2`, `thresholdSide2`, `thresholdColor2` and the same with 3;
+  default colours `#BF8700` and `#1C8FCC`) add a second and a third, each shaded and drawn the
+  same way, in order.
 - `rule`: `mode` (`none`, `above`, `below` a value), `value`, `color`: the stretches of a line
-  beyond the value take the rule's colour, split exactly where the line crosses it.
+  beyond the value take the rule's colour, split exactly where the line crosses it. Since
+  1.0.7.0 `rule2` and `rule3` (Second color rule, Third color rule; layout keys `colorRule2`,
+  `ruleValue2`, `ruleColor2` and the same with 3; default colours `#BF8700` and `#1C8FCC`): the
+  line is split where it crosses any rule's value, and each stretch takes the colour of the first
+  rule (in order) its middle meets, else its series' colour.
 - `forecast`: `from`, an ISO date or `today` (the host's date, midnight UTC; in BIcraft the
   snapshot's preview date): on a date axis, the lines are dashed (6 on, 4 off) from that date,
   with a dashed vertical mark and the word `Forecast` / `Prévision`. A date outside the data or
@@ -477,7 +583,12 @@ are 1.3.2.0 since, for their label size ("Seen in Desktop").
   waypoint, and the narrow case for whole labels and ribbons meeting their nodes' edges (both
   seen red on 1.1.0.0). Since 1.3.7.0 every Sankey case with labels is checked in Rust and
   TypeScript for a label box outside the visual, over another label, or over a ribbon without a
-  halo, and the two-column crossing case for any halo at all (seen red on 1.3.6.0). The Rust layout is held to
+  halo, and the two-column crossing case for any halo at all (seen red on 1.3.6.0). Line / Area+
+  1.0.7.0 adds `line_percent_fr`, `line_stacked_band`, `line_rules_thresholds` and
+  `line_series_colors` (`line_stacked_lines_fr` and `line_stacked_area` now draw their bands) and
+  the tests `stacked_to_100_percent_series_fill_the_axis`, `stacked_series_keep_their_band`,
+  `several_thresholds_and_rules_each_draw` and `series_take_their_own_colours`, each seen red on
+  1.0.6.0. The Rust layout is held to
   `chart_pack_golden.json` (`BICRAFT_BLESS=1` rewrites it); the TypeScript layouts, compiled by
   `bicraft_tsbuild`, run under Node when Node is on the PATH and must give the same primitives and
   hits (to 0.011 px); every text stays inside the visual. Each package's capabilities validate
@@ -679,3 +790,40 @@ Power BI Desktop 2.160.1151.0 (Store edition, French UI, 2026-12-01), from a PBI
 
 No drawing difference was found. High contrast was not checked (a Windows setting the machine's
 user would see).
+
+### The 2026-12-02 changes in Desktop
+
+Power BI Desktop 2.160.1151.0 (Store edition, French UI), 2026-12-02, from a PBIX `bicraft` wrote
+(synthetic `#table` data, a page per visual with a table beside it), driven by input events and
+read through the WebView2 DevTools port (DOM text and ARIA, screenshots), each page compared
+with `bicraft-cli render --lang fr-FR` of the same file:
+
+- **Line / Area+ 1.0.7.0.** Areas stacked to 100 % with a colour per series, a stacked band with
+  `value2`, three thresholds and three colour rules: drawn alike (both drawers run the percent
+  axis up to 150 % there); the date tooltip reads `dimanche 1 février 2026`. The Format pane lists
+  Couleurs des séries, Seuil and Règle de couleur three times each.
+- **Sankey 1.4.1.0, steps.** `Via` and `Via2` as steps drew the four columns alike; a link
+  (Online → Express) selects its one row in the table, a node its rows. The Node colors card
+  lists a swatch per node, named after it. Picking colours (Online, Bikes, Express) saved one
+  `colors` entry per row with the node's place as its property (`step1Fill`, `destinationFill`,
+  `step2Fill`) and a `ThemeDataColor` value (`ColorId` 1 for black, 4 and 5 for the third and
+  fourth data colours), but neither Desktop nor BIcraft applied them. The selector held the row's
+  identity, an `And` of the four columns' comparisons (left-deep in the order Src, Dst, Via, Via2;
+  an empty step as the literal `null`), once per category column, because 1.4.1.0 built the
+  swatch's selector from every column. Since 1.4.2.0 the selector is the row's identity once.
+  Reopened: Desktop applies the pick at once (North in black with its links, Bikes in red),
+  saves one `colors` entry with `sourceFill` and `destinationFill` for the row they share and a
+  single `scopeId`, and `bicraft-cli render` draws the saved file the same.
+- **Theme colours.** A swatch of Power BI's theme row is saved as `ThemeDataColor` (`ColorId` 0
+  white, 1 black, n ≥ 2 data colour n − 2). BIcraft's custom visuals now resolve those in the
+  snapshot against the report's theme, and a report that names no theme against the swatches
+  Desktop shows for it (white, black and the classic data colours `#01B8AA`, `#374649`,
+  `#FD625E`, `#F2C80F`…), so the renderer draws what Desktop draws
+  (`colours_desktop_saves_from_the_theme_reach_the_layout`, seen failing first).
+- **Org chart 1.4.0.0.** Our own 16 × 16 `data:` PNG images in the image role were drawn round in
+  each box in Desktop; BIcraft's renderer draws its letter placeholders in the same places, as
+  documented above. Format pane: Nœuds, Arbre, Étiquettes de données, Style.
+- **Venn 1.4.0.0.** Six sets drew as the combination matrix, alike in both; Format pane:
+  Ensembles, Nombres, Légende, Style.
+
+High contrast was not checked.

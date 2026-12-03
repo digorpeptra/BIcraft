@@ -3,7 +3,9 @@
 //!
 //! On Windows it builds `x86_64-pc-windows-msvc` itself and the Linux archive inside WSL (the
 //! `xtask wsl` mechanism runs `cargo xtask dist --only linux` there). On Linux it builds the Linux
-//! archive only. Nothing is uploaded. See docs/releasing.md.
+//! archive only, on macOS the macOS archive of the Mac's own architecture (Apple's SDK builds
+//! macOS binaries on a Mac only: release.yml runs it on GitHub's macOS runners). Nothing is
+//! uploaded. See docs/releasing.md.
 
 mod archive;
 mod notices;
@@ -16,10 +18,11 @@ use std::process::Command;
 use archive::Entry;
 
 const USAGE: &str = "\
-usage: cargo xtask dist [--out DIR] [--only windows|linux] [--no-build] [--no-smoke] [--webui DIR]
+usage: cargo xtask dist [--out DIR] [--only windows|linux|macos] [--no-build] [--no-smoke] [--webui DIR]
 
   --out DIR      output folder (default: $BICRAFT_DIST_DIR, else ~/bicraft-dist)
-  --only T       build and package one target (default: both on Windows, linux on Linux)
+  --only T       build and package one target (default: windows and linux on Windows, the
+                 host's own elsewhere; macos is the Mac's own architecture, arm64 or x64)
   --no-build     package the release binaries already built
   --no-smoke     skip the checks run from the extracted archives
   --webui DIR    the browser app bundle to embed (default: built by `cargo xtask webui`;
@@ -30,6 +33,10 @@ usage: cargo xtask dist [--out DIR] [--only windows|linux] [--no-build] [--no-sm
 enum Target {
     Windows,
     Linux,
+    /// macOS on Apple silicon.
+    MacArm64,
+    /// macOS on Intel.
+    MacX64,
 }
 
 impl Target {
@@ -37,68 +44,83 @@ impl Target {
         match self {
             Target::Windows => "x86_64-pc-windows-msvc",
             Target::Linux => "x86_64-unknown-linux-gnu",
+            Target::MacArm64 => "aarch64-apple-darwin",
+            Target::MacX64 => "x86_64-apple-darwin",
         }
     }
     fn label(self) -> &'static str {
         match self {
             Target::Windows => "windows-x64",
             Target::Linux => "linux-x64",
+            Target::MacArm64 => "macos-arm64",
+            Target::MacX64 => "macos-x64",
         }
     }
     /// The CLI's file name.
     fn cli(self) -> &'static str {
         match self {
             Target::Windows => "bicraft-cli.exe",
-            Target::Linux => "bicraft-cli",
+            Target::Linux | Target::MacArm64 | Target::MacX64 => "bicraft-cli",
         }
     }
     /// The desktop app's file name.
     fn app(self) -> &'static str {
         match self {
             Target::Windows => "bicraft.exe",
-            Target::Linux => "bicraft",
+            Target::Linux | Target::MacArm64 | Target::MacX64 => "bicraft",
         }
     }
-    /// Where the binaries sit in the archive: the top folder on Windows, `bin/` on Linux.
+    /// Where the binaries sit in the archive: the top folder on Windows, `bin/` on Linux and
+    /// macOS.
     fn bin_dir(self) -> &'static str {
         match self {
             Target::Windows => "",
-            Target::Linux => "bin/",
+            Target::Linux | Target::MacArm64 | Target::MacX64 => "bin/",
         }
     }
     /// Where the README, the licences and the MCP reference sit: the top folder on Windows,
-    /// `share/doc/bicraft/` on Linux (the layout of an installation prefix).
+    /// `share/doc/bicraft/` on Linux and macOS (the layout of an installation prefix).
     fn doc_dir(self) -> &'static str {
         match self {
             Target::Windows => "",
-            Target::Linux => "share/doc/bicraft/",
+            Target::Linux | Target::MacArm64 | Target::MacX64 => "share/doc/bicraft/",
         }
     }
     /// The MCP reference in the archive.
     fn mcp_doc(self) -> String {
         match self {
             Target::Windows => "docs/mcp.md".to_owned(),
-            Target::Linux => format!("{}mcp.md", self.doc_dir()),
+            Target::Linux | Target::MacArm64 | Target::MacX64 => format!("{}mcp.md", self.doc_dir()),
         }
     }
     /// The folder of BIcraft's `.pbiviz` visuals in the archive.
     fn visuals_dir(self) -> &'static str {
         match self {
             Target::Windows => "visuals/",
-            Target::Linux => "share/bicraft/visuals/",
+            Target::Linux | Target::MacArm64 | Target::MacX64 => "share/bicraft/visuals/",
         }
     }
     fn ext(self) -> &'static str {
         match self {
             Target::Windows => "zip",
-            Target::Linux => "tar.gz",
+            Target::Linux | Target::MacArm64 | Target::MacX64 => "tar.gz",
         }
     }
     fn host() -> Target {
         if cfg!(windows) {
             Target::Windows
+        } else if cfg!(target_os = "macos") {
+            Target::mac_host()
         } else {
             Target::Linux
+        }
+    }
+    /// The macOS target of this machine's architecture (`--only macos`).
+    fn mac_host() -> Target {
+        if cfg!(target_arch = "x86_64") {
+            Target::MacX64
+        } else {
+            Target::MacArm64
         }
     }
 }
@@ -129,7 +151,8 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                 o.only = Some(match it.next().map(String::as_str) {
                     Some("windows") => Target::Windows,
                     Some("linux") => Target::Linux,
-                    _ => return Err(format!("--only needs windows or linux\n\n{USAGE}")),
+                    Some("macos") => Target::mac_host(),
+                    _ => return Err(format!("--only needs windows, linux or macos\n\n{USAGE}")),
                 })
             }
             "--no-build" => o.build = false,
@@ -182,17 +205,29 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
         Some(t) => vec![t],
         None if cfg!(windows) => vec![Target::Windows, Target::Linux],
         None => {
-            eprintln!("dist: the Windows archive needs a Windows host (MSVC); building linux only");
-            vec![Target::Linux]
+            let host = Target::host();
+            eprintln!(
+                "dist: the Windows archive needs a Windows host (MSVC); building {} only",
+                host.label()
+            );
+            vec![host]
         }
     };
     for t in targets {
         if t == Target::host() {
             package(t, &opts, &out, &version, &target_dir)?;
-        } else if t == Target::Linux {
+        } else if t == Target::Linux && cfg!(windows) {
             in_wsl(&opts, &out)?;
         } else {
-            return Err("dist: the Windows archive can only be built on Windows".into());
+            let on = match t {
+                Target::Windows => "Windows",
+                Target::Linux => "Linux, or from Windows through WSL",
+                Target::MacArm64 | Target::MacX64 => "a Mac of that architecture",
+            };
+            return Err(format!(
+                "dist: the {} archive can only be built on {on}",
+                t.label()
+            ));
         }
     }
     let sums = write_sums(&out, &version)?;
@@ -332,6 +367,19 @@ fn package(t: Target, opts: &Opts, out: &Path, version: &str, target_dir: &Path)
                  which it loads at start."
             )
         }
+        Target::MacArm64 | Target::MacX64 => {
+            let cpu = if t == Target::MacArm64 {
+                "Apple silicon (arm64)"
+            } else {
+                "an Intel processor (x64)"
+            };
+            format!(
+                "macOS on {cpu}, at a version Rust's `{}` target supports. Nothing else to \
+                 install. The programs are not signed with an Apple Developer ID nor notarized: \
+                 macOS blocks their first run until you allow it (see Install).",
+                t.triple()
+            )
+        }
     };
 
     let root = super::root();
@@ -355,6 +403,11 @@ fn package(t: Target, opts: &Opts, out: &Path, version: &str, target_dir: &Path)
             Target::Linux => file(
                 "install.sh",
                 include_bytes!("../../../packaging/linux/install.sh").to_vec(),
+                true,
+            ),
+            Target::MacArm64 | Target::MacX64 => file(
+                "install.sh",
+                include_bytes!("../../../packaging/macos/install.sh").to_vec(),
                 true,
             ),
         },
@@ -390,7 +443,7 @@ fn package(t: Target, opts: &Opts, out: &Path, version: &str, target_dir: &Path)
     let top = format!("bicraft-{version}-{}", t.label());
     let bytes = match t {
         Target::Windows => archive::zip(&top, &entries)?,
-        Target::Linux => archive::tar_gz(&top, &entries)?,
+        Target::Linux | Target::MacArm64 | Target::MacX64 => archive::tar_gz(&top, &entries)?,
     };
     let name = format!("{top}.{}", t.ext());
     let path = out.join(&name);
@@ -722,7 +775,8 @@ fn write_sums(out: &Path, version: &str) -> Result<Vec<(String, String, usize)>,
     Ok(rows)
 }
 
-/// The README.md of an archive: at the top on Windows, in `share/doc/bicraft/` on Linux.
+/// The README.md of an archive: at the top on Windows, in `share/doc/bicraft/` on Linux and
+/// macOS.
 fn readme(t: Target, version: &str, version_line: &str, requires: &str) -> String {
     let (contents, install, path_bin, mcp_link, check) = match t {
         Target::Windows => (
@@ -769,10 +823,39 @@ fn readme(t: Target, version: &str, version_line: &str, requires: &str) -> Strin
             "mcp.md",
             "```sh\nsha256sum -c --ignore-missing SHA256SUMS\n```",
         ),
+        Target::MacArm64 | Target::MacX64 => (
+            "Paths from the archive's top folder.\n\n\
+             | File | |\n|---|---|\n\
+             | `bin/bicraft` | the desktop app: a native report reader and editor, started from a terminal (`bicraft Sales.pbix`) |\n\
+             | `bin/bicraft-cli` | the command-line tool and the MCP server for agents |\n\
+             | `install.sh` | copies `bin/` and `share/` under a prefix (see below) |\n\
+             | `share/doc/bicraft/` | this README, `mcp.md` (MCP tools reference and client configuration), bicraft's license (`LICENSE-MIT`, `LICENSE-APACHE`, MIT OR Apache-2.0 at your option), `NOTICE`, `THIRD_PARTY_NOTICES.md` and `licenses/` (data bundled in the binaries and their licenses), `THIRD_PARTY_CRATES.md` (the Rust crates compiled in, with their license texts) |\n\
+             | `share/bicraft/visuals/` | BIcraft's Power BI visuals as `.pbiviz` files, for Desktop's Import a visual from a file (their TypeScript sources are in the BIcraft repository: `share/bicraft/visuals/README.md`) |\n",
+            "The programs are not signed with an Apple Developer ID nor notarized, so macOS \
+             (Gatekeeper) refuses their first run when the archive came from a browser. Allow them \
+             once, either way:\n\n\
+             - in a terminal, from the extracted folder: `xattr -dr com.apple.quarantine .` \
+             (removes the download mark from every file);\n\
+             - or run `bin/bicraft-cli --version`, then System Settings › Privacy & Security › \
+             Open Anyway, and run it again (the same for `bin/bicraft`); before macOS 15, a \
+             right click › Open on the file in Finder does the same.\n\n\
+             The programs run from the extracted folder (`bin/bicraft`, `bin/bicraft-cli`); \
+             installing copies `bin/` and `share/` under a prefix.\n\n\
+             ```sh\n\
+             ./install.sh               # under ~/.local (~/.local/bin, ~/.local/share)\n\
+             ./install.sh /opt/bicraft  # under another prefix\n\
+             ```\n\n\
+             The script never changes `PATH` or any configuration: it prints how to add \
+             `PREFIX/bin` to `PATH` when it is not there. There is no `.app` bundle yet: start the \
+             desktop app from a terminal.",
+            "/Users/you/.local/bin/bicraft-cli",
+            "mcp.md",
+            "```sh\nshasum -a 256 -c --ignore-missing SHA256SUMS\n```",
+        ),
     };
     let contents = match t {
         Target::Windows => format!("| File | |\n|---|---|\n{contents}"),
-        Target::Linux => contents.to_owned(),
+        Target::Linux | Target::MacArm64 | Target::MacX64 => contents.to_owned(),
     };
     let check = check.replace("VERSION", version);
     format!(
@@ -820,6 +903,8 @@ mod tests {
         assert_eq!(o.only, Some(Target::Linux));
         assert!(o.build && !o.smoke);
         assert!(parse(&s(&["--only", "mac"])).is_err());
+        let m = parse(&s(&["--only", "macos"])).unwrap().only.unwrap();
+        assert!(m.label().starts_with("macos-") && m.ext() == "tar.gz");
         assert!(parse(&s(&["--out"])).is_err());
         assert!(parse(&s(&["--bogus"])).is_err());
         assert_eq!(parse(&[]).unwrap().only, None);
@@ -854,6 +939,24 @@ mod tests {
                 .unwrap()
                 .ends_with("bicraft-cli.exe")
         );
+    }
+
+    #[test]
+    fn macos_readme_says_how_to_pass_gatekeeper() {
+        for t in [Target::MacArm64, Target::MacX64] {
+            let r = readme(t, "1.2.3", "bicraft-cli 1.2.3", "macOS");
+            assert!(r.contains("xattr -dr com.apple.quarantine") && r.contains("Open Anyway"));
+            assert!(
+                r.contains("`bin/bicraft-cli`") && !r.contains(".exe") && !r.contains("share/applications")
+            );
+            assert!(r.contains("shasum -a 256 -c") && r.contains(t.label()));
+            let json = r.split("```json\n").nth(1).and_then(|r| r.split("\n```").next());
+            assert!(serde_json::from_str::<serde_json::Value>(json.unwrap()).is_ok());
+        }
+        assert_ne!(Target::MacArm64.triple(), Target::MacX64.triple());
+        assert_ne!(Target::MacArm64.label(), Target::MacX64.label());
+        let install = include_str!("../../../packaging/macos/install.sh");
+        assert!(install.contains("bin/bicraft-cli") && !install.contains("share/applications"));
     }
 
     #[test]

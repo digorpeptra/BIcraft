@@ -15,10 +15,10 @@ BIcraft's (no visual's code, text or image was read or copied).
 | display name | BIcraft Waterfall+ | BIcraft Gauge / KPI+ |
 | guid (visual type) | `bicraftWaterfallPlus3C5E7A9B1D2F4A6C8E0B` | `bicraftGaugeKpi9E1A3C5B7D2F4E6A8C0B1D3F` |
 | name (`visual.add`, `bicraft-cli visual export`) | `bicraftWaterfallPlus` | `bicraftGaugeKpi` |
-| version | 1.0.4.0 (1.0.3.0 until 2026-11-27, 1.0.2.0, 1.0.1.0 and 1.0.0.0 until 2026-11-25; 1.0.3.0 only the runtime it bundles, G119; 1.0.4.0 the whole format string in its labels, below) | 1.0.5.0 (1.0.4.0 until 2026-12-01, 1.0.3.0 until 2026-11-27, 1.0.2.0 until 2026-11-26, 1.0.1.0 and 1.0.0.0 until 2026-11-25; 1.0.2.0 only the runtime it bundles, G119; 1.0.3.0 the whole format string, the arc's variance and the KPI card's sparkline, "Gauge / KPI+"; 1.0.4.0 only the runtime it bundles, which now reads the scaling commas itself; 1.0.5.0 the arc's threshold ticks and needle and the sparkline's axis, each off by default, G118) |
-| data roles | `category`, `group`, `subtotal` (Grouping), `target` (Measure), `values` (Measure, required, up to 8 fields) | `trend` (Grouping), `value` (Measure, required), `target`, `min`, `max`, `threshold1`–`threshold3`, `previous` (Measure) |
-| data view | categorical: categories `category`, `group`, `subtotal` (top 1,000), values `values`, `target` | categorical: category `trend` (top 1,000), values the eight measures |
-| format objects | `waterfall`: `orientation` (`vertical`, `horizontal`), `showTotal`, `subtotalEvery`, `connectors`; `colors`: `colorBy` (`sign`, `category`, `rule`), `increase`, `decrease`, `total`, `ruleValue`, `ruleAbove`, `ruleBelow`; `labels`: `mode` (`value`, `percent`, `both`, `none`), `fontSize`; `target`: `fill`; `style` | `gauge`: `style` (`arc`, `bullet`, `kpi`), `compareTo` (`target`, `previous`), `lowerIsBetter`, `showTrend`, `ticks`, `needle`, `trendAxis` (since 1.0.5.0); `range`: `min`, `max`, `target`, `threshold1`–`threshold3`; `colors`: `value`, `valueByBand`, `band1`–`band4`, `target`; `style` |
+| version | 1.0.8.0 (1.0.8.0, 2026-12-02, the tooltips write a measure without a format string as the labels do, `Cumul 1 490`, below; 1.0.7.0, 2026-12-02, only the runtime it bundles, whose tooltips write a date field in its format; 1.0.6.0, 2026-12-02, the measures broken down by category and steps of several measures that select, G117; 1.0.5.0, 2026-12-02, the text cards and the value axis range, G119; 1.0.3.0 until 2026-11-27, 1.0.2.0, 1.0.1.0 and 1.0.0.0 until 2026-11-25; 1.0.3.0 only the runtime it bundles, G119; 1.0.4.0 the whole format string in its labels, below) | 1.0.9.0 (1.0.9.0, 2026-12-02, the tooltips write a measure without a format string as the labels do, below; 1.0.8.0, 2026-12-02, the trend date in its format in the tooltip, "Seen in Desktop"; 1.0.7.0, 2026-12-02, small multiples, G118; 1.0.6.0, 2026-12-02, the Data labels card for the value, G119; 1.0.4.0 until 2026-12-01, 1.0.3.0 until 2026-11-27, 1.0.2.0 until 2026-11-26, 1.0.1.0 and 1.0.0.0 until 2026-11-25; 1.0.2.0 only the runtime it bundles, G119; 1.0.3.0 the whole format string, the arc's variance and the KPI card's sparkline, "Gauge / KPI+"; 1.0.4.0 only the runtime it bundles, which now reads the scaling commas itself; 1.0.5.0 the arc's threshold ticks and needle and the sparkline's axis, each off by default, G118) |
+| data roles | `category`, `group`, `subtotal` (Grouping), `target` (Measure), `values` (Measure, required, up to 8 fields) | `trend` (Grouping), `value` (Measure, required), `target`, `min`, `max`, `threshold1`–`threshold3`, `previous` (Measure), `multiples` (Grouping, Small multiples, Multiples; since 1.0.7.0) |
+| data view | categorical: categories `category`, `group`, `subtotal` (top 1,000), values `values`, `target` | categorical: categories `multiples` and `trend` (top 1,000 rows together), values the eight measures |
+| format objects | `waterfall`: `orientation` (`vertical`, `horizontal`), `showTotal`, `subtotalEvery`, `connectors`, `breakdown` (since 1.0.6.0); `colors`: `colorBy` (`sign`, `category`, `rule`), `increase`, `decrease`, `total`, `ruleValue`, `ruleAbove`, `ruleBelow`; `labels`: `mode` (`value`, `percent`, `both`, `none`), `fontSize`; `target`: `fill`; `style` | `gauge`: `style` (`arc`, `bullet`, `kpi`), `compareTo` (`target`, `previous`), `lowerIsBetter`, `showTrend`, `ticks`, `needle`, `trendAxis` (since 1.0.5.0); `range`: `min`, `max`, `target`, `threshold1`–`threshold3`; `colors`: `value`, `valueByBand`, `band1`–`band4`, `target`; `style` |
 | layout options | `orientation`, `showTotal`, `subtotalEvery`, `showConnectors`, `colorBy`, `increaseFill`, `decreaseFill`, `totalFill`, `ruleValue`, `ruleAbove`, `ruleBelow`, `labelMode`, `fontSize`, `targetFill` | `gaugeStyle`, `compareTo`, `lowerIsBetter`, `showTrend`, `thresholdTicks`, `needle`, `trendAxis`, `min`, `max`, `target`, `threshold1`–`threshold3`, `valueFill`, `valueByBand`, `band1`–`band4`, `targetFill` |
 
 Both declare `supportsHighlight`, their role and option names have a `displayNameKey` with
@@ -53,7 +53,13 @@ Power BI drawing scaled them. Commas right after the last decimal placeholder ar
 commas, moved before the decimal point (`scaleCommas` in the runtime's `formatNumber` since
 2026-11-27, so every BIcraft visual reads them alike; `scale_commas` in the renderer), as the
 dashboard that found the bug expected; DAX `FORMAT` itself leaves them out
-([dax-functions.md](dax-functions.md)), and Desktop's own reading of them is not checked yet. The tooltips use the same formatting. Arcs use a sine and cosine series written
+([dax-functions.md](dax-functions.md)), and Desktop's own reading of them is not checked yet. The tooltips use the same formatting: since
+the Waterfall+ 1.0.8.0 and the Gauge / KPI+ 1.0.9.0 (2026-12-02) also without a format string,
+where they wrote the runtime's general format before (`Cumul 1490` in French in Desktop
+2.160.1151.0, against `1 490` on the canvas; the renderer's tooltips wrote `1 401,5` against the
+canvas's `1 401,50`). The Node cases `waterfall_unformatted_fr` and `gauge_unformatted_fr` and the
+test `french_tooltips_group_measures_without_a_format` were seen failing first, on the TypeScript
+and on the Rust. Not yet opened in Desktop. Arcs use a sine and cosine series written
 alike in both languages, so both drawers agree to the hundredth.
 
 ## Waterfall+
@@ -61,7 +67,14 @@ alike in both languages, so both drawers agree to the hundredth.
 - **Steps.** With one measure, each row with a number is a step, in row order: a bar floating
   from the running total before it to the running total after it. With several measures each
   measure is one step, its total over the rows, in field order (the category is not split).
-  Values above 10¹⁵ in size, texts and blanks are skipped.
+  Since 1.0.6.0 `waterfall.breakdown` (layout key `breakdown`, off by default; Break each measure
+  down by category, Détailler chaque mesure par catégorie) breaks each measure down: a step for
+  each row with a number, in row order and labelled with its category, measure after measure in
+  field order, each measure closed by a subtotal labelled with its name (`Subtotal` /
+  `Sous-total` when it has none); `subtotalEvery` still applies, the group and flag roles do not.
+  Each measure's total is then that of its rows, so a non-additive measure (a ratio, a distinct
+  count) is better broken down than summed. Values above 10¹⁵ in size, texts and blanks are
+  skipped.
 - **Subtotals.** A subtotal bar (from zero to the running total) follows the last step of each
   group when the `group` text changes (labelled with the group), a row whose `subtotal` cell is
   set (true, a number other than 0, a text other than "", 0, false, no, non), and every N steps
@@ -95,8 +108,11 @@ alike in both languages, so both drawers agree to the hundredth.
 - **In Power BI** a step is a data point: its tooltip gives the category and group, the change
   (signed, the measure's format), the running total and the change in percent; it selects its
   row (category, group and flag). Subtotals, the total, the target and the header show a tooltip
-  only (no row of their own); with several measures the steps show a tooltip only, as a custom
-  visual cannot select a measure.
+  only (no row of their own). Since 1.0.6.0, with several measures, a step's identity carries its
+  measure (the API's `withMeasure` with the measure column's query name), and a broken-down step
+  its row's categories and its measure, so each step is selected on its own (1.0.0.0 to 1.0.5.0
+  selected nothing there). What Power BI Desktop does with a measure in another visual's
+  selection (filter or not) is not yet seen.
 
 ## Gauge / KPI+
 
@@ -162,6 +178,20 @@ alike in both languages, so both drawers agree to the hundredth.
   line in the axis colour 3 px right of them, and the line and dots from 4 px past it; one value
   in the middle when every point is equal. Drawn when the sparkline is two text lines tall and
   the values take at most a third of its width.
+- **Small multiples** (since 1.0.7.0): with a field in `multiples`, one gauge per value of it, in
+  the order the rows first give them (at most 36; the rows of later values are left out), a blank
+  value named `(Blank)` (`(Vide)`). Each gauge reads only its own rows: its latest value, its
+  previous value, its trend; its range, thresholds and target come from its rows or the `range`
+  card, so an automatic maximum is each gauge's own. The cells form a grid with 8 px between
+  them, its columns those that give the largest of a cell's width and 1.5 times its height,
+  whichever is smaller (the fewest columns on a tie); each cell has its value's name on top
+  (name size, semi-bold, shortened with an ellipsis to the cell's width less 16 px) in a band
+  6 px taller than the name, and the gauge in the style chosen below it, as a visual that size
+  would draw it (none in a cell under 24 px either way, or without a number). One card behind
+  the whole visual. The value mark, target and dots select their row, which carries both the
+  trend point and the multiple; the tooltips name the multiple first. Power BI's own small
+  multiples are not used: the visual draws its grid from the categorical data view, within the
+  visuals API.
 - **Highlights.** The value mark is drawn at 40 % with its highlighted part over it (from the
   minimum); a sparkline dot whose row is not highlighted is dimmed; the KPI card dims its value
   when its row is not highlighted.
@@ -188,7 +218,9 @@ alike in both languages, so both drawers agree to the hundredth.
   covers both kinds (odd JSON, extreme numbers and sizes, 20,000 rows).
 - `crates/engine/tests/report/waterfall_gauge_tests.rs`: 47 golden layouts (6 added for 1.0.5.0:
   ticks, needle and trend axis together, the needle near the minimum in French Bold, ticks in a
-  tiny arc, a highlighted needle, the axis on a French KPI card and on a bullet)
+  tiny arc, a highlighted needle, the axis on a French KPI card and on a bullet) and, for 1.0.6.0, `wf_breakdown` and `wf_breakdown_horizontal_hl` (the test
+  `several_measures_break_down_by_category` and the packaged visual's measure selection under
+  Node, `waterfall_measures` and `waterfall_breakdown`, seen red on 1.0.5.0)
   (`waterfall_gauge_golden.json`, every option, both orientations, French, Bold, Minimal, a dark
   theme, highlights, hostile and empty inputs), the TypeScript layouts equal to the Rust under
   Node, every text inside the visual, the running totals, the French axis grouped as the labels
@@ -198,6 +230,12 @@ alike in both languages, so both drawers agree to the hundredth.
   high contrast, the format pane's cards in English and French); in a report, both added by name
   (two measures in one Waterfall+), drawn by `report.render` and PDF export, the format pane's
   options reaching the layouts, kept through PBIP and PBIX.
+- Small multiples (1.0.7.0): golden cases `gauge_multiples_arc`, `gauge_multiples_kpi_fr_hl`
+  (French, a blank value, highlights) and `gauge_multiples_bullet_many` (40 values, 36 drawn), the
+  TypeScript equal to the Rust; `the_multiples_split_into_a_grid_of_gauges` (names in order, each
+  gauge its own latest row and previous value, distinct cells, the cap) and
+  `a_multiples_field_draws_a_gauge_per_value` (a report with `multiples` bound to a column: a
+  value tooltip per quarter naming it first), both seen failing on 1.0.6.0.
 - `crates/engine/tests/report/own_visual_interactions_tests.rs`: like the ten others, a click
   selects and filters the page, Ctrl adds, a table selection highlights them, a slicer filters,
   a bookmark restores the selection, the live viewer gets their drawing and hits.
@@ -240,3 +278,38 @@ précédent`. One difference, in the title: Desktop names every measure field ("
 T2 et T3 par Day", six fields with Prev), BIcraft named the first three; fixed in the engine's
 auto title for BIcraft's visuals (`bicraft_visuals_take_desktop_auto_titles`, seen failing
 first), no package change. High contrast was not checked in Desktop.
+
+### 1.0.6.0 and 1.0.7.0 in Desktop (2026-12-02)
+
+Power BI Desktop 2.160.1151.0 (Store edition, French UI), 2026-12-02, from a PBIX `bicraft` wrote
+(synthetic `#table` data; measures `Total` and `Cost` without a format string), driven by input
+events and read through the WebView2 DevTools port. Waterfall+ 1.0.6.0 with two measures broken
+down by category and with three measures, beside a column chart and a table; Gauge / KPI+
+1.0.7.0 as arcs with small multiples by region and a trend by date, and as KPI cards with small
+multiples by category.
+
+- **Drawing.** Each drew the same shapes and texts as `bicraft-cli render --lang fr-FR`: the
+  broken-down steps and the subtotal after each measure, the measures' steps, the grid of named
+  gauges and KPI cards each reading only its own rows.
+- **A measure in a selection.** A step of a measure alone (not broken down) is selected and dims
+  the other steps inside the visual; no other visual is filtered or highlighted. A broken-down
+  step (category `c`, measure `Cost`) filters the table to `c` and highlights `c` in the column
+  chart (both measures) and in the other waterfall; the clicked visual dims the other measure's
+  `c` step. BIcraft's own viewer does not follow the measure: `view.interact` keeps both `c`
+  steps and a measure-only step selects nothing (left, [gaps-open.md](../gaps-open.md) G117).
+- **Small multiples.** A click on a multiple's value filters the table to that multiple's latest
+  row and highlights the same category in the KPI multiples.
+- **Text cards.** On a gauge, Italique and Décimales 1 drew `15,0` in italics; Desktop saved
+  `labels.italic` and `labels.labelPrecision` and `bicraft-cli render` drew the saved file alike.
+- **Fixed, both seen in Desktop after the fix.** The trend's tooltip wrote a `Date` field as an
+  ISO text (`2026-01-25T23:00:00.000Z`) when the gauge had small multiples: the dates reached the visual as ISO texts there. The runtime's tooltip lines now write such a
+  text in the field's format when its column is a date (`gauge_iso_dates`, seen failing first;
+  every pack visual raised for the runtime it bundles); reopened, a dot reads `dimanche 11 janvier
+  2026` with and without multiples. Labels of a measure without a format string were written
+  `1,490` on the French canvas by both drawers; they now take the report's marks (`1 490`,
+  golden cases `wf_unformatted_fr` and `gauge_unformatted_fr`, seen failing first on the
+  TypeScript and on the Rust); reopened, Desktop drew `1 490` and `1 508`.
+
+Left: the step tooltip wrote a measure without a format string with no grouping (`Cumul 1490`,
+the runtime's number format); since 1.0.8.0 it writes `Cumul 1 490` as the labels do ("One input,
+two drawers"), not yet reopened in Desktop. High contrast was not checked.

@@ -1,7 +1,31 @@
 # Continuous integration: the gate and the nightly path
 
 `cargo xtask ci` is the gate a change must pass on Windows and on Linux (`cargo xtask wsl ci`
-from Windows). GitHub Actions runs the same steps in parallel jobs (`.github/workflows/ci.yml`).
+from Windows). GitHub Actions runs the same steps in parallel jobs (`.github/workflows/ci.yml`),
+and its test job also runs on macOS (`macos-latest`, Apple silicon).
+
+## macOS
+
+The maintainers have no Mac, and Apple's SDK licence rules out building macOS binaries on other
+hardware, so macOS is built and tested only on GitHub's macOS runners: the `test (macos-latest)`
+job of `ci.yml` on the public repository, and the macOS archives of `release.yml`
+([releasing.md](releasing.md)). The tests that need Windows or Power BI Desktop skip there as they
+do on Linux. Nobody has run BIcraft on a Mac by hand (gap G133).
+
+Locally, a check of the macOS targets catches Rust-level breakage (a `cfg(windows)` branch with no
+macOS side, a Windows-only API) without a Mac:
+
+```sh
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+cargo check --workspace --all-targets --all-features --target aarch64-apple-darwin
+cargo clippy --workspace --all-targets --all-features --target aarch64-apple-darwin -- -D warnings
+```
+
+Crates with C sources (`ring`, the bundled SQLite of the tests) need a C compiler for the target,
+which Windows and Linux do not have for macOS; `cargo check` links nothing, so pointing
+`CC_aarch64_apple_darwin`, `CXX_aarch64_apple_darwin` and `AR_aarch64_apple_darwin` at a stub that
+writes empty outputs is enough for the check. On 2026-12-02 both macOS targets checked and
+clippy passed with no change to the code (measured, Windows host).
 What the gate leaves out to stay near ten minutes runs nightly (`cargo xtask heavy`,
 `.github/workflows/nightly.yml`). Neither runs `cargo xtask webcheck`, the web viewer's
 screenshot regression check with Craft Anything: a local development aid, run on demand and
@@ -17,13 +41,20 @@ cargo xtask ci [lint] [test] [webui] [--no-nextest]
 
 | Group | Steps |
 |---|---|
-| `lint` | `cargo fmt --check`, `layers`, `docs`, `assets`, `profiles`, `cargo clippy --workspace --all-targets --all-features -D warnings` |
+| `lint` | `cargo fmt --check`, `conflicts`, `layers`, `docs`, `assets`, `profiles`, `cargo clippy --workspace --all-targets --all-features -D warnings`, `fuzz` (`cargo check --manifest-path fuzz/Cargo.toml --all-targets --locked`) |
 | `test` | the workspace tests except the heavy ones, then the doctests |
 | `webui` | `cargo check` of the browser app for wasm32 (skipped with a note without the target) |
 
 Without a group, all three run, cheap steps first; the run stops at the first failure and prints
-each step's duration. `profiles` fails when a profile the tests use turns off overflow checks or
-debug assertions (below).
+each step's duration. `conflicts` fails on a git conflict marker (`<<<<<<<`, a lone `=======` between
+markers, `>>>>>>>` at the start of a line) in any file `git ls-files` lists, code included, except
+`plan/` and binary files. `profiles` fails when a profile the tests use turns off overflow checks or
+debug assertions (below). `fuzz` checks the cargo-fuzz targets on stable: `fuzz/` is a workspace of
+its own that clippy does not reach, so a change to a reader's API or a version bump without its
+`fuzz/Cargo.lock` once broke it unnoticed (2026-12-02). Measured on Windows with 3 build jobs: 1 s
+when nothing changed, 10–15 s after an edit to `bicraft-opc` or `bicraft-engine`, 2 min 40 s and
+about 1 GB of target dir on a first run (its dev profile differs from the root's, so it shares no
+artifacts with clippy).
 
 The tests run with [cargo-nextest](https://nexte.st) when it is installed, and with
 `cargo test` otherwise (or with `--no-nextest`). nextest runs each test in its own process, in
@@ -115,6 +146,7 @@ cargo xtask heavy [--list | --filter-out]
 | `bicraft-xpress9` | `fuzz_smoke` | `BICRAFT_FUZZ_SMOKE_ITERS=100000` (10000 and 8000) |
 | `bicraft-engine` | `storage_fuzz::storage_fuzz_matches_the_reference_evaluator`, `aggs_tests::aggregations_fuzz_matches_the_fact` | `BICRAFT_FUZZ_CASES=2400` (240 and 120) |
 | `bicraft-scan` | `kernel_tests::kernel_matches_a_naive_loop_on_random_shapes` | `BICRAFT_KERNEL_CASES=640` (64) |
+| `bicraft-ui` | `speed_ui_tests::random_input_keeps_the_window_responsive` | `BICRAFT_UI_SOAK_ACTIONS=1500` (150) |
 
 `--list` prints both lists; `--filter-out` prints the nextest filter of the gate's tests (every
 test but the heavy ones), which the MSRV job uses. A failing long run prints its seed or saves
@@ -146,6 +178,9 @@ demand (Actions > Nightly > Run workflow).
 | msrv | the gate's tests and the doctests on the `rust-version` of the root `Cargo.toml` (1.95), whole workspace |
 | deny | `cargo deny --all-features --locked check` over `deny.toml` (prebuilt cargo-deny from `taiki-e/install-action`, no Rust build) |
 
+`.github/workflows/plan-check.yml`, on the same events, runs `cargo xtask plan-check` in a job of
+its own (below), so a planning-docs failure shows as its own check, apart from the code jobs.
+
 - **Toolchain.** The lint, test and webui jobs use the toolchain pinned in `RUST_TOOLCHAIN`. A
   new Rust release therefore does not empty the caches; bump it deliberately (the nightly
   latest-stable job shows what a bump brings).
@@ -159,6 +194,29 @@ demand (Actions > Nightly > Run workflow).
 - **Pinned actions.** Every `uses:` names a commit SHA, with its tag in a comment
   (`actions/checkout@<sha> # v7.0.1`); a moved tag cannot change what runs. Dependabot
   (`.github/dependabot.yml`) proposes the new SHA and tag weekly, all actions in one pull request.
+
+## Planning documents
+
+```text
+cargo xtask plan-check [--check | --write] [--base REF]
+```
+
+Not part of the gate, which stays on the code: the lead runs it at each merge before committing,
+and the `plan-check` workflow runs it on pull requests and pushes. It checks that:
+
+- each row of the open table of `docs/gaps.md` links to its own entry heading in
+  `docs/gaps-open.md` (or to a note), no gap id appears twice, each entry of `gaps-open.md` has a
+  row unless its heading says `— done` or `— fixed`, and no open gap also has an entry in
+  `docs/history/gaps-done.md` unless a heading says `reopened`;
+- every relative link and `#anchor` of the tracked Markdown resolves to a tracked file or folder
+  and to a heading of the target (GitHub's slugs: lower case, punctuation dropped, spaces to
+  `-`, `-1`, `-2` for duplicates) or an HTML `id`; each broken one is listed as `file:line`;
+- the "Open gaps" row of ROADMAP.md's headline, between `<!-- OPEN-GAPS -->` markers, holds the
+  table's count by priority (`--write` rewrites it; the default only checks), and the ranked
+  table of `gaps.md` has as many rows as its "top N" heading and as many "yes" rows as its text says;
+- when `docs/gaps.md` differs from the merge base with `main` (or with `--base REF`),
+  `docs/history/roadmap-log.md` has a new top line dated today (UTC) or later, or no earlier
+  than the last commit's day when the check reruns on an older commit.
 
 ## Assets and dependencies
 

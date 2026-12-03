@@ -512,3 +512,44 @@ fn the_expand_collapse_icon_sends_the_readers_toggle() {
         (json!(0), json!(4))
     );
 }
+
+fn run_today(s: &Value, today: Option<f64>) -> PageImage {
+    let fonts = FontBook::bundled_only();
+    let o = RenderOptions {
+        system_fonts: false,
+        hits: true,
+        raw: true,
+        today,
+        ..RenderOptions::default()
+    };
+    render_page(s, 0, &HashMap::<String, Vec<u8>>::new(), &fonts, &o).unwrap()
+}
+
+#[test]
+fn the_readers_today_is_a_line_across_the_rows_named_in_the_header() {
+    let v = visual(json!({"axis": {"gridline_show": false}}), json!({}));
+    let l = lay(&v);
+    let s = page(v);
+    let today = serial("2025-02-20");
+    let (ox, oy) = (5.0, 5.0);
+    let x = ox + l.x_of(today + 0.5);
+    // Review's row has nothing on 20 February
+    let review = &l.lines[4];
+    let y = oy + review.y + l.row_h / 2.0;
+    let none = run_today(&s, None);
+    let with = run_today(&s, Some(today));
+    // the dashes may leave the row's middle blank: some pixel of the row's height is drawn
+    let drawn = |img: &PageImage| {
+        (0..l.row_h as i32)
+            .map(|dy| lum(px(img, x, oy + review.y + dy as f32)))
+            .min()
+            .unwrap()
+    };
+    assert!(drawn(&with) + 60 < drawn(&none), "{y}");
+    // its mark in the header band names it
+    let h = hits::hit_at(&with.hits, x, oy + l.header_h - 3.0).unwrap();
+    assert_eq!(h.tip, vec![("Today".to_string(), "2/20/2025".to_string())]);
+    // a day off the time line draws nothing, as no today
+    let off = run_today(&s, Some(serial("2030-01-01")));
+    assert_eq!(off.rgba, none.rgba);
+}

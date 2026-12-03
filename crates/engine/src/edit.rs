@@ -902,6 +902,7 @@ pub(crate) fn model_new(s: &mut Session, p: &Value) -> Result<Value, String> {
     s.source = None;
     s.cache_abf = None;
     s.model = Some(empty_model(name, culture));
+    crate::source_settings::forget_confirmation(s);
     s.vpax_statistics = None;
     s.model_error = None;
     s.dirty = true;

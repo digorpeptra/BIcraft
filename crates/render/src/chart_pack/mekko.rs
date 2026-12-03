@@ -7,11 +7,11 @@ use std::collections::HashMap;
 use serde_json::{Value, json};
 
 use super::{
-    Out, PAD, cell_label, cell_num, cell_text, est, fit, highlighted, hl_num, legend, line, look_of,
-    opt_bool, opt_color, opt_num, options_of, rows_of, text,
+    Out, PAD, cell_label, cell_num, cell_text, est, fit, highlighted, hl_num, is_fr, legend, legend_extra,
+    line, look_of, opt_bool, opt_color, opt_enum, opt_num, options_of, pct_label, rows_of, text, text_in,
 };
 use crate::look::text_w;
-use crate::spec::{Prim, fmt_fixed};
+use crate::spec::{Prim, dressed};
 
 pub const MAX_ROWS: usize = 3000;
 pub const MAX_CATEGORIES: usize = 50;
@@ -22,10 +22,24 @@ pub const SERIES_COLORS: usize = 6;
 /// Lays out `{rows: [[category, series, value]], options}` in a `w`×`h` visual.
 pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let o = options_of(input);
-    let show_labels = opt_bool(o, "showLabels", true);
-    let show_legend = opt_bool(o, "showLegend", true);
+    let fr = is_fr(input);
     let k = look_of(input);
-    let size = opt_num(o, "fontSize", 8.0, 20.0, k.value);
+    let tl = text_in(
+        input,
+        "labels",
+        opt_num(o, "fontSize", 8.0, 20.0, k.value),
+        k.label,
+    );
+    let tg = text_in(input, "legend", k.name, k.label);
+    let tx = text_in(input, "x", k.tick, k.text);
+    let ty = text_in(input, "y", k.tick, k.text);
+    let show_labels = tl.shown(opt_bool(o, "showLabels", true));
+    let show_legend = tg.shown(opt_bool(o, "showLegend", true));
+    let legend_top = opt_enum(o, "legendPosition", &["Top", "Bottom"], "Top") == "Top";
+    let (show_x, show_y) = (tx.shown(true), ty.shown(true));
+    // the labels' decimals (a share in percent)
+    let dec = tl.decimals.unwrap_or(0);
+    let size = tl.set.size;
     let sort_columns = opt_bool(o, "sortColumns", false);
     let width_axis = opt_bool(o, "widthAxis", false);
     let mut out = Out::default();
@@ -99,13 +113,45 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     // Modern and Bold part the columns and the segments with a surface gap
     let gap = if k.minimal() { 0.0 } else { 2.0 };
     let with_legend = show_legend && !(series.len() == 1 && series.first().is_some_and(String::is_empty));
-    if with_legend {
-        legend(&mut out.prims, &k, &series, &colors, PAD, PAD + 4.0, w - PAD);
+    // the legend's row: at the top, or at the bottom under the category names
+    let legend_row = if with_legend {
+        20.0 + legend_extra(&k, &tg)
+    } else {
+        0.0
+    };
+    if with_legend && legend_top {
+        legend(&mut out.prims, &k, &series, &colors, PAD, PAD + 4.0, w - PAD, &tg);
     }
-    let x0 = PAD + 36.0;
+    let x0 = PAD
+        + if show_y {
+            36f64.max(est(&pct_label(100.0, 0, fr), ty.set.size) + 6.0)
+        } else {
+            6.0
+        };
     let x1 = w - PAD;
-    let y0 = if with_legend { PAD + 24.0 } else { PAD + 6.0 } + if width_axis { 14.0 } else { 0.0 };
-    let y1 = h - PAD - 18.0;
+    let y0 = if with_legend && legend_top {
+        PAD + legend_row + 4.0
+    } else {
+        PAD + 6.0
+    } + if width_axis { 14.0 } else { 0.0 };
+    let x_row = if show_x {
+        18.0 + (tx.set.size - k.tick).max(0.0)
+    } else {
+        4.0
+    };
+    let y1 = h - PAD - x_row - if legend_top { 0.0 } else { legend_row };
+    if with_legend && !legend_top {
+        legend(
+            &mut out.prims,
+            &k,
+            &series,
+            &colors,
+            PAD,
+            h - PAD - legend_row + 4.0,
+            w - PAD,
+            &tg,
+        );
+    }
     let pw = x1 - x0;
     let ph = y1 - y0;
     if pw < 8.0 || ph < 8.0 {
@@ -114,8 +160,12 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     for t in [0.0, 25.0, 50.0, 75.0, 100.0] {
         let y = y1 - (ph * t) / 100.0;
         out.prims.push(line(x0, y, x1, y, k.grid, 1.0));
-        out.prims
-            .push(text(x0 - 4.0, y, format!("{t}%"), k.tick, k.text, "end"));
+        if show_y {
+            out.prims.push(dressed(
+                text(x0 - 4.0, y, pct_label(t, 0, fr), ty.set.size, k.text, "end"),
+                &ty,
+            ));
+        }
     }
     if width_axis {
         // the columns' widths: shares of the grand total along the top
@@ -129,8 +179,14 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 "middle"
             };
             out.prims.push(line(x, y0 - 3.0, x, y0, k.axis, 1.0));
-            out.prims
-                .push(text(x, y0 - 9.0, format!("{t}%"), k.tick - 1.0, k.text, anchor));
+            out.prims.push(text(
+                x,
+                y0 - 9.0,
+                pct_label(t, 0, fr),
+                k.tick - 1.0,
+                k.text,
+                anchor,
+            ));
         }
     }
     let value = |ci: usize, si: usize| cell.get(ci).and_then(|r| r.get(si)).copied().flatten();
@@ -205,28 +261,44 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                         .push(k.tile(x, base - g - hp, inner, hp, &color, 3.0, true));
                 }
                 if show_labels {
-                    let label = format!("{}%", fmt_fixed(share * 100.0, 0));
+                    let label = pct_label(share * 100.0, dec, fr);
                     if est(&label, size) + 4.0 <= inner && sh >= size + 4.0 {
                         let ink = k.on(&top, &color);
-                        out.prims.push(text_w(
-                            x + inner / 2.0,
-                            base - (sh + g) / 2.0,
-                            label,
-                            size,
-                            &ink,
-                            "middle",
-                            0.0,
-                            k.value_weight(),
+                        out.prims.push(dressed(
+                            text_w(
+                                x + inner / 2.0,
+                                base - (sh + g) / 2.0,
+                                label,
+                                size,
+                                &ink,
+                                "middle",
+                                0.0,
+                                k.value_weight(),
+                            ),
+                            &tl,
                         ));
                     }
                 }
                 base -= sh;
                 lowest = false;
             }
-            let name = fit(name, k.tick, cw - 2.0);
+            let name = if show_x {
+                fit(name, tx.set.size, cw - 2.0)
+            } else {
+                String::new()
+            };
             if !name.is_empty() {
-                out.prims
-                    .push(text(x + cw / 2.0, y1 + 9.0, name, k.tick, k.text, "middle"));
+                out.prims.push(dressed(
+                    text(
+                        x + cw / 2.0,
+                        y1 + 9.0 + (tx.set.size - k.tick) / 2.0,
+                        name,
+                        tx.set.size,
+                        k.text,
+                        "middle",
+                    ),
+                    &tx,
+                ));
             }
             x += cw;
         }

@@ -102,8 +102,11 @@ fn every_command_has_a_place_with_a_label_and_an_icon() {
             "menu {m:?} is empty"
         );
     }
+    // G127: the commands the UI runs by an interaction (as you type, on hover) and the agent
+    // primitives are palette-only by design, about a third of the registry; more than that would
+    // mean user actions without a button
     let palette = COMMANDS.iter().filter(|c| c.place.at == At::Palette).count();
-    assert!(palette * 4 < COMMANDS.len(), "{palette} palette-only commands");
+    assert!(palette * 3 < COMMANDS.len(), "{palette} palette-only commands");
 }
 
 #[test]

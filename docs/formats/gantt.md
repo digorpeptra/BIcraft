@@ -151,14 +151,31 @@ its drawing pixel for pixel.
   the window's bar is dragged; the mouse wheel scrolls the rows (the page once the rows are at
   their end), a horizontal scroll moves the window, Ctrl+wheel zooms. page.html does not draw the
   Gantt (its wireframe box only), so it has none of these.
+- **Today line** (2026-12-02, BIcraft's own marker: neither Learn nor the 2.159 schema
+  describe one, so no file property turns it on or off): in the app, where the reader's local
+  date falls in the window of the time line, a dashed 2 px line in the theme's accent colour
+  runs across the rows, with a small triangle at the foot of the header band whose tip says
+  "Today" (the snapshot's UI phrase `today`) and the date in the model's culture. The date is
+  the shell's clock in the machine's time zone (the browser's on the web); it is view state
+  (`RenderOptions::today`), so files, `report.render`, PNG and PDF exports and the goldens draw
+  no line.
+- **Format pane choices** (2026-12-02): the schema's enumerations are offered as choices: the
+  milestone shape (diamond, circle, square, triangle), the primary and secondary date units
+  (days, months, years; none for the secondary), the axis position (top, bottom, both), the
+  gridline and divider styles (solid, dashed, dotted; the schema's `custom` dash arrays are not
+  offered, the drawing has no custom dashes), and the expand/collapse icon (chevron, plus/minus,
+  caret, written as 0, 1, 2).
 - A Gantt without a `Task` field is a labelled placeholder.
 
 ## Not yet done
 
-- No today line; Desktop's zoom slider (`zoomShow`, `zoomMin`, `zoomMax`) is not read: BIcraft's
+- Desktop's zoom slider (`zoomShow`, `zoomMin`, `zoomMax`) is not read: BIcraft's
   zoom is its own view state. The reader's collapse is not saved to the file (how Desktop saves a
   per-member collapse in PBIR was not observed).
 - Not compared with Desktop's drawing (sizes, colours, label formats, the meaning of
   `relativeHeight` and of a progress above 1 are BIcraft's reading).
-- The 2.159 schema lists the milestone shapes, date units, gridline styles and toggle types as
-  enumerations; the Format pane does not offer them as choices yet.
+- Whether Desktop draws a today line, and how, was not observed (the today line above is
+  BIcraft's own). The Format pane offers no custom dash arrays (`gridlineDashArray`,
+  `dividerDashArray`).
+- The date-only restriction of Start and End is not checked: BIcraft's role kinds have no data
+  type.

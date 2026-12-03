@@ -1,0 +1,696 @@
+//! The MySQL connector end to end against the scripted fake server (src/fake.rs): TLS after
+//! `SSLRequest`, the sign-in methods and switches, navigation, folding into the SELECT sent, the
+//! types, native statements, errors as M errors, hostile answers. No real MySQL is needed;
+//! `real_server_opt_in` runs against one only when `BICRAFT_MYSQL_TEST_SERVER` is set.
+
+use std::sync::Arc;
+
+use bicraft_data::connect::{Arg, ConnectErrorKind, Connector, RemoteQuery, RemoteValue};
+use bicraft_data::m::load_m_with;
+use bicraft_data::{CellValue, DataType, Error, SourceOptions, TableData};
+use bicraft_mysql::fake::{self, Col, FakeServer, Method, Reply, Script};
+use bicraft_mysql::types::field;
+use bicraft_mysql::{Credential, MySqlConnector, Password, Settings, sql, tls};
+
+const USER: &str = "reader";
+const PASSWORD: &str = "s3cret!";
+
+const ORDERS: &str = "`shop`.`orders`";
+
+fn orders_columns() -> Vec<Col> {
+    vec![
+        Col::new("id", field::LONG),
+        Col::new("day", field::DATE),
+        Col::new("qty", field::SHORT).unsigned(),
+        Col::new("amount", field::NEWDECIMAL),
+        Col::new("city", field::VAR_STRING),
+        Col::new("stamp", field::DATETIME),
+        Col::new("flag", field::TINY).length(1),
+        Col::new("big", field::LONGLONG),
+        Col::new("ubig", field::LONGLONG).unsigned(),
+        Col::new("raw", field::VAR_STRING).binary(),
+        Col::new("doc", field::JSON).binary(),
+        Col::new("ratio", field::DOUBLE),
+        Col::new("bits", field::BIT).unsigned().length(1),
+        Col::new("mask", field::BIT).unsigned().length(12),
+        Col::new("tm", field::TIME),
+        Col::new("yr", field::YEAR).unsigned(),
+        Col::new("size", field::STRING).length(4),
+    ]
+}
+
+fn orders_rows() -> Vec<Vec<Option<Vec<u8>>>> {
+    let t = |s: &str| Some(s.as_bytes().to_vec());
+    vec![
+        vec![
+            t("1"),
+            t("2026-01-05"),
+            t("3"),
+            t("12.50"),
+            t("Paris"),
+            t("2026-12-02 13:45:30.250000"),
+            t("1"),
+            t("-9000000000"),
+            t("18446744073709551615"),
+            Some(vec![0, 0xFF]),
+            t("{\"a\": 1}"),
+            t("0.5"),
+            Some(vec![1]),
+            Some(vec![0x01, 0x02]),
+            t("10:20:30"),
+            t("2026"),
+            t("big"),
+        ],
+        vec![
+            t("2"),
+            t("1999-12-31"),
+            t("1"),
+            t("-3.25"),
+            None,
+            t("0000-00-00 00:00:00"),
+            t("0"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(vec![0]),
+            None,
+            None,
+            None,
+            None,
+        ],
+    ]
+}
+
+/// `orders` with only the columns named.
+fn orders_of(names: &[&str]) -> Reply {
+    let cols = orders_columns();
+    let idx: Vec<usize> = names
+        .iter()
+        .map(|n| cols.iter().position(|c| c.name == *n).unwrap())
+        .collect();
+    Reply::Rows {
+        columns: idx.iter().map(|i| cols[*i].clone()).collect(),
+        rows: orders_rows()
+            .into_iter()
+            .map(|r| idx.iter().map(|i| r[*i].clone()).collect())
+            .collect(),
+    }
+}
+
+fn objects() -> Reply {
+    let c = |n: &str| Col::new(n, field::VAR_STRING);
+    Reply::rows(
+        &[c("TABLE_SCHEMA"), c("TABLE_NAME"), c("TABLE_TYPE")],
+        &[
+            &[Some("shop"), Some("orders"), Some("BASE TABLE")],
+            &[Some("shop"), Some("recent"), Some("VIEW")],
+            &[Some("stock"), Some("items"), Some("BASE TABLE")],
+        ],
+    )
+}
+
+fn names() -> Vec<String> {
+    orders_columns().iter().map(|c| c.name.clone()).collect()
+}
+
+fn all_orders() -> String {
+    let cols: Vec<String> = names().iter().map(|n| format!("`{n}`")).collect();
+    format!("SELECT {} FROM {ORDERS}", cols.join(", "))
+}
+
+const FOLDED: &str = "SELECT `id`, `qty` FROM `shop`.`orders` WHERE `qty` >= 2 AND `day` >= DATE '2026-01-01' \
+     AND (`id` <> 5 OR `id` IS NULL) ORDER BY `qty` DESC, `id` ASC LIMIT 2";
+
+const NATIVE: &str = "SET @x = 1; SELECT 42 AS n, 'é' AS t; SELECT 2 AS other";
+
+/// The answers of the fake `shop` database.
+fn answer(q: &str) -> Reply {
+    let all: Vec<String> = names();
+    let all: Vec<&str> = all.iter().map(String::as_str).collect();
+    match q {
+        s if s == sql::OBJECTS || s == sql::OBJECTS_ONE => objects(),
+        s if s == sql::columns(ORDERS) => match orders_of(&all) {
+            Reply::Rows { columns, .. } => Reply::Rows {
+                columns,
+                rows: vec![],
+            },
+            other => other,
+        },
+        s if s == all_orders() => orders_of(&all),
+        s if s == all_orders().replace(", `raw`", "") => {
+            let without: Vec<&str> = all.iter().copied().filter(|n| *n != "raw").collect();
+            orders_of(&without)
+        }
+        FOLDED => Reply::rows(
+            &[
+                Col::new("id", field::LONG),
+                Col::new("qty", field::SHORT).unsigned(),
+            ],
+            &[&[Some("1"), Some("3")]],
+        ),
+        NATIVE => Reply::Many(vec![
+            Reply::Ok,
+            Reply::rows(
+                &[Col::new("n", field::LONGLONG), Col::new("t", field::VAR_STRING)],
+                &[&[Some("42"), Some("é")]],
+            ),
+            Reply::rows(&[Col::new("other", field::LONGLONG)], &[&[Some("2")]]),
+        ]),
+        "SELECT 1" => Reply::rows(&[Col::new("1", field::LONGLONG)], &[&[Some("1")]]),
+        "SELECT 1/0x" => Reply::error(1064, "42000", "You have an error in your SQL syntax"),
+        "DO 1" => Reply::Ok,
+        // a packet announcing 16 MiB that never comes, then nothing
+        "SELECT huge" => Reply::Raw(vec![0xFF, 0xFF, 0xFF, 1]),
+        // a packet out of sequence
+        "SELECT order" => Reply::Raw(vec![1, 0, 0, 7, 1]),
+        // a request for a local file
+        "SELECT local" => Reply::Raw(vec![
+            12, 0, 0, 1, 0xFB, b'/', b'e', b't', b'c', b'/', b'p', b'a', b's', b's', b'w', b'd',
+        ]),
+        // a column count of 2^32
+        "SELECT wide" => Reply::Raw(vec![9, 0, 0, 1, 0xFE, 0, 0, 0, 0, 1, 0, 0, 0]),
+        // a row with more values than columns
+        "SELECT extra" => {
+            let mut out = fake::Out::new(1);
+            out.packet(&[1]);
+            out.packet(&fake::column_definition(&Col::new("a", field::LONG)));
+            out.packet(&fake::eof(2));
+            out.packet(&[1, b'1', 1, b'2']);
+            out.packet(&fake::eof(2));
+            Reply::Raw(out.bytes)
+        }
+        _ => Reply::error(1146, "42S02", &format!("Table in `{q}` doesn't exist")),
+    }
+}
+
+fn start_with(method: Method, tls: bool, switch: bool) -> FakeServer {
+    fake::start(Script {
+        method,
+        tls,
+        switch,
+        ..Script::new(USER, PASSWORD, Arc::new(answer))
+    })
+    .unwrap()
+}
+
+fn start(method: Method, tls: bool) -> FakeServer {
+    start_with(method, tls, false)
+}
+
+fn connector_with(user: &str, password: &str, settings: Settings) -> Arc<MySqlConnector> {
+    let (u, p) = (user.to_string(), password.to_string());
+    Arc::new(MySqlConnector::new(
+        Arc::new(move |_| {
+            Ok(Credential {
+                user: u.clone(),
+                password: Password::new(&p),
+            })
+        }),
+        settings,
+    ))
+}
+
+fn trusted() -> Settings {
+    Settings {
+        extra_roots: tls::pem_certificates(fake::CA_PEM).unwrap(),
+        ..Settings::default()
+    }
+}
+
+fn connector(user: &str, password: &str) -> Arc<MySqlConnector> {
+    connector_with(user, password, trusted())
+}
+
+fn options(c: &Arc<MySqlConnector>) -> SourceOptions {
+    let mut connectors = bicraft_data::connect::Connectors::new();
+    connectors.push(c.clone());
+    SourceOptions {
+        connectors,
+        ..SourceOptions::default()
+    }
+}
+
+/// Desktop's navigation query of `shop.orders`, then `body`.
+fn load(srv: &FakeServer, body: &str) -> Result<TableData, Error> {
+    let m = format!(
+        "let\n    Source = MySQL.Database(\"{}\", \"shop\"),\n    shop_orders = Source{{[Schema=\"shop\",Item=\"orders\"]}}[Data]{body}",
+        srv.server()
+    );
+    load_m_with(&m, &options(&connector(USER, PASSWORD)))
+}
+
+fn col<'t>(t: &'t TableData, name: &str) -> &'t [CellValue] {
+    &t.column(name).unwrap().values
+}
+
+#[test]
+fn desktop_navigation_query_loads_every_type() {
+    let srv = start(Method::CachingFast, true);
+    // a binary column does not load into a model table: it is removed (folded)
+    let t = load(
+        &srv,
+        ",\n    NoRaw = Table.RemoveColumns(shop_orders, {\"raw\"})\nin\n    NoRaw",
+    )
+    .unwrap();
+    assert_eq!(t.row_count(), 2);
+    assert_eq!(col(&t, "id"), [CellValue::Int(1), CellValue::Int(2)]);
+    assert_eq!(col(&t, "qty"), [CellValue::Int(3), CellValue::Int(1)]);
+    assert_eq!(col(&t, "big"), [CellValue::Int(-9_000_000_000), CellValue::Null]);
+    assert_eq!(t.column("amount").unwrap().data_type, DataType::Double);
+    assert_eq!(col(&t, "amount"), [CellValue::Real(12.5), CellValue::Real(-3.25)]);
+    // 2026-01-05 is OLE day 46027, 1999-12-31 is 36525
+    assert_eq!(t.column("day").unwrap().data_type, DataType::DateTime);
+    assert_eq!(
+        col(&t, "day"),
+        [CellValue::DateTime(46_027.0), CellValue::DateTime(36_525.0)]
+    );
+    // a zero DATETIME reads as null
+    assert_ne!(col(&t, "stamp")[0], CellValue::Null);
+    assert_eq!(col(&t, "stamp")[1], CellValue::Null);
+    // TINYINT(1) and BIT(1) are logical, BIT(12) a whole number
+    assert_eq!(col(&t, "flag"), [CellValue::Bool(true), CellValue::Bool(false)]);
+    assert_eq!(col(&t, "bits"), [CellValue::Bool(true), CellValue::Bool(false)]);
+    assert_eq!(col(&t, "mask")[0], CellValue::Int(258));
+    assert_eq!(col(&t, "yr")[0], CellValue::Int(2026));
+    assert_eq!(col(&t, "doc")[0], CellValue::Text("{\"a\": 1}".into()));
+    assert_eq!(col(&t, "size")[0], CellValue::Text("big".into()));
+    assert_eq!(col(&t, "ratio")[0], CellValue::Real(0.5));
+    assert_eq!(col(&t, "city")[1], CellValue::Null);
+    assert_ne!(col(&t, "tm")[0], CellValue::Null);
+    let seen = srv.seen();
+    assert_eq!(seen.logins.len(), 1);
+    let (user, db, encrypted, caps) = seen.logins[0].clone();
+    assert_eq!((user.as_str(), db.as_str(), encrypted), (USER, "shop", true));
+    // never LOAD DATA LOCAL
+    assert_eq!(caps & bicraft_mysql::proto::cap::LOCAL_FILES, 0);
+    assert_eq!(seen.auth, ["ok CachingFast"]);
+    // one connection: the listing, the columns (no rows), the rows
+    assert_eq!(
+        seen.queries,
+        [
+            sql::OBJECTS.to_string(),
+            sql::columns(ORDERS),
+            all_orders().replace(", `raw`", "")
+        ]
+    );
+}
+
+#[test]
+fn every_value_reads_at_the_source() {
+    let srv = start(Method::CachingFast, true);
+    let mut s = connector(USER, PASSWORD)
+        .open(
+            "MySQL.Database",
+            &[Arg::Text(srv.server()), Arg::Text("shop".into())],
+        )
+        .unwrap();
+    let q = RemoteQuery {
+        table: vec!["shop.orders".into()],
+        ..RemoteQuery::default()
+    };
+    let r = s.fetch(&q, 10).unwrap();
+    let ty: Vec<_> = r.columns.iter().map(|c| (c.name.as_str(), c.ty)).collect();
+    use bicraft_data::connect::RemoteType as T;
+    assert_eq!(
+        ty,
+        [
+            ("id", T::Int32),
+            ("day", T::Date),
+            ("qty", T::Int32),
+            ("amount", T::Decimal),
+            ("city", T::Text),
+            ("stamp", T::DateTime),
+            ("flag", T::Logical),
+            ("big", T::Int64),
+            ("ubig", T::Decimal),
+            ("raw", T::Binary),
+            ("doc", T::Text),
+            ("ratio", T::Double),
+            ("bits", T::Logical),
+            ("mask", T::Int64),
+            ("tm", T::Time),
+            ("yr", T::Int16),
+            ("size", T::Text),
+        ]
+    );
+    let row = &r.rows[0];
+    assert_eq!(row[3], RemoteValue::Decimal("12.50".into()));
+    assert_eq!(row[8], RemoteValue::Decimal("18446744073709551615".into()));
+    assert_eq!(row[9], RemoteValue::Binary(vec![0, 0xFF]));
+    assert_eq!(
+        row[5],
+        RemoteValue::DateTime {
+            year: 2026,
+            month: 12,
+            day: 2,
+            millis: 49_530_250
+        }
+    );
+    assert_eq!(row[14], RemoteValue::Time { millis: 37_230_000 });
+    // text is never compared at the source (case-insensitive collations)
+    assert!(!r.columns[4].comparable && r.columns[0].comparable);
+}
+
+#[test]
+fn common_steps_fold_into_one_select() {
+    let srv = start(Method::CachingFast, true);
+    let t = load(
+        &srv,
+        ",\n    Rows = Table.SelectRows(shop_orders, each [qty] >= 2 and [day] >= #date(2026, 1, 1) and [id] <> 5),\n    \
+         Cols = Table.SelectColumns(Rows, {\"id\", \"qty\"}),\n    \
+         Sorted = Table.Sort(Cols, {{\"id\", Order.Ascending}}),\n    \
+         Resorted = Table.Sort(Sorted, {\"qty\", Order.Descending}),\n    \
+         Top = Table.FirstN(Resorted, 2)\nin\n    Top",
+    )
+    .unwrap();
+    assert_eq!(col(&t, "id"), [CellValue::Int(1)]);
+    assert_eq!(srv.seen().queries.last().unwrap(), FOLDED);
+}
+
+#[test]
+fn navigation_table_and_native_query() {
+    let srv = start(Method::CachingFast, true);
+    let c = connector(USER, PASSWORD);
+    let m = format!(
+        "Table.RemoveColumns(MySQL.Database(\"{}\", \"shop\"), {{\"Data\"}})",
+        srv.server()
+    );
+    let t = load_m_with(&m, &options(&c)).unwrap();
+    let names: Vec<&str> = t.columns().iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["Name", "Schema", "Item", "Kind"]);
+    assert_eq!(
+        col(&t, "Name"),
+        [
+            CellValue::Text("shop.orders".into()),
+            CellValue::Text("shop.recent".into()),
+            CellValue::Text("stock.items".into())
+        ]
+    );
+    assert_eq!(
+        col(&t, "Kind"),
+        [
+            CellValue::Text("Table".into()),
+            CellValue::Text("View".into()),
+            CellValue::Text("Table".into())
+        ]
+    );
+    // ReturnSingleDatabase lists the connection's database only
+    let m = format!(
+        "Table.RemoveColumns(MySQL.Database(\"{}\", \"shop\", [ReturnSingleDatabase = true]), {{\"Data\"}})",
+        srv.server()
+    );
+    load_m_with(&m, &options(&c)).unwrap();
+    assert_eq!(srv.seen().queries.last().unwrap(), sql::OBJECTS_ONE);
+    // a native query: sent as written, its first result set, the filter local
+    let m = format!(
+        "Table.SelectRows(MySQL.Database(\"{}\", \"shop\", [Query=\"{NATIVE}\"]), each [n] > 0)",
+        srv.server()
+    );
+    let t = load_m_with(&m, &options(&c)).unwrap();
+    assert_eq!(col(&t, "n"), [CellValue::Int(42)]);
+    assert_eq!(col(&t, "t"), [CellValue::Text("é".into())]);
+    assert_eq!(srv.seen().queries.last().unwrap(), NATIVE);
+}
+
+#[test]
+fn every_sign_in_method() {
+    let q = |srv: &FakeServer| {
+        format!(
+            "MySQL.Database(\"{}\", \"shop\", [Query=\"SELECT 1\"])",
+            srv.server()
+        )
+    };
+    for (method, tls, switch) in [
+        (Method::CachingFast, true, false),
+        (Method::CachingFull, true, false),
+        (Method::Native, true, false),
+        (Method::Clear, true, false),
+        (Method::CachingFast, true, true),
+        (Method::Native, true, true),
+        (Method::CachingFast, false, false),
+        (Method::Native, false, false),
+        (Method::Native, false, true),
+    ] {
+        let srv = start_with(method, tls, switch);
+        let settings = Settings {
+            encrypt: tls,
+            ..trusted()
+        };
+        let t = load_m_with(&q(&srv), &options(&connector_with(USER, PASSWORD, settings))).unwrap();
+        assert_eq!(col(&t, "1"), [CellValue::Int(1)], "{method:?}");
+        let seen = srv.seen();
+        assert_eq!(seen.auth, [format!("ok {method:?}")], "{method:?} {switch}");
+        assert_eq!(seen.logins[0].2, tls);
+        // the password itself only for the full paths, inside TLS
+        assert_eq!(
+            seen.cleartext.is_empty(),
+            !matches!(method, Method::CachingFull | Method::Clear)
+        );
+    }
+}
+
+#[test]
+fn refused_sign_ins_and_connections() {
+    let q = |srv: &FakeServer| {
+        format!(
+            "MySQL.Database(\"{}\", \"shop\", [Query=\"SELECT 1\"])",
+            srv.server()
+        )
+    };
+    // a wrong password: a credentials error `try` does not catch, without the password
+    for method in [
+        Method::CachingFast,
+        Method::CachingFull,
+        Method::Native,
+        Method::Clear,
+    ] {
+        let srv = start(method, true);
+        let e = load_m_with(
+            &format!("try Table.RowCount({}) otherwise null", q(&srv)),
+            &options(&connector(USER, "wrong-pw")),
+        )
+        .unwrap_err();
+        let text = e.to_string();
+        assert!(
+            matches!(e, Error::Connector(_)) && text.contains("1045 (28000)"),
+            "{method:?}: {text}"
+        );
+        assert!(!text.contains("wrong-pw"));
+        assert_eq!(srv.seen().auth, ["refused"]);
+    }
+    // the password itself over an unencrypted connection is never sent
+    let plain = Settings {
+        encrypt: false,
+        ..Settings::default()
+    };
+    for method in [Method::CachingFull, Method::Clear] {
+        let srv = start(method, false);
+        let e = load_m_with(&q(&srv), &options(&connector_with(USER, PASSWORD, plain.clone()))).unwrap_err();
+        assert!(e.to_string().contains("unencrypted"), "{e}");
+        assert!(!srv.seen().cleartext.iter().any(|p| p.contains(PASSWORD)));
+    }
+    // a server without TLS, while encryption is asked for
+    let srv = start(Method::CachingFast, false);
+    let e = load_m_with(&q(&srv), &options(&connector(USER, PASSWORD))).unwrap_err();
+    assert!(e.to_string().contains("encrypted"), "{e}");
+    assert!(srv.seen().logins.is_empty());
+    // a certificate of an unknown CA
+    let srv = start(Method::CachingFast, true);
+    let e = load_m_with(
+        &q(&srv),
+        &options(&connector_with(USER, PASSWORD, Settings::default())),
+    )
+    .unwrap_err();
+    assert!(e.to_string().contains("TLS"), "{e}");
+    // ... accepted when the certificate is trusted on purpose
+    let any = Settings {
+        trust_server_certificate: true,
+        ..Settings::default()
+    };
+    let t = load_m_with(&q(&srv), &options(&connector_with(USER, PASSWORD, any))).unwrap();
+    assert_eq!(t.row_count(), 1);
+    // no credentials
+    let none = Arc::new(MySqlConnector::new(
+        Arc::new(|_| Err("no credentials for this server".into())),
+        trusted(),
+    ));
+    let e = load_m_with(&q(&srv), &options(&none)).unwrap_err();
+    assert!(e.to_string().contains("no credentials"), "{e}");
+    // a closed port
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let q3 = format!("MySQL.Database(\"127.0.0.1:{port}\", \"shop\", [Query=\"SELECT 1\"])");
+    assert!(load_m_with(&q3, &options(&connector(USER, PASSWORD))).is_err());
+}
+
+#[test]
+fn server_errors_are_catchable_m_errors() {
+    let srv = start(Method::CachingFast, true);
+    let c = connector(USER, PASSWORD);
+    let m = format!(
+        "let r = try Table.RowCount(MySQL.Database(\"{}\", \"shop\", [Query=\"SELECT 1/0x\"])) in #table({{\"reason\", \"message\"}}, {{{{r[Error][Reason], r[Error][Message]}}}})",
+        srv.server()
+    );
+    let t = load_m_with(&m, &options(&c)).unwrap();
+    assert_eq!(col(&t, "reason"), [CellValue::Text("DataSource.Error".into())]);
+    assert_eq!(
+        col(&t, "message"),
+        [CellValue::Text(
+            "MySQL: 1064 (42000): You have an error in your SQL syntax".into()
+        )]
+    );
+}
+
+/// A source of the fake database, outside the evaluator.
+fn source(srv: &FakeServer, query: Option<&str>) -> Box<dyn bicraft_data::connect::Source> {
+    let mut args = vec![Arg::Text(srv.server()), Arg::Text("shop".into())];
+    if let Some(q) = query {
+        args.push(Arg::Record(vec![("Query".into(), Arg::Text(q.into()))]));
+    }
+    connector(USER, PASSWORD).open("MySQL.Database", &args).unwrap()
+}
+
+#[test]
+fn row_caps_and_hostile_answers_are_errors() {
+    let srv = start(Method::CachingFast, true);
+    // more rows than asked for
+    let mut s = source(&srv, None);
+    let q = RemoteQuery {
+        table: vec!["shop.orders".into()],
+        ..RemoteQuery::default()
+    };
+    assert_eq!(s.fetch(&q, 1).unwrap_err().kind, ConnectErrorKind::Limit);
+    // the source reconnects after the cap
+    assert_eq!(s.fetch(&q, 10).unwrap().rows.len(), 2);
+    // a statement without a result set
+    let mut s = source(&srv, Some("DO 1"));
+    let e = s.fetch(&RemoteQuery::default(), 10).unwrap_err();
+    assert!(e.message.contains("no rows"), "{}", e.message);
+    // hostile answers: errors, never a panic, a hang or a large allocation
+    for (q, want) in [
+        ("SELECT huge", "ended early"),
+        ("SELECT order", "out of order"),
+        ("SELECT local", "local file"),
+        ("SELECT wide", "column count"),
+        ("SELECT extra", "more values"),
+    ] {
+        let mut s = source(&srv, Some(q));
+        let e = s.fetch(&RemoteQuery::default(), 10).unwrap_err();
+        assert!(e.message.contains(want), "{q}: {}", e.message);
+    }
+}
+
+/// Against a real MySQL, only when `BICRAFT_MYSQL_TEST_SERVER` (host or host:port) and
+/// `BICRAFT_MYSQL_USER` / `BICRAFT_MYSQL_PASSWORD` are set; optionally
+/// `BICRAFT_MYSQL_TEST_DATABASE` (default `bicraft_test`, which must exist) and the settings of
+/// [`Settings::from_env`] (`BICRAFT_MYSQL_TRUST_SERVER_CERTIFICATE=1` for a self-signed
+/// certificate, `BICRAFT_MYSQL_ENCRYPT=0` for a server without TLS). It creates the table
+/// `bicraft_live_types` in that database and drops it at the end: point it at a test database.
+#[test]
+fn real_server_opt_in() {
+    let Ok(server) = std::env::var("BICRAFT_MYSQL_TEST_SERVER") else {
+        eprintln!("note: BICRAFT_MYSQL_TEST_SERVER is unset; the real MySQL test is skipped");
+        return;
+    };
+    let (Ok(user), Ok(password)) = (
+        std::env::var(bicraft_mysql::USER_ENV),
+        std::env::var(bicraft_mysql::PASSWORD_ENV),
+    ) else {
+        eprintln!("note: BICRAFT_MYSQL_USER / _PASSWORD are unset; the real MySQL test is skipped");
+        return;
+    };
+    let db = std::env::var("BICRAFT_MYSQL_TEST_DATABASE").unwrap_or_else(|_| "bicraft_test".into());
+    let c = connector_with(&user, &password, Settings::from_env().unwrap());
+    let open = |query: Option<&str>| {
+        let mut args = vec![Arg::Text(server.clone()), Arg::Text(db.clone())];
+        if let Some(q) = query {
+            args.push(Arg::Record(vec![("Query".into(), Arg::Text(q.into()))]));
+        }
+        c.open("MySQL.Database", &args).unwrap()
+    };
+    // a table of every type, created by a native query (several statements)
+    let setup = "DROP TABLE IF EXISTS bicraft_live_types; \
+        CREATE TABLE bicraft_live_types (i INT, ti TINYINT, tb TINYINT(1), su SMALLINT UNSIGNED, \
+        mi MEDIUMINT, iu INT UNSIGNED, b BIGINT, bu BIGINT UNSIGNED, d DECIMAL(30,4), f FLOAT, \
+        db DOUBLE, dt DATE, ts DATETIME(3), tz TIMESTAMP(6) NULL, tm TIME, y YEAR, \
+        c CHAR(3), v VARCHAR(10), tx TEXT, bn VARBINARY(4), bl BLOB, b1 BIT(1), b12 BIT(12), \
+        j JSON, e ENUM('small','big'), st SET('a','b'), z INT) DEFAULT CHARSET = utf8mb4; \
+        INSERT INTO bicraft_live_types VALUES (2, -7, 1, 65535, -8388608, 4294967295, \
+        3000000000, 18446744073709551615, 12.3400, 0.5, 0.25, '2026-12-02', \
+        '2026-12-02 10:20:30.123', '2026-12-02 10:20:30.5', '10:20:30', 2026, 'c', 'é', 'long', \
+        X'00FF', X'0102', b'1', b'000100000010', '{\"a\": 1}', 'big', 'a,b', NULL); \
+        SELECT 1 AS ok";
+    open(Some(setup)).fetch(&RemoteQuery::default(), 1).unwrap();
+    let mut nav = open(None);
+    let table = RemoteQuery {
+        table: vec![format!("{db}.bicraft_live_types")],
+        ..RemoteQuery::default()
+    };
+    let r = nav.fetch(&table, 10).unwrap();
+    eprintln!(
+        "columns: {:?}",
+        r.columns.iter().map(|c| (&c.name, c.ty)).collect::<Vec<_>>()
+    );
+    eprintln!("row: {:?}", r.rows[0]);
+    use bicraft_data::connect::RemoteType as T;
+    let want = [
+        T::Int32,
+        T::Int8,
+        T::Logical,
+        T::Int32,
+        T::Int32,
+        T::Int64,
+        T::Int64,
+        T::Decimal,
+        T::Decimal,
+        T::Single,
+        T::Double,
+        T::Date,
+        T::DateTime,
+        T::DateTime,
+        T::Time,
+        T::Int16,
+        T::Text,
+        T::Text,
+        T::Text,
+        T::Binary,
+        T::Binary,
+        T::Logical,
+        T::Int64,
+        T::Text,
+        T::Text,
+        T::Text,
+        T::Int32,
+    ];
+    let got: Vec<T> = r.columns.iter().map(|c| c.ty).collect();
+    assert_eq!(got, want);
+    let row = &r.rows[0];
+    assert_eq!(row[7], RemoteValue::Decimal("18446744073709551615".into()));
+    assert_eq!(row[8], RemoteValue::Decimal("12.3400".into()));
+    assert_eq!(row[17], RemoteValue::Text("é".into()));
+    assert_eq!(row[19], RemoteValue::Binary(vec![0, 0xFF]));
+    assert_eq!(row[22], RemoteValue::Int(258));
+    assert_eq!(row[26], RemoteValue::Null);
+    // folded steps through the evaluator
+    let m = format!(
+        "let S = MySQL.Database(\"{server}\", \"{db}\"), T = S{{[Schema=\"{db}\",Item=\"bicraft_live_types\"]}}[Data], \
+         F = Table.SelectRows(T, each [i] = 2 and [dt] >= #date(2026, 1, 1) and [v] = \"é\"), \
+         G = Table.Group(F, {{\"y\"}}, {{{{\"n\", each Table.RowCount(_), Int64.Type}}, {{\"s\", each List.Sum([b]), Int64.Type}}}}) in G"
+    );
+    let t = load_m_with(&m, &options(&c)).unwrap();
+    assert_eq!(col(&t, "s"), [CellValue::Int(3_000_000_000)]);
+    let native = nav
+        .native(&RemoteQuery {
+            columns: Some(vec!["i".into()]),
+            limit: Some(1),
+            ..table.clone()
+        })
+        .unwrap();
+    eprintln!("native: {native:?}");
+    open(Some("DROP TABLE bicraft_live_types; SELECT 1 AS ok"))
+        .fetch(&RemoteQuery::default(), 1)
+        .unwrap();
+}

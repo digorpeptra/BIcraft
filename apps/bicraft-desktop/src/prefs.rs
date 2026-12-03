@@ -1,7 +1,8 @@
 //! The desktop's settings file, the native [`PrefsStore`]: recent files and servers (never a
-//! token) and the zoom ([`bicraft_ui::prefs::Prefs`]). `%APPDATA%\BIcraft\desktop.json` on
-//! Windows, `$XDG_CONFIG_HOME/bicraft/desktop.json` (else `~/.config/bicraft/desktop.json`)
-//! elsewhere. A missing or damaged file is an empty one.
+//! token), the user's privacy levels of data sources, and the zoom ([`bicraft_ui::prefs::Prefs`]). `desktop.json` in the user's settings
+//! folder ([`bicraft_env::app_dir`]: `%APPDATA%\BIcraft` on Windows, `~/Library/Application
+//! Support/BIcraft` on macOS, `$XDG_CONFIG_HOME/bicraft` else `~/.config/bicraft` elsewhere).
+//! A missing or damaged file is an empty one.
 
 use std::path::{Path, PathBuf};
 
@@ -13,15 +14,7 @@ const MAX_BYTES: u64 = 1 << 20;
 
 /// The settings file's path.
 pub fn default_path() -> Option<PathBuf> {
-    let dir = if cfg!(windows) {
-        std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("BIcraft"))
-    } else {
-        std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-            .map(|c| c.join("bicraft"))
-    };
-    dir.map(|d| d.join("desktop.json"))
+    bicraft_env::app_dir(bicraft_env::Folder::Config).map(|d| d.join("desktop.json"))
 }
 
 /// A settings file.

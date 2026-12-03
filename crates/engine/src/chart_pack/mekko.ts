@@ -3,7 +3,7 @@
 // TypeScript twin of crates/render/src/chart_pack/mekko.rs.
 "use strict";
 
-import { Out, PAD, cellLabel, cellNum, cellText, est, fit, fmtFixed, highlighted, hlNum, legend, line, lookOfInput, optBool, optColor, optNum, optionsOf, rowsOf, text } from "./kit";
+import { Out, PAD, cellLabel, cellNum, cellText, dressed, est, fit, fmtFixed, highlighted, hlNum, langOf, legend, legendExtra, line, lookOfInput, pctLabel, optBool, optColor, optEnum, optNum, optionsOf, rowsOf, shownOr, text, textIn } from "./kit";
 import { color, dim, minimal, onColor, part, pushCard, textW, tile, valueWeight } from "./runtime/style";
 
 export const MAX_ROWS = 3000;
@@ -15,10 +15,20 @@ export const SERIES_COLORS = 6;
 /** Lays out `{rows: [[category, series, value]], options}` in a `w`×`h` visual. */
 export function layoutMekko(input: any, w: number, h: number): Out {
     const o = optionsOf(input);
-    const showLabels = optBool(o, "showLabels", true);
-    const showLegend = optBool(o, "showLegend", true);
+    const fr = langOf(input) === "fr";
     const k = lookOfInput(input);
-    const size = optNum(o, "fontSize", 8, 20, k.value);
+    const tl = textIn(input, "labels", optNum(o, "fontSize", 8, 20, k.value), k.label);
+    const tg = textIn(input, "legend", k.name, k.label);
+    const tx = textIn(input, "x", k.tick, k.text);
+    const ty = textIn(input, "y", k.tick, k.text);
+    const showLabels = shownOr(tl, optBool(o, "showLabels", true));
+    const showLegend = shownOr(tg, optBool(o, "showLegend", true));
+    const legendTop = optEnum(o, "legendPosition", ["Top", "Bottom"], "Top") === "Top";
+    const showX = shownOr(tx, true);
+    const showY = shownOr(ty, true);
+    const size = tl.set.size;
+    // the labels' decimals (a share in percent)
+    const dec = tl.decimals !== null ? tl.decimals : 0;
     const sortColumns = optBool(o, "sortColumns", false);
     const widthAxis = optBool(o, "widthAxis", false);
     const out: Out = { prims: [], hits: [] };
@@ -81,13 +91,18 @@ export function layoutMekko(input: any, w: number, h: number): Out {
     // Modern and Bold part the columns and the segments with a surface gap
     const gap = minimal(k) ? 0 : 2;
     const withLegend = showLegend && !(series.length === 1 && series[0] === "");
-    if (withLegend) {
-        legend(p, k, series, colors, PAD, PAD + 4, w - PAD);
+    // the legend's row: at the top, or at the bottom under the category names
+    const legendRow = withLegend ? 20 + legendExtra(k, tg) : 0;
+    if (withLegend && legendTop) {
+        legend(p, k, series, colors, PAD, PAD + 4, w - PAD, tg);
     }
-    const x0 = PAD + 36;
+    const x0 = PAD + (showY ? Math.max(36, est(pctLabel(100, 0, fr), ty.set.size) + 6) : 6);
     const x1 = w - PAD;
-    const y0 = (withLegend ? PAD + 24 : PAD + 6) + (widthAxis ? 14 : 0);
-    const y1 = h - PAD - 18;
+    const y0 = (withLegend && legendTop ? PAD + legendRow + 4 : PAD + 6) + (widthAxis ? 14 : 0);
+    const y1 = h - PAD - (showX ? 18 + Math.max(tx.set.size - k.tick, 0) : 4) - (legendTop ? 0 : legendRow);
+    if (withLegend && !legendTop) {
+        legend(p, k, series, colors, PAD, h - PAD - legendRow + 4, w - PAD, tg);
+    }
     const pw = x1 - x0;
     const ph = y1 - y0;
     if (pw < 8 || ph < 8) {
@@ -96,14 +111,16 @@ export function layoutMekko(input: any, w: number, h: number): Out {
     for (const t of [0, 25, 50, 75, 100]) {
         const y = y1 - (ph * t) / 100;
         p.push(line(x0, y, x1, y, k.grid, 1));
-        p.push(text(x0 - 4, y, `${t}%`, k.tick, k.text, "end"));
+        if (showY) {
+            p.push(dressed(text(x0 - 4, y, pctLabel(t, 0, fr), ty.set.size, k.text, "end"), ty));
+        }
     }
     if (widthAxis) {
         // the columns' widths: shares of the grand total along the top
         for (const t of [0, 25, 50, 75, 100]) {
             const x = x0 + (pw * t) / 100;
             p.push(line(x, y0 - 3, x, y0, k.axis, 1));
-            p.push(text(x, y0 - 9, `${t}%`, k.tick - 1, k.text, t === 0 ? "start" : t === 100 ? "end" : "middle"));
+            p.push(text(x, y0 - 9, pctLabel(t, 0, fr), k.tick - 1, k.text, t === 0 ? "start" : t === 100 ? "end" : "middle"));
         }
     }
     const totals = cats.map((c, ci) => {
@@ -155,17 +172,17 @@ export function layoutMekko(input: any, w: number, h: number): Out {
                     p.push(tile(k, x, base - g - hp, inner, hp, colors[si], 3, true));
                 }
                 if (showLabels) {
-                    const label = fmtFixed(share * 100, 0) + "%";
+                    const label = pctLabel(share * 100, dec, fr);
                     if (est(label, size) + 4 <= inner && sh >= size + 4) {
-                        p.push(textW(x + inner / 2, base - (sh + g) / 2, label, size, onColor(k, top, colors[si]), "middle", 0, valueWeight(k)));
+                        p.push(dressed(textW(x + inner / 2, base - (sh + g) / 2, label, size, onColor(k, top, colors[si]), "middle", 0, valueWeight(k)), tl));
                     }
                 }
                 base -= sh;
                 lowest = false;
             }
-            const name = fit(cats[ci], k.tick, cw - 2);
+            const name = showX ? fit(cats[ci], tx.set.size, cw - 2) : "";
             if (name !== "") {
-                p.push(text(x + cw / 2, y1 + 9, name, k.tick, k.text, "middle"));
+                p.push(dressed(text(x + cw / 2, y1 + 9 + (tx.set.size - k.tick) / 2, name, tx.set.size, k.text, "middle"), tx));
             }
             x += cw;
         }

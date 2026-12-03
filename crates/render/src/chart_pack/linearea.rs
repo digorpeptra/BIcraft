@@ -14,11 +14,14 @@ use serde_json::{Value, json};
 
 use super::{
     MS_PER_DAY, Out, PAD, cell_label, cell_num, cell_text, circle, compact, dashes, est, fit, highlighted,
-    hl_num, is_fr, legend, line, look_of, opt_bool, opt_color, opt_enum, opt_num, opt_text, options_of, poly,
-    rows_of, text,
+    hl_num, is_fr, legend, legend_extra, line, look_of, opt_bool, opt_color, opt_enum, opt_num,
+    opt_num_or_none, opt_text, options_of, poly, rows_of, text, text_in,
 };
 use crate::look::{dim, mix, text_w};
-use crate::spec::{Domain, Prim, civil_from_days, date_text, domain, inside, parse_iso, r2, tick_decimals};
+use crate::spec::{
+    Domain, Prim, civil_from_days, date_text, domain, dressed, fmt_fixed, inside, local_num, parse_iso, r2,
+    tick_decimals, unit_text,
+};
 use crate::timeaxis::{MAX_TICKS, STEPS, Unit, approx_days, steps_of};
 
 pub const MAX_ROWS: usize = 20_000;
@@ -29,6 +32,11 @@ pub const MAX_POINTS: usize = 2000;
 pub const MAX_HIT_POINTS: usize = 3000;
 /// Most labels of one series in the `all` mode (above it, none).
 pub const MAX_ALL_LABELS: usize = 60;
+/// Thresholds and colour rules of the format pane (`threshold`, `threshold2`, `threshold3`;
+/// `colorRule`…).
+pub const MAX_RULES: usize = 3;
+/// The default colours of the first, second and third threshold or rule.
+const RULE_COLORS: [&str; MAX_RULES] = ["#E23D4F", "#BF8700", "#1C8FCC"];
 
 // ---------------------------------------------------------------------------------------------
 // Date ticks over OLE serials (days)
@@ -172,6 +180,61 @@ struct Lp {
     base: f64,
 }
 
+/// A threshold (`side`: shade above or below `v`) or a colour rule (`side`: colour above or
+/// below `v`).
+struct Rule {
+    v: f64,
+    side: &'static str,
+    color: String,
+}
+
+impl Rule {
+    /// Whether `v` is on the rule's side of its value.
+    fn meets(&self, v: f64) -> bool {
+        if self.side == "above" {
+            v > self.v
+        } else {
+            v < self.v
+        }
+    }
+}
+
+/// The thresholds or rules set, suffixes "", "2", "3" (`on(suffix)`: the side set, `None` when
+/// off).
+fn rules_of(o: &Value, on: &dyn Fn(&str) -> Option<&'static str>, value: &str, color: &str) -> Vec<Rule> {
+    let mut out = Vec::new();
+    for (i, def) in RULE_COLORS.iter().enumerate() {
+        let s = if i == 0 {
+            String::new()
+        } else {
+            (i + 1).to_string()
+        };
+        if let Some(side) = on(&s) {
+            out.push(Rule {
+                v: opt_num(o, &format!("{value}{s}"), -1e15, 1e15, 0.0),
+                side,
+                color: opt_color(o, &format!("{color}{s}"), def),
+            });
+        }
+    }
+    out
+}
+
+/// A share in percent with `d` decimals: `42%`, `42,5 %` in French.
+fn pct_text(v: f64, d: u32, fr: bool) -> String {
+    let s = fmt_fixed(v, d);
+    if fr {
+        format!("{} %", s.replacen('.', ",", 1))
+    } else {
+        format!("{s}%")
+    }
+}
+
+/// A share's decimals: none when it is within 0.05 of a whole number, else one.
+fn pct_decimals(v: f64) -> u32 {
+    if (v - v.round()).abs() < 0.05 { 0 } else { 1 }
+}
+
 fn path_p(points: &[(f64, f64)], stroke: &str, width: f64) -> Prim {
     Prim::Path {
         points: points.iter().map(|(x, y)| (r2(*x), r2(*y))).collect(),
@@ -251,19 +314,19 @@ fn shade(
     flush(p, &mut top, &mut bot, &mut sign);
 }
 
-/// Draws a stretch of a line, solid or dashed, in its colour or the rule's (`pens`: line
-/// colour, rule colour, width), noting the series' first primitive in `fp`.
+/// Draws a stretch of a line, solid or dashed, in its colour or the colour of the rule `ruled`
+/// (`pens`: line colour, the rules' colours, width), noting the series' first primitive in `fp`.
 fn emit(
     p: &mut Vec<Prim>,
     fp: &mut Option<usize>,
     pp: &[(f64, f64)],
-    (dashed, ruled): (bool, bool),
-    pens: (&str, &str, f64),
+    (dashed, ruled): (bool, Option<usize>),
+    pens: (&str, &[String], f64),
 ) {
     if fp.is_none() {
         *fp = Some(p.len());
     }
-    let stroke = if ruled { pens.1 } else { pens.0 };
+    let stroke = ruled.and_then(|r| pens.1.get(r)).map_or(pens.0, String::as_str);
     if dashed {
         dashes(p, pp, stroke, pens.2, 6.0, 4.0);
     } else {
@@ -396,18 +459,41 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     // stacked: each series' values on the ones before it at the same axis value (rises on the
     // rises, falls under the falls), no second measure; labels keep each point's own value
     let stacked = opt_bool(o, "stacked", false) && pts.len() > 1;
+    // stacked to 100 %: each value (and its second value and highlight) as its share of the
+    // values' sizes at its axis value
+    let percent = stacked && opt_bool(o, "percent", false);
+    if percent {
+        let mut tot: HashMap<u64, f64> = HashMap::new();
+        for q in pts.iter().flatten() {
+            if let Some(v) = q.v {
+                *tot.entry(q.key.to_bits()).or_insert(0.0) += v.abs();
+            }
+        }
+        for q in pts.iter_mut().flatten() {
+            let t = tot.get(&q.key.to_bits()).copied().unwrap_or(0.0);
+            let share = |x: Option<f64>| x.map(|x| if t > 0.0 { (x / t) * 100.0 } else { 0.0 });
+            q.v = share(q.v);
+            q.v2 = share(q.v2);
+            q.hl = share(q.hl);
+        }
+    }
+    // the second value stands on the same base as the value, so the band runs between the two
+    // inside the series' layer
     let (mut ups, mut downs): (HashMap<u64, f64>, HashMap<u64, f64>) = (HashMap::new(), HashMap::new());
     for q in pts.iter_mut().flatten() {
         q.own = q.v;
         if !stacked {
             continue;
         }
-        q.v2 = None;
-        let Some(v) = q.v else { continue };
+        let Some(v) = q.v else {
+            q.v2 = None;
+            continue;
+        };
         let m = if v >= 0.0 { &mut ups } else { &mut downs };
         let b = m.get(&q.key.to_bits()).copied().unwrap_or(0.0);
         q.base = b;
         q.v = Some(b + v);
+        q.v2 = q.v2.map(|v2| b + v2);
         q.hl = q.hl.map(|h| b + h);
         m.insert(q.key.to_bits(), b + v);
     }
@@ -434,64 +520,112 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let width = opt_num(o, "lineWidth", 0.5, 8.0, k.line_width());
     let markers = opt_bool(o, "markers", false);
     let label_mode = opt_enum(o, "labelMode", &["last", "minmax", "all", "none"], "last");
-    let font_size = opt_num(o, "fontSize", 8.0, 20.0, k.value);
+    let tl = text_in(
+        input,
+        "labels",
+        opt_num(o, "fontSize", 8.0, 20.0, k.value),
+        k.label,
+    );
+    let font_size = tl.set.size;
+    let show_labels = label_mode != "none" && tl.shown(true);
     let end_labels = opt_bool(o, "endLabels", true);
-    let show_legend = opt_bool(o, "showLegend", true);
+    let tg = text_in(input, "legend", k.name, k.label);
+    let show_legend = tg.shown(opt_bool(o, "showLegend", true));
+    let legend_top = opt_enum(o, "legendPosition", &["Top", "Bottom"], "Top") == "Top";
+    let tx = text_in(input, "x", k.tick, k.text);
+    let ty = text_in(input, "y", k.tick, k.text);
+    let (show_x, show_y) = (tx.shown(true), ty.shown(true));
+    let lang = if fr { "fr" } else { "en" };
     let band = opt_bool(o, "band", true);
     let band_up = opt_color(o, "bandUp", "#0E9F84");
     let band_down = opt_color(o, "bandDown", "#E23D4F");
     let band_opacity = opt_num(o, "bandOpacity", 5.0, 100.0, 30.0) / 100.0;
-    let threshold = opt_bool(o, "threshold", false);
-    let tv = opt_num(o, "thresholdValue", -1e15, 1e15, 0.0);
-    let threshold_side = opt_enum(o, "thresholdSide", &["above", "below"], "above");
-    let threshold_color = opt_color(o, "thresholdColor", "#E23D4F");
-    let color_rule = opt_enum(o, "colorRule", &["none", "above", "below"], "none");
-    let rv = opt_num(o, "ruleValue", -1e15, 1e15, 0.0);
-    let rule_color = opt_color(o, "ruleColor", "#E23D4F");
+    let thresholds = rules_of(
+        o,
+        &|s| {
+            opt_bool(o, &format!("threshold{s}"), false)
+                .then(|| opt_enum(o, &format!("thresholdSide{s}"), &["above", "below"], "above"))
+        },
+        "thresholdValue",
+        "thresholdColor",
+    );
+    let rules = rules_of(
+        o,
+        &|s| match opt_enum(o, &format!("colorRule{s}"), &["none", "above", "below"], "none") {
+            "none" => None,
+            m => Some(m),
+        },
+        "ruleValue",
+        "ruleColor",
+    );
     let emphasize = opt_text(o, "emphasize", 200);
     let forecast_from = opt_text(o, "forecastFrom", 40);
     let y_zero = opt_bool(o, "yZero", area || stacked);
-    if threshold {
-        vals.push(tv);
+    for t in &thresholds {
+        vals.push(t.v);
     }
-    let yd = domain(&vals, y_zero, None, None, 5.0);
+    let yd = domain(
+        &vals,
+        y_zero,
+        opt_num_or_none(o, "yStart"),
+        opt_num_or_none(o, "yEnd"),
+        5.0,
+    );
+    let max_abs = yd.lo.abs().max(yd.hi.abs());
     let named = !(series.len() == 1 && series.first().is_some_and(String::is_empty));
+    // a series' own colour (`seriesColor1`…), else the line colour of one unnamed series, else
+    // the palette's
     let colors: Vec<String> = (0..series.len())
         .map(|i| {
-            if !line_color.is_empty() && !named {
+            let def = if !line_color.is_empty() && !named {
                 line_color.clone()
             } else {
                 k.color(i)
-            }
+            };
+            opt_color(o, &format!("seriesColor{}", i + 1), &def)
         })
         .collect();
     k.push_card(&mut out.prims, w, h);
     let mut top = PAD;
-    if named && !end_labels && show_legend {
-        legend(&mut out.prims, &k, &series, &colors, PAD, PAD + 4.0, w - PAD);
-        top = PAD + 20.0;
-    }
-    top += if label_mode != "none" {
-        font_size + 6.0
+    // the legend's row: at the top, or at the bottom under the x labels
+    let legend_row = if named && !end_labels && show_legend {
+        20.0 + legend_extra(&k, &tg)
     } else {
-        6.0
+        0.0
     };
+    if legend_row > 0.0 && legend_top {
+        legend(&mut out.prims, &k, &series, &colors, PAD, PAD + 4.0, w - PAD, &tg);
+        top = PAD + legend_row;
+    }
+    top += if show_labels { font_size + 6.0 } else { 6.0 };
     let y_labels: Vec<String> = yd
         .ticks
         .iter()
-        .map(|t| compact(*t, Some(tick_decimals(yd.step))))
+        .map(|t| {
+            if percent {
+                pct_text(*t, tick_decimals(yd.step), fr)
+            } else {
+                unit_text(
+                    &ty,
+                    *t,
+                    max_abs,
+                    lang,
+                    local_num(&compact(*t, Some(tick_decimals(yd.step))), lang),
+                )
+            }
+        })
         .collect();
     let mut lw: f64 = 0.0;
-    for l in &y_labels {
-        lw = lw.max(est(l, k.tick));
+    for l in y_labels.iter().filter(|_| show_y) {
+        lw = lw.max(est(l, ty.set.size));
     }
     let x0 = PAD + lw.max(10.0) + 6.0;
     // the end labels' room
-    let ends: Vec<String> = series.iter().map(|s| fit(s, k.name, 110.0)).collect();
+    let ends: Vec<String> = series.iter().map(|s| fit(s, tg.set.size, 110.0)).collect();
     let mut end_w: f64 = 0.0;
-    if named && end_labels {
+    if named && end_labels && show_legend {
         for s in &ends {
-            end_w = end_w.max(est(s, k.name));
+            end_w = end_w.max(est(s, tg.set.size));
         }
         end_w = if end_w > 0.0 {
             (end_w + 20.0).min(130.0)
@@ -501,7 +635,12 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     }
     let x1 = w - PAD - if end_w > 0.0 { end_w } else { 4.0 };
     let y0 = top;
-    let y1 = h - PAD - 18.0;
+    let x_row = if show_x {
+        18.0 + (tx.set.size - k.tick).max(0.0)
+    } else {
+        4.0
+    };
+    let y1 = h - PAD - x_row - if legend_top { 0.0 } else { legend_row };
     if x1 - x0 < 20.0 || y1 - y0 < 20.0 {
         return out;
     }
@@ -551,7 +690,12 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     for (t, l) in yd.ticks.iter().zip(&y_labels) {
         let yy = sy(*t);
         p.push(line(x0, yy, x1, yy, k.grid, 1.0));
-        p.push(text(x0 - 4.0, yy, l.clone(), k.tick, k.text, "end"));
+        if show_y {
+            p.push(dressed(
+                text(x0 - 4.0, yy, l.clone(), ty.set.size, k.text, "end"),
+                &ty,
+            ));
+        }
     }
     let xt: Vec<(f64, String)> = match (kind, &xd) {
         (Kind::Time, _) => {
@@ -563,12 +707,12 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 .chars()
                 .take(200)
                 .collect();
-            time_ticks(lo, hi, gap, x0, x1, k.tick, &fmt, fr)
+            time_ticks(lo, hi, gap, x0, x1, tx.set.size, &fmt, fr)
         }
         (_, Some(d)) => d
             .ticks
             .iter()
-            .map(|t| (sx(*t), compact(*t, Some(tick_decimals(d.step)))))
+            .map(|t| (sx(*t), local_num(&compact(*t, Some(tick_decimals(d.step))), lang)))
             .collect(),
         _ => cats
             .iter()
@@ -578,7 +722,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     };
     let mut widest: f64 = 0.0;
     for t in &xt {
-        widest = widest.max(est(&t.1, k.tick));
+        widest = widest.max(est(&t.1, tx.set.size));
     }
     let room = if xt.len() > 1 {
         (x1 - x0) / (xt.len() - 1) as f64
@@ -590,12 +734,12 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     } else {
         ((widest + 6.0) / room.max(1.0)).ceil().max(1.0) as usize
     };
-    for (i, (x, l)) in xt.iter().enumerate() {
+    for (i, (x, l)) in xt.iter().enumerate().filter(|_| show_x) {
         if i % every != 0 {
             continue;
         }
         let s = if kind == Kind::Category {
-            fit(l, k.tick, (room * every as f64 - 4.0).max(0.0))
+            fit(l, tx.set.size, (room * every as f64 - 4.0).max(0.0))
         } else {
             l.clone()
         };
@@ -603,16 +747,31 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             continue;
         }
         p.push(line(*x, y1, *x, y1 + 3.0, k.axis, 1.0));
-        p.push(text(
-            inside(*x, &s, k.tick, w),
-            y1 + 10.0,
-            s,
-            k.tick,
-            k.text,
-            "middle",
+        p.push(dressed(
+            text(
+                inside(*x, &s, tx.set.size, w),
+                y1 + 10.0 + (tx.set.size - k.tick) / 2.0,
+                s,
+                tx.set.size,
+                k.text,
+                "middle",
+            ),
+            &tx,
         ));
     }
     p.push(line(x0, y1, x1, y1, k.axis, 1.0));
+    if legend_row > 0.0 && !legend_top {
+        legend(
+            p,
+            &k,
+            &series,
+            &colors,
+            PAD,
+            h - PAD - legend_row + 4.0,
+            w - PAD,
+            &tg,
+        );
+    }
     // the forecast cutoff (dates only, inside the data's range)
     let mut cutoff: Option<f64> = None;
     if kind == Kind::Time && !forecast_from.is_empty() {
@@ -645,12 +804,12 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let xs_of = |si: usize| xs.get(si).unwrap_or(&empty);
     let color_of = |si: usize| colors.get(si).cloned().unwrap_or_else(|| k.color(0));
     // shading beyond the threshold and between the two measures
-    if threshold {
+    for t in &thresholds {
         for (si, l) in pts.iter().enumerate() {
             let a: Vec<Option<f64>> = l.iter().map(|q| q.v).collect();
-            let b: Vec<Option<f64>> = l.iter().map(|_| Some(tv)).collect();
-            let above = threshold_side == "above";
-            let tc = threshold_color.clone();
+            let b: Vec<Option<f64>> = l.iter().map(|_| Some(t.v)).collect();
+            let above = t.side == "above";
+            let tc = t.color.clone();
             shade(
                 p,
                 xs_of(si),
@@ -755,14 +914,19 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             Some(_) => (width * 0.7).max(1.0),
             None => width,
         };
-        let rc = if muted {
-            mix(&rule_color, &k.surface, t)
-        } else {
-            rule_color.clone()
-        };
+        let rcs: Vec<String> = rules
+            .iter()
+            .map(|r| {
+                if muted {
+                    mix(&r.color, &k.surface, t)
+                } else {
+                    r.color.clone()
+                }
+            })
+            .collect();
         let xsi = xs_of(si);
         let mut fp: Option<usize> = None;
-        let pens = (c.as_str(), rc.as_str(), wd);
+        let pens = (c.as_str(), rcs.as_slice(), wd);
         let mut runs: Vec<Vec<usize>> = Vec::new();
         let mut run: Vec<usize> = Vec::new();
         for (i, q) in l.iter().enumerate() {
@@ -790,7 +954,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 ));
             }
             let mut cur: Vec<(f64, f64)> = Vec::new();
-            let (mut cur_dashed, mut cur_ruled) = (false, false);
+            let (mut cur_dashed, mut cur_ruled) = (false, None);
             for pair in run.windows(2) {
                 let [a, b] = pair else { continue };
                 let (Some(&ax), Some(&bx)) = (xsi.get(*a), xsi.get(*b)) else {
@@ -806,8 +970,10 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 {
                     ts.push((cx - ax) / (bx - ax));
                 }
-                if color_rule != "none" && (va - rv) * (vb - rv) < 0.0 {
-                    ts.push((rv - va) / (vb - va));
+                for r in &rules {
+                    if (va - r.v) * (vb - r.v) < 0.0 {
+                        ts.push((r.v - va) / (vb - va));
+                    }
                 }
                 ts.sort_by(|x, y| x.partial_cmp(y).unwrap_or(Ordering::Equal));
                 for tw in ts.windows(2) {
@@ -819,11 +985,8 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                     let tm = (ta + tb) / 2.0;
                     let dashed = cutoff.is_some_and(|cx| ax + (bx - ax) * tm >= cx);
                     let mv = va + (vb - va) * tm;
-                    let ruled = match color_rule {
-                        "above" => mv > rv,
-                        "below" => mv < rv,
-                        _ => false,
-                    };
+                    // the first rule the stretch's middle meets
+                    let ruled = rules.iter().position(|r| r.meets(mv));
                     let pa = (ax + (bx - ax) * ta, sy(va + (vb - va) * ta));
                     let pb = (ax + (bx - ax) * tb, sy(va + (vb - va) * tb));
                     if !cur.is_empty() && (dashed != cur_dashed || ruled != cur_ruled) {
@@ -868,17 +1031,15 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             hflush(p, &mut hr);
         }
     }
-    if threshold && tv >= yd.lo && tv <= yd.hi {
-        let ty = sy(tv);
-        dashes(p, &[(x0, ty), (x1, ty)], &threshold_color, 1.5, 6.0, 4.0);
-        p.push(text(
-            x1 - 2.0,
-            (ty - 8.0).max(y0 + 4.0),
-            compact(tv, None),
-            k.tick,
-            k.text,
-            "end",
-        ));
+    for t in thresholds.iter().filter(|t| t.v >= yd.lo && t.v <= yd.hi) {
+        let ty = sy(t.v);
+        dashes(p, &[(x0, ty), (x1, ty)], &t.color, 1.5, 6.0, 4.0);
+        let s = if percent {
+            pct_text(t.v, pct_decimals(t.v), fr)
+        } else {
+            local_num(&compact(t.v, None), lang)
+        };
+        p.push(text(x1 - 2.0, (ty - 8.0).max(y0 + 4.0), s, k.tick, k.text, "end"));
     }
     if let Some(cx) = cutoff {
         dashes(p, &[(cx, y0), (cx, y1)], k.axis, 1.0, 4.0, 3.0);
@@ -917,7 +1078,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         }
     }
     // value labels
-    if label_mode != "none" {
+    if show_labels {
         for (si, l) in pts.iter().enumerate() {
             let (mut last, mut lo2, mut hi2): (Option<usize>, Option<usize>, Option<usize>) =
                 (None, None, None);
@@ -959,10 +1120,17 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 let (Some(v), Some(top)) = (val(Some(i)), l.get(i).and_then(|q| q.v)) else {
                     continue;
                 };
-                let s = compact(v, None);
+                let s = if percent {
+                    pct_text(v, pct_decimals(v), fr)
+                } else {
+                    unit_text(&tl, v, max_abs, lang, local_num(&compact(v, None), lang))
+                };
                 let half = est(&s, font_size) / 2.0 + if k.pills { 5.0 } else { 0.0 };
                 let x = xs_of(si).get(i).copied().unwrap_or(x0).min(w - half).max(half);
-                k.value_label(p, x, sy(top), s, side, 6.0, font_size);
+                let at2 = k.value_label(p, x, sy(top), s, side, 6.0, font_size);
+                if let Some(q) = p.get_mut(at2) {
+                    *q = dressed(q.clone(), &tl);
+                }
             }
         }
     }
@@ -979,7 +1147,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 .unwrap_or(Ordering::Equal)
                 .then(a.0.cmp(&b.0))
         });
-        let gap_y = k.name + 3.0;
+        let gap_y = tg.set.size + 3.0;
         for i in 1..ends2.len() {
             let prev = ends2.get(i - 1).map_or(f64::NEG_INFINITY, |e| e.1);
             if let Some(e) = ends2.get_mut(i) {
@@ -997,13 +1165,20 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             }
         }
         for (si, y) in ends2 {
-            let yy = y.max(k.name / 2.0 + 1.0);
-            let s = fit(ends.get(si).map_or("", String::as_str), k.name, w - x1 - 16.0);
+            let yy = y.max(tg.set.size / 2.0 + 1.0);
+            let s = fit(
+                ends.get(si).map_or("", String::as_str),
+                tg.set.size,
+                w - x1 - 16.0,
+            );
             if s.is_empty() {
                 continue;
             }
             p.push(circle(x1 + 8.0, yy, 3.5, &color_of(si), 1.0));
-            p.push(text_w(x1 + 15.0, yy, s, k.name, k.label, "start", 0.0, 600));
+            p.push(dressed(
+                text_w(x1 + 15.0, yy, s, tg.set.size, k.label, "start", 0.0, 600),
+                &tg,
+            ));
         }
     }
     for (row, prim, extra) in hits {

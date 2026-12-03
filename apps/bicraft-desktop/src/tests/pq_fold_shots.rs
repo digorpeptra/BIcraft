@@ -133,6 +133,20 @@ fn folding_indicator_screenshots() {
         h.step();
         h.step();
         save(&mut h, &shots, &format!("pqfold-steps-{suffix}"));
+        // the Tools tab on a folded step (G127): Diagnose step, View native query
+        let shown = h.state().cmd.pq.as_ref().and_then(|e| e.step.clone());
+        if let Some(e) = h.state_mut().cmd.pq.as_mut() {
+            e.tab = bicraft_ui::pq_editor::EditorTab::Tools;
+            e.step = Some("Filtered Rows".into());
+        }
+        h.step();
+        h.step();
+        save(&mut h, &shots, &format!("pqfold-tools-{suffix}"));
+        if let Some(e) = h.state_mut().cmd.pq.as_mut() {
+            e.tab = bicraft_ui::pq_editor::EditorTab::Home;
+            e.step = shown;
+        }
+        h.step();
         // the context menu of a step that does not fold
         right_click(&mut h, "Changed Type");
         save(&mut h, &shots, &format!("pqfold-menu-{suffix}"));

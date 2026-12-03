@@ -74,6 +74,23 @@ pub fn settings(step: &str, limits: &Limits) -> Option<(String, Json)> {
             }
             json!({"kind": "replace_errors", "columns": columns, "value": value?})
         }
+        "Table.ExpandTableColumn" | "Table.ExpandRecordColumn" => {
+            let (column, columns, names) = match rest {
+                [c, cols] => (text(c)?, texts(cols)?, None),
+                [c, cols, names] => (text(c)?, texts(cols)?, Some(texts(names)?)),
+                _ => return None,
+            };
+            // the new names: the fields as they are, or `column.field` (the prefix)
+            let prefixed: Vec<String> = columns.iter().map(|x| format!("{column}.{x}")).collect();
+            let prefix = match names {
+                None => false,
+                Some(n) if n == prefixed => true,
+                Some(n) if n == columns => false,
+                Some(_) => return None,
+            };
+            json!({"kind": "expand", "column": column, "columns": columns, "prefix": prefix,
+                "record": f == "Table.ExpandRecordColumn"})
+        }
         "Table.AddIndexColumn" => {
             let [n, start, step, ..] = rest else { return None };
             json!({"kind": "add_index", "name": text(n)?, "start": int(start)?, "step": int(step)?})

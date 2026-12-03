@@ -1,0 +1,4 @@
+let
+    Source = #table(type table [ProduitID = Int64.Type, Produit = text], {{1, "Vélo"}, {2, "Casque"}, {3, "Gourde"}})
+in
+    Source

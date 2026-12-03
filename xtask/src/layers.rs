@@ -27,6 +27,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("bicraft-xpress9", Class::Layer(0)),
     // the Plain LZ77 codec of [MS-XCA] (Excel Power Pivot backups)
     ("bicraft-xpress8", Class::Layer(0)),
+    // Parquet files (`Parquet.Document`): the flat subset, read from the format specification
+    ("bicraft-parquet", Class::Layer(0)),
     ("bicraft-sqlite", Class::Layer(0)),
     ("bicraft-abf", Class::Layer(0)),
     ("bicraft-vertipaq", Class::Layer(0)),
@@ -49,6 +51,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("bicraft-data", Class::Layer(2)),
     ("bicraft-databricks", Class::Layer(3)),
     ("bicraft-snowflake", Class::Layer(3)),
+    ("bicraft-postgres", Class::Layer(3)),
+    ("bicraft-mysql", Class::Layer(3)),
     ("bicraft-sqlserver", Class::Layer(3)),
     ("bicraft-webdata", Class::Layer(3)),
     ("bicraft-diff", Class::Layer(3)),

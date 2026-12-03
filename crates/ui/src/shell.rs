@@ -99,6 +99,10 @@ pub type PickFolder = Box<dyn Fn(Lang) -> Option<PathBuf>>;
 /// The clock: seconds since 1970 (Recent's "last opened").
 pub type Now = Box<dyn Fn() -> u64>;
 
+/// The local time minus UTC, in minutes, at a Unix instant in milliseconds (the machine's time
+/// zone; `None`: unknown, UTC is used).
+pub type LocalOffset = Box<dyn Fn(i64) -> Option<i32>>;
+
 /// The recoverable journals left by earlier sessions (`recovery.list {all: true}`'s rows,
 /// docs/recovery.md): the desktop reads its recovery folder; the browser asks its server.
 pub type RecoveryList = Box<dyn Fn() -> Vec<Value>>;
@@ -134,6 +138,8 @@ pub struct Shell {
     pub pick_data: Option<PickData>,
     /// The clock; none: dates are unknown (0).
     pub now: Option<Now>,
+    /// The local time zone's offset, for the reader's today (a Gantt's today line); none: UTC.
+    pub local_offset: Option<LocalOffset>,
     /// The server workspace the page belongs to (the browser on `bicraft-cli serve`): Open > Browse
     /// lists its files and Recent keeps workspace-relative names.
     pub workspace: Option<String>,
@@ -191,6 +197,7 @@ impl Shell {
             upload: None,
             pick_data: None,
             now: None,
+            local_offset: None,
             workspace: None,
             max_docs: MAX_DOCS,
             ws_tabs: false,

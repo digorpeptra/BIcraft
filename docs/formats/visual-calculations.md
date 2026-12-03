@@ -49,7 +49,10 @@ calculations in their dependency order.
 The visual is evaluated without its calculations; its rows, total and subtotals give the visual
 matrix: one level per number of row-axis and column-axis grouping fields kept, the leaves being
 the visual's rows. Missing levels (the total and subtotals a table or chart does not show) are
-evaluated too when an expression navigates. The calculation's values are then inserted in the
+evaluated too when an expression navigates. A matrix is densified first: every row member
+meets every column member at each level, the missing combinations being blank cells that the
+walks, ranks and lookups see but the visual does not show (at most a million cells, else a
+note and no densification). The calculation's values are then inserted in the
 data as columns of kind `visual_calculation`, at their place among the fields.
 
 | Part | Evaluated |
@@ -58,7 +61,7 @@ data as columns of kind `visual_calculation`, at their place among the fields.
 | Reset | `NONE`, `HIGHESTPARENT`, `LOWESTPARENT`, an integer (absolute when positive, relative when negative), a field of the axis |
 | Order | along each axis, by the grouping fields' values, or by their model sort-by column when they have one (a month name by its month number); `ORDERBY` of fields or expressions (`ASC`/`DESC`), ties broken by the axis order; `PARTITIONBY` of the visual's fields; `MATCHBY` of the visual's fields (those the level keeps must single out the current cell in its partition, else an error in that cell); blanks `DEFAULT`, `FIRST`, `LAST` |
 | Window shortcuts | `RUNNINGSUM`, `MOVINGAVERAGE` (window size, include current), `PREVIOUS`, `NEXT` (steps), `FIRST`, `LAST` |
-| Window functions | `OFFSET`, `INDEX` (1-based, negative from the end, 0 or blank: no cell), `WINDOW` (`ABS`/`REL` bounds, cut to the partition) as the table of `CALCULATE` and of the `X` functions; `RANK` (`SKIP`, `DENSE`), `ROWNUMBER` (blank on a total of the walked axes) |
+| Window functions | `OFFSET`, `INDEX` (1-based, negative from the end, 0 or blank: no cell), `WINDOW` (`ABS`/`REL` bounds, cut to the partition) as the table of `CALCULATE` and of the `X` functions; `RANK` (`SKIP`, `DENSE`), `ROWNUMBER` (1 on a total of the walked axes) |
 | Lookups | `LOOKUP` (fields not filtered keep the current cell's values; `EXPLICIT`; with `INFERRED`, a field on the axis of a filtered field that has one value among the cells matching the filters takes that value instead of the current cell's), `LOOKUPWITHTOTALS` (fields not filtered are at their total); one matching cell, else an error in that cell (blank) |
 | Navigation | `COLLAPSE`, `COLLAPSEALL`, `EXPAND`, `EXPANDALL` (scalar form, axis and levels, or fields), along `ROWPAGES` too (the cell across the small multiples, and back to each multiple's cells), `ISATLEVEL`, `RANGE` (as the table of `CALCULATE` and of the `X` functions) |
 | Aggregations over the matrix | `SUM`, `AVERAGE`, `MIN`, `MAX`, `COUNT`, `COUNTA`, `COUNTBLANK`, `DISTINCTCOUNT`, `COUNTROWS`, `SUMX`, `AVERAGEX`, `MINX`, `MAXX`, `COUNTX`, `COUNTAX` |
@@ -71,8 +74,15 @@ zero is blank, as in DAX. Rows beyond the visual's row limit are not in the matr
 functions visit at most 20 million cells per calculation and positions are capped, so a long
 axis or a huge position gives a reason, never an overflow. The semantics come from the Learn
 pages of each function (`LOOKUP`, `LOOKUPWITHTOTALS`, `OFFSET`, `INDEX`, `WINDOW`, `RANK`,
-`ROWNUMBER` and the overview's Axis, Reset, OrderBy and PartitionBy sections); the test values
-are computed by hand from them, **not checked against the engine**.
+`ROWNUMBER` and the overview's Axis, Reset, OrderBy and PartitionBy sections). Checked against
+Microsoft's engine on 2026-12-02 (Power BI Desktop 2.160.1151.0, `tests/visual_calculations`,
+[dax-oracle.md](../dax-oracle.md) "Visual calculations"): a table with 18 calculations and a
+matrix with 14 (running sums, previous and next, first and last, moving averages, `RANGE`,
+`COLLAPSE`/`COLLAPSEALL`/`EXPAND`, `ISATLEVEL`, `RANK`, `ROWNUMBER`, `LOOKUP`,
+`LOOKUPWITHTOTALS`, `OFFSET`, `INDEX`, `WINDOW`, resets and the `COLUMNS` and `ROWS COLUMNS`
+axes): every cell the visual shows agrees (240). The recording changed two rules: `RANK` and
+`ROWNUMBER` are 1 on a total (Learn says blank), and the matrix is densified. The other test
+values are computed by hand from the Learn pages.
 
 `LOOKUP … INFERRED` (2026-11-24): Learn says the engine fills in the axis columns that the
 supplied coordinates determine functionally (a day from a year, quarter and month). BIcraft reads

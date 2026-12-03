@@ -86,7 +86,7 @@ fn until(h: &mut Harness<'_, App>, ok: impl Fn(&Harness<'_, App>) -> bool) {
 #[test]
 fn the_gallery_applies_a_builtin_theme() {
     let mut h = app("en-US");
-    show_ribbon(&mut h, RTab::View);
+    show_ribbon(&mut h, RTab::Design);
     h.get_by_label("Themes").click();
     steps(&mut h, 2);
     for name in [
@@ -123,7 +123,7 @@ fn the_gallery_applies_a_builtin_theme() {
 #[test]
 fn customize_starts_from_the_current_theme() {
     let mut h = app("fr-FR");
-    show_ribbon(&mut h, RTab::View);
+    show_ribbon(&mut h, RTab::Design);
     h.get_by_label("Thèmes").click();
     steps(&mut h, 2);
     h.get_by_label("Crépuscule");
@@ -200,7 +200,7 @@ fn last_customize(h: &Harness<'_, App>) -> Option<Value> {
 #[test]
 fn customize_applies_every_section_in_one_undo_step() {
     let mut h = app("en-US");
-    show_ribbon(&mut h, RTab::View);
+    show_ribbon(&mut h, RTab::Design);
     // the ribbon's Customize current theme button opens the dialog too
     dialog_node(&h, "Customize current theme").click();
     steps(&mut h, 3);

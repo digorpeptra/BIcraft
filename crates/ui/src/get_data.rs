@@ -1,8 +1,8 @@
 //! Home › Get data (G58; Power BI Desktop's Get data and Navigator): a dialog that first shows
 //! the sources BIcraft's Power Query evaluator reads (an Excel workbook, a text or CSV file, a
-//! JSON file, a folder, a SQL Server database; Enter data; a blank query through `table.import`'s
-//! form), then, once a file is picked (or a server and database typed) and Connect runs
-//! `source.navigate`, the Navigator: the source's items with a
+//! JSON file, a Parquet file, a folder, a SQL Server, PostgreSQL or MySQL database; Enter data; a
+//! blank query through `table.import`'s form), then, once a file is picked (or a server and
+//! database typed) and Connect runs `source.navigate`, the Navigator: the source's items with a
 //! check box each, a preview of the one clicked (`query.preview` on its query), and Load, which
 //! runs `source.load` with the checked items (one undo step). Transform data opens the checked
 //! items in the Power Query editor (`crate::pq_editor`) instead, as new queries.
@@ -14,10 +14,11 @@
 //! sharepoint_list, url}`; previews and Load pass the answer's `allow_connectors` (`web`,
 //! `odata`, `sharepoint`).
 //!
-//! A SQL Server database (lot 11) takes a server, a database, an optional SQL statement and a
-//! SQL Server login: Connect first runs `source.credentials` with the login (held by the session
-//! in memory only; the password field is emptied once sent and never kept in [`App::sent`]),
-//! then `source.navigate`; previews and Load pass the answer's `allow_connectors`.
+//! A SQL Server database (lot 11), a PostgreSQL or a MySQL database (G21) takes a server, a database, an
+//! optional SQL statement and a login: Connect first runs `source.credentials` with the login
+//! (held by the session in memory only; the password field is emptied once sent and never kept
+//! in [`App::sent`]), then `source.navigate`; previews and Load pass the answer's
+//! `allow_connectors`.
 //!
 //! The ribbon's Get data button, the palette's `source.navigate` and `source.load` without
 //! their values open the dialog ([`intercept`]); programmatic calls never do.
@@ -63,8 +64,11 @@ pub enum Source {
     Excel,
     Csv,
     Json,
+    Parquet,
     Folder,
     Sql,
+    Postgres,
+    MySql,
     Web,
     OData,
     SharePointFolder,
@@ -72,17 +76,25 @@ pub enum Source {
 }
 
 impl Source {
-    pub const ALL: [Source; 9] = [
+    pub const ALL: [Source; 12] = [
         Source::Excel,
         Source::Csv,
         Source::Json,
+        Source::Parquet,
         Source::Folder,
         Source::Sql,
+        Source::Postgres,
+        Source::MySql,
         Source::Web,
         Source::OData,
         Source::SharePointFolder,
         Source::SharePointList,
     ];
+
+    /// Whether the source is a database server (a server, a database, a login).
+    fn is_database(self) -> bool {
+        matches!(self, Source::Sql | Source::Postgres | Source::MySql)
+    }
 
     /// Whether the source is read from a URL.
     fn is_url(self) -> bool {
@@ -98,8 +110,11 @@ impl Source {
             Source::Excel => "excel",
             Source::Csv => "csv",
             Source::Json => "json",
+            Source::Parquet => "parquet",
             Source::Folder => "folder",
             Source::Sql => "sqlserver",
+            Source::Postgres => "postgresql",
+            Source::MySql => "mysql",
             Source::Web => "web",
             Source::OData => "odata",
             Source::SharePointFolder => "sharepoint_folder",
@@ -112,8 +127,11 @@ impl Source {
             Source::Excel => l.t("Excel workbook", "Classeur Excel"),
             Source::Csv => l.t("Text/CSV", "Texte/CSV"),
             Source::Json => "JSON",
+            Source::Parquet => "Parquet",
             Source::Folder => l.t("Folder", "Dossier"),
             Source::Sql => l.t("SQL Server database", "Base de données SQL Server"),
+            Source::Postgres => l.t("PostgreSQL database", "Base de données PostgreSQL"),
+            Source::MySql => l.t("MySQL database", "Base de données MySQL"),
             Source::Web => "Web",
             Source::OData => l.t("OData feed", "Flux OData"),
             Source::SharePointFolder => l.t("SharePoint folder", "Dossier SharePoint"),
@@ -135,6 +153,10 @@ impl Source {
                 "A JSON file: its list of records, or each list and record it holds.",
                 "Un fichier JSON : sa liste d'enregistrements, ou chaque liste et enregistrement qu'il contient.",
             ),
+            Source::Parquet => l.t(
+                "A Parquet file: its columns, typed by the file. Nested and repeated columns are not read.",
+                "Un fichier Parquet : ses colonnes, typées par le fichier. Les colonnes imbriquées ou répétées ne sont pas lues.",
+            ),
             Source::Folder => l.t(
                 "The list of a folder's files, and its CSV files appended into one table.",
                 "La liste des fichiers d'un dossier, et ses fichiers CSV ajoutés en une table.",
@@ -142,6 +164,14 @@ impl Source {
             Source::Sql => l.t(
                 "The tables and views of a SQL Server or Azure SQL database, or the result of a SQL statement. The login is kept in memory for this session only, never in the file.",
                 "Les tables et vues d'une base SQL Server ou Azure SQL, ou le résultat d'une instruction SQL. L'identifiant n'est gardé qu'en mémoire, pour cette session, jamais dans le fichier.",
+            ),
+            Source::Postgres => l.t(
+                "The tables and views of a PostgreSQL database, or the result of a SQL statement. The connection is encrypted; the user name and password are kept in memory for this session only, never in the file.",
+                "Les tables et vues d'une base PostgreSQL, ou le résultat d'une instruction SQL. La connexion est chiffrée ; le nom d'utilisateur et le mot de passe ne sont gardés qu'en mémoire, pour cette session, jamais dans le fichier.",
+            ),
+            Source::MySql => l.t(
+                "The tables and views of a MySQL server's databases, or the result of a SQL statement. The connection is encrypted; the user name and password are kept in memory for this session only, never in the file.",
+                "Les tables et vues des bases d'un serveur MySQL, ou le résultat d'une instruction SQL. La connexion est chiffrée ; le nom d'utilisateur et le mot de passe ne sont gardés qu'en mémoire, pour cette session, jamais dans le fichier.",
             ),
             Source::Web => l.t(
                 "A JSON document or a delimited text file at an http or https address. Web pages (HTML) are not read.",
@@ -166,10 +196,11 @@ impl Source {
         match self {
             Source::Folder => Icon::Folder,
             Source::Sql => Icon::Server,
+            Source::Postgres | Source::MySql => Icon::Server,
             Source::Web => Icon::Language,
             Source::OData => Icon::Link,
             Source::SharePointFolder => Icon::Folder,
-            Source::Json => Icon::File,
+            Source::Json | Source::Parquet => Icon::File,
             _ => Icon::Table,
         }
     }
@@ -179,8 +210,11 @@ impl Source {
             Source::Excel => Some(&["xlsx", "xlsm"]),
             Source::Csv => Some(&["csv", "tsv", "txt", "prn"]),
             Source::Json => Some(&["json"]),
+            Source::Parquet => Some(&["parquet"]),
             Source::Folder
             | Source::Sql
+            | Source::Postgres
+            | Source::MySql
             | Source::Web
             | Source::OData
             | Source::SharePointFolder
@@ -460,7 +494,7 @@ fn fill_from_pbids(d: &mut GetData, nav: &Value) {
         return;
     };
     d.source = source;
-    if source == Source::Sql {
+    if source.is_database() {
         d.sql.server = s(nav, "server");
         d.sql.database = s(nav, "database");
         d.sql.query = s(nav, "query");
@@ -600,7 +634,7 @@ pub fn connect(app: &mut App) {
     let Some(d) = app.cmd.get_data.as_mut() else {
         return;
     };
-    if d.source == Source::Sql {
+    if d.source.is_database() {
         connect_sql(app);
         return;
     }
@@ -677,8 +711,8 @@ fn connect_url(app: &mut App) {
     );
 }
 
-/// Connect on a SQL Server database: `source.credentials` when a login is typed (the password
-/// field is emptied at once), then `source.navigate`.
+/// Connect on a SQL Server, PostgreSQL or MySQL database: `source.credentials` when a login is typed
+/// (the password field is emptied at once), then `source.navigate`.
 fn connect_sql(app: &mut App) {
     let l = app.lang;
     let Some(d) = app.cmd.get_data.as_mut() else {
@@ -705,16 +739,17 @@ fn connect_sql(app: &mut App) {
     d.busy = true;
     d.problem = None;
     let g = d.generation;
+    let kind = d.source.kind();
     app.run(
         Call {
             id: CREDENTIALS,
-            params: json!({"server": server, "user": user, "password": password}),
+            params: json!({"kind": kind, "server": server, "user": user, "password": password}),
         },
         Then::GetData(Step::Credentials(g)),
     );
 }
 
-/// `source.navigate` on the SQL Server database or the address typed.
+/// `source.navigate` on the SQL Server, PostgreSQL or MySQL database or the address typed.
 fn navigate(app: &mut App) {
     let detect = !app.prefs.no_type_detection;
     let Some(d) = app.cmd.get_data.as_mut() else {
@@ -732,7 +767,7 @@ fn navigate(app: &mut App) {
         p
     } else {
         let mut p = json!({
-            "kind": Source::Sql.kind(),
+            "kind": d.source.kind(),
             "server": d.sql.server.trim(),
             "database": d.sql.database.trim(),
         });
@@ -1035,8 +1070,8 @@ fn gallery(
             ui.label(RichText::new(d.source.text(l)).font(theme::bold(15.0)));
             ui.label(RichText::new(d.source.about(l)).color(t.text_dim));
             ui.add_space(8.0);
-            if d.source == Source::Sql {
-                sql_fields(ui, &mut d.sql, l, t, acts);
+            if d.source.is_database() {
+                sql_fields(ui, &mut d.sql, d.source, l, t, acts);
             } else if d.source.is_url() {
                 url_fields(ui, d, l, t, acts);
             } else {
@@ -1052,7 +1087,9 @@ fn gallery(
                     ui.spinner();
                 }
                 let ready = match d.source {
-                    Source::Sql => !d.sql.server.trim().is_empty() && !d.sql.database.trim().is_empty(),
+                    Source::Sql | Source::Postgres | Source::MySql => {
+                        !d.sql.server.trim().is_empty() && !d.sql.database.trim().is_empty()
+                    }
                     Source::Web | Source::OData | Source::SharePointFolder | Source::SharePointList => {
                         !d.url.trim().is_empty()
                     }
@@ -1070,13 +1107,18 @@ fn gallery(
     });
 }
 
-/// A SQL Server database: server, database, an optional SQL statement, a login.
-fn sql_fields(ui: &mut Ui, f: &mut SqlForm, l: Lang, t: &Tokens, acts: &mut Vec<Act>) {
+/// A SQL Server, PostgreSQL or MySQL database: server, database, an optional SQL statement, a login.
+fn sql_fields(ui: &mut Ui, f: &mut SqlForm, source: Source, l: Lang, t: &Tokens, acts: &mut Vec<Act>) {
     let enter = |ui: &Ui, r: &egui::Response| r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-    let r = labelled_text(ui, l.t("Server", "Serveur"), &mut f.server, 330.0).on_hover_text(l.t(
-        "host, host,port or host\\instance",
-        "hôte, hôte,port ou hôte\\instance",
-    ));
+    let hint = if matches!(source, Source::Postgres | Source::MySql) {
+        l.t("host or host:port", "hôte ou hôte:port")
+    } else {
+        l.t(
+            "host, host,port or host\\instance",
+            "hôte, hôte,port ou hôte\\instance",
+        )
+    };
+    let r = labelled_text(ui, l.t("Server", "Serveur"), &mut f.server, 330.0).on_hover_text(hint);
     if enter(ui, &r) {
         acts.push(Act::Connect);
     }
@@ -1099,7 +1141,12 @@ fn sql_fields(ui: &mut Ui, f: &mut SqlForm, l: Lang, t: &Tokens, acts: &mut Vec<
         .labelled_by(r.id);
     });
     ui.add_space(6.0);
-    ui.label(RichText::new(l.t("SQL Server login", "Identifiant SQL Server")).font(theme::bold(13.0)));
+    let heading = match source {
+        Source::Postgres => l.t("PostgreSQL user", "Utilisateur PostgreSQL"),
+        Source::MySql => l.t("MySQL user", "Utilisateur MySQL"),
+        _ => l.t("SQL Server login", "Identifiant SQL Server"),
+    };
+    ui.label(RichText::new(heading).font(theme::bold(13.0)));
     labelled_text(ui, l.t("User name", "Nom d'utilisateur"), &mut f.user, 200.0);
     let r = ui
         .horizontal(|ui| {
@@ -1116,13 +1163,21 @@ fn sql_fields(ui: &mut Ui, f: &mut SqlForm, l: Lang, t: &Tokens, acts: &mut Vec<
     if enter(ui, &r) {
         acts.push(Act::Connect);
     }
-    ui.label(
-        RichText::new(l.t(
+    let note = match source {
+        Source::Postgres =>         l.t(
+            "Kept in memory for this session only, never in the file. Empty: the user entered before for this server, else BICRAFT_POSTGRESQL_USER and BICRAFT_POSTGRESQL_PASSWORD. Kerberos and GSSAPI sign-in are not supported.",
+            "Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : l'utilisateur déjà saisi pour ce serveur, sinon BICRAFT_POSTGRESQL_USER et BICRAFT_POSTGRESQL_PASSWORD. Les connexions Kerberos et GSSAPI ne sont pas prises en charge.",
+        ),
+        Source::MySql => l.t(
+            "Kept in memory for this session only, never in the file. Empty: the user entered before for this server, else BICRAFT_MYSQL_USER and BICRAFT_MYSQL_PASSWORD. Without TLS, a server that asks for the password itself (caching_sha2_password's full authentication) is refused.",
+            "Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : l'utilisateur déjà saisi pour ce serveur, sinon BICRAFT_MYSQL_USER et BICRAFT_MYSQL_PASSWORD. Sans TLS, un serveur qui demande le mot de passe lui-même (authentification complète de caching_sha2_password) est refusé.",
+        ),
+        _ =>         l.t(
             "Kept in memory for this session only, never in the file. Empty: the login entered before for this server, else BICRAFT_SQLSERVER_USER and BICRAFT_SQLSERVER_PASSWORD. Windows authentication is not supported.",
             "Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : l'identifiant déjà saisi pour ce serveur, sinon BICRAFT_SQLSERVER_USER et BICRAFT_SQLSERVER_PASSWORD. L'authentification Windows n'est pas prise en charge.",
-        ))
-        .color(t.text_dim),
-    );
+        ),
+    };
+    ui.label(RichText::new(note).color(t.text_dim));
 }
 
 /// A Web, OData or SharePoint source: its address (Desktop's From Web, Basic), then the

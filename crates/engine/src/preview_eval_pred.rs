@@ -187,7 +187,7 @@ impl Engine<'_, '_> {
     /// `CALCULATE` filter ranges over) whose predicate compiles: the rows where it holds, as the
     /// reference picks them. `None`: the reference path.
     pub(super) fn filter_values(&mut self, tab: &Tab, pred: &Expr, s: &Scope) -> Result<Option<Tab>, Fail> {
-        let Tab::Tuples { cols, rows } = tab else {
+        let Tab::Tuples { cols, rows, .. } = tab else {
             return Ok(None);
         };
         let [col] = cols.as_slice() else {

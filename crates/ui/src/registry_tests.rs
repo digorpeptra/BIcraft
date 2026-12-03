@@ -12,7 +12,7 @@ fn tab(t: ETab) -> &'static str {
         ETab::Insert => "Tab::Insert",
         ETab::Report => "Tab::Report",
         ETab::Model => "Tab::Model",
-        ETab::Data => "Tab::Data",
+        ETab::Design => "Tab::Design",
         ETab::Analyze => "Tab::Analyze",
         ETab::View => "Tab::View",
         ETab::Optimize => "Tab::Optimize",
@@ -59,6 +59,7 @@ fn generated() -> String {
                     EMenu::Page => "Page",
                     EMenu::Visual => "Visual",
                     EMenu::ModelObject => "ModelObject",
+                    EMenu::QueryEditor => "QueryEditor",
                 }
             ),
             EAt::Palette => "At::Palette".to_string(),
@@ -265,8 +266,8 @@ fn reasons_and_places_in_french() {
     );
     assert_eq!(reason_text("something else", Lang::Fr), "something else");
     let rel = find("relationship.add").unwrap();
-    assert_eq!(rel.place_path(Lang::En), "Model › Relationships");
-    assert_eq!(rel.place_path(Lang::Fr), "Modèle › Relations");
+    assert_eq!(rel.place_path(Lang::En), "Modeling › Relationships");
+    assert_eq!(rel.place_path(Lang::Fr), "Modélisation › Relations");
     assert_eq!(
         find("page.remove").unwrap().place_path(Lang::En),
         "Page tab (menu)"

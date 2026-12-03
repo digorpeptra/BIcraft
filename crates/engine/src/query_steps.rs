@@ -15,6 +15,7 @@
 //! byte for byte. The transforms' M is `bicraft_data::m::transform`'s.
 
 use bicraft_data::Limits;
+use bicraft_data::m::step_names::{self, StepLanguage};
 use bicraft_data::m::steps::{self, Steps};
 use bicraft_data::m::transform::{Aggregate, ColumnType, FilterOp, JoinKind, Literal, Transform};
 use serde_json::{Value, json};
@@ -23,6 +24,7 @@ use crate::Session;
 use crate::edit::check_name;
 use crate::mquery::{check_edit, is_m, query_names};
 use crate::params::{allow, opt_bool, opt_str, str_param};
+use crate::query_groups::Organize;
 
 /// Longest M text, in bytes.
 const MAX_EXPRESSION: usize = 1 << 20;
@@ -190,7 +192,7 @@ pub(crate) fn transform(v: &Value) -> Result<Transform, String> {
         "replace_values" => &["kind", "columns", "find", "replace"],
         "group_by" => &["kind", "keys", "aggregations"],
         "merge" => &["kind", "other", "keys", "other_keys", "join", "column"],
-        "expand" => &["kind", "column", "columns", "prefix"],
+        "expand" => &["kind", "column", "columns", "prefix", "record"],
         "append" => &["kind", "others"],
         "add_column" => &["kind", "name", "formula"],
         "split_column" => &["kind", "column", "delimiter", "parts"],
@@ -362,6 +364,7 @@ pub(crate) fn transform(v: &Value) -> Result<Transform, String> {
             column: str_param(v, "column")?.to_string(),
             columns: list(v, "columns")?,
             prefix: opt_bool(v, "prefix")?.unwrap_or(true),
+            record: opt_bool(v, "record")?.unwrap_or(false),
         },
         "append" => Transform::Append(list(v, "others")?),
         "add_column" => Transform::AddColumn {
@@ -411,8 +414,17 @@ pub(crate) fn transform(v: &Value) -> Result<Transform, String> {
 pub(crate) fn query_apply_step(s: &Session, p: &Value) -> Result<Value, String> {
     allow(
         p,
-        &["name", "partition", "expression", "after", "step", "step_name"],
+        &[
+            "name",
+            "partition",
+            "expression",
+            "after",
+            "step",
+            "step_name",
+            "ui_language",
+        ],
     )?;
+    let lang = opt_str(p, "ui_language")?.map_or_else(Default::default, StepLanguage::from_tag);
     let (_, name, text) = query_text(s, p)?;
     let t = transform(p.get("step").ok_or("`step` ({kind, …}) is required")?)?;
     let st = steps::steps(&text, &limits())?;
@@ -428,7 +440,7 @@ pub(crate) fn query_apply_step(s: &Session, p: &Value) -> Result<Value, String> 
             steps::check_name(n)?;
             n.to_string()
         }
-        None => st.free_name(&t.step_name()),
+        None => st.free_name(&step_names::step_name(&t, lang)),
     };
     let m = t.m(&after.name)?;
     let out = steps::insert_step(&text, Some(&after.name), &step_name, &m, &limits())?;
@@ -751,22 +763,37 @@ fn remove_query(s: &mut Session, name: &str) -> Result<(), String> {
 
 /// `query.apply` (Close & Apply): the queries written back, their tables reloaded.
 pub(crate) fn query_apply(s: &mut Session, p: &Value) -> Result<Value, String> {
-    allow(p, &["queries", "renamed", "removed", "data_root", "refresh"])?;
+    allow(
+        p,
+        &[
+            "queries",
+            "renamed",
+            "removed",
+            "data_root",
+            "refresh",
+            "groups",
+            "moves",
+            "loads",
+        ],
+    )?;
     let renamed = renames(p)?;
     let removed = list(p, "removed")?;
     if removed.len() > MAX_QUERIES {
         return Err(format!("`removed` holds at most {MAX_QUERIES} queries"));
     }
+    let organize = Organize::of(p)?;
+    let others = !(renamed.is_empty() && removed.is_empty() && organize.is_empty());
     let empty = Vec::new();
     let list = match p.get("queries") {
-        None | Some(Value::Null) if !(renamed.is_empty() && removed.is_empty()) => &empty,
+        None | Some(Value::Null) if others => &empty,
         other => other
             .and_then(Value::as_array)
             .ok_or("`queries` must be a list of {name, expression}")?,
     };
-    if (list.is_empty() && renamed.is_empty() && removed.is_empty()) || list.len() > MAX_QUERIES {
+    if (list.is_empty() && !others) || list.len() > MAX_QUERIES {
         return Err(format!(
-            "`queries` holds 1 to {MAX_QUERIES} queries (or name `renamed` or `removed` ones)"
+            "`queries` holds 1 to {MAX_QUERIES} queries (or name `renamed`, `removed`, `groups`, \
+             `moves` or `loads`)"
         ));
     }
     let refresh = opt_bool(p, "refresh")?.unwrap_or(true);
@@ -813,17 +840,30 @@ pub(crate) fn query_apply(s: &mut Session, p: &Value) -> Result<Value, String> {
             rename_query(s, from, to).map_err(|e| format!("renaming `{from}`: {e}"))?;
             done.push(json!({"name": from, "new_name": to}));
         }
+        // the groups next: the moves below may name a new or renamed group
+        organize.apply_groups(s)?;
+        // a new query not loaded is written as a shared query, not loaded into a table
+        let not_loaded: Vec<&str> = organize
+            .loads
+            .iter()
+            .filter(|(_, load)| !*load)
+            .map(|(n, _)| n.as_str())
+            .collect();
         let mut v = if edited.is_empty() {
             json!({"queries": [], "refreshed": refresh, "warnings": []})
         } else {
-            apply_all(s, p, &edited, refresh)?
+            apply_all(s, p, &edited, refresh, &not_loaded)?
         };
+        organize.loads_and_moves(s, p)?;
         // deleted last: the queries that read them may have been changed above
         for r in &removed {
             remove_query(s, r).map_err(|e| format!("deleting `{r}`: {e}"))?;
         }
         v["renamed"] = json!(done);
         v["removed"] = json!(removed);
+        v["groups"] = json!(organize.groups.len());
+        v["moves"] = json!(organize.moves.len());
+        v["loads"] = json!(organize.loads.len());
         Ok(v)
     };
     match run(s) {
@@ -856,6 +896,7 @@ fn target(s: &Session, name: &str) -> Result<(Target, String), String> {
     }
     if let Some(t) = m.tables.iter().find(|t| t.name.eq_ignore_ascii_case(name)) {
         let ms = t.partitions.iter().filter(|x| is_m(&x.source_type)).count();
+        let ranges = t.partitions.iter().filter(|x| is_range(x)).count();
         if ms == 0 {
             return Err(format!(
                 "table `{}` is not loaded by a Power Query (M) query",
@@ -865,7 +906,7 @@ fn target(s: &Session, name: &str) -> Result<(Target, String), String> {
         return Ok((
             Target::Table {
                 partitions: t.partitions.len(),
-                loaded: ms == t.partitions.len(),
+                loaded: ms + ranges == t.partitions.len(),
             },
             t.name.clone(),
         ));
@@ -873,7 +914,13 @@ fn target(s: &Session, name: &str) -> Result<(Target, String), String> {
     Ok((Target::New, name.to_string()))
 }
 
-fn apply_all(s: &mut Session, p: &Value, edited: &[Edited], refresh: bool) -> Result<Value, String> {
+fn apply_all(
+    s: &mut Session,
+    p: &Value,
+    edited: &[Edited],
+    refresh: bool,
+    not_loaded: &[&str],
+) -> Result<Value, String> {
     let mut results = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
     let mut reload: Vec<String> = Vec::new();
@@ -935,6 +982,7 @@ fn apply_all(s: &mut Session, p: &Value, edited: &[Edited], refresh: bool) -> Re
                     results.push(json!({"name": actual, "source": "table", "changed": true}));
                     // the text is written by the reload
                     set_partition_text(s, &actual, &e.m)?;
+                    set_policy_source(s, &actual, &e.m);
                 } else {
                     let mut call = json!({"table": actual, "expression": e.m});
                     if let Some(part) = s
@@ -945,15 +993,29 @@ fn apply_all(s: &mut Session, p: &Value, edited: &[Edited], refresh: bool) -> Re
                     {
                         call["partition"] = json!(part.name);
                     }
-                    crate::partition::partition_set(s, &call)?;
                     if refresh {
-                        warnings.push(format!(
-                            "table `{actual}` has {partitions} partitions, not all of them Power Query (M): its first M partition's query is written, its rows are not reloaded"
+                        let why = s
+                            .model
+                            .as_ref()
+                            .and_then(|m| m.tables.iter().find(|t| t.name == actual))
+                            .map(|t| not_reloadable(&t.partitions))
+                            .unwrap_or_default();
+                        return Err(format!(
+                            "table `{actual}` has {partitions} partitions and BIcraft cannot reload it \
+                             from the query: {why}; apply with refresh off to write the text only, its \
+                             rows not reloaded"
                         ));
                     }
+                    crate::partition::partition_set(s, &call)?;
+                    set_policy_source(s, &actual, &e.m);
                     results
                         .push(json!({"name": actual, "source": "table", "changed": true, "reloaded": false}));
                 }
+            }
+            Target::New if not_loaded.iter().any(|n| n.eq_ignore_ascii_case(&actual)) => {
+                crate::partition::expression_add(s, &json!({"name": actual, "expression": e.m}))
+                    .map_err(|err| format!("query `{actual}`: {err}"))?;
+                results.push(json!({"name": actual, "source": "query", "new": true}));
             }
             Target::New => {
                 let mut call = json!({"name": actual, "m": e.m});
@@ -972,7 +1034,9 @@ fn apply_all(s: &mut Session, p: &Value, edited: &[Edited], refresh: bool) -> Re
             && let Some(m) = s.model.as_ref()
         {
             for t in &m.tables {
-                if reload.iter().any(|r| r == &t.name) || !t.partitions.iter().all(|x| is_m(&x.source_type)) {
+                if reload.iter().any(|r| r == &t.name)
+                    || !t.partitions.iter().all(|x| is_m(&x.source_type) || is_range(x))
+                {
                     continue;
                 }
                 let uses = t.partitions.iter().any(|x| {
@@ -1008,11 +1072,191 @@ fn apply_all(s: &mut Session, p: &Value, edited: &[Edited], refresh: bool) -> Re
                 );
             }
         }
+        // the calculated tables that read a reloaded table: recalculated over the new rows when
+        // the file's data is written (`pbix_struct::write_model`)
+        if !reload.is_empty()
+            && let Some(m) = s.model.as_ref()
+        {
+            for name in calculated_readers(m, &reload) {
+                results.push(
+                    json!({"name": name, "source": "calculated", "changed": false, "recalculated": true}),
+                );
+            }
+        }
     }
     Ok(json!({"queries": results, "refreshed": refresh, "warnings": warnings}))
 }
 
+/// Why each partition of `parts` that is neither M nor a range cannot be reloaded from the table's
+/// query.
+fn not_reloadable(parts: &[bicraft_model::Partition]) -> String {
+    parts
+        .iter()
+        .filter(|x| !is_m(&x.source_type) && !is_range(x))
+        .map(|x| {
+            let st = x.source_type.as_str();
+            if st.eq_ignore_ascii_case("calculated") {
+                format!(
+                    "partition `{}` is a DAX (calculated) partition, its rows computed by its DAX \
+                     expression, not by the query (Power BI keeps a calculated table to its one DAX \
+                     partition)",
+                    x.name
+                )
+            } else if st.eq_ignore_ascii_case("entity") {
+                format!(
+                    "partition `{}` is an entity partition, its rows read from another semantic \
+                     model or a lakehouse that BIcraft does not read",
+                    x.name
+                )
+            } else {
+                format!(
+                    "partition `{}` is a `{st}` partition, which BIcraft does not load",
+                    x.name
+                )
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Most calculated tables recalculated after one Close & Apply.
+const MAX_RECALC: usize = 1_000;
+
+/// The calculated tables (every partition DAX) whose expression reads one of the `reloaded`
+/// tables, directly, through a measure or through another of them, each after the ones it
+/// reads.
+pub(crate) fn calculated_readers(m: &bicraft_model::SemanticModel, reloaded: &[String]) -> Vec<String> {
+    use bicraft_dax::deps::{self, ObjectRef};
+    let graph = deps::dependencies(m);
+    let calculated: Vec<&bicraft_model::Table> = m
+        .tables
+        .iter()
+        .filter(|t| {
+            !t.partitions.is_empty()
+                && t.partitions
+                    .iter()
+                    .all(|x| x.source_type.eq_ignore_ascii_case("calculated"))
+                && !reloaded.iter().any(|r| r.eq_ignore_ascii_case(&t.name))
+        })
+        .take(MAX_RECALC)
+        .collect();
+    // the tables in `targets` that calculated table `from` reads, at any depth
+    let reads = |from: &str, targets: &[&str]| -> bool {
+        let mut seen = std::collections::HashSet::new();
+        let mut stack = vec![ObjectRef::Table {
+            name: from.to_string(),
+        }];
+        while let Some(node) = stack.pop() {
+            for d in graph.dependencies_of(&node) {
+                let table = match d {
+                    ObjectRef::Table { name } => Some(name),
+                    ObjectRef::Column { table, .. } => Some(table),
+                    _ => None,
+                };
+                if table.is_some_and(|t| targets.iter().any(|x| x.eq_ignore_ascii_case(t))) {
+                    return true;
+                }
+                if seen.insert(d.to_string()) && seen.len() < 100_000 {
+                    stack.push(d.clone());
+                }
+            }
+        }
+        false
+    };
+    let sources: Vec<&str> = reloaded.iter().map(String::as_str).collect();
+    let mut pending: Vec<&str> = calculated
+        .iter()
+        .map(|t| t.name.as_str())
+        .filter(|t| reads(t, &sources))
+        .collect();
+    // each after the pending tables it reads (a cycle keeps model order)
+    let mut out: Vec<String> = Vec::with_capacity(pending.len());
+    while !pending.is_empty() {
+        let next = pending
+            .iter()
+            .position(|t| {
+                let others: Vec<&str> = pending.iter().copied().filter(|o| o != t).collect();
+                !reads(t, &others)
+            })
+            .unwrap_or(0);
+        if next < pending.len() {
+            out.push(pending.remove(next).to_string());
+        }
+    }
+    out
+}
+
 /// Writes `m` as table `name`'s M partition text (the reload checks and loads it).
+/// Whether `part` is an incremental refresh range (`policyRange`): the table's query over its
+/// `start`..`end` (docs/formats/model-objects.md, "Incremental refresh policy").
+fn is_range(part: &bicraft_model::Partition) -> bool {
+    part.source_type.eq_ignore_ascii_case("policyRange")
+}
+
+/// `#datetime(y, m, d, h, mi, s)` of an ISO date or date-time (`2024-01-01`,
+/// `2024-01-01T00:00:00`), as a range partition's `start` and `end` hold them.
+fn datetime_literal(text: &str) -> Option<String> {
+    let (date, time) = text.trim().split_once('T').unwrap_or((text.trim(), "00:00:00"));
+    let d: Vec<u32> = date.split('-').map(|x| x.parse().ok()).collect::<Option<_>>()?;
+    let t: Vec<u32> = time
+        .trim_end_matches('Z')
+        .split(':')
+        .map(|x| x.split('.').next().and_then(|n| n.parse().ok()))
+        .collect::<Option<_>>()?;
+    let (&[y, mo, da], &[h, mi, se, ..]) = (d.as_slice(), t.as_slice()) else {
+        return None;
+    };
+    ((1..=9999).contains(&y)
+        && (1..=12).contains(&mo)
+        && (1..=31).contains(&da)
+        && h < 24
+        && mi < 60
+        && se < 60)
+        .then(|| format!("#datetime({y}, {mo}, {da}, {h}, {mi}, {se})"))
+}
+
+/// Query `m` over range partition `part`: `RangeStart` and `RangeEnd` bound to its start and
+/// end in a `let` around the query, so the query's filter reads them instead of the model's
+/// parameters (M resolves a name in the enclosing `let` first).
+fn range_query(m: &str, part: &bicraft_model::Partition) -> Result<String, String> {
+    let bound = |key: &str| {
+        part.source_extra
+            .get(key)
+            .and_then(Value::as_str)
+            .and_then(datetime_literal)
+            .ok_or_else(|| {
+                format!(
+                    "range partition `{}` has no readable `{key}` date: BIcraft cannot reload it",
+                    part.name
+                )
+            })
+    };
+    let (start, end) = (bound("start")?, bound("end")?);
+    Ok(format!(
+        "let\n    RangeStart = {start},\n    RangeEnd = {end},\n    #\"Range rows\" =\n{m}\nin\n    #\"Range rows\""
+    ))
+}
+
+/// The table's incremental refresh policy keeps its query as `sourceExpression`: it follows the
+/// query written (as a text, or as lines when it held lines).
+fn set_policy_source(s: &mut Session, name: &str, m: &str) {
+    let Some(src) = s
+        .model
+        .as_mut()
+        .and_then(|x| x.tables.iter_mut().find(|t| t.name == name))
+        .and_then(|t| t.extra.get_mut("refreshPolicy"))
+        .and_then(Value::as_object_mut)
+        .and_then(|p| p.get_mut("sourceExpression"))
+    else {
+        return;
+    };
+    *src = if src.is_array() {
+        json!(m.lines().collect::<Vec<_>>())
+    } else {
+        json!(m)
+    };
+}
+
 fn set_partition_text(s: &mut Session, name: &str, m: &str) -> Result<(), String> {
     let t = s
         .model
@@ -1044,11 +1288,22 @@ fn reload_table(s: &mut Session, p: &Value, name: &str) -> Result<Value, String>
     let mut rows: u64 = 0;
     let mut first_columns: Option<(String, Vec<String>)> = None;
     let mut last = Value::Null;
+    // the table's query, which its incremental refresh ranges run
+    let query = old
+        .iter()
+        .find(|x| is_m(&x.source_type))
+        .and_then(|x| x.expression.clone());
     for part in old.iter().rev() {
-        let m = part
-            .expression
-            .clone()
-            .ok_or_else(|| format!("partition `{}` of table `{name}` has no query", part.name))?;
+        let m = if is_range(part) {
+            let q = query
+                .as_deref()
+                .ok_or_else(|| format!("table `{name}` has no M partition whose query its ranges run"))?;
+            range_query(q, part)?
+        } else {
+            part.expression
+                .clone()
+                .ok_or_else(|| format!("partition `{}` of table `{name}` has no query", part.name))?
+        };
         let mut call = json!({"name": name, "m": m});
         if let Some(r) = p.get("data_root") {
             call["data_root"] = r.clone();

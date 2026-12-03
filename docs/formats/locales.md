@@ -141,6 +141,16 @@ with the culture's currency symbol (`$2.675` in en-US, `2,675 €` in fr-FR) mak
 (currency) column. Desktop's own detection step (the Power Query editor's "Detect data type")
 was not driven, so this rule follows `Number.FromText` and is not verified against it.
 
+### Power Query step names
+
+The editor's step names (`Filtered Rows`, `Changed Type`…) are only names: nothing in M or in
+Desktop matches on them, so they need not agree with Desktop's. BIcraft writes the English names
+of queries Desktop saves in English, or, from a French editor (`query.apply_step {ui_language:
+"fr"}`), its own French names, translated from the meaning of the English ones
+(`crates/data/src/m/step_names.rs`: `Lignes filtrées`, `Type modifié`, a step that adds a column
+`… (colonne insérée)`). The step names a French Desktop writes were not observed; a step name
+BIcraft wrote in French may differ from Desktop's.
+
 ## Collation
 
 The linguistic collation of `bicraft-vertipaq` (`Collation::for_culture`) has a `Tailoring`

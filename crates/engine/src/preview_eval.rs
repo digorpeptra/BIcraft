@@ -574,7 +574,30 @@ enum Tab {
         ext: Option<Arc<Ext>>,
     },
     /// Rows of values; each column may carry the lineage of a model column.
-    Tuples { cols: Cols, rows: Arc<Vec<Vec<V>>> },
+    Tuples {
+        cols: Cols,
+        rows: Arc<Vec<Vec<V>>>,
+        /// The subtotal levels of a `SUMMARIZE` with `ROLLUP` (see [`Levels`]).
+        levels: Option<Arc<Levels>>,
+    },
+}
+
+/// The rows of a `SUMMARIZE` with `ROLLUP` whose expressions read nothing but some of its
+/// group-by columns: the engine builds such a table with only the columns its reader uses,
+/// rows that agree on them and on their subtotal level merged (Desktop 2.160:
+/// `COUNTROWS(SUMMARIZE(Sales, ROLLUP(Sales[Region])))` counts the detail level and the grand
+/// total, 2; `SELECTCOLUMNS` of one column keeps one row per value and level). An output that
+/// lists every column, as a query's, keeps every row.
+#[derive(Debug)]
+struct Levels {
+    /// Per row: its subtotal level (with its position in the other tables of a cross join or
+    /// union).
+    at: Vec<u64>,
+    /// Per column: read by the expressions applied so far (the table's own, `FILTER`'s,
+    /// `ADDCOLUMNS`'s).
+    read: Vec<bool>,
+    /// The expressions read more than the columns: a reader sees every row.
+    whole: bool,
 }
 
 impl Tab {
@@ -597,6 +620,7 @@ impl Tab {
         Tab::Tuples {
             cols: Arc::new(cols),
             rows: Arc::new(rows),
+            levels: None,
         }
     }
 
@@ -733,6 +757,9 @@ struct TabInfo {
     cols: Vec<ColId>,
     rows: Option<usize>,
     blank_row: Option<bool>,
+    /// Under View as with several roles: the blank row is hidden (`blank_row` false) but still
+    /// takes the facts whose key matches none of the rows (`preview_eval_rls.rs`).
+    hidden_blank: bool,
     /// Some column holds a distinct non-blank value per row.
     unique_col: Option<Option<ColId>>,
     date_table: bool,
@@ -790,8 +817,9 @@ struct Engine<'c, 'a> {
     /// Column references already resolved, by expression address.
     refs: HashMap<usize, ColId>,
     group_cols: Vec<ColId>,
-    /// The columns a `SUMMARIZE` subtotal row rolls up (`ISSUBTOTAL`).
-    rolled: Vec<ColId>,
+    /// The `SUMMARIZE` group rows being evaluated, innermost last: the columns of their row
+    /// context (the tuple's) and the columns their subtotal row rolls up (`ISSUBTOTAL`).
+    rolled: Vec<(Cols, Vec<ColId>)>,
     /// The columns of the table whose rows an expression's type is guessed for (`[Name]`).
     type_scope: Vec<TCol>,
     /// The visual's outer filters (report, page, visual filters and slicers): what
@@ -827,6 +855,10 @@ struct Engine<'c, 'a> {
     /// How many measures of the model (not of a query's `DEFINE`) are being evaluated: the
     /// query-only `INFO.*` functions fail inside one (`preview_eval_info.rs`).
     in_model_measure: u32,
+    /// The hidden blank rows of View as count as blank rows ([`TabInfo::hidden_blank`]): while
+    /// `SUMMARIZECOLUMNS` lists its combinations for measures, and while `CALCULATE`'s filter
+    /// arguments are evaluated (Desktop 2.160 groups and filters the unmatched facts there).
+    show_hidden_blank: bool,
 }
 
 impl Drop for Engine<'_, '_> {
@@ -945,7 +977,7 @@ fn push_row(t: &Tab, i: usize, rc: &mut Vec<RowB>) -> usize {
                 None => 1,
             }
         }
-        Tab::Tuples { cols, rows } => match rows.get(i) {
+        Tab::Tuples { cols, rows, .. } => match rows.get(i) {
             Some(r) => {
                 rc.push(RowB::Tuple {
                     cols: Arc::clone(cols),
@@ -974,9 +1006,10 @@ fn subset(t: &Tab, picked: &[usize]) -> Tab {
                 })
             }),
         },
-        Tab::Tuples { cols, rows } => Tab::Tuples {
+        Tab::Tuples { cols, rows, .. } => Tab::Tuples {
             cols: Arc::clone(cols),
             rows: Arc::new(picked.iter().filter_map(|i| rows.get(*i).cloned()).collect()),
+            levels: None,
         },
     }
 }
@@ -986,10 +1019,20 @@ impl<'c, 'a> Engine<'c, 'a> {
         let model: &'a SemanticModel = ctx.model;
         let reg = Registry::of_ctx(ctx);
         CONVERT_LOCALE.with(|c| c.set(reg.locale));
+        let mut tabs = reg.tabs.clone();
+        // under View as, the blank rows the roles leave (`preview_eval_rls.rs`)
+        if let Some(sec) = ctx.st.security.as_ref() {
+            for t in &mut tabs {
+                if let Some(b) = sec.blank_row_of(&t.lower) {
+                    t.blank_row = Some(b);
+                }
+                t.hidden_blank = sec.hidden_blank_of(&t.lower);
+            }
+        }
         Engine {
             ctx,
             model,
-            tabs: reg.tabs.clone(),
+            tabs,
             cols: reg.cols.clone(),
             tab_ix: Arc::clone(&reg.tab_ix),
             col_ix: Arc::clone(&reg.col_ix),
@@ -1019,6 +1062,7 @@ impl<'c, 'a> Engine<'c, 'a> {
             rels_synced: false,
             mem: mem::QueryMem::default(),
             in_model_measure: 0,
+            show_hidden_blank: false,
         }
         .with_store()
     }
@@ -1095,6 +1139,7 @@ impl Registry {
                 cols: ids,
                 rows: None,
                 blank_row: None,
+                hidden_blank: false,
                 unique_col: None,
                 date_table,
             });
@@ -1521,11 +1566,62 @@ impl<'c, 'a> Engine<'c, 'a> {
     }
 
     /// Whether `t` has a virtual blank row: some active relationship where it is the one side
-    /// has keys on the other side that it does not hold.
+    /// has keys on the other side that it does not hold, or a table joined to it one-to-one
+    /// (through active one-to-one relationships) has one: the engine gives both sides of a
+    /// one-to-one relationship a blank row when either has one (Desktop 2.160).
+    /// Whether View as hides `t`'s blank row ([`TabInfo::hidden_blank`]).
+    fn hides_blank(&self, t: TabId) -> bool {
+        self.tabs.get(t).is_some_and(|i| i.hidden_blank)
+    }
+
     fn has_blank_row(&mut self, t: TabId) -> Result<bool, Fail> {
+        if self.show_hidden_blank && self.hides_blank(t) {
+            return Ok(true);
+        }
         if let Some(b) = self.tabs.get(t).and_then(|i| i.blank_row) {
             return Ok(b);
         }
+        // the tables joined one-to-one to `t`, `t` first
+        let mut group = vec![t];
+        let mut i = 0;
+        while let Some(x) = group.get(i).copied() {
+            i = i.saturating_add(1);
+            for r in &self.rels {
+                if !(r.active && r.from_one && r.to_one) {
+                    continue;
+                }
+                let y = if r.from_t == x {
+                    r.to_t
+                } else if r.to_t == x {
+                    r.from_t
+                } else {
+                    continue;
+                };
+                if !group.contains(&y) {
+                    group.push(y);
+                }
+            }
+        }
+        let mut any = false;
+        for x in &group {
+            any |= match self.tabs.get(*x).and_then(|i| i.blank_row) {
+                Some(b) => b,
+                None => self.own_blank_row(*x)?,
+            };
+        }
+        for x in group {
+            if let Some(info) = self.tabs.get_mut(x)
+                && info.blank_row.is_none()
+            {
+                info.blank_row = Some(any);
+            }
+        }
+        Ok(self.tabs.get(t).and_then(|i| i.blank_row).unwrap_or(any))
+    }
+
+    /// [`Engine::has_blank_row`] from `t`'s own relationships: some active relationship where
+    /// it is the one side has keys on the other side that it does not hold.
+    fn own_blank_row(&mut self, t: TabId) -> Result<bool, Fail> {
         let mut found = false;
         for r in 0..self.rels.len() {
             let Some(rel) = self.rels.get(r) else {
@@ -1549,9 +1645,6 @@ impl<'c, 'a> Engine<'c, 'a> {
                 found = true;
                 break;
             }
-        }
-        if let Some(info) = self.tabs.get_mut(t) {
-            info.blank_row = Some(found);
         }
         Ok(found)
     }
@@ -1773,7 +1866,11 @@ impl<'c, 'a> Engine<'c, 'a> {
                 }
             })
             .collect();
-        let t_blank = if t_one {
+        let t_blank = if t_one && other_one {
+            // one-to-one: the blank rows go together; a row without a partner goes with the
+            // other side's blank row, never the other way (Desktop 2.160)
+            o_blank
+        } else if t_one {
             let o2t = self.rel_map(r, other_is_from)?;
             o_ok.iter().zip(o2t.iter()).any(|(ok, m)| *ok && *m == NONE)
         } else {
@@ -1913,7 +2010,7 @@ impl<'c, 'a> Engine<'c, 'a> {
                 }
                 self.rows_filters(*table, m)
             }
-            Tab::Tuples { cols, rows } => {
+            Tab::Tuples { cols, rows, .. } => {
                 // Columns without lineage (computed ones) filter nothing.
                 let at: Vec<usize> = (0..cols.len())
                     .filter(|i| cols.get(*i).is_some_and(|c| c.lin.is_some()))
@@ -2130,10 +2227,22 @@ impl<'c, 'a> Engine<'c, 'a> {
                     out.extend(self.rows_filters(*table, m)?);
                 }
                 RowB::Tuple { cols, vals } => {
+                    // the columns a `SUMMARIZE` subtotal row rolls up filter nothing (Desktop
+                    // 2.160: the grand total of a measure is over every group)
+                    let rolled: Vec<ColId> = self
+                        .rolled
+                        .iter()
+                        .rev()
+                        .find(|(g, _)| Arc::ptr_eq(g, cols))
+                        .map(|(_, r)| r.clone())
+                        .unwrap_or_default();
                     for (c, v) in cols.iter().zip(vals) {
                         let Some(c) = &c.lin else {
                             continue;
                         };
+                        if rolled.contains(c) {
+                            continue;
+                        }
                         let code = self.code_of(*c, v)?;
                         let codes: Vec<u32> = code.into_iter().collect();
                         out.push(self.codes_filter(*c, &codes)?);
@@ -2519,7 +2628,7 @@ impl<'c, 'a> Engine<'c, 'a> {
     /// A one-cell table as a scalar.
     fn tab_scalar(&mut self, t: &Tab) -> Result<V, Fail> {
         match t {
-            Tab::Tuples { cols, rows } if cols.len() == 1 => match rows.len() {
+            Tab::Tuples { cols, rows, .. } if cols.len() == 1 => match rows.len() {
                 0 => Ok(V::Blank),
                 1 => Ok(rows.first().and_then(|r| r.first()).cloned().unwrap_or(V::Blank)),
                 _ => dax_error("a table of multiple values was supplied where a single value was expected"),
@@ -2673,6 +2782,7 @@ impl<'c, 'a> Engine<'c, 'a> {
                     return Ok(v);
                 }
                 let t = self.table(need(args, 0, &up)?, s)?;
+                let t = self.level_view(t, &[])?;
                 Ok(match t.len() {
                     0 => V::Blank,
                     k => V::Num(k as f64),
@@ -2684,6 +2794,7 @@ impl<'c, 'a> Engine<'c, 'a> {
                 }
                 let t = self.table(need(args, 0, &up)?, s)?;
                 let body = need(args, 1, &up)?;
+                let t = self.level_view_of(t, &[body])?;
                 if let Some(v) = self.iterate_by_codes(&up, &t, body, s)? {
                     return Ok(v);
                 }
@@ -2794,9 +2905,31 @@ impl<'c, 'a> Engine<'c, 'a> {
                 let c = self.col_arg(need(args, 0, &up)?, s.rc, &up)?;
                 Ok(V::Bool(self.group_cols.contains(&c)))
             }
+            // Only in a `SUMMARIZE` expression, on a column of its row context (Desktop
+            // 2.160): the innermost row context holding the column must be SUMMARIZE's; any
+            // other (an iterator's, none at all as in SUMMARIZECOLUMNS or a measure) is an error.
             "ISSUBTOTAL" => {
                 let c = self.col_arg(need(args, 0, &up)?, s.rc, &up)?;
-                Ok(V::Bool(self.rolled.contains(&c)))
+                let t = self.col_table(c)?;
+                for b in s.rc.iter().rev() {
+                    match b {
+                        RowB::Row { table, .. } if *table == t => break,
+                        RowB::Tuple { cols, .. } if cols.iter().any(|x| x.lin == Some(c)) => {
+                            if let Some((_, rolled)) =
+                                self.rolled.iter().rev().find(|(g, _)| Arc::ptr_eq(g, cols))
+                            {
+                                return Ok(V::Bool(rolled.contains(&c)));
+                            }
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                dax_error(format!(
+                    "ISSUBTOTAL() can only be used in an expression of SUMMARIZE(), on one of its \
+                     group-by columns ({})",
+                    self.col_name(c)
+                ))
             }
             "ISBLANK" => Ok(V::Bool(self.scalar(need(args, 0, &up)?, s)?.is_blank())),
             "ISEMPTY" => Ok(V::Bool(self.table(need(args, 0, &up)?, s)?.len() == 0)),
@@ -3097,6 +3230,9 @@ impl<'c, 'a> Engine<'c, 'a> {
             i = i.saturating_add(if desc.is_some() { 2 } else { 1 });
             keys.push((k, desc.unwrap_or(false)));
         }
+        let mut read: Vec<&Expr> = vec![body];
+        read.extend(keys.iter().map(|(k, _)| *k));
+        let t = self.level_view_of(t, &read)?;
         let rows = self.each_with(&t, s, |eng, inner| {
             let v = eng.scalar(body, inner)?;
             let mut ks = Vec::with_capacity(keys.len());
@@ -3473,8 +3609,20 @@ impl<'c, 'a> Engine<'c, 'a> {
         if let Some(r) = removed {
             effects.push(ArgEff::Remove(r));
         }
+        // View as's hidden blank rows take the unmatched facts in filter arguments (Desktop
+        // 2.160: `CALCULATE(…, ISBLANK(Dim[Key]))` keeps them though `VALUES` lists no blank)
+        let shown = self.show_hidden_blank;
+        self.show_hidden_blank = true;
+        let mut failed = None;
         for a in filters {
-            self.filter_arg(a, s, false, &mut effects)?;
+            if let Err(e) = self.filter_arg(a, s, false, &mut effects) {
+                failed = Some(e);
+                break;
+            }
+        }
+        self.show_hidden_blank = shown;
+        if let Some(e) = failed {
+            return Err(e);
         }
         for tab in tabs {
             let filters = self.tab_filters(&tab)?;
@@ -4013,7 +4161,21 @@ impl<'c, 'a> Engine<'c, 'a> {
         match up.as_str() {
             "FILTER" => {
                 let t = self.table(need(args, 0, &up)?, s)?;
-                self.filter_tab(&t, need(args, 1, &up)?, s)
+                let pred = need(args, 1, &up)?;
+                if matches!(t, Tab::Tuples { levels: Some(_), .. }) {
+                    // the rows of a SUMMARIZE with ROLLUP keep their levels, with the columns
+                    // the condition reads (`preview_eval_levels.rs`)
+                    let keep = self.each(&t, pred, s)?;
+                    let mut picked = Vec::new();
+                    for (i, k) in keep.iter().enumerate() {
+                        if truth(k)? {
+                            picked.push(i);
+                        }
+                    }
+                    let out = subset(&t, &picked);
+                    return self.keep_levels(&t, out, Some(&picked), &[pred]);
+                }
+                self.filter_tab(&t, pred, s)
             }
             "VALUES" | "DISTINCT" => match need(args, 0, &up)? {
                 e @ Expr::Column { table, name, .. }
@@ -4078,7 +4240,7 @@ impl<'c, 'a> Engine<'c, 'a> {
                 if up != "ALLNOBLANKROW" {
                     return Ok(t);
                 }
-                let Tab::Tuples { cols, rows } = t else {
+                let Tab::Tuples { cols, rows, .. } = t else {
                     return Ok(t);
                 };
                 Ok(Tab::Tuples {
@@ -4089,6 +4251,7 @@ impl<'c, 'a> Engine<'c, 'a> {
                             .cloned()
                             .collect(),
                     ),
+                    levels: None,
                 })
             }
             "CALCULATETABLE" => {
@@ -4128,6 +4291,7 @@ impl<'c, 'a> Engine<'c, 'a> {
                 Ok(Tab::Tuples {
                     cols: Arc::new(cols),
                     rows,
+                    levels: None,
                 })
             }
             _ if window::handles_table(&up) => self.window_table(&up, args, s),
@@ -4166,7 +4330,7 @@ impl<'c, 'a> Engine<'c, 'a> {
                 (c, vals)
             }
             other => match self.table(other, s)? {
-                Tab::Tuples { cols, rows } if cols.len() == 1 => match cols.first().and_then(|c| c.lin) {
+                Tab::Tuples { cols, rows, .. } if cols.len() == 1 => match cols.first().and_then(|c| c.lin) {
                     Some(c) => (c, rows.iter().filter_map(|r| r.first().cloned()).collect()),
                     None => return unsupported(format!("{f}() of a table without a date column")),
                 },
@@ -4476,6 +4640,12 @@ fn agg_function(up: &str, n: usize) -> Option<Agg> {
 
 fn iterate_agg(f: &str, vals: Vec<V>) -> Result<V, Fail> {
     let present: Vec<V> = vals.into_iter().filter(|v| !v.is_blank()).collect();
+    // the engine refuses booleans there (Desktop 2.160)
+    if matches!(f, "SUMX" | "AVERAGEX" | "COUNTX" | "MINX" | "MAXX")
+        && present.iter().any(|v| matches!(v, V::Bool(_)))
+    {
+        return dax_error(format!("{f}() cannot work with values of type Boolean"));
+    }
     match f {
         "COUNTX" | "COUNTAX" => Ok(if present.is_empty() {
             V::Blank
@@ -4918,7 +5088,8 @@ impl Engine<'_, '_> {
     /// relationships reach every one of those tables (its expanded table holds all the columns,
     /// where DAX applies a filter table over columns of several tables), its rows kept when
     /// their related values meet the condition. A table that reaches another such table is left
-    /// out: the filter flows to it from that one. `Err` when no table reaches them all.
+    /// out: the filter flows to it from that one. When no table reaches them all, each table is
+    /// filtered by the part over the columns it reaches ([`Self::projection_filters`]).
     fn cross_filters(&mut self, cc: &CCond, cols: &[ColId]) -> Result<Result<Vec<Filter>, String>, Fail> {
         let mut need: Vec<TabId> = Vec::new();
         for c in cols {
@@ -4940,10 +5111,7 @@ impl Engine<'_, '_> {
             .filter(|h| !homes.iter().any(|o| o != h && reaches(self, *h, &[*o])))
             .collect();
         if homes.is_empty() {
-            return Ok(Err(
-                "a condition over columns of several tables that no table's relationships reach together"
-                    .into(),
-            ));
+            return self.projection_filters(cc, cols, &need);
         }
         let mut out = Vec::new();
         for h in homes {
@@ -5404,6 +5572,9 @@ pub(super) mod rows_calc;
 #[path = "preview_eval_tables.rs"]
 mod tables;
 
+#[path = "preview_eval_levels.rs"]
+mod levels;
+
 #[path = "preview_eval_info.rs"]
 mod info;
 
@@ -5444,6 +5615,9 @@ pub(super) mod storage;
 
 #[path = "preview_eval_pred.rs"]
 mod pred;
+
+#[path = "preview_eval_cross.rs"]
+mod cross;
 
 #[path = "preview_eval_rels.rs"]
 pub(super) mod rels;

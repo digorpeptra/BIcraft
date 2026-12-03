@@ -12,7 +12,9 @@ use super::{
     opt_color, opt_num, options_of, rows_of, text,
 };
 use crate::look::{Look, mix, text_w};
-use crate::spec::{Prim, civil_from_days, days_from_civil, fmt_auto, parse_iso, r2};
+use crate::spec::{
+    Prim, civil_from_days, days_from_civil, dressed, fmt_auto, local_num, parse_iso, r2, text_opts,
+};
 
 pub const MAX_ROWS: usize = 4000;
 /// Most years drawn (the latest ones).
@@ -107,6 +109,9 @@ struct Grid<'a> {
     fr: bool,
     /// The highlighted part of each day (`None`: nothing is highlighted).
     parts: Option<&'a HashMap<i64, f64>>,
+    /// The text cards' settings (`{part: {key: value}}`): `x` the month and weekday names,
+    /// `legend` its values.
+    text: &'a Value,
 }
 
 /// Day `z`'s cell (`b`: its box), coloured `c`, for its first row `row` and value `v`. When the
@@ -163,14 +168,17 @@ fn modern(
 ) {
     let years = (g.last_year - g.first_year + 1) as f64;
     let tick = lk.tick;
+    let tx = text_opts(g.text, "x", tick, lk.text);
+    let tg = text_opts(g.text, "legend", tick, lk.text);
+    let show_x = tx.shown(true);
     let (months, wds) = if g.fr {
         (MONTHS_FR, WEEKDAYS_FR)
     } else {
         (MONTHS_EN, WEEKDAYS_EN)
     };
     let mut gutter = est(&year_label(g.last_year, g.fiscal, g.fr), lk.name) + 10.0;
-    for s in wds {
-        gutter = gutter.max(est(s, tick - 1.0) + 10.0);
+    for s in wds.iter().filter(|_| show_x) {
+        gutter = gutter.max(est(s, tx.set.size - 1.0) + 10.0);
     }
     let hdr = tick + 10.0;
     let year_gap = 12.0;
@@ -220,14 +228,17 @@ fn modern(
                 continue;
             }
             let col = (m0.max(z0) - start).div_euclid(7) as f64;
-            if cw * 4.0 >= est(label, tick) {
-                out.prims.push(text(
-                    x0 + col * cw,
-                    top + hdr / 2.0,
-                    label.to_string(),
-                    tick,
-                    lk.text,
-                    "start",
+            if show_x && cw * 4.0 >= est(label, tx.set.size) {
+                out.prims.push(dressed(
+                    text(
+                        x0 + col * cw,
+                        top + hdr / 2.0,
+                        label.to_string(),
+                        tx.set.size,
+                        lk.text,
+                        "start",
+                    ),
+                    &tx,
                 ));
             }
             if m0 > z0 && m >= 8.0 {
@@ -244,16 +255,19 @@ fn modern(
                 out.prims.push(path_p(&pts, lk.axis, 1.5));
             }
         }
-        if ch >= 9.0 {
+        if ch >= 9.0 && show_x {
             for (k, label) in wds.iter().enumerate() {
                 let r = 2.0 * k as f64 + if g.sunday_first { 1.0 } else { 0.0 };
-                out.prims.push(text(
-                    x0 - 8.0,
-                    ty + r * ch + (ch - gap) / 2.0,
-                    label.to_string(),
-                    tick - 1.0,
-                    lk.text,
-                    "end",
+                out.prims.push(dressed(
+                    text(
+                        x0 - 8.0,
+                        ty + r * ch + (ch - gap) / 2.0,
+                        label.to_string(),
+                        tx.set.size - 1.0,
+                        lk.text,
+                        "end",
+                    ),
+                    &tx,
                 ));
             }
         }
@@ -286,28 +300,34 @@ fn modern(
     }
     if g.show_legend {
         // the lowest value, five steps and the highest, right-aligned under the grid
-        let min_text = fmt_auto(g.vmin);
-        let max_text = fmt_auto(g.vmax);
+        let lang = if g.fr { "fr" } else { "en" };
+        let min_text = local_num(&fmt_auto(g.vmin), lang);
+        let max_text = local_num(&fmt_auto(g.vmax), lang);
         let s = 12.0;
         let ly = y0 + total + (legend_h - s) / 2.0;
         let right = (x0 + gw - gap).min(w - PAD);
-        let xs = right - est(&max_text, tick) - 6.0 - 5.0 * (s + 3.0) + 3.0;
-        if xs - 6.0 - est(&min_text, tick) >= PAD {
-            out.prims
-                .push(text(xs - 6.0, ly + s / 2.0, min_text, tick, lk.text, "end"));
+        let xs = right - est(&max_text, tg.set.size) - 6.0 - 5.0 * (s + 3.0) + 3.0;
+        if xs - 6.0 - est(&min_text, tg.set.size) >= PAD {
+            out.prims.push(dressed(
+                text(xs - 6.0, ly + s / 2.0, min_text, tg.set.size, lk.text, "end"),
+                &tg,
+            ));
             for k in 0..5 {
                 let kf = f64::from(k);
                 let c = lerp_color(g.low, g.high, kf / 4.0);
                 out.prims
                     .push(lk.tile(xs + kf * (s + 3.0), ly, s, s, &c, 3.0, false));
             }
-            out.prims.push(text(
-                xs + 5.0 * (s + 3.0) - 3.0 + 6.0,
-                ly + s / 2.0,
-                max_text,
-                tick,
-                lk.text,
-                "start",
+            out.prims.push(dressed(
+                text(
+                    xs + 5.0 * (s + 3.0) - 3.0 + 6.0,
+                    ly + s / 2.0,
+                    max_text,
+                    tg.set.size,
+                    lk.text,
+                    "start",
+                ),
+                &tg,
             ));
         }
     }
@@ -329,7 +349,11 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         let tint = mix(&high, if lk.night { &lk.surface } else { "#FFFFFF" }, 0.86);
         (opt_color(o, "low", &tint), high, opt_color(o, "empty", lk.empty))
     };
-    let show_legend = opt_bool(o, "showLegend", true);
+    let text9 = input.get("text").unwrap_or(&Value::Null);
+    let show_legend = text_opts(text9, "legend", 9.0, lk.text).shown(opt_bool(o, "showLegend", true));
+    let tx9 = text_opts(text9, "x", 9.0, lk.text);
+    let tg9 = text_opts(text9, "legend", 9.0, lk.text);
+    let show_x9 = tx9.shown(true);
     let months_only = opt_bool(o, "monthsOnly", false);
     let sunday_first = opt_bool(o, "sundayFirst", false);
     let weeks_only = opt_bool(o, "weeksOnly", false);
@@ -435,6 +459,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             empty: &empty,
             fr,
             parts,
+            text: text9,
         };
         modern(&mut out, &lk, &g, &days, &row, &span, w, h);
         return out;
@@ -475,24 +500,29 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         ));
         for (m0, m1, mi) in months_of(y, fiscal) {
             let label = months.get(mi).copied().unwrap_or_default();
-            if c * 4.0 >= est(label, 9.0) && m1 >= z0 && m0 <= z1 {
+            if show_x9 && c * 4.0 >= est(label, tx9.set.size) && m1 >= z0 && m0 <= z1 {
                 let col = (m0.max(z0) - start).div_euclid(7);
-                out.prims.push(text(
-                    x0 + col as f64 * c,
-                    top + 6.0,
-                    label.to_string(),
-                    9.0,
-                    lk.text,
-                    "start",
+                out.prims.push(dressed(
+                    text(
+                        x0 + col as f64 * c,
+                        top + 6.0,
+                        label.to_string(),
+                        tx9.set.size,
+                        lk.text,
+                        "start",
+                    ),
+                    &tx9,
                 ));
             }
         }
-        if c >= 7.0 {
+        if c >= 7.0 && show_x9 {
             for (k, label) in wds.iter().enumerate() {
                 let r = 2.0 * k as f64 + if sunday_first { 1.0 } else { 0.0 };
                 let yy = top + 14.0 + r * c + cs / 2.0;
-                out.prims
-                    .push(text(x0 - 4.0, yy, label.to_string(), 9.0, lk.text, "end"));
+                out.prims.push(dressed(
+                    text(x0 - 4.0, yy, label.to_string(), tx9.set.size, lk.text, "end"),
+                    &tx9,
+                ));
             }
         }
         for z in z0..=z1 {
@@ -515,12 +545,15 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     }
     if show_legend {
         let ly = h - PAD - 12.0;
-        let min_text = fmt_auto(vmin);
-        let max_text = fmt_auto(vmax);
-        let xs = w - PAD - est(&max_text, 9.0) - 4.0 - 5.0 * 12.0;
-        if xs - 4.0 - est(&min_text, 9.0) >= PAD {
-            out.prims
-                .push(text(xs - 4.0, ly + 5.0, min_text, 9.0, lk.text, "end"));
+        let lang = if fr { "fr" } else { "en" };
+        let min_text = local_num(&fmt_auto(vmin), lang);
+        let max_text = local_num(&fmt_auto(vmax), lang);
+        let xs = w - PAD - est(&max_text, tg9.set.size) - 4.0 - 5.0 * 12.0;
+        if xs - 4.0 - est(&min_text, tg9.set.size) >= PAD {
+            out.prims.push(dressed(
+                text(xs - 4.0, ly + 5.0, min_text, tg9.set.size, lk.text, "end"),
+                &tg9,
+            ));
             for k in 0..5 {
                 let kf = f64::from(k);
                 out.prims.push(lk.tile(
@@ -533,13 +566,16 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                     false,
                 ));
             }
-            out.prims.push(text(
-                xs + 5.0 * 12.0 + 2.0,
-                ly + 5.0,
-                max_text,
-                9.0,
-                lk.text,
-                "start",
+            out.prims.push(dressed(
+                text(
+                    xs + 5.0 * 12.0 + 2.0,
+                    ly + 5.0,
+                    max_text,
+                    tg9.set.size,
+                    lk.text,
+                    "start",
+                ),
+                &tg9,
             ));
         }
     }

@@ -2,12 +2,21 @@
 // slope chart"), the same as crates/render/src/bvis_dumbbell.rs.
 "use strict";
 
-import { Prim, clip, domain, est, fmtAuto, inside, line, text } from "./spec";
-import { Data, Out, fade, PAD, col, fit, labelOf, labelWidth, legend, num, optColor, optFlag, path, rows, scale, xAxis } from "./common";
+import { Prim, TextOpts, clip, domain, dressed, est, fmtAuto, inside, line, localNum, shownOr, text, unitText } from "./spec";
+import { Data, Out, fade, PAD, col, fit, labelOf, labelWidth, langIn, legend, num, optColor, optFlag, path, rowExtra, rows, scale, textAt, xAxis } from "./common";
 import { Look, color, dot, lineWidth, lookOf, minimal, mix, pushCard, stemWidth, valueLabel } from "./runtime/style";
 
 export const MAX_ROWS = 200;
 const LINE = "#A6A6A6";
+
+/** The text settings: the value labels, the category names (`x`), the value scale (`y`), the legend (the start and end names). */
+interface Texts {
+    l: TextOpts;
+    x: TextOpts;
+    y: TextOpts;
+    g: TextOpts;
+    lang: string;
+}
 
 interface Colors {
     start: string;
@@ -76,11 +85,13 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
     }
     const k = lookOf(o && o.style, o && o.$theme);
     const c = colorsOf(o, k);
-    const labels = optFlag(o, "labels", "show", true);
+    const tl = textAt(o, "labels", slopeMode ? k.tick : k.value, k.label);
+    const labels = shownOr(tl, optFlag(o, "labels", "show", true));
+    const tt: Texts = { l: tl, x: textAt(o, "x", k.name, k.label), y: textAt(o, "y", k.tick, k.text), g: textAt(o, "legend", k.name, k.text), lang: langIn(d) };
     if (slopeMode) {
-        slope(r, c, k, labels, w, h, prims, out);
+        slope(r, c, k, labels, tt, w, h, prims, out);
     } else {
-        dumbbell(r, c, k, labels, w, h, prims, out);
+        dumbbell(r, c, k, labels, tt, w, h, prims, out);
     }
     return prims;
 }
@@ -101,15 +112,18 @@ function unit(r: Rows, i: number, marks: number[], out?: Out): void {
     }
 }
 
-function dumbbell(r: Rows, c: Colors, k: Look, labels: boolean, w: number, h: number, prims: Prim[], out?: Out): void {
+function dumbbell(r: Rows, c: Colors, k: Look, labels: boolean, tt: Texts, w: number, h: number, prims: Prim[], out?: Out): void {
     const names: string[] = [];
     for (let i = 0; i < r.n; i++) {
         names.push(r.name(i));
     }
     const hasCat = col(r.d, "category", 0) !== null;
-    const lw = hasCat ? labelWidth(names, k.name, (w - 2 * PAD) * 0.4) : 0;
-    const top = PAD + 18;
-    const bottom = h - PAD - 18;
+    const showX = hasCat && shownOr(tt.x, true);
+    const showG = shownOr(tt.g, true);
+    const ls = tt.l.set.size;
+    const lw = showX ? labelWidth(names, tt.x.set.size, (w - 2 * PAD) * 0.4) : 0;
+    const top = showG ? PAD + 18 + Math.max(tt.g.set.size - k.name, 0) : PAD + 6;
+    const bottom = h - PAD - 18 - rowExtra(k, tt.y);
     if (bottom - top < 8) {
         return;
     }
@@ -130,7 +144,10 @@ function dumbbell(r: Rows, c: Colors, k: Look, labels: boolean, w: number, h: nu
         }
         return [null, a !== null ? a : b];
     };
-    const width = (v: number) => est(fmtAuto(v), k.value) + 2 * padX;
+    const dom = domain(r.values(), false, null, null, 5);
+    const most = Math.max(Math.abs(dom.lo), Math.abs(dom.hi));
+    const tagText = (v: number) => unitText(tt.l, v, most, tt.lang, localNum(fmtAuto(v), tt.lang));
+    const width = (v: number) => est(tagText(v), ls) + 2 * padX;
     // the margins beside the scale: room for the widest smaller value's label on the left and
     // the widest larger one's on the right (at least the look's margin, at most 30% of the plot)
     let wLo = 0;
@@ -155,7 +172,6 @@ function dumbbell(r: Rows, c: Colors, k: Look, labels: boolean, w: number, h: nu
         return;
     }
     pushCard(prims, k, w, h);
-    const dom = domain(r.values(), false, null, null, 5);
     const xs = (v: number) => scale(dom, left, right, v);
     for (const t of dom.ticks) {
         prims.push(line(xs(t), top, xs(t), bottom, k.grid, 1));
@@ -189,23 +205,23 @@ function dumbbell(r: Rows, c: Colors, k: Look, labels: boolean, w: number, h: nu
                 if ((side === "w" && !fitsW) || (side === "e" && !fitsE)) {
                     continue;
                 }
-                tags.push({ row: i, x, y, s: fmtAuto(v), side });
+                tags.push({ row: i, x, y, s: tagText(v), side });
             }
         }
     }
     const spans = tags.map((t) => {
-        const wd = est(t.s, k.value) + 2 * padX;
+        const wd = est(t.s, ls) + 2 * padX;
         return t.side === "w" ? [t.x - gap - wd, t.x - gap] : [t.x + gap, t.x + gap + wd];
     });
     const ys = tags.map((t) => t.y);
-    const gapY = k.value + 1 + (k.pills ? 6 : 0);
-    const lo = Math.min(top + k.value / 2, top + rh / 2);
+    const gapY = ls + 1 + (k.pills ? 6 : 0);
+    const lo = Math.min(top + ls / 2, top + rh / 2);
     const at = fitInside(ys, lo, (keep) =>
         spreadBoxes(
             keep.map((i) => ys[i]),
             keep.map((i) => spans[i]),
             gapY,
-            bottom - k.value / 2
+            bottom - ls / 2
         )
     );
     for (let i = 0; i < r.n; i++) {
@@ -236,16 +252,21 @@ function dumbbell(r: Rows, c: Colors, k: Look, labels: boolean, w: number, h: nu
                 marks.push(prims.length);
                 prims.push(leader(k, t.x, y, rad, t.side === "w" ? t.x - gap : t.x + gap, ty));
             }
-            marks.push(valueLabel(prims, k, t.x, ty, t.s, t.side, gap, k.value));
+            const vi = valueLabel(prims, k, t.x, ty, t.s, t.side, gap, ls);
+            prims[vi] = dressed(prims[vi], tt.l);
+            marks.push(vi);
         }
-        if (hasCat) {
-            prims.push(text(PAD + lw - 6, y, fit(names[i], lw - 6, k.name), k.name, k.label, "end", 0));
+        if (showX) {
+            const xs2 = tt.x.set.size;
+            prims.push(dressed(text(PAD + lw - 6, y, fit(names[i], lw - 6, xs2), xs2, k.label, "end", 0), tt.x));
         }
         // a dot first: it takes the keyboard focus
         unit(r, i, dots.concat(marks), out);
     }
-    xAxis(prims, k, dom, left, right, bottom, w);
-    legend(prims, k, [[r.field("start", "Start"), c.start], [r.field("end", "End"), c.end]], w);
+    xAxis(prims, k, dom, left, right, bottom, w, tt.y, tt.lang);
+    if (showG) {
+        legend(prims, k, [[r.field("start", "Start"), c.start], [r.field("end", "End"), c.end]], w, tt.g);
+    }
 }
 
 /** A dumbbell's value label: its row, its dot's centre, its text and its side (`w` or `e`). */
@@ -340,14 +361,18 @@ export function spread(ys: number[], gap: number, hi: number): number[] {
     return out;
 }
 
-function slope(r: Rows, c: Colors, k: Look, labels: boolean, w: number, h: number, prims: Prim[], out?: Out): void {
+function slope(r: Rows, c: Colors, k: Look, labels: boolean, tt: Texts, w: number, h: number, prims: Prim[], out?: Out): void {
+    const ls = tt.l.set.size;
+    const dom = domain(r.values(), false, null, null, 5);
+    const most = Math.max(Math.abs(dom.lo), Math.abs(dom.hi));
+    const numText = (v: number) => unitText(tt.l, v, most, tt.lang, localNum(fmtAuto(v), tt.lang));
     const leftText = (i: number) => {
         const v = r.start(i);
-        return v === null ? null : `${r.name(i)} ${fmtAuto(v)}`;
+        return v === null ? null : `${r.name(i)} ${numText(v)}`;
     };
     const rightText = (i: number) => {
         const v = r.end(i);
-        return v === null ? null : `${fmtAuto(v)} ${r.name(i)}`;
+        return v === null ? null : `${numText(v)} ${r.name(i)}`;
     };
     let lw = 0;
     if (labels) {
@@ -359,17 +384,17 @@ function slope(r: Rows, c: Colors, k: Look, labels: boolean, w: number, h: numbe
                 }
             }
         }
-        lw = labelWidth(texts, k.tick, (w - 2 * PAD) * 0.3);
+        lw = labelWidth(texts, ls, (w - 2 * PAD) * 0.3);
     }
+    const showG = shownOr(tt.g, true);
     const x0 = PAD + Math.max(lw, 4);
     const x1 = w - PAD - Math.max(lw, 4);
-    const top = PAD + 24;
+    const top = PAD + 24 + (showG ? Math.max(tt.g.set.size - k.name, 0) : 0);
     const bottom = h - PAD - 6;
     if (x1 - x0 < 8 || bottom - top < 8) {
         return;
     }
     pushCard(prims, k, w, h);
-    const dom = domain(r.values(), false, null, null, 5);
     const ys = (v: number) => scale(dom, bottom, top, v);
     // each side's labels moved apart so they do not overlap
     const at: (number | null)[][] = [[], []];
@@ -385,7 +410,7 @@ function slope(r: Rows, c: Colors, k: Look, labels: boolean, w: number, h: numbe
             }
         }
         // those that cannot fit below the axes' top are left out
-        const got = fitInside(want, top, (keep) => spread(keep.map((i) => want[i]), k.tick + 1, bottom));
+        const got = fitInside(want, top, (keep) => spread(keep.map((i) => want[i]), ls + 1, bottom));
         for (let j = 0; j < which.length; j++) {
             at[side][which[j]] = got[j];
         }
@@ -393,7 +418,10 @@ function slope(r: Rows, c: Colors, k: Look, labels: boolean, w: number, h: numbe
     const heads: [number, string, string][] = [[x0, "start", "Start"], [x1, "end", "End"]];
     for (const [x, role, def] of heads) {
         const name = clip(r.field(role, def), 30);
-        prims.push(text(inside(x, name, k.name, w), PAD + 7, name, k.name, k.text, "middle", 0));
+        const gs = tt.g.set.size;
+        if (showG) {
+            prims.push(dressed(text(inside(x, name, gs, w), PAD + 7 + Math.max(gs - k.name, 0) / 2, name, gs, k.text, "middle", 0), tt.g));
+        }
         prims.push(line(x, top, x, bottom, k.axis, 1));
     }
     const dotR = minimal(k) ? 4 : 4.5;
@@ -417,7 +445,7 @@ function slope(r: Rows, c: Colors, k: Look, labels: boolean, w: number, h: numbe
                     prims.push(leader(k, x0, ys(a), dotR, x0 - 8, ly));
                 }
                 marks.push(prims.length);
-                prims.push(text(x0 - 8, ly, fit(s, lw - 8, k.tick), k.tick, k.label, "end", 0));
+                prims.push(dressed(text(x0 - 8, ly, fit(s, lw - 8, ls), ls, k.label, "end", 0), tt.l));
             }
         }
         if (b !== null) {
@@ -431,7 +459,7 @@ function slope(r: Rows, c: Colors, k: Look, labels: boolean, w: number, h: numbe
                     prims.push(leader(k, x1, ys(b), dotR, x1 + 8, ry));
                 }
                 marks.push(prims.length);
-                prims.push(text(x1 + 8, ry, fit(s, lw - 8, k.tick), k.tick, k.label, "start", 0));
+                prims.push(dressed(text(x1 + 8, ry, fit(s, lw - 8, ls), ls, k.label, "start", 0), tt.l));
             }
         }
         unit(r, i, dots.concat(marks), out);

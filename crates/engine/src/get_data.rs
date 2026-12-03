@@ -105,9 +105,15 @@ pub(crate) fn source_navigate(s: &Session, p: &Value) -> Result<Value, String> {
     if p.get("connection").is_some() {
         return Err("`connection` picks a connection of a .pbids file".into());
     }
+    if kind.as_deref() == Some("postgresql") {
+        return navigate_sql(s, p, "postgresql");
+    }
+    if kind.as_deref() == Some("mysql") {
+        return navigate_sql(s, p, "mysql");
+    }
     let sql = kind.as_deref() == Some("sqlserver");
     if sql || p.get("server").is_some() {
-        return navigate_sql(s, p);
+        return navigate_sql(s, p, "sqlserver");
     }
     match kind.as_deref() {
         Some(k @ ("web" | "odata" | "sharepoint_folder" | "sharepoint_list")) => {
@@ -126,10 +132,10 @@ pub(crate) fn source_navigate(s: &Session, p: &Value) -> Result<Value, String> {
     let meta = std::fs::metadata(&path).map_err(|e| format!("path `{text}`: {e}"))?;
     let kind = match opt_str(p, "kind")? {
         Some(k) => NavKind::from_name(k)
-            .ok_or_else(|| format!("unknown `kind` `{k}` (expected excel, csv, json or folder)"))?,
+            .ok_or_else(|| format!("unknown `kind` `{k}` (expected excel, csv, json, parquet or folder)"))?,
         None if meta.is_dir() => NavKind::Folder,
         None => NavKind::from_extension(text).ok_or_else(|| {
-            format!("`{text}`: pass `kind` (excel, csv, json or folder); the extension does not say")
+            format!("`{text}`: pass `kind` (excel, csv, json, parquet or folder); the extension does not say")
         })?,
     };
     if (kind == NavKind::Folder) != meta.is_dir() {
@@ -271,43 +277,56 @@ fn navigate_pbids(s: &Session, p: &Value, path: &Path) -> Result<Value, String> 
 /// Longest native query `source.navigate` takes, in bytes.
 const MAX_NATIVE_QUERY: usize = 256 << 10;
 
-/// `source.navigate {kind: sqlserver}`: the tables and views of a SQL Server database through
-/// the SQL Server connector (network access to the server named; the credentials of the
-/// session's `source.credentials`, else of the environment).
-fn navigate_sql(s: &Session, p: &Value) -> Result<Value, String> {
+/// `source.navigate {kind: sqlserver | postgresql | mysql}`: the tables and views of a SQL Server,
+/// PostgreSQL or MySQL database through its connector (network access to the server named; the
+/// credentials of the session's `source.credentials`, else of the environment).
+fn navigate_sql(s: &Session, p: &Value, kind: &'static str) -> Result<Value, String> {
+    let what = match kind {
+        "postgresql" => "PostgreSQL",
+        "mysql" => "MySQL",
+        _ => "SQL Server",
+    };
     if p.get("path").is_some() || p.get("delimiter").is_some() {
-        return Err("a SQL Server source takes `server` and `database`, not `path`".into());
+        return Err(format!(
+            "a {what} source takes `server` and `database`, not `path`"
+        ));
     }
     let server = str_param(p, "server")?.trim();
     let database = str_param(p, "database")?.trim();
     if server.is_empty() || database.is_empty() {
-        return Err("`server` and `database` must name a SQL Server and one of its databases".into());
+        return Err(format!(
+            "`server` and `database` must name a {what} server and one of its databases"
+        ));
     }
     let query = opt_str(p, "query")?.map(str::trim).filter(|q| !q.is_empty());
     if query.is_some_and(|q| q.len() > MAX_NATIVE_QUERY) {
         return Err(format!("the query is longer than {MAX_NATIVE_QUERY} bytes"));
     }
-    let (connectors, _) = crate::refresh::connectors(s, &["sqlserver".to_string()], false)?;
+    let (connectors, _) = crate::refresh::connectors(s, &[kind.to_string()], false)?;
     let opts = SourceOptions {
         limits: Limits::default(),
         culture: Some(culture_name(s)),
         connectors,
         ..SourceOptions::default()
     };
-    let items = bicraft_data::m::navigate::sql_server(server, database, query, &opts)
-        .map_err(|e| crate::datasrc::describe(&e, None))?;
+    let items = match kind {
+        "postgresql" => bicraft_data::m::navigate::postgresql(server, database, query, &opts),
+        "mysql" => bicraft_data::m::navigate::mysql(server, database, query, &opts),
+        _ => bicraft_data::m::navigate::sql_server(server, database, query, &opts),
+    }
+    .map_err(|e| crate::datasrc::describe(&e, None))?;
     let truncated = items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
     let items: Vec<Value> = items
         .into_iter()
         .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
         .collect();
     Ok(json!({
-        "kind": "sqlserver",
+        "kind": kind,
         "server": server,
         "database": database,
         "items": items,
         "truncated": truncated,
-        "allow_connectors": ["sqlserver"],
+        "allow_connectors": [kind],
     }))
 }
 

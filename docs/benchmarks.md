@@ -930,7 +930,29 @@ between the two builds and the two modes in every round.
   machine's load).
 - The two new aggregations hold one bitmap of customer codes per year (5 rows, 0.6 MB) and per
   region (8 rows, 1.0 MB).
-- Not measured at 100 M in this round: the standard 100 M tier cannot be built now: `engine-bench gen --rows 100000000` writes it, but `table.import` of its 100 M-row CSV stops at the PBIX writer's 16,777,216 rows per table (`bicraft_pbix::structural::MAX_ROWS`).
+- Not measured at 100 M in this round: the 100 M tier, buildable again since G50 lifted the 16,777,216-row cap (2026-12-01), has not been measured with aggregations.
+
+### Spread measures from aggregations (2026-12-02)
+
+Measured at 10 M rows (the engine bench's `bench.pbix`), the release build of `perf/g32-more-aggs`,
+one session per mode, two alternating rounds (without, with, without, with), on the machine above
+while other agents' builds ran on it. The session adds three model measures, `MEDIAN`,
+`STDEV.S` and `VAR.P` of `Ventes[Quantite]`, and one visual showing them by region, category and
+year (not the bench report: the 22 bench queries have no such measure and are unchanged).
+Before this change these measures were always computed from the fact, as without aggregations.
+Cold = `dax.clear_cache` before each run, the engine's own `elapsed_ms` (whole milliseconds),
+three runs per round. Answers identical in all four sessions.
+
+| 10 M rows, cold | Without aggregations | With |
+|---|---|---|
+| By region: median, standard deviation, variance | 14–18 ms | under 1 ms |
+| By category × year: median, variance | 9–22 ms | under 1 ms |
+| Two categories (`TREATAS`): median, standard deviation | 6–11 ms | under 1 ms |
+| Aggregations built for the visual | — | 2 (40 and 400 rows), 80 KB, 0.19–0.24 s |
+
+The 400-row aggregation keeps the rows per code of `Quantite` (a handful of values per row). No
+real-number column exists in the bench's model, so real-number sums were measured only by the
+tests on synthetic data (`crates/engine/src/preview_eval_aggs_tests.rs`).
 
 ### MCP replies in compact form (2026-12-01)
 

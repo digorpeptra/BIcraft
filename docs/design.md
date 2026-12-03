@@ -178,6 +178,7 @@ never typed, so no glyph is missing anywhere. API: `theme::font(size)`, `theme::
 | Ribbon card | inset 8 px from the window, top at 30, content `RIBBON_H` 66 + 10, radius 10, 1 px `card_border` line under it |
 | Ribbon collapsed | tab row + 4 |
 | Status bar | 28 |
+| View rail (left edge, under the ribbon) | 44 wide, `chrome`; buttons 44 × 40, 20 px icon, selected: `selected` fill (radius 4) and a 3 × 20 `accent` bar on the left edge |
 | Left pane (pages) | default 236, 150–420, resizable |
 | Right pane (details) | default 300, 240–520, resizable, inner margin 10 |
 | Big button | 32 px icon (painted at 30) over 1–2 label lines of 11 pt, height 64, min width 40 |
@@ -196,7 +197,7 @@ under the OS title bar, as DeckCraft on Windows and Linux):
 ```text
 ┌ title row (chrome, 38) ────────────────────────────────────────────────────────────────────┐
 │ [logo] [open][reload]      Sales.pbix · PBIX · rev 12 · ● model        [◐][search][Open in Desktop] │
-├ tab row (chrome, 28): File Home Report Model Data Analyze View Optimize (contextual: Visual, …) ┤
+├ tab row (chrome, 28): File Home Report Modeling Data Analyze View Optimize (contextual: Visual, …) ┤
 │ ╭ ribbon card (card, radius 10) ───────────────────────────────────────────────────────────╮ │
 │ │ groups of big and small buttons for the active tab, separators 13 px                     │ │
 │ ╰──────────────────────────────────────────────────────────────────────────────────────────╯ │
@@ -215,12 +216,12 @@ under the OS title bar, as DeckCraft on Windows and Linux):
   draws its own decorations (not now).
 - **Tab row** (DeckCraft `ribbon::show`): the tabs of the engine's command registry
   ([commands-ui.md](commands-ui.md), ROADMAP M11): File (the Backstage), Home, Insert, Report, Model,
-  Data, Analyze, View, Optimize, then contextual tabs in `contextual` colour that appear with a selection (a
+  Design, Analyze, View, Optimize, then contextual tabs in `contextual` colour that appear with a selection (a
   visual selected on the canvas → **Visual**; a table or column in the Model view → **Table**; a
-  measure → **Measure**; a column in the Data view → **Table**, its Column tools). Insert, Report
-  and Visual show the Report view, Data the Data view, Model and Measure the Model view (Table keeps
-  the view it appeared in); the Validation view is Analyze's; Home, Analyze, View and Optimize keep
-  the view shown.
+  measure → **Measure**; a table in the Data view → **Table**, its Table tools, with the Column
+  tools when a column is selected). Insert, Report, Design and Visual show the Report view, Measure
+  the Model view (Table keeps the view it appeared in); the Validation view is Analyze's; Home,
+  Modeling, Analyze, View and Optimize keep the view shown; the view rail shows the Data view (G127).
   The active tab is semibold with a 3 px `accent` underline (width − 20); hover is a rounded
   `hover` fill; clicking the active tab (or double-clicking any) collapses the ribbon card, state
   kept in the prefs. The **Home** tab replaces the egui menu bar (File, View) of today.
@@ -254,6 +255,11 @@ under the OS title bar, as DeckCraft on Windows and Linux):
 - **Right pane**: DeckCraft task pane (`panes::show`): `card` fill, inner margin 10, title 14
   bold with a 20 px collapse icon (hover fill), scrolling body of collapsible sections
   (`widgets::section`). Visual details, page info, model details all live here.
+- **View rail** (`view_rail::show`): a 44 px `chrome` strip at the window's left edge, under the
+  ribbon and the banners, left of the formula bar, the canvas and the page tabs, above the status
+  bar; one icon button per view (Report, Data, Model, DAX query, TMDL, Validation). The view shown
+  has the `selected` fill and an `accent` bar on its left edge (a shape as well as a colour), a
+  hovered one the `hover` fill; icons in `text`.
 - **Right rail**: the closed right panes share **one** 30 px `chrome` strip at the window's edge,
   one icon per closed pane (layers, pin, link, table, chart, filter, top to bottom), so closing a
   pane never costs another strip: the canvas keeps its width. A click opens that pane
@@ -397,7 +403,7 @@ Pill states (header and status bar):
 | Report: visual details (parity item) | right task pane (`panes.rs`) with sections | fields, data preview, position, raw JSON |
 | Report: slicer popups | `Popup::menu` + colour-popup close behaviour | fields as §7 |
 | Model: diagram | canvas + DeckCraft cards (`card`, radius 10, `card_border`, `shadow`) | `Pal` → tokens; selected card `ring` |
-| Model: bar (− + 100 % Fit) | Model tab ribbon group + status-bar zoom | |
+| Model: bar (− + 100 % Fit) | Modeling tab ribbon group in the Model view + status-bar zoom | |
 | Model: details panel | right task pane | |
 | Validation | canvas with cards per section (`card`, radius 10), rows with `err`/`warn` icons | jumps → contextual tabs |
 | Header: file, format | title row centre: name + format pill | path in the tooltip (RTL-clipped) |
@@ -510,7 +516,7 @@ Built in `crates/ui` and used by both shells, identically:
 | `page_tabs.rs` | the Report view's page tabs (32 px strip on `chrome`; tabs 26 high, the shown one on `card` with a 3 px `accent` bar and a semibold label; hidden ones `text_faint` with `eye-off`; `⚠ N` in `warn`, `✕ N` in `err`; drag mark 2 px `ring`; focus ring 1.5 px `ring`) |
 | `actions.rs` | every engine command the buttons run (ids and parameters) |
 | `registry.rs`, `registry_table.rs` | the engine's command registry as data (generated from `bicraft_engine::COMMANDS`, checked by a test): ids, labels (FR by id), places, icons, shortcuts, needs, forms, effects; `enabled` from the snapshot's `commands.disabled` and the role |
-| `ribbon.rs` | the registry's tabs (File, Home, Insert, Report, Model, Data, Analyze, View; contextual Visual, Table, Measure), groups and buttons, the click (File view flows, the form, the command, a read command's answer window), the shortcuts |
+| `ribbon.rs` | the registry's tabs (File, Home, Insert, Report, Model, Design, Analyze, View, Optimize; contextual Visual, Table, Measure), groups and buttons, the click (File view flows, the form, the command, a read command's answer window), the shortcuts |
 | `menus.rs` | the right-click menus of the selected visuals (Copy, Paste, Duplicate, Delete visual, Sort), of the empty page (Paste) and of the model diagram's objects; the page tab's menu adds Open on this page |
 | `form.rs` | the parameters form of any command, `form::open(app, id, prefill)`, shared by the ribbon, the menus and the palette |
 | `palette.rs` | the command palette (Ctrl+Shift+P) over the registry, with the ribbon's enabled state |

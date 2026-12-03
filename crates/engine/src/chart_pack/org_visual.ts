@@ -8,14 +8,28 @@ import powerbi from "powerbi-visuals-api";
 import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructorOptions;
 import IVisual = powerbi.extensibility.visual.IVisual;
 import { Point, PackVisual, RoleColumn, formatsOf, idOf, roleColumn, rowsOf, tipLine } from "./base";
-import { Hit, Out } from "./kit";
+import { Hit, Out, optNum } from "./kit";
+import { TextShown } from "./runtime/textsettings";
 import { MAX_TOGGLED, layoutOrg } from "./org";
 import { objectValue } from "./runtime/data";
-import { card, color, group, model, number, toggle, withLook } from "./runtime/formatting";
-import { color as colorOf, minimal } from "./runtime/style";
+import { card, color, group, number, toggle } from "./runtime/formatting";
+import { Look, color as colorOf, minimal } from "./runtime/style";
 import { pick } from "./runtime/strings";
 
 const EXPAND = { en: "Expand", fr: "Développer" };
+/** An image the visual draws: a PNG, JPEG, GIF or WebP picture inside the URL (Base64). */
+const DATA_IMAGE = /^data:image\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+\/]+={0,2}$/;
+/** Longest image URL drawn (about 370 KB of picture). */
+export const MAX_IMAGE_URL = 500000;
+
+/**
+ * The picture of an image cell the visual draws: a `data:` URL of a PNG, JPEG, GIF or WebP
+ * picture, which needs no web access; anything else (an `https` address the visual may not
+ * fetch, a text) is "" and the node keeps its placeholder.
+ */
+export function imageUrl(v: any): string {
+    return typeof v === "string" && v.length <= MAX_IMAGE_URL && DATA_IMAGE.test(v) ? v : "";
+}
 const COLLAPSE = { en: "Collapse", fr: "Réduire" };
 
 /** The toggled ids of a `tree.toggled` text (a JSON list). */
@@ -67,7 +81,7 @@ export class Visual extends PackVisual implements IVisual {
     }
 
     protected input(dv: any): any {
-        this.cols = ["id", "parent", "label", "value"].map((r) => roleColumn(dv, r));
+        this.cols = ["id", "parent", "label", "value", "image"].map((r) => roleColumn(dv, r));
         return {
             rows: rowsOf(this.cols),
             formats: formatsOf(this.cols),
@@ -110,6 +124,26 @@ export class Visual extends PackVisual implements IVisual {
     }
 
     protected wired(svg: Element, out: Out, drawn: (Element | null)[]): void {
+        // each node's picture over its avatar, when its image cell holds one
+        const images = this.cols[4];
+        for (const hit of out.hits) {
+            const av = typeof hit.avatar === "number" ? out.prims[hit.avatar] : undefined;
+            const url = images && av ? imageUrl(images.values[hit.row]) : "";
+            if (url === "" || !av) {
+                continue;
+            }
+            const img = document.createElementNS("http://www.w3.org/2000/svg", "image");
+            img.setAttribute("x", String(av.cx - av.r));
+            img.setAttribute("y", String(av.cy - av.r));
+            img.setAttribute("width", String(2 * av.r));
+            img.setAttribute("height", String(2 * av.r));
+            img.setAttribute("href", url);
+            img.setAttribute("preserveAspectRatio", "xMidYMid slice");
+            img.setAttribute("clip-path", "circle(50%)");
+            img.setAttribute("pointer-events", "none");
+            img.setAttribute("aria-hidden", "true");
+            svg.appendChild(img);
+        }
         const list = this.toggled();
         for (const hit of out.hits) {
             const el = hit.toggle && hit.prim < drawn.length ? drawn[hit.prim] : null;
@@ -152,6 +186,14 @@ export class Visual extends PackVisual implements IVisual {
         }
     }
 
+    protected textShown(text: any, k: Look): { [part: string]: TextShown } {
+        const input = this.input(this.dataView);
+        const o = (input && input.options) || {};
+        return {
+            labels: this.shownText(text, "labels", optNum(o, "fontSize", 8, 24, k.name), k.text, o.showValues !== false),
+        };
+    }
+
     public getFormattingModel(): powerbi.visuals.FormattingModel {
         const dv = this.dataView;
         const fr = this.locale.toLowerCase().startsWith("fr");
@@ -172,6 +214,6 @@ export class Visual extends PackVisual implements IVisual {
                 toggle("tree", "leftToRight", fr ? "De gauche à droite" : "Left to right", objectValue(dv, "tree", "leftToRight", false)),
             ]),
         ]);
-        return model(withLook([nodes, tree], this.locale, k, this.paletteOption())) as any;
+        return this.pane([nodes, tree]) as any;
     }
 }

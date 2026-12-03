@@ -105,6 +105,11 @@ pub fn xpress8_decompress(data: &[u8]) {
     bicraft_xpress8::fuzz(data);
 }
 
+/// A Parquet file: `bicraft_parquet::fuzz` (`read` with small caps).
+pub fn parquet_read(data: &[u8]) {
+    bicraft_parquet::fuzz(data);
+}
+
 /// A Power Pivot workbook or bare backup: `bicraft_powerpivot::fuzz` (small caps).
 pub fn powerpivot_workbook(data: &[u8]) {
     bicraft_powerpivot::fuzz(data);
@@ -379,11 +384,7 @@ pub fn pbix_parts(data: &[u8]) {
     let pkg = Package {
         parts: docs(data)
             .into_iter()
-            .map(|(name, data)| Part {
-                name,
-                data,
-                stored: true,
-            })
+            .map(|(name, data)| Part::new(name, data, true))
             .collect(),
     };
     pbix_exercise(&pkg);
@@ -506,6 +507,92 @@ pub fn tds_tokens(data: &[u8]) {
     }
 }
 
+/// PostgreSQL backend messages: each framed and parsed until the end or an error, every `DataRow`
+/// decoded against the last row description in both formats, SASL messages through a SCRAM
+/// exchange (as `crates/postgres/tests/fuzz_smoke.rs`).
+pub fn pg_messages(data: &[u8]) {
+    use bicraft_postgres::proto::{Auth, Backend, read_message};
+    let mut rd = data;
+    let mut fields = Vec::new();
+    for _ in 0..10_000 {
+        let Ok(m) = read_message(&mut rd, 1 << 20) else {
+            break;
+        };
+        match Backend::parse(&m) {
+            Ok(Backend::RowDescription(f)) => fields = f,
+            Ok(Backend::DataRow(values)) => {
+                for (v, f) in values.iter().zip(&fields) {
+                    if let Some(b) = v {
+                        let _ = bicraft_postgres::types::decode(f.type_oid, 0, b);
+                        let _ = bicraft_postgres::types::decode(f.type_oid, 1, b);
+                    }
+                }
+            }
+            Ok(Backend::Auth(Auth::SaslContinue(d))) => {
+                let mut s = bicraft_postgres::auth::Scram::with_nonce("abc");
+                let _ = s.client_final(&d, "pw");
+                let _ = s.verify(&d);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// MySQL server packets: each framed (sequence ids from the first) and read as a handshake (the
+/// first), an error, a column definition and a text row of the columns read so far, whose values
+/// go through every decoder (as `crates/mysql/tests/fuzz_smoke.rs`).
+pub fn mysql_packets(data: &[u8]) {
+    use bicraft_data::connect::RemoteType;
+    use bicraft_mysql::proto::{parse_column, parse_err, parse_handshake, parse_row, read_packet, status};
+    use bicraft_mysql::types::{self, Kind, ReadOptions};
+    const KINDS: &[Kind] = &[
+        Kind::TinyLogical,
+        Kind::Bit1,
+        Kind::BitInt,
+        Kind::BitWide,
+        Kind::Int(RemoteType::Int64),
+        Kind::BigUnsigned,
+        Kind::Single,
+        Kind::Double,
+        Kind::Decimal,
+        Kind::Date,
+        Kind::DateTime,
+        Kind::Time,
+        Kind::Text,
+        Kind::Binary,
+        Kind::Null,
+    ];
+    let mut rd = data;
+    let mut seq = data.get(3).copied().unwrap_or(0);
+    let mut columns = Vec::new();
+    for i in 0..10_000 {
+        let Ok(p) = read_packet(&mut rd, &mut seq, 1 << 20) else {
+            break;
+        };
+        if i == 0 {
+            let _ = parse_handshake(&p);
+        }
+        let _ = parse_err(&p);
+        let _ = status(&p);
+        if let Ok(c) = parse_column(&p) {
+            columns.push(c);
+            if columns.len() > 64 {
+                columns.remove(0);
+            }
+        }
+        if let Ok(values) = parse_row(&p, columns.len()) {
+            for (v, c) in values.iter().zip(&columns) {
+                if let Some(b) = v {
+                    let _ = types::decode(types::kind(c, ReadOptions::default()), b);
+                    for k in KINDS {
+                        let _ = types::decode(*k, b);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The OData readers over one input: `$metadata` (CSDL), the URL checks, the value readers, an
 /// entity-set page against a column of every type.
 pub fn odata_payloads(data: &[u8]) {
@@ -564,4 +651,40 @@ pub fn odata_payloads(data: &[u8]) {
         }
     }
     let _ = odata::page_rows(data, &columns);
+}
+
+// ------------------------------------------------------------------------------------------------
+// Power Query (M) and the connectors' answers
+
+/// M text parsed and evaluated together, as a query and as the one cell of a table (which forces
+/// a value the query would leave unread), with no file access and no connector. The default
+/// `bicraft_data::Limits`, except a 5 s wall-clock cap (half libFuzzer's `-timeout=10`): an
+/// input that outlives it is a finding, the cap having failed to stop it.
+pub fn m_evaluate(data: &[u8]) {
+    use bicraft_data::{Error, Limits, m::load_m};
+    let text = String::from_utf8_lossy(data);
+    let limits = Limits {
+        max_millis: 5_000,
+        ..Limits::default()
+    };
+    for expr in [text.to_string(), format!("#table({{\"A\"}}, {{{{{text}}}}})")] {
+        // `load_m` turns a panic on its evaluation thread into this error.
+        if let Err(Error::LimitExceeded(m)) = load_m(&expr, &limits)
+            && m == "M evaluation aborted"
+        {
+            panic!("the M evaluator panicked");
+        }
+    }
+}
+
+/// A Snowflake SQL API answer: three frames, the statement's HTTP 200 answer and partitions 1
+/// and 2 (plain or gzip JSON), read with a 1 MiB body cap and at most 10 000 rows.
+pub fn snowflake_answers(data: &[u8]) {
+    let _ = bicraft_snowflake::read_answer(&frames(data, 3), 1 << 20, 10_000);
+}
+
+/// A Databricks Statement Execution API answer: four frames, read in the order a query asks for
+/// them (the statement's answer, then each chunk and external link's file), at most 10 000 rows.
+pub fn databricks_answers(data: &[u8]) {
+    let _ = bicraft_databricks::read_answer(&frames(data, 4), 10_000);
 }

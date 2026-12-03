@@ -9,7 +9,7 @@ pub(crate) const DEF: Def = Def {
     guid: "bicraftOrgChart3C8E1A6F2D4B9E7A5C1F0D2B",
     name: "bicraftOrgChart",
     display_name: "BIcraft Org Chart",
-    version: "1.3.6.0",
+    version: "1.4.2.0",
     description: "An organization or hierarchy chart from id and parent id columns, drawn as a tidy tree with collapsible nodes (BIcraft, docs/formats/chart-pack.md)",
     roles: &[
         Role {
@@ -34,6 +34,14 @@ pub(crate) const DEF: Def = Def {
             name: "value",
             kind: "Measure",
             display: "Value",
+            required: false,
+        },
+        // a picture per node: a `data:image/…;base64,` URL is drawn in Power BI, any other text
+        // a placeholder (docs/formats/chart-pack.md "Organization chart", "Images")
+        Role {
+            name: "image",
+            kind: "Grouping",
+            display: "Image URL",
             required: false,
         },
     ],
@@ -100,6 +108,7 @@ pub(crate) const DEF: Def = Def {
             ],
         },
     ],
+    text: &["labels"],
     visual_ts: include_str!("org_visual.ts"),
     layout_ts: ("org.ts", include_str!("org.ts")),
     categorical,
@@ -108,7 +117,7 @@ pub(crate) const DEF: Def = Def {
 fn categorical() -> Value {
     json!({
         "categories": {
-            "select": [{"bind": {"to": "id"}}, {"bind": {"to": "parent"}}, {"bind": {"to": "label"}}],
+            "select": [{"bind": {"to": "id"}}, {"bind": {"to": "parent"}}, {"bind": {"to": "label"}}, {"bind": {"to": "image"}}],
             "dataReductionAlgorithm": {"top": {"count": bicraft_render::chart_pack::org::MAX_NODES}}
         },
         "values": {"select": [{"bind": {"to": "value"}}]}

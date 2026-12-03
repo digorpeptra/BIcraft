@@ -12,11 +12,15 @@
 //!   context (context transition).
 //! - `SUMMARIZE` evaluates its expressions with the rows of the group as a filter of the
 //!   summarized table (its expanded table for a model table); `ROLLUP` adds the subtotal rows,
-//!   with blank in the rolled-up columns.
+//!   with blank in the rolled-up columns. `ISSUBTOTAL` reads the innermost `SUMMARIZE` group
+//!   binding its column and is an error anywhere else (the engine, 2026-12-02).
 //! - `SUMMARIZECOLUMNS` is evaluated like a visual's query: existing combinations of the
 //!   group-by columns of each table under the filter tables, crossed between tables, without the
-//!   rows whose expressions are all blank. One `ROLLUPADDISSUBTOTAL(column, "name")` adds the
-//!   rows with that column rolled up (blank) and a boolean `name` column after it, TRUE on them.
+//!   rows whose expressions are all blank. `ROLLUPADDISSUBTOTAL([grandFilter,] group, "name"
+//!   [, levelFilter] …)` adds the levels with the last groups rolled up (blank) and a boolean
+//!   `name` column after each group, TRUE on them; a group is a column or a `ROLLUPGROUP` of
+//!   columns; the grand filter applies where every group is rolled up, a level filter where its
+//!   group is the last one kept.
 //! - `VALUES(table)` and `ALL(table)` include the table's virtual blank row when some related row
 //!   has no match; `DISTINCT(table)` does not.
 
@@ -41,6 +45,31 @@ const MAX_TABLE_ROWS: usize = 2_000_000;
 const MAX_ROLLUP_LEVELS: usize = 1024;
 /// Deepest measure chain followed to guess a column's type.
 const MAX_TYPE_DEPTH: usize = 8;
+
+/// A `ROLLUPADDISSUBTOTAL` of `SUMMARIZECOLUMNS`.
+struct Rollup<'e> {
+    /// Applies to the rows where every group of it is rolled up.
+    grand: Option<&'e Expr>,
+    pairs: Vec<RollupPair<'e>>,
+}
+
+/// One group of a `ROLLUPADDISSUBTOTAL`: its positions among the group-by columns (several for
+/// a `ROLLUPGROUP`), the name of its flag column, the filter of the rows where it is not
+/// rolled up.
+struct RollupPair<'e> {
+    at: Vec<usize>,
+    name: String,
+    filter: Option<&'e Expr>,
+}
+
+/// A group of `ROLLUPADDISSUBTOTAL`: a column or a `ROLLUPGROUP`.
+fn is_group(e: &Expr) -> bool {
+    match e {
+        Expr::Column { .. } => true,
+        Expr::Call { name, .. } => name.eq_ignore_ascii_case("ROLLUPGROUP"),
+        _ => false,
+    }
+}
 
 /// `(name, expression)` pairs from argument `from` on.
 pub(super) fn pairs<'e>(
@@ -129,7 +158,7 @@ fn extend(t: Tab, new: Vec<TCol>, vals: Vec<Vec<V>>) -> Tab {
                 })),
             }
         }
-        Tab::Tuples { cols, rows } => {
+        Tab::Tuples { cols, rows, .. } => {
             let mut c = cols.as_ref().clone();
             c.extend(new);
             let rows = rows
@@ -186,7 +215,10 @@ impl Engine<'_, '_> {
                             .collect::<Result<Vec<V>, Fail>>()
                     })?,
                 };
-                extend(t, new, vals)
+                let src = t.clone();
+                let out = extend(t, new, vals);
+                let exprs: Vec<&Expr> = items.iter().map(|(_, e)| *e).collect();
+                self.keep_levels(&src, out, None, &exprs)?
             }
             "SELECTCOLUMNS" => {
                 let t = self.table(need(args, 0, f)?, s)?;
@@ -226,6 +258,7 @@ impl Engine<'_, '_> {
                     exprs.push(e);
                 }
                 self.check_names(&cols, f)?;
+                let t = self.level_view_of(t, &exprs)?;
                 let rows = self.each_with(&t, s, |eng, inner| {
                     exprs
                         .iter()
@@ -244,6 +277,14 @@ impl Engine<'_, '_> {
                 let vals1 = self.tab_values(&t1)?;
                 let mut cols2: Option<Vec<TCol>> = None;
                 let mut rows = Vec::new();
+                // the rows of a table with subtotals keep their levels, with the columns the
+                // second table's expression reads (`preview_eval_levels.rs`)
+                let (ids1, mut read, mut whole, marked) = super::levels::ids_of(&t1);
+                if marked {
+                    read.resize(cols1.len(), false);
+                    whole |= !self.level_reads(e2, &cols1, &mut read, 0);
+                }
+                let mut keys: Vec<Vec<u64>> = Vec::new();
                 let mut rc: Vec<RowB> = s.rc.to_vec();
                 for i in 0..t1.len() {
                     let pushed = push_row(&t1, i, &mut rc);
@@ -265,15 +306,18 @@ impl Engine<'_, '_> {
                     };
                     let v2 = self.tab_values(&t2)?;
                     let left = vals1.get(i).cloned().unwrap_or_default();
+                    let id = ids1.get(i).copied().unwrap_or(0);
                     if v2.is_empty() && up == "GENERATEALL" {
                         let mut r = left.clone();
                         r.extend(std::iter::repeat_n(V::Blank, width));
                         rows.push(r);
+                        keys.push(vec![id, 0]);
                     }
-                    for r2 in v2.iter() {
+                    for (j, r2) in v2.iter().enumerate() {
                         let mut r = left.clone();
                         r.extend(r2.iter().cloned());
                         rows.push(r);
+                        keys.push(vec![id, j as u64]);
                     }
                     self.cap_rows(rows.len(), f)?;
                 }
@@ -288,33 +332,55 @@ impl Engine<'_, '_> {
                 let mut cols = cols1;
                 cols.extend(cols2);
                 self.check_names(&cols, f)?;
-                Tab::tuples(cols, rows)
+                read.resize(cols.len(), false);
+                let mut out = Tab::tuples(cols, rows);
+                if marked && let Tab::Tuples { levels, .. } = &mut out {
+                    *levels = Some(super::levels::composed(&keys, read, whole));
+                }
+                out
             }
             "CROSSJOIN" => {
                 let mut cols: Vec<TCol> = Vec::new();
                 let mut rows: Vec<Vec<V>> = vec![Vec::new()];
+                // the rows of a table with subtotals keep their levels (`preview_eval_levels.rs`)
+                let mut keys: Vec<Vec<u64>> = vec![Vec::new()];
+                let (mut read, mut whole, mut marked) = (Vec::new(), false, false);
                 for a in args.iter().flatten() {
                     let t = self.table(a, s)?;
                     cols.extend(self.tab_cols(&t));
+                    let (ids, r, w, m) = super::levels::ids_of(&t);
+                    read.extend(r);
+                    read.resize(cols.len(), false);
+                    whole |= w;
+                    marked |= m;
                     let vals = self.tab_values(&t)?;
                     let total = rows.len().saturating_mul(vals.len());
                     self.cap_rows(total, f)?;
                     self.tick(total)?;
                     let mut next = Vec::with_capacity(total);
-                    for r in &rows {
-                        for v in vals.iter() {
+                    let mut next_keys = Vec::with_capacity(total);
+                    for (r, k) in rows.iter().zip(&keys) {
+                        for (v, id) in vals.iter().zip(&ids) {
                             let mut x = r.clone();
                             x.extend(v.iter().cloned());
                             next.push(x);
+                            let mut y = k.clone();
+                            y.push(*id);
+                            next_keys.push(y);
                         }
                     }
                     rows = next;
+                    keys = next_keys;
                 }
                 if cols.is_empty() {
                     return unsupported("CROSSJOIN() without a table");
                 }
                 self.check_names(&cols, f)?;
-                Tab::tuples(cols, rows)
+                let mut out = Tab::tuples(cols, rows);
+                if marked && let Tab::Tuples { levels, .. } = &mut out {
+                    *levels = Some(super::levels::composed(&keys, read, whole));
+                }
+                out
             }
             "TOPN" => self.top_n_table(args, s)?,
             "UNION" => {
@@ -327,6 +393,18 @@ impl Engine<'_, '_> {
                 };
                 let mut cols = self.tab_cols(first);
                 let mut rows: Vec<Vec<V>> = Vec::new();
+                // the rows of a table with subtotals keep their levels (`preview_eval_levels.rs`)
+                let mut keys: Vec<Vec<u64>> = Vec::new();
+                let (mut read, mut whole, mut marked) = (vec![false; cols.len()], false, false);
+                for (k, t) in tabs.iter().enumerate() {
+                    let (ids, r, w, m) = super::levels::ids_of(t);
+                    for (a, b) in read.iter_mut().zip(r) {
+                        *a |= b;
+                    }
+                    whole |= w;
+                    marked |= m;
+                    keys.extend(ids.into_iter().map(|id| vec![k as u64, id]));
+                }
                 for t in &tabs {
                     let c = self.tab_cols(t);
                     if c.len() != cols.len() {
@@ -345,7 +423,11 @@ impl Engine<'_, '_> {
                     rows.extend(self.tab_values(t)?.iter().cloned());
                     self.cap_rows(rows.len(), f)?;
                 }
-                Tab::tuples(cols, rows)
+                let mut out = Tab::tuples(cols, rows);
+                if marked && let Tab::Tuples { levels, .. } = &mut out {
+                    *levels = Some(super::levels::composed(&keys, read, whole));
+                }
+                out
             }
             "INTERSECT" | "EXCEPT" => {
                 let t1 = self.table(need(args, 0, f)?, s)?;
@@ -590,31 +672,57 @@ impl Engine<'_, '_> {
         };
         let mut groups: Vec<GroupCol> = Vec::new();
         let mut rolled_from: Option<usize> = None;
+        // the ROLLUP's items (positions in `groups`), rolled up from the last
+        let mut units: Vec<Vec<usize>> = Vec::new();
         let mut i = 1usize;
         while let Some(a) = arg(args, i) {
             match a {
                 Expr::Str { .. } => break,
+                // `ROLLUP(item, …)`, an item being a column or a `ROLLUPGROUP` of columns rolled
+                // up together, or a bare `ROLLUPGROUP(columns)`, which rolls up like a `ROLLUP`
+                // of its columns; one of them per SUMMARIZE, group-by columns before or after
+                // (Desktop 2.160)
                 Expr::Call {
                     name, args: inner, ..
-                } if name.eq_ignore_ascii_case("ROLLUP") => {
+                } if name.eq_ignore_ascii_case("ROLLUP") || name.eq_ignore_ascii_case("ROLLUPGROUP") => {
                     if rolled_from.is_some() {
-                        return unsupported("SUMMARIZE() with two ROLLUPs");
+                        return dax_error("SUMMARIZE() takes one ROLLUP or ROLLUPGROUP");
                     }
                     rolled_from = Some(groups.len());
+                    let bare = name.eq_ignore_ascii_case("ROLLUPGROUP");
                     for r in inner.iter().flatten() {
-                        if matches!(r, Expr::Call { .. }) {
-                            return unsupported("ROLLUPGROUP() inside ROLLUP()");
+                        match r {
+                            Expr::Call {
+                                name: rg, args: cs, ..
+                            } if !bare && rg.eq_ignore_ascii_case("ROLLUPGROUP") => {
+                                let mut unit = Vec::new();
+                                for c in cs.iter().flatten() {
+                                    unit.push(groups.len());
+                                    groups.push(self.group_col(c, &tcols, base)?);
+                                }
+                                if unit.is_empty() {
+                                    return dax_error("ROLLUPGROUP() without a column");
+                                }
+                                units.push(unit);
+                            }
+                            Expr::Call { name: other, .. } => {
+                                return dax_error(format!(
+                                    "{}() inside {}()",
+                                    other.to_ascii_uppercase(),
+                                    name.to_ascii_uppercase()
+                                ));
+                            }
+                            c => {
+                                units.push(vec![groups.len()]);
+                                groups.push(self.group_col(c, &tcols, base)?);
+                            }
                         }
-                        groups.push(self.group_col(r, &tcols, base)?);
                     }
                 }
                 Expr::Call { name, .. } => {
                     return unsupported(format!("{}() in SUMMARIZE()", name.to_ascii_uppercase()));
                 }
                 other => {
-                    if rolled_from.is_some() {
-                        return unsupported("SUMMARIZE() with a group-by column after ROLLUP()");
-                    }
                     groups.push(self.group_col(other, &tcols, base)?);
                 }
             }
@@ -652,17 +760,44 @@ impl Engine<'_, '_> {
             keys.push(k);
         }
 
-        // groups at each ROLLUP level: every column, then without the last rolled-up ones
-        let levels = rolled_from.map_or(0, |from| groups.len().saturating_sub(from));
+        // groups at each ROLLUP level: every column, then without the last rolled-up items
+        let levels = units.len();
         let mut out_rows: Vec<Vec<V>> = Vec::new();
+        let mut at: Vec<u64> = Vec::new();
         let group_cols: Arc<Vec<TCol>> = Arc::new(groups.iter().map(|g| g.col.clone()).collect());
+        // with ROLLUP, each level's rows come in the order of the values' first rows, the last
+        // group-by column first (Desktop 2.160)
+        let mut ranks: Vec<HashMap<Option<Key>, usize>> = vec![HashMap::new(); groups.len()];
+        if rolled_from.is_some() {
+            self.tick(keys.len().saturating_mul(groups.len()))?;
+            for k in &keys {
+                for (m, v) in ranks.iter_mut().zip(k) {
+                    let n = m.len();
+                    m.entry(v.key()).or_insert(n);
+                }
+            }
+        }
         for level in 0..=levels {
-            let active = groups.len().saturating_sub(level);
+            let rolled_at: Vec<usize> = units
+                .iter()
+                .skip(units.len().saturating_sub(level))
+                .flatten()
+                .copied()
+                .collect();
             let mut index: HashMap<Vec<Option<Key>>, usize> = HashMap::new();
             let mut found: Vec<(Vec<V>, Vec<usize>)> = Vec::new();
             for (r, k) in keys.iter().enumerate() {
-                let mut kv: Vec<V> = k.iter().take(active).cloned().collect();
-                kv.resize(groups.len(), V::Blank);
+                let kv: Vec<V> = k
+                    .iter()
+                    .enumerate()
+                    .map(|(gi, v)| {
+                        if rolled_at.contains(&gi) {
+                            V::Blank
+                        } else {
+                            v.clone()
+                        }
+                    })
+                    .collect();
                 let id = row_key(&kv);
                 match index.get(&id) {
                     Some(at) => {
@@ -677,7 +812,23 @@ impl Engine<'_, '_> {
                 }
             }
             self.cap_rows(out_rows.len().saturating_add(found.len()), f)?;
-            let rolled: Vec<ColId> = groups.iter().skip(active).filter_map(|g| g.col.lin).collect();
+            if rolled_from.is_some() {
+                let rank = |gi: usize, v: &V| ranks.get(gi).and_then(|m| m.get(&v.key())).copied();
+                found.sort_by(|(a, _), (b, _)| {
+                    for gi in (0..groups.len()).rev() {
+                        let o = rank(gi, a.get(gi).unwrap_or(&V::Blank))
+                            .cmp(&rank(gi, b.get(gi).unwrap_or(&V::Blank)));
+                        if o != Ordering::Equal {
+                            return o;
+                        }
+                    }
+                    Ordering::Equal
+                });
+            }
+            let rolled: Vec<ColId> = rolled_at
+                .iter()
+                .filter_map(|gi| groups.get(*gi).and_then(|g| g.col.lin))
+                .collect();
             for (kv, members) in found {
                 let mut row = kv.clone();
                 if !items.is_empty() {
@@ -701,7 +852,7 @@ impl Engine<'_, '_> {
                         rc: &rc,
                         ..*s
                     };
-                    let saved = std::mem::replace(&mut self.rolled, rolled.clone());
+                    self.rolled.push((Arc::clone(&group_cols), rolled.clone()));
                     let mut ext = Vec::with_capacity(items.len());
                     let mut failed = None;
                     for (_, e) in &items {
@@ -713,16 +864,28 @@ impl Engine<'_, '_> {
                             }
                         }
                     }
-                    self.rolled = saved;
+                    self.rolled.pop();
                     if let Some(x) = failed {
                         return Err(x);
                     }
                     row.extend(ext);
                 }
                 out_rows.push(row);
+                at.push(level as u64);
             }
         }
-        Ok(Tab::tuples(cols, out_rows))
+        // with ROLLUP, a reader sees only the columns it reads (`preview_eval_levels.rs`)
+        let mut read = vec![false; cols.len()];
+        let whole = !items
+            .iter()
+            .all(|(_, e)| self.level_reads(e, &cols, &mut read, 0));
+        let mut out = Tab::tuples(cols, out_rows);
+        if rolled_from.is_some()
+            && let Tab::Tuples { levels, .. } = &mut out
+        {
+            *levels = Some(Arc::new(super::Levels { at, read, whole }));
+        }
+        Ok(out)
     }
 
     pub(super) fn summarize_columns(&mut self, args: &[Option<Expr>], s: &Scope) -> Result<Tab, Fail> {
@@ -744,10 +907,11 @@ impl Engine<'_, '_> {
     fn summarize_columns_eval(&mut self, args: &[Option<Expr>], s: &Scope) -> Result<(Tab, bool), Fail> {
         let f = "SUMMARIZECOLUMNS";
         let mut groups: Vec<ColId> = Vec::new();
-        // each `ROLLUPADDISSUBTOTAL(column, "name"…)`: its (position in `groups`, name of the
-        // flag column) pairs
-        let mut rollups: Vec<Vec<(usize, String)>> = Vec::new();
+        // each `ROLLUPADDISSUBTOTAL([grand total filter,] group, "name" [, level filter]…)`
+        let mut rollups: Vec<Rollup> = Vec::new();
         let mut filters: Vec<Option<Expr>> = vec![None];
+        // positions in `filters` of the `NONVISUAL` filter tables
+        let mut nonvisual: Vec<usize> = Vec::new();
         let mut i = 0usize;
         while let Some(a) = arg(args, i) {
             match a {
@@ -760,36 +924,25 @@ impl Engine<'_, '_> {
                     groups.push(c);
                 }
                 Expr::Call { name, args: ra, .. } if name.eq_ignore_ascii_case("ROLLUPADDISSUBTOTAL") => {
-                    if ra.is_empty() || ra.len() % 2 != 0 {
-                        return unsupported(
-                            "ROLLUPADDISSUBTOTAL() in SUMMARIZECOLUMNS() other than (column, \"name\"…)",
-                        );
-                    }
-                    let mut pairs = Vec::with_capacity(ra.len() / 2);
-                    for k in (0..ra.len()).step_by(2) {
-                        let (Some(col @ Expr::Column { .. }), Some(Expr::Str { value, .. })) =
-                            (arg(ra, k), arg(ra, k.saturating_add(1)))
-                        else {
-                            return unsupported(
-                                "ROLLUPADDISSUBTOTAL() in SUMMARIZECOLUMNS() other than (column, \"name\"…)",
-                            );
-                        };
-                        let c = self.col_arg(col, &[], f)?;
-                        if groups.contains(&c) {
-                            return dax_error("SUMMARIZECOLUMNS(): a group-by column is given twice");
-                        }
-                        pairs.push((groups.len(), value.clone()));
-                        groups.push(c);
-                    }
-                    rollups.push(pairs);
+                    rollups.push(self.rollup_arg(ra, &mut groups, s)?);
                 }
-                Expr::Call { name, .. }
-                    if matches!(
-                        name.to_ascii_uppercase().as_str(),
-                        "ROLLUPADDISSUBTOTAL" | "ROLLUPGROUP" | "NONVISUAL" | "ROLLUP"
-                    ) =>
-                {
-                    return unsupported(format!("{}() in SUMMARIZECOLUMNS()", name.to_ascii_uppercase()));
+                Expr::Call { name, .. } if name.eq_ignore_ascii_case("ROLLUPGROUP") => {
+                    return dax_error(
+                        "ROLLUPGROUP() in SUMMARIZECOLUMNS() is only allowed inside ROLLUPADDISSUBTOTAL()",
+                    );
+                }
+                Expr::Call { name, args: na, .. } if name.eq_ignore_ascii_case("NONVISUAL") => {
+                    let Some(inner) = arg(na, 0).filter(|x| self.is_table_expr(x, s.env)) else {
+                        return dax_error("NONVISUAL() takes one filter table");
+                    };
+                    nonvisual.push(filters.len());
+                    filters.push(Some(inner.clone()));
+                }
+                // the engine allows ROLLUP only in SUMMARIZE (Desktop 2.160)
+                Expr::Call { name, .. } if name.eq_ignore_ascii_case("ROLLUP") => {
+                    return dax_error(
+                        "ROLLUP() can only group the columns of SUMMARIZE(), not of SUMMARIZECOLUMNS()",
+                    );
                 }
                 other if self.is_table_expr(other, s.env) => filters.push(Some(other.clone())),
                 _ => {
@@ -802,18 +955,56 @@ impl Engine<'_, '_> {
         }
         let items = pairs(args, i, f)?;
         let scope = Scope { rc: &[], ..*s };
+        // A NONVISUAL filter applies to a plain group-by column only (not one a
+        // ROLLUPADDISSUBTOTAL rolls up; Desktop 2.160).
+        for at in &nonvisual {
+            let Some(Some(e)) = filters.get(*at) else {
+                return super::internal();
+            };
+            let t = self.table(e, &scope)?;
+            let rolled: HashSet<usize> = rollups
+                .iter()
+                .flat_map(|r| &r.pairs)
+                .flat_map(|p| p.at.iter().copied())
+                .collect();
+            let plain = |c: ColId| {
+                groups
+                    .iter()
+                    .enumerate()
+                    .any(|(gi, g)| *g == c && !rolled.contains(&gi))
+            };
+            if !self.tab_cols(&t).iter().all(|c| c.lin.is_some_and(plain)) {
+                return dax_error("NONVISUAL() filters a column that is not a group-by column");
+            }
+        }
         let fc = if filters.len() > 1 {
             self.calc_ctx(&filters, &scope)?
         } else {
             s.fc.child()
+        };
+        // ALLSELECTED restores the filter arguments except the NONVISUAL ones (Desktop 2.160)
+        let visual_fc = if nonvisual.is_empty() || !self.shadow {
+            None
+        } else {
+            let visual: Vec<Option<Expr>> = filters
+                .iter()
+                .enumerate()
+                .filter(|(at, _)| !nonvisual.contains(at))
+                .map(|(_, e)| e.clone())
+                .collect();
+            Some(if visual.len() > 1 {
+                self.calc_ctx(&visual, &scope)?
+            } else {
+                s.fc.child()
+            })
         };
         let mut cols: Vec<TCol> = Vec::new();
         for c in &groups {
             cols.push(TCol::of(*c));
         }
         // the subtotal flags come after every group-by column, as the engine returns them
-        for (_, name) in rollups.iter().flatten() {
-            cols.push(TCol::named(name.clone(), Some(DataType::Boolean)));
+        for p in rollups.iter().flat_map(|r| &r.pairs) {
+            cols.push(TCol::named(p.name.clone(), Some(DataType::Boolean)));
         }
         for (n, e) in &items {
             cols.push(TCol::named(n.clone(), self.static_type(e, 0)));
@@ -821,20 +1012,31 @@ impl Engine<'_, '_> {
         self.check_names(&cols, f)?;
         let saved = std::mem::replace(&mut self.group_cols, groups.clone());
         // In a query, `ALLSELECTED` restores the context with the filter arguments.
-        let saved_outer = self
-            .shadow
-            .then(|| std::mem::replace(&mut self.outer, fc.child()));
-        // the detail level, then the subtotal levels: a `ROLLUPADDISSUBTOTAL` of n columns rolls
-        // up its last 1, 2 … n columns (Desktop 2.160), and several of them cross their levels.
-        // A level's rows have its rolled-up columns blank and their flag columns TRUE.
-        let mut levels: Vec<Vec<usize>> = vec![Vec::new()];
-        for pairs in &rollups {
+        let saved_outer = self.shadow.then(|| {
+            let shown = visual_fc.as_ref().map_or_else(|| fc.child(), super::FCtx::child);
+            std::mem::replace(&mut self.outer, shown)
+        });
+        // the detail level, then the subtotal levels: a `ROLLUPADDISSUBTOTAL` of n groups rolls
+        // up its last 1, 2 … n groups (Desktop 2.160), and several of them cross their levels.
+        // A level's rows have its rolled-up columns blank and their flag columns TRUE. A group's
+        // level filter applies to the rows of its level only (it is the last group not rolled
+        // up), a grand total filter where every group of its `ROLLUPADDISSUBTOTAL` is rolled up
+        // (Desktop 2.160).
+        let mut levels: Vec<(Vec<usize>, Vec<&Expr>)> = vec![(Vec::new(), Vec::new())];
+        for r in &rollups {
             let mut next = Vec::new();
-            for level in &levels {
-                for keep in (0..=pairs.len()).rev() {
-                    let mut l = level.clone();
-                    l.extend(pairs.iter().skip(keep).map(|(at, _)| *at));
-                    next.push(l);
+            for (rolled, extra) in &levels {
+                for keep in (0..=r.pairs.len()).rev() {
+                    let mut l = rolled.clone();
+                    let mut x = extra.clone();
+                    for p in r.pairs.iter().skip(keep) {
+                        l.extend(p.at.iter().copied());
+                    }
+                    match keep.checked_sub(1) {
+                        Some(last) => x.extend(r.pairs.get(last).and_then(|p| p.filter)),
+                        None => x.extend(r.grand),
+                    }
+                    next.push((l, x));
                 }
             }
             if next.len() > MAX_ROLLUP_LEVELS {
@@ -865,7 +1067,17 @@ impl Engine<'_, '_> {
         let width = cols.len();
         let result = (|| -> Result<Vec<Vec<V>>, Fail> {
             let mut rows = Vec::new();
-            for rolled in levels {
+            for (rolled, extra) in levels {
+                // the level's own filters, after the filter arguments
+                let level_fc;
+                let fc = if extra.is_empty() {
+                    &fc
+                } else {
+                    let mut all: Vec<&Expr> = filters.iter().flatten().collect();
+                    all.extend(extra);
+                    level_fc = self.calc_ctx_with(&all, Vec::new(), &scope)?;
+                    &level_fc
+                };
                 let active: Vec<ColId> = groups
                     .iter()
                     .enumerate()
@@ -873,10 +1085,16 @@ impl Engine<'_, '_> {
                     .map(|(_, c)| *c)
                     .collect();
                 self.group_cols = active.clone();
-                let combos = self.combos(&fc, &active, true)?;
+                // the facts matching no row of a table whose blank row View as hides still
+                // group under blank for the measures (Desktop 2.160)
+                let shown = self.show_hidden_blank;
+                self.show_hidden_blank = shown || !items.is_empty();
+                let combos = self.combos(fc, &active, true);
+                self.show_hidden_blank = shown;
+                let combos = combos?;
                 // the sums of several columns in one pass
                 let sums: Vec<_> = direct.iter().flatten().copied().collect();
-                self.prefetch_sums(&sums, &fc, &active)?;
+                self.prefetch_sums(&sums, fc, &active)?;
                 let nv = direct.iter().flatten().count();
                 let nc = combos.len();
                 charges.push(self.charge_bytes(
@@ -886,9 +1104,9 @@ impl Engine<'_, '_> {
                 let mut vectors: Vec<Option<Vec<V>>> = Vec::with_capacity(items.len());
                 for (d, e) in direct.iter().zip(&unwrapped) {
                     vectors.push(match d {
-                        Some((agg, c)) => self.vector_agg(*agg, *c, &fc, &active, &combos)?,
+                        Some((agg, c)) => self.vector_agg(*agg, *c, fc, &active, &combos)?,
                         // a row iterator over a fact: every cell from one grouped scan
-                        None => self.vector_iter(e, s, &fc, &active, &combos, 0)?,
+                        None => self.vector_iter(e, s, fc, &active, &combos, 0)?,
                     });
                 }
                 // every item computed by grouped scans: no filter context per combination
@@ -919,8 +1137,8 @@ impl Engine<'_, '_> {
                             row.push(self.value_of_code(*c, code)?);
                         }
                     }
-                    for (at, _) in rollups.iter().flatten() {
-                        row.push(V::Bool(rolled.contains(at)));
+                    for p in rollups.iter().flat_map(|r| &r.pairs) {
+                        row.push(V::Bool(p.at.first().is_some_and(|at| rolled.contains(at))));
                     }
                     let inner = Scope {
                         fc: &sub,
@@ -961,6 +1179,83 @@ impl Engine<'_, '_> {
         }
         let cacheable = direct.iter().all(Option::is_some) || self.pure_args(args);
         Ok((Tab::tuples(cols, result?), cacheable))
+    }
+
+    /// The arguments of a `ROLLUPADDISSUBTOTAL` in `SUMMARIZECOLUMNS`: `[grand total filter,]`
+    /// then groups (a column or a `ROLLUPGROUP` of columns, added to `groups`), each followed by
+    /// its flag column's name and an optional level filter.
+    fn rollup_arg<'e>(
+        &mut self,
+        ra: &'e [Option<Expr>],
+        groups: &mut Vec<ColId>,
+        s: &Scope,
+    ) -> Result<Rollup<'e>, Fail> {
+        let f = "ROLLUPADDISSUBTOTAL";
+        let mut out = Rollup {
+            grand: None,
+            pairs: Vec::new(),
+        };
+        let mut k = 0usize;
+        if let Some(first) = arg(ra, 0)
+            && !is_group(first)
+        {
+            if !self.is_table_expr(first, s.env) {
+                return dax_error(format!("{f}(): expected a group-by column or a filter table"));
+            }
+            out.grand = Some(first);
+            k = 1;
+        }
+        while let Some(g) = arg(ra, k) {
+            let cols: Vec<&Expr> = match g {
+                Expr::Column { .. } => vec![g],
+                Expr::Call { name, args: ga, .. } if name.eq_ignore_ascii_case("ROLLUPGROUP") => {
+                    ga.iter().flatten().collect()
+                }
+                _ => return dax_error(format!("{f}(): expected a group-by column or ROLLUPGROUP()")),
+            };
+            if cols.is_empty() {
+                return dax_error("ROLLUPGROUP() needs a column");
+            }
+            let mut at = Vec::with_capacity(cols.len());
+            for c in cols {
+                let Expr::Column { .. } = c else {
+                    return dax_error("ROLLUPGROUP(): expected columns");
+                };
+                let c = self.col_arg(c, &[], f)?;
+                if groups.contains(&c) {
+                    return dax_error("SUMMARIZECOLUMNS(): a group-by column is given twice");
+                }
+                at.push(groups.len());
+                groups.push(c);
+            }
+            let Some(Expr::Str { value, .. }) = arg(ra, k.saturating_add(1)) else {
+                return dax_error(format!(
+                    "{f}(): each group-by column is followed by the name of its subtotal column"
+                ));
+            };
+            k = k.saturating_add(2);
+            let filter = match arg(ra, k) {
+                Some(x) if !is_group(x) => {
+                    if !self.is_table_expr(x, s.env) {
+                        return dax_error(format!("{f}(): expected a group-by column or a filter table"));
+                    }
+                    k = k.saturating_add(1);
+                    Some(x)
+                }
+                _ => None,
+            };
+            out.pairs.push(RollupPair {
+                at,
+                name: value.clone(),
+                filter,
+            });
+        }
+        if out.pairs.is_empty() {
+            return dax_error(format!(
+                "{f}() needs a group-by column and the name of its subtotal column"
+            ));
+        }
+        Ok(out)
     }
 
     fn generate_series(&mut self, args: &[Option<Expr>], s: &Scope) -> Result<Tab, Fail> {
@@ -1068,9 +1363,13 @@ impl Engine<'_, '_> {
             return Ok(subset(&t, &[]));
         }
         let take = if n >= len as f64 { len } else { n as usize };
+        // the rows of a table with subtotals keep their levels, with the columns the order keys
+        // read (`preview_eval_levels.rs`)
+        let order: Vec<&Expr> = keys_of.iter().map(|(e, _)| *e).collect();
         if keys_of.is_empty() {
             let picked: Vec<usize> = (0..take).collect();
-            return Ok(subset(&t, &picked));
+            let out = subset(&t, &picked);
+            return self.keep_levels(&t, out, Some(&picked), &order);
         }
         // the keys: columns of the table when they are (read in place), else evaluated per row
         let direct = self.tuple_keys(&t, &keys_of);
@@ -1135,7 +1434,8 @@ impl Engine<'_, '_> {
             }
             None => top_rows((0..len).collect(), take, &cmp),
         };
-        Ok(subset(&t, &picked))
+        let out = subset(&t, &picked);
+        self.keep_levels(&t, out, Some(&picked), &order)
     }
 
     /// The positions of the `TOPN` order keys in a table of values when each is one of its

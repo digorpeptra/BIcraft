@@ -19,7 +19,8 @@ import { Card, model, withLook } from "./runtime/formatting";
 import { Interactions, Target } from "./runtime/interactions";
 import { clear, landingText, showLanding, showMessage } from "./runtime/landing";
 import { decorate, freshData, hostTheme, lookSvg, motionAllowed } from "./runtime/paint";
-import { lookOf } from "./runtime/style";
+import { Look, lookOf } from "./runtime/style";
+import { TextShown, textOf, withText } from "./runtime/textsettings";
 import { joinNames, langOf, pick } from "./runtime/strings";
 import { TooltipItem, tooltipText } from "./runtime/tooltips";
 
@@ -49,6 +50,8 @@ export interface Def {
     /** The rows whose selection ids select a unit (all of them, or one row of a category value). */
     idRows(u: Unit): number[];
     cards(o: any, locale: string): Card[];
+    /** The text elements it draws as the Format pane's text cards show them (`o` with `$text`, docs/formats/bicraft-visuals-format-gaps.md). */
+    shown(o: any, k: Look): { [part: string]: TextShown };
 }
 
 /** A one-row unit's tooltip: each field of the row, written with its format string. */
@@ -92,6 +95,21 @@ function element(p: Prim, outline: boolean, c: Contrast | null): Element | null 
             return el("line", { x1: p.x1, y1: p.y1, x2: p.x2, y2: p.y2, stroke: p.stroke, "stroke-width": p.width });
         case "path":
             return el("polyline", { points: pts(p.points), fill: "none", stroke: p.stroke, "stroke-width": p.width, "stroke-linejoin": "round", "stroke-linecap": "round" });
+        case "poly": {
+            // a violin or a notched box
+            const attrs: { [k: string]: any } = { points: pts(p.points), fill: p.fill, "fill-opacity": p.opacity };
+            if (outline && c) {
+                // high contrast: a box's fill as an outline over the background
+                attrs.fill = c.background;
+                attrs["fill-opacity"] = 1;
+                attrs.stroke = c.foreground;
+                attrs["stroke-width"] = 1;
+            } else if (typeof p.stroke === "string") {
+                attrs.stroke = p.stroke;
+                attrs["stroke-width"] = 1;
+            }
+            return el("polygon", attrs);
+        }
         case "circle":
             return el("circle", { cx: p.cx, cy: p.cy, r: Math.max(p.r, 0), fill: p.fill, "fill-opacity": p.opacity });
         case "text": {
@@ -129,6 +147,8 @@ export class BVisual implements IVisual {
     public update(options: VisualUpdateOptions): void {
         const dataView: any = options.dataViews ? options.dataViews[0] : undefined;
         this.options = plainObjects(dataView && dataView.metadata ? dataView.metadata.objects : undefined);
+        // the text cards' settings, which the layout reads as `$text`
+        this.options.$text = textOf(dataView && dataView.metadata ? dataView.metadata.objects : undefined);
         // the report theme's colours, which BIcraft's look follows by default
         const theme = hostTheme(this.host);
         this.theme = theme;
@@ -204,7 +224,8 @@ export class BVisual implements IVisual {
     public getFormattingModel(): powerbi.visuals.FormattingModel {
         const o = Object.assign({}, this.options, { $theme: this.theme });
         const style = o.style && typeof o.style === "object" ? o.style : {};
-        return model(withLook(this.def.cards(o, this.locale), this.locale, lookOf(style, this.theme), style.palette)) as any;
+        const k = lookOf(style, this.theme);
+        return model(withLook(withText(this.def.cards(o, this.locale), this.locale, this.def.shown(o, k)), this.locale, k, style.palette)) as any;
     }
 
     /** One selection id per unit (several for a unit of many category values), none without a host or the id column. */

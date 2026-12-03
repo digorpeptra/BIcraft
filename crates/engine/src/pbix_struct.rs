@@ -88,11 +88,27 @@ pub(crate) fn write_model(
     let editor = DataModelEditor::open(&part_bytes, &bicraft_pbix::DataModelLimits::default())
         .map_err(|e| e.to_string())?;
     let changes = editor.changes(model);
+    // the calculated tables that read a table given new rows are recalculated over them, as a
+    // refresh recalculates them; one BIcraft cannot evaluate keeps its stored rows
+    let fed: Vec<String> = changes.tables_needing_data().cloned().collect();
+    let readers = crate::query_steps::calculated_readers(model, &fed);
+    let gathered =
+        |ch: &bicraft_pbix::structural::Changes| gather(ch, model, &editor, &part_bytes, &Load::files(root));
     let bytes = if changes.is_empty() {
         editor.write(model, &StructuralData::default())
     } else {
-        let g = gather(&changes, model, &editor, &part_bytes, &Load::files(root))?;
-        editor.write_partitioned(&g.model, &g.data, &g.partitions, None)
+        let refreshed = if readers.is_empty() {
+            None
+        } else {
+            gathered(&editor.changes_refreshing(model, &readers)).ok()
+        };
+        match refreshed {
+            Some(g) => editor.write_refreshed(&g.model, &g.data, &g.partitions, &readers, None),
+            None => {
+                let g = gathered(&changes)?;
+                editor.write_partitioned(&g.model, &g.data, &g.partitions, None)
+            }
+        }
     }
     .map_err(|e| e.to_string())?;
     let name = part.name.clone();
@@ -164,6 +180,8 @@ pub(crate) struct Load<'a> {
     pub root: Option<&'a Path>,
     /// Connectors `model.refresh` allows (Databricks); none for a save.
     pub connectors: bicraft_data::connect::Connectors,
+    /// The user's privacy levels (`Session::privacy`); none for a save, which reads files only.
+    pub privacy: crate::source_settings::UserPrivacy,
     /// The clock of the refresh (ms since 1899-12-30 UTC) the M clock functions read; `None`:
     /// the time of each evaluation.
     pub clock: Option<i64>,
@@ -195,7 +213,7 @@ impl<'a> Load<'a> {
         expr: &str,
         limits: bicraft_data::Limits,
     ) -> bicraft_data::SourceOptions {
-        let mut o = crate::datasrc::source_options(Some(m), table, expr, self.root, limits);
+        let mut o = crate::datasrc::source_options(Some(m), &self.privacy, table, expr, self.root, limits);
         o.connectors = self.connectors.clone();
         if let Some(clock) = self.clock {
             o.clock_utc_ms = Some(clock);
@@ -1189,16 +1207,21 @@ fn parse_type(name: &str) -> Result<DataType, String> {
 
 /// The data a `table.import` / `table.set_data` call describes, and the partition that holds it.
 /// An `m` query runs in bicraft's Power Query evaluator with the model's culture and shared
-/// queries, reading files only under `root`.
+/// queries, reading files only under `ld.root`, with `ld`'s connectors and privacy levels.
 fn import_source(
     p: &Value,
     table: &str,
     model: &SemanticModel,
-    root: Option<&Path>,
+    ld: Load<'_>,
     stored: Option<&[u8]>,
     csv_file: Option<&Path>,
-    connectors: bicraft_data::connect::Connectors,
 ) -> Result<(TableData, usize, Partition), String> {
+    let Load {
+        root,
+        connectors,
+        privacy,
+        ..
+    } = ld;
     let given: Vec<&str> = ["csv", "m", "dax"]
         .into_iter()
         .filter(|k| p.get(*k).is_some_and(|v| !v.is_null()))
@@ -1266,7 +1289,7 @@ fn import_source(
         }
         "m" => {
             let m = str_param(p, "m")?.to_string();
-            let mut opts = crate::datasrc::source_options(Some(model), table, &m, root, limits);
+            let mut opts = crate::datasrc::source_options(Some(model), &privacy, table, &m, root, limits);
             let loaded = if connectors.is_empty() {
                 // The rows are only counted (the save loads them again): a CSV file on the fast
                 // path is read region by region and never held whole.
@@ -1397,10 +1420,14 @@ pub(crate) fn import(s: &mut Session, p: &Value, replace: bool, must_exist: bool
             p,
             &name,
             model(s)?,
-            root.as_deref(),
+            Load {
+                root: root.as_deref(),
+                connectors,
+                privacy: s.privacy.clone(),
+                ..Load::default()
+            },
             backup.as_deref(),
             csv_file.as_deref(),
-            connectors,
         )?
     };
     let calculated = partition.source_type == "calculated";

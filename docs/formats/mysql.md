@@ -1,0 +1,179 @@
+# MySQL connector (client/server protocol, as implemented in `crates/mysql`)
+
+Status: implemented 2026-12-02 (G21). `MySQL.Database(server, database [, options])` in BIcraft's
+Power Query evaluator, over MySQL's classic client/server protocol on TCP, encrypted with TLS by
+default, signing in with a user name and password. Opt-in like the other database connectors
+([data-sources.md](data-sources.md), *Connectors*): it runs only for
+`allow_connectors: ["mysql"]` (CLI `--allow-connector mysql`).
+
+**Sources.** Public documentation only: the MySQL Source Code Documentation's *Client/Server
+Protocol* pages on dev.mysql.com (*MySQL Packets*, *Basic Data Types* (fixed and length-encoded
+integers and strings), *Connection Phase* (`Protocol::HandshakeV10`, `Protocol::SSLRequest`,
+`Protocol::HandshakeResponse41`, `Protocol::AuthSwitchRequest`, `Protocol::AuthMoreData`),
+*Authentication Methods* (`mysql_native_password`, `caching_sha2_password` and its *Caching_sha2
+authentication exchanges*), *Capabilities Flags*, *OK_Packet*, *ERR_Packet*, *EOF_Packet*,
+*Text Protocol* (`COM_QUERY`, *Text Resultset*, `Protocol::ColumnDefinition41`, *Text Resultset
+Row*), `enum_field_types` and the column definition flags); the MySQL Reference Manual's *Data
+Types* chapter (the text form of each type), `INFORMATION_SCHEMA.TABLES`, identifier quoting,
+hexadecimal literals and character set introducers; Microsoft Learn's *Power Query MySQL
+database connector* page and the Power Query M reference page `MySQL.Database` (the function,
+its options, the authentication kinds, the supported capabilities). MySQL's own client libraries
+and connectors (GPL) were not read; no GPL code or crate is used. The tests run against a
+scripted server of our own (`crates/mysql/src/fake.rs`) and once against a real MySQL server
+(below).
+
+## The function
+
+`MySQL.Database(server, database [, options])`:
+
+- **Server**: `host`, `host:port`, `[v6]:port` or a bare IPv6 address; port 3306 by default
+  (the M reference: "the port may be optionally specified with the server, separated by a
+  colon"). Credentials and privacy levels key it as `host:port` in lower case.
+- **Options** (names from the M reference):
+
+| Option | BIcraft |
+|---|---|
+| `Query` | the native statement, run as written; its first result set is the table (a statement without one, such as `SET`, is skipped) |
+| `CommandTimeout` | the longest wait for an answer (1 s to 24 h; default 10 minutes, as the reference says) |
+| `ConnectionTimeout` | the longest wait for the connection (1 s to 24 h; default 15 s) |
+| `TreatTinyAsBoolean` | default true: a `TINYINT(1)` column is `logical`; false: a whole number |
+| `ReturnSingleDatabase` | default false: the tables of every database the user sees; true: those of `database` only |
+| `CreateNavigationProperties`, `NavigationPropertyNameGenerator` | accepted, not used (no relationship columns) |
+| `Encoding` | `null` or `TextEncoding.Utf8` only (statements are sent in UTF-8); any other is an error |
+| `OldGuids`, `HierarchicalNavigation` | `false` accepted; `true` is an error (not implemented) |
+
+Any other option is an error. Learn lists the authentication kinds Windows, Database and Basic;
+BIcraft signs in with a user name and password (Database / Basic), never with Windows
+authentication.
+
+## Navigation
+
+One listing statement over `information_schema.TABLES` (`TABLE_SCHEMA`, `TABLE_NAME`,
+`TABLE_TYPE`), which shows only the tables a user has privileges on: every database but
+`information_schema`, `mysql`, `performance_schema` and `sys`, or with `ReturnSingleDatabase =
+true` only `TABLE_SCHEMA = DATABASE()`. Each row has `Name` (`database.table`), `Schema` (the
+database), `Item` and `Kind` (`View` for `VIEW`, else `Table`), the navigation shape of
+`Sql.Database` and `PostgreSQL.Database`: `Source{[Schema="shop",Item="orders"]}[Data]`. The
+Get data Navigator writes that step (`source.navigate {kind: "mysql", server, database,
+query?}`). Stored functions, which the M reference also lists, are not. A table's columns come
+from `SELECT * FROM `db`.`table` LIMIT 0` (column definitions, no rows). This shape was **not
+compared with what Desktop writes** (Desktop's MySQL connector needs Oracle's Connector/NET,
+which is not installed on the test machine).
+
+## Connection
+
+| Step | What BIcraft sends / accepts |
+|---|---|
+| TCP | to the host and port of the query only |
+| Handshake | protocol version 10 only; the server must offer `CLIENT_PROTOCOL_41`, `CLIENT_SECURE_CONNECTION` and `CLIENT_PLUGIN_AUTH` (MySQL 5.5 and later); an `ERR_Packet` in its place is the server's error |
+| TLS | by default: the server must offer `CLIENT_SSL`, else the connection is refused; BIcraft sends `SSLRequest` and runs rustls (TLS 1.2 or 1.3) on the bare stream, checking the certificate against the Mozilla roots of `webpki-roots` plus `BICRAFT_MYSQL_CA_FILE` (PEM); `BICRAFT_MYSQL_TRUST_SERVER_CERTIFICATE=1` accepts any certificate (a server's self-generated one); `BICRAFT_MYSQL_ENCRYPT=0` connects without TLS |
+| Capabilities | `LONG_PASSWORD`, `LONG_FLAG`, `CONNECT_WITH_DB`, `PROTOCOL_41`, `TRANSACTIONS`, `SECURE_CONNECTION`, `MULTI_STATEMENTS`, `MULTI_RESULTS`, `PLUGIN_AUTH`, `PLUGIN_AUTH_LENENC_CLIENT_DATA` (those the server offers), `SSL` with TLS; never `LOCAL_FILES`, and a `LOAD DATA LOCAL` request (`0xFB`) is refused; not `DEPRECATE_EOF` (result sets end with `EOF_Packet`s) |
+| Collation | `utf8mb4_general_ci` (id 45): results come in UTF-8 |
+| Sign-in | the method the handshake names, then any `AuthSwitchRequest`: `mysql_native_password` (`SHA1(password) XOR SHA1(nonce + SHA1(SHA1(password)))`), `caching_sha2_password` (fast path `SHA256(password) XOR SHA256(SHA256(SHA256(password)) + nonce)`; after `0x01 0x04`, the full path, the password itself, sent only inside TLS), `sha256_password` and `mysql_clear_password` (the password, inside TLS only). Without TLS, the full path is refused with an explanation (the RSA exchange that protects it on plain connections is not implemented); other methods (Kerberos, LDAP SASL, PAM, …) are refused |
+| Queries | `COM_QUERY` (text protocol); the answer is read to its end: `OK_Packet`s, result sets (column count, `ColumnDefinition41`s, EOF, text rows, EOF) chained by `SERVER_MORE_RESULTS_EXISTS`, or an `ERR_Packet` |
+| End | `COM_QUIT` when the connection is dropped |
+
+A server error is the M error `MySQL: <code> (<SQLSTATE>): <message>` (a `DataSource.Error`,
+catchable with `try`); SQLSTATE class `28` or error 1045 is a credentials error.
+
+**Hostile answers.** A payload (its 16 MiB packets joined) is at most 512 MiB and a value
+256 MiB; every length and every sequence id is checked before it is used, and buffers grow only
+with bytes that arrived; a result over the evaluator's `max_rows` is an error; an answer out of
+order, cut short, a row with more values than columns, a column count outside 1–4096 or an
+invalid length-encoded integer is an error and the connection is dropped, never reused. The
+fuzz smoke test `mysql_packets` ([fuzzing.md](../fuzzing.md)) runs mutated handshakes, sign-ins
+and result sets through the parsers and every decoder.
+
+## Types
+
+From the column definition: the type code (`enum_field_types`), the `UNSIGNED` and `BINARY`
+flags, the collation id (63 is binary) and the length. Values come as text, `BIT` as its bytes
+(big-endian).
+
+| MySQL | M type | Folded comparisons |
+|---|---|---|
+| `TINYINT(1)` (`BOOL`), with `TreatTinyAsBoolean` | `logical` (any value but 0 is true) | none |
+| `TINYINT` | `Int8.Type` (`Int16.Type` unsigned) | all |
+| `SMALLINT`, `YEAR` | `Int16.Type` (`SMALLINT UNSIGNED`: `Int32.Type`) | all |
+| `MEDIUMINT` | `Int32.Type` | all |
+| `INT` | `Int32.Type` (unsigned: `Int64.Type`) | all |
+| `BIGINT` | `Int64.Type` | all |
+| `BIGINT UNSIGNED` | `Decimal.Type` (up to 18446744073709551615, the exact text) | all |
+| `DECIMAL`, `NUMERIC` | `Decimal.Type` (the exact text) | all |
+| `FLOAT` | `Single.Type` | none (single precision) |
+| `DOUBLE` | `Double.Type` | all |
+| `BIT(1)` | `logical` | none |
+| `BIT(2)`–`BIT(63)` | `Int64.Type` | none |
+| `BIT(64)` | `Decimal.Type` | none |
+| `DATE` | `date`; a zero date (`0000-00-00`, a zero month or day) is null | all (`DATE 'YYYY-MM-DD'`) |
+| `DATETIME`, `TIMESTAMP` | `datetime` (milliseconds; `TIMESTAMP` in the session's time zone); a zero date is null | none |
+| `TIME` | `time`; a value outside 00:00:00–23:59:59 (MySQL's `TIME` spans ±838 hours) is an error naming the column | none |
+| `CHAR`, `VARCHAR`, `TEXT` types, `ENUM`, `SET`, `JSON` | `text` | none (see below) |
+| `BINARY`, `VARBINARY`, `BLOB` types, `GEOMETRY`, `VECTOR` | `binary` | none |
+| the `NULL` type | `any` | none |
+
+Text is never compared or grouped at the source: MySQL's usual collations ignore case (and
+accents), and its `_bin` collations ignore trailing spaces, so a filter, sort, group or join on
+a text column runs in BIcraft, with M's ordinal comparison. The mapping follows the protocol and
+the values; it was **not compared with Desktop's MySQL connector**, whose own mapping Learn does
+not document.
+
+## SQL and folding
+
+Selection, removal, filters, lists (`IN`), `Table.FirstN` (`LIMIT n`), sorts, groups (integer
+sums as `CAST(SUM(x) AS SIGNED)`, MySQL summing integers as `DECIMAL`; `COUNT`; without keys
+`HAVING COUNT(*) > 0`) and left joins fold into one `SELECT`, with the rules of *Query
+folding* ([data-sources.md](data-sources.md)). MySQL sorts nulls first ascending and last
+descending, M's order, so sorts carry no null clause. Identifiers are in backticks (doubled
+inside); constants are written so they read the same under any `sql_mode` (`ANSI_QUOTES`,
+`NO_BACKSLASH_ESCAPES`): numbers, `TRUE`/`FALSE`, `DATE 'YYYY-MM-DD'` (years 1–9999; another
+year is an error), text as `_utf8mb4 X'…'` (its UTF-8 bytes in hexadecimal). View native query
+shows that `SELECT`, or the `[Query=…]` text as written. `Value.NativeQuery` is not supported.
+Desktop offers MySQL for import only (Learn's supported capabilities); BIcraft's DirectQuery (`view.set_direct_query
+{allow_connectors: ["mysql"]}`) runs on it too: visuals answered from folded groups give the values
+of the rows (an engine test against the fake server).
+
+## Credentials
+
+`source.credentials {kind: "mysql", server, user, password}` (or `clear`) keeps a user name and
+password per server in the session's memory only; without one, `BICRAFT_MYSQL_USER` and
+`BICRAFT_MYSQL_PASSWORD`. The password is never written, logged, returned, shown in `Debug` or
+put in an error. `source.settings` lists the server with the credential kind `database`;
+`source.privacy {kind: "mysql"}` sets its level, and the firewall treats it as a source of kind
+`mysql` named by its server text as written. Home › Get data › MySQL database takes the server,
+the database, an optional SQL statement, a user and a password; Data source settings edits or
+clears the user and password.
+
+## Tested
+
+Unit tests (framing and split packets, length-encoded integers, error packets, both scrambles
+checked the way a server checks them, the type kinds and every value form, the SQL), 9 tests
+against the fake server (Desktop's navigation step loaded with every type, the values and M
+types at the source, one folded `SELECT` for the common steps, the listing, `ReturnSingleDatabase`
+and a multi-statement `[Query=…]`, every sign-in method with and without TLS and with
+authentication switches both ways, refused sign-ins and connections, server errors as M errors,
+row caps and hostile answers), the fuzz smoke test, 4 engine tests (credentials, Navigator,
+preview, load, refresh, folding indicators, native query, privacy, refusals, DirectQuery groups) and one Get data UI
+test. Seen failing first: asking for `LOCAL_FILES`, or sending the full-path password without
+TLS, turns the fake-server tests red.
+
+The opt-in live test `real_server_opt_in` in `crates/mysql/tests/fake_mysql.rs` runs when
+`BICRAFT_MYSQL_TEST_SERVER` is set (with `BICRAFT_MYSQL_USER`, `BICRAFT_MYSQL_PASSWORD`,
+optionally `BICRAFT_MYSQL_TEST_DATABASE`, default `bicraft_test`, which must exist, and the TLS
+variables above): it creates and drops `bicraft_live_types` (27 columns of the types above),
+checks the M types and values, and runs a folded filter and group through the evaluator. Run on
+2026-12-02 on Linux (WSL Ubuntu) against MySQL 8.4.13 (Ubuntu's `mysql-server-core` package, a
+private instance on 127.0.0.1 stopped and deleted afterwards): with TLS and its self-generated
+certificate (`BICRAFT_MYSQL_TRUST_SERVER_CERTIFICATE=1`) for a `caching_sha2_password` user
+(full path, then fast path) and a `mysql_native_password` user, and without TLS for both (the
+fast path of the cached user); all passed. After `FLUSH PRIVILEGES` emptied the server's cache,
+the `caching_sha2_password` user without TLS was refused with the explanation above, as
+designed.
+
+## Not done
+
+The RSA public-key exchange of `caching_sha2_password` and `sha256_password` on unencrypted
+connections; `OldGuids` and `HierarchicalNavigation`; stored functions in the navigation table;
+text folding (it would need a collation the column's comparisons match); `Value.NativeQuery`;
+MariaDB-specific sign-in methods (`ed25519`, `parsec`) and a test against MariaDB; compression;
+the error texts, the navigation shape and the type mapping against Desktop's connector.

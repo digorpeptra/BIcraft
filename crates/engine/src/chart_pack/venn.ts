@@ -1,17 +1,151 @@
 // BIcraft Venn (docs/formats/chart-pack.md "Venn diagram"): two to four sets read from an item
 // and set membership table, drawn as fixed overlapping circles, or four ellipses (the layout does not depend on
 // the counts, so it never moves; two sets can be drawn area-proportional) with the count of
-// items in each region. The TypeScript twin of
+// items in each region; five sets or more as a combination matrix (the eight largest sets, a
+// column per combination of sets holding items). The TypeScript twin of
 // crates/render/src/chart_pack/venn.rs.
 "use strict";
 
-import { Out, PAD, Prim, cellLabel, cellText, fmtFixed, legend, lookOfInput, optBool, optColor, optNum, optionsOf, poly, r2, rowsOf, text } from "./kit";
-import { blob, bold, color, minimal, pushCard, valueLabel } from "./runtime/style";
+import { Out, PAD, Prim, cellLabel, cellText, circle, dressed, est, fit, fmtFixed, legend, legendExtra, line, localNum, lookOfInput, optBool, optColor, optEnum, optNum, optionsOf, poly, r2, rowsOf, shownOr, text, textIn, unitText } from "./kit";
+import { Look, bar, blob, bold, color, dot, minimal, pushCard, valueLabel } from "./runtime/style";
+import { TextOpts } from "./spec";
 
 /** Most membership rows read. */
 export const MAX_ROWS = 5000;
 /** Most distinct sets counted (four are drawn). */
 export const MAX_SETS = 50;
+
+/** Most sets the combination matrix draws (five sets or more). */
+export const MATRIX_SETS = 8;
+/** Most combinations (columns) the matrix draws. */
+export const MATRIX_COMBOS = 40;
+
+/** The note of what is left out: `more` sets, `cut` combinations. */
+function leftOut(more: number, cut: number, fr: boolean): string {
+    const parts: string[] = [];
+    if (more > 0) {
+        parts.push(fr ? (more === 1 ? "1 autre ensemble non dessiné" : `${more} autres ensembles non dessinés`) : more === 1 ? "1 more set not drawn" : `${more} more sets not drawn`);
+    }
+    if (cut > 0) {
+        parts.push(fr ? (cut === 1 ? "1 autre combinaison non dessinée" : `${cut} autres combinaisons non dessinées`) : cut === 1 ? "1 more combination not drawn" : `${cut} more combinations not drawn`);
+    }
+    return parts.join("; ");
+}
+
+/**
+ * Five sets or more as a combination matrix (docs/formats/chart-pack.md "Venn diagram"): the
+ * eight largest sets as rows (name, size bar), each combination of sets that holds items as a
+ * column (its bar, its count, a dot per set, filled for the sets it is in), largest first.
+ */
+function matrix(sets: VennSet[], colors: string[], lk: Look, tl: TextOpts, tg: TextOpts, showCounts: boolean, fr: boolean, w: number, h: number): Out {
+    const out: Out = { prims: [], hits: [] };
+    const p = out.prims;
+    // the eight largest sets (ties: the first seen), in the order they were seen
+    const ranked = sets.map((s, i) => i);
+    ranked.sort((a, b) => sets[b].items.size - sets[a].items.size || a - b);
+    const drawn = ranked.slice(0, MATRIX_SETS).sort((a, b) => a - b);
+    const more = sets.length - drawn.length;
+    const n = drawn.length;
+    const masks = new Map<string, number>();
+    for (let j = 0; j < n; j++) {
+        sets[drawn[j]].items.forEach((item) => {
+            masks.set(item, (masks.get(item) || 0) | (1 << j));
+        });
+    }
+    const counts = new Array<number>(1 << MATRIX_SETS).fill(0);
+    masks.forEach((m) => {
+        counts[m] += 1;
+    });
+    // the combinations holding items, largest first (ties: the smaller mask)
+    const combos: number[][] = [];
+    for (let m = 1; m < counts.length; m++) {
+        if (counts[m] > 0) {
+            combos.push([m, counts[m]]);
+        }
+    }
+    combos.sort((a, b) => b[1] - a[1] || a[0] - b[0]);
+    const colorOf = (j: number) => (j < colors.length ? colors[j] : color(lk, j));
+    pushCard(p, lk, w, h);
+    const ns = tg.set.size;
+    const ax = PAD;
+    const aw = w - 2 * PAD;
+    const ay = PAD + 2;
+    // the names' column, the sizes' bars, then the combinations' columns
+    let widest = 0;
+    for (const d of drawn) {
+        widest = Math.max(widest, est(sets[d].name, ns));
+    }
+    const lw = Math.min(widest + 6, aw * 0.3);
+    const sw = Math.min(aw * 0.15, 60);
+    const mx = ax + lw + sw + 6;
+    const avail = ax + aw - mx;
+    const fits = avail > 0 ? Math.floor(avail / 12) : 0;
+    const shown = Math.min(combos.length, fits, MATRIX_COMBOS);
+    const cut = combos.length - shown;
+    const note = leftOut(more, cut, fr);
+    if (note !== "") {
+        p.push(text(PAD, h - PAD - 6, note, lk.tick, lk.text, "start"));
+    }
+    const ah = h - ay - PAD - (more > 0 || cut > 0 ? 14 : 0);
+    if (shown === 0 || n === 0 || ah < 40) {
+        return out;
+    }
+    const rh = Math.min((ah * 0.55) / n, 18);
+    const my = ay + ah - rh * n;
+    const size = tl.set.size;
+    const bt = ay + (showCounts ? size + 4 : 0);
+    const bb = my - 4;
+    if (bb - bt < 8) {
+        return out;
+    }
+    const cw = Math.min(avail / shown, 28);
+    const most = Math.max(combos.length > 0 ? combos[0][1] : 1, 1);
+    const lang = fr ? "fr" : "en";
+    const rowY = (j: number) => my + rh * (j + 0.5);
+    for (let c = 0; c < shown; c++) {
+        const m = combos[c][0];
+        const count = combos[c][1];
+        const xc = mx + cw * (c + 0.5);
+        const bw = cw * 0.6;
+        const bh = (count / most) * (bb - bt);
+        const y = bb - bh;
+        out.hits.push({ row: -1, prim: p.length, region: m, n: count });
+        p.push(bar(lk, xc - bw / 2, y, bw, bh, lk.text, "b"));
+        if (showCounts) {
+            const t = valueLabel(p, lk, xc, y, unitText(tl, count, most, lang, localNum(fmtFixed(count, 0), lang)), "n", 7, size);
+            p[t] = dressed(p[t], tl);
+            out.hits.push({ row: -1, prim: t, region: m, n: count });
+        }
+        // the dots: a line from the first set of the combination to its last, then a dot per set
+        const inside: number[] = [];
+        for (let j = 0; j < n; j++) {
+            if (m & (1 << j)) {
+                inside.push(j);
+            }
+        }
+        if (inside.length > 0 && inside[inside.length - 1] > inside[0]) {
+            p.push(line(xc, rowY(inside[0]), xc, rowY(inside[inside.length - 1]), lk.text, 2));
+        }
+        const r = Math.min(rh, cw) * 0.3;
+        for (let j = 0; j < n; j++) {
+            p.push(m & (1 << j) ? dot(lk, xc, rowY(j), r, colorOf(j), 1) : circle(xc, rowY(j), r, lk.grid, 1));
+        }
+    }
+    // a row per set: its name and a bar of its size, which select the set
+    let biggest = 1;
+    for (const d of drawn) {
+        biggest = Math.max(biggest, sets[d].items.size);
+    }
+    for (let j = 0; j < n; j++) {
+        const s = sets[drawn[j]];
+        const y = rowY(j);
+        p.push(dressed(text(ax + lw - 4, y, fit(s.name, ns, lw - 5.5), ns, lk.text, "end"), tg));
+        const bw = (s.items.size / biggest) * (sw - 4);
+        out.hits.push({ row: s.first, prim: p.length, set: j, n: s.items.size });
+        p.push(bar(lk, ax + lw, y - rh * 0.3, bw, rh * 0.6, colorOf(j), "l"));
+    }
+    return out;
+}
 
 interface VennSet {
     name: string;
@@ -85,9 +219,13 @@ export function layoutVenn(input: any, w: number, h: number): Out {
     const o = optionsOf(input);
     const lk = lookOfInput(input);
     const colors = [optColor(o, "color1", color(lk, 0)), optColor(o, "color2", color(lk, 1)), optColor(o, "color3", color(lk, 2)), optColor(o, "color4", color(lk, 3))];
-    const showCounts = optBool(o, "showCounts", true);
+    const tl = textIn(input, "labels", optNum(o, "fontSize", 8, 24, 12 + lk.value - 10), lk.label);
+    const tg = textIn(input, "legend", lk.name, lk.label);
+    const showCounts = shownOr(tl, optBool(o, "showCounts", true));
+    const showLegend = shownOr(tg, true);
+    const legendTop = optEnum(o, "legendPosition", ["Top", "Bottom"], "Top") === "Top";
     const proportional = optBool(o, "proportional", false);
-    const size = optNum(o, "fontSize", 8, 24, 12 + lk.value - 10);
+    const size = tl.set.size;
     const fr = input && input.lang === "fr";
     const out: Out = { prims: [], hits: [] };
     const sets: VennSet[] = [];
@@ -113,6 +251,10 @@ export function layoutVenn(input: any, w: number, h: number): Out {
     if (sets.length === 0) {
         return out;
     }
+    // five sets or more: the combination matrix, unless the four largest are asked for
+    if (sets.length >= 5 && optEnum(o, "manySets", ["matrix", "largest"], "matrix") === "matrix") {
+        return matrix(sets, colors, lk, tl, tg, showCounts, fr, w, h);
+    }
     // the four largest sets (ties: the first seen), in the order they were seen
     const ranked = sets.map((s, i) => i);
     ranked.sort((a, b) => sets[b].items.size - sets[a].items.size || a - b);
@@ -131,15 +273,20 @@ export function layoutVenn(input: any, w: number, h: number): Out {
     });
     const p = out.prims;
     pushCard(p, lk, w, h);
-    legend(p, lk, drawn.map((i) => sets[i].name), colors, PAD, PAD + 4, w - PAD);
+    // the legend's row (the sets' names): at the top, or at the bottom
+    const legendRow = showLegend ? 20 + legendExtra(lk, tg) : 0;
+    const bottom = legendTop ? 0 : legendRow;
+    if (showLegend) {
+        legend(p, lk, drawn.map((i) => sets[i].name), colors, PAD, legendTop ? PAD + 4 : h - PAD - legendRow + 4, w - PAD, tg);
+    }
     if (more > 0) {
         const note = fr ? (more === 1 ? "1 autre ensemble non dessiné" : `${more} autres ensembles non dessinés`) : more === 1 ? "1 more set not drawn" : `${more} more sets not drawn`;
-        p.push(text(PAD, h - PAD - 6, note, lk.tick, lk.text, "start"));
+        p.push(text(PAD, h - PAD - 6 - bottom, note, lk.tick, lk.text, "start"));
     }
     const ax = PAD;
     const aw = w - 2 * PAD;
-    const ay = PAD + 22;
-    const ah = h - ay - PAD - (more > 0 ? 14 : 0);
+    const ay = PAD + (legendTop ? legendRow : 0) + 2;
+    const ah = h - ay - PAD - (more > 0 ? 14 : 0) - bottom;
     if (aw < 16 || ah < 16) {
         return out;
     }
@@ -232,9 +379,14 @@ export function layoutVenn(input: any, w: number, h: number): Out {
         }
     }
     if (showCounts) {
+        let most = 0;
+        for (let m = 1; m < 16; m++) {
+            most = Math.max(most, counts[m]);
+        }
         for (let m = 1; m < 16; m++) {
             if (at[m].length === 2) {
-                const t = valueLabel(p, lk, at[m][0], at[m][1], fmtFixed(counts[m], 0), "c", 0, size);
+                const t = valueLabel(p, lk, at[m][0], at[m][1], unitText(tl, counts[m], most, fr ? "fr" : "en", localNum(fmtFixed(counts[m], 0), fr ? "fr" : "en")), "c", 0, size);
+                p[t] = dressed(p[t], tl);
                 out.hits.push({ row: -1, prim: t, region: m, n: counts[m] });
             }
         }

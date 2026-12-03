@@ -23,7 +23,8 @@ use crate::data::{Ctx, Dataset};
 use crate::look::Look;
 use crate::own_hits;
 use crate::spec::{
-    Domain, Prim, date_text, est, fmt_auto, fmt_fixed, inside, parse_iso, r2, text, tick_decimals,
+    Domain, Prim, TextOpts, date_text, dressed, est, fmt_auto, fmt_fixed, inside, local_num, parse_iso, r2,
+    text, text_opts, tick_decimals, unit_text,
 };
 
 #[path = "bvis_box.rs"]
@@ -101,13 +102,19 @@ impl Column {
         }
     }
 
-    /// Row `i` as a label: a date written with the column's format string (`date_label`), else
-    /// as [`Column::text`] writes it.
+    /// Row `i` as a label: a date written with the column's format string (`date_label`), a
+    /// number with the culture's marks, else as [`Column::text`] writes it.
     pub fn label(&self, i: usize) -> String {
-        if let Some(Cell::Text(s)) = self.cells.get(i)
-            && let Some(l) = parse_iso(s).and_then(|ms| crate::fmt::date_label(ms, &self.format, &self.lang))
-        {
-            return l;
+        match self.cells.get(i) {
+            Some(Cell::Text(s)) => {
+                if let Some(l) =
+                    parse_iso(s).and_then(|ms| crate::fmt::date_label(ms, &self.format, &self.lang))
+                {
+                    return l;
+                }
+            }
+            Some(Cell::Num(_)) => return local_num(&self.text(i), &self.lang),
+            _ => {}
         }
         self.text(i)
     }
@@ -339,24 +346,122 @@ pub(crate) fn path(points: &[(f64, f64)], stroke: &str, width: f64) -> Prim {
     }
 }
 
+/// A filled polygon (a violin, a notched box).
+pub(crate) fn poly(points: &[(f64, f64)], fill: &str, opacity: f64) -> Prim {
+    Prim::Poly {
+        points: points.iter().map(|(x, y)| (r2(*x), r2(*y))).collect(),
+        fill: fill.to_string(),
+        opacity,
+    }
+}
+
+/// The Gaussian kernel density of the weighted values `(value, weight)` at `n` points from `lo` to
+/// `hi` (docs/formats/bicraft-visuals.md "Density"): bandwidth `1.06 σ N^(−1/5)` (σ the weighted
+/// standard deviation, N the total weight), each value's kernel cut at 8 bandwidths. `None` when
+/// the values do not spread or the range is empty.
+pub(crate) fn density(vals: &[(f64, f64)], lo: f64, hi: f64, n: usize) -> Option<Vec<f64>> {
+    let total: f64 = vals.iter().map(|(_, w)| *w).sum();
+    if !(total > 0.0 && hi > lo && n >= 2) {
+        return None;
+    }
+    let mean = vals.iter().map(|(v, w)| v * w).sum::<f64>() / total;
+    let var = vals.iter().map(|(v, w)| w * (v - mean) * (v - mean)).sum::<f64>() / total;
+    let bw = 1.06 * var.sqrt() * total.powf(-0.2);
+    if !(bw > 0.0 && bw.is_finite()) {
+        return None;
+    }
+    let norm = 1.0 / (total * bw * 2.5066282746310002);
+    let out = (0..n)
+        .map(|i| {
+            let x = lo + (hi - lo) * i as f64 / (n - 1) as f64;
+            let mut d = 0.0;
+            for (v, w) in vals {
+                let z = (x - v) / bw;
+                if z > -8.0 && z < 8.0 {
+                    d += w * (-0.5 * z * z).exp();
+                }
+            }
+            d * norm
+        })
+        .collect();
+    Some(out)
+}
+
 /// A linear scale: domain `d` onto pixels `a` (at `d.lo`) to `b` (at `d.hi`).
 pub(crate) fn scale(d: &Domain, a: f64, b: f64, v: f64) -> f64 {
     a + (v - d.lo) / (d.hi - d.lo) * (b - a)
 }
 
+/// The text settings of element `part` (the options' `$text`, the Format pane's text cards) over
+/// the layout's `size` and `color`.
+pub(crate) fn text_at(o: &Value, part: &str, size: f64, color: &str) -> TextOpts {
+    text_opts(o.get("$text").unwrap_or(&Value::Null), part, size, color)
+}
+
+/// The labels' language (the first column's; `en` without data).
+pub(crate) fn lang_in(d: &Data) -> &str {
+    d.cols.first().map_or("en", |c| c.lang.as_str())
+}
+
+/// The largest magnitude of domain `d` (the display units' automatic choice).
+fn most(d: &Domain) -> f64 {
+    d.lo.abs().max(d.hi.abs())
+}
+
+/// A tick's label: in the display units and decimals of `t` when set, else with the step's
+/// decimals.
+pub(crate) fn tick_text(t: &TextOpts, d: &Domain, v: f64, lang: &str) -> String {
+    unit_text(
+        t,
+        v,
+        most(d),
+        lang,
+        local_num(&fmt_fixed(v, tick_decimals(d.step)), lang),
+    )
+}
+
+/// How much wider than at the look's size the widest tick label of `d` is in the text of `t` (0
+/// when not shown or not wider).
+pub(crate) fn gutter_extra(k: &Look, t: &TextOpts, d: &Domain, lang: &str) -> f64 {
+    if !t.shown(true) {
+        return 0.0;
+    }
+    let (mut a, mut b) = (0.0f64, 0.0f64);
+    for v in &d.ticks {
+        a = a.max(est(&tick_text(t, d, *v, lang), t.set.size));
+        b = b.max(est(&fmt_fixed(*v, tick_decimals(d.step)), k.tick));
+    }
+    (a - b).max(0.0)
+}
+
 /// Tick labels of a vertical axis at `x` (right-aligned), one per tick of `d` between `bottom`
-/// (`d.lo`) and `top` (`d.hi`).
-pub(crate) fn y_labels(out: &mut Vec<Prim>, k: &Look, d: &Domain, x: f64, top: f64, bottom: f64) {
-    let dec = tick_decimals(d.step);
-    for t in &d.ticks {
-        out.push(text(
-            x,
-            scale(d, bottom, top, *t),
-            fmt_fixed(*t, dec),
-            k.tick,
-            k.text,
-            "end",
-            0.0,
+/// (`d.lo`) and `top` (`d.hi`), in the text of `t` (none when it is hidden).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn y_labels(
+    out: &mut Vec<Prim>,
+    k: &Look,
+    d: &Domain,
+    x: f64,
+    top: f64,
+    bottom: f64,
+    t: &TextOpts,
+    lang: &str,
+) {
+    if !t.shown(true) {
+        return;
+    }
+    for v in &d.ticks {
+        out.push(dressed(
+            text(
+                x,
+                scale(d, bottom, top, *v),
+                tick_text(t, d, *v, lang),
+                t.set.size,
+                k.text,
+                "end",
+                0.0,
+            ),
+            t,
         ));
     }
 }
@@ -378,37 +483,73 @@ pub(crate) fn y_grid(
     }
 }
 
-/// A horizontal axis at `bottom`: its line, and tick labels centred on their ticks, kept inside
-/// the visual's width `w`, a label that would come within 4 px of the previous one skipped.
+/// A horizontal axis at `bottom`: its line, and tick labels centred on their ticks in the text
+/// of `t` (none when it is hidden), kept inside the visual's width `w`, a label that would come
+/// within 4 px of the previous one skipped.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn x_axis(out: &mut Vec<Prim>, k: &Look, d: &Domain, left: f64, right: f64, bottom: f64, w: f64) {
+pub(crate) fn x_axis(
+    out: &mut Vec<Prim>,
+    k: &Look,
+    d: &Domain,
+    left: f64,
+    right: f64,
+    bottom: f64,
+    w: f64,
+    t: &TextOpts,
+    lang: &str,
+) {
     out.push(crate::spec::line(left, bottom, right, bottom, k.axis, 1.0));
-    let dec = tick_decimals(d.step);
+    if !t.shown(true) {
+        return;
+    }
+    let size = t.set.size;
     let mut end = f64::NEG_INFINITY;
-    for t in &d.ticks {
-        let s = fmt_fixed(*t, dec);
-        let half = est(&s, k.tick) / 2.0;
-        let x = inside(scale(d, left, right, *t), &s, k.tick, w);
+    for v in &d.ticks {
+        let s = tick_text(t, d, *v, lang);
+        let half = est(&s, size) / 2.0;
+        let x = inside(scale(d, left, right, *v), &s, size, w);
         if x - half < end + 4.0 {
             continue;
         }
         end = x + half;
-        out.push(text(x, bottom + 9.0, s, k.tick, k.text, "middle", 0.0));
+        out.push(dressed(
+            text(
+                x,
+                bottom + 9.0 + (size - k.tick) / 2.0,
+                s,
+                size,
+                k.text,
+                "middle",
+                0.0,
+            ),
+            t,
+        ));
     }
 }
 
-/// A legend row at the top: a 10 px swatch and the name of each item, as the Spec visual draws
-/// it; items that do not fit are left out.
-pub(crate) fn legend(out: &mut Vec<Prim>, k: &Look, items: &[(String, String)], w: f64) {
+/// The height an axis's labels of text `t` take beyond the look's (larger text only).
+pub(crate) fn row_extra(k: &Look, t: &TextOpts) -> f64 {
+    if t.shown(true) {
+        (t.set.size - k.tick).max(0.0)
+    } else {
+        0.0
+    }
+}
+
+/// A legend row at the top: a 10 px swatch and the name of each item in the text of `t`, as the
+/// Spec visual draws it; items that do not fit are left out.
+pub(crate) fn legend(out: &mut Vec<Prim>, k: &Look, items: &[(String, String)], w: f64, t: &TextOpts) {
+    let size = t.set.size;
+    let cy = PAD + 9.0 + (size - k.name).max(0.0) / 2.0;
     let mut x = PAD;
     for (j, (name, c)) in items.iter().enumerate() {
         let name = crate::spec::clip(name, 30);
-        let wd = 14.0 + est(&name, k.name) + 12.0;
+        let wd = 14.0 + est(&name, size) + 12.0;
         if j > 0 && x + wd - 12.0 > w - PAD {
             break;
         }
-        out.push(k.swatch(x, PAD + 4.0, 10.0, c));
-        out.push(text(x + 14.0, PAD + 9.0, name, k.name, k.text, "start", 0.0));
+        out.push(k.swatch(x, cy - 5.0, 10.0, c));
+        out.push(dressed(text(x + 14.0, cy, name, size, k.text, "start", 0.0), t));
         x += wd;
     }
 }
@@ -526,6 +667,9 @@ pub(crate) fn body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_
     }
     if let Some(o) = opts.as_object_mut() {
         o.insert("$theme".into(), crate::spec::theme_value(ctx));
+        if let Some(t) = bv.get("text").filter(|t| t.is_object()) {
+            o.insert("$text".into(), t.clone());
+        }
     }
     let (prims, units) = layout_units(kind, &data, &opts, f64::from(b.w), f64::from(b.h))?;
     let mut targets: Vec<own_hits::Target> = units
@@ -568,7 +712,7 @@ fn tooltip(kind: &str, ds: &Dataset, u: &Unit, ctx: &Ctx<'_>) -> Vec<(String, St
             if stat(3) == 1.0 {
                 count.push_str(&w(" (cumulative)", " (cumulé)"));
             }
-            vec![
+            let mut out = vec![
                 (
                     name(vc, w("Bin", "Intervalle")),
                     format!(
@@ -578,7 +722,17 @@ fn tooltip(kind: &str, ds: &Dataset, u: &Unit, ctx: &Ctx<'_>) -> Vec<(String, St
                     ),
                 ),
                 (count, own_hits::num_text(ds, fc, stat(2), ctx)),
-            ]
+            ];
+            if u.stats.len() > 4 {
+                // the bar's height under bins.density: a density, or a share of the total
+                let name = if stat(3) == 1.0 {
+                    w("Share of the total", "Part du total")
+                } else {
+                    w("Density", "Densité")
+                };
+                out.push((name, own_hits::num_text(ds, None, stat(4), ctx)));
+            }
+            out
         }
         "box_plot" => {
             let vc = own_hits::role_col(ds, "value");

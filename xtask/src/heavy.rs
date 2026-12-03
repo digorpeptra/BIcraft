@@ -119,6 +119,12 @@ pub const LONG_RUNS: &[LongRun] = &[
         filter: "test(=kernel_tests::kernel_matches_a_naive_loop_on_random_shapes)",
         env: &[("BICRAFT_KERNEL_CASES", "640")],
     },
+    // The UI soak of seeded random input (docs/ui-perf.md; gate: 150 actions).
+    LongRun {
+        package: "bicraft-ui",
+        filter: "test(=tests::speed_ui_tests::random_input_keeps_the_window_responsive)",
+        env: &[("BICRAFT_UI_SOAK_ACTIONS", "1500")],
+    },
 ];
 
 /// nextest filter expression of the heavy tests.
