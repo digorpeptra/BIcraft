@@ -7,7 +7,9 @@
 //! `COLLATE "C"` (byte equality, as M's ordinal comparison). Sorts write `NULLS FIRST` ascending
 //! and `NULLS LAST` descending, M's order (PostgreSQL's default puts nulls last ascending).
 
-use bicraft_data::connect::{AggFn, CmpOp, Grouping, Literal, Pred, RemoteColumn, RemoteQuery, RemoteType};
+use bicraft_data::connect::{
+    AggFn, CmpOp, Grouping, ListFn, Literal, Pred, RemoteColumn, RemoteQuery, RemoteType,
+};
 
 /// `"name"`.
 pub fn ident(name: &str) -> String {
@@ -195,9 +197,18 @@ pub fn select(
     Ok(sql)
 }
 
+fn whole(t: RemoteType) -> bool {
+    matches!(
+        t,
+        RemoteType::Int8 | RemoteType::Int16 | RemoteType::Int32 | RemoteType::Int64
+    )
+}
+
 /// `SELECT keys, aggregates FROM table [WHERE …] GROUP BY keys`: sums of whole numbers are cast
 /// to `bigint` (PostgreSQL sums `bigint` as `numeric`), counts are `bigint`; without keys,
-/// `HAVING COUNT(*) > 0` (no row for no rows, as M).
+/// `HAVING COUNT(*) > 0` (no row for no rows, as M). A product with a double among its factors
+/// casts every factor to `double precision`; otherwise its whole numbers are cast to `bigint` (an
+/// `integer` product overflows at 2^31) and its decimal is exact `numeric`.
 fn grouped(q: &RemoteQuery, g: &Grouping, table: &str, columns: &[RemoteColumn]) -> Result<String, String> {
     let mut items: Vec<String> = Vec::new();
     for k in &g.keys {
@@ -220,6 +231,26 @@ fn grouped(q: &RemoteQuery, g: &Grouping, table: &str, columns: &[RemoteColumn])
             AggFn::Max(c) => format!("MAX({})", ident(&find(columns, c)?.name)),
             AggFn::Count(c) => format!("COUNT({})", ident(&find(columns, c)?.name)),
             AggFn::Rows => "COUNT(*)".to_string(),
+            AggFn::Products(f, cols) => {
+                let cols: Vec<&RemoteColumn> =
+                    cols.iter().map(|c| find(columns, c)).collect::<Result<_, _>>()?;
+                let whole = cols.iter().all(|c| whole(c.ty));
+                let double = cols.iter().any(|c| c.ty == RemoteType::Double);
+                let product: Vec<String> = cols
+                    .iter()
+                    .map(|c| match c.ty {
+                        _ if double => format!("CAST({} AS double precision)", ident(&c.name)),
+                        RemoteType::Decimal => ident(&c.name),
+                        _ => format!("CAST({} AS bigint)", ident(&c.name)),
+                    })
+                    .collect();
+                let e = format!("{}({})", f.sql(), product.join(" * "));
+                if whole && *f == ListFn::Sum {
+                    format!("CAST({e} AS bigint)")
+                } else {
+                    e
+                }
+            }
         };
         items.push(format!("{e} AS {}", ident(&a.name)));
     }

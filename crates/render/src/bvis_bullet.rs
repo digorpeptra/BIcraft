@@ -1,6 +1,6 @@
 //! The BIcraft Bullet chart (docs/formats/bicraft-visuals.md "Bullet chart"): one horizontal
-//! (or vertical) bullet per category: qualitative bands in shades of grey, the value as a bar and the target as
-//! a tick, on one scale shared by every row. The same layout is in
+//! (or vertical) bullet per category: qualitative bands in one translucent colour, lighter band by
+//! band, the value as a bar and the target as a tick, on one scale shared by every row. The same layout is in
 //! `crates/engine/src/bvis/bullet.ts`.
 
 use super::{
@@ -8,7 +8,7 @@ use super::{
     y_labels,
 };
 use crate::look::Look;
-use crate::spec::{Prim, TextOpts, domain, dressed, fmt_auto, inside, line, local_num, text, unit_text};
+use crate::spec::{Prim, TextOpts, domain, dressed, fmt_auto, inside, line, local_num, r2, text, unit_text};
 
 /// The text settings: the value labels, the category names (`x`), the value scale (`y`), and
 /// what the labels' numbers need (the language, the scale's largest magnitude).
@@ -18,17 +18,47 @@ struct Texts {
     y: TextOpts,
     lang: String,
     most: f64,
+    /// After every number: `%` on a percent scale.
+    sfx: &'static str,
 }
 
 impl Texts {
     fn value(&self, v: f64) -> String {
-        unit_text(
+        let s = unit_text(
             &self.l,
             v,
             self.most,
             &self.lang,
             local_num(&fmt_auto(v), &self.lang),
-        )
+        );
+        format!("{s}{}", self.sfx)
+    }
+}
+
+/// How the bullets are drawn: the value and target colours, the bands' colour and opacity (of
+/// the lowest band), the value bar's and the target tick's share of the track, the tick's width,
+/// the scale's factor (100 on a percent scale) and whether the value axis is shown.
+struct Style {
+    vcolor: String,
+    tcolor: String,
+    bcolor: String,
+    bopacity: f64,
+    thick: f64,
+    tlen: f64,
+    twidth: f64,
+    m: f64,
+    show_y: bool,
+}
+
+impl Style {
+    /// Row `i`'s value bar colour: a conditional format's, else the format pane's.
+    fn value_color<'a>(&'a self, d: &'a Data, i: usize) -> &'a str {
+        d.row_color("colors.value", i).unwrap_or(&self.vcolor)
+    }
+
+    /// Row `i`'s number of the first field of `role`, on the drawn scale.
+    fn num(&self, d: &Data, role: &str, i: usize) -> Option<f64> {
+        d.col(role, 0).and_then(|c| c.num(i)).map(|v| v * self.m)
     }
 }
 
@@ -47,12 +77,21 @@ fn band_side(j: usize, n: usize, first: &'static str, last: &'static str) -> &'s
     }
 }
 
-/// The shade of band `j` of `n`: `n` bands take the last `n` of the look's five.
-fn shade(k: &Look, j: usize, n: usize) -> &'static str {
-    k.shades
-        .get(k.shades.len().saturating_sub(n) + j)
-        .copied()
-        .unwrap_or(k.shades[4])
+/// Band `j` of `n`: the lowest band the most opaque (`a`), each next one lighter.
+fn shaded(mut p: Prim, a: f64, j: usize, n: usize) -> Prim {
+    if let Prim::Rect { opacity, .. } = &mut p {
+        *opacity = r2(a * (n - j) as f64 / n as f64);
+    }
+    p
+}
+
+/// Whether every target is 1 (at least one): the values are ratios to their target, read as
+/// percentages.
+fn normalised(d: &Data, n: usize) -> bool {
+    let t: Vec<f64> = (0..n)
+        .filter_map(|i| d.col("target", 0).and_then(|c| c.num(i)))
+        .collect();
+    !t.is_empty() && t.iter().all(|t| (t - 1.0).abs() <= 1e-9)
 }
 
 /// The target tick's width.
@@ -62,7 +101,7 @@ fn target_width(k: &Look) -> f64 {
 
 /// Row `i`'s band thresholds, ascending: the `bands` fields, else the format pane's percentages
 /// of the target.
-fn thresholds(d: &Data, i: usize, pct: &[f64; 3]) -> Vec<f64> {
+fn thresholds(d: &Data, i: usize, pct: &[f64; 3], m: f64) -> Vec<f64> {
     let mut t: Vec<f64> = if d.count("bands") > 0 {
         (0..MAX_BANDS)
             .filter_map(|k| d.col("bands", k).and_then(|c| c.num(i)))
@@ -78,7 +117,7 @@ fn thresholds(d: &Data, i: usize, pct: &[f64; 3]) -> Vec<f64> {
         }
     };
     t.sort_by(f64::total_cmp);
-    t
+    t.into_iter().map(|x| x * m).collect()
 }
 
 /// Row `i`'s value bar (`bar` draws a value's): highlighted, the full value dimmed and its
@@ -111,7 +150,7 @@ fn columns(
     dom: &crate::spec::Domain,
     names: &[String],
     has_cat: bool,
-    (vcolor, tcolor): (&str, &str),
+    st: &Style,
     labels: bool,
     tt: &Texts,
     lk: &Look,
@@ -122,7 +161,12 @@ fn columns(
 ) {
     let n = names.len();
     let xsz = tt.x.set.size;
-    let left = PAD + 36.0 + gutter_extra(lk, &tt.y, dom, &tt.lang);
+    let left = PAD
+        + if st.show_y {
+            36.0 + gutter_extra(lk, &tt.y, dom, &tt.lang, tt.sfx)
+        } else {
+            0.0
+        };
     let right = w - PAD;
     let top = PAD + 6.0;
     let bottom = h
@@ -146,13 +190,12 @@ fn columns(
     for (i, name) in names.iter().enumerate() {
         let x0 = left + cw * i as f64 + (cw - bw) / 2.0;
         let mid = x0 + bw / 2.0;
-        let th: Vec<f64> = thresholds(d, i, pct)
+        let th: Vec<f64> = thresholds(d, i, pct, st.m)
             .into_iter()
             .map(|t| t.clamp(dom.lo, dom.hi))
             .collect();
-        let end = d
-            .col("maximum", 0)
-            .and_then(|c| c.num(i))
+        let end = st
+            .num(d, "maximum", i)
             .map_or(dom.hi, |m| m.clamp(dom.lo, dom.hi));
         let k = th.len() + 1;
         let mut from = dom.lo;
@@ -161,17 +204,30 @@ fn columns(
             let (a, b) = (ys(from), ys(edge.max(from)));
             if a > b {
                 bands.push(out.len());
-                out.push(lk.band(x0, b, bw, a - b, shade(lk, j, k), band_side(j, k, "t", "b")));
+                out.push(shaded(
+                    lk.band(x0, b, bw, a - b, &st.bcolor, band_side(j, k, "t", "b")),
+                    st.bopacity,
+                    j,
+                    k,
+                ));
             }
             from = edge.max(from);
         }
-        let v = d.col("value", 0).and_then(|c| c.num(i));
+        let v = st.num(d, "value", i);
         if let Some(v) = v {
             let y = ys(v);
             let sq = if v >= 0.0 { "b" } else { "t" };
+            let vc = st.value_color(d, i);
             let bar = |v: f64| {
                 let y = ys(v);
-                lk.bar(x0 + bw / 3.0, y.min(zero), bw / 3.0, (y - zero).abs(), vcolor, sq)
+                lk.bar(
+                    x0 + bw * (1.0 - st.thick) / 2.0,
+                    y.min(zero),
+                    bw * st.thick,
+                    (y - zero).abs(),
+                    vc,
+                    sq,
+                )
             };
             value_bar(d, i, v, &bar, out, &mut marks);
             if labels {
@@ -184,17 +240,17 @@ fn columns(
                 marks.extend(first..out.len());
             }
         }
-        let t = d.col("target", 0).and_then(|c| c.num(i));
+        let t = st.num(d, "target", i);
         if let Some(t) = t {
             let y = ys(t.clamp(dom.lo, dom.hi));
             marks.push(out.len());
             out.push(line(
-                x0 + bw * 0.15,
+                x0 + bw * (1.0 - st.tlen) / 2.0,
                 y,
-                x0 + bw * 0.85,
+                x0 + bw * (1.0 + st.tlen) / 2.0,
                 y,
-                tcolor,
-                target_width(lk),
+                &st.tcolor,
+                st.twidth,
             ));
         }
         if has_cat {
@@ -215,15 +271,15 @@ fn columns(
         marks.extend(bands);
         u.unit(
             vec![i],
-            vec![v.unwrap_or(f64::NAN), t.unwrap_or(f64::NAN)],
+            vec![v.map_or(f64::NAN, |v| v / st.m), t.map_or(f64::NAN, |t| t / st.m)],
             &marks,
         );
     }
-    y_labels(out, lk, dom, left - 4.0, top, bottom, &tt.y, &tt.lang);
+    y_labels(out, lk, dom, left - 4.0, top, bottom, &tt.y, &tt.lang, tt.sfx);
     out.push(line(left, bottom, right, bottom, lk.axis, 1.0));
 }
 
-/// Lays the bullets out; `u` gets one unit per row (stats: value, target).
+/// Lays the bullets out; `u` gets one unit per row (stats: value, target, as the data has them).
 pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>, u: &mut Units) {
     let pct = [
         o.num("bands", "first", 60.0, 0.0, 1000.0),
@@ -233,6 +289,8 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     let lk = o.look();
     let vcolor = o.color("colors", "value", &lk.color(0));
     let tcolor = o.color("colors", "target", lk.label);
+    // the bands: one colour (the value's by default), translucent, lighter band by band
+    let bcolor = o.color("bands", "color", &vcolor);
     let tl = text_at(o.0, "labels", lk.value, lk.label);
     let labels = tl.shown(o.flag("labels", "show", false));
     let vertical = o.flag("style", "vertical", false);
@@ -244,15 +302,30 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     if n == 0 {
         return;
     }
-    let val = |i: usize| d.col("value", 0).and_then(|c| c.num(i));
-    let tgt = |i: usize| d.col("target", 0).and_then(|c| c.num(i));
-    let max = |i: usize| d.col("maximum", 0).and_then(|c| c.num(i));
+    // ratios to a target of 1 are drawn and read as percentages
+    let m = if normalised(d, n) { 100.0 } else { 1.0 };
+    let st = Style {
+        vcolor,
+        tcolor,
+        bcolor,
+        bopacity: o.num("bands", "opacity", 30.0, 0.0, 100.0) / 100.0,
+        // the value bar's and the target tick's share of the track's thickness
+        thick: o.num("bar", "thickness", 100.0 / 3.0, 5.0, 100.0) / 100.0,
+        tlen: o.num("target", "length", 70.0, 10.0, 100.0) / 100.0,
+        twidth: o.num("target", "width", target_width(&lk), 1.0, 12.0),
+        m,
+        // a hidden value axis takes no room
+        show_y: ty.shown(true),
+    };
+    let val = |i: usize| st.num(d, "value", i);
+    let tgt = |i: usize| st.num(d, "target", i);
+    let max = |i: usize| st.num(d, "maximum", i);
     let mut vals = Vec::new();
     for i in 0..n {
         vals.extend(val(i));
         vals.extend(tgt(i));
         vals.extend(max(i));
-        vals.extend(thresholds(d, i, &pct));
+        vals.extend(thresholds(d, i, &pct, m));
     }
     let dom = domain(&vals, true, None, None, 5.0);
     let tt = Texts {
@@ -261,6 +334,12 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         y: ty,
         lang: lang_in(d).to_string(),
         most: dom.lo.abs().max(dom.hi.abs()),
+        // French writes a no-break space before the sign
+        sfx: match (m == 100.0, lang_in(d) == "fr") {
+            (true, true) => "\u{a0}%",
+            (true, false) => "%",
+            (false, _) => "",
+        },
     };
     let cat = d.col("category", 0);
     let show_x = cat.is_some() && tt.x.shown(true);
@@ -272,21 +351,7 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         })
         .collect();
     if vertical {
-        columns(
-            d,
-            &pct,
-            &dom,
-            &names,
-            show_x,
-            (vcolor.as_str(), tcolor.as_str()),
-            labels,
-            &tt,
-            &lk,
-            w,
-            h,
-            out,
-            u,
-        );
+        columns(d, &pct, &dom, &names, show_x, &st, labels, &tt, &lk, w, h, out, u);
         return;
     }
     let lw = if show_x {
@@ -297,7 +362,13 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     let left = PAD + lw;
     let right = w - PAD;
     let top = PAD;
-    let bottom = h - PAD - 18.0 - row_extra(&lk, &tt.y);
+    let bottom = h
+        - PAD
+        - if st.show_y {
+            18.0 + row_extra(&lk, &tt.y)
+        } else {
+            0.0
+        };
     if right - left < 8.0 || bottom - top < 8.0 {
         return;
     }
@@ -312,7 +383,7 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     for i in 0..n {
         let y0 = top + rh * i as f64 + (rh - bh) / 2.0;
         let mid = y0 + bh / 2.0;
-        let th: Vec<f64> = thresholds(d, i, &pct)
+        let th: Vec<f64> = thresholds(d, i, &pct, m)
             .into_iter()
             .map(|t| t.clamp(dom.lo, dom.hi))
             .collect();
@@ -325,21 +396,27 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
             let b = xs(edge.max(from));
             if b > a {
                 bands.push(out.len());
-                out.push(lk.band(a, y0, b - a, bh, shade(&lk, j, k), band_side(j, k, "r", "l")));
+                out.push(shaded(
+                    lk.band(a, y0, b - a, bh, &st.bcolor, band_side(j, k, "r", "l")),
+                    st.bopacity,
+                    j,
+                    k,
+                ));
             }
             from = edge.max(from);
         }
         if let Some(v) = val(i) {
             let x = xs(v);
             let sq = if v >= 0.0 { "l" } else { "r" };
+            let vc = st.value_color(d, i);
             let bar = |v: f64| {
                 let x = xs(v);
                 lk.bar(
                     x.min(zero),
-                    y0 + bh / 3.0,
+                    y0 + bh * (1.0 - st.thick) / 2.0,
                     (x - zero).abs(),
-                    bh / 3.0,
-                    &vcolor,
+                    bh * st.thick,
+                    vc,
                     sq,
                 )
             };
@@ -359,11 +436,11 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
             marks.push(out.len());
             out.push(line(
                 x,
-                y0 + bh * 0.15,
+                y0 + bh * (1.0 - st.tlen) / 2.0,
                 x,
-                y0 + bh * 0.85,
-                &tcolor,
-                target_width(&lk),
+                y0 + bh * (1.0 + st.tlen) / 2.0,
+                &st.tcolor,
+                st.twidth,
             ));
         }
         if let Some(name) = names.get(i).filter(|_| show_x) {
@@ -383,9 +460,14 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         marks.extend(bands);
         u.unit(
             vec![i],
-            vec![val(i).unwrap_or(f64::NAN), tgt(i).unwrap_or(f64::NAN)],
+            vec![
+                val(i).map_or(f64::NAN, |v| v / m),
+                tgt(i).map_or(f64::NAN, |t| t / m),
+            ],
             &marks,
         );
     }
-    x_axis(out, &lk, &dom, left, right, bottom, w, &tt.y, &tt.lang);
+    if st.show_y {
+        x_axis(out, &lk, &dom, left, right, bottom, w, &tt.y, &tt.lang, tt.sfx);
+    }
 }

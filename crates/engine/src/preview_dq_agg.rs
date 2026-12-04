@@ -72,16 +72,81 @@ struct Agg {
     alias: String,
     func: Func,
     source: Option<String>,
+    /// With two or more source columns: `func` of the rows' products of these (`source` is
+    /// `None`).
+    product: Vec<String>,
     data_type: DataType,
 }
 
-/// A DAX measure this module can answer from the groups: `FUNC(table[column])` or
-/// `COUNTROWS(table)`.
+/// A DAX measure this module can answer from the groups: `FUNC(table[column])`,
+/// `COUNTROWS(table)`, or an iterator over a product of the table's columns,
+/// `SUMX(table, table[a] * table[b] …)` (`MINX`, `MAXX`, `COUNTX`, `AVERAGEX`), read as `SUM`
+/// (`MIN`, …) of `column` times `more`.
 #[derive(Debug, PartialEq, Eq)]
 struct Simple {
     func: String,
     table: String,
     column: Option<String>,
+    /// An iterator's other factors.
+    more: Vec<String>,
+    /// An iterator names a column without its table (`[a]`): no measure may have that name.
+    bare: bool,
+}
+
+/// Most columns an iterator's product multiplies.
+const MAX_FACTORS: usize = 8;
+
+/// `SUMX(table, table[a] * table[b] * …)` (also `MINX`, `MAXX`, `COUNTX`, `AVERAGEX`; columns of
+/// the iterated table, qualified or not), read as the matching aggregate of the product.
+fn iterator(expr: &str) -> Option<Simple> {
+    use bicraft_dax::ast::Expr;
+    fn factors(e: &Expr, table: &str, out: &mut Vec<(String, bool)>) -> Option<()> {
+        match e {
+            Expr::Binary { op, lhs, rhs, .. } if op == "*" => {
+                factors(lhs, table, out)?;
+                factors(rhs, table, out)
+            }
+            Expr::Column {
+                table: t,
+                name,
+                variation: None,
+                ..
+            } if t.as_deref().is_none_or(|t| t.eq_ignore_ascii_case(table)) => {
+                out.push((name.clone(), t.is_none()));
+                (out.len() <= MAX_FACTORS).then_some(())
+            }
+            _ => None,
+        }
+    }
+    let (Some(Expr::Call { name, args, .. }), diags) = bicraft_dax::parse_expression(expr) else {
+        return None;
+    };
+    if !diags.is_empty() {
+        return None;
+    }
+    let func = match name.to_ascii_uppercase().as_str() {
+        "SUMX" => "SUM",
+        "MINX" => "MIN",
+        "MAXX" => "MAX",
+        "COUNTX" => "COUNT",
+        "AVERAGEX" => "AVERAGE",
+        _ => return None,
+    };
+    let [Some(Expr::Name { name: table, .. }), Some(body)] = args.as_slice() else {
+        return None;
+    };
+    let mut cols = Vec::new();
+    factors(body, table, &mut cols)?;
+    let bare = cols.iter().any(|(_, b)| *b);
+    let mut names = cols.into_iter().map(|(n, _)| n);
+    let column = names.next();
+    Some(Simple {
+        func: func.to_string(),
+        table: table.clone(),
+        column,
+        more: names.collect(),
+        bare,
+    })
 }
 
 /// `name(table[column])` or `name(table)`, with `'quoted'` table names; `None` for anything else.
@@ -130,7 +195,13 @@ fn simple(expr: &str) -> Option<Simple> {
         }
         Some(body.replace("]]", "]"))
     };
-    Some(Simple { func, table, column })
+    Some(Simple {
+        func,
+        table,
+        column,
+        more: Vec::new(),
+        bare: false,
+    })
 }
 
 /// `'table'[column]` in DAX.
@@ -204,7 +275,7 @@ impl<'m> Grouped<'m> {
         if let Some(a) = self
             .aggs
             .iter()
-            .find(|a| a.func == func && a.source == source && a.target == a.alias)
+            .find(|a| a.func == func && a.source == source && a.product.is_empty() && a.target == a.alias)
         {
             return a.target.clone();
         }
@@ -218,6 +289,37 @@ impl<'m> Grouped<'m> {
             alias: alias.clone(),
             func,
             source,
+            product: Vec::new(),
+            data_type,
+        });
+        alias
+    }
+
+    /// The hidden aggregate column of `func` over the rows' products of `cols` (two or more
+    /// whole numbers with doubles or with one Currency), added once: a whole number when every
+    /// factor is one (and for a count), a Currency with a Currency factor, else a double.
+    fn hidden_product(&mut self, func: Func, cols: &[&Column]) -> String {
+        let product: Vec<String> = cols
+            .iter()
+            .map(|c| c.source_column.clone().unwrap_or_else(|| c.name.clone()))
+            .collect();
+        if let Some(a) = self.aggs.iter().find(|a| a.func == func && a.product == product) {
+            return a.target.clone();
+        }
+        let alias = format!("bicraft_dq_{}", self.aggs.len());
+        let data_type = if func == Func::Count || cols.iter().all(|c| c.data_type == DataType::Int64) {
+            DataType::Int64
+        } else if cols.iter().any(|c| c.data_type == DataType::Decimal) {
+            DataType::Decimal
+        } else {
+            DataType::Double
+        };
+        self.aggs.push(Agg {
+            target: alias.clone(),
+            alias: alias.clone(),
+            func,
+            source: None,
+            product,
             data_type,
         });
         alias
@@ -234,6 +336,7 @@ impl<'m> Grouped<'m> {
             alias,
             func,
             source: Some(c.source_column.clone().unwrap_or_else(|| c.name.clone())),
+            product: Vec::new(),
             data_type: c.data_type,
         });
         Some(())
@@ -346,7 +449,19 @@ fn grouped<'m>(
             if m.extra.get("formatStringDefinition").is_some() {
                 return None;
             }
-            measures.push((m.name.as_str(), simple(&m.expression)?));
+            let s = simple(&m.expression).or_else(|| iterator(&m.expression))?;
+            // `[a]` names a measure before a column: such a name is not read as a column
+            let named = |c: &str| {
+                model
+                    .tables
+                    .iter()
+                    .flat_map(|t| t.measures.iter())
+                    .any(|x| x.name.eq_ignore_ascii_case(c))
+            };
+            if s.bare && s.column.iter().chain(&s.more).any(|c| named(c)) {
+                return None;
+            }
+            measures.push((m.name.as_str(), s));
         }
     }
     // the fact: the one table every aggregation and measure reads
@@ -498,6 +613,42 @@ fn grouped<'m>(
             Some(c) => Some(data_column(t, c)?),
             None => None,
         };
+        if !m.more.is_empty() {
+            // an iterator's product: of whole numbers with doubles, or with one Currency (an
+            // exact Currency product); a Currency by a double is rounded to 4 decimals at each
+            // row, two Currency values multiply as doubles, neither as the source does
+            let mut cols: Vec<&Column> = Vec::with_capacity(m.more.len() + 1);
+            for c in m.column.iter().chain(&m.more) {
+                let c = data_column(t, c)?;
+                if !matches!(
+                    c.data_type,
+                    DataType::Int64 | DataType::Double | DataType::Decimal
+                ) {
+                    return None;
+                }
+                cols.push(c);
+            }
+            let count = |ty: DataType| cols.iter().filter(|c| c.data_type == ty).count();
+            if count(DataType::Decimal) > 1 || (count(DataType::Decimal) == 1 && count(DataType::Double) > 0)
+            {
+                return None;
+            }
+            let mut of = |func: Func| dax_ref(&t.name, &g.hidden_product(func, &cols));
+            let expr = match m.func.as_str() {
+                "SUM" => format!("SUM({})", of(Func::Sum)),
+                "MIN" => format!("MIN({})", of(Func::Min)),
+                "MAX" => format!("MAX({})", of(Func::Max)),
+                "COUNT" => format!("SUM({})", of(Func::Count)),
+                "AVERAGE" => {
+                    let sum = of(Func::Sum);
+                    let count = of(Func::Count);
+                    format!("DIVIDE(SUM({sum}), SUM({count}))")
+                }
+                _ => return None,
+            };
+            g.measures.push(((*name).to_string(), expr));
+            continue;
+        }
         let sum_of = |g: &mut Grouped<'m>, func: Func| dax_ref(&t.name, &g.hidden(func, col));
         let expr = match (m.func.as_str(), col) {
             ("COUNTROWS", None) => format!("SUM({})", sum_of(&mut g, Func::Rows)),
@@ -826,6 +977,7 @@ pub(super) fn compute(
         .map(|c| source(c))
         .chain(g.dims.iter().map(|d| source(d.fk)))
         .chain(g.aggs.iter().filter_map(|a| a.source.clone()))
+        .chain(g.aggs.iter().flat_map(|a| a.product.iter().cloned()))
     {
         if !read.contains(&name) {
             read.push(name);
@@ -840,11 +992,16 @@ pub(super) fn compute(
         .aggs
         .iter()
         .map(|a| {
-            let field = a
-                .source
-                .as_deref()
-                .map(|c| format!("[#{}]", m_text(c)))
-                .unwrap_or_default();
+            // a product: the list of the rows' products (`Table.TransformRows`)
+            let field = if a.product.is_empty() {
+                a.source
+                    .as_deref()
+                    .map(|c| format!("[#{}]", m_text(c)))
+                    .unwrap_or_default()
+            } else {
+                let factors: Vec<String> = a.product.iter().map(|c| format!("[#{}]", m_text(c))).collect();
+                format!("Table.TransformRows(_, each {})", factors.join(" * "))
+            };
             let f = match a.func {
                 Func::Sum => format!("List.Sum({field})"),
                 Func::Min => format!("List.Min({field})"),
@@ -960,6 +1117,8 @@ mod tests {
             func: f.into(),
             table: t.into(),
             column: c.map(str::to_string),
+            more: Vec::new(),
+            bare: false,
         };
         assert_eq!(
             simple(" sum ( Orders[AMOUNT] ) "),
@@ -979,6 +1138,42 @@ mod tests {
             "(",
         ] {
             assert_eq!(simple(e), None, "{e}");
+        }
+    }
+
+    #[test]
+    fn iterators_over_a_product_of_the_table_columns_are_read_and_others_are_not() {
+        let it = |f: &str, t: &str, cols: &[&str], bare: bool| Simple {
+            func: f.into(),
+            table: t.into(),
+            column: cols.first().map(|c| c.to_string()),
+            more: cols.iter().skip(1).map(|c| c.to_string()).collect(),
+            bare,
+        };
+        assert_eq!(
+            iterator("SUMX(Sales, Sales[Qty] * Sales[Price])"),
+            Some(it("SUM", "Sales", &["Qty", "Price"], false))
+        );
+        assert_eq!(
+            iterator("averagex('My T', [a] * 'my t'[b] * [c])"),
+            Some(it("AVERAGE", "My T", &["a", "b", "c"], true))
+        );
+        assert_eq!(
+            iterator("MINX(Sales, Sales[Qty])"),
+            Some(it("MIN", "Sales", &["Qty"], false))
+        );
+        for e in [
+            "SUMX(Sales, Sales[Qty] + Sales[Price])",
+            "SUMX(Sales, Sales[Qty] * 2)",
+            "SUMX(Sales, Other[Qty] * Sales[Price])",
+            "SUMX(Sales, RELATED(Product[Price]) * Sales[Qty])",
+            "SUMX(FILTER(Sales, Sales[Qty] > 1), Sales[Qty] * Sales[Price])",
+            "PRODUCTX(Sales, Sales[Qty] * Sales[Price])",
+            "SUMX(Sales, Sales[Qty] * Sales[Price]) + 1",
+            "SUMX(Sales, -Sales[Qty] * Sales[Price])",
+            "SUMX(Sales, Sales[Qty] * Sales[Price]",
+        ] {
+            assert_eq!(iterator(e), None, "{e}");
         }
     }
 }

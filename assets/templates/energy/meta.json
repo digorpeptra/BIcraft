@@ -1,0 +1,25 @@
+{
+  "id": "energy",
+  "category": "operations",
+  "as_of": "2026-11-30",
+  "name": {
+    "en": "Energy and utilities",
+    "fr": "Énergie et fluides"
+  },
+  "description": {
+    "en": "Electricity and gas use by site against forecast and weather, peaks, cost and carbon.",
+    "fr": "Consommation d'électricité et de gaz par site face à la prévision et à la météo, pointes, coûts et carbone."
+  },
+  "pages": {
+    "en": [
+      "Consumption",
+      "Cost and carbon"
+    ],
+    "fr": [
+      "Consommation",
+      "Coûts et carbone"
+    ]
+  },
+  "thumbnail": "thumb.png",
+  "variants": []
+}

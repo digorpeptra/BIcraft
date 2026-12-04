@@ -39,7 +39,8 @@ Producers may add fields; consumers ignore unknown fields. All names are as in t
       "columns":  [ { "name": "Montant", "data_type": "double", "format_string": "#,0.00" | null, "calculated": false, "hidden": false,
                       "description": null, "sort_by_column": null } ],
       "measures": [ { "name": "Total", "expression": "SUM(Ventes[Montant])", "format_string": "#,0", "hidden": false,
-                      "display_folder": null, "valid": true, "description": null } ]
+                      "display_folder": null, "valid": true, "description": null,
+                      "data_category": "ImageUrl" } ]  // only when the measure has one
     } ],
     "relationships": [ { "from_table": "Ventes", "from_column": "ProduitID", "to_table": "Produit", "to_column": "ProduitID",
                          "active": true, "cross_filter": "single|both|automatic", "from_cardinality": "many", "to_cardinality": "one",
@@ -250,7 +251,10 @@ Colors resolve literals and `ThemeDataColor` (`ColorId` 0 = background, 1 = fore
   "report": { "pages": [ { "visuals": [ {
     "data": { "filters_applied": 3, "filters_ignored": true, "filters_ignored_reason": "…",
               "cell_styles": [ { "r": 0, "c": 1, "bg": "#F8696B", "fg": "#000000", "fill": "#118DFF",
-                                 "bar": { "from": 0, "to": 0.62, "color": "#5F6B6D" } } ] },
+                                 "bar": { "from": 0, "to": 0.62, "color": "#5F6B6D" },
+                                 "icon": { "name": "TrafficHigh" | "url": "data:image/svg+xml;utf8,…",  // url: Icons › Field value
+                                           "position": "before|after|only", "align": "top|middle|bottom" } } ],
+              "row_colors": { "colors.value": [ "#B4540A", null ] } },  // BIcraft visuals: a measure's colour per row
     "text": { "paragraphs": [ { "align": "left|center|right", "runs": [ { "text": "…", "bold": true,
               "italic": true, "underline": true, "font_size": 14, "color": "#252423",
               "font_family": "Segoe UI", "url": "https://…" } ] } ], "truncated": true },
@@ -385,7 +389,8 @@ per row. `r` indexes `rows`, `c` `columns`.
 - **Bound values** (`bound_values.rs`): text box dynamic values, a button's `text.text` and
   `fill.fillColor` (default state) and a visual's `title` / `subTitle` text bound to a measure
   (or an aggregation) are evaluated like a card in the visual's filter context (report, page and
-  visual filters, slicers; no grouping) and written into `text.paragraphs[].runs[].text`,
+  visual filters, slicers; no grouping; a measure filter on the visual keeps the categories of
+  its grouping columns it passes, and the value is evaluated over those) and written into `text.paragraphs[].runs[].text`,
   `button.text` / `button.fill`, `title` and `format.subtitle.text`, formatted with the
   measure's format string in the model culture. When one cannot be evaluated the visual gets
   `preview_reason` (string) and the renderer reports it as `preview`.
@@ -618,9 +623,18 @@ the visual's `data`. **Producer**: `crates/engine/src/spec_visual.rs` (`snapshot
 A visual of BIcraft's chart pack (docs/formats/chart-pack.md: BIcraft Org Chart, Venn, Marimekko,
 Calendar Heatmap, Sankey, Scatter+, Line / Area+, by their guid) carries `chart_pack: {kind: "org" |
 "venn" | "mekko" | "calendar" | "sankey" | "scatter" | "linearea", visual: display name, options:
-{…}, today?}`: its format properties under the layout's keys (only those set), and for Line / Area+
+{…}, cards: […], today?}`: its format properties under the layout's keys (only those set), and for Line / Area+
 `today` (the preview date at midnight UTC in epoch milliseconds, for a forecast from today); the renderer lays out the visual's `data` rows by their roles with them.
+`cards` (G151) lists the Format pane's cards, one per capabilities object: `{object, en, fr,
+props: [{name, control: "color" | "bool" | "number" | "size" | "font" | "units" | "choice" |
+"text", en, fr, items?: [[value, en, fr]]}]}`, which the app's Format tab draws.
 **Producer**: `crates/engine/src/chart_pack.rs` (`snapshot_fields`).
+
+One of BIcraft's chart visuals (histogram, bullet, box plot, dumbbell; docs/formats/bicraft-visuals.md)
+carries `bicraft_visual: {kind, options, text?, cards, rules?}`: `cards` in the shape of
+`chart_pack.cards` above (G146) and `rules` the colours a measure sets row by row (`{"object.property":
+"[Measure]"}`), which the app's Format tab draws as the chart pack's. **Producer**:
+`crates/engine/src/bvis.rs` (`snapshot_fields`).
 
 **BIcraft visuals** (2026-11-24, docs/gaps.md G29). The page does not draw BIcraft's fourteen visuals
 itself: the publisher of `bicraft-cli view` adds to each one whose `data.status` is `ok` (at most 64
@@ -668,7 +682,8 @@ only when the theme or the visual sets it.
                          "style": "sentence|tabular", "background": true, "background_color": "#…", "background_transparency": 0,
                          "title": { "show": true, "text": "…", "font_size": 9, "color": "#…", "bold": false },
                          "value": { "show": true, "font_size": 9, "color": "#…", "bold": true, "display_units": 0, "precision": 0 },
-                         "detail": { "show": true, "font_size": 9, "color": "#…", "display_units": 0, "precision": 0 } }
+                         "detail": { "show": true, "font_size": 9, "color": "#…", "display_units": 0, "precision": 0 } },
+    "reference_labels": [ { "title": "…", "value": "12.5 %", "detail": "…" } ]  // evaluated: one per referenceLabel measure
   },
   "gauge": { "min": 0 | { "field": "[Min]", "column": 2 }, "max": 500 | FIELD, "target": 300 | FIELD,  // gauge only
              "callout": { "show": true, "color": "#…", "font_size": 28, "font_family": "…", "bold": false,

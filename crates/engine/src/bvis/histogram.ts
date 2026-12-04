@@ -3,7 +3,7 @@
 "use strict";
 
 import { Prim, domain, dressed, fmtAuto, localNum, shownOr, unitText } from "./spec";
-import { Data, Out, fade, PAD, col, density, gutterExtra, langIn, num, optColor, optFlag, optInt, optNum, path, rowExtra, rows, scale, textAt, xAxis, yGrid, yLabels } from "./common";
+import { Data, Out, TITLE_H, axisDomain, axisOf, axisTitle, fade, PAD, col, density, gutterExtra, langIn, num, optColor, optFlag, optInt, optNum, path, rowExtra, rows, scale, textAt, xAxis, yGrid, yLabels } from "./common";
 import { bar, color, lookOf, minimal, mix, pushCard, valueLabel } from "./runtime/style";
 
 export const MAX_BINS = 200;
@@ -110,6 +110,8 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
     const size = optNum(o, "bins", "size", 0, 0, 1e15);
     const k = lookOf(o && o.style, o && o.$theme);
     const fill = optColor(o, "colors", "fill", color(k, 0));
+    const curveC = optColor(o, "colors", "curve", mix(fill, "#000000", 0.35));
+    const grid = optColor(o, "colors", "grid", k.grid);
     const lang = langIn(d);
     const tl = textAt(o, "labels", k.value, k.label);
     const tx = textAt(o, "x", k.tick, k.text);
@@ -150,17 +152,23 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
         curve = (density(vals, b.start, end, CURVE_POINTS) || []).map((y) => y * f);
     }
     const xd = domain([], false, b.start, end, 5);
-    const yd = domain(heights.concat(curve), true, null, null, 5);
+    const ax = axisOf(o);
+    const yd = axisDomain(ax, heights.concat(curve), true);
     const most = Math.max(Math.abs(yd.lo), Math.abs(yd.hi));
     const left = PAD + 36 + gutterExtra(k, ty, yd, lang);
     const right = w - PAD;
     const top = PAD + 6;
-    const bottom = h - PAD - 18 - rowExtra(k, tx);
+    // the axis title (the values' name) below the axis's labels
+    const vc = col(d, "values", 0);
+    const title = ax.title && vc !== null && vc.name !== "" ? vc.name : "";
+    const bottom = h - PAD - 18 - rowExtra(k, tx) - (title !== "" ? TITLE_H : 0);
     if (right - left < 8 || bottom - top < 8) {
         return prims;
     }
     pushCard(prims, k, w, h);
-    yGrid(prims, k, yd, left, right, top, bottom);
+    if (ax.gridlines) {
+        yGrid(prims, k, yd, left, right, top, bottom, grid);
+    }
     for (let j = 0; j < n; j++) {
         const c = heights[j];
         if (out) {
@@ -197,9 +205,12 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
             const x = b.start + ((end - b.start) * i) / (curve.length - 1);
             pts.push([scale(xd, left, right, x), scale(yd, bottom, top, curve[i])]);
         }
-        prims.push(path(pts, mix(fill, "#000000", 0.35), minimal(k) ? 1.5 : 2));
+        prims.push(path(pts, curveC, minimal(k) ? 1.5 : 2));
     }
     yLabels(prims, k, yd, left - 4, top, bottom, ty, lang);
     xAxis(prims, k, xd, left, right, bottom, w, tx, lang);
+    if (title !== "") {
+        axisTitle(prims, k, title, (left + right) / 2, h - PAD - TITLE_H / 2, right - left, 0, tx);
+    }
     return prims;
 }

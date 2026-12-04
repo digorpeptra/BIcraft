@@ -2,6 +2,8 @@
 //! (0 to 28 decimal places) and a sign, with the arithmetic and conversions of .NET
 //! `System.Decimal` on .NET Framework (see `docs/formats/data-sources.md`, *Numbers*).
 //!
+//! Role: evaluate number
+//!
 //! Every operation is checked: an overflow is `None` or [`DecError`], never a panic.
 
 /// Largest scale (decimal places).

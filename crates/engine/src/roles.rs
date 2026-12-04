@@ -493,7 +493,8 @@ fn accepted_list(conditions: &[RoleCondition]) -> String {
     parts.join(" or ")
 }
 
-/// Rewrites role names that differ from Desktop's only by case to Desktop's spelling.
+/// Rewrites role names that differ from Desktop's only by case to Desktop's spelling, and
+/// aggregates columns as Desktop does where a role needs it ([`desktop_field`]).
 pub(crate) fn normalize_roles(visual_type: Option<&str>, fields: &mut [FieldBinding]) {
     for b in fields {
         if let Some(c) = canonical_role(visual_type, &b.role)
@@ -501,6 +502,28 @@ pub(crate) fn normalize_roles(visual_type: Option<&str>, fields: &mut [FieldBind
         {
             b.role = c.to_string();
         }
+        b.field = desktop_field(visual_type, &b.role, std::mem::take(&mut b.field));
+    }
+}
+
+/// A field as Power BI Desktop binds it to `role`: a column dropped on the Gantt's `StartDate`
+/// or `EndDate` becomes its Earliest (`Min`) or Latest (`Max`) value (Desktop 2.159.1231.0,
+/// bb:gantt-A). Desktop 2.160.1151.0 showed a Gantt whose dates were bound as plain columns
+/// with the start dates in its task column and no bars (docs/formats/gantt.md). Other fields
+/// are kept.
+pub(crate) fn desktop_field(visual_type: Option<&str>, role: &str, field: FieldRef) -> FieldRef {
+    let function = match (visual_type, role) {
+        (Some(t), r) if t.eq_ignore_ascii_case("ganttChart") && r.eq_ignore_ascii_case("StartDate") => "Min",
+        (Some(t), r) if t.eq_ignore_ascii_case("ganttChart") && r.eq_ignore_ascii_case("EndDate") => "Max",
+        _ => return field,
+    };
+    match field {
+        FieldRef::Column { table, column } => FieldRef::Aggregation {
+            table,
+            column,
+            function: function.into(),
+        },
+        other => other,
     }
 }
 

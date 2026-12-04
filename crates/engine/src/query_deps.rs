@@ -145,6 +145,34 @@ fn source_label(function: &str, args: &[bicraft_data::m::sources::Arg]) -> Strin
     }
 }
 
+/// The sources query `m` reads, as (label, function), in the order written; only the calls inside
+/// byte range `within` when given (one step of the query, for `model.lineage`).
+pub(crate) fn query_sources(m: &str, within: Option<std::ops::Range<usize>>) -> Vec<(String, String)> {
+    let calls = source_calls(m).unwrap_or_default();
+    let mut out: Vec<(String, String)> = Vec::new();
+    for c in &calls {
+        if within
+            .as_ref()
+            .is_some_and(|r| c.start < r.start || c.end > r.end)
+        {
+            continue;
+        }
+        // a format reading another source call (`Csv.Document(File.Contents(…))`): the inner
+        // call is the source
+        let wraps = c.args.iter().any(|a| {
+            matches!(&a.form, Form::Call(f) if calls.iter().any(|o| &o.function == f && o.start > c.start && o.end <= c.end))
+        });
+        if wraps {
+            continue;
+        }
+        let label = source_label(&c.function, &c.args);
+        if !out.iter().any(|(l, _)| *l == label) {
+            out.push((label, c.function.clone()));
+        }
+    }
+    out
+}
+
 /// `query.dependencies`; see the module docs.
 pub(crate) fn query_dependencies(s: &Session, p: &Value) -> Result<Value, String> {
     allow(p, &["queries"])?;
@@ -180,19 +208,9 @@ pub(crate) fn query_dependencies(s: &Session, p: &Value) -> Result<Value, String
                 list.push(j);
             }
         }
-        let calls = source_calls(&q.m).unwrap_or_default();
-        for c in &calls {
-            // a format reading another source call (`Csv.Document(File.Contents(…))`): the inner
-            // call is the source
-            let wraps = c.args.iter().any(|a| {
-                matches!(&a.form, Form::Call(f) if calls.iter().any(|o| &o.function == f && o.start > c.start && o.end <= c.end))
-            });
-            if wraps {
-                continue;
-            }
-            let label = source_label(&c.function, &c.args);
+        for (label, function) in query_sources(&q.m, None) {
             if !sources.contains_key(&label) {
-                sources.insert(label.clone(), (source_order.len(), c.function.clone()));
+                sources.insert(label.clone(), (source_order.len(), function));
                 source_order.push(label.clone());
             }
             if !source_edges.iter().any(|(l, k)| l == &label && *k == i) {

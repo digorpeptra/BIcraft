@@ -69,13 +69,21 @@ the date restriction is not checked), `Category` grouping (max 3), `Columns` and
 measure. The Build pane shows the seven wells, the gallery offers the type, and `visual.bind`
 checks role names and kinds against them.
 
+**Dates bound as plain columns.** A `ganttChart` written with `StartDate` and `EndDate` bound
+as plain date columns (no aggregation) opened in Power BI Desktop 2.160.1151.0 with the start
+dates in the task column and no bars; rebound as `Min` and `Max`, as Desktop binds them, the same
+visual drew its task names and bars. `visual.add` and `visual.bind` therefore store a date column
+dropped on `StartDate` as its `Min` and on `EndDate` as its `Max` (`roles::desktop_field`); `report.apply` does the same for a changed field list.
+
 ## Evaluation
 
 The engine evaluates a Gantt like a table: one row per task (the `Task` field and the
 categories grouped), `StartDate` and `EndDate` as bound (a date column's Earliest / Latest, or
 a date measure), `Progress`, `Columns` and `Tooltips` per row, under the visual's filters.
-Without a saved `sortDefinition` the rows are sorted by start, earliest first (the sort Desktop
-saved in bb:gantt-A); ties by the grouped fields. At most 1,000 rows are kept (Learn's limit;
+Without a saved `sortDefinition` the rows are sorted by their categories, then by task name, A
+to Z: Desktop 2.160.1151.0 drew such a file so (2026-12-04), although it saves a sort on the
+start when its own Build pane binds the start (bb:gantt-A); with `sortDefinition` on the start,
+both draw the tasks earliest first. Ties by the grouped fields. At most 1,000 rows are kept (Learn's limit;
 `data.truncated` says when more exist). Tests: `crates/engine/tests/report/gantt_tests.rs`.
 
 The snapshot's `format.gantt` carries the formatting objects (theme `visualStyles` for `*` and
@@ -85,47 +93,105 @@ The snapshot's `format.gantt` carries the formatting objects (theme `visualStyle
 indentation), `axis` (auto-scale, start and end, day / month / year formats, units, position,
 inversion, gridlines, shading and `shadingDays` as week-day numbers, 0 = Sunday), `axisTick`,
 `columnHeaders`, `columnValue`, `columnPanel`. `format.gantt_rows` lists `row` entries with a
-`data` selector (`[{path: [{c, v}], collapsed}]`: the category members named and their
-`isCollapsed`) and `format.gantt_widths` the `columnWidth` entries with a `metadata` selector.
+`data` selector (`[{path: [{c, v}], collapsed?, color?}]`: the category members named, their
+`isCollapsed` and their `color`) and `format.gantt_widths` the `columnWidth` entries with a `metadata` selector.
 How Desktop saves a per-member collapse and `shadingDays` in a PBIR file has not been observed:
 BIcraft reads a data selector of `Comparison`s, and `shadingDays` as a theme list or a literal
 text naming the days.
 
+## What Desktop 2.160 draws (black box, 2026-12-04)
+
+Source: Power BI Desktop 2.160.1151.0 (Store edition, French UI), 2026-12-04: the Gantt of
+BIcraft's portfolio template (invented data) opened as written and in variants that change one
+set of properties each, captured with `tools/render-oracle/capture.ps1` (the drawn page and the
+text nodes of the canvas). A second session the same day (Desktop 2.160.1151.0) opened a
+synthetic model of five tasks over twelve months in two categories, with Gantts from 500 to
+1240 px wide, fixed and automatic units, label sizes from 9 to 20 pt and `Columns` fields
+aggregated as sum, average, minimum of a text column, a count and an `ISINSCOPE` measure.
+
+| Property in the file | What Desktop drew |
+|---|---|
+| `row.colorByCategory` `true` alone | every bar and category row in the theme's first colour |
+| `row` entry with a `data` selector (`Comparison` on a category member) and `color` | that member's row background and its tasks' bars in the colour, with or without `colorByCategory` |
+| `row.color` (whole visual) | bars and category backgrounds in it |
+| `bar.color` without `bar.customizeColor` | ignored; with `customizeColor` `true`, every bar in it |
+| a bar colour bound to a measure (`dataViewWildcard`) | the visual's data error |
+| progress | a veil from the bar's start, white at 70 % transparency by default; `progress.color` applied without `customizeColor` |
+| category rows | no bar of their own; the row colour at 90 % transparency (one category level); the `Columns` measures evaluated for the category |
+| time line | from the first start to the last end, partial first and last months, labels centred in their unit, the last one cut with an ellipsis |
+| `autoScale` `false`, `primaryUnit` `'month'`, no `secondaryUnit` | two header rows, both of months ("janv.", "févr.", no year) |
+| the same with `secondaryUnit` `'none'` | one row of months |
+| `primaryUnit` `'year'`, `secondaryUnit` `'month'` | two rows, both of years |
+| `primaryUnit` `'month'`, `secondaryUnit` `'year'` | years on the upper row, months on the lower |
+| `autoScale` left on, 39 px a month | one row of years |
+| sizes | 22 px header rows and 22 px rows for 11 px bars (15 px by default); the time line from 10 px right of the list to 10 px before the edge |
+| unit labels | drawn only in a unit at least about 34 px wide (months of 32.6 px left blank, of 34.9 px labelled, whatever the font size); none thinned out, so one month of 33 px stays blank among labelled ones; a label wider than its unit less about 10 px cut with an ellipsis ("ja…" at 12 pt in 36 px); the header rows kept when no label fits |
+| years in month labels | never, auto-scaled or fixed (a year row only through `secondaryUnit` `'year'` or the auto-scale's years) |
+| `Columns` on category rows | every field evaluated in the category's filter context, at each category level: a sum totals the tasks, an average averages them, the first of a text column is the first of the category's, `ISINSCOPE` of the task is false |
+| `columnHeaders.defaultColumnWidth` 92 | every column, the task column too, 92 px |
+| `columnWidth` entries with a `metadata` selector (with `customColumnWidth` or not) | not applied |
+| `columnPanel.width` narrower than the columns | the columns cut at it, a horizontal scroll bar under the list |
+| none of these | 200 px columns, the list as wide as all of them, headers at 12 pt |
+| no `sortDefinition` | categories in their order, tasks by name A to Z |
+| `sortDefinition` on the start | tasks earliest first |
+
+**For a template** that wants coloured statuses, one row of months and a readable task list,
+the Gantt's `visual.json` sets: one `row` entry per status member, `"selector": {"data":
+[{"scopeId": {"Comparison": {"ComparisonKind": 0, "Left": {"Column": …the status column…},
+"Right": {"Literal": {"Value": "'At risk'"}}}}}]}`, with `"color"` (`colorByCategory` is not
+needed); `axis.secondaryUnit` `'none'` with `autoScale` `false` and `primaryUnit` `'month'`
+and a time line wide enough for at least 35 px a month, else the row of months stays blank
+(the portfolio template's 19 months in about 440 px got 23 px each: a narrower `columnPanel.width`
+or fewer columns gives them room; `secondaryUnit` `'year'` adds a row of years above); `columnHeaders.defaultColumnWidth` wide enough
+for the task names (120 px or more) and `columnPanel.width` equal to that width times the number
+of columns; `sortDefinition` on the start field to list tasks by date; no `bar.color` unless
+`bar.customizeColor` is `true`.
+
 ## What BIcraft draws (`crates/render/src/gantt.rs`)
 
-Following Learn's description and the schema's objects; the sizes, default colours and the
-label rules below are **BIcraft's own choices**, not measured on Desktop and not compared with
-its drawing pixel for pixel.
+Following Learn's description, the schema's objects and the Desktop 2.160 observations above
+(those marked so); the other sizes, default colours and label rules are **BIcraft's own
+choices**, not compared with Desktop's drawing pixel for pixel.
 
-- **Task list** on the left: the task column (150 px by default) and one column per `Columns`
-  field (`columnHeaders.defaultColumnWidth`, else 80 px; `columnWidth` per column;
-  `columnPanel.width` sets the whole list), at most 60 % of the visual; column headers in the
-  header band. Category rows come first in each group, in the order of their earliest task, with
-  a chevron, plus/minus or caret icon (`expandCollapseToggleType` 0, 1, 2), indented 12 px per
+- **Task list** on the left: the task column and one column per `Columns` field, each
+  `columnHeaders.defaultColumnWidth` wide (200 px when unset); `columnPanel.width` sets the
+  whole list and cuts the columns past it, else the list is as wide as its columns (Desktop
+  2.160 applied no per-column `columnWidth`, so BIcraft reads but does not draw them); column
+  headers (12 pt unless set) in the header band. The time line starts 10 px right of the list
+  and ends 10 px before the visual's edge. Category rows come first in each group, in the
+  order of the rows, with a chevron, plus/minus or caret icon (`expandCollapseToggleType` 0, 1, 2), indented 12 px per
   level (`steppedLayoutIndentation`); a collapsed category hides its members.
 - **Row backgrounds**: category rows take the row colour at 70 %, 80 % and 90 % transparency by
-  level (Learn), task rows none; a `backgroundColor` (unless `backgroundCustomizeColor` is
+  level (Learn), the deepest level at 90 % (Desktop 2.160: one category level is 90 %), task
+  rows none; a `backgroundColor` (unless `backgroundCustomizeColor` is
   `false`) replaces it, at `backgroundTransparency` (default 70 %).
-  The row colour is `row.color`, else the theme's first data colour; with `colorByCategory`,
-  each top-level category takes the next theme colour. Dividers under each row (`dividerShow`,
+  The row colour is the colour of a `row` entry naming the line's category member (the most
+  specific one), else `row.color`, else the theme's first data colour; `colorByCategory` alone
+  changes no colour (Desktop 2.160, see below). Dividers under each row (`dividerShow`,
   on by default).
 - **Time line**: from the earliest to the latest date of the tasks (collapsed ones included),
-  widened to whole units, or `axis.start` / `axis.end` (an ISO date or a serial). Auto-scale
-  (the default) picks one unit: days when a day gets at least 18 px, months when a month gets
-  34 px, else years; month labels carry the year on the first month and each January ("Jan
-  2025", "Feb"…), day labels the month on the first day and each 1st. With `autoScale` off,
-  `primaryUnit` (default month) above `secondaryUnit` (`none`: one level). `formatDay`,
-  `formatMonth`, `formatYear` are read as DAX `FORMAT` date patterns. Labels thin out when they
-  do not fit; `position` top, bottom or both; `invertAxis` runs time right to left.
+  not widened to whole units (Desktop 2.160), or `axis.start` / `axis.end` (an ISO date or a
+  serial). Auto-scale (the default) picks one unit: days when a day gets at least 18 px, months
+  when a month gets 40 px, else years; month labels never carry the year (Desktop 2.160), day
+  labels the month on the first day and each 1st. With `autoScale` off, the `primaryUnit`
+  (default month) on the lower row and `secondaryUnit` on the upper one: the primary again
+  when it is unset or finer, nothing when it is `none` (one row; Desktop 2.160). `formatDay`,
+  `formatMonth`, `formatYear` are read as DAX `FORMAT` date patterns. Labels (12 pt unless set)
+  are centred in their unit's part of the time line; a unit narrower than 34 px has no label and
+  a wider one cuts its label with an ellipsis 10 px short of its width (Desktop 2.160);
+  `position` top, bottom or both; `invertAxis` runs time right to left. Header rows are 22 px.
   Gridlines at the finest unit (on by default), shaded week days (`shadingShow`, Saturday and
   Sunday unless `shadingDays` says) where a day is at least 2 px wide.
-- **Bars** from start to end (at least 2 px), 14 px high by default, corner radius 2; a task
+- **Bars** from start to end (at least 2 px), 15 px high by default, corner radius 2; a task
   without an end (or with an end not after its start) is a **milestone** at its start (diamond
   by default, or the `shape` given, `size` default the bar height). **Progress** fills the bar
-  from its start by the progress value, taken as a share and clamped to 0–1, in the bar colour
-  mixed with 35 % black. Bars, milestones and progress take their object's `color` when it is
-  set and `customizeColor` is not `false` (the Format pane writes the colour alone), else the
-  row colour. A category row draws a thin summary bar over its members' dates.
+  from its start by the progress value, taken as a share and clamped to 0–1, as a veil in
+  `progress.color` (white by default) at `progress.transparency` (default 70 %). Bars take the
+  row colour, or `bar.color` when `bar.customizeColor` is `true`; milestones and progress take
+  their object's `color` when it is set and `customizeColor` is not `false`. A category row has
+  no bar (Desktop 2.160); its `Columns` cells show the fields evaluated for the category (the
+  engine's `data.subtotals`, one level per category level; Desktop 2.160). Rows are 22 px
+  unless the bars or the values need more.
 - **Interaction**: a click on a task row selects the task with its categories (a category row:
   its member), so other visuals cross-filter or highlight as for any visual, and the other rows
   dim; a highlight from another visual dims tasks without highlighted values. Hovering shows
@@ -172,8 +238,14 @@ its drawing pixel for pixel.
 - Desktop's zoom slider (`zoomShow`, `zoomMin`, `zoomMax`) is not read: BIcraft's
   zoom is its own view state. The reader's collapse is not saved to the file (how Desktop saves a
   per-member collapse in PBIR was not observed).
-- Not compared with Desktop's drawing (sizes, colours, label formats, the meaning of
-  `relativeHeight` and of a progress above 1 are BIcraft's reading).
+- Compared with Desktop 2.160 for the points of the table above only (G155); the meaning of
+  `relativeHeight` and of a progress above 1, the auto-scale's exact month threshold, and the
+  label formats of auto-scaled days and months are BIcraft's reading.
+- Desktop names month labels in its UI language ("janv." in French); BIcraft uses the model's
+  culture. Desktop draws lines at year boundaries across the rows, and headers an implicit
+  aggregation as the bare column name ("Pct") and left-aligns numbers; BIcraft does neither.
+- Left from G155: a list cut by `columnPanel.width` has no horizontal scroll bar, and `visual.bind`
+  writes no `sortDefinition` on the start as Desktop's own Build pane does.
 - Whether Desktop draws a today line, and how, was not observed (the today line above is
   BIcraft's own). The Format pane offers no custom dash arrays (`gridlineDashArray`,
   `dividerDashArray`).

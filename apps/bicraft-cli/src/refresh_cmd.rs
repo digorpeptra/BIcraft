@@ -1,5 +1,5 @@
 //! `bicraft-cli refresh PATH [--allow-connector databricks]... [--table T]... [--external-links]
-//! [--data-root DIR] [--backup]`: `model.refresh` on a PBIX file (the new rows go into its
+//! [--data-root DIR] [--backup] [--full]`: `model.refresh` on a PBIX file (the new rows go into its
 //! `DataModel`) or a PBIP project.
 //!
 //! The Databricks token comes from `BICRAFT_DATABRICKS_TOKEN`, the Snowflake token from
@@ -57,6 +57,9 @@ pub(crate) fn refresh(args: &[String]) -> Result<u8, Failure> {
             "--table" => tables.push(json!(value(&mut it, a)?)),
             "--backup" => {
                 params.insert("backup".into(), json!(true));
+            }
+            "--full" => {
+                params.insert("full".into(), json!(true));
             }
             "--external-links" => {
                 params.insert("external_links".into(), json!(true));

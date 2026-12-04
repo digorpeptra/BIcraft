@@ -96,6 +96,30 @@ impl Part {
         }
     }
 
+    /// A deferred part's decompressed bytes as a stream that owns its reader (it can move to
+    /// another thread) and fails at its end when they are not the entry's size and CRC-32. `None`
+    /// for a part in memory (its bytes are [`Part::data`]).
+    pub fn stream(&self) -> Option<Result<Box<dyn Read + Send>>> {
+        let d = self.deferred.as_ref()?;
+        let raw = match d.raw_reader() {
+            Ok(r) => r,
+            Err(e) => return Some(Err(e.into())),
+        };
+        let inner: Box<dyn Read + Send> = if self.stored {
+            Box::new(raw)
+        } else {
+            Box::new(flate2::read::DeflateDecoder::new(raw))
+        };
+        Some(Ok(Box::new(Checked {
+            inner: inner.take(d.size.saturating_add(1)),
+            size: d.size,
+            crc: d.crc32,
+            read: 0,
+            hasher: crc32fast::Hasher::new(),
+            part: self.name.clone(),
+        })))
+    }
+
     /// The decompressed bytes: borrowed when the part is in memory, read from the source for a
     /// deferred part of at most [`MAX_PART_BYTES`] (a part left in the file by choice, see
     /// [`Package::open_deferring`]), checked against its CRC-32. A larger deferred part is
@@ -137,6 +161,44 @@ impl Part {
     }
 }
 
+/// A part's stream checked against its entry ([`Part::stream`]): no byte past the declared size,
+/// and at the end that size and the CRC-32.
+struct Checked<R> {
+    inner: R,
+    size: u64,
+    crc: u32,
+    read: u64,
+    hasher: crc32fast::Hasher,
+    part: String,
+}
+
+impl<R: Read> Read for Checked<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        let bad = |what: &str| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("part `{}`: {what} mismatch", self.part),
+            )
+        };
+        if n == 0 {
+            if self.read != self.size {
+                return Err(bad("size"));
+            }
+            if self.hasher.clone().finalize() != self.crc {
+                return Err(bad("CRC-32"));
+            }
+            return Ok(0);
+        }
+        self.read = self.read.saturating_add(n as u64);
+        if self.read > self.size {
+            return Err(bad("size"));
+        }
+        self.hasher.update(buf.get(..n).unwrap_or_default());
+        Ok(n)
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Package {
     pub parts: Vec<Part>,
@@ -151,14 +213,14 @@ impl Package {
     /// Reads a package, refusing any part over `limits.max_part_bytes` and stopping as soon as
     /// the parts read so far exceed `limits.max_total_bytes`.
     pub fn read_with<R: Read + Seek>(reader: R, limits: &ReadLimits) -> Result<Self> {
-        read_parts(reader, limits, None, &[])
+        read_parts(reader, limits, None, &|_| false)
     }
 
     /// Reads a package from a source that can be opened again: a part declared larger than
     /// `limits.max_part_bytes` (stored or deflated) is deferred, not read ([`Part::deferred`]).
     pub fn read_from(source: Arc<dyn ArchiveSource>, limits: &ReadLimits) -> Result<Self> {
         let reader = source.open()?;
-        read_parts(reader, limits, Some(source), &[])
+        read_parts(reader, limits, Some(source), &|_| false)
     }
 
     /// [`Package::open_with`], also leaving in the file the parts named in `defer` (compared
@@ -166,6 +228,21 @@ impl Package {
     /// needed ([`Part::reader`], [`Part::bytes`]) and copied from the file on write. For a large
     /// `DataModel` under a memory budget (`docs/beyond-ram.md`).
     pub fn open_deferring(path: &std::path::Path, limits: &ReadLimits, defer: &[&str]) -> Result<Self> {
+        let source: Arc<dyn ArchiveSource> = Arc::new(FileSource::new(path)?);
+        let reader = source.open()?;
+        read_parts(reader, limits, Some(source), &|name| {
+            defer.iter().any(|d| d.eq_ignore_ascii_case(name))
+        })
+    }
+
+    /// [`Package::open_deferring`], leaving in the file every part (stored or deflated) whose
+    /// name `defer` accepts: a reader that streams a large part ([`Part::stream`]) and may stop
+    /// early never inflates it whole.
+    pub fn open_deferring_if(
+        path: &std::path::Path,
+        limits: &ReadLimits,
+        defer: &dyn Fn(&str) -> bool,
+    ) -> Result<Self> {
         let source: Arc<dyn ArchiveSource> = Arc::new(FileSource::new(path)?);
         let reader = source.open()?;
         read_parts(reader, limits, Some(source), defer)
@@ -322,7 +399,7 @@ fn read_parts<R: Read + Seek>(
     reader: R,
     limits: &ReadLimits,
     source: Option<Arc<dyn ArchiveSource>>,
-    defer: &[&str],
+    defer: &dyn Fn(&str) -> bool,
 ) -> Result<Package> {
     let mut zip = ZipArchive::new(reader)?;
     let mut parts = Vec::with_capacity(zip.len().min(4096));
@@ -343,7 +420,7 @@ fn read_parts<R: Read + Seek>(
         let method = file.compression();
         let stored = method == CompressionMethod::Stored;
         // The declared size is checked first; it may lie, so the read is bounded too.
-        let chosen = defer.iter().any(|d| d.eq_ignore_ascii_case(&name));
+        let chosen = defer(&name);
         if file.size() > limits.max_part_bytes || (chosen && source.is_some()) {
             let deferrable = stored || method == CompressionMethod::Deflated;
             match &source {
@@ -728,6 +805,58 @@ mod tests {
         // the file changed under the package: an error, not other bytes
         std::fs::write(&path, b"changed").unwrap();
         assert!(open.get("DataModel").unwrap().bytes().is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A part streamed from the file reads its bytes; a part whose bytes changed in the archive
+    /// fails at the end of its stream, not with other bytes taken as good.
+    #[test]
+    fn streamed_parts_are_checked_at_their_end() {
+        let dir = std::env::temp_dir().join(format!("bicraft-opc-stream-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.xlsx");
+        let mut pkg = sample();
+        let text: Vec<u8> = (0..200_000u32).flat_map(|i| (i % 251).to_le_bytes()).collect();
+        pkg.put("xl/worksheets/sheet1.xml", text.clone(), false);
+        pkg.put(
+            "xl/worksheets/sheet2.xml",
+            b"STORED-PAYLOAD-0123456789".to_vec(),
+            true,
+        );
+        let mut bytes = pkg.to_bytes().unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let open = Package::open_deferring_if(&path, &ReadLimits::default(), &|n| {
+            n.starts_with("xl/worksheets/")
+        })
+        .unwrap();
+        assert!(!open.get("Version").unwrap().is_deferred());
+        assert!(open.get("Version").unwrap().stream().is_none());
+        let mut got = Vec::new();
+        open.get("xl/worksheets/sheet1.xml")
+            .unwrap()
+            .stream()
+            .unwrap()
+            .unwrap()
+            .read_to_end(&mut got)
+            .unwrap();
+        assert_eq!(got, text);
+        // one byte of the stored part changed: its stream fails
+        let at = bytes.windows(14).position(|w| w == b"STORED-PAYLOAD").unwrap();
+        bytes[at] = b'X';
+        std::fs::write(&path, &bytes).unwrap();
+        let open = Package::open_deferring_if(&path, &ReadLimits::default(), &|n| {
+            n.starts_with("xl/worksheets/")
+        })
+        .unwrap();
+        let mut got = Vec::new();
+        let r = open
+            .get("xl/worksheets/sheet2.xml")
+            .unwrap()
+            .stream()
+            .unwrap()
+            .unwrap()
+            .read_to_end(&mut got);
+        assert!(r.is_err(), "{got:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

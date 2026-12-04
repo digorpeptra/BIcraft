@@ -457,22 +457,38 @@ fn size(v: i32, caps: &Caps) -> Result<usize> {
     Ok(n)
 }
 
-/// Reads one column chunk of `rows` rows, appending its values to `out`.
-pub fn read_chunk(
-    file: &[u8],
-    chunk: &ChunkMeta,
-    leaf: &Leaf,
-    rows: usize,
-    caps: &Caps,
-    budget: &mut Budget,
-    out: &mut Vec<Value>,
-) -> Result<()> {
+/// Where a column chunk lies in the file: its offset and length.
+pub fn chunk_range(chunk: &ChunkMeta) -> Result<(u64, usize)> {
     if chunk.file_path.is_some() {
         return Err(unsupported("the column is stored in another file"));
     }
     if !chunk.has_meta {
         return Err(bad("a column chunk without metadata"));
     }
+    let start = match chunk.dictionary_page_offset {
+        Some(d) if d > 0 => d.min(chunk.data_page_offset),
+        _ => chunk.data_page_offset,
+    };
+    let start = u64::try_from(start).map_err(|_| bad("a negative page offset"))?;
+    let len = usize::try_from(chunk.total_compressed).map_err(|_| bad("a negative chunk size"))?;
+    start
+        .checked_add(len as u64)
+        .ok_or_else(|| bad("a chunk past the end"))?;
+    Ok((start, len))
+}
+
+/// Reads the first `take` values of one column chunk of `rows` rows (`data`: the chunk's bytes,
+/// [`chunk_range`]; `(rows, take)`), appending them to `out`; the pages after them are not
+/// decoded.
+pub fn read_chunk(
+    data: &[u8],
+    chunk: &ChunkMeta,
+    leaf: &Leaf,
+    (rows, take): (usize, usize),
+    caps: &Caps,
+    budget: &mut Budget,
+    out: &mut Vec<Value>,
+) -> Result<()> {
     let phys_code = match leaf.phys {
         PhysType::Boolean => 0,
         PhysType::Int32 => 1,
@@ -491,22 +507,12 @@ pub fn read_chunk(
             "the column chunk's value count differs from its row group's rows",
         ));
     }
-    let start = match chunk.dictionary_page_offset {
-        Some(d) if d > 0 => d.min(chunk.data_page_offset),
-        _ => chunk.data_page_offset,
-    };
-    let start = usize::try_from(start).map_err(|_| bad("a negative page offset"))?;
-    let len = usize::try_from(chunk.total_compressed).map_err(|_| bad("a negative chunk size"))?;
-    let end = start
-        .checked_add(len)
-        .ok_or_else(|| bad("a chunk past the end"))?;
-    let data = file
-        .get(start..end)
-        .ok_or_else(|| bad("a column chunk lies outside the file"))?;
-    let goal = out.len() + rows;
+    let first = out.len();
+    let stop = first + take.min(rows);
+    let goal = first + rows;
     let mut pos = 0usize;
     let mut dict: Option<Vec<Value>> = None;
-    while out.len() < goal {
+    while out.len() < stop {
         let rest = data
             .get(pos..)
             .filter(|r| !r.is_empty())
@@ -610,5 +616,6 @@ pub fn read_chunk(
             _ => {}
         }
     }
+    out.truncate(stop);
     Ok(())
 }

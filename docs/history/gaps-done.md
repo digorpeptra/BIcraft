@@ -1102,3 +1102,374 @@ item against `ROADMAP.md` before you start on it.
   Databricks for `JSON_ARRAY`), so JSON rows are all there is to fuzz. Finding F6 fixed (Snowflake
   timestamps outside 1677–2262 were refused). The cargo-fuzz campaigns themselves were not run:
   the WSL distro has no nightly toolchain or cargo-fuzz.
+
+### G135. Large files refused by the Navigator, editor and Parquet (2026-12-02, closed 2026-12-03)
+
+- **Status.** Closed 2026-12-03. Was P1 (large volumes come first; raised from P2 at merge, 2026-12-02). Found by `cargo xtask bench recent` at 10 M rows
+  ([benchmarks.md](../benchmarks.md#recent-features-2026-12-02)). A refresh streams a CSV file of
+  any size up to 64 GB (the fast path), but the other readers keep the M evaluator's limits: a
+  file of at most 256 MB through `File.Contents`, at most 10,000,000 rows a table.
+- **Left.**
+  - `source.navigate` and `query.profile` refuse the 348 MB `Ventes.csv` (10 M rows): "file is
+    larger than 268435456 bytes".
+  - The Power Query editor's preview of that file refuses even its first step ("more than
+    10000000 rows"): the preview reads the whole file although it shows 1,000 rows.
+  - `table.import` of a 288 MB Parquet file (10 M rows) is refused: `Parquet.Document` reads
+    the whole file into memory through `File.Contents`. Parquet files of several hundred MB are
+    common.
+  - Wanted: previews and profiles that stream their rows (the profile's top rows, the full
+    profile counted column by column), and a Parquet reader that maps or streams the file by
+    row group, under the memory limit (`BICRAFT_MEMORY_LIMIT`) instead of a fixed byte cap.
+- **Effort.** M.
+- **Done (2026-12-03).** `File.Contents` gives a binary read when its bytes are used (the byte cap
+  applies then). `Csv.Document` under `Table.FirstN` reads only the start of such a file, in
+  growing prefixes cut at a line feed ([formats/data-sources.md](../formats/data-sources.md),
+  *First rows only*); the Navigator sniffs the first 64 KiB. `Parquet.Document` reads a file range
+  by range through `bicraft_parquet::Reader` (footer, then column chunk by column chunk; under
+  `Table.FirstN`, the first row groups only), capped by the rows, cells and texts it keeps, not
+  the file's size; a fast path loads `Parquet.Document` (with or without one type step) without
+  an M row per record, row group by row group into the refresh's sink
+  ([formats/parquet.md](../formats/parquet.md), *Large files*). `query.profile {full: true}`
+  counts each column as rows come (`bicraft_data::m::load_m_streamed_counting`): a CSV or Parquet
+  query of the fast paths' shape streams and is never held, without the row cap; the fast CSV
+  path now counts error values per column. Tests seen red first: `crates/data/src/m/tests_large.rs`
+  (byte and row caps lowered so small generated files are over them). Indicative, on one machine
+  shared with another agent, 10 M rows: `source.navigate` of the 348 MB CSV 3.7 ms, the editor's
+  first step 4.1 ms and edited filter 36.7 ms, the full profile 4.97 s and 0.47 GB, a refresh from
+  the 288 MB Parquet file 13.5 s and 1.28 GB ([benchmarks.md](../benchmarks.md#after-g135-2026-12-03)).
+  Left elsewhere: the preview of a step after a sort still reads every row and is refused on a
+  CSV file over 256 MB (G140); Parquet load speed (G136).
+
+
+### G137. Excel and JSON load speed (2026-12-02, closed 2026-12-03)
+
+- **Status.** Closed 2026-12-03. A 1 M-row refresh took 6.99 s from `Ventes.xlsx`
+  (load 6.44 s) and 5.13 s from `Ventes.json` (load 4.66 s, peak 1.04 GB), against 0.72 s from
+  CSV (load 0.28 s) (measured, [benchmarks.md](../benchmarks.md#recent-features-2026-12-02)).
+- **Done (2026-12-03).** The Navigator's queries of a workbook item (`Excel.Workbook` →
+  `Source{[Item=…, Kind=…]}[Data]` → optional `Table.PromoteHeaders` → optional
+  `Table.TransformColumnTypes`) and of a JSON list of records (`Json.Document` →
+  `Table.FromRecords` → optional `Table.TransformColumnTypes`) load without an M value per cell
+  (`crates/data/src/m/fastexcel.rs`, `fastjson.rs`, sharing `fastload.rs` with the Parquet path;
+  [formats/data-sources.md](../formats/data-sources.md) *Fast Excel and JSON loading*). The sheet
+  is read by a tokenizer that allocates nothing per tag (`xml::Lexer`, now under the evaluator's
+  `xml::Reader` and `Excel.Workbook` too), each cell converted straight into its column; the JSON
+  document is read record by record. Any other shape, and the layouts and errors the evaluator
+  reports, run in the evaluator. Differential tests compare the two paths, result and error
+  counts, on generated inputs: `generated_workbooks_load_the_same_by_the_fast_path`,
+  `generated_json_lists_load_the_same_by_the_fast_path`, plus one test per path that the
+  Navigator's query takes it (all four seen red against stubs). Measured on 2026-12-03 (3 runs,
+  indicative): Excel 6.99 s to 2.05 s (load 1.62 s), JSON 5.13 s to 0.98 s (load 0.62 s), peak
+  0.66 to 0.41 GB and 1.04 to 0.38 GB ([benchmarks.md](../benchmarks.md#after-g137-2026-12-03)).
+- **Done (2026-12-03, second part).** A workbook file keeps its worksheet parts in the file
+  (`bicraft_opc::Package::open_deferring_if`, `Part::stream`, checked against the entry's size and
+  CRC-32 at its end): a sheet read to its end is inflated on one thread, cut into pieces of about
+  1 MiB before a `<row` tag, each piece walked on its own thread, and the rows taken in document
+  order (`crates/data/src/m/lib/source/par.rs`); a piece walked alone is used only when that is
+  what one walk of the whole text gives there, else it is walked again from where the walk before
+  it stopped. The rows reach a refresh's sink 65,536 at a time when every column has a type
+  ([formats/data-sources.md](../formats/data-sources.md), *Workbook files read as streams*).
+  Tests: `a_long_sheets_rows_reach_the_sink_in_chunks` (seen red: one chunk),
+  `generated_workbooks_read_from_the_file_as_from_memory` (file against the same workbook in
+  memory, whole items and first rows), `a_sheet_walked_in_pieces_gives_the_events_of_one_walk`
+  and `a_text_read_in_pieces_gives_the_tokens_of_the_whole_text` (each seen red against a broken
+  check). Measured on 2026-12-03 (5 runs, indicative, other agents on the machine):
+  `refresh.excel` 1.32 s (load 0.87 s), peak 0.25 GB
+  ([benchmarks.md](../benchmarks.md#after-g137-and-g138-streams-2026-12-03)).
+- **Not changed.** A workbook in memory (not a sandboxed file: `Binary.Combine`, a web source) is
+  still read whole. Before the item, the workbook's other sheets are scanned whole for their used
+  range (the errors `Excel.Workbook` raises on them), on several threads too.
+- **Effort.** S.
+
+### G138. Excel Navigator speed (2026-12-02, closed 2026-12-03)
+
+- **Status.** Closed 2026-12-03. `source.navigate` of a workbook with one 1 M-row
+  sheet took 15.2 s and 0.63 GB (measured, [benchmarks.md](../benchmarks.md#recent-features-2026-12-02)),
+  more than loading the sheet in a refresh (6.4 s): it evaluated `Excel.Workbook` in full three
+  times (the listing, then the type detection's two reads of the first rows).
+- **Done (2026-12-03).** The listing looks at the first two rows of each sheet only (enough to
+  tell a header row; `Interp::peek_rows`), and the type detection's `Table.FirstN` reads a
+  workbook item for its first rows (`eval/prefix.rs`, `Source{[Item=…]}[Data]` over
+  `Excel.Workbook`): the rows past them are not made into values, only scanned without
+  allocation for the sheet's used range, so the item keeps the columns and blank rows of a full
+  read; an Excel table reads its header and first rows and stops. The rows given are those of the
+  full read (differential test `a_workbook_items_first_rows_are_those_of_the_whole_read`; a row
+  written out of order falls back to the full read). Test
+  `listing_a_workbook_reads_the_first_rows_of_its_sheets_only` (seen red: a sheet over the row
+  limit made the listing fail). Measured on 2026-12-03 (3 runs, indicative): 15.2 s to 2.86 s,
+  peak 0.63 to 0.30 GB ([benchmarks.md](../benchmarks.md#recent-features-2026-12-02), "After G142
+  and G138").
+- **Done (2026-12-03, second part).** Each of the Navigator's three evaluations opens the package
+  without inflating its worksheets (G137); the listing and an Excel table's first rows inflate
+  only the start of the sheet and stop. The first type-detection read scans the sheet once, on
+  several threads, and what it finds (used range, cells holding a value, rows in order) is kept
+  for the process, keyed by the part's CRC-32, sizes and shared-string count (64 entries at
+  most): the second read stops after the first rows. Tests seen red first:
+  `navigating_a_workbook_inflates_each_sheet_whole_once_at_most` (3 whole inflations before) and
+  `listing_a_workbook_inflates_only_the_start_of_its_sheets` (1 before). Measured on 2026-12-03
+  (indicative, other agents on the machine): `navigate.excel` 0.57 s cold (median of 4 fresh
+  processes, 0.56–0.60 s), 5 ms with the used range kept, peak 0.03 GB
+  ([benchmarks.md](../benchmarks.md#after-g137-and-g138-streams-2026-12-03)).
+- **Damaged files.** A worksheet whose text is not UTF-8 is still left out, by the reads that
+  reach its bad bytes; a read that stops before them (the listing) shows it. A worksheet whose
+  bytes do not match its CRC-32 fails when read to its end, not when the package is opened.
+- **Effort.** S to M.
+
+### G30. DAX evaluator coverage (closed 2026-12-03)
+
+- **Status.** Closed 2026-12-03 (was P2). Mostly fixed on 2026-10-23 (branch `feat/dax-coverage`). See
+  `docs/formats/dax-functions.md` §"Evaluator coverage" for the functions added, the behavior
+  taken from the engine, what is still refused and the known differences; `docs/dax-oracle.md`
+  §"Function coverage" for the corpus (501 queries recorded on Desktop 2.159).
+- **What.** Functions outside the evaluator are refused (`not supported`), so a measure using
+  them could not be evaluated without Desktop (an evaluation harness would count them as "not evaluated").
+  Calculation groups were not applied, dynamic format strings not evaluated, `UTCNOW()` was
+  `NOW()`.
+- **Lot 20 (2026-11-18).** `OFFSET`, `INDEX`, `WINDOW`, `RANK`, `ROWNUMBER` (`ORDERBY`,
+  `PARTITIONBY`, `MATCHBY`, blanks, ties), `GROUPBY` with `CURRENTGROUP()`, `NATURALINNERJOIN`,
+  `NATURALLEFTOUTERJOIN` and the month, quarter and year opening and closing balances are evaluated
+  (`crates/engine/src/preview_eval_window.rs`); the 15 coverage-oracle entries for them agree, the
+  other tests' values are documented, not oracle-checked; several choices are unconfirmed (several
+  current rows, tie-breaking, blank joins, the opening balance's day:
+  [formats/dax-functions.md](../formats/dax-functions.md) "Evaluator coverage"); a window over a
+  large relation in every cell is O(n²) within the work cap.
+- **2026-11-20.** `ADDMISSINGITEMS`, `SUBSTITUTEWITHINDEX`, `SAMPLE` (with an order key) and
+  `TOPNSKIP` are evaluated (`crates/engine/src/preview_eval_pick.rs`, rules in
+  [formats/dax-functions.md](../formats/dax-functions.md) "Evaluator coverage"); their four
+  coverage-oracle entries agree, the other tests' values are documented, not oracle-checked.
+  Unconfirmed choices: `SAMPLE`'s default order (ascending), where `SUBSTITUTEWITHINDEX` puts the
+  index column (the first common column's place) and its error without a common column,
+  `TOPNSKIP`'s tie rule (only identical rows come along).
+- **2026-11-25** (branch `feat/dax-leftovers`). `ADDMISSINGITEMS` with `ROLLUPISSUBTOTAL` (and
+  `ROLLUPGROUP`), the `ties` argument of `TOPNSKIP`, `OPENINGBALANCEWEEK`/`CLOSINGBALANCEWEEK`
+  and the month, quarter and year balances over a model calendar (`preview_eval_calendar.rs`),
+  wildcards in `SEARCH`/`CONTAINSSTRING`; the visual-calculation forms of the window functions
+  are an error outside a visual calculation, as the reference says; without
+  `utc_offset_minutes`, `NOW()`/`UTCNOW()` follow the process's local clock (the machine's time
+  zone in the desktop app and the CLI). Rules in [formats/dax-functions.md](../formats/dax-functions.md)
+  "Added on 2026-11-25". **Not oracle-checked**: no engine oracle was available
+  (`BICRAFT_ORACLES_DIR` unset); unconfirmed choices: the `TOPNSKIP` ties reading, the order of
+  the rows `ADDMISSINGITEMS` adds and its missing total row, a lone `~` in a wildcard pattern.
+- **2026-11-25, calendars** (branch `feat/dax-calendars`). Calendar-based time intelligence over
+  a model calendar (`preview_eval_calendar.rs`): `TOTALWTD`/`MTD`/`QTD`/`YTD`, `DATESWTD`/`MTD`/
+  `QTD`/`YTD`, `STARTOF*`/`ENDOF*` (week to year), `FIRSTDATE`/`LASTDATE`, `PREVIOUS*`/`NEXT*`
+  (day to year), `PARALLELPERIOD`, `DATEADD` with `extension` and `truncation`,
+  `SAMEPERIODLASTYEAR`, `DATESINPERIOD` with `endbehavior`, `DATESBETWEEN`; tagged columns'
+  sort-by columns cleared (balances too), time-related columns kept by `DATEADD` and
+  `SAMEPERIODLASTYEAR`; the filter arguments of `ROLLUPISSUBTOTAL` and several
+  `ROLLUPISSUBTOTAL` in one `ADDMISSINGITEMS`; calculated tables and columns on the local
+  clock, with `model.refresh`'s `utc_offset_minutes`. Rules in
+  [formats/dax-functions.md](../formats/dax-functions.md) "Calendar-based time intelligence".
+  **Not oracle-checked** (`BICRAFT_ORACLES_DIR` unset); unconfirmed choices listed there (the
+  page's text and its example disagree on time-related columns of another calendar; the reading
+  of the `ROLLUPISSUBTOTAL` level filters; `ENDALIGNED` for a run of several days).
+- **2026-11-25, `FORMAT` and nesting** (branch `fix/g30-format-calendar`). `FORMAT` reads a
+  letter that is none of the reference's date, time or numeric characters as a literal, so a
+  scaling comma before an unquoted suffix divides by 1000 (`"0,K"` of 1234 is `1K`); a nested
+  calendar function (`PREVIOUSDAY(PREVIOUSMONTH(Cal))`) is an error naming the nesting, as the
+  Power BI page's considerations say it is not supported. Rules in
+  [formats/dax-functions.md](../formats/dax-functions.md). **Not oracle-checked**
+  (`BICRAFT_ORACLES_DIR` unset); the engine's error text for the nesting is not known.
+- **2026-12-01, engine verdicts** (branch `feat/desktop-checks-1201c`). The 2026-11-25 cases
+  are recorded on Microsoft's engine (Power BI Desktop 2.160.1151.0, locale 1033): 417 queries in
+  `crates/engine/tests/dax_leftovers/` (every query of `dax_calendar_tests.rs` and
+  `dax_leftovers_tests.rs` plus probes of the open choices), checked by
+  `leftovers_oracle_matches_the_engine`: 414 agree, 2 refused as listed, 1 known difference
+  ([dax-oracle.md](../dax-oracle.md) "Leftovers and calendars"). BIcraft was changed where the
+  engine disagreed: calendar results keep a row per calendar row and per shifted position, with
+  the primary columns finest first; `ENDALIGNED` moves only the period's last day; `DATESINPERIOD`
+  from a date the calendar lacks gives every day, from a blank its first day; calendars without
+  a Date category refuse `STARTOF*`/`ENDOF*`/`FIRSTDATE`/`LASTDATE` and shift by their finest
+  period; `TOTAL*TD` and the balances keep the expression's type; `ADDMISSINGITEMS` adds nothing
+  without show-all columns or at a level without a grouped show-all column, applies several
+  filters of one level and takes cross-table combinations from a related table; `TOPNSKIP`
+  counts rows (ties only with `DENSE` or an expression key, then `skip` is an error, and
+  descending ties come last row first); `FORMAT` reads date letters after a digit as literals
+  and drops a sign-less `E`. A stale cache hit in column resolution (keyed by an expression's
+  address, which a freed argument could reuse) made some `ADDMISSINGITEMS` results flaky and is
+  fixed. Rules in [formats/dax-functions.md](../formats/dax-functions.md).
+- **2026-12-01, leftovers** (branch `fix/g30-leftovers`). The three items left are fixed and 93
+  more engine verdicts recorded in `crates/engine/tests/dax_leftovers/` (Power BI Desktop
+  2.160.1151.0): `SUMMARIZECOLUMNS` narrows a table's group-by columns only by the filters on
+  that table's own columns, so a filter table on `Region` no longer narrows `Sales[Product]`
+  (`sc-cross-treatas` and 19 `sc-own-` probes, the outer context and fact columns included);
+  `ROLLUPADDISSUBTOTAL` takes several (column, name) pairs, rolled up from the last, and several
+  of them cross their levels (`rus-two-cols` under `ADDMISSINGITEMS` and the `rus-sc-` probes);
+  `FORMAT` with a date or time token before the first digit placeholder is a date format whose
+  digits are literal (`"M 0"` of 5 is `1 0`), a date format keeps its first section, and other
+  letters before the digits of a number format are literal (the `fmt-lead-` probes).
+  `leftovers_oracle_matches_the_engine`: 508 / 510 agree, none refused. Rules in
+  [formats/dax-functions.md](../formats/dax-functions.md).
+- **2026-12-02** (branch `fix/g30-g65-g71`). Both known differences are fixed and 248 more
+  engine verdicts recorded in `crates/engine/tests/dax_leftovers/` (Power BI Desktop
+  2.160.1151.0): `ISSUBTOTAL` reads the innermost `SUMMARIZE` group binding its column and is an
+  error elsewhere (`SUMMARIZECOLUMNS`, `ADDCOLUMNS`, measures, an iterator over the column's
+  table…); a `FORMAT` literal between the decimal point and the fraction placeholders stays
+  between the fraction digits; `ROLLUPADDISSUBTOTAL` takes its grand-total filter and level
+  filters and `ROLLUPGROUP` groups in `SUMMARIZECOLUMNS` (a bare `ROLLUPGROUP` there is an error);
+  `MINX`/`MAXX` over booleans is an error. `SUMMARIZECOLUMNS` over a both-direction relationship
+  agrees with no change (`bidi-` entries). `leftovers_oracle_matches_the_engine`: 748 / 758
+  agree, none refused. Rules in [formats/dax-functions.md](../formats/dax-functions.md).
+- **2026-12-02, rest** (branch `fix/g65-g30-rest`). The known difference is fixed and 199 more
+  engine verdicts recorded in `crates/engine/tests/dax_leftovers/` (Power BI Desktop
+  2.160.1151.0; `rlc-`, `smp-`, `scr-`, `nv-`): a `SUMMARIZE` with `ROLLUP` used inside an
+  expression keeps only the columns its reader uses, so rows equal on them at one level count once
+  (`COUNTROWS` reads none and counts the levels; `FILTER`, `ADDCOLUMNS`, `TOPN` and `GENERATE`
+  add the columns their expressions read; an expression reading the filter context or the data
+  keeps every row; a measure or `CALCULATE` over such rows is an error); a `ROLLUP` level's rows
+  come in the order of the values' first rows, the last column first; a measure on a subtotal row
+  no longer filters the rolled-up columns; `ROLLUP` takes `ROLLUPGROUP` items, a bare
+  `ROLLUPGROUP` in `SUMMARIZE` rolls up like `ROLLUP`, group-by columns may follow it, a second
+  one is an error; `SAMPLE` without an order key is an error, as in the engine (no random
+  sample); `ROLLUP` in `SUMMARIZECOLUMNS` is an error; `NONVISUAL` filters (on plain group-by
+  columns only, else an error) narrow rows and measures but are not restored by `ALLSELECTED`;
+  `SUMX`, `AVERAGEX` and `COUNTX` over booleans are errors. `leftovers_oracle_matches_the_engine`:
+  957 / 957 agree, none refused, no known difference. Rules in
+  [formats/dax-functions.md](../formats/dax-functions.md).
+- **2026-12-03, closed** (branch `fix/g30-dax`). The four items left are settled with 123 more
+  engine verdicts in `crates/engine/tests/dax_leftovers/` (Power BI Desktop 2.160.1151.0; `sxt-`,
+  `nvv-`, `nlf-`, `rqo-`, `rgo-`): `SUMX`, `MINX` and `MAXX` over a table expression read the
+  type of the column they iterate (a sum of an integer column is `int64`, of a Currency column
+  `decimal`), through `SELECTCOLUMNS`, `ADDCOLUMNS`, `SUMMARIZE`, `SUMMARIZECOLUMNS`, `GROUPBY`,
+  table constructors, `DATATABLE`, `GENERATESERIES`, joins, set functions and variables;
+  `NONVISUAL(VALUES(col))` is an error only when `col` is not a group-by column (the earlier
+  probe grouped by another column), which BIcraft already did; a filter table whose columns have
+  no lineage filters nothing (in `CALCULATE`, `CALCULATETABLE` and `SUMMARIZECOLUMNS`, under
+  `NONVISUAL` too) instead of being refused; `EXCEPT` or `INTERSECT` straight inside `NONVISUAL`
+  is an error; `TOPN` and `CROSSJOIN` over subtotal rows as a query's output agree with no change
+  (22 `rqo-` probes); each `ROLLUP` level's rows are ordered by the group-by columns in the
+  table's column order, not the order written (`ROLLUPGROUP(Sales[Product], Sales[Region])`).
+  `leftovers_oracle_matches_the_engine`: 1080 / 1080 agree, none refused, no known difference
+  (seen red first: 1029 / 1075, 44 differing). `USER*`/`CUSTOMDATA`/`RAND*` stay refused by
+  design (no user or random value to compare). Rules in
+  [formats/dax-functions.md](../formats/dax-functions.md).
+- **Effort.** M.
+- **Depends on.** Nothing.
+
+### G125. Query checks for agents (2026-12-02, closed 2026-12-03)
+
+- **Status.** Closed 2026-12-03; BIcraft's own feature.
+- **Left.** A read command that runs a query (or one step) and compares its output with an
+  expected shape: columns and types, row count bounds, values of chosen rows, no errors. It
+  returns each difference, so an agent can test the M it wrote and a test suite can keep
+  queries from drifting.
+- **Effort.** S.
+- **Done (2026-12-03).** `query.check` ([mcp.md](../mcp.md) `query.check`, in the command palette
+  as "Check query output"): a read command that runs a query, or the query up to a step, as
+  `query.preview` does and compares its output with an expected shape given in params: the
+  columns by name and optionally type, in order or as a set; row-count bounds; the values of
+  chosen cells by row index and column; no error cells. It returns `ok` and each difference with
+  its kind, location, expected and actual values. At most `limit` rows are read (default 10000,
+  at most 100000); the bounds and row indexes must fit in them. Covered by the hostile-params
+  sweep and `crates/engine/src/query_check_tests.rs`.
+
+### G123. Column lineage (2026-12-02, closed 2026-12-03)
+
+- **Status.** Closed 2026-12-03; BIcraft's own feature. `query.dependencies` (G67) is per query.
+- **Left.** From a visual field, a measure or a column, the chain back to the source: the DAX
+  columns and measures it reads, the M steps that produce each column, the source column it
+  starts from. A read command and a view in the UI.
+- **Effort.** M.
+- **Done (2026-12-03).** `model.lineage` ([mcp.md](../mcp.md#column-lineage)), read-only, nothing
+  evaluated: from a field (`Table[Column]`, `[Measure]`, `Sum(Table[Column])`), a measure, a
+  column, or a visual (each bound field), a tree of the measures, columns and tables each DAX
+  expression reads (the binder's references, as renames resolve them), the relationships a
+  `RELATED`, `RELATEDTABLE`, `USERELATIONSHIP` or `CROSSFILTER` call crosses (for `RELATED` the
+  shortest active path), and for each import column its query's steps
+  (`bicraft_data::m::lineage`: renames, type changes, added, duplicated, split, combined and
+  grouped columns, unpivots, expanded merges into the merged query, references to other queries,
+  navigation) down to the source step, its column name there and its source calls labelled as
+  `query.dependencies` labels them. What the M text does not show (an append, a join, a custom
+  function) ends its branch as `unknown` with the reason. Bounded and acyclic: each object
+  expanded once (`repeated`), `cycle` on an object met again on its own path, `truncated` at the
+  depth (1 to 64, default 32) or at 2,000 nodes. The app's **Show lineage** (Data pane menu of a
+  field or measure, model diagram menu of a column or measure, a visual's menu) draws it as an
+  indented tree of collapsing lines reached with Tab, kinds and marks in words, English and
+  French, with Copy as text. Tests (seen red with the rename, relationship and cycle handling
+  disabled): `crates/data/src/m/tests_lineage.rs`, `crates/engine/src/lineage_tests.rs`,
+  `crates/ui/src/tests/lineage_ui_tests.rs`.
+
+### G122. Profile histograms (2026-12-02, closed 2026-12-03)
+
+- **Status.** Closed 2026-12-03; BIcraft's own feature, from G67's profiling left.
+- **Left.** `query.profile` gives the most frequent values only. Add a histogram by value range
+  for number, date, datetime and duration columns, over the top 1000 rows or the entire data set,
+  with a range picked from the histogram filtering the step.
+- **Effort.** S.
+- **Done (2026-12-03).** `query.profile {column}` gives the column's `histogram` ([mcp.md](../mcp.md)
+  `query.profile`; `crates/engine/src/query_histogram.rs`) over the rows `full` selects: at most
+  20 bins chosen from the smallest and largest value only (numbers by 1, 2 or 5 times a power of
+  ten, about ten bins, whole-number columns never below 1; dates and datetimes by the first
+  calendar step from minutes to years giving at most 12 bins, weeks from Monday), each bin
+  `[from, to)`, nulls and errors counted apart; the work is bounded by the distinct values the
+  profile keeps. `query.apply_step`'s `filter_rows` takes a second condition, `and: {op, value}`
+  (`each [C] >= a and [C] < b`), so a range filters the step with one step. The editor's column
+  profile draws the histogram with the theme's accent, each bar a button labelled with its range
+  and count; a click adds that filter step. Tests:
+  `a_number_column_profile_has_a_histogram_with_nice_bounds_nulls_and_errors_apart`,
+  `date_and_datetime_histograms_have_calendar_bounds_and_text_has_none`,
+  `a_histogram_range_filters_the_step_with_one_filter_rows_step` (seen red first: no histogram;
+  the second condition left out, 91 rows instead of 10) and the UI's
+  `the_column_profile_draws_a_histogram_whose_ranges_filter_the_step` (seen red first: no
+  Histogram). Durations load as numbers of days, so their histogram is in days and a range on
+  one writes a step M refuses: moved to G143.
+
+### G121. Step before and after (2026-12-02, closed 2026-12-03)
+
+- **Status.** Closed 2026-12-03; BIcraft's own feature.
+- **Left.** A view comparing the step shown with the one before it: rows removed and added (by
+  count, and the first ones), columns added, removed, renamed or retyped, values changed in
+  place. From two `query.preview` results, a read command agents can call too.
+- **Effort.** M.
+- **Done (2026-12-03).** `query.step_diff` ([mcp.md](../mcp.md) `query.step_diff`;
+  `crates/engine/src/query_step_diff.rs`): the step and the step before it read as
+  `query.preview` reads them (at most `limit` rows each, default 1000), columns matched by name
+  (added, removed, retyped; renamed when a column only before and one only after share position,
+  type and values), rows matched by their whole value over the shared columns (retyped ones left
+  out), removed and added with counts and the first five, whether the matched rows kept their
+  order, and, when both steps have as many rows and the differing rows sit at the same places,
+  the cells changed in place instead; `bounded` and `note` say when a step had more rows than
+  read. The editor's View › Step changes switch shows it in a pane under the preview (EN, FR,
+  the summary announced through a live region); the command's place is the Power Query editor
+  menu. Tests: `crates/engine/src/query_step_diff_tests.rs` (seen red with the rename and
+  in-place detection broken), the hostile-params sweep, and the UI's
+  `view_step_changes_compares_the_step_shown_with_the_one_before_it` (seen red without the
+  pane).
+
+### G144. Bulk model editing (2026-12-03, closed 2026-12-03)
+
+- **Status.** Closed 2026-12-03 (asked for by the maintainers the same day).
+- **What was missing.** BIcraft edited many objects at once through `model.set_properties`,
+  renames that rewrite DAX, `batch` and the TMDL view, but had no find and replace across the
+  DAX the model stores and no way to create the same derived measure for many base measures in
+  one step.
+- **Done.** `model.replace_dax` (`crates/engine/src/replace_dax.rs`) searches the expressions
+  `dax_rename::model_sites` lists (measures, calculated columns and tables by default;
+  calculation items with their format strings and selection expressions, KPI expressions,
+  user-defined functions, dynamic format strings, detail rows and row filters on request) as
+  text or a regular expression of the `regex` crate (`$1`, `${name}` in the replacement), with
+  case, whole word (no letter, digit or underscore beside the match) and a scope by kind, table,
+  display folder (and the folders inside it) or name, or the preview's ticked `objects`. Every
+  new expression is validated with the DAX binder against the model with all the changes made;
+  a preview changes nothing (no undo step, no revision) and gives each object's expression
+  before and after with the byte spans of the matches; apply refuses an invalid result, naming
+  up to 20 objects, unless `force`, and writes everything as one edit. Caps: 10,000 objects,
+  10,000-character patterns, 1 MB expressions, a 1 MB compiled regular expression; empty matches
+  are skipped. `measure.from_template` (`measure_template.rs`) creates one measure per base
+  measure (up to 1,000) from a DAX template with `{measure}` (`]` doubled), `{table}` (`'`
+  doubled) and `{date}`, or BIcraft's own ready templates (`ytd`, `mtd`, `previous_year`,
+  `year_over_year_percent`), the date column from `date_column` or the one table marked as a
+  date table; name pattern, target table, display folder and format string inherited or set;
+  `on_conflict` refuses (nothing created) or skips a taken name; validated, one undo step. The
+  app's dialogs (`crates/ui/src/bulk_dialog.rs`): Find and replace in DAX (Modeling ›
+  Calculations, the palette) with a preview list, matches highlighted with an accent background
+  and an underline, a box per object and Apply; New measures from a template (Modeling ›
+  Calculations, the palette, the Model explorer's menu on one or several selected measures)
+  with Preview and Create; EN and FR; results said in the status bar's live region. Tests
+  (`crates/engine/tests/model/bulk_dax_tests.rs`, 12, seen red first: the commands did not
+  exist; `crates/ui/src/tests/bulk_ui_tests.rs`, 3), both commands in the hostile-params sweep
+  with valid baselines. Docs: [mcp.md](../mcp.md), README and [FEATURES.md](../FEATURES.md)
+  "Edit a model in bulk".
+- **Left, not part of this gap.** The search reads DAX as text: a match inside a string or a
+  comment is replaced too (the preview shows it). An expression that was already invalid and is
+  changed is refused like a new error (pass `force` or untick it).

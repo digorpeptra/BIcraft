@@ -1,0 +1,17 @@
+Vendored from https://github.com/lucide-icons/lucide, release tag 1.87.0
+(commit 63ca41480af7e4a76d8d3484b9f61fcf96d90f9a, published 2026-12-03), fetched 2026-12-03 as
+the tag's source archive (https://github.com/lucide-icons/lucide/archive/refs/tags/1.87.0.tar.gz,
+SHA-256 b1551454092fc4ef05824d043c1c787d818f8b5a74911169b2ef69a8711d0c31).
+
+Copied unmodified: LICENSE (ISC for Lucide; the MIT licence of the icons derived from Feather,
+which it lists) and every file of the archive's icons/ folder (2,177 icons: an .svg drawing and a
+.json file of tags, categories and former names each). Nothing else from the archive is kept and
+nothing from it is run.
+
+Used by crates/lucide (build.rs packs the SVGs and their metadata into the binary) for
+Insert > Icons and icon.add; see docs/formats/icons.md.
+
+To update: download the source archive of a newer release tag, copy its LICENSE and icons/
+folder over these (deleting icons that are gone), update the tag, commit, date and hash here and
+RELEASE in src/lib.rs, copy LICENSE to licenses/lucide/ and crates/engine/about/licenses/lucide/,
+then run cargo test -p bicraft-lucide, cargo xtask docs and cargo xtask assets.

@@ -2,6 +2,8 @@
 //! CLDR separators and percent layout and Power BI's display units (`1,2 M` in fr-FR,
 //! `1.2M` in en-US, `1,2 Mio.` in de-DE).
 //!
+//! Role: format number (locale)
+//!
 //! The viewer and the PNG renderer call these with the model culture; DAX `FORMAT` and Power
 //! Query use [`crate::vb`] and [`crate::datefmt`] instead.
 

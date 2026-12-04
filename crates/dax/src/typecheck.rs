@@ -1219,6 +1219,30 @@ impl<'s, 'm> Checker<'s, 'm> {
         {
             self.expect_column(up, arg, *info, false);
         }
+        // Several columns of these filter functions must come from one table: Microsoft's engine
+        // refuses the query otherwise (Power BI Desktop 2.160.1151.0, docs/formats/dax-functions.md
+        // "ALL and REMOVEFILTERS over several columns").
+        if matches!(up, "ALL" | "ALLNOBLANKROW" | "ALLSELECTED" | "REMOVEFILTERS") && args.len() > 1 {
+            let mut first: Option<String> = None;
+            for arg in args.iter().flatten() {
+                let Some((t, _)) = self.model_column(arg) else {
+                    continue;
+                };
+                let name = t.name.to_ascii_uppercase();
+                match &first {
+                    None => first = Some(name),
+                    Some(f) if *f != name => {
+                        self.error(
+                            "columns-of-one-table",
+                            arg.span(),
+                            format!("every column argument of {up} must come from the same table"),
+                        );
+                        break;
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
         // New column names must be unique within the call (and new to ADDCOLUMNS' table).
         let mut names: Vec<String> = Vec::new();
         if up == "ADDCOLUMNS"

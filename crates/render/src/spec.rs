@@ -912,6 +912,24 @@ pub struct SpecData {
     pub names: Vec<String>,
     /// The `facet` role's value of each row (empty: no small multiples).
     pub facets: Vec<Cat>,
+    /// The text of each value cell that is not a number (a measure returning text), by value
+    /// column then row; empty when every value is a number or blank. A text mark's label shows
+    /// it (G146).
+    pub texts: Vec<Vec<Option<String>>>,
+}
+
+/// The text of a value cell that is not a number (`None` for a number, a blank or nothing).
+fn text_cell(v: &Value) -> Option<String> {
+    v.as_str().filter(|s| !s.is_empty()).map(|s| clip(s, MAX_TEXT))
+}
+
+/// `texts` kept only when one of them is set.
+fn some_texts(texts: Vec<Vec<Option<String>>>) -> Vec<Vec<Option<String>>> {
+    if texts.iter().flatten().any(Option::is_some) {
+        texts
+    } else {
+        Vec::new()
+    }
 }
 
 impl SpecData {
@@ -965,7 +983,27 @@ impl SpecData {
                 .and_then(Value::as_array)
                 .map(|l| l.iter().take(MAX_ROWS).map(cat_from_json).collect())
                 .unwrap_or_default(),
+            texts: some_texts(
+                v.get("values")
+                    .and_then(Value::as_array)
+                    .map(|l| {
+                        l.iter()
+                            .take(MAX_VALUES)
+                            .map(|c| {
+                                c.as_array()
+                                    .map(|r| r.iter().take(MAX_ROWS).map(text_cell).collect())
+                                    .unwrap_or_default()
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            ),
         }
+    }
+
+    /// The text of value `k` at row `i` when it is not a number.
+    fn text(&self, k: usize, i: usize) -> Option<&str> {
+        self.texts.get(k)?.get(i)?.as_deref()
     }
 
     fn rows(&self) -> usize {
@@ -1080,6 +1118,12 @@ pub(crate) fn data_of(ds: &Dataset, lang: &str) -> SpecData {
         .take(MAX_VALUES)
         .map(|k| rows.clone().map(|r| r.get(*k).and_then(num_cell)).collect())
         .collect();
+    let texts = some_texts(
+        vals.iter()
+            .take(MAX_VALUES)
+            .map(|k| rows.clone().map(|r| r.get(*k).and_then(text_cell)).collect())
+            .collect(),
+    );
     let highlights = match &ds.hl {
         Some(h) => vals
             .iter()
@@ -1113,6 +1157,7 @@ pub(crate) fn data_of(ds: &Dataset, lang: &str) -> SpecData {
             })
             .collect(),
         facets,
+        texts,
     }
 }
 
@@ -1789,6 +1834,11 @@ impl Frame<'_> {
         self.x_value(e, i).map(|v| self.xs(v))
     }
 
+    /// Whether encoding `e` reads a text value at row `i`.
+    fn text_at(&self, e: &Enc, i: usize) -> bool {
+        matches!(e, Enc::Field(Ref::Value(k)) if self.data.text(*k, i).is_some())
+    }
+
     fn y_value(&self, e: &Enc, i: usize) -> Option<f64> {
         match e {
             Enc::Field(Ref::Value(k)) => self.data.value(*k, i),
@@ -1870,7 +1920,10 @@ impl Frame<'_> {
         match m.label? {
             Ref::Category => Some(cat_label(self.data, i)).filter(|s| !s.is_empty()),
             Ref::Value(k) => {
-                let v = self.data.value(k, i)?;
+                // a text value (a measure returning text) is its own label
+                let Some(v) = self.data.value(k, i) else {
+                    return self.data.text(k, i).map(str::to_string);
+                };
                 // the text settings' display units and decimals over the mark's decimals
                 let t = self.spec.text.get("labels");
                 let units = t.and_then(|t| t.get("units")).and_then(Value::as_f64);
@@ -2286,11 +2339,21 @@ fn subset(data: &SpecData, cats: Vec<Cat>, rows: &[Option<usize>]) -> SpecData {
             })
             .collect()
     };
+    let texts = data
+        .texts
+        .iter()
+        .map(|col| {
+            rows.iter()
+                .map(|i| i.and_then(|i| col.get(i).cloned().flatten()))
+                .collect()
+        })
+        .collect();
     SpecData {
         cats,
         values: cols(&data.values),
         highlights: cols(&data.highlights),
         facets: Vec::new(),
+        texts,
         ..data.clone()
     }
 }
@@ -3293,10 +3356,13 @@ fn mark(f: &Frame<'_>, m: &Mark, mi: usize, slot: (usize, usize), out: &mut Vec<
                 let (Some(xe), Some(ye)) = (&m.x, &m.y) else {
                     break;
                 };
-                let (Some(x), Some(v)) = (f.x_pos(xe, i), f.y_value(ye, i)) else {
-                    continue;
+                let Some(x) = f.x_pos(xe, i) else { continue };
+                // a text mark on a text value: in the plot's middle, as there is no number
+                let y = match f.y_value(ye, i) {
+                    Some(v) => f.ys(v),
+                    None if m.kind == MarkType::Text && f.text_at(ye, i) => (f.top + f.bottom) / 2.0,
+                    None => continue,
                 };
-                let y = f.ys(v);
                 if m.kind == MarkType::Point {
                     let r = f.size_at(m, i, 4.0);
                     out.push(f.look.dot(x, y, r, &f.color_at(m, mi, i), m.opacity));

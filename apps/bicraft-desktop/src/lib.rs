@@ -71,6 +71,7 @@ pub fn shell_with(prefs: Option<PathBuf>, recovery: Option<PathBuf>) -> Shell {
                 lang,
             } => local::run_new(&dir, &name, template.as_deref(), &lang, journal, link),
             Origin::Recovered { id, lang, .. } => local::run_recovered(&id, &lang, journal, link),
+            Origin::Template { id, lang, .. } => local::run_template(&id, &lang, journal, link),
             Origin::Remote(server) => remote::run(&server, link),
             // the browser's workspace tabs; the desktop opens workspace files in its server tab
             Origin::Workspace { file, .. } => link.send(bicraft_ui::source::Update::Error(format!(

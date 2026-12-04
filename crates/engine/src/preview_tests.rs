@@ -686,6 +686,34 @@ fn table_layout_reaches_the_snapshot() {
     assert_eq!(t["sort"], json!([{"column": 1, "descending": true}]), "{t}");
 }
 
+/// A column's `columnFormatting.alignment` (selector `metadata`) reaches the snapshot's column
+/// styles.
+#[test]
+fn column_alignment_reaches_the_snapshot() {
+    let mut s = shop();
+    let v = add_visual(
+        &mut s,
+        "tableEx",
+        json!([{"role": "Values", "field": "Sales[Product]"}, {"role": "Values", "field": "[Total]"}]),
+    );
+    let r = query_ref(&s, &v, 1);
+    set_objects(
+        &mut s,
+        &v,
+        json!({"columnFormatting": [{"properties": {"alignment": {"expr": {"Literal": {"Value": "'Left'"}}}}, "selector": {"metadata": r}}]}),
+    );
+    let snap = s.snapshot();
+    let vis = snap["report"]["pages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|p| p["visuals"].as_array().cloned().unwrap_or_default())
+        .find(|x| x["name"] == v)
+        .unwrap();
+    let st = &vis["format"]["column_styles"];
+    assert_eq!(st, &json!([{"column": 1, "align": "left"}]), "{st}");
+}
+
 /// G54: a gradient's Percent stops sit at that percent of the points' range: a point at or
 /// below the lowest stop takes its colour, at or above the highest the highest's, between them a
 /// mix, so the producer's colours follow each point's place in the range.
@@ -800,5 +828,66 @@ fn whole_visual_colours_and_percent_rules_are_evaluated() {
     assert_eq!(
         data(&s, &k)["visual_styles"],
         json!({"good_color": "#123456", "goal_color": "#AA0000"})
+    );
+}
+
+/// R22: a grouping column with a model sort-by column carries its values' sort keys, so the
+/// renderer orders legend series and matrix column groups by them.
+#[test]
+fn sort_by_keys_reach_the_snapshot() {
+    let mut s = shop();
+    run(
+        &mut s,
+        "column.set",
+        json!({"table": "Product", "name": "Product", "sort_by_column": "Category"}),
+    );
+    let v = add_visual(
+        &mut s,
+        "stackedColumnChart",
+        json!([{"role": "Category", "field": "Product[Category]"}, {"role": "Series", "field": "Product[Product]"},
+               {"role": "Y", "field": "[Total]"}]),
+    );
+    let d = data(&s, &v);
+    let keys = d["columns"][1]["sort_keys"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(keys.contains(&json!(["Ball", "Toys"])), "{d}");
+    assert!(keys.contains(&json!(["Car", "Wheels"])), "{d}");
+    // a column without a sort-by column has none
+    assert!(d["columns"][0].get("sort_keys").is_none(), "{d}");
+}
+
+/// R48: a one-series chart's data colours (written without a series, as Desktop writes them)
+/// colour the measure's bars also when the axis is a number column (a continuous axis): the
+/// first numeric column is then the axis, not the measure.
+#[test]
+fn one_series_data_colours_colour_the_measure_on_a_numeric_axis() {
+    let mut s = shop();
+    let v = add_visual(
+        &mut s,
+        "clusteredColumnChart",
+        json!([{"role": "Category", "field": "Sales[Qty]"}, {"role": "Y", "field": "[Total]"}]),
+    );
+    run(
+        &mut s,
+        "visual.conditional",
+        json!({"page": "Main", "visual": v, "target": "data_color", "rule": {"rules": {"field": "[Total]",
+            "cases": [{"op": ">", "value": 100, "color": "#FF0000"}], "else": "#0000FF"}}}),
+    );
+    let d = data(&s, &v);
+    let rows = rows(&d);
+    let fills: Vec<(u64, u64)> = d["cell_styles"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter(|x| x.get("fill").is_some())
+        .map(|x| (x["r"].as_u64().unwrap_or(99), x["c"].as_u64().unwrap_or(99)))
+        .collect();
+    assert_eq!(fills.len(), rows.len(), "{d}");
+    assert!(
+        fills.iter().all(|(_, c)| *c == 1),
+        "the fills are on the axis column: {d}"
     );
 }

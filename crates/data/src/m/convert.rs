@@ -1,5 +1,7 @@
 //! Culture-aware conversions between M values and text, and the type
 //! conversions of `Table.TransformColumnTypes` / `*.From`.
+//!
+//! Role: convert value text (locale)
 
 use super::decimal::Dec;
 use super::eval::MS_PER_DAY;

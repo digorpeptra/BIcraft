@@ -21,6 +21,8 @@ pub mod synth;
 #[cfg(feature = "bench")]
 mod inproc;
 #[cfg(feature = "bench")]
+mod recent;
+#[cfg(feature = "bench")]
 mod vertipaq;
 
 use std::fmt::Write as _;
@@ -72,14 +74,19 @@ impl Opts {
 }
 
 pub fn cmd_bench(args: &[String]) -> Result<(), String> {
-    let opts = Opts::parse(args)?;
+    let recent = args.first().is_some_and(|a| a == "recent");
     #[cfg(feature = "bench")]
     {
-        run_all(&opts)
+        if recent {
+            return recent::cmd(args.get(1..).unwrap_or(&[]));
+        }
+        run_all(&Opts::parse(args)?)
     }
     #[cfg(not(feature = "bench"))]
     {
-        let _ = opts;
+        if !recent {
+            Opts::parse(args)?;
+        }
         let mut c = crate::cargo();
         c.args([
             "run",

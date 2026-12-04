@@ -53,6 +53,8 @@ pub const FOLDING: &str = "query.folding";
 pub const NATIVE: &str = "query.native";
 pub const DIAGNOSE: &str = "query.diagnose";
 pub const PROFILE: &str = "query.profile";
+/// View › Step changes: the step shown against the one before it (G121).
+pub const STEP_DIFF: &str = "query.step_diff";
 /// Home › Export results (Desktop's Output data).
 pub const EXPORT: &str = "query.export";
 /// The id of Export results' answer ([`Then::Output`]).
@@ -68,6 +70,8 @@ pub const GROUP_ORDER: &str = "query_group.order";
 pub const EXPAND_COLUMNS: &str = "query.expand_columns";
 pub const SET_GROUP: &str = "query.set_group";
 pub const SET_LOAD: &str = "query.set_load";
+/// Include in report refresh.
+pub const SET_REFRESH: &str = "query.set_refresh";
 /// The commands the window runs (the coverage test reads it).
 pub const COMMANDS: &[&str] = &[
     LIST,
@@ -83,6 +87,7 @@ pub const COMMANDS: &[&str] = &[
     NATIVE,
     DIAGNOSE,
     PROFILE,
+    STEP_DIFF,
     EXPORT,
     FORMAT,
     GROUP_ADD,
@@ -91,6 +96,7 @@ pub const COMMANDS: &[&str] = &[
     GROUP_ORDER,
     SET_GROUP,
     SET_LOAD,
+    SET_REFRESH,
     EXPAND_COLUMNS,
     crate::pq_deps::DEPENDENCIES,
 ];
@@ -141,6 +147,11 @@ pub struct Query {
     /// Its group and Enable load in the model (a new query: none, loaded).
     pub model_group: Option<String>,
     pub model_load: bool,
+    /// Include in report refresh (`query.list` `include_in_refresh`), as the window has it:
+    /// Close & Apply turns it on or off.
+    pub include: bool,
+    /// Include in report refresh in the model (a new query: on).
+    pub model_include: bool,
 }
 
 /// One step's folding indicator.
@@ -180,6 +191,146 @@ pub struct NativeView {
     pub text: Option<Result<(String, String), String>>,
 }
 
+/// Where a preview's M error starts (`query.preview {explain: true}` `error.context`, G124): the
+/// step, the cell and the value it read, the step's M, and the cause BIcraft recognizes.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ErrorContext {
+    pub step: String,
+    /// 0-based row and column of an error value in a cell.
+    pub row: Option<u64>,
+    pub column: Option<String>,
+    /// The value the step read there, as text.
+    pub value: Option<String>,
+    pub expression: String,
+    /// 1-based line of the step's M in the query.
+    pub line: Option<u64>,
+    /// `type_change`, `missing_column`, `missing_file`, `key_not_found`, or empty.
+    pub kind: String,
+    /// The type a type change wanted, the missing column or key, the path: as the cause has.
+    pub what: Option<String>,
+    /// The existing column closest to a missing one.
+    pub closest: Option<String>,
+}
+
+impl ErrorContext {
+    fn of(c: &Value) -> Option<ErrorContext> {
+        let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::to_string);
+        let sug = c.get("suggestion").filter(|v| v.is_object());
+        let kind = text(sug.and_then(|g| g.get("kind"))).unwrap_or_default();
+        let what = match kind.as_str() {
+            "type_change" => "type",
+            "missing_column" => "column",
+            "key_not_found" => "key",
+            _ => "path",
+        };
+        Some(ErrorContext {
+            step: text(c.get("step"))?,
+            row: c.get("row").and_then(Value::as_u64),
+            column: text(c.get("column")),
+            value: match c.get("value") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(format!("\"{}\"", clip(s, MAX_CELL))),
+                Some(v) => Some(clip(&v.to_string(), MAX_CELL)),
+            },
+            expression: text(c.get("expression")).unwrap_or_default(),
+            line: c.pointer("/span/line").and_then(Value::as_u64),
+            kind,
+            what: text(sug.and_then(|g| g.get(what))),
+            closest: text(sug.and_then(|g| g.get("closest"))),
+        })
+    }
+
+    /// The suggested fix, in the UI's language; empty for a cause BIcraft does not recognize.
+    fn fix(&self, l: Lang) -> String {
+        let what = self.what.as_deref().unwrap_or("");
+        let closest = self.closest.as_deref().map(|n| {
+            format!(
+                " {} “{n}”.",
+                l.t("The closest column is", "La colonne la plus proche est")
+            )
+        });
+        match self.kind.as_str() {
+            "type_change" => format!(
+                "{} {}. {}",
+                l.t(
+                    "The step changes the type of a column, but this value is not of type",
+                    "L'étape change le type d'une colonne, mais cette valeur n'est pas de type"
+                ),
+                if what.is_empty() { "?" } else { what },
+                l.t(
+                    "Correct it in the source, keep the column as text, or replace or remove the errors of this column after the step.",
+                    "Corrigez-la dans la source, gardez la colonne en texte, ou remplacez ou supprimez les erreurs de cette colonne après l'étape."
+                )
+            ),
+            "missing_column" => format!(
+                "{} “{what}” {}{}",
+                l.t("No column", "Aucune colonne"),
+                l.t(
+                    "reaches this step: an earlier step or the source renamed or removed it.",
+                    "n'arrive à cette étape : une étape précédente ou la source l'a renommée ou supprimée."
+                ),
+                closest.unwrap_or_default()
+            ),
+            "key_not_found" if !what.is_empty() => format!(
+                "{} “{what}”.{}",
+                l.t("The record has no field", "L'enregistrement n'a pas de champ"),
+                closest.unwrap_or_default()
+            ),
+            "key_not_found" => l
+                .t(
+                    "No row matches the key this step looks up (a sheet, table or item name): check that it still exists in the source.",
+                    "Aucune ligne ne correspond à la clé que cherche cette étape (un nom de feuille, de table ou d'élément) : vérifiez qu'elle existe encore dans la source."
+                )
+                .to_string(),
+            "missing_file" => format!(
+                "{} “{what}” {}",
+                l.t("The file or folder", "Le fichier ou dossier"),
+                l.t(
+                    "cannot be read: check that it exists and that the path is right, or change the source.",
+                    "est illisible : vérifiez qu'il existe et que le chemin est juste, ou changez la source."
+                )
+            ),
+            _ => String::new(),
+        }
+    }
+}
+
+/// What a preview's M errors say: where one starts, and each column's error values.
+type Explained = (Result<Preview, String>, Option<ErrorContext>, Vec<(String, u64)>);
+
+/// A preview answer (`explain`): its rows with the error values they hold and where the first
+/// one starts, or the M error that failed it and where that starts.
+fn explained_preview(r: Result<Value, String>) -> Explained {
+    match r {
+        Ok(v) => match v.get("error").filter(|x| x.is_object()) {
+            Some(err) => (
+                Err(clip(&s(err, "message"), 800)),
+                err.get("context").and_then(ErrorContext::of),
+                Vec::new(),
+            ),
+            None => {
+                let errors = v.get("errors").and_then(Value::as_array);
+                let counts = errors
+                    .into_iter()
+                    .flatten()
+                    .map(|x| {
+                        (
+                            s(x, "column"),
+                            x.get("count").and_then(Value::as_u64).unwrap_or(0),
+                        )
+                    })
+                    .collect();
+                let context = errors
+                    .into_iter()
+                    .flatten()
+                    .find_map(|x| x.get("context").and_then(ErrorContext::of));
+                (Ok(crate::get_data::preview_of(&v, PREVIEW_ROWS)), context, counts)
+            }
+        },
+        Err(e) => (Err(e), None, Vec::new()),
+    }
+}
+
 impl Query {
     /// Whether Close & Apply writes it.
     pub fn changed(&self) -> bool {
@@ -202,6 +353,11 @@ impl Query {
     /// Whether Close & Apply turns its Enable load on or off.
     pub fn load_changed(&self) -> bool {
         self.load != self.model_load
+    }
+
+    /// Whether Close & Apply turns its Include in report refresh on or off.
+    pub fn include_changed(&self) -> bool {
+        self.include != self.model_include
     }
 }
 
@@ -421,6 +577,10 @@ pub struct Editor {
     /// The formula bar's text (the step's M).
     pub formula: String,
     pub preview: Option<Result<Preview, String>>,
+    /// Where the preview's M error starts and what may fix it, with an `Err` preview.
+    pub error_context: Option<ErrorContext>,
+    /// The error values of the preview's rows (shown as null): each column and its count.
+    pub error_counts: Vec<(String, u64)>,
     /// Columns picked in the preview (header clicks), in click order.
     pub columns: Vec<String>,
     pub form: Option<Form>,
@@ -459,6 +619,10 @@ pub struct Editor {
     pub full: bool,
     /// The step shown's profile, while a profiling view is on (none while read).
     pub profiled: Option<Result<Profile, String>>,
+    /// View › Step changes: the step shown compared with the one before it (`query.step_diff`).
+    pub step_diff: bool,
+    /// Its answer for the step shown, while on (none while read).
+    pub diffed: Option<Result<Value, String>>,
     /// View › Query dependencies, while open.
     pub deps: Option<crate::pq_deps::Deps>,
     /// The Advanced editor's and the formula bar's completion lists (M11.35).
@@ -476,10 +640,9 @@ impl Editor {
     pub fn has_changes(&self) -> bool {
         !self.removed.is_empty()
             || !self.group_ops.is_empty()
-            || self
-                .queries
-                .iter()
-                .any(|q| q.changed() || q.renamed() || q.regrouped() || q.load_changed())
+            || self.queries.iter().any(|q| {
+                q.changed() || q.renamed() || q.regrouped() || q.load_changed() || q.include_changed()
+            })
     }
 }
 
@@ -519,6 +682,8 @@ pub enum Step {
     Deps(u64),
     /// The profile of (query, step).
     Profile(u64, usize, String),
+    /// Step changes of (query, step).
+    StepDiff(u64, usize, String),
     /// The formatted text for the Advanced editor (`true`) or the formula bar.
     Format(u64, bool),
     /// Expand's nested columns of (query, column).
@@ -614,6 +779,8 @@ pub fn open(app: &mut App, new: Vec<(String, String)>, data_root: Option<String>
         step: None,
         formula: String::new(),
         preview: None,
+        error_context: None,
+        error_counts: Vec::new(),
         columns: Vec::new(),
         form: None,
         editing: None,
@@ -636,6 +803,8 @@ pub fn open(app: &mut App, new: Vec<(String, String)>, data_root: Option<String>
         profile: false,
         full: false,
         profiled: None,
+        step_diff: false,
+        diffed: None,
         deps: None,
         m_advanced: MAssist::default(),
         m_formula: MAssist::default(),
@@ -657,12 +826,14 @@ pub fn intercept(app: &mut App, id: &str, params: &Value) -> bool {
         STEPS => params.get("name").is_none() && params.get("expression").is_none(),
         APPLY_STEP => params.get("step").is_none(),
         EDIT_STEP | REMOVE_STEP => params.get("step").is_none(),
-        APPLY => ["queries", "renamed", "removed", "groups", "moves", "loads"]
-            .iter()
-            .all(|k| params.get(*k).is_none()),
+        APPLY => [
+            "queries", "renamed", "removed", "groups", "moves", "loads", "includes",
+        ]
+        .iter()
+        .all(|k| params.get(*k).is_none()),
         NEW => params.get("names").is_none() && params.get("of").is_none(),
         RENAME => params.get("queries").is_none(),
-        FOLDING | NATIVE | DIAGNOSE | PROFILE => {
+        FOLDING | NATIVE | DIAGNOSE | PROFILE | STEP_DIFF => {
             params.get("name").is_none() && params.get("expression").is_none()
         }
         crate::pq_deps::DEPENDENCIES => params.get("queries").is_none(),
@@ -670,7 +841,7 @@ pub fn intercept(app: &mut App, id: &str, params: &Value) -> bool {
         GROUP_ADD | GROUP_RENAME | GROUP_REMOVE | GROUP_ORDER => params.get("folder").is_none(),
         // Expand column's form reads them
         EXPAND_COLUMNS => params.get("column").is_none(),
-        SET_GROUP | SET_LOAD => params.get("name").is_none(),
+        SET_GROUP | SET_LOAD | SET_REFRESH => params.get("name").is_none(),
         _ => false,
     };
     if open_it {
@@ -707,6 +878,13 @@ pub fn intercept(app: &mut App, id: &str, params: &Value) -> bool {
             e.quality = true;
             e.distribution = true;
             e.profile = true;
+        }
+        // Step changes: the editor with its View tab's comparison on
+        if id == STEP_DIFF
+            && let Some(e) = app.cmd.pq.as_mut()
+        {
+            e.tab = EditorTab::View;
+            e.step_diff = true;
         }
     }
     open_it
@@ -758,6 +936,14 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                             load: q.get("load").and_then(Value::as_bool).unwrap_or(true),
                             model_group: q.get("group").and_then(Value::as_str).map(str::to_string),
                             model_load: q.get("load").and_then(Value::as_bool).unwrap_or(true),
+                            include: q
+                                .get("include_in_refresh")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(true),
+                            model_include: q
+                                .get("include_in_refresh")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(true),
                         })
                         .collect();
                     e.groups = group_names(&v);
@@ -789,6 +975,8 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                 Err(err) => {
                     e.problem = Some(clip(&err, 600));
                     e.preview = Some(Err(clip(&err, 600)));
+                    e.error_context = None;
+                    e.error_counts.clear();
                 }
             }
         }
@@ -816,7 +1004,10 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
         }
         Step::Preview(g, qi, name) if g == e.generation => {
             if e.selected == Some(qi) && e.step.as_deref() == Some(name.as_str()) {
-                e.preview = Some(r.map(|v| crate::get_data::preview_of(&v, PREVIEW_ROWS)));
+                let (preview, context, counts) = explained_preview(r);
+                e.preview = Some(preview);
+                e.error_context = context;
+                e.error_counts = counts;
             }
         }
         Step::Apply(g) if g == e.generation => {
@@ -988,6 +1179,14 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                 && e.profiling() =>
         {
             e.profiled = Some(r.map(|v| Profile::of(&v)).map_err(|err| clip(&err, 600)));
+        }
+        Step::StepDiff(g, qi, name)
+            if g == e.generation
+                && e.selected == Some(qi)
+                && e.step.as_deref() == Some(name.as_str())
+                && e.step_diff =>
+        {
+            e.diffed = Some(r.map_err(|err| clip(&err, 600)));
         }
         Step::Format(g, advanced) if g == e.generation => {
             e.busy = false;
@@ -1218,6 +1417,14 @@ pub fn set_load(app: &mut App, qi: usize, load: bool) {
     }
 }
 
+/// Include in report refresh of query `qi` on or off in the window; Close & Apply writes it
+/// (`query.apply` `includes`, as `query.set_refresh`).
+pub fn set_include(app: &mut App, qi: usize, include: bool) {
+    if let Some(q) = app.cmd.pq.as_mut().and_then(|e| e.queries.get_mut(qi)) {
+        q.include = include;
+    }
+}
+
 /// Deletes group `folder` in the window: its queries and subgroups move up a level, none is
 /// deleted; Close & Apply writes it (`query.apply` `groups`).
 pub fn remove_group(app: &mut App, folder: &str) {
@@ -1371,6 +1578,30 @@ pub fn refresh_profile(app: &mut App) {
     );
 }
 
+/// Reads the step shown against the one before it (`query.step_diff`) while View › Step changes
+/// is on.
+pub fn refresh_step_diff(app: &mut App) {
+    let Some(e) = app.cmd.pq.as_mut() else { return };
+    e.diffed = None;
+    if !e.step_diff {
+        return;
+    }
+    let (Some(qi), Some(step)) = (e.selected, e.step.clone()) else {
+        return;
+    };
+    let Some(q) = e.queries.get(qi) else { return };
+    let p = eval_params(e, q, json!({"expression": q.draft, "step": step}));
+    let p = with_drafts(e, qi, p);
+    let g = e.generation;
+    app.run(
+        Call {
+            id: STEP_DIFF,
+            params: p,
+        },
+        Then::Pq(Step::StepDiff(g, qi, step)),
+    );
+}
+
 /// A query new in the window (not in the model yet).
 fn new_query(name: String, m: String) -> Query {
     Query {
@@ -1387,6 +1618,8 @@ fn new_query(name: String, m: String) -> Query {
         load: true,
         model_group: None,
         model_load: true,
+        include: true,
+        model_include: true,
     }
 }
 
@@ -1753,6 +1986,8 @@ pub fn delete_query(app: &mut App, qi: usize) {
         e.selected = None;
         e.step = None;
         e.preview = None;
+        e.error_context = None;
+        e.error_counts.clear();
         e.formula.clear();
         e.columns.clear();
         return;
@@ -1833,7 +2068,10 @@ pub fn select_query(app: &mut App, i: usize) {
     e.rename = None;
     e.problem = None;
     e.preview = None;
+    e.error_context = None;
+    e.error_counts.clear();
     e.profiled = None;
+    e.diffed = None;
     e.step = None;
     e.formula.clear();
     if let Some(rows) = &q.steps {
@@ -1870,6 +2108,8 @@ pub fn select_step(app: &mut App, name: &str) {
     e.step = Some(name.to_string());
     e.formula = formula;
     e.preview = None;
+    e.error_context = None;
+    e.error_counts.clear();
     e.rename = None;
     e.filter = None;
     let g = e.generation;
@@ -1880,7 +2120,7 @@ pub fn select_step(app: &mut App, name: &str) {
         eval_params(
             e,
             q,
-            json!({"expression": draft, "step": name, "limit": PREVIEW_ROWS, "scalar": true}),
+            json!({"expression": draft, "step": name, "limit": PREVIEW_ROWS, "scalar": true, "explain": true}),
         ),
     );
     app.run(
@@ -1891,6 +2131,7 @@ pub fn select_step(app: &mut App, name: &str) {
         Then::Pq(Step::Preview(g, qi, name.to_string())),
     );
     refresh_profile(app);
+    refresh_step_diff(app);
 }
 
 /// The step settings gear: step `step`'s form, filled with the settings that wrote it; OK
@@ -1976,12 +2217,20 @@ pub fn apply_call(app: &App) -> Option<Call> {
         .filter(|q| q.load_changed())
         .map(|q| json!({"name": q.name, "load": q.load}))
         .collect();
+    // a query that is not loaded takes no part in a refresh: its flag is not written
+    let includes: Vec<Value> = e
+        .queries
+        .iter()
+        .filter(|q| q.include_changed() && q.load)
+        .map(|q| json!({"name": q.name, "include": q.include}))
+        .collect();
     if queries.is_empty()
         && renamed.is_empty()
         && e.removed.is_empty()
         && e.group_ops.is_empty()
         && moves.is_empty()
         && loads.is_empty()
+        && includes.is_empty()
     {
         return None;
     }
@@ -1997,6 +2246,9 @@ pub fn apply_call(app: &App) -> Option<Call> {
     }
     if !loads.is_empty() {
         p["loads"] = json!(loads);
+    }
+    if !includes.is_empty() {
+        p["includes"] = json!(includes);
     }
     if !e.removed.is_empty() {
         p["removed"] = json!(e.removed);
@@ -2110,6 +2362,8 @@ enum Act {
     MoveTo(usize, Option<String>),
     /// Enable load of query `n`.
     SetLoad(usize, bool),
+    /// Include in report refresh of a query on or off.
+    SetInclude(usize, bool),
     /// Expand's Load more: the names of more of the column's values.
     ExpandMore(String),
     /// Moves a query group to this place among its sibling groups.
@@ -2132,6 +2386,7 @@ pub enum Toggle {
     Distribution,
     Profile,
     Full,
+    StepDiff,
 }
 
 /// Turns one of the View tab's profiling switches on or off, and reads the profile again.
@@ -2142,6 +2397,11 @@ pub fn toggle(app: &mut App, which: Toggle) {
         Toggle::Distribution => e.distribution = !e.distribution,
         Toggle::Profile => e.profile = !e.profile,
         Toggle::Full => e.full = !e.full,
+        Toggle::StepDiff => {
+            e.step_diff = !e.step_diff;
+            refresh_step_diff(app);
+            return;
+        }
     }
     refresh_profile(app);
 }
@@ -2533,6 +2793,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             Act::RemoveGroup(folder) => remove_group(app, &folder),
             Act::MoveTo(qi, group) => move_to_group(app, qi, group),
             Act::SetLoad(qi, load) => set_load(app, qi, load),
+            Act::SetInclude(qi, include) => set_include(app, qi, include),
             Act::ExpandMore(c) => read_expand(app, &c, true),
             Act::OrderGroup(folder, at) => order_group(app, &folder, at),
             Act::Reprofile => {
@@ -3333,6 +3594,25 @@ fn view_ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<Act>) {
                     });
                 if r.clicked() && ready {
                     acts.push(Act::Toggle(Toggle::Full));
+                }
+            });
+        });
+        // Step changes (G121, BIcraft's own)
+        widgets::group(ui, |ui| {
+            widgets::rows(ui, |ui| {
+                let mut v = e.step_diff;
+                let r = ui
+                    .add_enabled(
+                        ready,
+                        egui::Checkbox::new(&mut v, l.t("Step changes", "Changements de l'étape")),
+                    )
+                    .on_disabled_hover_text(why)
+                    .on_hover_text(l.t(
+                        "The step shown against the step before it: rows removed and added, columns changed, values changed in place",
+                        "L'étape affichée comparée à l'étape précédente : lignes supprimées et ajoutées, colonnes modifiées, valeurs modifiées sur place",
+                    ));
+                if r.clicked() && ready {
+                    acts.push(Act::Toggle(Toggle::StepDiff));
                 }
             });
         });
@@ -4264,7 +4544,7 @@ fn query_row(ui: &mut Ui, e: &Editor, i: usize, indent: f32, l: Lang, t: &Tokens
         };
         icons::paint(ui.painter(), rect, icon, t.text, false);
         let mut label = clip(&q.name, 40);
-        if q.changed() || q.renamed() || q.regrouped() || q.load_changed() {
+        if q.changed() || q.renamed() || q.regrouped() || q.load_changed() || q.include_changed() {
             label.push_str(" *");
         }
         let mut text = RichText::new(label);
@@ -4366,6 +4646,33 @@ fn group_menu(ui: &mut Ui, e: &Editor, i: usize, l: Lang, acts: &mut Vec<Act>) {
         });
     if r.changed() && can_load {
         acts.push(Act::SetLoad(i, load));
+        ui.close();
+    }
+    // Include in report refresh: only a loaded query takes part in a refresh
+    let can_include = in_model && q.load && !q.parameter;
+    let mut include = q.include && q.load;
+    let r = ui
+        .add_enabled(
+            can_include,
+            egui::Checkbox::new(
+                &mut include,
+                l.t("Include in report refresh", "Inclure dans l'actualisation du rapport"),
+            ),
+        )
+        .on_hover_text(l.t(
+            "On: Refresh refreshes this query's table. Off: Refresh leaves it as it is; refreshing the table by name still does",
+            "Activé : Actualiser actualise la table de cette requête. Désactivé : Actualiser la laisse telle quelle ; actualiser la table par son nom le fait toujours",
+        ))
+        .on_disabled_hover_text(if q.load {
+            why
+        } else {
+            l.t(
+                "A query that is not loaded takes no part in a refresh",
+                "Une requête non chargée ne participe pas à l'actualisation",
+            )
+        });
+    if r.changed() && can_include {
+        acts.push(Act::SetInclude(i, include));
         ui.close();
     }
 }
@@ -4718,6 +5025,54 @@ fn diagnosis_ui(ui: &mut Ui, d: &DiagView, l: Lang, t: &Tokens, acts: &mut Vec<A
     });
 }
 
+/// Under a preview's M error: the step where it starts (a button shows it), the cell and its
+/// value, the step's M, and the suggested fix (G124).
+fn error_context_ui(ui: &mut Ui, c: &ErrorContext, shown: &str, l: Lang, t: &Tokens, acts: &mut Vec<Act>) {
+    widgets::card(t).show(ui, |ui| {
+        ui.label(
+            RichText::new(l.t("Where the error starts", "Où l'erreur commence")).font(theme::bold(13.0)),
+        );
+        ui.horizontal(|ui| {
+            ui.label(format!("{} {}", l.t("Step:", "Étape :"), clip(&c.step, 60)));
+            if c.step != shown {
+                let label = format!("{} {}", l.t("Show step", "Afficher l'étape"), clip(&c.step, 60));
+                let r = ui.button(&label);
+                r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
+                if r.clicked() {
+                    acts.push(Act::Step(c.step.clone()));
+                }
+            }
+        });
+        if let Some(row) = c.row {
+            let mut at = format!("{} {}", l.t("Row", "Ligne"), row.saturating_add(1));
+            if let Some(col) = &c.column {
+                at.push_str(&format!(", {} “{}”", l.t("column", "colonne"), clip(col, 60)));
+            }
+            if let Some(v) = &c.value {
+                at.push_str(&format!(", {} {v}", l.t("value read:", "valeur lue :")));
+            }
+            ui.label(at);
+        }
+        if !c.expression.is_empty() {
+            let head = match c.line {
+                Some(n) => format!(
+                    "{} {n}){}",
+                    l.t("The step's M (line", "Le M de l'étape (ligne"),
+                    l.t(":", " :")
+                ),
+                None => l.t("The step's M:", "Le M de l'étape :").to_string(),
+            };
+            ui.label(RichText::new(head).color(t.text_dim));
+            ui.label(RichText::new(clip(&c.expression, 400)).monospace());
+        }
+        let fix = c.fix(l);
+        if !fix.is_empty() {
+            ui.label(RichText::new(l.t("Suggested fix", "Correction suggérée")).font(theme::bold(13.0)));
+            ui.label(fix);
+        }
+    });
+}
+
 /// A cell of a preview as text.
 fn cell(v: &Value, l: Lang) -> String {
     match v {
@@ -4769,12 +5124,42 @@ fn preview_ui(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, acts: &mut Vec<A
             ui.spinner();
         }
         Some(Err(err)) => {
-            ui.label(RichText::new(format!("⚠ {}", clip(err, 800))).color(t.warn));
+            let text = format!("⚠ {}", clip(err, 800));
+            let r = ui.label(RichText::new(&text).color(t.warn));
+            // read out wherever the focus is: the error and the step where it starts
+            let said = match &e.error_context {
+                Some(c) => format!("{text} {} {}", l.t("Step:", "Étape :"), c.step),
+                None => text.clone(),
+            };
+            crate::keyboard::live_region(ui.ctx(), r.id, &said);
+            if let Some(c) = &e.error_context {
+                error_context_ui(ui, c, &name, l, t, acts);
+            }
         }
         Some(Ok(p)) => {
+            // error values in the rows (shown as null): how many per column, where the first starts
+            if !e.error_counts.is_empty() {
+                let cols: Vec<String> = e
+                    .error_counts
+                    .iter()
+                    .take(5)
+                    .map(|(c, n)| format!("“{}” ({n})", clip(c, 40)))
+                    .collect();
+                let text = format!(
+                    "⚠ {} {}",
+                    l.t("Error values in column", "Valeurs d'erreur dans la colonne"),
+                    cols.join(", ")
+                );
+                let r = ui.label(RichText::new(&text).color(t.warn));
+                crate::keyboard::live_region(ui.ctx(), r.id, &text);
+                if let Some(c) = &e.error_context {
+                    error_context_ui(ui, c, &name, l, t, acts);
+                }
+            }
             let add = ui.input(|i| i.modifiers.command || i.modifiers.shift);
             // the column profile's pane and the profiling status line below the grid
             let below = if e.profile { PROFILE_H + 30.0 } else { 0.0 }
+                + if e.step_diff { DIFF_H + 30.0 } else { 0.0 }
                 + if e.profiling() { 26.0 } else { 0.0 }
                 + if p.truncated { 20.0 } else { 0.0 };
             let profiled = match &e.profiled {
@@ -4882,7 +5267,10 @@ fn preview_ui(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, acts: &mut Vec<A
                 profiling_status(ui, e, l, t, acts);
             }
             if e.profile {
-                profile_pane(ui, e, l, t);
+                profile_pane(ui, e, l, t, acts);
+            }
+            if e.step_diff {
+                step_diff_pane(ui, e, l, t);
             }
         }
     }
@@ -4905,8 +5293,12 @@ fn preview_ui(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, acts: &mut Vec<A
     }
 }
 
+/// Most bars a histogram draws (`query.profile` gives at most 20).
+const MAX_BINS: usize = 20;
 /// Height of the column profile's pane.
 const PROFILE_H: f32 = 190.0;
+/// Height of the step changes pane.
+const DIFF_H: f32 = 150.0;
 /// Width of a column's quality and distribution cells.
 const CELL_W: f32 = 132.0;
 
@@ -5073,7 +5465,7 @@ fn profiling_status(ui: &mut Ui, e: &Editor, l: Lang, t: &Tokens, acts: &mut Vec
 }
 
 /// The column profile's pane: the picked column's statistics and value distribution.
-fn profile_pane(ui: &mut Ui, e: &Editor, l: Lang, t: &Tokens) {
+fn profile_pane(ui: &mut Ui, e: &Editor, l: Lang, t: &Tokens, acts: &mut Vec<Act>) {
     ui.separator();
     let col = match &e.profiled {
         Some(Ok(p)) => p.column.clone(),
@@ -5095,6 +5487,7 @@ fn profile_pane(ui: &mut Ui, e: &Editor, l: Lang, t: &Tokens) {
     };
     let name = s(&col, "name");
     let stats = col.get("statistics").cloned().unwrap_or(Value::Null);
+    let histogram = col.get("histogram").filter(|h| h.is_object()).cloned();
     let rows: Vec<(&str, &str)> = vec![
         ("count", l.t("Count", "Nombre")),
         ("errors", l.t("Error", "Erreur")),
@@ -5152,6 +5545,9 @@ fn profile_pane(ui: &mut Ui, e: &Editor, l: Lang, t: &Tokens) {
         });
         rule(ui, t, PROFILE_H);
         ui.vertical(|ui| {
+            if histogram.is_some() {
+                ui.set_width((ui.available_width() * 0.45).max(200.0));
+            }
             ui.label(
                 RichText::new(l.t("Value distribution", "Distribution des valeurs")).font(theme::bold(13.0)),
             );
@@ -5192,5 +5588,249 @@ fn profile_pane(ui: &mut Ui, e: &Editor, l: Lang, t: &Tokens) {
                     }
                 });
         });
+        if let Some(h) = &histogram {
+            rule(ui, t, PROFILE_H);
+            ui.vertical(|ui| histogram_ui(ui, &name, h, e.busy, l, t, acts));
+        }
     });
+}
+
+/// View › Step changes' pane (`query.step_diff`, G121): the step shown against the one before it.
+fn step_diff_pane(ui: &mut Ui, e: &Editor, l: Lang, t: &Tokens) {
+    ui.separator();
+    let v = match &e.diffed {
+        None => {
+            ui.allocate_ui(egui::vec2(ui.available_width(), DIFF_H), |ui| {
+                ui.label(
+                    RichText::new(l.t(
+                        "Comparing with the step before…",
+                        "Comparaison avec l'étape précédente…",
+                    ))
+                    .color(t.text_dim),
+                );
+            });
+            return;
+        }
+        Some(Err(err)) => {
+            ui.allocate_ui(egui::vec2(ui.available_width(), DIFF_H), |ui| {
+                ui.label(RichText::new(err.as_str()).color(t.text_dim));
+            });
+            return;
+        }
+        Some(Ok(v)) => v,
+    };
+    let n = |x: &Value, k: &str| x.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let list = |x: &Value, k: &str| x.get(k).and_then(Value::as_array).cloned().unwrap_or_default();
+    let rows = v.get("rows").cloned().unwrap_or(Value::Null);
+    let cols = v.get("columns").cloned().unwrap_or(Value::Null);
+    let removed = rows.get("removed").cloned().unwrap_or(Value::Null);
+    let added = rows.get("added").cloned().unwrap_or(Value::Null);
+    let changed = rows.get("changed").filter(|c| c.is_object()).cloned();
+    let mut summary = match &changed {
+        Some(c) => format!(
+            "{} {} {} {}",
+            n(c, "cells"),
+            l.t("values changed in place, in", "valeurs modifiées sur place, dans"),
+            n(c, "rows"),
+            l.t("rows", "lignes")
+        ),
+        None => format!(
+            "{} {}, {} {}",
+            n(&removed, "count"),
+            l.t("rows removed", "lignes supprimées"),
+            n(&added, "count"),
+            l.t("rows added", "lignes ajoutées")
+        ),
+    };
+    if rows.get("order_kept") == Some(&Value::Bool(false)) {
+        summary.push_str(l.t(", order changed", ", ordre modifié"));
+    }
+    let names = |items: Vec<Value>, f: &dyn Fn(&Value) -> String| -> String {
+        items.iter().take(8).map(f).collect::<Vec<_>>().join(", ")
+    };
+    let mut parts = Vec::new();
+    for (key, en, fr) in [
+        ("added", "Columns added", "Colonnes ajoutées"),
+        ("removed", "Columns removed", "Colonnes supprimées"),
+    ] {
+        let items = list(&cols, key);
+        if !items.is_empty() {
+            parts.push(format!("{}: {}", l.t(en, fr), names(items, &|c| s(c, "column"))));
+        }
+    }
+    let items = list(&cols, "renamed");
+    if !items.is_empty() {
+        parts.push(format!(
+            "{}: {}",
+            l.t("Renamed", "Renommées"),
+            names(items, &|c| format!("{} → {}", s(c, "before"), s(c, "after")))
+        ));
+    }
+    let items = list(&cols, "retyped");
+    if !items.is_empty() {
+        parts.push(format!(
+            "{}: {}",
+            l.t("Type changed", "Type modifié"),
+            names(items, &|c| format!(
+                "{} ({} → {})",
+                s(c, "column"),
+                s(c, "before"),
+                s(c, "after")
+            ))
+        ));
+    }
+    let columns = if parts.is_empty() {
+        l.t("Columns unchanged", "Colonnes inchangées").to_string()
+    } else {
+        parts.join(" · ")
+    };
+    let row_text = |r: &Value| -> String {
+        list(r, "values")
+            .iter()
+            .take(8)
+            .map(|x| clip(&cell(x, l), 24))
+            .collect::<Vec<_>>()
+            .join(" · ")
+    };
+    ui.allocate_ui(egui::vec2(ui.available_width(), DIFF_H), |ui| {
+        ui.set_min_height(DIFF_H);
+        ui.label(
+            RichText::new(format!(
+                "{} · {} {} {}",
+                l.t("Step changes", "Changements de l'étape"),
+                clip(&s(v, "step"), 40),
+                l.t("against", "par rapport à"),
+                clip(&s(v, "previous"), 40)
+            ))
+            .font(theme::bold(13.0)),
+        );
+        let r = ui.label(RichText::new(&summary).color(t.text));
+        crate::keyboard::live_region(ui.ctx(), r.id, &summary);
+        ui.label(RichText::new(&columns).color(t.text));
+        if let Some(note) = v.get("note").and_then(Value::as_str) {
+            ui.label(RichText::new(format!("⚠ {note}")).small().color(t.warn));
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("bicraft-pq-step-diff")
+            .max_height(DIFF_H - 70.0)
+            .show(ui, |ui| match &changed {
+                Some(c) => {
+                    for x in list(c, "first") {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} {}, {}: {} → {}",
+                                l.t("Row", "Ligne"),
+                                n(&x, "row").saturating_add(1),
+                                s(&x, "column"),
+                                clip(&cell(x.get("before").unwrap_or(&Value::Null), l), 40),
+                                clip(&cell(x.get("after").unwrap_or(&Value::Null), l), 40)
+                            ))
+                            .small()
+                            .color(t.text_dim),
+                        );
+                    }
+                }
+                None => {
+                    for (part, sign, word) in [
+                        (&removed, "-", l.t("removed", "supprimée")),
+                        (&added, "+", l.t("added", "ajoutée")),
+                    ] {
+                        for x in list(part, "first") {
+                            ui.label(
+                                RichText::new(format!("{sign} {word}: {}", row_text(&x)))
+                                    .small()
+                                    .color(t.text_dim),
+                            );
+                        }
+                    }
+                }
+            });
+    });
+}
+
+/// The literal of a histogram bound for a filter step of a `kind` histogram: numbers as they
+/// are, dates and datetimes as `{date}` / `{datetime}`.
+fn bound_literal(kind: &str, v: &Value) -> Value {
+    match (kind, v.as_str()) {
+        ("date", Some(d)) => json!({"date": d.get(..10).unwrap_or(d)}),
+        ("datetime", Some(d)) if d.len() == 10 => json!({"datetime": format!("{d}T00:00:00")}),
+        ("datetime", Some(d)) => json!({"datetime": d}),
+        _ => v.clone(),
+    }
+}
+
+/// The column profile's histogram (`query.profile` `histogram`, G122): a bar per value range,
+/// each a button labelled with its range and count that filters the step to that range (one
+/// Filter rows step, `>= from and < to`).
+fn histogram_ui(ui: &mut Ui, column: &str, h: &Value, busy: bool, l: Lang, t: &Tokens, acts: &mut Vec<Act>) {
+    let kind = s(h, "kind");
+    let n = |k: &str| h.get(k).and_then(Value::as_u64).unwrap_or(0);
+    ui.label(RichText::new(l.t("Histogram", "Histogramme")).font(theme::bold(13.0)));
+    let bins: Vec<(Value, Value, u64)> = h
+        .get("bins")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(MAX_BINS)
+        .map(|b| {
+            (
+                b.get("from").cloned().unwrap_or(Value::Null),
+                b.get("to").cloned().unwrap_or(Value::Null),
+                b.get("count").and_then(Value::as_u64).unwrap_or(0),
+            )
+        })
+        .collect();
+    let top = bins.iter().map(|b| b.2).max().unwrap_or(0).max(1);
+    let count = bins.len().max(1);
+    let height = PROFILE_H - 70.0;
+    let bw = ((ui.available_width() - 8.0) / count as f32).clamp(6.0, 48.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        for (from, to, k) in &bins {
+            let range = format!("{} – {}", cell(from, l), cell(to, l));
+            let label = format!(
+                "{range}: {k} {}. {}",
+                l.t("rows", "lignes"),
+                l.t("Filter to this range", "Filtrer sur cette plage")
+            );
+            let (rect, r) = ui.allocate_exact_size(egui::vec2(bw - 2.0, height), egui::Sense::click());
+            let fill = if r.hovered() || r.has_focus() {
+                t.accent_hover
+            } else {
+                t.accent
+            };
+            let bh = (*k as f32 / top as f32) * rect.height();
+            ui.painter().rect_filled(
+                egui::Rect::from_min_max(egui::pos2(rect.min.x, rect.max.y - bh.max(1.0)), rect.max),
+                0.0,
+                fill,
+            );
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, !busy, &label));
+            let r = r.on_hover_text(&label);
+            if r.clicked() && !busy {
+                let step = json!({"kind": "filter_rows", "column": column, "op": "greater_or_equal",
+                    "value": bound_literal(&kind, from),
+                    "and": {"op": "less", "value": bound_literal(&kind, to)}});
+                acts.push(Act::Run(step));
+            }
+        }
+    });
+    let (lo, hi) = match (bins.first(), bins.last()) {
+        (Some(a), Some(b)) => (cell(&a.0, l), cell(&b.1, l)),
+        _ => (String::new(), String::new()),
+    };
+    ui.label(RichText::new(format!("{lo} – {hi}")).small().color(t.text_dim));
+    ui.label(
+        RichText::new(format!(
+            "{} {} · {} {} · {} {}",
+            l.t("Binned", "Répartis"),
+            n("binned"),
+            l.t("Null", "Null"),
+            n("nulls"),
+            l.t("Error", "Erreur"),
+            n("errors"),
+        ))
+        .small()
+        .color(t.text_dim),
+    );
 }

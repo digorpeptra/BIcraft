@@ -9,7 +9,7 @@ use serde_json::Value;
 use crate::canvas::{Base, Canvas, CellTag, Part, Rgb, Text};
 use crate::charts::{Bx, font};
 use crate::data::{
-    CellStyle, Col, Ctx, Dataset, Fmt, LevelTotal, Rc, SparkStyle, clampf, cmp_raw, fin, is_num_col, key_of,
+    CellStyle, Col, Ctx, Dataset, Fmt, LevelTotal, Rc, SparkStyle, clampf, cmp_col, fin, is_num_col, key_of,
     spark_points, spark_x,
 };
 use crate::fmt::{fmt_cell, fmt_parts, fmt_val};
@@ -27,8 +27,12 @@ pub struct Cell {
     pub bar_axis: Option<(f32, Rgb)>,
     /// Show bar only: no text.
     pub bar_only: bool,
+    /// An icon set's icon, or an image URL (Icons › Field value): (name or `data:` URL,
+    /// position, alignment).
     pub icon: Option<(String, String, String)>,
     pub url: bool,
+    /// An Image URL field's image, drawn in place of its text.
+    pub img: Option<CellImage>,
     /// A matrix row header's +/- button: `Some(true)` expanded (−), `Some(false)` collapsed (+).
     pub btn: Option<bool>,
     /// A sparkline drawn in the cell: its points' values, their places on the column's X range
@@ -36,6 +40,40 @@ pub struct Cell {
     pub spark: Option<(Vec<Option<f64>>, Option<Vec<f32>>, SparkStyle)>,
     /// A sparkline's tooltip per point: its X and its value, as text.
     pub spark_tips: Vec<(String, String)>,
+}
+
+/// A cell's decoded image.
+#[derive(Clone)]
+pub struct CellImage(std::sync::Arc<crate::imgs::Image>);
+
+impl std::fmt::Debug for CellImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "CellImage{:?}", self.0.size())
+    }
+}
+
+/// Height Power BI Desktop 2.160.1151.0 gives a table row holding images: its default image
+/// height (75 px) and the cell's padding (78 px measured; docs/formats/value-styles.md).
+const IMAGE_ROW_H: f32 = 78.0;
+/// Highest image drawn in a cell (Desktop's default image height).
+const IMAGE_H: f32 = 75.0;
+
+/// The cell of an Image URL field's value `x`: its image (none when the URL is not one Desktop
+/// draws), never its text.
+fn image_cell(x: &Value) -> Cell {
+    Cell {
+        img: x
+            .as_str()
+            .and_then(crate::imgs::from_data_url)
+            .map(|i| CellImage(std::sync::Arc::new(i))),
+        ..Cell::default()
+    }
+}
+
+/// Whether an icon is an image URL (Icons › Field value), which Desktop draws in a table's text
+/// cells only.
+fn url_icon(icon: &Option<(String, String, String)>) -> bool {
+    icon.as_ref().is_some_and(|i| i.0.starts_with("data:"))
 }
 
 /// The cell of value `x` in sparkline column `st`: the small chart, no text; each point's X and
@@ -318,11 +356,32 @@ pub struct Head {
 const MAX_MATRIX_COLUMNS: usize = 60;
 /// Most levels of a matrix's row or column hierarchy drawn (the engine evaluates as many).
 const MAX_MATRIX_LEVELS: usize = 8;
+/// Most value fields a matrix lays out (a table's most columns).
+const MAX_MATRIX_VALUES: usize = 24;
 
 const ICON_GREEN: Rgb = Rgb(0x1a, 0xab, 0x40);
 const ICON_AMBER: Rgb = Rgb(0xf2, 0xc8, 0x11);
 const ICON_RED: Rgb = Rgb(0xd6, 0x45, 0x54);
 const ICON_GRAY: Rgb = Rgb(0x8a, 0x88, 0x86);
+
+/// A cell's image size: its natural size, no higher than Desktop's image height.
+fn image_size(img: &CellImage) -> (f32, f32) {
+    let (w, h) = img.0.size();
+    let k = if h > IMAGE_H { IMAGE_H / h } else { 1.0 };
+    (w * k, h * k)
+}
+
+/// A cell's icon in a `size` box at (x, y): an icon set's, or the image of a `data:` URL
+/// (Icons › Field value).
+fn cell_icon(cv: &mut Canvas, name: &str, x: f32, y: f32, size: f32) {
+    if name.starts_with("data:") {
+        if let Some(img) = crate::imgs::from_data_url(name) {
+            crate::draw_image(cv, &img, x, y, size, size, 1.0, None);
+        }
+    } else {
+        draw_icon(cv, name, x, y, size);
+    }
+}
 
 /// A conditional-format icon (Desktop's icon sets) in a `size` box at (x, y).
 pub fn draw_icon(cv: &mut Canvas, name: &str, x: f32, y: f32, size: f32) {
@@ -429,6 +488,13 @@ pub fn draw_icon(cv: &mut Canvas, name: &str, x: f32, y: f32, size: f32) {
 #[derive(Debug, Clone, Default)]
 pub struct Layout {
     pub row_padding: Option<f32>,
+    /// The parts' colours, fills, bold and alignment set by the report or its theme.
+    pub style: TableStyle,
+    /// Per grid column, the alignment its column formatting sets (`left`, `center`, `right`).
+    pub align: HashMap<usize, Align>,
+    /// The width of every column without its own, when auto-size is off
+    /// (`columnHeaders.autoSizeColumnWidth` false with `defaultColumnWidth`).
+    pub default_width: Option<f32>,
     pub font_pt: Option<f32>,
     pub header_pt: Option<f32>,
     pub widths: HashMap<usize, f32>,
@@ -452,6 +518,75 @@ pub struct Layout {
     /// A matrix's value cells as data points, per body row: each cell's grid column, its point
     /// (the row members' and the column members' values) and its tooltip.
     pub cell_hits: Vec<Vec<CellHit>>,
+}
+
+/// A cell's horizontal alignment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+impl Align {
+    fn of(v: &Value) -> Option<Align> {
+        match v.as_str()?.to_ascii_lowercase().as_str() {
+            "left" => Some(Align::Left),
+            "center" | "centre" => Some(Align::Center),
+            "right" => Some(Align::Right),
+            _ => None,
+        }
+    }
+}
+
+/// One part of a table (header, row headers, total): what the report sets, else the look's.
+#[derive(Debug, Clone, Default)]
+pub struct PartStyle {
+    pub color: Option<Rgb>,
+    pub bg: Option<Rgb>,
+    pub bold: Option<bool>,
+    pub align: Option<Align>,
+}
+
+impl PartStyle {
+    fn of(v: &Value) -> PartStyle {
+        PartStyle {
+            color: Rgb::from_value(v.get("color").unwrap_or(&Value::Null)),
+            bg: Rgb::from_value(v.get("background").unwrap_or(&Value::Null)),
+            bold: v.get("bold").and_then(Value::as_bool),
+            align: v.get("alignment").and_then(Align::of),
+        }
+    }
+}
+
+/// A table's part styles (`format.table`: `header`, `row_headers`, `total`, `values`).
+#[derive(Debug, Clone, Default)]
+pub struct TableStyle {
+    pub header: PartStyle,
+    pub row_headers: PartStyle,
+    pub total: PartStyle,
+    /// Value cells' (text, fill) on the first row and every other one.
+    pub primary: (Option<Rgb>, Option<Rgb>),
+    /// Value cells' (text, fill) on the rows between them.
+    pub secondary: (Option<Rgb>, Option<Rgb>),
+}
+
+impl TableStyle {
+    fn of(t: &Value) -> TableStyle {
+        let c = |o: &Value, k: &str| Rgb::from_value(o.get(k).unwrap_or(&Value::Null));
+        let v = t.get("values").unwrap_or(&Value::Null);
+        let (fc, bc) = (c(v, "color"), c(v, "background"));
+        TableStyle {
+            header: PartStyle::of(t.get("header").unwrap_or(&Value::Null)),
+            row_headers: PartStyle::of(t.get("row_headers").unwrap_or(&Value::Null)),
+            total: PartStyle::of(t.get("total").unwrap_or(&Value::Null)),
+            primary: (c(v, "color_primary").or(fc), c(v, "background_primary").or(bc)),
+            secondary: (
+                c(v, "color_secondary").or(fc),
+                c(v, "background_secondary").or(bc),
+            ),
+        }
+    }
 }
 
 /// A matrix value cell as a data point: (grid column, point, tooltip rows, the data column of
@@ -495,8 +630,27 @@ impl Layout {
                 ))
             })
             .collect();
+        let mut align = HashMap::new();
+        for e in f
+            .raw
+            .get("column_styles")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .take(200)
+        {
+            if let (Some(i), Some(a)) = (idx(e), e.get("align").and_then(Align::of)) {
+                align.insert(i, a);
+            }
+        }
+        let default_width = (t.get("auto_width").and_then(Value::as_bool) == Some(false))
+            .then(|| num("default_width", 1.0, 10_000.0))
+            .flatten();
         Layout {
             row_padding: num("row_padding", 0.0, 40.0),
+            style: TableStyle::of(t),
+            align,
+            default_width,
             font_pt: num("font_size", 6.0, 40.0),
             header_pt: num("header_font_size", 6.0, 40.0),
             widths,
@@ -573,6 +727,16 @@ pub fn grid_table(
         None if classic => (px * 1.6).round(),
         None => (px * 2.3).round(),
     };
+    // rows holding images grow to the image height
+    let images = body
+        .iter()
+        .take(201)
+        .map(Vec::as_slice)
+        .chain(total)
+        .any(|r| r.iter().any(|c| c.img.is_some()));
+    // a text row's height: the text of a row grown for images stays at its top (Desktop 2.160)
+    let line_h = row_h;
+    let row_h = if images { row_h.max(IMAGE_ROW_H) } else { row_h };
     let head_h = match lay.row_padding {
         Some(p) => grid_line(hpx) + 2.0 * p + rule_px + if arrow_room { SORT_ROOM } else { 0.0 },
         None if classic => ((hpx * 1.6).round() * 1.4).round(),
@@ -583,7 +747,30 @@ pub fn grid_table(
     let total_h = if total.is_some() { row_h } else { 0.0 };
     let f_norm = font(ctx, px);
     let f_head = font(ctx, hpx);
-    let head_weight = if classic { 400 } else { 600 };
+    // the report's (or its theme's) styles over the look's defaults
+    let st = &lay.style;
+    let head_fg = st.header.color.unwrap_or(fg);
+    let head_weight = match st.header.bold {
+        Some(true) => 700,
+        _ if classic => 400,
+        _ => 600,
+    };
+    let total_fg = st.total.color.unwrap_or(fg);
+    let total_weight = if st.total.bold == Some(false) { 400 } else { 700 };
+    // a column's alignment: its column formatting, else numbers right and text left
+    let align_of = |i: usize, num: bool| {
+        lay.align
+            .get(&i)
+            .copied()
+            .unwrap_or(if num { Align::Right } else { Align::Left })
+    };
+    // fixed widths: the visual's own, then the default width when auto-size is off
+    let mut fixed = lay.widths.clone();
+    if let Some(dw) = lay.default_width {
+        for i in 0..heads.len() {
+            fixed.entry(i).or_insert(dw);
+        }
+    }
     // natural widths: the widest text of each column (header, rows, total), plus padding
     let sample: Vec<&Vec<Cell>> = body.iter().take(201).collect();
     let natural: Vec<f32> = heads
@@ -620,6 +807,9 @@ pub fn grid_table(
                 if c.spark.is_some() {
                     m = m.max(px * SPARK_W);
                 }
+                if let Some(img) = &c.img {
+                    m = m.max(image_size(img).0);
+                }
             }
             // +1 px: rounding must not turn the widest text into an ellipsis
             m.min(px * 30.0) + pad * 2.0 + 1.0
@@ -629,10 +819,10 @@ pub fn grid_table(
     let set_w: f32 = natural
         .iter()
         .enumerate()
-        .map(|(i, w)| lay.widths.get(&i).copied().unwrap_or(*w))
+        .map(|(i, w)| fixed.get(&i).copied().unwrap_or(*w))
         .sum();
     // columns wider than the visual scroll sideways (Desktop keeps their widths)
-    let content_w = if lay.widths.is_empty() { sum } else { set_w };
+    let content_w = if fixed.is_empty() { sum } else { set_w };
     let hscroll = content_w > b.w + 0.5;
     // the rows' room, under a horizontal scrollbar's strip
     let grid_h = if hscroll { (b.h - THUMB_W).max(0.0) } else { b.h };
@@ -657,13 +847,13 @@ pub fn grid_table(
     // themed tables grow to the visual's width; classic ones keep their natural width; the
     // visual's own column widths are kept as set
     let k = if !hscroll && !classic { view_w / sum } else { 1.0 };
-    let col_w: Vec<f32> = if lay.widths.is_empty() {
+    let col_w: Vec<f32> = if fixed.is_empty() {
         natural.iter().map(|w| w * k).collect()
     } else {
         natural
             .iter()
             .enumerate()
-            .map(|(i, w)| lay.widths.get(&i).copied().unwrap_or(*w))
+            .map(|(i, w)| fixed.get(&i).copied().unwrap_or(*w))
             .collect()
     };
     let table_w: f32 = col_w.iter().sum();
@@ -683,7 +873,7 @@ pub fn grid_table(
                      base: &crate::fonts::Font,
                      weight: u16,
                      color: Rgb,
-                     num: bool| {
+                     al: Align| {
         let (x, w) = (
             col_x.get(i).copied().unwrap_or(0.0),
             col_w.get(i).copied().unwrap_or(0.0),
@@ -692,7 +882,9 @@ pub fn grid_table(
             return;
         }
         if let Some(bg) = c.bg {
-            cv.rect(x, y, w, h, bg, 1.0);
+            // whole pixels: neighbouring fills meet without a pale seam
+            let (x0, x1) = (x.round(), (x + w).round());
+            cv.rect(x0, y, x1 - x0, h, bg, 1.0);
         }
         if let Some((from, to, bc)) = c.bar {
             cv.rect(x + w * from, y, (w * (to - from)).max(0.0), h, bc, 1.0);
@@ -703,6 +895,22 @@ pub fn grid_table(
         if let Some((ys, at, st)) = &c.spark {
             let b = spark_box(x, y, w, h, pad);
             draw_spark(cv, b, ys, at.as_deref(), st, ctx.color(0));
+            return;
+        }
+        if let Some(img) = &c.img {
+            // Desktop 2.160: the natural size, centred across the cell, at its top
+            let (iw, ih) = image_size(img);
+            let top = y + (px * 0.25).round();
+            crate::draw_image(
+                cv,
+                &img.0,
+                x + (w - iw) / 2.0,
+                top,
+                iw,
+                ih,
+                1.0,
+                Some((x, y, w, h)),
+            );
             return;
         }
         let fnt = base.clone().weight(if c.bold { weight.max(700) } else { weight });
@@ -729,17 +937,17 @@ pub fn grid_table(
             } else {
                 0.0
             };
-        let mut cx = if num {
-            x + w - pad - content_w
-        } else {
-            x + left_pad
+        let mut cx = match al {
+            Align::Right => x + w - pad - content_w,
+            Align::Center => x + (w - content_w) / 2.0,
+            Align::Left => x + left_pad,
         };
-        let cy = y + h / 2.0;
+        let cy = y + if h >= IMAGE_ROW_H { line_h.min(h) } else { h } / 2.0;
         let after = c.icon.as_ref().is_some_and(|i| i.1 == "after");
         if let Some((name, _, _)) = &c.icon
             && !after
         {
-            draw_icon(cv, name, cx, cy - icon_sz / 2.0, icon_sz);
+            cell_icon(cv, name, cx, cy - icon_sz / 2.0, icon_sz);
             cx += icon_sz + if only { 0.0 } else { px * 0.3 };
         }
         if !t.is_empty() {
@@ -756,7 +964,7 @@ pub fn grid_table(
         if let Some((name, _, _)) = &c.icon
             && after
         {
-            draw_icon(cv, name, cx, cy - icon_sz / 2.0, icon_sz);
+            cell_icon(cv, name, cx, cy - icon_sz / 2.0, icon_sz);
         }
     };
     // a grid cut at the vertical scrollbar is drawn apart, then composited
@@ -844,8 +1052,10 @@ pub fn grid_table(
         let tag_cell = |c: &Canvas, part: Part| c.begin_part(part);
         let untag = |c: &Canvas| c.end_part();
         tag_cell(g, Part::Table);
-        if !classic {
-            g.rect(0.0, 0.0, table_w, tops + head_h, ctx.band, 1.0);
+        match st.header.bg {
+            Some(c) => g.rect(0.0, 0.0, table_w, tops + head_h, c, 1.0),
+            None if !classic => g.rect(0.0, 0.0, table_w, tops + head_h, ctx.band, 1.0),
+            None => {}
         }
         for (r, top_row) in top.iter().enumerate() {
             let mut i = 0usize;
@@ -869,7 +1079,7 @@ pub fn grid_table(
                 if x <= view_w {
                     g.text(
                         ctx.fonts,
-                        &Text::new(&s, fnt, fg).base(Base::Central),
+                        &Text::new(&s, fnt, head_fg).base(Base::Central),
                         x + pad,
                         y + row_h / 2.0,
                     );
@@ -892,7 +1102,23 @@ pub fn grid_table(
                     ..CellTag::default()
                 }),
             );
-            draw_cell(g, &Cell::text(h.t.clone()), i, y, text_h, &f_head, hw, fg, false);
+            let al = lay
+                .align
+                .get(&i)
+                .copied()
+                .or(st.header.align)
+                .unwrap_or(Align::Left);
+            draw_cell(
+                g,
+                &Cell::text(h.t.clone()),
+                i,
+                y,
+                text_h,
+                &f_head,
+                hw,
+                head_fg,
+                al,
+            );
             // the sort arrow under the header text (Desktop 2.158)
             if sorted && let Some((_, desc)) = lay.sort.iter().find(|(c, _)| *c == i) {
                 let x = col_x.get(i).copied().unwrap_or(0.0) + pad;
@@ -902,7 +1128,7 @@ pub fn grid_table(
                 } else {
                     [(x, y1), (x + 8.0, y1), (x + 4.0, y0)]
                 };
-                g.polygon(&pts, fg, 1.0);
+                g.polygon(&pts, head_fg, 1.0);
             }
             untag(g);
         }
@@ -924,8 +1150,14 @@ pub fn grid_table(
                 Some(c) => c,
                 None => &mut *g,
             };
-            if k % 2 == 1 {
-                target.rect(0.0, ry, table_w, row_h, ctx.band, 1.0);
+            let (row_fg, row_bg) = if k % 2 == 0 { st.primary } else { st.secondary };
+            match row_bg {
+                Some(c) => target.rect(0.0, ry, table_w, row_h, c, 1.0),
+                None if k % 2 == 1 => target.rect(0.0, ry, table_w, row_h, ctx.band, 1.0),
+                None => {}
+            }
+            if row_header && let (Some(c), Some(w0)) = (st.row_headers.bg, col_w.first()) {
+                target.rect(0.0, ry, *w0, row_h, c, 1.0);
             }
             let level = r.first().map_or(0, |c| c.ind);
             while above.last().is_some_and(|(l, _)| *l >= level) {
@@ -939,7 +1171,16 @@ pub fn grid_table(
             for (i, h) in heads.iter().enumerate() {
                 tag_cell(target, tags.next().unwrap_or(Part::Cell(CellTag::default())));
                 if let Some(c) = r.get(i) {
-                    draw_cell(target, c, i, ry, row_h, &f_norm, 400, fg, h.num);
+                    let color = if row_header && i == 0 {
+                        st.row_headers.color.unwrap_or(fg)
+                    } else {
+                        row_fg.unwrap_or(fg)
+                    };
+                    let al = match st.row_headers.align {
+                        Some(a) if row_header && i == 0 => a,
+                        _ => align_of(i, h.num),
+                    };
+                    draw_cell(target, c, i, ry, row_h, &f_norm, 400, color, al);
                 }
                 untag(target);
             }
@@ -1061,6 +1302,9 @@ pub fn grid_table(
         if let Some(total) = total
             && (fit_n > 0 || scrolls)
         {
+            if let Some(c) = st.total.bg {
+                g.rect(0.0, y, table_w, row_h, c, 1.0);
+            }
             if classic {
                 g.rect(0.0, y, table_w, 1.0, rule, 1.0);
             }
@@ -1069,7 +1313,17 @@ pub fn grid_table(
             for (i, h) in heads.iter().enumerate() {
                 tag_cell(g, tags.next().unwrap_or(Part::Cell(CellTag::default())));
                 if let Some(c) = total.get(i) {
-                    draw_cell(g, c, i, y, row_h, &f_norm, 700, fg, h.num);
+                    draw_cell(
+                        g,
+                        c,
+                        i,
+                        y,
+                        row_h,
+                        &f_norm,
+                        total_weight,
+                        total_fg,
+                        align_of(i, h.num),
+                    );
                     let (x, w) = (
                         col_x.get(i).copied().unwrap_or(0.0),
                         col_w.get(i).copied().unwrap_or(0.0),
@@ -1183,8 +1437,16 @@ pub fn table_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) 
                     if let Some(st) = &c.spark {
                         return spark_cell(r.get(i).unwrap_or(&Value::Null), st, ctx);
                     }
+                    if c.image {
+                        return image_cell(r.get(i).unwrap_or(&Value::Null));
+                    }
                     let t = fmt_cell(r.get(i).unwrap_or(&Value::Null), Some(&c.cf()), &ctx.loc, false);
-                    Cell::styled(t, ds.styles.get(&(k, i)), f.col_styles.get(&i))
+                    let mut cell = Cell::styled(t, ds.styles.get(&(k, i)), f.col_styles.get(&i));
+                    // an image URL icon goes before a text column's text only
+                    if is_n.get(i).copied().unwrap_or(false) && url_icon(&cell.icon) {
+                        cell.icon = None;
+                    }
+                    cell
                 })
                 .collect()
         })
@@ -1206,6 +1468,7 @@ pub fn table_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) 
                 .map(|(i, c)| match (t.get(i).filter(|x| !x.is_null()), &c.spark) {
                     // the total row's sparkline (Desktop draws one there)
                     (Some(x), Some(st)) => spark_cell(x, st, ctx),
+                    (Some(x), None) if c.image => image_cell(x),
                     (Some(x), None) => Cell::text(fmt_cell(x, Some(&c.cf()), &ctx.loc, false)),
                     (None, _) if i == 0 => Cell::text(ctx.t("total", "Total")),
                     (None, _) => Cell::text(String::new()),
@@ -1230,6 +1493,14 @@ pub fn table_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) 
                 .collect()
         })
     };
+    // the visual's Totals switch off (`total.totals`): no total row
+    let total = total.filter(|_| {
+        f.raw
+            .get("table")
+            .and_then(|t| t.get("totals"))
+            .and_then(Value::as_bool)
+            != Some(false)
+    });
     let n = cols.len();
     let mut lay = Layout::of(f, &|c| (c < n).then_some(c));
     lay.rows = ds.total_rows;
@@ -1424,15 +1695,16 @@ pub fn matrix_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
         .filter(|i| cols.get(*i).is_some_and(|c| c.rc == Rc::Col))
         .take(MAX_MATRIX_LEVELS)
         .collect();
-    // the value columns: numbers, and sparklines (drawn in every cell, the totals' too)
+    // the value columns: numbers, sparklines (drawn in every cell, the totals' too) and images
     let v_i: Vec<usize> = (0..cols.len())
         .filter(|i| {
-            (is_n.get(*i).copied().unwrap_or(false) || cols.get(*i).is_some_and(|c| c.spark.is_some()))
+            (is_n.get(*i).copied().unwrap_or(false)
+                || cols.get(*i).is_some_and(|c| c.spark.is_some() || c.image))
                 && cols
                     .get(*i)
                     .is_some_and(|c| !matches!(c.rc, Rc::Cat | Rc::Col | Rc::Tip))
         })
-        .take(4)
+        .take(MAX_MATRIX_VALUES)
         .collect();
     if r_i.is_empty() && c_i.is_empty() {
         return table_body(cv, ds, b, f, ctx);
@@ -1481,7 +1753,8 @@ pub fn matrix_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
         out.sort_by(|a, b| {
             a.iter()
                 .zip(b.iter())
-                .map(|(x, y)| cmp_raw(x, y))
+                .enumerate()
+                .map(|(l, (x, y))| cmp_col(c_i.get(l).and_then(|i| cols.get(*i)), x, y))
                 .find(|o| o.is_ne())
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
@@ -1631,6 +1904,11 @@ pub fn matrix_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
                 if let Some(st) = vi.and_then(|i| ds.cols.get(*i)).and_then(|c| c.spark.as_ref()) {
                     return spark_cell(x.unwrap_or(&Value::Null), st, ctx);
                 }
+                if vi.and_then(|i| ds.cols.get(*i)).is_some_and(|c| c.image) {
+                    let mut cell = image_cell(x.unwrap_or(&Value::Null));
+                    cell.bold = bold || !leaf;
+                    return cell;
+                }
                 let t = x
                     .filter(|x| !x.is_null())
                     .map(|x| fmt_cell(x, col_cf(vi).as_ref(), &ctx.loc, false))
@@ -1641,6 +1919,10 @@ pub fn matrix_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
                 let cs = vi.and_then(|i| f.col_styles.get(i));
                 let mut cell = Cell::styled(t, if leaf { st } else { None }, cs);
                 cell.bold = bold || !leaf;
+                // a matrix value takes no image URL icon (Desktop 2.160)
+                if url_icon(&cell.icon) {
+                    cell.icon = None;
+                }
                 cell
             })
             .collect()
@@ -1837,10 +2119,22 @@ pub fn matrix_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>)
             t.extend(cells_of(&[], true));
             t
         });
-    // the row headers are grid column 0; value columns have no width of their own here
+    // the row headers are grid column 0; a value field's width goes to each of its columns
     let first_row = r_i.first().copied();
     let mut lay = Layout::of(f, &|c| (Some(c) == first_row).then_some(0));
+    let by_data = Layout::of(f, &|c| (c < cols.len()).then_some(c)).widths;
     lay.widths.clear();
+    for (dc, w) in by_data {
+        if Some(dc) == first_row {
+            lay.widths.insert(0, w);
+        } else if let Some(j) = v_i.iter().position(|x| *x == dc) {
+            for (g, (_, sj)) in slots.iter().enumerate() {
+                if *sj == j {
+                    lay.widths.insert(g.saturating_add(1), w);
+                }
+            }
+        }
+    }
     lay.row_menu = menu;
     lay.row_heads = heads_pt;
     lay.cell_hits = cell_hits;

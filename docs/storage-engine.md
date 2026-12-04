@@ -1004,6 +1004,25 @@ exactly (reals by their bits, each kind apart), so a column reads back cell for 
   tables and the row-number column follow. The M step budget of these loads scales with that
   cap; memory is bounded by the memory limit and the loader's budget.
 
+## Query detail
+
+`dax.evaluate {detail: true}` and the Performance analyzer's events list the requests the
+evaluator makes to the column store (`preview_eval_trace.rs`, [mcp.md](mcp.md#query-detail)):
+the grouped scans of `entry` (with their cache: kept, folded from a finer scan, or a
+report-derived aggregation), `prefetch_sums`, the groupings, distinct values, visible rows and
+`ALL` tables, and the `SUMMARIZECOLUMNS` tables kept whole. Each hook is a wrapper around the
+function it times; the trace lives on the preview state only while a caller asks for it, so with
+the detail off a hook is one test of an empty option and nothing is allocated. Times come from
+the evaluator's own monotonic clock; nested requests count once, in their parent.
+
+Cost, measured on 2026-12-03 (BIcraft's own numbers, release build, the 1,000,000-row star of
+`storage_micro`, 20 scan threads, one machine): with the detail off, Q01–Q22 cold took 51.0,
+60.2 and 52.9 ms on the commit before and 50.4, 58.7 and 53.1 ms with the hooks, runs
+alternated: no difference above the run-to-run noise. With the detail on
+(`trace_overhead`, ignored, cold medians off then on): most queries within a few percent; a query
+that makes many requests pays for each one listed, Q13 (about 1,000 requests, one per cell of a
+grouping) 5.3 ms off and 12.6 ms on, measured. Warm totals 7.4 ms off and 7.8 ms on.
+
 ## Tests
 
 - `storage_engine_matches_*`: the 22 bench queries and the edge cases (E01–E14) against the

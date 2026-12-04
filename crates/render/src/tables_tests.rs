@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 use serde_json::{Value, json};
 
+use crate::canvas::Rgb;
 use crate::{FontBook, RenderOptions, render_page};
 
 fn texts(visual: Value, theme: Value) -> Vec<crate::canvas::TextRun> {
@@ -913,4 +914,371 @@ fn a_tables_value_cell_names_its_measure() {
     assert_eq!(at("Car"), Value::Null);
     assert_eq!(at("10"), json!(1));
     assert_eq!(at("1.00"), json!(2));
+}
+
+/// A table of names, a text measure and an amount; `table` is its `format.table`.
+fn styled_table(table: Value, styles: Value) -> Value {
+    json!({"name": "t", "type": "tableEx", "x": 0, "y": 0, "width": 600, "height": 300, "title": "",
+        "format": {"title": {"show": false}, "table": table, "column_styles": styles},
+        "data": {"status": "ok", "rows": [["Alpha", "On track", 10.0], ["Beta", "Late", 20.0], ["Gamma", "On track", 30.0]],
+            "totals": [null, null, 60.0],
+            "columns": [
+                {"name": "Name", "role": "Values", "kind": "column", "data_type": "string"},
+                {"name": "Status", "role": "Values", "kind": "measure", "data_type": "double"},
+                {"name": "Amount", "role": "Values", "kind": "measure", "data_type": "double"}]}})
+}
+
+fn run_of<'a>(t: &'a [crate::canvas::TextRun], s: &str) -> &'a crate::canvas::TextRun {
+    t.iter()
+        .find(|r| r.text == s)
+        .unwrap_or_else(|| panic!("{s} missing"))
+}
+
+/// R2, R27: header, values and total colours and fills the report sets are drawn, in the
+/// classic look too (no base theme).
+#[test]
+fn table_parts_take_the_reports_colours() {
+    let table = json!({
+        "header": {"color": "#FFFFFF", "background": "#203040", "bold": true},
+        "values": {"color_primary": "#112233", "color_secondary": "#445566", "background_secondary": "#DDEEFF"},
+        "total": {"color": "#AA0000", "background": "#FFEEDD"}
+    });
+    for theme in [Value::Null, theme()] {
+        let (pm, t) = render(styled_table(table.clone(), json!([])), theme.clone());
+        let h = run_of(&t, "Name");
+        assert_eq!(h.color, Rgb(0xff, 0xff, 0xff), "{theme}");
+        assert!(h.weight >= 700, "{theme}");
+        assert_eq!(run_of(&t, "Alpha").color, Rgb(0x11, 0x22, 0x33));
+        assert_eq!(run_of(&t, "Beta").color, Rgb(0x44, 0x55, 0x66));
+        assert_eq!(run_of(&t, "Total").color, Rgb(0xaa, 0, 0));
+        // the header's fill under its text, the second row's band, the total's fill
+        let px = |r: &crate::canvas::TextRun| {
+            let p = pm.pixel((r.x - 3.0).max(0.0) as u32, r.y as u32).unwrap();
+            (p.red(), p.green(), p.blue())
+        };
+        assert_eq!(px(h), (0x20, 0x30, 0x40), "{theme}");
+        assert_eq!(px(run_of(&t, "Beta")), (0xdd, 0xee, 0xff), "{theme}");
+        assert_eq!(px(run_of(&t, "Total")), (0xff, 0xee, 0xdd), "{theme}");
+    }
+}
+
+/// R16: `total.totals` off hides the table's total row.
+#[test]
+fn table_totals_switch_hides_the_total_row() {
+    let t = texts(styled_table(json!({}), json!([])), theme());
+    assert!(t.iter().any(|r| r.text == "Total"));
+    let t = texts(styled_table(json!({"totals": false}), json!([])), theme());
+    assert!(
+        !t.iter().any(|r| r.text == "Total" || r.text == "60"),
+        "{:?}",
+        t.iter().map(|r| &r.text).collect::<Vec<_>>()
+    );
+}
+
+/// R19: a measure that returns text is left aligned like text; a column's own alignment wins.
+#[test]
+fn text_measures_align_left_and_column_alignment_applies() {
+    let t = texts(styled_table(json!({}), json!([])), theme());
+    let (head, a, b) = (run_of(&t, "Status"), run_of(&t, "On track"), run_of(&t, "Late"));
+    assert!(
+        (a.x - head.x).abs() < 1.0 && (b.x - head.x).abs() < 1.0,
+        "{} {} {}",
+        head.x,
+        a.x,
+        b.x
+    );
+    // the amount column set to the left: its values start where its header does
+    let t = texts(
+        styled_table(json!({}), json!([{"column": 2, "align": "left"}])),
+        theme(),
+    );
+    let (head, v) = (run_of(&t, "Amount"), run_of(&t, "10"));
+    assert!((v.x - head.x).abs() < 1.0, "{} {}", head.x, v.x);
+    // centred: the value's middle is the header cell's middle (not its left edge)
+    let t = texts(
+        styled_table(json!({}), json!([{"column": 2, "align": "center"}])),
+        theme(),
+    );
+    let (head, v) = (run_of(&t, "Amount"), run_of(&t, "10"));
+    assert!(v.x > head.x + 1.0, "{} {}", head.x, v.x);
+}
+
+/// W2: with auto-size off, every column takes the default width.
+#[test]
+fn default_column_width_applies_when_auto_size_is_off() {
+    let t = texts(
+        styled_table(json!({"auto_width": false, "default_width": 150}), json!([])),
+        Value::Null,
+    );
+    let (a, b, c) = (run_of(&t, "Name"), run_of(&t, "Status"), run_of(&t, "Amount"));
+    assert!((b.x - a.x - 150.0).abs() < 1.0, "{} {}", a.x, b.x);
+    assert!(c.x > 300.0, "{}", c.x);
+}
+
+/// Six measures as matrix values over rows: the six value columns are drawn.
+fn wide_matrix(widths: Value) -> Value {
+    let mut columns = vec![json!({"name": "Dept", "role": "Rows", "kind": "column", "data_type": "string"})];
+    columns.extend((1..=6).map(
+        |k| json!({"name": format!("M{k}"), "role": "Values", "kind": "measure", "data_type": "double"}),
+    ));
+    json!({"name": "m", "type": "pivotTable", "x": 0, "y": 0, "width": 1100, "height": 300, "title": "",
+        "format": {"title": {"show": false}, "table": {"column_widths": widths}},
+        "data": {"status": "ok", "columns": columns, "rows": [
+            ["Ops", 1.0, 2.0, 3.0, 4.0, 5.0, 6.0], ["Sales", 1.0, 2.0, 3.0, 4.0, 5.0, 6.0]]}})
+}
+
+/// R21: a matrix over rows draws every value field, not the first four.
+#[test]
+fn matrix_draws_more_than_four_values() {
+    let t = texts(wide_matrix(json!([])), theme());
+    for k in 1..=6 {
+        assert!(t.iter().any(|r| r.text == format!("M{k}")), "M{k}");
+    }
+}
+
+/// R3: a matrix keeps the widths set on its row header and value fields.
+#[test]
+fn matrix_keeps_its_column_widths() {
+    let t = texts(
+        wide_matrix(json!([{"column": 0, "width": 200}, {"column": 1, "width": 150}])),
+        Value::Null,
+    );
+    let (d, m1, m2) = (run_of(&t, "Dept"), run_of(&t, "M1"), run_of(&t, "M2"));
+    // headers start a padding into their columns: M1's at 200, M2's at 350
+    assert!(m1.x > 200.0 && m1.x < 215.0, "{} {}", d.x, m1.x);
+    assert!(m2.x > 350.0 && m2.x < 365.0, "{}", m2.x);
+}
+
+/// R27: neighbouring cells filled by conditional formatting meet without a pale seam.
+#[test]
+fn neighbouring_cell_fills_leave_no_seam() {
+    let mut v = styled_table(
+        json!({}),
+        json!([{"column": 0, "bg": "#204060"}, {"column": 1, "bg": "#204060"}, {"column": 2, "bg": "#204060"}]),
+    );
+    v["width"] = json!(533);
+    let (pm, t) = render(v, theme());
+    let a = run_of(&t, "Alpha");
+    // a pixel row inside the first body row, under its text: the fill all along
+    let y = (a.y + a.h + 1.0) as u32;
+    let off: Vec<(u32, u8)> = (8..520)
+        .filter_map(|x| pm.pixel(x, y).map(|p| (x, p.red())))
+        .filter(|(_, r)| r.abs_diff(0x20) > 2)
+        .collect();
+    assert!(off.is_empty(), "{off:?}");
+}
+
+/// R22: legend series of a stacked chart and a matrix's column groups follow the column's
+/// model sort-by keys, not the alphabet.
+#[test]
+fn series_and_column_groups_follow_the_sort_by_column() {
+    let keys = json!([["Zulu", 1], ["Alpha", 2], ["Mike", 3]]);
+    let mut rows = Vec::new();
+    for c in ["A", "B"] {
+        for l in ["Alpha", "Mike", "Zulu"] {
+            rows.push(json!([c, l, 5.0]));
+        }
+    }
+    let order = |t: &[crate::canvas::TextRun]| {
+        let x = |s: &str| {
+            t.iter()
+                .filter(|r| r.text == s)
+                .map(|r| r.x)
+                .fold(f32::MAX, f32::min)
+        };
+        (x("Zulu"), x("Alpha"), x("Mike"))
+    };
+    let chart = json!({"name": "c", "type": "stackedColumnChart", "x": 0, "y": 0, "width": 600, "height": 300, "title": "",
+        "format": {"title": {"show": false}, "legend": {"show": true, "position": "top"}},
+        "data": {"status": "ok", "rows": rows, "columns": [
+            {"name": "Cat", "role": "Category", "kind": "column", "data_type": "string"},
+            {"name": "Key", "role": "Series", "kind": "column", "data_type": "string", "sort_keys": keys},
+            {"name": "Amount", "role": "Y", "kind": "measure", "data_type": "double"}]}});
+    let (z, a, m) = order(&texts(chart, theme()));
+    assert!(z < a && a < m, "{z} {a} {m}");
+    let matrix = json!({"name": "m", "type": "pivotTable", "x": 0, "y": 0, "width": 900, "height": 300, "title": "",
+        "format": {"title": {"show": false}},
+        "data": {"status": "ok", "rows": rows, "columns": [
+            {"name": "Cat", "role": "Rows", "kind": "column", "data_type": "string"},
+            {"name": "Key", "role": "Columns", "kind": "column", "data_type": "string", "sort_keys": keys},
+            {"name": "Amount", "role": "Values", "kind": "measure", "data_type": "double"}]}});
+    let (z, a, m) = order(&texts(matrix, theme()));
+    assert!(z < a && a < m, "{z} {a} {m}");
+}
+
+/// A snapshot of one visual over a model whose `Items` measures `Svg`, `B64` and `Png` and
+/// column `Pic` have the Image URL data category.
+fn render_images(visual: Value) -> (tiny_skia::Pixmap, Vec<crate::canvas::TextRun>) {
+    let image = |n: &str| json!({"name": n, "data_category": "ImageUrl"});
+    let s = json!({
+        "version": 1,
+        "model": {"culture": "en-US", "tables": [{"name": "Items",
+            "columns": [{"name": "Name", "data_type": "string"},
+                        {"name": "Pic", "data_type": "string", "data_category": "ImageUrl"}],
+            "measures": [image("Svg"), image("B64"), image("Png"), {"name": "Amount", "format_string": "#,0"}]}]},
+        "report": {"theme": theme(), "pages": [{"name": "p1", "display_name": "Page 1", "width": 1200, "height": 600,
+                   "visuals": [visual]}]}
+    });
+    let fonts = FontBook::bundled_only();
+    let o = RenderOptions {
+        system_fonts: false,
+        text_dump: true,
+        ..RenderOptions::default()
+    };
+    let p = render_page(&s, 0, &HashMap::<String, Vec<u8>>::new(), &fonts, &o).unwrap();
+    (tiny_skia::Pixmap::decode_png(&p.png).unwrap(), p.texts)
+}
+
+/// A 24 px square of `fill` as a utf8 SVG `data:` URL (`#` written `%23`, as Desktop needs).
+fn svg_url(fill: &str) -> String {
+    format!(
+        "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24'><rect width='24' height='24' fill='{}'/></svg>",
+        fill.replace('#', "%23")
+    )
+}
+
+fn b64(bytes: &[u8]) -> String {
+    const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for c in bytes.chunks(3) {
+        let n = c
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
+        for i in 0..4 {
+            out.push(if i <= c.len() {
+                A[(n >> (18 - 6 * i) & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+    }
+    out
+}
+
+/// A 16 px square of pure blue as a base64 PNG `data:` URL.
+fn png_url() -> String {
+    let mut pm = tiny_skia::Pixmap::new(16, 16).unwrap();
+    pm.fill(tiny_skia::Color::from_rgba8(0, 0, 255, 255));
+    format!("data:image/png;base64,{}", b64(&pm.encode_png().unwrap()))
+}
+
+/// The pixels of `pm` close to pure `c` (r, g, b).
+fn pixels_of(pm: &tiny_skia::Pixmap, c: (u8, u8, u8)) -> Vec<(u32, u32)> {
+    let near = |a: u8, b: u8| (i32::from(a) - i32::from(b)).abs() < 40;
+    (0..pm.height())
+        .flat_map(|y| (0..pm.width()).map(move |x| (x, y)))
+        .filter(|(x, y)| {
+            pm.pixel(*x, *y)
+                .is_some_and(|p| near(p.red(), c.0) && near(p.green(), c.1) && near(p.blue(), c.2))
+        })
+        .collect()
+}
+
+fn item_field(kind: &str, name: &str) -> Value {
+    json!({"kind": kind, "table": "Items", "name": name, "role": "Values"})
+}
+
+/// Desktop 2.160.1151.0 (docs/formats/value-styles.md, "What Desktop draws"): an Image URL
+/// measure or column in a table draws its image, not its URL, in a row grown for it; a utf8 SVG
+/// and a base64 PNG are drawn, a base64 SVG is left blank.
+#[test]
+fn image_url_cells_draw_their_images() {
+    let green = svg_url("#00FF00");
+    let b64_svg = format!(
+        "data:image/svg+xml;base64,{}",
+        b64(green
+            .trim_start_matches("data:image/svg+xml;utf8,")
+            .replace("%23", "#")
+            .as_bytes())
+    );
+    let fields = json!([
+        item_field("column", "Name"),
+        item_field("measure", "Svg"),
+        item_field("measure", "B64"),
+        item_field("measure", "Png"),
+        item_field("column", "Pic")
+    ]);
+    let row = |n: &str| json!([n, svg_url("#FF0000"), b64_svg, png_url(), svg_url("#FF0000")]);
+    let table = json!({"name": "t", "type": "tableEx", "x": 0, "y": 0, "width": 600, "height": 400,
+        "title": "", "format": {"title": {"show": false}}, "fields": fields,
+        "data": {"status": "ok", "rows": [row("Alpha"), row("Bravo")], "columns": [
+            {"name": "Name", "role": "Values", "kind": "column", "data_type": "string"},
+            {"name": "Svg", "role": "Values", "kind": "measure", "data_type": "string"},
+            {"name": "B64", "role": "Values", "kind": "measure", "data_type": "string"},
+            {"name": "Png", "role": "Values", "kind": "measure", "data_type": "string"},
+            {"name": "Pic", "role": "Values", "kind": "column", "data_type": "string"}]}});
+    let (pm, t) = render_images(table);
+    assert!(
+        !t.iter().any(|r| r.text.starts_with("data:")),
+        "a URL drawn as text"
+    );
+    // two rows of two red squares (24 × 24) and one blue square (16 × 16), whole
+    let red = pixels_of(&pm, (255, 0, 0)).len();
+    assert!(red > 4 * 24 * 20, "red pixels: {red}");
+    let blue = pixels_of(&pm, (0, 0, 255)).len();
+    assert!(blue > 2 * 16 * 14, "blue pixels: {blue}");
+    assert!(pixels_of(&pm, (0, 255, 0)).is_empty(), "a base64 SVG was drawn");
+    // the rows grow to hold the images
+    let y = |n: &str| t.iter().find(|r| r.text == n).map(|r| r.y).unwrap_or_default();
+    assert!(y("Bravo") - y("Alpha") > 24.0, "{} {}", y("Alpha"), y("Bravo"));
+    // the text stays at the row's top, beside the images
+    let top = pixels_of(&pm, (255, 0, 0))
+        .iter()
+        .map(|p| p.1)
+        .min()
+        .unwrap_or_default();
+    assert!(y("Alpha") < top as f32 + 24.0, "{} {top}", y("Alpha"));
+
+    // a matrix's Image URL value draws its image too
+    let matrix = json!({"name": "m", "type": "pivotTable", "x": 0, "y": 0, "width": 600, "height": 400,
+        "title": "", "format": {"title": {"show": false}},
+        "fields": [{"kind": "column", "table": "Items", "name": "Name", "role": "Rows"},
+                   {"kind": "measure", "table": "Items", "name": "Png", "role": "Values"}],
+        "data": {"status": "ok", "rows": [["Alpha", png_url()]], "columns": [
+            {"name": "Name", "role": "Rows", "kind": "column", "data_type": "string"},
+            {"name": "Png", "role": "Values", "kind": "measure", "data_type": "string"}]}});
+    let (pm, t) = render_images(matrix);
+    assert!(
+        !t.iter().any(|r| r.text.starts_with("data:")),
+        "a URL drawn as text"
+    );
+    assert!(pixels_of(&pm, (0, 0, 255)).len() > 16 * 14, "the matrix's image");
+}
+
+/// Desktop 2.160.1151.0: Icons › Field value draws the field's image before a text cell's
+/// text; a number column and a matrix value get nothing.
+#[test]
+fn a_field_value_icon_is_drawn_before_a_text_cell() {
+    let icon = json!({"url": svg_url("#FF0000"), "position": "before", "align": "middle"});
+    let table = json!({"name": "t", "type": "tableEx", "x": 0, "y": 0, "width": 400, "height": 200,
+        "title": "", "format": {"title": {"show": false}},
+        "fields": [item_field("column", "Name"), item_field("measure", "Amount")],
+        "data": {"status": "ok", "rows": [["Alpha", 1.0], ["Bravo", 2.0]], "columns": [
+            {"name": "Name", "role": "Values", "kind": "column", "data_type": "string"},
+            {"name": "Amount", "role": "Values", "kind": "measure", "data_type": "double"}],
+            "cell_styles": [{"r": 0, "c": 0, "icon": icon}, {"r": 1, "c": 1, "icon": icon}]}});
+    let (pm, t) = render_images(table);
+    let alpha = t.iter().find(|r| r.text == "Alpha").unwrap();
+    let red = pixels_of(&pm, (255, 0, 0));
+    assert!(red.len() > 40, "no icon: {}", red.len());
+    assert!(
+        red.iter()
+            .all(|(x, y)| (*x as f32) < alpha.x && (*y as f32) < alpha.y + 20.0),
+        "the icon is before Alpha only: {red:?}"
+    );
+
+    let matrix = json!({"name": "m", "type": "pivotTable", "x": 0, "y": 0, "width": 400, "height": 200,
+        "title": "", "format": {"title": {"show": false}},
+        "fields": [{"kind": "column", "table": "Items", "name": "Name", "role": "Rows"},
+                   {"kind": "measure", "table": "Items", "name": "Amount", "role": "Values"}],
+        "data": {"status": "ok", "rows": [["Alpha", 1.0]], "columns": [
+            {"name": "Name", "role": "Rows", "kind": "column", "data_type": "string"},
+            {"name": "Amount", "role": "Values", "kind": "measure", "data_type": "double"}],
+            "cell_styles": [{"r": 0, "c": 1, "icon": icon}]}});
+    let (pm, _) = render_images(matrix);
+    assert!(
+        pixels_of(&pm, (255, 0, 0)).is_empty(),
+        "a matrix value took the icon"
+    );
 }

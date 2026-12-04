@@ -9,6 +9,7 @@
 mod assets;
 mod bench;
 mod ci;
+mod codemap;
 mod commands_ui;
 mod conc_bench;
 mod conflicts;
@@ -31,6 +32,7 @@ mod plan_check;
 mod profiles;
 mod rcmp;
 mod schema_watch;
+mod templates;
 mod uilang;
 mod webcheck;
 mod webui;
@@ -44,8 +46,8 @@ usage: cargo xtask <command>
 
 commands:
   ci [lint] [test] [webui] [--no-nextest]
-                  the gate (docs/ci.md): lint = fmt --check, conflicts, layers, docs, assets,
-                  profiles, clippy -D warnings, fuzz-target check; test = the tests
+                  the gate (docs/ci.md): lint = fmt --check, conflicts, layers, docs,
+                  module-docs, assets, profiles, clippy -D warnings, fuzz-target check; test = the tests
                   without the heavy ones
                   (cargo-nextest when installed, else cargo test) and the doctests; webui =
                   wasm32 check.
@@ -62,6 +64,15 @@ commands:
                   `gh auth token`; network; docs/corpus.md); stage copies them under their
                   release asset names and prints the upload command (never runs it)
   layers          enforce the crate dependency layering (AGENTS.md layer table)
+  map [--out DIR] [--dupes]
+                  the code map: per crate and module, lines, roles, public items, commands,
+                  fan-in/fan-out and hubs, longest and deepest functions, to target/code-map.md
+                  and .json (derived, not committed); --dupes adds near-duplicates, same-purpose
+                  pairs and unused items, ranked with git churn (docs/architecture.md)
+  module-docs [--list]
+                  every non-test module has a `//!` first line and a `//! Role:` line in the words
+                  of xtask/vocabulary.toml, except xtask/map-undocumented.txt (part of ci lint);
+                  --list prints today's list of the modules without them
   docs            committed Markdown checks: no Power BI Desktop timing or speed-up
                   (docs/interoperability.md); parity summaries up to date
   commands-ui [--check]
@@ -75,6 +86,10 @@ commands:
                   history/gaps-done.md, every relative Markdown link and anchor, ROADMAP.md's
                   open-gap counts (--write rewrites them), a new progress-log line when gaps.md changed
                   since the merge base with main (docs/ci.md)
+  templates import --from DIR [--from DIR]... | thumbs | gallery | check
+                  the built-in report templates (assets/templates/; docs/templates.md): import
+                  the design batches, render the thumbnails or every English page for the docs
+                  gallery, replay and validate every template
   test            cargo test --workspace
   webui [--out DIR] [--wasm-opt]
                   the browser app bundle (apps/bicraft-web for wasm32 + wasm-bindgen; docs/webui.md)
@@ -86,6 +101,9 @@ commands:
                   [--no-build] [--cli-only] [--keep]
                   performance benchmarks, in-process and through the release CLI
                   (re-runs xtask in release with --features bench; docs/benchmarks.md)
+  bench recent gen --rows N --out DIR | run --data DIR [--pg HOST:PORT/DB] [--runs 5] [--filter TEXT]
+                  the recent features: PostgreSQL DirectQuery and import, refresh per connector,
+                  the Power Query editor, PDF and data export (docs/benchmarks.md, Recent features)
   engine-bench gen|bicraft|rounds|merge|compare|check|queries ARGS
                   bicraft's DAX evaluator on generated data and queries; results checked
                   against reference answers (xtask/engine-bench; docs/benchmarks.md)
@@ -160,6 +178,8 @@ fn main() -> ExitCode {
         Some("font-subset") => font_subset::cmd(args.get(1..).unwrap_or(&[])),
         Some("geo-bundle") => geo_bundle::cmd(args.get(1..).unwrap_or(&[])),
         Some("layers") => cmd_layers(),
+        Some("map") => codemap::cmd(args.get(1..).unwrap_or(&[])),
+        Some("module-docs") => codemap::modules::cmd(args.get(1..).unwrap_or(&[])),
         Some("layout-oracle") => oracles::cmd_layout_oracle(args.get(1..).unwrap_or(&[])),
         Some("deny") => deny::cmd(args.get(1..).unwrap_or(&[])),
         Some("deploy") => deploy::cmd(args.get(1..).unwrap_or(&[])),
@@ -177,6 +197,7 @@ fn main() -> ExitCode {
         Some("pkg-oracle") => pkg_oracle::cmd(args.get(1..).unwrap_or(&[])),
         Some("render-compare") => rcmp::cmd(args.get(1..).unwrap_or(&[])),
         Some("storage-compare") => oracles::cmd_storage_compare(args.get(1..).unwrap_or(&[])),
+        Some("templates") => templates::cmd(args.get(1..).unwrap_or(&[])),
         Some("test") => cmd_test(),
         Some("tmdl-model") => oracles::cmd_tmdl_model(args.get(1..).unwrap_or(&[])),
         Some("webcheck") => webcheck::cmd(args.get(1..).unwrap_or(&[])),

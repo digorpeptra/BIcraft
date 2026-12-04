@@ -840,7 +840,7 @@ impl<'a> Differ<'a> {
             &o.extra,
             &t.extra,
             object,
-            &["dataCategory"],
+            &["dataCategory", "excludeFromModelRefresh"],
         ) {
             self.stored_ok = self.fresh.iter().any(|f| f.eq_ignore_ascii_case(&t.name));
             let written = self.update_nested(
@@ -877,6 +877,20 @@ impl<'a> Differ<'a> {
             } else {
                 self.ed
                     .set("Table", pos, "DataCategory", text(category(t).as_deref()))?;
+            }
+        }
+        // Include in report refresh (the Power Query editor's per-query flag) is metadata.
+        let excluded =
+            |x: &Table| x.extra.get("excludeFromModelRefresh").and_then(Value::as_bool) == Some(true);
+        if excluded(o) != excluded(t) {
+            if t.extra
+                .get("excludeFromModelRefresh")
+                .is_some_and(|v| !v.is_boolean())
+            {
+                self.unsupported(object, "excludeFromModelRefresh is not a boolean");
+            } else {
+                self.ed
+                    .set("Table", pos, "ExcludeFromModelRefresh", flag(excluded(t)))?;
             }
         }
         self.annotations(ot::TABLE, at.at.id, &o.annotations, &t.annotations, object)?;

@@ -46,12 +46,16 @@ pub(crate) struct Interp {
     pub culture: CultureInfo,
     pub file_roots: Vec<std::path::PathBuf>,
     pub limits: crate::Limits,
-    /// The connectors the caller allowed (`crate::connect`).
-    pub connectors: crate::connect::Connectors,
-    /// What the UTC clock functions return (ms since 1899-12-30); `None`: unsupported.
-    pub clock_utc_ms: Option<i64>,
+    /// The connectors the caller allowed (`crate::connect`); read through [`Self::connector`],
+    /// which marks the evaluation volatile.
+    connectors: crate::connect::Connectors,
+    /// What the UTC clock functions return (ms since 1899-12-30); `None`: unsupported. Read
+    /// through [`Self::clock_utc_ms`], which marks the evaluation volatile.
+    clock_utc_ms: Option<i64>,
     /// Local time minus UTC (minutes) for the local clock functions; `None`: unsupported.
-    pub clock_local_offset_minutes: Option<i32>,
+    clock_local_offset_minutes: Option<i32>,
+    /// What the evaluation read (`crate::stamp`), when the caller keeps it.
+    trace: Option<crate::stamp::Trace>,
     /// Folding indicators (`super::folding`): a remote table's rows are never read; the first
     /// read sets `probe_hit` and stops the evaluation.
     pub probe: bool,
@@ -63,8 +67,12 @@ pub(crate) struct Interp {
     pub requests: Option<Vec<super::folding::SourceRequest>>,
     /// How many unseeded `List.Random` lists this evaluation has drawn (each call differs).
     pub random_draws: u64,
-    /// Rows the next `Csv.Document` call may stop after (`prefix`): its first rows are wanted.
+    /// Rows the next `Csv.Document` or `Excel.Workbook` call may stop after (`prefix`): its
+    /// first rows (a workbook: the first rows of each item) are wanted.
     pub row_hint: Option<usize>,
+    /// With [`Self::row_hint`], the first rows are only looked at (the Navigator checks whether a
+    /// sheet starts with headers): a workbook item may then have fewer columns than a full read.
+    pub peek_rows: bool,
     /// The data privacy firewall (`super::firewall`), when it runs.
     pub(crate) firewall: Option<Box<super::firewall::Firewall>>,
     steps: u64,
@@ -99,6 +107,47 @@ impl Drop for Interp {
 }
 
 impl Interp {
+    /// Marks the evaluation as reading something without a stamp (`crate::stamp`).
+    pub(crate) fn mark_volatile(&self) {
+        if let Some(t) = &self.trace {
+            t.volatile();
+        }
+    }
+
+    /// Records a local file or folder the evaluation reads (`crate::stamp`).
+    pub(crate) fn mark_source(&self, kind: crate::stamp::SourceKind, path: &std::path::Path) {
+        if let Some(t) = &self.trace {
+            t.source(kind, path);
+        }
+    }
+
+    /// The UTC clock the caller gave; reading it makes the evaluation volatile.
+    pub(crate) fn clock_utc_ms(&self) -> Option<i64> {
+        self.mark_volatile();
+        self.clock_utc_ms
+    }
+
+    /// The local offset of the clock functions; reading it makes the evaluation volatile.
+    pub(crate) fn clock_local_offset_minutes(&self) -> Option<i32> {
+        self.mark_volatile();
+        self.clock_local_offset_minutes
+    }
+
+    /// The local offset file times are shown in (`Folder.Files`' dates): part of the options a
+    /// caller compares, not a clock reading.
+    pub(crate) fn file_time_offset_minutes(&self) -> Option<i32> {
+        self.clock_local_offset_minutes
+    }
+
+    /// The connector that runs `function`; finding one makes the evaluation volatile.
+    pub(crate) fn connector(&self, function: &str) -> Option<&std::sync::Arc<dyn crate::connect::Connector>> {
+        let c = self.connectors.find(function);
+        if c.is_some() {
+            self.mark_volatile();
+        }
+        c
+    }
+
     /// The library function `name` itself.
     pub(crate) fn builtin(&self, name: &str) -> Option<&'static lib::Builtin> {
         self.lib.get(name).copied()
@@ -113,11 +162,13 @@ impl Interp {
             connectors: opts.connectors.clone(),
             clock_utc_ms: opts.clock_utc_ms,
             clock_local_offset_minutes: opts.clock_local_offset_minutes,
+            trace: opts.trace.clone(),
             probe: false,
             probe_hit: None,
             stored_text: opts.stored_text,
             random_draws: 0,
             row_hint: None,
+            peek_rows: false,
             firewall: super::firewall::Firewall::new(&opts.privacy),
             requests: None,
             steps: 0,
@@ -274,7 +325,7 @@ impl Interp {
         if let Some(b) = self.lib.get(name) {
             return Ok(Value::Function(Rc::new(Func::Builtin(b))));
         }
-        if self.connectors.find(name).is_some() {
+        if self.connector(name).is_some() {
             return Ok(Value::Function(Rc::new(Func::Connector(Rc::from(name)))));
         }
         if name.contains('.')

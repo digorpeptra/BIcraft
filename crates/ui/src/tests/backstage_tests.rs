@@ -931,6 +931,69 @@ fn redact_a_copy_runs_file_redact() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// File › Export › Document the model (G148): the ribbon command opens the task, its choices
+/// (format, usage, hidden objects, Power Query text) are labelled controls, French included, and
+/// the button runs `model.document` with them, then says what the document holds.
+#[test]
+fn document_the_model_runs_model_document() {
+    let dir = std::env::temp_dir().join(format!("bicraft-ui-modeldoc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut shell = engine_shell(Caps::DESKTOP, || {
+        let mut s = report_session(1);
+        s.execute("table.add", &json!({"name": "Sales"})).unwrap();
+        s.execute(
+            "measure.add",
+            &json!({"table": "Sales", "name": "Total", "expression": "1"}),
+        )
+        .unwrap();
+        s
+    });
+    let out = dir.join("Shop (documentation).xlsx");
+    let o2 = out.clone();
+    shell.pick_save = Some(Box::new(move |_, _, _, _| Some(o2.clone())));
+    let mut app = App::new("en-US", shell);
+    app.open_path(Path::new("r.pbip"));
+    let mut h = harness(app, (1280.0, 900.0));
+    steps(&mut h, 5);
+    crate::ribbon::invoke(h.state_mut(), "model.document", json!({}));
+    steps(&mut h, 3);
+    assert_eq!(h.state().backstage.as_ref().unwrap().task, Task::Document);
+    h.get_by_label("Excel workbook: a sheet per kind of object")
+        .click();
+    h.get_by_label("Include hidden objects").click();
+    h.get_by_label("Left out").click();
+    steps(&mut h, 2);
+    {
+        let bs = h.state().backstage.as_ref().unwrap();
+        assert_eq!((bs.doc_format, bs.doc_hidden, bs.doc_m), ("xlsx", false, "omit"));
+    }
+    h.get_by_label("Choose where…").click();
+    steps(&mut h, 4);
+    let sent = h.state().sent.last().unwrap();
+    assert_eq!(sent.id, "model.document");
+    assert_eq!(sent.params["format"], "xlsx");
+    assert_eq!(sent.params["include_hidden"], false);
+    assert_eq!(sent.params["m_source"], "omit");
+    assert_eq!(sent.params["include_usage"], true);
+    assert!(out.exists(), "the workbook was written");
+    h.get_by_label_contains("1 measures · 0 relationships");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // the same task in French
+    let mut app = App::new("fr-FR", engine_shell(Caps::DESKTOP, || report_session(1)));
+    app.open_path(Path::new("r.pbip"));
+    let mut h = harness(app, (1280.0, 900.0));
+    steps(&mut h, 5);
+    let mut bs = crate::backstage::Backstage::new(Page::Export);
+    bs.task = Task::Document;
+    h.state_mut().backstage = Some(bs);
+    steps(&mut h, 3);
+    h.get_by_label("Inclure les objets masqués");
+    h.get_by_label("Markdown : un dossier avec un fichier par table");
+    h.get_by_label("Omis");
+}
+
 /// Two files opened before the first frame (the command line, a restored session): both sources
 /// start, the first one in the background.
 #[test]
@@ -944,4 +1007,27 @@ fn files_opened_before_the_first_frame_all_start() {
     h.state_mut().switch_doc(0);
     steps(&mut h, 2);
     assert!(h.state().loaded.is_some(), "the first file's source started too");
+}
+
+#[test]
+fn the_side_menu_is_wide_enough_for_its_longest_label() {
+    // French's "Options et paramètres" ran past the menu's fixed width
+    let h = engine_app(1, (1280.0, 800.0));
+    let ctx = h.ctx.clone();
+    for l in [crate::i18n::Lang::En, crate::i18n::Lang::Fr] {
+        let all = crate::backstage::entries(true);
+        let w = crate::backstage::nav_width(&ctx, &all, l);
+        for nav in &all {
+            let text = ctx.fonts_mut(|f| {
+                f.layout_no_wrap(
+                    nav.label(l).to_string(),
+                    crate::theme::bold(13.0),
+                    egui::Color32::WHITE,
+                )
+                .size()
+                .x
+            });
+            assert!(44.0 + text < w, "{:?} does not fit in {w}", nav.label(l));
+        }
+    }
 }

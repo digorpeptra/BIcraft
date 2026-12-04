@@ -711,25 +711,27 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "evaluate_dax_query",
             "title": "Run a DAX query",
-            "description": "Run a DAX query (DEFINE MEASURE/VAR/TABLE/COLUMN, one or more EVALUATE with ORDER BY and START AT) over the open file's stored data (a PBIX's DataModel; a PBIP's bicraft data snapshot written by refresh_model while it is newer than .pbi/cache.abf, else its .pbi/cache.abf; else the tables' partitions), like DAX Studio. The query is validated first; a function bicraft's evaluator does not support is an error naming it, never an approximate number. Nothing is changed. Returns {results: [{columns: [{name, type}], rows: [{column: value}], row_count, truncated}], data_source, elapsed_ms}.",
+            "description": "Run a DAX query (DEFINE MEASURE/VAR/TABLE/COLUMN, one or more EVALUATE with ORDER BY and START AT) over the open file's stored data (a PBIX's DataModel; a PBIP's bicraft data snapshot written by refresh_model while it is newer than .pbi/cache.abf, else its .pbi/cache.abf; else the tables' partitions), like DAX Studio. The query is validated first; a function bicraft's evaluator does not support is an error naming it, never an approximate number. Nothing is changed. Returns {results: [{columns: [{name, type}], rows: [{column: value}], row_count, truncated}], data_source, elapsed_ms, detail?}.",
             "inputSchema": schema(json!({
                 "query": string("The DAX query, e.g. EVALUATE SUMMARIZECOLUMNS('Date'[Year], \"Sales\", [Total Sales]) ORDER BY 'Date'[Year]"),
                 "max_rows": {"type": "integer", "description": "Rows returned per EVALUATE (default 10000, at most 1000000); row_count gives the full count"},
                 "timeout_ms": {"type": "integer", "description": "Time budget (default 30000, at most 600000)"},
                 "allow_cache_abf": {"type": "boolean", "description": "Read a PBIP's .pbi/cache.abf (default true); false uses only the tables' partitions"},
                 "cache_abf": string("Optional, PBIP only: read this cache.abf file instead of the project's own, for this query (read-only)"),
+                "detail": {"type": "boolean", "description": "Also return detail: where the query spent its time in BIcraft's own engine (column-store requests with their table, columns, filters, rows scanned and returned, time and cache use, and the rest of the evaluation); default false"},
             }), &["query"]),
             "annotations": {"readOnlyHint": true},
         }),
         json!({
             "name": "refresh_model",
             "title": "Refresh a PBIP project's data",
-            "description": "Refresh the open PBIP project's import tables with bicraft itself, into its own data snapshot <Name>.SemanticModel/.pbi/bicraft-data.bin (never .pbi/cache.abf): M queries in bicraft's Power Query evaluator, external connectors only when allowed (Databricks through the SQL Statement Execution API of the warehouse in the query's HTTP path; column selections, simple filters and row limits fold into the SQL), then calculated tables and columns in its DAX evaluator. The Databricks token is read by the server from its environment variable BICRAFT_DATABRICKS_TOKEN, set by the user; never pass a token in a parameter. Nothing is written unless every import table loads. evaluate_dax_query and render_page then read the refreshed data. Returns {path, refreshed_at, tables: [{table, origin, rows, statements: [{sql, rows, ms}]}], kept, skipped, not_computed, warnings}.",
+            "description": "Refresh the open PBIP project's import tables with bicraft itself, into its own data snapshot <Name>.SemanticModel/.pbi/bicraft-data.bin (never .pbi/cache.abf): M queries in bicraft's Power Query evaluator, external connectors only when allowed (Databricks through the SQL Statement Execution API of the warehouse in the query's HTTP path; column selections, simple filters and row limits fold into the SQL), then calculated tables and columns in its DAX evaluator. The Databricks token is read by the server from its environment variable BICRAFT_DATABRICKS_TOKEN, set by the user; never pass a token in a parameter. Nothing is written unless every import table loads. evaluate_dax_query and render_page then read the refreshed data. A query whose M, the queries and parameters it references and the local files it read did not change since the last refresh keeps its rows (listed in reused); one reading a connector or the clock always runs; full: true runs every query. Returns {path, refreshed_at, tables: [{table, origin, rows, statements: [{sql, rows, ms}], reused}], kept, reused, skipped, not_computed, warnings}.",
             "inputSchema": schema(json!({
                 "tables": {"type": "array", "items": {"type": "string"}, "description": "Tables to refresh (default every table); the other tables of the previous snapshot are kept"},
                 "allow_connectors": {"type": "array", "items": {"type": "string", "enum": ["databricks", "snowflake", "sqlserver", "postgresql", "mysql", "web", "odata"]}, "description": "External connectors bicraft may run (default none: a query that reads one fails)"},
                 "external_links": boolean("Databricks: fetch large results through presigned cloud-storage links (default false: inline results, network only to the workspace host)"),
                 "data_root": string("The only folder File.Contents / Folder.* may read"),
+                "full": boolean("Run every query again (default false: a query whose M, parameters and local files did not change keeps its rows)"),
             }), &[]),
         }),
         json!({

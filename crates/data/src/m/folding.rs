@@ -155,10 +155,12 @@ pub fn diagnose(expression: &str, opts: &SourceOptions) -> Result<Diagnosis, Err
         let (main, shared) = parsed(&expr, &opts)?;
         let mut interp = Interp::new(&opts, shared);
         interp.requests = Some(Vec::new());
-        let r = interp
-            .eval(&main, &None)
-            .and_then(|v| remote::force_value(&mut interp, v));
-        let result = super::finish(r, &opts);
+        // a connector's folded query is read as it streams, without M rows
+        let result = match super::fastremote::evaluate(&main, &mut interp, !opts.strict_errors, None) {
+            Ok(super::fastremote::Outcome::Streamed(t, _)) => Ok(t),
+            Ok(super::fastremote::Outcome::Whole(t)) => super::to_table_data(&t, !opts.strict_errors),
+            Err(e) => Err(e),
+        };
         Ok(Diagnosis {
             result,
             requests: interp.requests.take().unwrap_or_default(),

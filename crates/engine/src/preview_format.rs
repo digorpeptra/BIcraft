@@ -12,6 +12,8 @@
 //!   value, as fractions of the cell width;
 //! - `icons`: the icon of the first case whose conditions hold, else `else`, with its position
 //!   (`before`, `after`, `only`) and vertical alignment;
+//! - `icon_url`: the rule field's text, when it is a `data:image/` URL, is the cell's icon
+//!   (`{url, position, align}`; the renderer draws it before a table's text);
 //! - `web_url`: the rule field's text, when it is an `http(s)` URL, is the cell's link.
 //!
 //! Targets: table/matrix `background` / `font_color` / `data_bars` / `icon` / `web_url` (the
@@ -47,6 +49,9 @@ enum Slot {
     /// One value for the whole visual (`visualContainerObjects`), named by its
     /// `visual.conditional` target (`title_color`, `title_text`, `visual_background`…).
     Visual(&'static str),
+    /// A colour of one of BIcraft's own visuals set row by row (`object`, `property`:
+    /// `data.row_colors`, [`crate::bvis::ROW_COLORS`]).
+    Row(&'static str, &'static str),
 }
 
 /// The container targets and the visual objects' whole-visual colours (axes, legend, gauge,
@@ -107,6 +112,7 @@ impl Slot {
             Slot::Label => "label",
             Slot::Category => "cat",
             Slot::Visual(k) => k,
+            Slot::Row(..) => "row",
         }
     }
 
@@ -117,6 +123,8 @@ impl Slot {
 
 /// Longest web URL drawn as a link.
 const MAX_URL: usize = 2048;
+/// Longest image URL a cell's icon is drawn from.
+const MAX_IMAGE_URL: usize = 1_000_000;
 
 #[derive(Debug, Clone)]
 struct Stop {
@@ -183,6 +191,11 @@ enum Kind {
         align: String,
     },
     WebUrl,
+    /// Icons, Format style Field value: each cell's icon is the image URL the field gives.
+    IconUrl {
+        position: String,
+        align: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -337,6 +350,17 @@ impl Rules {
         let field = |t: Option<&Value>| -> Option<FieldRef> {
             resolve_field(model, t?.as_str()?).ok().map(|r| r.field)
         };
+        // a rule without a series formats the visual's only value field when it has one (a
+        // one-series chart's data colours, written as Desktop writes them): the first numeric
+        // column can be the axis (a number or date axis)
+        let mut values = crate::visual_series::projections(v)
+            .into_iter()
+            .map(|(f, _)| f)
+            .filter(|f| matches!(f, FieldRef::Measure { .. } | FieldRef::Aggregation { .. }));
+        let only_value = match (values.next(), values.next()) {
+            (Some(f), None) => Some(f),
+            _ => None,
+        };
         for item in props
             .get("conditional")
             .and_then(Value::as_array)
@@ -350,7 +374,7 @@ impl Rules {
             let Some(slot) = item.get("target").and_then(slot_of) else {
                 continue;
             };
-            let series = field(item.get("series"));
+            let series = field(item.get("series")).or_else(|| only_value.clone());
             let occurrence = item
                 .get("occurrence")
                 .and_then(Value::as_u64)
@@ -424,6 +448,19 @@ impl Rules {
                         align: pick("align", &["top", "middle", "bottom"], "top"),
                     }
                 }
+                "icon_url" if slot == Slot::Icon => {
+                    let pick = |k: &str, ok: &[&str], d: &str| {
+                        r.get(k)
+                            .and_then(Value::as_str)
+                            .filter(|x| ok.contains(x))
+                            .unwrap_or(d)
+                            .to_string()
+                    };
+                    Kind::IconUrl {
+                        position: pick("position", &["before", "after", "only"], "before"),
+                        align: pick("align", &["top", "middle", "bottom"], "middle"),
+                    }
+                }
                 "web_url" if slot == Slot::Url => Kind::WebUrl,
                 "field_value" if slot == Slot::Url => Kind::WebUrl,
                 "field_value" if slot.text() => Kind::Text,
@@ -449,6 +486,7 @@ impl Rules {
             });
         }
         rules.extend(data_bars(v));
+        rules.extend(row_color_rules(v));
         Rules { rules }
     }
 
@@ -518,11 +556,40 @@ impl Rules {
                         .map(|c| json!(c))
                 }
                 Kind::FieldValue => text.filter(|t| hex(t).is_some()).map(|t| json!(t)),
-                Kind::Bars { .. } | Kind::Icons { .. } | Kind::WebUrl => None,
+                Kind::Bars { .. } | Kind::Icons { .. } | Kind::IconUrl { .. } | Kind::WebUrl => None,
             };
             if let Some(s) = style {
                 out.insert(key.into(), s);
             }
+        }
+        out
+    }
+
+    /// `data.row_colors`: `{"object.property": ["#RRGGBB" | null, …]}` for the first `cap` rows,
+    /// each the measure's text when it is a colour. `pos(f, k)` finds a field's cell in a row.
+    pub(super) fn row_colors(
+        &self,
+        rows: &[Vec<Out>],
+        cap: usize,
+        pos: &dyn Fn(&FieldRef, usize) -> Option<usize>,
+    ) -> Map<String, Value> {
+        let mut out = Map::new();
+        for rule in &self.rules {
+            let (Slot::Row(object, property), Some(f)) = (rule.slot, &rule.field) else {
+                continue;
+            };
+            let Some(src) = pos(f, 0) else {
+                continue;
+            };
+            let colors: Vec<Value> = rows
+                .iter()
+                .take(cap)
+                .map(|r| match r.get(src) {
+                    Some(Out::Cell(bicraft_vertipaq::CellValue::Text(t))) if hex(t).is_some() => json!(t),
+                    _ => Value::Null,
+                })
+                .collect();
+            out.insert(format!("{object}.{property}"), Value::Array(colors));
         }
         out
     }
@@ -543,7 +610,7 @@ impl Rules {
         // (row, column) → style object
         let mut cells: Cells = Vec::new();
         for rule in &self.rules {
-            if matches!(rule.slot, Slot::Visual(_)) {
+            if matches!(rule.slot, Slot::Visual(_) | Slot::Row(..)) {
                 continue;
             }
             let col = match &rule.series {
@@ -608,6 +675,14 @@ impl Rules {
                         .map(|c| c.color.clone())
                         .or_else(|| default.clone())
                         .map(|name| json!({"name": name, "position": position, "align": align})),
+                    Kind::IconUrl { position, align } => match row.get(src) {
+                        Some(Out::Cell(bicraft_vertipaq::CellValue::Text(t)))
+                            if t.len() <= MAX_IMAGE_URL && t.starts_with("data:image/") =>
+                        {
+                            Some(json!({"url": t, "position": position, "align": align}))
+                        }
+                        _ => None,
+                    },
                     Kind::WebUrl => match row.get(src) {
                         Some(Out::Cell(bicraft_vertipaq::CellValue::Text(t)))
                             if t.len() <= MAX_URL && is_web_url(t) =>
@@ -686,6 +761,26 @@ fn is_web_url(t: &str) -> bool {
     let lower = t.get(..8).unwrap_or(t).to_ascii_lowercase();
     (lower.starts_with("https://") || lower.starts_with("http://"))
         && !t.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+/// The colours a measure sets row by row on one of BIcraft's own visuals
+/// ([`crate::bvis::row_color_measure`]): the measure's text is the colour.
+fn row_color_rules(v: &Visual) -> Vec<Rule> {
+    let Some(t) = v.visual_type.as_deref() else {
+        return Vec::new();
+    };
+    crate::bvis::row_colors_of_type(t)
+        .into_iter()
+        .filter_map(|(object, property)| {
+            Some(Rule {
+                slot: Slot::Row(object, property),
+                series: None,
+                occurrence: 0,
+                field: Some(crate::bvis::row_color_measure(v, object, property)?),
+                kind: Kind::FieldValue,
+            })
+        })
+        .collect()
 }
 
 /// Data bars (`objects.columnFormatting[].properties.dataBars`, scoped by `selector.metadata`).

@@ -23,8 +23,8 @@ use crate::data::{Ctx, Dataset};
 use crate::look::Look;
 use crate::own_hits;
 use crate::spec::{
-    Domain, Prim, TextOpts, date_text, dressed, est, fmt_auto, fmt_fixed, inside, local_num, parse_iso, r2,
-    text, text_opts, tick_decimals, unit_text,
+    Domain, Prim, TextOpts, date_text, dressed, est, fmt_auto, fmt_fixed, local_num, parse_iso, r2, text,
+    text_opts, tick_decimals, unit_text,
 };
 
 #[path = "bvis_box.rs"]
@@ -124,6 +124,32 @@ impl Column {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Data {
     pub cols: Vec<Column>,
+    /// Colours set row by row (`object.property` to one `#RRGGBB` or `None` per row): a
+    /// conditional format's results (the engine's `data.row_colors`, the data view's
+    /// `categories[0].objects` in Power BI).
+    pub fills: std::collections::BTreeMap<String, Vec<Option<String>>>,
+}
+
+/// Most row-by-row colour properties read.
+const MAX_FILLS: usize = 16;
+
+/// A `#RRGGBB` colour in upper case, else `None`.
+fn hex_of(v: &Value) -> Option<String> {
+    v.as_str().filter(|c| is_color(c)).map(str::to_ascii_uppercase)
+}
+
+/// Row colours as `{"object.property": ["#RRGGBB" | null, …]}` (the golden tests' and the
+/// engine's form).
+pub(crate) fn fills_of(v: &Value) -> std::collections::BTreeMap<String, Vec<Option<String>>> {
+    v.as_object()
+        .into_iter()
+        .flatten()
+        .take(MAX_FILLS)
+        .filter_map(|(k, l)| {
+            let l = l.as_array()?;
+            Some((k.clone(), l.iter().take(MAX_ROWS).map(hex_of).collect()))
+        })
+        .collect()
 }
 
 fn cell_text(s: &str) -> Cell {
@@ -174,7 +200,16 @@ impl Data {
                     .collect()
             })
             .unwrap_or_default();
-        Data { cols }
+        Data {
+            cols,
+            fills: fills_of(v.get("fills").unwrap_or(&Value::Null)),
+        }
+    }
+
+    /// Row `i`'s colour of property `key` (`object.property`) when a conditional format set
+    /// one.
+    pub fn row_color(&self, key: &str, i: usize) -> Option<&str> {
+        self.fills.get(key)?.get(i)?.as_deref()
     }
 
     /// Rows: the longest column's.
@@ -230,6 +265,17 @@ impl Data {
     }
 }
 
+/// A number written with a measure's format string in language `lang` (the VB `FORMAT` rules,
+/// as `formatNumber` in the visuals' runtime); `None` for a date format or one that writes
+/// nothing.
+pub(crate) fn number_text(v: f64, f: &str, lang: &str) -> Option<String> {
+    if bicraft_locale::vb::is_date_format(f) {
+        return None;
+    }
+    let loc = crate::fmt::Locale::new(lang);
+    bicraft_locale::vb::format(bicraft_locale::vb::Value::Number(v), f, loc.culture).filter(|s| !s.is_empty())
+}
+
 /// A column's format string as the layouts read it (its first 200 characters).
 fn format_of(f: &str) -> String {
     f.chars().take(MAX_CELL).collect()
@@ -281,7 +327,10 @@ pub(crate) fn data_of(ds: &Dataset, lang: &str) -> Data {
             }
         })
         .collect();
-    Data { cols }
+    Data {
+        cols,
+        fills: ds.row_colors.clone(),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -327,6 +376,81 @@ impl Opts<'_> {
             _ => def.to_string(),
         }
     }
+
+    /// The value axis's card (`axis`).
+    pub fn axis(&self) -> Axis {
+        let bound = |p: &str| {
+            self.get("axis", p)
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+        };
+        Axis {
+            start: bound("start"),
+            end: bound("end"),
+            gridlines: self.flag("axis", "gridlines", true),
+            title: self.flag("axis", "title", false),
+        }
+    }
+}
+
+/// The value axis's card (`axis`): its start and end (unset: from the data), gridlines and title.
+#[derive(Clone, Copy, Debug)]
+pub struct Axis {
+    pub start: Option<f64>,
+    pub end: Option<f64>,
+    pub gridlines: bool,
+    pub title: bool,
+}
+
+/// The value axis's scale over `vals`: the card's start and end, each moved out where it would
+/// hide a value.
+pub(crate) fn axis_domain(a: &Axis, vals: &[f64], zero: bool) -> Domain {
+    let (mut lo, mut hi) = if zero {
+        (0.0, 0.0)
+    } else {
+        (f64::INFINITY, f64::NEG_INFINITY)
+    };
+    for v in vals {
+        lo = lo.min(*v);
+        hi = hi.max(*v);
+    }
+    crate::spec::domain(
+        vals,
+        zero,
+        a.start.map(|s| s.min(lo)),
+        a.end.map(|e| e.max(hi)),
+        5.0,
+    )
+}
+
+/// The height an axis title takes.
+pub(crate) const TITLE_H: f64 = 16.0;
+
+/// An axis title: `s` centred on (x, y) in the axis text `t`, turned by `rotate`, clipped to
+/// `room`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn axis_title(
+    out: &mut Vec<Prim>,
+    k: &Look,
+    s: &str,
+    x: f64,
+    y: f64,
+    room: f64,
+    rotate: f64,
+    t: &TextOpts,
+) {
+    out.push(dressed(
+        text(
+            x,
+            y,
+            fit(s, room, t.set.size),
+            t.set.size,
+            k.text,
+            "middle",
+            rotate,
+        ),
+        t,
+    ));
 }
 
 /// `#RRGGBB`.
@@ -410,25 +534,26 @@ fn most(d: &Domain) -> f64 {
 
 /// A tick's label: in the display units and decimals of `t` when set, else with the step's
 /// decimals.
-pub(crate) fn tick_text(t: &TextOpts, d: &Domain, v: f64, lang: &str) -> String {
-    unit_text(
+pub(crate) fn tick_text(t: &TextOpts, d: &Domain, v: f64, lang: &str, sfx: &str) -> String {
+    let s = unit_text(
         t,
         v,
         most(d),
         lang,
         local_num(&fmt_fixed(v, tick_decimals(d.step)), lang),
-    )
+    );
+    format!("{s}{sfx}")
 }
 
 /// How much wider than at the look's size the widest tick label of `d` is in the text of `t` (0
 /// when not shown or not wider).
-pub(crate) fn gutter_extra(k: &Look, t: &TextOpts, d: &Domain, lang: &str) -> f64 {
+pub(crate) fn gutter_extra(k: &Look, t: &TextOpts, d: &Domain, lang: &str, sfx: &str) -> f64 {
     if !t.shown(true) {
         return 0.0;
     }
     let (mut a, mut b) = (0.0f64, 0.0f64);
     for v in &d.ticks {
-        a = a.max(est(&tick_text(t, d, *v, lang), t.set.size));
+        a = a.max(est(&tick_text(t, d, *v, lang, sfx), t.set.size));
         b = b.max(est(&fmt_fixed(*v, tick_decimals(d.step)), k.tick));
     }
     (a - b).max(0.0)
@@ -446,6 +571,7 @@ pub(crate) fn y_labels(
     bottom: f64,
     t: &TextOpts,
     lang: &str,
+    sfx: &str,
 ) {
     if !t.shown(true) {
         return;
@@ -455,7 +581,7 @@ pub(crate) fn y_labels(
             text(
                 x,
                 scale(d, bottom, top, *v),
-                tick_text(t, d, *v, lang),
+                tick_text(t, d, *v, lang, sfx),
                 t.set.size,
                 k.text,
                 "end",
@@ -466,11 +592,11 @@ pub(crate) fn y_labels(
     }
 }
 
-/// Horizontal gridlines at the ticks of `d`.
+/// Horizontal gridlines at the ticks of `d`, in colour `grid`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn y_grid(
     out: &mut Vec<Prim>,
-    k: &Look,
+    grid: &str,
     d: &Domain,
     left: f64,
     right: f64,
@@ -479,7 +605,7 @@ pub(crate) fn y_grid(
 ) {
     for t in &d.ticks {
         let y = scale(d, bottom, top, *t);
-        out.push(crate::spec::line(left, y, right, y, k.grid, 1.0));
+        out.push(crate::spec::line(left, y, right, y, grid, 1.0));
     }
 }
 
@@ -497,6 +623,7 @@ pub(crate) fn x_axis(
     w: f64,
     t: &TextOpts,
     lang: &str,
+    sfx: &str,
 ) {
     out.push(crate::spec::line(left, bottom, right, bottom, k.axis, 1.0));
     if !t.shown(true) {
@@ -505,9 +632,9 @@ pub(crate) fn x_axis(
     let size = t.set.size;
     let mut end = f64::NEG_INFINITY;
     for v in &d.ticks {
-        let s = tick_text(t, d, *v, lang);
+        let s = tick_text(t, d, *v, lang, sfx);
         let half = est(&s, size) / 2.0;
-        let x = inside(scale(d, left, right, *v), &s, size, w);
+        let x = tick_inside(scale(d, left, right, *v), &s, size, w);
         if x - half < end + 4.0 {
             continue;
         }
@@ -552,6 +679,14 @@ pub(crate) fn legend(out: &mut Vec<Prim>, k: &Look, items: &[(String, String)], 
         out.push(dressed(text(x + 14.0, cy, name, size, k.text, "start", 0.0), t));
         x += wd;
     }
+}
+
+/// The centre of a tick label moved so it stays 1 px within `[0, w]`, a percent sign counted at
+/// the 0.86 em it draws (the estimate's 0.55 em left "150%" clipped at the edge).
+pub(crate) fn tick_inside(x: f64, s: &str, size: f64, w: f64) -> f64 {
+    let wide = s.chars().filter(|c| *c == '%').count() as f64 * 0.31 * size;
+    let half = (est(s, size) + wide) / 2.0 + 1.0;
+    x.min(w - half).max(half)
 }
 
 /// The width of a label column: the widest of `labels` at `size` plus 8 px, at most `max`.

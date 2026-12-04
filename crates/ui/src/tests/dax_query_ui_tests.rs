@@ -879,3 +879,49 @@ fn uncomment_removes_only_and_the_clipboard_buttons_are_there() {
         h.get_by_label(label);
     }
 }
+
+/// G149: the Query detail toggle (above the results) makes Run ask for the detail (`detail:
+/// true`); the results then switch to Time and requests: its bar says both parts in words (its accessible name), the summary
+/// counts the requests, and the table lists them; in English and French.
+#[test]
+fn query_detail_shows_the_two_parts_in_words_and_the_requests() {
+    for (lang, toggle, bar, summary, scanned) in [
+        (
+            "en-US",
+            "Query detail",
+            ", rest of the evaluation ",
+            "column-store requests",
+            "Rows scanned",
+        ),
+        (
+            "fr-FR",
+            "Détail de la requête",
+            ", reste de l'évaluation ",
+            "requêtes au stockage en colonnes",
+            "Lignes parcourues",
+        ),
+    ] {
+        let mut h = view(lang);
+        type_query(
+            &mut h,
+            "EVALUATE SUMMARIZECOLUMNS(Sales[Region], \"T\", SUM(Sales[Amount]))",
+        );
+        click(&mut h, toggle);
+        assert!(h.state().cmd.dax_query.detail, "{lang}: the toggle is on");
+        let run = if lang == "fr-FR" { "Exécuter" } else { "Run" };
+        click(&mut h, run);
+        wait_run(&mut h);
+        let p = last_sent(&h, "dax.evaluate").expect("Run sends dax.evaluate");
+        assert_eq!(p["detail"], true, "{lang}");
+        // the results first, then the detail
+        let switch = if lang == "fr-FR" {
+            "Temps et requêtes"
+        } else {
+            "Time and requests"
+        };
+        click(&mut h, switch);
+        h.get_by_label_contains(bar);
+        h.get_by_label_contains(summary);
+        h.get_by_label(scanned);
+    }
+}

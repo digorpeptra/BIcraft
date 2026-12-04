@@ -6,6 +6,7 @@
 export { Interactions } from "./interactions";
 export { contrastOf, contrastPrim } from "./contrast";
 export { boundRoles, missingRoles, objectValue, tableOf } from "./data";
+export { MAX_FILLS, fillsFromJson, fillsOf, fillsOfView, rowColorIn } from "./fills";
 export { dateLabel, formatDate, formatNumber, formatValue, isDateFormat, roundDigits, sections } from "./format";
 export { card, color, group, model, number, textArea, textInput, toggle } from "./formatting";
 export { landingText } from "./landing";

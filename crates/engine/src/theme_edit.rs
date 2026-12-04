@@ -1,5 +1,7 @@
 //! Report theme editing (M2.5 f): the `theme.*` commands.
 //!
+//! Role: edit theme colour
+//!
 //! A report's look comes from `report.json` `themeCollection`: a `baseTheme` (one of Desktop's
 //! monthly themes, embedded under `StaticResources/SharedResources/BaseThemes/`) and an optional
 //! `customTheme` layered on top of it. Desktop stores a custom theme as a registered resource:
@@ -941,6 +943,13 @@ fn set_style(
         .get_mut(idx)
         .and_then(Value::as_object_mut)
         .ok_or_else(|| format!("the theme's `visualStyles.{vt}.*.{object}` holds a non-object entry"))?;
+    // a bare Segoe UI face gets Desktop's fallback list (crate::theme::font_family_list)
+    let value = match value.as_str() {
+        Some(s) if crate::theme::is_font_family_property(property) => {
+            crate::theme::font_family_list(s).map_or(value, Value::String)
+        }
+        _ => value,
+    };
     entry.insert(property.to_string(), value);
     Ok(())
 }

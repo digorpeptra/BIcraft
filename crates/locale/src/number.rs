@@ -1,5 +1,7 @@
 //! Digit-level number formatting: rounding half away from zero on the decimal digits,
 //! digit grouping, and the general format (up to 15 significant digits).
+//!
+//! Role: format number (locale)
 
 /// Most decimals a fixed format writes.
 pub const MAX_DECIMALS: usize = 30;

@@ -116,6 +116,8 @@ export interface SpecData {
     names?: string[];
     /** The `facet` role's value of each row (absent or empty: no small multiples). */
     facets?: Cat[];
+    /** The text of each value cell that is not a number (a measure returning text), by value column then row; absent or empty when every value is a number or blank. A text mark's label shows it (G146). */
+    texts?: (string | null)[][];
 }
 export type Prim = { [key: string]: any };
 /**
@@ -671,6 +673,16 @@ function numCell(v: any): number | null {
     return typeof v === "number" && isFinite(v) ? v : null;
 }
 
+/** The text of a value cell that is not a number (null for a number, a blank or nothing). */
+export function textCell(v: any): string | null {
+    return typeof v === "string" && v !== "" ? clip(v, MAX_TEXT) : null;
+}
+
+/** `texts` kept only when one of them is set. */
+export function someTexts(texts: (string | null)[][]): (string | null)[][] {
+    return texts.some((c) => c.some((t) => t !== null)) ? texts : [];
+}
+
 /** The golden tests' data form (as SpecData::from_json). */
 export function dataFromJson(v: any): SpecData {
     const cats = v && Array.isArray(v.categories) ? v.categories.slice(0, MAX_ROWS).map(catFromJson) : [];
@@ -683,7 +695,10 @@ export function dataFromJson(v: any): SpecData {
     const name = (x: any) => (typeof x === "string" ? clip(x, MAX_TEXT) : "");
     const names = v && Array.isArray(v.names) ? v.names.slice(0, MAX_VALUES).map(name) : [];
     const facets = v && Array.isArray(v.facets) ? v.facets.slice(0, MAX_ROWS).map(catFromJson) : [];
-    return { cats, values, highlights, catFormat: formatOf(v ? v.categoryFormat : ""), lang: langOf(v && typeof v.locale === "string" ? v.locale : ""), catName: name(v ? v.categoryName : ""), names, facets };
+    const texts = someTexts(v && Array.isArray(v.values)
+        ? v.values.slice(0, MAX_VALUES).map((c: any) => (Array.isArray(c) ? c.slice(0, MAX_ROWS).map(textCell) : []))
+        : []);
+    return { cats, values, highlights, catFormat: formatOf(v ? v.categoryFormat : ""), lang: langOf(v && typeof v.locale === "string" ? v.locale : ""), catName: name(v ? v.categoryName : ""), names, facets, texts };
 }
 
 /** A format string as the layout reads it (its first 200 characters). */
@@ -713,6 +728,13 @@ function rows(d: SpecData): number {
         n = Math.max(n, c.length);
     }
     return Math.min(n, MAX_ROWS);
+}
+
+/** The text of value `k` at row `i` when it is not a number. */
+function valueText(d: SpecData, k: number, i: number): string | null {
+    const c = d.texts ? d.texts[k] : undefined;
+    const t = c ? c[i] : undefined;
+    return typeof t === "string" ? t : null;
 }
 
 function value(d: SpecData, k: number, i: number): number | null {
@@ -1152,6 +1174,11 @@ class Frame {
         return v === null ? null : this.xs(v);
     }
 
+    /** Whether encoding `e` reads a text value at row `i`. */
+    textAt(e: Enc, i: number): boolean {
+        return !!(e.f && e.f.k === "v" && valueText(this.data, e.f.i, i) !== null);
+    }
+
     yValue(e: Enc, i: number): number | null {
         if (e.f && e.f.k === "v") {
             return value(this.data, e.f.i, i);
@@ -1237,7 +1264,8 @@ class Frame {
         }
         const v = value(this.data, r.i, i);
         if (v === null) {
-            return null;
+            // a text value (a measure returning text) is its own label
+            return valueText(this.data, r.i, i);
         }
         // the text settings' display units and decimals over the mark's decimals
         const t = this.spec.text.labels || {};
@@ -1587,7 +1615,8 @@ function sortOrder(spec: Spec, data: SpecData, sort: Sort): number[] {
 /** `data`'s rows `rowsOf` (null: a row without values) under categories `cats`. */
 function subset(data: SpecData, cats: Cat[], rowsOf: (number | null)[]): SpecData {
     const cols = (c: (number | null)[][]) => c.map((col) => rowsOf.map((i) => (i !== null && typeof col[i] === "number" && isFinite(col[i] as number) ? col[i] : null)));
-    return Object.assign({}, data, { cats, values: cols(data.values), highlights: cols(data.highlights || []), facets: [] });
+    const texts = (data.texts || []).map((col) => rowsOf.map((i) => (i !== null && typeof col[i] === "string" ? col[i] : null)));
+    return Object.assign({}, data, { cats, values: cols(data.values), highlights: cols(data.highlights || []), facets: [], texts });
 }
 
 /** `data` with its rows in `order`. */
@@ -2325,11 +2354,16 @@ function mark(f: Frame, m: Mark, mi: number, slot: number[], out: Prim[], hits?:
                 break;
             }
             const x = f.xPos(m.x, i);
-            const v = f.yValue(m.y, i);
-            if (x === null || v === null) {
+            if (x === null) {
                 continue;
             }
-            const y = f.ys(v);
+            const v = f.yValue(m.y, i);
+            // a text mark on a text value: in the plot's middle, as there is no number
+            const textOnly = v === null && m.kind === "text" && f.textAt(m.y, i);
+            if (v === null && !textOnly) {
+                continue;
+            }
+            const y = v !== null ? f.ys(v) : (f.top + f.bottom) / 2;
             if (m.kind === "point") {
                 const r = f.sizeAt(m, i, 4);
                 out.push(dot(f.look, x, y, r, f.colorAt(m, mi, i), m.opacity));

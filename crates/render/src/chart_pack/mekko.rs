@@ -7,8 +7,9 @@ use std::collections::HashMap;
 use serde_json::{Value, json};
 
 use super::{
-    Out, PAD, cell_label, cell_num, cell_text, est, fit, highlighted, hl_num, is_fr, legend, legend_extra,
-    line, look_of, opt_bool, opt_color, opt_enum, opt_num, options_of, pct_label, rows_of, text, text_in,
+    Out, PAD, axis_ink, cell_label, cell_num, cell_text, est, fit, grid_line, highlighted, hl_num, is_fr,
+    legend, legend_extra, line, look_of, opt_bool, opt_color, opt_enum, opt_num, options_of, outlined,
+    pct_label, plot_back, rows_of, text, text_in,
 };
 use crate::look::text_w;
 use crate::spec::{Prim, dressed};
@@ -100,12 +101,14 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     }
     // a series takes the look's palette colour (the theme's or BIcraft's), or its colour option
     // when one is set (the first six)
+    // over them, the default colour when set
     let colors: Vec<String> = (0..series.len())
         .map(|i| {
+            let base = opt_color(o, "segmentFill", &k.color(i));
             if i < SERIES_COLORS {
-                opt_color(o, &format!("color{}", i + 1), &k.color(i))
+                opt_color(o, &format!("color{}", i + 1), &base)
             } else {
-                k.color(i)
+                base
             }
         })
         .collect();
@@ -157,9 +160,11 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     if pw < 8.0 || ph < 8.0 {
         return out;
     }
+    plot_back(&mut out.prims, o, x0, y0, pw, ph);
+    let axis = axis_ink(o, &k);
     for t in [0.0, 25.0, 50.0, 75.0, 100.0] {
         let y = y1 - (ph * t) / 100.0;
-        out.prims.push(line(x0, y, x1, y, k.grid, 1.0));
+        grid_line(&mut out.prims, o, &k, x0, y, x1, y);
         if show_y {
             out.prims.push(dressed(
                 text(x0 - 4.0, y, pct_label(t, 0, fr), ty.set.size, k.text, "end"),
@@ -178,7 +183,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             } else {
                 "middle"
             };
-            out.prims.push(line(x, y0 - 3.0, x, y0, k.axis, 1.0));
+            out.prims.push(line(x, y0 - 3.0, x, y0, &axis, 1.0));
             out.prims.push(text(
                 x,
                 y0 - 9.0,
@@ -241,10 +246,13 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                     first as i64,
                     json!({"category": ci, "series": si, "share": share}),
                 );
-                let color = colors.get(si).cloned().unwrap_or_else(|| k.color(0));
+                // a colour from a measure on the segment's first row, else its series'
+                let color = super::fill_at(input, "colors.default", first as i64)
+                    .or_else(|| colors.get(si).cloned())
+                    .unwrap_or_else(|| k.color(0));
                 // the gap under every segment but the lowest, when the segment keeps 2 px
                 let g = if !lowest && sh - gap >= 2.0 { gap } else { 0.0 };
-                let tile = k.tile(x, base - sh, inner, sh - g, &color, 3.0, true);
+                let tile = outlined(k.tile(x, base - sh, inner, sh - g, &color, 3.0, true), o, &k);
                 let top = match &tile {
                     Prim::Rect { deco, .. } if !deco.grad.is_empty() => deco.grad.clone(),
                     _ => color.clone(),
@@ -303,6 +311,6 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             x += cw;
         }
     }
-    out.prims.push(line(x0, y1, x1, y1, k.axis, 1.0));
+    out.prims.push(line(x0, y1, x1, y1, &axis, 1.0));
     out
 }

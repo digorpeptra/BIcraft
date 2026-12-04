@@ -121,6 +121,9 @@ const EXPECTED_PATHS: &[(&str, &str, PathKind)] = &[
     ("report.export_pdf", "font_dirs", PathKind::Many),
     ("report.print", "out", PathKind::One),
     ("visual.export_data", "out", PathKind::One),
+    ("translations.export", "out", PathKind::One),
+    ("translations.import", "path", PathKind::One),
+    ("model.document", "out", PathKind::One),
     ("theme.import", "path", PathKind::One),
     ("theme.export", "path", PathKind::One),
     ("file.diff", "a", PathKind::Clearable),
@@ -129,8 +132,10 @@ const EXPECTED_PATHS: &[(&str, &str, PathKind)] = &[
     ("objects.import", "source", PathKind::Delegated),
     ("dax.evaluate", "cache_abf", PathKind::Clearable),
     ("model.refresh", "data_root", PathKind::Clearable),
+    ("model.refresh_schema", "data_root", PathKind::Clearable),
     ("query.preview", "data_root", PathKind::Clearable),
     ("query.profile", "data_root", PathKind::Clearable),
+    ("query.check", "data_root", PathKind::Clearable),
     ("query.expand_columns", "data_root", PathKind::Clearable),
     ("query.export", "out", PathKind::One),
     ("query.export", "data_root", PathKind::Clearable),
@@ -142,6 +147,7 @@ const EXPECTED_PATHS: &[(&str, &str, PathKind)] = &[
     ("source.load", "data_root", PathKind::Clearable),
     ("query.apply", "data_root", PathKind::Clearable),
     ("query.set_load", "data_root", PathKind::Clearable),
+    ("query.step_diff", "data_root", PathKind::Clearable),
     ("env.apply", "env_file", PathKind::Many),
     ("env.list", "env_file", PathKind::Many),
     ("env.check", "env_file", PathKind::Many),
@@ -205,7 +211,7 @@ fn only_the_desktop_launch_credentials_and_sign_ins_are_denied_and_only_refresh_
         .filter(|c| c.server.access == Access::Network)
         .map(|c| c.id)
         .collect();
-    assert_eq!(network, ["model.refresh"]);
+    assert_eq!(network, ["model.refresh", "model.refresh_schema"]);
     assert_eq!(
         server_policy("file.open").map(|p| p.access),
         Some(Access::Allowed)

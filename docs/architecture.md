@@ -43,6 +43,26 @@ Nothing below L6 depends on the engine, and nothing below L5 uses an async runti
   capped allocations, bounded recursion; every command runs under a panic guard and the readers
   are fuzzed ([fuzzing.md](fuzzing.md)).
 
+## Code map
+
+`cargo xtask map` writes a map of the code to `target/code-map.md` and `target/code-map.json`
+(derived data, never committed; `--out DIR` writes elsewhere): per crate its layer, lines of code
+and of tests, modules and public items; per module its role (the first `//!` line and the
+`Role:` line), lines, public functions and types, the engine commands whose `run` lives there and
+its fan-in and fan-out inside the crate; the 20 hubs, the longest and most deeply nested
+functions, the modules without a `//!` doc. Read it for the crates you touch before writing new
+code. `cargo xtask map --dupes` adds a planning report: near-duplicate functions and repeated
+statement blocks ranked by duplicated lines times recent churn, "same purpose, different code"
+pairs, public items no other crate names and functions nothing names.
+
+A `Role:` line is `Role: <verb> <noun> […] [(<qualifier>)]`, for example
+`Role: format number (locale)`, with words from the controlled vocabulary
+`xtask/vocabulary.toml` (synonyms are read as their canonical word). Two items with the same
+canonical verb and nouns in different modules are the strongest "same purpose" signal.
+`cargo xtask module-docs` (in the gate) requires a `//!` first line and a valid Role line in
+every non-test module, except those `xtask/map-undocumented.txt` lists. The snapshot of the
+refactor candidates of 2026-12-03 is [refactor-candidates.md](refactor-candidates.md).
+
 ## Where to read next
 
 - Formats: [docs/formats/](formats/).

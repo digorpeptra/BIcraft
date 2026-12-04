@@ -3,6 +3,8 @@
 //! kept where they are; the result is checked to lex to the same tokens and comments, and to
 //! format to itself (idempotent).
 //!
+//! Role: format dax-expression
+//!
 //! The layout depends only on the tokens, the comments and whether each comment starts its own
 //! line, never on the original line breaks or spacing:
 //!

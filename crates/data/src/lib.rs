@@ -37,6 +37,7 @@ pub mod dax;
 pub mod html;
 pub mod m;
 pub mod privacy;
+pub mod stamp;
 pub mod store;
 mod value;
 
@@ -220,6 +221,9 @@ pub struct SourceOptions {
     pub stored_text: bool,
     /// The data privacy firewall ([`privacy`]): off by default (levels ignored).
     pub privacy: privacy::Privacy,
+    /// Where the evaluation records the local files and folders it read and whether it read
+    /// anything without a stamp ([`stamp`]); `None` (the default): nothing is recorded.
+    pub trace: Option<stamp::Trace>,
 }
 
 /// One typed column.

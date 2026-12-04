@@ -16,7 +16,7 @@ pub(super) const DEF: Def = Def {
     guid: "bicraftBullet9A3D6F1C8E2B5A7D4F0E",
     name: "bicraftBullet",
     display_name: "BIcraft Bullet",
-    version: "1.3.5.0",
+    version: "1.6.0.0",
     description: "A value against its target over qualitative bands (BIcraft, docs/formats/bicraft-visuals.md)",
     roles: &[
         Role {
@@ -49,6 +49,12 @@ pub(super) const DEF: Def = Def {
             display: "Maximum",
             max: 1,
         },
+        Role {
+            name: "tooltips",
+            kind: "Measure",
+            display: "Tooltips",
+            max: 5,
+        },
     ],
     required: &["value"],
     one_column: None,
@@ -70,6 +76,52 @@ pub(super) const DEF: Def = Def {
             property: "third",
             kind: PCT,
             display: "Third band (% of target)",
+        },
+        Prop {
+            object: "bands",
+            property: "color",
+            kind: PropKind::Color,
+            display: "Band color",
+        },
+        Prop {
+            object: "bands",
+            property: "opacity",
+            kind: PropKind::Num {
+                min: 0.0,
+                max: 100.0,
+                int: false,
+            },
+            display: "Lowest band opacity (%)",
+        },
+        Prop {
+            object: "bar",
+            property: "thickness",
+            kind: PropKind::Num {
+                min: 5.0,
+                max: 100.0,
+                int: false,
+            },
+            display: "Thickness (% of the bands' thickness)",
+        },
+        Prop {
+            object: "target",
+            property: "width",
+            kind: PropKind::Num {
+                min: 1.0,
+                max: 12.0,
+                int: false,
+            },
+            display: "Width (px)",
+        },
+        Prop {
+            object: "target",
+            property: "length",
+            kind: PropKind::Num {
+                min: 10.0,
+                max: 100.0,
+                int: false,
+            },
+            display: "Length (% of the bands' thickness)",
         },
         Prop {
             object: "colors",
@@ -105,11 +157,12 @@ pub(super) const DEF: Def = Def {
 /// One bullet per category value (up to 100), each measure role bound in order.
 fn mappings() -> Value {
     json!([{
-        "conditions": [{"category": {"max": 1}, "value": {"max": 1}, "target": {"max": 1}, "bands": {"max": 4}, "maximum": {"max": 1}}],
+        "conditions": [{"category": {"max": 1}, "value": {"max": 1}, "target": {"max": 1}, "bands": {"max": 4}, "maximum": {"max": 1}, "tooltips": {"max": 5}}],
         "categorical": {
             "categories": {"for": {"in": "category"}, "dataReductionAlgorithm": {"top": {"count": 100}}},
             "values": {"select": [
-                {"bind": {"to": "value"}}, {"bind": {"to": "target"}}, {"bind": {"to": "bands"}}, {"bind": {"to": "maximum"}}
+                {"bind": {"to": "value"}}, {"bind": {"to": "target"}}, {"bind": {"to": "bands"}}, {"bind": {"to": "maximum"}},
+                {"bind": {"to": "tooltips"}}
             ]}
         }
     }])

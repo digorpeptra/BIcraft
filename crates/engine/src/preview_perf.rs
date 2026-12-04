@@ -3,6 +3,9 @@
 //! computes while a recording runs ([`viewed`]), and the DAX query text BIcraft writes for a
 //! visual ([`query_text`]).
 //!
+//! Each visual evaluated so is traced: its query detail (`preview_eval_trace.rs`) lists the column
+//! store's requests it made.
+//!
 //! The times are BIcraft's own, read from a monotonic clock around its evaluator; they are never
 //! compared with another product's. The query text says what BIcraft evaluates as a DAX query
 //! (`SUMMARIZECOLUMNS` over the visual's grouping columns, its column filters as filter tables,
@@ -20,11 +23,14 @@ use bicraft_report::{FieldRef, Page, Report, Visual};
 use serde_json::Value;
 
 use super::filters::{self, Applied, CmpOp, Cond, Item, Operand, TextOp, Val};
+use super::general::trace::Trace;
 use super::{PreviewLimits, agg_label, at_drill_level, compute, status};
 use crate::Session;
 
 /// Longest query text written; a longer one is left out with a note.
 const MAX_QUERY_BYTES: usize = 1 << 20;
+/// Column-store requests kept in the query detail of one recorded visual.
+pub(super) const MAX_REQUESTS: usize = 500;
 
 /// The query text of a visual, or why there is none, with what it leaves out.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -41,6 +47,9 @@ pub(crate) struct Timed {
     pub elapsed: Duration,
     pub data: Value,
     pub query: QueryText,
+    /// The query detail (`preview_eval_trace.rs`): BIcraft's column-store requests and the rest
+    /// of its evaluation.
+    pub detail: Option<Value>,
 }
 
 /// Evaluates the visuals of `page` of `report` (the one named `only`, when given) afresh, without
@@ -63,18 +72,21 @@ pub(crate) fn evaluate_page(
         let applied = filters::collect(report, page, v, now);
         let drilled = at_drill_level(v);
         let v = drilled.as_ref().unwrap_or(v);
+        st.trace = Some(Trace::capped(MAX_REQUESTS));
         let start = Instant::now();
         let data = match catch_unwind(AssertUnwindSafe(|| compute(s, &mut st, v, &applied, limits))) {
             Ok(d) => d,
             Err(_) => status("error", "internal error while computing the preview"),
         };
         let elapsed = start.elapsed();
+        let detail = st.trace.take().map(|t| t.to_json(Some(elapsed)));
         out.push(Timed {
             visual: v.name.clone(),
             visual_type: v.visual_type.clone(),
             elapsed,
             data,
             query: query_text(v, &applied),
+            detail,
         });
     }
     out
@@ -89,6 +101,7 @@ pub(super) fn viewed(
     applied: &Applied,
     data: &Value,
     elapsed: Duration,
+    detail: Option<Value>,
 ) {
     if !s.perf.recording() {
         return;
@@ -99,6 +112,7 @@ pub(super) fn viewed(
         elapsed,
         data: data.clone(),
         query: query_text(v, applied),
+        detail,
     };
     s.perf.record(&page.name, crate::perf::Cause::View, t);
 }

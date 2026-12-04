@@ -39,6 +39,16 @@ pub struct Role {
     pub required: bool,
 }
 
+/// The Tooltips well (G151) of the visuals whose built-in counterpart has one (scatter, line,
+/// 100 % stacked column, waterfall, gauge): measures shown after the point's own tooltip lines,
+/// up to [`bicraft_render::chart_pack::MAX_TOOLTIPS`].
+pub(crate) const TOOLTIPS: Role = Role {
+    name: "tooltips",
+    kind: "Measure",
+    display: "Tooltips",
+    required: false,
+};
+
 /// What a format property holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PropKind {
@@ -51,6 +61,11 @@ pub enum PropKind {
     Text,
     /// One of the listed values (`value`, display name): a drop-down in the format pane.
     Enum(&'static [(&'static str, &'static str)]),
+    /// A text size in points (6 to 60), as the text cards' `fontSize`.
+    FontSize,
+    /// A font family (at most 200 characters, no control character), as the text cards'
+    /// `fontFamily`.
+    FontFamily,
 }
 
 /// The Style card every visual of the pack has (BIcraft's look, docs/formats/visual-look.md):
@@ -106,6 +121,104 @@ pub const STYLE: Object = Object {
             display: "Value chips",
             kind: PropKind::Bool,
             key: "stylePills",
+        },
+    ],
+};
+
+/// The gridline styles (`bicraft_render::chart_pack` `GRID_STYLES`), under the values Power BI's
+/// own charts write for `gridlineStyle`.
+const LINE_STYLES: &[(&str, &str)] = &[("solid", "Solid"), ("dashed", "Dashed"), ("dotted", "Dotted")];
+
+/// The gridline rows of a visual's value axis card (`valueAxis`), under the property names of
+/// Power BI's own charts.
+pub const GRIDLINES: [Prop; 4] = [
+    Prop {
+        name: "gridlineShow",
+        display: "Gridlines",
+        kind: PropKind::Bool,
+        key: "gridShow",
+    },
+    Prop {
+        name: "gridlineColor",
+        display: "Gridline color",
+        kind: PropKind::Fill,
+        key: "gridColor",
+    },
+    Prop {
+        name: "gridlineThickness",
+        display: "Gridline width",
+        kind: PropKind::Numeric,
+        key: "gridWidth",
+    },
+    Prop {
+        name: "gridlineStyle",
+        display: "Gridline style",
+        kind: PropKind::Enum(LINE_STYLES),
+        key: "gridStyle",
+    },
+];
+
+/// The colour of an axis or zero line.
+pub const AXIS_COLOR: Prop = Prop {
+    name: "axisColor",
+    display: "Axis line color",
+    kind: PropKind::Fill,
+    key: "axisColor",
+};
+
+/// A line style row (a target marker's).
+pub const fn line_style(name: &'static str, display: &'static str, key: &'static str) -> Prop {
+    Prop {
+        name,
+        display,
+        kind: PropKind::Enum(LINE_STYLES),
+        key,
+    }
+}
+
+/// The plot area card: a background behind the plot and its transparency, under the property
+/// names of Power BI's own charts.
+pub const PLOT_AREA: Object = Object {
+    name: "plotArea",
+    display: "Plot area",
+    props: &[
+        Prop {
+            name: "color",
+            display: "Background color",
+            kind: PropKind::Fill,
+            key: "plotColor",
+        },
+        Prop {
+            name: "transparency",
+            display: "Background transparency (%)",
+            kind: PropKind::Numeric,
+            key: "plotTransparency",
+        },
+    ],
+};
+
+/// The outline card: an edge around each mark (a bar), its colour and width.
+pub const OUTLINE: Object = Object {
+    name: "outline",
+    display: "Outline",
+    props: &[
+        Prop {
+            name: "show",
+            display: "Show",
+            kind: PropKind::Bool,
+            key: "outlineShow",
+        },
+        Prop {
+            name: "color",
+            display: "Color",
+            kind: PropKind::Fill,
+            key: "outlineColor",
+        },
+        Prop {
+            name: "width",
+            display: "Width",
+            kind: PropKind::Numeric,
+            key: "outlineWidth",
         },
     ],
 };
@@ -186,6 +299,7 @@ pub fn find(name: &str) -> Option<&'static Def> {
 fn role_max(d: &Def, role: &str) -> usize {
     match bicraft_render::chart_pack::multi_role(d.kind) {
         Some((m, max)) if m == role => max,
+        _ if role == TOOLTIPS.name => bicraft_render::chart_pack::MAX_TOOLTIPS,
         _ => 1,
     }
 }
@@ -212,6 +326,8 @@ pub fn capabilities(d: &Def) -> Value {
                 PropKind::Numeric => json!({"numeric": true}),
                 PropKind::Bool => json!({"bool": true}),
                 PropKind::TextList | PropKind::Text => json!({"text": true}),
+                PropKind::FontSize => json!({"formatting": {"fontSize": true}}),
+                PropKind::FontFamily => json!({"formatting": {"fontFamily": true}}),
                 PropKind::Enum(items) => json!({"enumeration": items
                     .iter()
                     .map(|(value, display)| json!({"value": value, "displayName": display}))
@@ -372,6 +488,11 @@ pub fn install(s: &mut Session, name: &str) -> Result<bool, String> {
     let b =
         crate::builtin_visuals::find(d.guid).ok_or("internal: the chart pack visual is not registered")?;
     crate::builtin_visuals::ensure(s, b)
+}
+
+/// The visual of the pack whose visual type is `t` (any case).
+pub(crate) fn def_of_type(t: &str) -> Option<&'static Def> {
+    VISUALS.iter().find(|d| d.guid.eq_ignore_ascii_case(t))
 }
 
 /// The value of a format property: the entry without a selector of `objects.<object>`.
@@ -544,6 +665,14 @@ fn option(v: &Value, kind: PropKind) -> Option<Value> {
             let text = unquote(literal(v)?)?;
             items.iter().any(|(value, _)| *value == text).then(|| json!(text))
         }
+        PropKind::FontSize => {
+            let n = option(v, PropKind::Numeric)?.as_f64()?;
+            (6.0..=60.0).contains(&n).then(|| json!(n))
+        }
+        PropKind::FontFamily => {
+            let text = unquote(literal(v)?)?;
+            (text.chars().count() <= 200 && !text.chars().any(char::is_control)).then(|| json!(text))
+        }
     }
 }
 
@@ -563,13 +692,138 @@ pub fn options(d: &Def, v: &Visual) -> Map<String, Value> {
     out
 }
 
-/// Adds `chart_pack: {kind, visual, options}` to the snapshot object of a visual of the pack.
+/// The kind of control a capabilities property type takes in BIcraft's Format pane: `color`,
+/// `bool`, `number`, `size`, `font`, `units`, `choice` or `text` (none: not offered).
+fn control_of(ty: &Value) -> Option<&'static str> {
+    let f = ty.get("formatting");
+    Some(if ty.get("fill").is_some() {
+        "color"
+    } else if ty.get("bool").is_some() {
+        "bool"
+    } else if ty.get("numeric").is_some() || ty.get("integer").is_some() {
+        "number"
+    } else if ty.get("enumeration").is_some() {
+        "choice"
+    } else if ty.get("text").is_some() {
+        "text"
+    } else if f.and_then(|f| f.get("fontSize")).is_some() {
+        "size"
+    } else if f.and_then(|f| f.get("fontFamily")).is_some() {
+        "font"
+    } else if f.and_then(|f| f.get("labelDisplayUnits")).is_some() {
+        "units"
+    } else {
+        return None;
+    })
+}
+
+/// The cards BIcraft's own Format pane draws for visual `d` (G151): each format object of its
+/// capabilities, in their order, with its properties, the control each takes and their names in
+/// English and French (the same strings its `stringResources` carry): `[{object, en, fr, props:
+/// [{name, control, en, fr, items?: [[value, en, fr]]}]}]`. The organization chart's list of
+/// toggled nodes, kept by its clicks, is left out. Built once per kind.
+pub fn pane_cards(d: &Def) -> Value {
+    static CARDS: OnceLock<BTreeMap<&'static str, Value>> = OnceLock::new();
+    CARDS
+        .get_or_init(|| VISUALS.iter().map(|d| (d.kind, build_cards(d))).collect())
+        .get(d.kind)
+        .cloned()
+        .unwrap_or_else(|| json!([]))
+}
+
+fn build_cards(d: &Def) -> Value {
+    let internal = |object: &str, prop: &str| {
+        d.objects.iter().any(|o| {
+            o.name == object
+                && o.props
+                    .iter()
+                    .any(|p| p.name == prop && matches!(p.kind, PropKind::TextList))
+        })
+    };
+    cards_of_capabilities(d.kind, capabilities(d), internal)
+}
+
+/// The Format pane's cards of capabilities `caps` of the visual of kind `kind` (this pack's or
+/// one of BIcraft's chart visuals, `crate::bvis`), without the properties `internal` names.
+pub(crate) fn cards_of_capabilities(
+    kind: &str,
+    mut caps: Value,
+    internal: impl Fn(&str, &str) -> bool,
+) -> Value {
+    let Ok(strings) = crate::visual_runtime::localize(&mut caps) else {
+        return json!([]);
+    };
+    let fr = strings.get("fr-FR").cloned().unwrap_or(Value::Null);
+    let names = |o: &Value| -> (String, String) {
+        let en = o
+            .get("displayName")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let f = o
+            .get("displayNameKey")
+            .and_then(Value::as_str)
+            .and_then(|k| fr.get(k))
+            .and_then(Value::as_str)
+            .map_or_else(|| en.clone(), str::to_string);
+        (en, f)
+    };
+    let mut cards = Vec::new();
+    for (object, o) in caps
+        .get("objects")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+    {
+        let (en, f) = names(o);
+        if en.is_empty() {
+            continue;
+        }
+        let mut props = Vec::new();
+        for (name, p) in o
+            .get("properties")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+        {
+            let ty = p.get("type").cloned().unwrap_or(Value::Null);
+            let Some(control) = control_of(&ty) else { continue };
+            if internal(object, name) {
+                continue;
+            }
+            let (pen, pfr) = names(p);
+            let mut row = json!({"name": name, "control": control, "en": pen, "fr": pfr});
+            // a colour a measure may set row by row: its "Bind to a measure" picker
+            if crate::bvis::ROW_COLORS
+                .iter()
+                .any(|(k, o, q)| *k == kind && o == object && q == name)
+            {
+                row["fx"] = json!(true);
+            }
+            if let Some(items) = ty.get("enumeration").and_then(Value::as_array) {
+                row["items"] = Value::Array(
+                    items
+                        .iter()
+                        .map(|i| {
+                            let (ien, ifr) = names(i);
+                            json!([i.get("value").cloned().unwrap_or(Value::Null), ien, ifr])
+                        })
+                        .collect(),
+                );
+            }
+            props.push(row);
+        }
+        if !props.is_empty() {
+            cards.push(json!({"object": object, "en": en, "fr": f, "props": props}));
+        }
+    }
+    Value::Array(cards)
+}
+
+/// Adds `chart_pack: {kind, visual, options, cards}` to the snapshot object of a visual of the
+/// pack.
 pub(crate) fn snapshot_fields(o: &mut Map<String, Value>, v: &Visual) {
-    let Some(d) = v
-        .visual_type
-        .as_deref()
-        .and_then(|t| VISUALS.iter().find(|d| d.guid.eq_ignore_ascii_case(t)))
-    else {
+    let Some(d) = v.visual_type.as_deref().and_then(def_of_type) else {
         return;
     };
     let mut opts = options(d, v);
@@ -580,10 +834,23 @@ pub(crate) fn snapshot_fields(o: &mut Map<String, Value>, v: &Visual) {
             opts.insert("nodeColors".into(), Value::Array(named));
         }
     }
-    let mut cp = json!({"kind": d.kind, "visual": d.display_name, "options": opts});
+    let mut cp = json!({"kind": d.kind, "visual": d.display_name, "options": opts, "cards": pane_cards(d)});
     let text = crate::visual_runtime::text_of(v);
     if !text.is_empty() {
         cp["text"] = Value::Object(text);
+    }
+    // the colours a measure sets row by row (the format pane's fx): `{"object.property": "[M]"}`
+    let mut rules = Map::new();
+    for (object, property) in crate::bvis::row_colors_of_type(d.guid) {
+        if let Some(f) = crate::bvis::row_color_measure(v, object, property) {
+            rules.insert(
+                format!("{object}.{property}"),
+                json!(crate::bvis::field_label(&f)),
+            );
+        }
+    }
+    if !rules.is_empty() {
+        cp["rules"] = Value::Object(rules);
     }
     if d.kind == "linearea" {
         // today (UTC midnight, ms since 1970) for a forecast from `today`
@@ -707,13 +974,19 @@ mod tests {
             let bytes = package_bytes(d).unwrap();
             let read = bicraft_pbix::pbiviz::read_pbiviz(&bytes).unwrap();
             assert_eq!(read.guid, d.guid);
+            // the layout's cells are the roles but the Tooltips well, which comes last and which
+            // the renderer reads from the data (G151)
+            let cells: Vec<&Role> = d.roles.iter().filter(|r| r.name != TOOLTIPS.name).collect();
+            if cells.len() < d.roles.len() {
+                assert_eq!(d.roles.last().map(|r| r.name), Some(TOOLTIPS.name), "{}", d.kind);
+            }
             assert_eq!(
                 bicraft_render::chart_pack::roles(d.kind).len(),
-                d.roles.len(),
+                cells.len(),
                 "{}",
                 d.kind
             );
-            for (r, want) in d.roles.iter().zip(bicraft_render::chart_pack::roles(d.kind)) {
+            for (r, want) in cells.iter().zip(bicraft_render::chart_pack::roles(d.kind)) {
                 assert_eq!(r.name, *want, "{}", d.kind);
             }
         }

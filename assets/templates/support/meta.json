@@ -1,0 +1,25 @@
+{
+  "id": "support",
+  "category": "operations",
+  "as_of": "2026-11-29",
+  "name": {
+    "en": "Customer support",
+    "fr": "Support client"
+  },
+  "description": {
+    "en": "Service levels by priority and channel, the open queue and each agent's workload.",
+    "fr": "Niveaux de service par priorité et canal, la file ouverte et la charge de chaque agent."
+  },
+  "pages": {
+    "en": [
+      "Service levels",
+      "Queue and team"
+    ],
+    "fr": [
+      "Niveaux de service",
+      "File et équipe"
+    ]
+  },
+  "thumbnail": "thumb.png",
+  "variants": []
+}

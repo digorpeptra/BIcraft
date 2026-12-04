@@ -111,11 +111,14 @@ fn lines_follow_the_categories_and_the_time_line_is_scaled() {
         (l.lines[0].start, l.lines[0].end),
         (Some(serial("2025-01-06")), Some(serial("2025-03-28")))
     );
-    // about 120 days on ~670 px: one month level, from 1 January to 1 May
+    // about 120 days on ~670 px: one month level, from the first start to the last end
+    // (Desktop 2.160 does not widen it to whole months)
     assert_eq!(l.units, vec![gantt::Unit::Month]);
-    assert_eq!(l.domain, Some((serial("2025-01-01"), serial("2025-05-01"))));
-    assert_eq!(l.task_w, 150.0);
-    assert_eq!(l.detail_w, vec![80.0]);
+    assert_eq!(l.domain, Some((serial("2025-01-06"), serial("2025-04-30"))));
+    // every column, the task's too, as wide as the others, the list as wide as its columns
+    assert_eq!(l.detail_w, vec![l.task_w]);
+    assert!(l.task_w > 150.0);
+    assert!(l.chart_x > l.task_w + l.detail_w[0]);
     // bars from start to end, a milestone for the task without an end
     let (x, w) = l.bar(&l.lines[1]).unwrap();
     assert!((x - l.x_of(serial("2025-01-06"))).abs() < 0.01);
@@ -134,8 +137,24 @@ fn units_bounds_and_inversion_from_the_axis_object() {
         json!({"axis": {"auto_scale": false, "primary_unit": "year", "secondary_unit": "month"}}),
         json!({}),
     ));
-    assert_eq!(fixed.units, vec![gantt::Unit::Year, gantt::Unit::Month]);
-    assert_eq!(fixed.header_h, 40.0);
+    // Desktop 2.160: the primary unit on the lower row, the secondary above it unless finer
+    // (then the primary again) or unset (the primary); `secondaryUnit` 'none' keeps one row
+    assert_eq!(fixed.units, vec![gantt::Unit::Year, gantt::Unit::Year]);
+    let two = |sec: Value| {
+        lay(&visual(
+            json!({"axis": {"auto_scale": false, "primary_unit": "month", "secondary_unit": sec}}),
+            json!({}),
+        ))
+        .units
+    };
+    assert_eq!(two(json!("year")), vec![gantt::Unit::Year, gantt::Unit::Month]);
+    assert_eq!(two(Value::Null), vec![gantt::Unit::Month, gantt::Unit::Month]);
+    let one = lay(&visual(
+        json!({"axis": {"auto_scale": false, "primary_unit": "month", "secondary_unit": "none"}}),
+        json!({}),
+    ));
+    assert_eq!(one.units, vec![gantt::Unit::Month]);
+    assert!(fixed.header_h > one.header_h);
     let days = lay(&visual(
         json!({"axis": {"start": "2025-02-01", "end": "2025-02-21"}}),
         json!({}),
@@ -144,22 +163,124 @@ fn units_bounds_and_inversion_from_the_axis_object() {
     assert_eq!(days.domain, Some((serial("2025-02-01"), serial("2025-02-21"))));
     let inv = lay(&visual(json!({"axis": {"invert": true}}), json!({})));
     assert!(inv.x_of(serial("2025-01-01")) > inv.x_of(serial("2025-04-01")));
-    // labels: the year with the first month, then month names; the fixed levels' own words
+    // labels: month names without the year, auto-scaled too (Desktop 2.160: "janv."); the
+    // fixed levels' own words
     let img = run(&page(visual(json!({}), json!({}))));
     let t: Vec<String> = img.texts.iter().map(|r| r.text.clone()).collect();
-    for want in [
-        "Jan 2025", "Feb", "Apr", "Task", "Owner", "Design", "Bob", "Build",
-    ] {
+    assert!(!t.iter().any(|x| x.contains("2025")), "{t:?}");
+    for want in ["Jan", "Feb", "Apr", "Task", "Owner", "Design", "Bob", "Build"] {
         assert!(t.iter().any(|x| x == want), "{want} in {t:?}");
     }
     let img = run(&page(visual(
-        json!({"axis": {"auto_scale": false, "primary_unit": "year", "secondary_unit": "month", "format_month": "mmmm"}}),
+        json!({"axis": {"auto_scale": false, "primary_unit": "month", "format_month": "mmmm"}}),
         json!({}),
     )));
     let t: Vec<String> = img.texts.iter().map(|r| r.text.clone()).collect();
-    for want in ["2025", "January", "March"] {
+    for want in ["January", "March"] {
         assert!(t.iter().any(|x| x == want), "{want} in {t:?}");
     }
+    // fixed month rows carry no year (Desktop 2.160: "janv.", "févr.")
+    let img = run(&page(visual(
+        json!({"axis": {"auto_scale": false, "primary_unit": "month", "secondary_unit": "none"}}),
+        json!({}),
+    )));
+    let t: Vec<String> = img.texts.iter().map(|r| r.text.clone()).collect();
+    assert!(t.iter().any(|x| x == "Feb"), "{t:?}");
+    assert!(!t.iter().any(|x| x.contains("2025")), "{t:?}");
+}
+
+#[test]
+fn every_column_takes_the_default_width_and_the_panel_cuts_them() {
+    // Desktop 2.160: `defaultColumnWidth` sizes the task column too and per-column widths were
+    // not applied; `columnPanel.width` cuts the list
+    let v = visual(
+        json!({"column_headers": {"default_width": 92}}),
+        json!({"gantt_widths": [{"column": 5, "width": 300}, {"column": 1, "width": 20}]}),
+    );
+    let l = lay(&v);
+    assert_eq!((l.task_w, l.detail_w.clone()), (92.0, vec![92.0]));
+    let cut = lay(&visual(
+        json!({"column_headers": {"default_width": 92}, "column_panel": {"width": 120}}),
+        json!({}),
+    ));
+    assert_eq!(cut.task_w, 92.0);
+    assert!(cut.task_w + cut.detail_w[0] <= 120.0 + 0.01, "{:?}", cut.detail_w);
+    assert!(cut.chart_x > 120.0 && cut.chart_x < l.chart_x);
+}
+
+#[test]
+fn time_labels_are_centred_in_their_unit() {
+    let v = visual(
+        json!({"axis": {"auto_scale": false, "primary_unit": "month", "secondary_unit": "none"}}),
+        json!({}),
+    );
+    let l = lay(&v);
+    let img = run(&page(v));
+    let feb = img.texts.iter().find(|r| r.text == "Feb").unwrap();
+    let mid = 5.0 + (l.x_of(serial("2025-02-01")) + l.x_of(serial("2025-03-01"))) / 2.0;
+    let centre = feb.x + feb.w / 2.0;
+    assert!((centre - mid).abs() < 2.0, "{centre} {mid}");
+}
+
+#[test]
+fn units_too_narrow_have_no_label_and_wider_ones_are_cut() {
+    // Desktop 2.160.1151.0 left months of 32.6 px blank and labelled those of 34.9 px, cutting
+    // a 12 pt "janv." to "ja…" in 36 px; it drew no label at all at 23 px a month, and never
+    // thinned the labels out
+    let month = |panel: f64, tick: Option<f64>| {
+        let mut g = json!({"axis": {"auto_scale": false, "primary_unit": "month", "secondary_unit": "none"},
+                           "column_panel": {"width": panel}});
+        if let Some(t) = tick {
+            g["axis_tick"] = json!({"font_size": t});
+        }
+        let v = visual(g, json!({}));
+        let l = lay(&v);
+        let per_month = l.chart_w / ((l.domain.unwrap().1 - l.domain.unwrap().0) / 30.44) as f32;
+        let img = run(&page(v));
+        let t: Vec<String> = img.texts.iter().map(|r| r.text.clone()).collect();
+        (per_month, t)
+    };
+    let (narrow, t) = month(780.0, Some(8.0));
+    assert!(narrow < 32.0, "{narrow}");
+    // nothing but the list's own texts: no month, whole or cut
+    let list = [
+        "Task", "Owner", "Build", "Design", "Ann", "Code", "Bob", "Launch", "Review", "Ship", "Cy",
+    ];
+    assert!(
+        t.iter().all(|x| list.contains(&x.as_str())),
+        "{t:?} at {narrow} px a month"
+    );
+    let (wide, t) = month(500.0, Some(8.0));
+    assert!(wide > 60.0, "{wide}");
+    for m in ["Feb", "Mar"] {
+        assert!(
+            t.iter().any(|x| x == m),
+            "{m} missing from {t:?} at {wide} px a month"
+        );
+    }
+    // 36 px a month at a large font: the labels cut, not dropped
+    let (mid, t) = month(745.0, Some(20.0));
+    assert!((34.0..40.0).contains(&mid), "{mid}");
+    assert!(t.iter().any(|x| x.ends_with('…')), "{t:?} at {mid} px a month");
+}
+
+#[test]
+fn category_rows_show_their_columns_evaluated_for_the_category() {
+    // Desktop 2.160 shows each category's `Columns` measures in the category's filter context;
+    // the engine sends them as `data.subtotals`, one level per category field
+    let mut v = visual(json!({}), json!({}));
+    v["data"]["subtotals"] = json!([{"rows": 1, "columns": 0, "data": [
+        ["Build", null, "2025-01-06", "2025-03-28", 0.7, "Whole build"],
+        ["Launch", null, "2025-04-01", "2025-04-30", 0.0, "Whole launch"]]}]);
+    let img = run(&page(v));
+    let t: Vec<String> = img.texts.iter().map(|r| r.text.clone()).collect();
+    for want in ["Whole build", "Whole launch"] {
+        assert!(t.iter().any(|x| x == want), "{want} in {t:?}");
+    }
+    // each on its category's line
+    let y = |s: &str| img.texts.iter().find(|r| r.text == s).map(|r| r.y).unwrap();
+    assert!((y("Whole build") - y("Build")).abs() < 2.0);
+    assert!((y("Whole launch") - y("Launch")).abs() < 2.0);
 }
 
 #[test]
@@ -208,11 +329,11 @@ fn bars_progress_milestones_and_shading_are_drawn_where_laid_out() {
     let code = &l.lines[2];
     let cy = oy + code.y + l.row_h / 2.0;
     let (x, w) = l.bar(code).unwrap();
-    // 40 % done: the left part opaque, the rest lighter
+    // 40 % done: a light veil over the left part (Desktop 2.160: white, 70 % transparent)
     let done = px(&img, ox + x + w * 0.2, cy);
     let left = px(&img, ox + x + w * 0.8, cy);
-    assert!(lum(done) + 60 < lum(left), "{done:?} {left:?}");
-    assert!(lum(left) < 3 * 250, "{left:?}");
+    assert!(lum(done) > lum(left) + 60, "{done:?} {left:?}");
+    assert!(lum(done) < 3 * 250, "{done:?}");
     // the milestone's centre is filled
     let review = &l.lines[4];
     let m = px(
@@ -230,6 +351,41 @@ fn bars_progress_milestones_and_shading_are_drawn_where_laid_out() {
     // the category row is tinted
     let cat = px(&img, ox + 60.0, oy + l.lines[0].y + 2.0);
     assert!(lum(cat) < 3 * 252, "{cat:?}");
+}
+
+#[test]
+fn member_colours_colour_their_tasks_and_a_bar_colour_needs_its_switch() {
+    let red = json!({"gantt_rows": [{"path": [{"c": 0, "v": "Launch"}], "color": "#E00000"}]});
+    // `bar.color` without `customizeColor`: ignored (Desktop 2.160)
+    let v = visual(json!({"bar": {"color": "#00A000"}}), red);
+    let l = lay(&v);
+    let img = run(&page(v));
+    let at = |line: &gantt::Line| {
+        let (x, w) = l.bar(line).unwrap();
+        px(&img, 5.0 + x + w * 0.9, 5.0 + line.y + l.row_h / 2.0)
+    };
+    let ship = at(&l.lines[5]);
+    assert!(ship.0 > 180 && ship.1 < 80 && ship.2 < 80, "{ship:?}");
+    let code = at(&l.lines[2]);
+    assert!(
+        code.2 > 120 && code.0 < 100,
+        "theme colour, not green or red: {code:?}"
+    );
+    // with the switch the bar colour wins
+    let v = visual(
+        json!({"bar": {"color": "#00A000", "customize_color": true}}),
+        json!({}),
+    );
+    let l2 = lay(&v);
+    let img2 = run(&page(v));
+    let (x, w) = l2.bar(&l2.lines[2]).unwrap();
+    let g = px(&img2, 5.0 + x + w * 0.9, 5.0 + l2.lines[2].y + l2.row_h / 2.0);
+    assert!(g.1 > 140 && g.0 < 60, "{g:?}");
+    // a category row has no bar of its own: its middle is only its light background
+    let build = &l.lines[0];
+    let (x, w) = l.bar(build).unwrap();
+    let c = px(&img, 5.0 + x + w / 2.0, 5.0 + build.y + l.row_h / 2.0);
+    assert!(lum(c) > 3 * 200, "{c:?}");
 }
 
 #[test]
@@ -406,14 +562,14 @@ fn zooming_narrows_the_time_line_and_moves_along_it() {
     let z = lay_in(
         &v,
         gantt::View {
-            zoom: 4.0,
+            zoom: 8.0,
             ..gantt::View::default()
         },
     );
     let (lo, hi) = z.domain.unwrap();
     assert!(z.hbar && !whole.hbar);
     assert_eq!(z.full, whole.domain);
-    assert!((hi - lo) < (b - a) / 3.0, "a quarter of the time line");
+    assert!((hi - lo) < (b - a) / 6.0, "an eighth of the time line");
     assert!((lo - a).abs() < 1e-6, "at its start");
     // zoomed in, the axis auto-scales to a finer unit
     assert_eq!(whole.units, vec![gantt::Unit::Month]);

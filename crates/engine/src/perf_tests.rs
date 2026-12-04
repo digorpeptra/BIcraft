@@ -556,3 +556,37 @@ fn the_snapshot_names_the_viewed_visuals_still_without_a_render_time() {
     run(&mut s, "perf.stop", json!({}));
     assert!(s.snapshot().get("perf").is_none());
 }
+
+/// Each recorded visual carries its query detail: BIcraft's column-store requests (here the
+/// card's sum of the amount) and the time split between them and the rest of the evaluation,
+/// in the Refresh visuals' events and in the viewer's alike (structure only).
+#[test]
+fn each_recorded_visual_carries_its_query_detail() {
+    let (mut s, _table, card) = shop();
+    run(&mut s, "perf.start", json!({}));
+    let _ = s.snapshot();
+    let out = run(&mut s, "perf.refresh", json!({}));
+    let res = run(&mut s, "perf.results", json!({}));
+    let events = res["events"].as_array().unwrap();
+    assert_eq!(events.len(), 4, "{res}");
+    for e in events {
+        let d = &e["detail"];
+        assert!(d["requests"].is_array(), "{e}");
+        assert!(num(&d["storage_ms"]) <= num(&d["total_ms"]), "{d}");
+        assert!(num(&d["evaluation_ms"]) >= 0.0, "{d}");
+    }
+    let refreshed = out["visuals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["visual"] == card.as_str())
+        .unwrap();
+    let requests = refreshed["detail"]["requests"].as_array().unwrap();
+    assert!(
+        requests.iter().any(|r| r["table"] == "Sales"
+            && r["columns"]
+                .as_array()
+                .is_some_and(|c| c.iter().any(|x| x == "'Sales'[Amount]"))),
+        "{refreshed}"
+    );
+}

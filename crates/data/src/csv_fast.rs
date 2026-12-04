@@ -3,6 +3,8 @@
 //! `Field` per cell. Columns without an explicit type keep their texts until the whole column
 //! is known, then are inferred and converted in place.
 //!
+//! Role: parse csv (fast-path)
+//!
 //! The result is [`super::read_text`]'s: same names, types, values and value errors. A
 //! malformed record (syntax, field count, row length, too many rows) makes [`read`] return
 //! `None` and the caller reports it with the sequential tokenizer.

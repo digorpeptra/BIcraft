@@ -117,6 +117,209 @@ pub(crate) fn cases() -> Vec<(&'static str, &'static str, Value, f64, f64)> {
     let three = || [json!(40), json!(70), json!(90)];
     let set = crate::chart_pack_tests::text_set;
     vec![
+        // every ink, line and spacing the format pane sets (G151)
+        (
+            "wf_inks",
+            "waterfall",
+            json!({"rows": with_target(260.0), "options": {
+                "subtotalFill": "#aa5500", "connectorColor": "#00AA00", "targetFill": "#123456",
+                "targetWidth": 5, "targetStyle": "dashed", "varianceColor": "#990099",
+                "gridColor": "#FF0000", "gridWidth": 2, "gridStyle": "dashed", "axisColor": "#0000FF",
+                "plotColor": "#FFFFCC", "plotTransparency": 40, "outlineShow": true,
+                "outlineColor": "#333333", "outlineWidth": 1.5, "barWidth": 50
+            }}),
+            640.0,
+            320.0,
+        ),
+        // the data labels on a background (`labels.enableBackground`, colour, transparency)
+        (
+            "wf_label_chips",
+            "waterfall",
+            json!({"rows": with_target(260.0), "options": {
+                "labelBackground": true, "labelBackgroundColor": "#FFEEAA", "labelBackgroundTransparency": 25
+            }}),
+            640.0,
+            320.0,
+        ),
+        (
+            "wf_label_chips_horizontal",
+            "waterfall",
+            json!({"rows": steps(), "options": {
+                "orientation": "horizontal", "labelBackground": true, "labelMode": "both"
+            }}),
+            520.0,
+            360.0,
+        ),
+        (
+            "wf_inks_horizontal",
+            "waterfall",
+            json!({"rows": with_target(90.0), "options": {
+                "orientation": "horizontal", "gridShow": false, "targetStyle": "dotted",
+                "targetWidth": 2, "outlineShow": true, "barWidth": 90, "plotColor": "#EEEEEE",
+                "gridStyle": "nonsense", "gridWidth": 99
+            }}),
+            520.0,
+            360.0,
+        ),
+        (
+            "wf_inks_dotted_grid",
+            "waterfall",
+            json!({"rows": steps(), "options": {"gridStyle": "dotted", "gridWidth": 1.5, "barWidth": 5}}),
+            640.0,
+            300.0,
+        ),
+        (
+            "gauge_inks_arc",
+            "gauge",
+            json!({"rows": one(json!(72), json!(80), json!(0), json!(100), three()), "options": {
+                "needle": true, "thresholdTicks": true, "needleColor": "#AA0000", "tickColor": "#00AA00",
+                "scaleColor": "#0000AA", "targetWidth": 6, "badColor": "#FF00FF"
+            }}),
+            360.0,
+            240.0,
+        ),
+        (
+            "gauge_inks_bullet",
+            "gauge",
+            json!({"rows": trend(), "options": {
+                "gaugeStyle": "bullet", "targetWidth": 1, "scaleColor": "#663300",
+                "trendColor": "#008080", "goodColor": "#000080", "badColor": "#800000"
+            }}),
+            360.0,
+            240.0,
+        ),
+        (
+            "gauge_inks_kpi",
+            "gauge",
+            json!({"rows": trend(), "options": {
+                "gaugeStyle": "kpi", "trendAxis": true, "trendColor": "#008080", "axisColor": "#FF8800",
+                "scaleColor": "#663300", "badColor": "#800000"
+            }}),
+            320.0,
+            240.0,
+        ),
+        // the axis titles (G151): hidden by default, shown by their card's Title switch, the
+        // category field's name and the measures' names, in both orientations
+        (
+            "wf_titles_default",
+            "waterfall",
+            json!({"rows": steps(), "names": ["Amount"], "categoryName": "Month"}),
+            640.0,
+            320.0,
+        ),
+        (
+            "wf_titles",
+            "waterfall",
+            json!({"rows": with_target(260.0), "names": ["Amount"], "categoryName": "Month",
+                   "text": {"xTitle": {"show": true}, "yTitle": {"show": true, "color": "#663399", "bold": true}}}),
+            640.0,
+            320.0,
+        ),
+        (
+            "wf_titles_horizontal",
+            "waterfall",
+            json!({"rows": steps(), "names": ["Amount"], "categoryName": "Month",
+                   "options": {"orientation": "horizontal"},
+                   "text": {"xTitle": {"show": true, "size": 14, "family": "Georgia"}, "yTitle": {"show": true, "size": 16}}}),
+            520.0,
+            360.0,
+        ),
+        (
+            "wf_titles_measures",
+            "waterfall",
+            json!({"rows": [
+                        [null, null, null, null, 500, -140, 85],
+                        [null, null, null, null, 250, -40, 15]
+                    ],
+                   "names": ["Revenue", "", "Other income of a rather long name that will not fit in a narrow visual at all"],
+                   "categoryName": "",
+                   "text": {"xTitle": {"show": true}, "yTitle": {"show": true}}}),
+            300.0,
+            220.0,
+        ),
+        // colours from a measure row by row (the format pane's fx, G151): a rise's and a fall's
+        // colour where a row has one, the option's elsewhere; none on the steps of several
+        // measures (no row of their own), on the total or on a malformed colour
+        (
+            "wf_fx",
+            "waterfall",
+            json!({"rows": steps(), "options": {"increaseFill": "#00FF00"}, "fills": {
+                "colors.increase": ["#112233", null, "red", null, "#aabbcc"],
+                "colors.decrease": [null, "#AA0000", null, null, null, null],
+                "colors.total": ["#000000", "#000000", "#000000", "#000000", "#000000", "#000000"]
+            }}),
+            640.0,
+            320.0,
+        ),
+        (
+            "wf_fx_measures",
+            "waterfall",
+            json!({"rows": [[null, null, null, null, 500, -140], [null, null, null, null, 250, -40]],
+                   "names": ["Revenue", "Costs"],
+                   "fills": {"colors.increase": ["#112233", "#112233"], "colors.decrease": ["#445566", "#445566"]}}),
+            480.0,
+            300.0,
+        ),
+        (
+            "wf_fx_breakdown_horizontal",
+            "waterfall",
+            json!({"rows": breakdown(), "names": ["Revenue", "Costs"], "options": {"breakdown": true, "orientation": "horizontal"},
+                   "fills": {"colors.increase": ["#112233", null, "#334455"], "colors.decrease": [null, "#665544", "#778899"]}}),
+            520.0,
+            360.0,
+        ),
+        (
+            "gauge_fx_multiples",
+            "gauge",
+            json!({"rows": multiples(), "options": {"gaugeStyle": "kpi", "lowerIsBetter": true}, "fills": {
+                "colors.good": [null, "#0000AA", null, "#00AA00", null, null, null],
+                "colors.bad": [null, "#AA0000", null, "#AA00AA", "#123456", null, null]
+            }}),
+            640.0,
+            360.0,
+        ),
+        (
+            "gauge_fx_hostile",
+            "gauge",
+            json!({"rows": trend(), "fills": [1, 2, 3], "options": {"gaugeStyle": "bullet"}}),
+            360.0,
+            240.0,
+        ),
+        // the scale's and the target's text cards (G151): font, size and colour
+        (
+            "gauge_text_scale_arc",
+            "gauge",
+            json!({"rows": one(json!(72), json!(80), json!(0), json!(100), three()), "options": {
+                "thresholdTicks": true, "scaleLabelSize": 13, "scaleLabelFamily": "Georgia",
+                "scaleLabelColor": "#aa00aa", "scaleColor": "#0000AA"
+            }}),
+            360.0,
+            240.0,
+        ),
+        (
+            "gauge_text_scale_bullet",
+            "gauge",
+            json!({"rows": trend(), "options": {"gaugeStyle": "bullet", "scaleLabelSize": 16, "scaleLabelColor": "#008080"}}),
+            360.0,
+            240.0,
+        ),
+        (
+            "gauge_text_target_kpi",
+            "gauge",
+            json!({"rows": trend(), "options": {"gaugeStyle": "kpi", "targetLabelSize": 15,
+                   "targetLabelFamily": "Courier New", "targetLabelColor": "#008800", "scaleLabelSize": 20}}),
+            320.0,
+            240.0,
+        ),
+        // out of range or malformed: the defaults
+        (
+            "gauge_text_hostile",
+            "gauge",
+            json!({"rows": trend(), "options": {"gaugeStyle": "kpi", "targetLabelSize": 200,
+                   "targetLabelColor": "red", "targetLabelFamily": "Badname", "scaleLabelSize": "12"}}),
+            320.0,
+            240.0,
+        ),
         // the text cards and a fixed value axis (G119)
         (
             "text_waterfall",
@@ -847,6 +1050,53 @@ fn waterfall_labels_scale_by_their_format() {
     assert!(!texts.iter().any(|s| s.contains("1,234,567")), "{texts:?}");
 }
 
+/// The Data labels card's background (Waterfall+ 1.0.13.0): each value label sits on a rounded
+/// box of the colour at its opacity (white by default), drawn just before the label and holding
+/// it; without the switch no box is drawn.
+#[test]
+fn waterfall_labels_sit_on_their_background() {
+    let r = rust_results();
+    for (case, fill, opacity) in [
+        ("wf_label_chips", "#FFEEAA", 0.75),
+        ("wf_label_chips_horizontal", "#FFFFFF", 1.0),
+    ] {
+        let prims = r[case]["prims"].as_array().unwrap();
+        let boxes: Vec<usize> = (0..prims.len())
+            .filter(|i| prims[*i]["t"] == "rect" && prims[*i]["fill"] == fill)
+            .collect();
+        assert!(!boxes.is_empty(), "{case}: no label background");
+        for i in boxes {
+            let (b, t) = (&prims[i], &prims[i + 1]);
+            assert_eq!(t["t"], "text", "{case}: {b} is not followed by its label");
+            let f = |p: &Value, k: &str| p[k].as_f64().unwrap();
+            assert!((f(b, "opacity") - opacity).abs() < 0.01, "{case}: {b}");
+            let (w, size) = (
+                f(t, "size") * 0.55 * t["text"].as_str().unwrap().chars().count() as f64,
+                f(t, "size"),
+            );
+            let x0 = match t["anchor"].as_str() {
+                Some("start") => f(t, "x"),
+                Some("end") => f(t, "x") - w,
+                _ => f(t, "x") - w / 2.0,
+            };
+            assert!(
+                f(b, "x") < x0 && f(b, "x") + f(b, "w") > x0 + w,
+                "{case}: {b} does not hold {t}"
+            );
+            assert!(
+                f(b, "y") < f(t, "y") - size / 2.0 && f(b, "y") + f(b, "h") > f(t, "y") + size / 2.0,
+                "{case}: {b} does not hold {t}"
+            );
+        }
+    }
+    let plain = r["wf_inks"]["prims"].as_array().unwrap();
+    assert!(
+        !plain
+            .iter()
+            .any(|p| p["t"] == "rect" && p["fill"] == "#FFFFFF" && p["rx"] == 3.0)
+    );
+}
+
 /// The Waterfall+'s running totals: each step floats from the total before it, the subtotals
 /// and the total stand on zero at the running total, and the groups close with a subtotal.
 #[test]
@@ -1027,6 +1277,12 @@ var CASES = {
     vals: [col("Sales", "value", [50, 60, 72], "#,0"), col("Goal", "target", [80, 80, 80], "#,0")],
     missing: [col("Day", "trend", [new Date(2024, 0, 1)])], target: 0 },
   // several measures: a step selects its measure; broken down, its row and its measure (G117)
+  waterfall_tooltips: { plugin: "waterfall", cats: [col("Month", "category", ["Jan", "Feb", "Mar"])],
+    vals: [col("Profit", "values", [10, -4, 6], "#,0"), col("Goal", "target", [5, 5, 5], "#,0"), col("Units", "tooltips", [41, 42, 43], "0")],
+    missing: [col("Month", "category", ["Jan"])], target: 1 },
+  gauge_tooltips: { plugin: "gauge", cats: [col("Day", "trend", [new Date(2024, 0, 1), new Date(2024, 0, 2), new Date(2024, 0, 3)], "yyyy-MM-dd")],
+    vals: [col("Sales", "value", [50, 60, 72], "#,0"), col("Goal", "target", [80, 80, 80], "#,0"), col("Units", "tooltips", [41, 42, 43], "0")],
+    missing: [col("Day", "trend", [new Date(2024, 0, 1)])], target: 0 },
   waterfall_measures: { plugin: "waterfall", cats: [col("Month", "category", ["Jan", "Feb", "Mar"])],
     vals: [col("Profit", "values", [10, -4, 6], "#,0"), col("Cost", "values", [-3, -2, -1], "#,0")],
     missing: [col("Month", "category", ["Jan"])], target: 1 },
@@ -1127,8 +1383,8 @@ fn the_packaged_visuals_run_under_node() {
             "role": "listbox",
             "label": "Month: Feb, Profit: -4, Running total: 6, Change: -40.0%",
             "tip": ["show", 4], "selected": ["Feb"], "menu": "Feb",
-            "contrast": "#FFFF00", "cards": ["waterfall", "colors", "labels", "target", "valueAxis", "categoryAxis", "style"],
-            "fr_cards": ["Cascade", "Couleurs", "Étiquettes", "Cible", "Axe Y", "Axe X", "Style"]
+            "contrast": "#FFFF00", "cards": ["waterfall", "colors", "labels", "target", "valueAxis", "categoryAxis", "plotArea", "outline", "style"],
+            "fr_cards": ["Cascade", "Couleurs", "Étiquettes", "Cible", "Axe Y", "Axe X", "Zone de traçage", "Contour", "Style"]
         },
         "gauge": {
             "landing": "BIcraft Gauge / KPI+|Add fields to Value to draw this visual.",
@@ -1136,9 +1392,12 @@ fn the_packaged_visuals_run_under_node() {
             "role": "listbox",
             "label": "Day: 2024-01-01, Sales: 50",
             "tip": ["show", 2], "selected": ["2024-01-01"], "menu": "2024-01-01",
-            "contrast": "#FFFF00", "cards": ["gauge", "range", "colors", "labels", "style"],
-            "fr_cards": ["Jauge", "Échelle", "Couleurs", "Étiquettes de données", "Style"]
+            "contrast": "#FFFF00", "cards": ["gauge", "range", "colors", "scaleLabels", "targetLabel", "labels", "style"],
+            "fr_cards": ["Jauge", "Échelle", "Couleurs", "Étiquettes de l'échelle", "Étiquette de la cible", "Étiquettes de données", "Style"]
         },
+        // the Tooltips well (G151): its field after the point's own lines
+        "waterfall_tooltips": {"label": "Month: Feb, Profit: -4, Running total: 6, Change: -40.0%, Units: 42"},
+        "gauge_tooltips": {"label": "Day: 2024-01-01, Sales: 50, Units: 41"},
         "waterfall_measures": {"selected": ["measure:T.Cost"]},
         "waterfall_breakdown": {"selected": ["Feb|measure:T.Cost"], "menu": "Feb|measure:T.Cost"},
         "gauge_iso_dates": {"tip_values": ["2024-01-01", "50"]},
@@ -1149,6 +1408,8 @@ fn the_packaged_visuals_run_under_node() {
     for k in [
         "waterfall",
         "gauge",
+        "waterfall_tooltips",
+        "gauge_tooltips",
         "waterfall_measures",
         "waterfall_breakdown",
         "gauge_iso_dates",
@@ -1163,6 +1424,134 @@ fn the_packaged_visuals_run_under_node() {
         assert!(got[k]["targets"].as_u64().unwrap() >= 2, "{k}: {}", got[k]);
     }
     assert!(errors.is_empty(), "{}\nall: {got}", errors.join("\n"));
+}
+
+/// The Rust drawing of `kind` with `input` as text, for looking up a colour in it.
+fn drawing(kind: &str, input: &Value, w: f64, h: f64) -> String {
+    chart_pack::layout(kind, input, w, h).json().to_string()
+}
+
+/// Each colour the format pane sets (G151) reaches the Rust drawing: absent before, drawn after;
+/// the widths, styles, the gridline switch and the bar width change the drawing too.
+#[test]
+fn each_format_ink_changes_the_drawing() {
+    const INK: &str = "#AB0001";
+    let with = |base: &Value, opts: Value| {
+        let mut i = base.clone();
+        i["options"] = opts;
+        i
+    };
+    let wf = json!({"rows": with_target(260.0)});
+    let arc = json!({"rows": one(json!(72), json!(80), json!(0), json!(100), [json!(40), json!(70), json!(90)]),
+                     "options": {"needle": true, "thresholdTicks": true}});
+    let bullet = json!({"rows": one(json!(90), json!(80), json!(0), json!(100), [json!(40), Value::Null, Value::Null]),
+                        "options": {"gaugeStyle": "bullet"}});
+    let kpi = json!({"rows": trend(), "options": {"gaugeStyle": "kpi", "trendAxis": true}});
+    let cases: Vec<(&str, &Value, Value)> = vec![
+        ("waterfall", &wf, json!({"subtotalFill": INK})),
+        ("waterfall", &wf, json!({"connectorColor": INK})),
+        ("waterfall", &wf, json!({"varianceColor": INK})),
+        ("waterfall", &wf, json!({"gridColor": INK})),
+        ("waterfall", &wf, json!({"axisColor": INK})),
+        ("waterfall", &wf, json!({"plotColor": INK})),
+        (
+            "waterfall",
+            &wf,
+            json!({"outlineShow": true, "outlineColor": INK}),
+        ),
+        (
+            "waterfall",
+            &wf,
+            json!({"orientation": "horizontal", "connectorColor": INK}),
+        ),
+        (
+            "waterfall",
+            &wf,
+            json!({"orientation": "horizontal", "gridColor": INK}),
+        ),
+        (
+            "gauge",
+            &arc,
+            json!({"needle": true, "thresholdTicks": true, "needleColor": INK}),
+        ),
+        (
+            "gauge",
+            &arc,
+            json!({"needle": true, "thresholdTicks": true, "tickColor": INK}),
+        ),
+        (
+            "gauge",
+            &arc,
+            json!({"needle": true, "thresholdTicks": true, "scaleColor": INK}),
+        ),
+        (
+            "gauge",
+            &arc,
+            json!({"needle": true, "thresholdTicks": true, "badColor": INK}),
+        ),
+        (
+            "gauge",
+            &bullet,
+            json!({"gaugeStyle": "bullet", "goodColor": INK}),
+        ),
+        (
+            "gauge",
+            &kpi,
+            json!({"gaugeStyle": "kpi", "trendAxis": true, "trendColor": INK}),
+        ),
+        (
+            "gauge",
+            &kpi,
+            json!({"gaugeStyle": "kpi", "trendAxis": true, "axisColor": INK}),
+        ),
+    ];
+    for (kind, base, opts) in cases {
+        let (w, h) = if kind == "waterfall" {
+            (640.0, 320.0)
+        } else {
+            (360.0, 240.0)
+        };
+        assert!(!drawing(kind, base, w, h).contains(INK), "{kind} {opts}");
+        assert!(
+            drawing(kind, &with(base, opts.clone()), w, h).contains(INK),
+            "{kind} {opts} draws no {INK}"
+        );
+    }
+    let changed: Vec<(&str, &Value, Value)> = vec![
+        ("waterfall", &wf, json!({"targetWidth": 6})),
+        ("waterfall", &wf, json!({"targetStyle": "dashed"})),
+        ("waterfall", &wf, json!({"gridWidth": 3})),
+        ("waterfall", &wf, json!({"gridStyle": "dotted"})),
+        ("waterfall", &wf, json!({"gridShow": false})),
+        ("waterfall", &wf, json!({"barWidth": 30})),
+        (
+            "waterfall",
+            &wf,
+            json!({"plotColor": "#FFFFFF", "plotTransparency": 50}),
+        ),
+        (
+            "gauge",
+            &arc,
+            json!({"needle": true, "thresholdTicks": true, "targetWidth": 6}),
+        ),
+        (
+            "gauge",
+            &bullet,
+            json!({"gaugeStyle": "bullet", "targetWidth": 6}),
+        ),
+    ];
+    for (kind, base, opts) in changed {
+        let (w, h) = if kind == "waterfall" {
+            (640.0, 320.0)
+        } else {
+            (360.0, 240.0)
+        };
+        assert_ne!(
+            drawing(kind, base, w, h),
+            drawing(kind, &with(base, opts.clone()), w, h),
+            "{kind} {opts}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1218,6 +1607,178 @@ fn drawn(s: &mut Session, names: &[&str]) {
             .unwrap();
         assert_eq!(v["status"], "drawn", "{v}");
     }
+}
+
+/// The inks, lines and spacing of the format pane (G151), set with `visual.format` under their
+/// objects and properties, reach the layouts' options in the snapshot and are drawn.
+#[test]
+fn format_inks_reach_the_layout_options() {
+    let mut s = session();
+    let p = page(&s);
+    let mut add = |kind: &str, y: i64, fields: Value| {
+        run(
+            &mut s,
+            "visual.add",
+            json!({"page": p, "visual_type": kind, "x": 10, "y": y, "width": 600, "height": 240, "fields": fields}),
+        )["visual"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let wf = add(
+        "bicraftWaterfallPlus",
+        0,
+        json!([{"role": "category", "field": "F[Month]"}, {"role": "values", "field": "[Profit]"}, {"role": "target", "field": "[Goal]"}]),
+    );
+    let gauge = add(
+        "bicraftGaugeKpi",
+        250,
+        json!([{"role": "value", "field": "[Profit]"}, {"role": "target", "field": "[Goal]"}]),
+    );
+    let c = |hex: &str| json!({"color": hex});
+    run(
+        &mut s,
+        "visual.format",
+        json!({"page": p, "visual": wf, "objects": [
+            {"object": "colors", "property": "subtotal", "value": c("#010203")},
+            {"object": "waterfall", "property": "connectorColor", "value": c("#040506")},
+            {"object": "waterfall", "property": "barWidth", "value": 40},
+            {"object": "target", "property": "width", "value": 4},
+            {"object": "target", "property": "style", "value": "dashed"},
+            {"object": "target", "property": "varianceColor", "value": c("#070809")},
+            {"object": "valueAxis", "property": "gridlineShow", "value": false},
+            {"object": "valueAxis", "property": "gridlineColor", "value": c("#0A0B0C")},
+            {"object": "valueAxis", "property": "gridlineThickness", "value": 2},
+            {"object": "valueAxis", "property": "gridlineStyle", "value": "dotted"},
+            {"object": "valueAxis", "property": "axisColor", "value": c("#0D0E0F")},
+            {"object": "plotArea", "property": "color", "value": c("#101112")},
+            {"object": "plotArea", "property": "transparency", "value": 30},
+            {"object": "outline", "property": "show", "value": true},
+            {"object": "outline", "property": "color", "value": c("#131415")},
+            {"object": "outline", "property": "width", "value": 2}
+        ]}),
+    );
+    assert_eq!(
+        snap_visual(&s, &wf)["chart_pack"]["options"],
+        json!({"subtotalFill": "#010203", "connectorColor": "#040506", "barWidth": 40.0,
+               "targetWidth": 4.0, "targetStyle": "dashed", "varianceColor": "#070809",
+               "gridShow": false, "gridColor": "#0A0B0C", "gridWidth": 2.0, "gridStyle": "dotted",
+               "axisColor": "#0D0E0F", "plotColor": "#101112", "plotTransparency": 30.0,
+               "outlineShow": true, "outlineColor": "#131415", "outlineWidth": 2.0})
+    );
+    run(
+        &mut s,
+        "visual.format",
+        json!({"page": p, "visual": gauge, "objects": [
+            {"object": "colors", "property": "targetWidth", "value": 5},
+            {"object": "colors", "property": "needle", "value": c("#161718")},
+            {"object": "colors", "property": "ticks", "value": c("#191A1B")},
+            {"object": "colors", "property": "scale", "value": c("#1C1D1E")},
+            {"object": "colors", "property": "good", "value": c("#1F2021")},
+            {"object": "colors", "property": "bad", "value": c("#222324")},
+            {"object": "colors", "property": "trend", "value": c("#252627")},
+            {"object": "colors", "property": "axisColor", "value": c("#28292A")}
+        ]}),
+    );
+    assert_eq!(
+        snap_visual(&s, &gauge)["chart_pack"]["options"],
+        json!({"targetWidth": 5.0, "needleColor": "#161718", "tickColor": "#191A1B",
+               "scaleColor": "#1C1D1E", "goodColor": "#1F2021", "badColor": "#222324",
+               "trendColor": "#252627", "axisColor": "#28292A"})
+    );
+    drawn(&mut s, &[&wf, &gauge]);
+}
+
+fn drawn_texts(s: &mut Session) -> Vec<String> {
+    let p = page(s);
+    let r = run(
+        s,
+        "report.render",
+        json!({"page": p, "system_fonts": false, "text_dump": true}),
+    );
+    r["pages"][0]["texts"]
+        .as_array()
+        .map(|t| {
+            t.iter()
+                .filter_map(|x| x["t"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The Waterfall+'s axis titles (G151) stay hidden until their Title switch is on, then name the
+/// category field and the measures (the renderer passes the category's name to the layout).
+#[test]
+fn waterfall_axis_titles_name_the_fields() {
+    let mut s = session();
+    let p = page(&s);
+    let wf = run(
+        &mut s,
+        "visual.add",
+        json!({"page": p, "visual_type": "bicraftWaterfallPlus", "x": 10, "y": 0, "width": 600, "height": 300,
+               "fields": [{"role": "category", "field": "F[Month]"}, {"role": "values", "field": "[Profit]"},
+                          {"role": "values", "field": "[Costs]"}]}),
+    )["visual"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    run(
+        &mut s,
+        "visual.format",
+        json!({"page": p, "visual": wf, "objects": [{"object": "waterfall", "property": "breakdown", "value": true}]}),
+    );
+    let before = drawn_texts(&mut s);
+    assert!(
+        !before.iter().any(|t| t == "Month" || t == "Profit, Costs"),
+        "{before:?}"
+    );
+    run(
+        &mut s,
+        "visual.format",
+        json!({"page": p, "visual": wf, "objects": [
+            {"object": "categoryAxis", "property": "showAxisTitle", "value": true},
+            {"object": "valueAxis", "property": "showAxisTitle", "value": true}
+        ]}),
+    );
+    let after = drawn_texts(&mut s);
+    for t in ["Month", "Profit, Costs"] {
+        assert!(after.iter().any(|x| x == t), "{t}: {after:?}");
+    }
+}
+
+/// The Gauge / KPI+'s scale and target text cards (G151), set with `visual.format`, reach the
+/// layout's options; a size out of range does not.
+#[test]
+fn gauge_text_cards_reach_the_layout_options() {
+    let mut s = session();
+    let p = page(&s);
+    let gauge = run(
+        &mut s,
+        "visual.add",
+        json!({"page": p, "visual_type": "bicraftGaugeKpi", "x": 10, "y": 0, "width": 400, "height": 240,
+               "fields": [{"role": "value", "field": "[Profit]"}, {"role": "target", "field": "[Goal]"}]}),
+    )["visual"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    run(
+        &mut s,
+        "visual.format",
+        json!({"page": p, "visual": gauge, "objects": [
+            {"object": "scaleLabels", "property": "fontFamily", "value": "Georgia"},
+            {"object": "scaleLabels", "property": "fontSize", "value": 12},
+            {"object": "scaleLabels", "property": "color", "value": {"color": "#112233"}},
+            {"object": "targetLabel", "property": "fontFamily", "value": "Courier New"},
+            {"object": "targetLabel", "property": "fontSize", "value": 99},
+            {"object": "targetLabel", "property": "color", "value": {"color": "#445566"}}
+        ]}),
+    );
+    assert_eq!(
+        snap_visual(&s, &gauge)["chart_pack"]["options"],
+        json!({"scaleLabelFamily": "Georgia", "scaleLabelSize": 12.0, "scaleLabelColor": "#112233",
+               "targetLabelFamily": "Courier New", "targetLabelColor": "#445566"})
+    );
+    drawn(&mut s, &[&gauge]);
 }
 
 #[test]
@@ -1350,7 +1911,7 @@ fn both_visuals_are_added_by_name_drawn_formatted_and_kept() {
         drawn(&mut t, &[&wf, &bridge, &gauge]);
     }
     // both are in the pack and registered with their versions
-    for (kind, version) in [("waterfall", "1.0.8.0"), ("gauge", "1.0.9.0")] {
+    for (kind, version) in [("waterfall", "1.0.13.0"), ("gauge", "1.0.13.0")] {
         let d = find(kind).unwrap();
         assert_eq!(d.version, version);
         assert!(VISUALS.iter().any(|x| x.guid == d.guid));
@@ -1481,4 +2042,122 @@ fn french_tooltips_group_measures_without_a_format() {
             .any(|t| t.contains(&("Big".to_string(), "1\u{a0}400,50".to_string()))),
         "{g_tips:?}"
     );
+}
+
+/// Colours bound to a measure (the format pane's fx, G151): the Waterfall+'s rise and fall and
+/// the Gauge / KPI+'s good colour, written as PBIR's measure expression on a data view wildcard,
+/// shown as rules in the snapshot, evaluated row by row and drawn; unbinding removes them.
+#[test]
+fn pack_colours_bound_to_a_measure_are_evaluated_row_by_row() {
+    let mut s = session();
+    run(
+        &mut s,
+        "measure.add",
+        json!({"table": "F", "name": "Colour", "expression": "IF(SUM(F[Amount]) > 100, \"#B4540A\", \"#2B6A94\")"}),
+    );
+    let p = page(&s);
+    let wf = run(
+        &mut s,
+        "visual.add",
+        json!({"page": p, "visual_type": "bicraftWaterfallPlus", "x": 10, "y": 0, "width": 600, "height": 300,
+               "fields": [{"role": "category", "field": "F[Month]"}, {"role": "values", "field": "[Profit]"}]}),
+    )["visual"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let bind = |object: &str, property: &str, measure: Value| {
+        json!({"object": object, "property": property, "value": measure,
+               "selector": {"data": [{"dataViewWildcard": {"matchingOption": 0}}]}})
+    };
+    let colour = json!({"solid": {"color": {"expr": {"Measure": {
+        "Expression": {"SourceRef": {"Entity": "F"}}, "Property": "Colour"}}}}});
+    run(
+        &mut s,
+        "visual.format",
+        json!({"page": p, "visual": wf, "objects": [
+            bind("colors", "increase", colour.clone()),
+            bind("colors", "decrease", colour.clone())
+        ]}),
+    );
+    let sv = snap_visual(&s, &wf);
+    assert_eq!(
+        sv["chart_pack"]["rules"],
+        json!({"colors.increase": "[Colour]", "colors.decrease": "[Colour]"})
+    );
+    // Jan sums 120, Feb and Apr less than 100: one row of each colour at least
+    let rows = sv["data"]["row_colors"]["colors.increase"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{}", sv["data"]))
+        .clone();
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    for c in ["#B4540A", "#2B6A94"] {
+        assert!(rows.iter().any(|r| r == c), "{c}: {rows:?}");
+    }
+    let fonts = bicraft_render::FontBook::bundled_only();
+    let o = bicraft_render::RenderOptions {
+        system_fonts: false,
+        raw: true,
+        ..bicraft_render::RenderOptions::default()
+    };
+    let count = |s: &Session, (r, g, b): (i32, i32, i32)| {
+        let img = bicraft_render::render_page(
+            &s.snapshot(),
+            0,
+            &std::collections::HashMap::<String, Vec<u8>>::new(),
+            &fonts,
+            &o,
+        )
+        .unwrap();
+        img.rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| {
+                px[3] == 255
+                    && (i32::from(px[0]) - r).abs() <= 2
+                    && (i32::from(px[1]) - g).abs() <= 2
+                    && (i32::from(px[2]) - b).abs() <= 2
+            })
+            .count()
+    };
+    for c in [(0xB4, 0x54, 0x0A), (0x2B, 0x6A, 0x94)] {
+        assert!(count(&s, c) > 20, "{c:?}");
+    }
+    // unbinding removes the rules and the row colours
+    run(
+        &mut s,
+        "visual.format",
+        json!({"page": p, "visual": wf, "objects": [
+            bind("colors", "increase", Value::Null),
+            bind("colors", "decrease", Value::Null)
+        ]}),
+    );
+    let sv = snap_visual(&s, &wf);
+    assert!(sv["chart_pack"]["rules"].is_null(), "{}", sv["chart_pack"]);
+    assert!(sv["data"]["row_colors"].is_null(), "{}", sv["data"]);
+    assert_eq!(count(&s, (0xB4, 0x54, 0x0A)), 0);
+    // the gauge takes one where it has rows: small multiples by quarter
+    let gauge = run(
+        &mut s,
+        "visual.add",
+        json!({"page": p, "visual_type": "bicraftGaugeKpi", "x": 10, "y": 320, "width": 600, "height": 300,
+               "fields": [{"role": "multiples", "field": "F[Qtr]"}, {"role": "value", "field": "[Profit]"},
+                          {"role": "target", "field": "[Goal]"}]}),
+    )["visual"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    run(
+        &mut s,
+        "visual.format",
+        json!({"page": p, "visual": gauge, "objects": [bind("colors", "bad", colour)]}),
+    );
+    let sv = snap_visual(&s, &gauge);
+    assert_eq!(sv["chart_pack"]["rules"], json!({"colors.bad": "[Colour]"}));
+    assert!(
+        sv["data"]["row_colors"]["colors.bad"].is_array(),
+        "{}",
+        sv["data"]
+    );
+    drawn(&mut s, &[&gauge]);
 }

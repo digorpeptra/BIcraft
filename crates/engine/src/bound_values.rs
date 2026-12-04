@@ -33,7 +33,71 @@ pub(crate) enum Slot {
     ActionDestination,
     /// A conditional action tooltip: `visualLink.tooltip` (`action.dynamic_tooltip`).
     ActionTooltip,
+    /// A constant line whose value is a measure (`y1AxisReferenceLine` / `xAxisReferenceLine`
+    /// `value`): the snapshot's `format.reference_lines` items with this `value_measure`.
+    RefLine(String),
+    /// An axis bound whose value is a measure (`categoryAxis` / `valueAxis` `start`, `end`,
+    /// `secStart`, `secEnd`): the snapshot's `format.<axis>.<min | max>` (`x_axis`, `y_axis`,
+    /// `y2_axis`).
+    AxisBound(&'static str, &'static str),
+    /// A new card's reference label (`referenceLabel` entry `k`): its `value`, or its detail
+    /// (`referenceLabelDetail.detailValue`, `true`): the snapshot's
+    /// `format.card.reference_labels[k]`.
+    RefLabel(usize, bool),
 }
+
+/// Most reference labels read on one new card.
+const MAX_REF_LABELS: usize = 10;
+
+/// The new card's reference labels of `objects`: each `referenceLabel` entry's selector, its
+/// value's field, and its detail's field (`referenceLabelDetail` with the same selector, else
+/// the one without).
+fn ref_labels(objects: Option<&Value>) -> Vec<(Option<Value>, FieldRef, Option<FieldRef>)> {
+    let mut out = Vec::new();
+    for e in objects
+        .and_then(|o| o.get("referenceLabel"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(MAX_REF_LABELS)
+    {
+        let Some(f) = expr_field(e.get("properties").and_then(|p| p.get("value"))) else {
+            continue;
+        };
+        let sel = e.get("selector").filter(|s| !s.is_null()).cloned();
+        let detail = same_selector(objects, "referenceLabelDetail", sel.as_ref())
+            .and_then(|d| expr_field(d.get("detailValue")));
+        out.push((sel, f, detail));
+    }
+    out
+}
+
+/// The properties of the `object` entry whose selector is `sel`, else of the one without a
+/// selector.
+fn same_selector<'a>(
+    objects: Option<&'a Value>,
+    object: &str,
+    sel: Option<&Value>,
+) -> Option<&'a Map<String, Value>> {
+    let list = objects?.get(object)?.as_array()?;
+    let props = |e: &'a Value| e.get("properties").and_then(Value::as_object);
+    let unselected = |e: &&Value| e.get("selector").is_none_or(Value::is_null);
+    let default_state = |e: &&Value| e.pointer("/selector/id").and_then(Value::as_str) == Some("default");
+    sel.and_then(|s| list.iter().find(|e| e.get("selector") == Some(s)))
+        .or_else(|| list.iter().find(unselected))
+        .or_else(|| list.iter().find(default_state))
+        .and_then(props)
+}
+
+/// The axis bounds a measure may set: (object, property, `format` axis key, bound key).
+const AXIS_BOUNDS: &[(&str, &str, &str, &str)] = &[
+    ("categoryAxis", "start", "x_axis", "min"),
+    ("categoryAxis", "end", "x_axis", "max"),
+    ("valueAxis", "start", "y_axis", "min"),
+    ("valueAxis", "end", "y_axis", "max"),
+    ("valueAxis", "secStart", "y2_axis", "min"),
+    ("valueAxis", "secEnd", "y2_axis", "max"),
+];
 
 /// The entry of `<group>.<object>` for `state` (`selector.id`), else the one without a selector.
 fn entry<'a>(group: Option<&'a Value>, object: &str, state: Option<&str>) -> Option<&'a Map<String, Value>> {
@@ -110,6 +174,38 @@ pub(crate) fn fields(v: &Visual) -> Vec<(Slot, FieldRef)> {
             out.push((Slot::ActionTooltip, f));
         }
     }
+    // constant lines that follow a measure
+    for object in ["y1AxisReferenceLine", "xAxisReferenceLine"] {
+        for e in objects
+            .and_then(|o| o.get(object))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(f) = expr_field(e.get("properties").and_then(|p| p.get("value")))
+                && matches!(f, FieldRef::Measure { .. })
+            {
+                out.push((Slot::RefLine(crate::refs::field_text(&f)), f));
+            }
+        }
+    }
+    // axis bounds that follow a measure
+    for (object, property, axis, key) in AXIS_BOUNDS {
+        if let Some(f) = entry(objects, object, None).and_then(|e| expr_field(e.get(*property)))
+            && matches!(f, FieldRef::Measure { .. })
+        {
+            out.push((Slot::AxisBound(axis, key), f));
+        }
+    }
+    // a new card's reference labels
+    if ty.eq_ignore_ascii_case("cardVisual") {
+        for (k, (_, f, detail)) in ref_labels(objects).into_iter().enumerate() {
+            out.push((Slot::RefLabel(k, false), f));
+            if let Some(d) = detail {
+                out.push((Slot::RefLabel(k, true), d));
+            }
+        }
+    }
     for (slot, object) in [(Slot::Title, "title"), (Slot::Subtitle, "subTitle")] {
         let text = entry(container, object, None)
             .or_else(|| entry(objects, object, None))
@@ -158,6 +254,25 @@ pub(crate) fn synthetic(v: &Visual, bound: &[(Slot, FieldRef)]) -> Visual {
         filter_config: v.filter_config.clone(),
         visual_extra: Default::default(),
         extra: Default::default(),
+    }
+}
+
+/// The text of a literal property (`'text'` in an `expr.Literal`, or a plain string).
+fn literal_text(v: &Value) -> Option<String> {
+    if let Some(t) = v.as_str() {
+        return Some(t.to_string());
+    }
+    let lit = v.pointer("/expr/Literal/Value")?.as_str()?;
+    let t = lit.strip_prefix('\'')?.strip_suffix('\'')?;
+    Some(t.replace("''", "'"))
+}
+
+/// A field's display name: a measure's name, an aggregation's column.
+fn field_name(f: &FieldRef) -> String {
+    match f {
+        FieldRef::Measure { measure, .. } => measure.clone(),
+        FieldRef::Aggregation { column, .. } | FieldRef::Column { column, .. } => column.clone(),
+        FieldRef::Other { .. } => String::new(),
     }
 }
 
@@ -245,7 +360,8 @@ pub(crate) fn apply(
     };
     for (slot, f) in &bound {
         let raw = value_of(f);
-        let text = display(&raw, format_string(model, f).as_deref(), loc);
+        let fs = format_string(model, f);
+        let text = display(&raw, fs.as_deref(), loc);
         match slot {
             Slot::Run(id) => {
                 let runs = o
@@ -261,6 +377,14 @@ pub(crate) fn apply(
                         && let Some(r) = r.as_object_mut()
                     {
                         r.insert("text".into(), json!(text));
+                        // the number and its format string too: the renderer writes it again
+                        // in the culture it draws in (`format_culture`)
+                        if raw.is_number() {
+                            r.insert("value".into(), raw.clone());
+                            if let Some(fs) = &fs {
+                                r.insert("format".into(), json!(fs));
+                            }
+                        }
                     }
                 }
             }
@@ -283,6 +407,86 @@ pub(crate) fn apply(
                 let a = o.entry("action").or_insert_with(|| Value::Object(Map::new()));
                 if let Some(a) = a.as_object_mut() {
                     a.insert(key.into(), json!(text));
+                }
+            }
+            Slot::RefLine(m) => {
+                let lines = o
+                    .get_mut("format")
+                    .and_then(|f| f.get_mut("reference_lines"))
+                    .and_then(Value::as_array_mut)
+                    .into_iter()
+                    .flatten();
+                for l in lines {
+                    if l.get("value_measure").and_then(Value::as_str) == Some(m.as_str())
+                        && let Some(l) = l.as_object_mut()
+                    {
+                        match raw.as_f64().filter(|x| x.is_finite()) {
+                            Some(x) => {
+                                l.insert("value".into(), json!(x));
+                            }
+                            // a blank measure draws no line
+                            None => {
+                                l.remove("value");
+                            }
+                        }
+                    }
+                }
+            }
+            Slot::AxisBound(axis, key) => {
+                let f = o.entry("format").or_insert_with(|| Value::Object(Map::new()));
+                let a = f.as_object_mut().map(|f| {
+                    f.entry(axis.to_string())
+                        .or_insert_with(|| Value::Object(Map::new()))
+                });
+                if let Some(a) = a.and_then(Value::as_object_mut) {
+                    // a blank measure leaves the bound automatic
+                    match raw.as_f64().filter(|x| x.is_finite()) {
+                        Some(x) => a.insert(key.to_string(), json!(x)),
+                        None => a.remove(*key),
+                    };
+                }
+            }
+            Slot::RefLabel(k, detail) => {
+                let objects = v.visual_extra.get("objects");
+                let labels = ref_labels(objects);
+                let Some((sel, f, _)) = labels.get(*k) else {
+                    continue;
+                };
+                // a visual without format options has `format: null`
+                let fmt = o.entry("format").or_insert(Value::Null);
+                if fmt.is_null() {
+                    *fmt = Value::Object(Map::new());
+                }
+                let card = fmt.as_object_mut().map(|f| {
+                    let c = f.entry("card").or_insert(Value::Null);
+                    if c.is_null() {
+                        *c = Value::Object(Map::new());
+                    }
+                    c
+                });
+                let list = card.and_then(Value::as_object_mut).map(|c| {
+                    c.entry("reference_labels")
+                        .or_insert_with(|| Value::Array(Vec::new()))
+                });
+                let Some(list) = list.and_then(Value::as_array_mut) else {
+                    continue;
+                };
+                while list.len() <= *k {
+                    list.push(Value::Object(Map::new()));
+                }
+                let Some(item) = list.get_mut(*k).and_then(Value::as_object_mut) else {
+                    continue;
+                };
+                if *detail {
+                    item.insert("detail".into(), json!(text));
+                } else {
+                    // its title: `referenceLabelTitle.titleText`, else the measure's name
+                    let title = same_selector(objects, "referenceLabelTitle", sel.as_ref())
+                        .and_then(|t| t.get("titleText"))
+                        .and_then(literal_text)
+                        .unwrap_or_else(|| field_name(f));
+                    item.insert("title".into(), json!(title));
+                    item.insert("value".into(), json!(text));
                 }
             }
             Slot::Title => {

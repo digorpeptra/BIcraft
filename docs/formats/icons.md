@@ -1,0 +1,81 @@
+# Icons (Insert › Icons, `icon.add`)
+
+Sources: the Lucide icon set, https://github.com/lucide-icons/lucide, release tag `1.87.0`
+(commit `63ca41480af7e4a76d8d3484b9f61fcf96d90f9a`, ISC; the icons listed in its `LICENSE`
+derive from Feather, MIT), vendored unmodified under `crates/lucide/vendor/`
+(`SOURCE.txt`); the report schema's `ResourcePackageItem` expression and `resourcePackages`
+(`crates/pbir/schemas/`, MIT); BIcraft's image storage as recorded in [pbir.md](pbir.md), "Text
+boxes, images, buttons and page format". Implemented in `crates/lucide` and
+`crates/engine/src/icons.rs` (gap G147).
+
+## What is written
+
+Power BI has no icon object of its own: an icon is a standard **image visual** showing an SVG.
+`icon.add` writes exactly what `image.add` writes for an SVG file:
+
+| Part | Where | Value |
+|---|---|---|
+| The SVG | `StaticResources/RegisteredResources/<icon name><16 digits>.svg` (PBIP: a file of the report folder; PBIX: a package part) | the Lucide SVG with its colour, stroke width and size written in (below) |
+| Its registration | an item `{name, path, type: "Image"}` of the `RegisteredResources` package of `report.json` `resourcePackages` (legacy layout: item type 100) | the 16 digits come from the bytes, so the same icon in the same colour and size is stored once |
+| The visual | `visualType: "image"`, `objects.general[0].properties.imageUrl = {expr: {ResourcePackageItem: {PackageName: "RegisteredResources", PackageType: 1, ItemName}}}`, `objects.imageScaling[0].properties.imageScalingType = 'Fit'` | the size given (default 64 × 64), centred unless `x`, `y` are given |
+| Alt text | `visualContainerObjects.general[0].properties.altText` | the icon's name with spaces (`arrow right`), or `alt_text` |
+
+### Why a registered SVG resource
+
+Three forms could carry an icon into a report:
+
+1. **An SVG registered as an `Image` resource** (chosen). It is the form BIcraft already writes for
+   Insert › Image (`image.add`) and the one the report schema describes for images
+   (`ResourcePackageItem`); the bytes travel inside the file, so the report needs no network and
+   keeps the icon in PBIP, PBIR-in-PBIX and legacy-layout PBIX alike.
+2. **A `data:image/svg+xml;base64,…` URL** as a literal `imageUrl`. Images by URL are fetched at
+   view time; whether Power BI accepts a `data:` URL there was not observed, and the URL form is
+   not what Desktop writes for an image inserted from a file.
+3. **A custom visual or a font icon.** Not a standard object: Desktop would need a visual package
+   or a font the report does not carry.
+
+### The SVG
+
+Lucide's SVGs are 24 × 24 line drawings: a root `<svg … stroke="currentColor"
+stroke-width="2" …>` and paths. `icon.add` changes only the root and the colour:
+
+- every `currentColor` becomes the colour (`#RRGGBB`): an SVG shown as an image has no CSS
+  colour to inherit, so `currentColor` would draw black;
+- the root's `stroke-width` becomes `stroke_width` (0.25 to 6, default Lucide's 2, on the
+  24-unit grid, so it scales with the icon);
+- the root's `width` and `height` become the visual's size in pixels (the `viewBox` is kept, so
+  the drawing scales without blur);
+- a comment naming the icon and its licence goes inside the root element.
+
+The colour is written into the file: a theme colour (`theme_color`, a swatch number as Desktop's
+`ThemeDataColor` `ColorId` counts them: 1 the foreground, 2 and up the data colours, 0 the
+background) is resolved under the report's theme when the icon is inserted, and a later theme
+change does not recolour the icon. Insert it again to change it.
+
+### Checks
+
+The SVG goes through the checks of an inserted image file (typed by its content, drawn once by
+the renderer's decoder before it is stored). `icon.add` refuses an unknown name (suggesting close
+matches), `color` with `theme_color`, a theme colour the theme does not have, and sizes or stroke
+widths out of range, and leaves the report unchanged.
+
+## Search
+
+`icon.search` and the gallery match the words of each icon's name, Lucide's tags, categories and
+former names (`home` finds `house`), and their French equivalents from BIcraft's own word list
+(`crates/lucide/src/fr.txt`, about 610 English words translated from their meaning). Every word of
+the query must start a word of the icon; accents and case are ignored. The exact name comes first,
+then names that start with the query, names holding every word, then the rest by name. Icons Lucide
+marks deprecated are left out of searches and still found by name.
+
+## Size in the binary
+
+`build.rs` deflates the 2,177 SVGs (880,073 bytes) and their index into one 152,189-byte blob
+(measured 2026-12-03, release 1.87.0), inflated once on first use; the French list adds about
+12 kB. The per-icon JSON metadata is read at build time only.
+
+## Not verified
+
+A file with icons was **not opened in Power BI Desktop** for this note: the stored form is the one
+`image.add` writes for an SVG, whose Desktop check is the same open question ([gaps.md](../gaps.md)
+G147).

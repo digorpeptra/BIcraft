@@ -1,0 +1,23 @@
+{
+  "$schema": "../icon.schema.json",
+  "contributors": [
+    "danielbayley",
+    "jguddas",
+    "karsa-mistmere",
+    "jamiemlaw",
+    "rrod497"
+  ],
+  "use-cases": [
+    "Starting or resuming a debugging session",
+    "Running code to reproduce a reported bug",
+    "Launching automated tests to investigate an issue"
+  ],
+  "tags": [
+    "$extends:bug",
+    "$group:play",
+    "reproduce"
+  ],
+  "categories": [
+    "$extends:bug"
+  ]
+}

@@ -2,6 +2,8 @@
 //! `Folder.Files`, `Folder.Contents`. Also the list of external connectors, which are never
 //! run (`Error::ExternalSource`).
 //!
+//! Role: load path
+//!
 //! Every path is resolved (`..`, symbolic links) and must lie under one of the roots; a
 //! listing never follows a link out of them and never recurses into a linked folder. Folder
 //! listings are capped (entries count as rows, recursion by `max_depth`); file contents are
@@ -67,6 +69,14 @@ fn sandboxed(interp: &Interp, call: &str, path: &str) -> Res<(PathBuf, PathBuf)>
         first.join(p)
     };
     let resolved = resolved_roots(&roots)?;
+    // the cache between refreshes stamps what the query read (`crate::stamp`), a missing path
+    // too (it has no stamp: the query always runs again)
+    let kind = if call.starts_with("Folder.") {
+        crate::stamp::SourceKind::Folder
+    } else {
+        crate::stamp::SourceKind::File
+    };
+    interp.mark_source(kind, &joined);
     match std::fs::canonicalize(&joined) {
         Ok(c) if resolved.iter().any(|r| c.starts_with(r)) => Ok((joined, c)),
         Ok(_) => fatal(outside(call, path, &roots)),
@@ -101,7 +111,6 @@ fn file_contents(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let path = text(arg(a, 0))?;
     let (shown, full) = sandboxed(interp, "File.Contents", path)?;
     interp.fw_access("file", &shown.to_string_lossy())?;
-    let max = interp.limits.max_bytes;
     let meta = match std::fs::metadata(&full) {
         Ok(m) => m,
         Err(e) => return err("DataSource.Error", format!("Could not read file '{path}': {e}.")),
@@ -109,18 +118,13 @@ fn file_contents(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     if !meta.is_file() {
         return err("DataSource.Error", format!("'{path}' is not a file."));
     }
-    if meta.len() > max as u64 {
-        return fatal(crate::Error::LimitExceeded(format!(
-            "file `{path}` is larger than {max} bytes"
-        )));
-    }
-    match std::fs::read(&full) {
-        Ok(bytes) => {
-            interp.tick((bytes.len() / 64) as u64)?;
-            Ok(Value::bytes(bytes))
-        }
-        Err(e) => err("DataSource.Error", format!("Could not read file '{path}': {e}.")),
-    }
+    interp.tick(meta.len() / 64)?;
+    // read when its bytes are used, under the byte cap; a reader that streams the file (the
+    // first rows of a CSV file, a Parquet file) reads only what it keeps (`Bin::file_path`)
+    Ok(Value::Binary(Rc::new(Bin::file(LazyFile {
+        path: full,
+        max: interp.limits.max_bytes,
+    }))))
 }
 
 // ---------------------------------------------------------------------------
@@ -367,7 +371,7 @@ fn folder_path(dir: &Path) -> String {
 }
 
 fn row(interp: &Interp, e: &Entry, content: Value, parent: &Path) -> Vec<Value> {
-    let off = interp.clock_local_offset_minutes.unwrap_or(0);
+    let off = interp.file_time_offset_minutes().unwrap_or(0);
     vec![
         content,
         Value::text(e.name.as_str()),

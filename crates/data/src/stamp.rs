@@ -1,0 +1,219 @@
+//! What an M evaluation read, so a caller can tell whether running it again could give other
+//! rows (gap G126, the cache between refreshes).
+//!
+//! A [`Trace`] set in [`crate::SourceOptions::trace`] is shared by every interpreter the
+//! evaluation starts (fast paths, threads). It records each local file and folder the query
+//! resolved, through the file sandbox every file function goes through (`File.Contents`,
+//! `Folder.Files`, `Folder.Contents`), and marks the evaluation *volatile* when it read anything
+//! that cannot be stamped: a connector (network, databases), or the clock (`DateTime.LocalNow`,
+//! `DateTimeZone.UtcNow`, unseeded random numbers, evaluation ids, which all derive from it).
+//!
+//! [`stamp`] gives a source's stamp: a file's size and modification time; a folder's, every
+//! entry under it (relative name, kind, size, modification time). The trace takes each stamp
+//! when the query first resolves the source, before reading it, so a source written during the
+//! evaluation has another stamp the next time. The same rows come back when the query text, its
+//! options and every stamp are the same.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+/// A local source an evaluation read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SourceKind {
+    /// A file (`File.Contents`).
+    File,
+    /// A folder listing, recursively (`Folder.Files`, `Folder.Contents`).
+    Folder,
+}
+
+impl SourceKind {
+    /// The kind's name (`file`, `folder`).
+    pub fn name(self) -> &'static str {
+        match self {
+            SourceKind::File => "file",
+            SourceKind::Folder => "folder",
+        }
+    }
+
+    /// The kind of a [`Self::name`].
+    pub fn from_name(s: &str) -> Option<Self> {
+        match s {
+            "file" => Some(SourceKind::File),
+            "folder" => Some(SourceKind::Folder),
+            _ => None,
+        }
+    }
+}
+
+/// Sources kept at most: a query reading more is volatile (never reused).
+const MAX_SOURCES: usize = 4_096;
+/// Entries a folder's stamp walks at most; a larger folder has no stamp.
+const MAX_FOLDER_ENTRIES: usize = 200_000;
+/// Folder depth a folder's stamp walks at most; a deeper folder has no stamp.
+const MAX_FOLDER_DEPTH: usize = 64;
+
+#[derive(Debug, Default)]
+struct Inner {
+    sources: Vec<(SourceKind, PathBuf, Option<u64>)>,
+    volatile: bool,
+}
+
+/// What an evaluation read; clones share the same record.
+#[derive(Debug, Clone, Default)]
+pub struct Trace(Arc<Mutex<Inner>>);
+
+impl PartialEq for Trace {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Trace {
+    /// A new, empty record.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn with<R>(&self, f: impl FnOnce(&mut Inner) -> R) -> R {
+        let mut g = match self.0.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        f(&mut g)
+    }
+
+    /// Records a local source and its stamp now, the first time it is read.
+    pub(crate) fn source(&self, kind: SourceKind, path: &Path) {
+        let known = self.with(|i| {
+            if i.sources.iter().any(|(k, p, _)| *k == kind && p == path) {
+                return true;
+            }
+            if i.sources.len() >= MAX_SOURCES {
+                i.volatile = true;
+                return true;
+            }
+            false
+        });
+        if known {
+            return;
+        }
+        let now = stamp(kind, path);
+        self.with(|i| {
+            if !i.sources.iter().any(|(k, p, _)| *k == kind && p == path) {
+                i.sources.push((kind, path.to_path_buf(), now));
+            }
+        });
+    }
+
+    /// Marks the evaluation as reading something without a stamp.
+    pub(crate) fn volatile(&self) {
+        self.with(|i| i.volatile = true);
+    }
+
+    /// Whether the evaluation read something without a stamp.
+    pub fn is_volatile(&self) -> bool {
+        self.with(|i| i.volatile)
+    }
+
+    /// The local sources read, in the order first read, with their stamps when first read
+    /// (`None`: missing or without a stamp).
+    pub fn sources(&self) -> Vec<(SourceKind, PathBuf, Option<u64>)> {
+        self.with(|i| i.sources.clone())
+    }
+}
+
+fn mtime_text(m: &std::fs::Metadata) -> Option<String> {
+    let t = m.modified().ok()?;
+    Some(match t.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => format!("{}.{:09}", d.as_secs(), d.subsec_nanos()),
+        Err(e) => format!("-{}.{:09}", e.duration().as_secs(), e.duration().subsec_nanos()),
+    })
+}
+
+/// The stamp of a source now: a file's size and modification time, a folder's entries (names,
+/// kinds, sizes and times, recursively; linked folders listed, not entered, as the folder
+/// functions do). `None` when it cannot be read, has no modification time, or a folder is too
+/// large or deep: such a source is never reused.
+pub fn stamp(kind: SourceKind, path: &Path) -> Option<u64> {
+    let mut parts: Vec<String> = vec!["bicraft-stamp/1".into(), kind.name().into()];
+    match kind {
+        SourceKind::File => {
+            let m = std::fs::metadata(path).ok()?;
+            if !m.is_file() {
+                return None;
+            }
+            parts.push(m.len().to_string());
+            parts.push(mtime_text(&m)?);
+        }
+        SourceKind::Folder => {
+            let m = std::fs::metadata(path).ok()?;
+            if !m.is_dir() {
+                return None;
+            }
+            let mut count = 0usize;
+            walk(path, "", 0, &mut count, &mut parts)?;
+        }
+    }
+    let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+    Some(crate::store::fingerprint(&refs))
+}
+
+fn walk(dir: &Path, rel: &str, depth: usize, count: &mut usize, parts: &mut Vec<String>) -> Option<()> {
+    if depth > MAX_FOLDER_DEPTH {
+        return None;
+    }
+    let mut items: Vec<(String, PathBuf)> = Vec::new();
+    for item in std::fs::read_dir(dir).ok()? {
+        let item = item.ok()?;
+        *count = count.saturating_add(1);
+        if *count > MAX_FOLDER_ENTRIES {
+            return None;
+        }
+        items.push((item.file_name().to_string_lossy().into_owned(), item.path()));
+    }
+    items.sort();
+    for (name, path) in items {
+        let rel = format!("{rel}/{name}");
+        let link = std::fs::symlink_metadata(&path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+        match std::fs::metadata(&path) {
+            Ok(m) => {
+                parts.push(rel.clone());
+                parts.push(if m.is_dir() { "d" } else { "f" }.into());
+                parts.push(m.len().to_string());
+                parts.push(mtime_text(&m).unwrap_or_default());
+                if m.is_dir() && !link {
+                    walk(&path, &rel, depth.saturating_add(1), count, parts)?;
+                }
+            }
+            Err(_) => {
+                parts.push(rel);
+                parts.push("?".into());
+            }
+        }
+    }
+    Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_stamp_follows_its_size_and_time_and_a_folder_its_entries() {
+        let dir = crate::tempdir::TempDir::new("stamp");
+        let f = dir.path().join("a.csv");
+        std::fs::write(&f, "x\n1\n").unwrap();
+        let a = stamp(SourceKind::File, &f).unwrap();
+        let folder = stamp(SourceKind::Folder, dir.path()).unwrap();
+        assert_eq!(stamp(SourceKind::File, &f), Some(a));
+        std::fs::write(&f, "x\n12\n").unwrap();
+        assert_ne!(stamp(SourceKind::File, &f), Some(a));
+        assert_ne!(stamp(SourceKind::Folder, dir.path()), Some(folder));
+        let now = stamp(SourceKind::Folder, dir.path());
+        std::fs::write(dir.path().join("b.csv"), "x\n").unwrap();
+        assert_ne!(stamp(SourceKind::Folder, dir.path()), now);
+        assert_eq!(stamp(SourceKind::File, &dir.path().join("missing")), None);
+    }
+}

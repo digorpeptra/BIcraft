@@ -1,5 +1,7 @@
 //! Text → number in a culture.
 //!
+//! Role: parse number text (locale)
+//!
 //! [`value`] reads text the way DAX `VALUE` (and `FORMAT` of a text) does in the engine of
 //! Power BI Desktop: the culture's decimal separator, its group separator anywhere after the
 //! first digit (a space-like group separator also accepts a plain space), the culture's

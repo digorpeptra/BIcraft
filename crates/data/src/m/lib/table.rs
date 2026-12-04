@@ -605,7 +605,7 @@ pub(crate) fn unique_name(existing: &[Column], base: &str) -> Rc<str> {
     }
 }
 
-fn promote_headers(interp: &mut Interp, a: &[Value]) -> Res<Value> {
+pub(crate) fn promote_headers(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let t = tbl(arg(a, 0))?.clone();
     let all_scalars = match arg(a, 1) {
         Value::Record(r) => matches!(r.get("PromoteAllScalars"), Some(Value::Logical(true))),
@@ -1018,6 +1018,88 @@ fn sort(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let (order, _) = sorted_rows(interp, &t, arg(a, 1))?;
     Ok(Value::table(sub_table(&t, &order)))
 }
+
+/// The first `n` rows of `Table.Sort(t, v)`, found without ordering every row: the keys of
+/// every row are read (raising what the sort raises) and the best `n` kept, ties in their input
+/// order as the stable sort keeps them. `None` when `v` is a comparer (the caller sorts).
+pub(crate) fn top_rows(interp: &mut Interp, t: &Table, v: &Value, n: usize) -> Res<Option<Value>> {
+    if row_comparer(v).is_some() {
+        return Ok(None);
+    }
+    if n >= t.rows.len() {
+        let (order, _) = sorted_rows(interp, t, v)?;
+        return Ok(Some(Value::table(sub_table(t, &order))));
+    }
+    let crit = criteria(t, v)?;
+    let desc: Rc<[bool]> = crit.iter().map(|(_, d)| *d).collect();
+    let names = t.names();
+    let mut heap: std::collections::BinaryHeap<Ranked> = std::collections::BinaryHeap::new();
+    let log = 64 - (n as u64).leading_zeros() as u64;
+    for (i, r) in t.rows.iter().enumerate() {
+        interp.tick((crit.len() as u64).saturating_add(log))?;
+        let mut key = Vec::with_capacity(crit.len());
+        for (c, _) in &crit {
+            key.push(match c {
+                Key::Col(i) => r.get(*i).cloned().unwrap_or(Value::Null).check()?,
+                Key::Fn(f) => interp.call(
+                    f,
+                    vec![Value::Record(Rc::new(Record {
+                        names: names.clone(),
+                        view_error: false,
+                        values: r.clone(),
+                    }))],
+                )?,
+            });
+        }
+        let row = Ranked {
+            key,
+            index: i,
+            desc: Rc::clone(&desc),
+        };
+        if heap.len() < n {
+            heap.push(row);
+        } else if heap.peek().is_some_and(|worst| row < *worst) {
+            heap.pop();
+            heap.push(row);
+        }
+    }
+    let order: Vec<usize> = heap.into_sorted_vec().into_iter().map(|r| r.index).collect();
+    Ok(Some(Value::table(sub_table(t, &order))))
+}
+
+/// A row by its sort keys, then its position (the order of a stable sort).
+struct Ranked {
+    key: Vec<Value>,
+    index: usize,
+    desc: Rc<[bool]>,
+}
+
+impl Ord for Ranked {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        for ((a, b), desc) in self.key.iter().zip(&other.key).zip(self.desc.iter()) {
+            let o = compare_values(a, b, false);
+            let o = if *desc { o.reverse() } else { o };
+            if o.is_ne() {
+                return o;
+            }
+        }
+        self.index.cmp(&other.index)
+    }
+}
+
+impl PartialOrd for Ranked {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Ranked {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for Ranked {}
 
 /// The criterion of `Table.Sort` when it is a two-argument comparer, alone (`f`) or with an
 /// order (`{f, Order.Descending}`): the comparer and whether the order is descending.

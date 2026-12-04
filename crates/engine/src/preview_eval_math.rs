@@ -7,6 +7,8 @@
 //! `ISERROR`, `IFERROR`, `CONVERT`, `TIME`, `TIMEVALUE`, `DATEVALUE`, `YEARFRAC`, `NETWORKDAYS`,
 //! `FIXED`, `PATHITEM`, `PATHITEMREVERSE`, `PATHLENGTH`, `PATHCONTAINS`, `COMBINEVALUES`.
 //!
+//! Role: evaluate dax-expression number
+//!
 //! Semantics follow the public DAX reference; each function was checked against the Analysis
 //! Services engine of Power BI Desktop 2.159 (`tests/dax_coverage/expected.json`), blank
 //! arguments and errors included:

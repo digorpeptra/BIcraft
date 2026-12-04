@@ -1749,3 +1749,24 @@ fn new_model_defaults_match_desktop_first_save() {
         "{model}"
     );
 }
+
+/// G146: `table.add` with a calculated partition evaluates it at once, as `table.import {dax}`
+/// does: the new table has its columns and rows before any refresh or save.
+#[test]
+fn table_add_evaluates_a_calculated_table_at_once() {
+    let mut s = session();
+    let v = run(
+        &mut s,
+        "table.add",
+        json!({"name": "Tiers", "hidden": true, "partition": {"source_type": "calculated",
+               "expression": "DATATABLE(\"Tier\", STRING, \"Min\", INTEGER, {{\"Low\", 0}, {\"High\", 100}})"}}),
+    );
+    assert_eq!(v["table"], "Tiers", "{v}");
+    let t = s.model.as_ref().unwrap().table("Tiers").unwrap();
+    let names: Vec<&str> = t.columns.iter().map(|c| c.name.as_str()).collect();
+    assert!(names.contains(&"Tier") && names.contains(&"Min"), "{names:?}");
+    assert!(t.is_hidden);
+    assert_eq!(t.partitions[0].source_type, "calculated");
+    let q = run(&mut s, "dax.evaluate", json!({"query": "EVALUATE Tiers"}));
+    assert_eq!(q["results"][0]["rows"].as_array().map(Vec::len), Some(2), "{q}");
+}

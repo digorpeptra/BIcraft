@@ -3,6 +3,8 @@
 //! `[Content_Types].xml`) holding `DaxModel.json`, the model and its storage statistics as the
 //! `Dax.Metadata` classes serialize them, and optionally `Model.bim`, the model as TMSL.
 //!
+//! Role: export vertipaq statistics
+//!
 //! `DaxModel.json` follows that project's serializer settings: Json.NET with
 //! `PreserveReferencesHandling.All` (every object and array carries `$id`, arrays wrap their
 //! items in `$values`, later occurrences of an object are `{"$ref": id}`), names, notes and

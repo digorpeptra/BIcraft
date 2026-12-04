@@ -92,6 +92,8 @@ pub enum Outcome {
     Rows {
         results: Vec<Res>,
         elapsed_ms: Option<f64>,
+        /// The query detail, when it was asked for ([`crate::query_detail`]).
+        detail: Option<Value>,
     },
     Error(String),
 }
@@ -114,6 +116,8 @@ pub struct QueryTab {
     pub running: bool,
     /// The result shown, when the query has several EVALUATEs.
     pub shown: usize,
+    /// The query detail is shown instead of the result.
+    pub show_detail: bool,
     pub note: Option<Note>,
     /// The diagnostics of the last check of the text.
     pub diagnostics: Vec<crate::formula::Diag>,
@@ -144,6 +148,8 @@ pub struct QueryView {
     job: Option<(u64, LayoutJob)>,
     /// The find and replace row, when open.
     pub find: Option<crate::dax_query_tools::Find>,
+    /// Query detail: Run also asks for where the query spends its time (`detail: true`).
+    pub detail: bool,
     /// The Data pane beside the editor.
     pub data: crate::dax_query_tools::DataPane,
     /// A character the editor scrolls into view on the next frame (a find match).
@@ -199,6 +205,7 @@ impl QueryView {
             outcome: None,
             running: false,
             shown: 0,
+            show_detail: false,
             note: None,
             diagnostics: Vec::new(),
             checked: None,
@@ -596,6 +603,10 @@ pub fn intercept(app: &mut App, id: &str, params: &Value) -> bool {
     }
     app.show_tab(View::Query);
     adopt(app);
+    // the palette's form: Query detail on for this Run and the next ones
+    if id == RUN && params.get("detail").and_then(Value::as_bool) == Some(true) {
+        app.cmd.dax_query.detail = true;
+    }
     match id {
         RUN => run(app),
         FORMAT => format(app),
@@ -619,13 +630,12 @@ pub fn run(app: &mut App) {
     let (id, query) = (tab.id, tab.text.clone());
     tab.running = true;
     tab.note = None;
-    let sent = app.run(
-        Call {
-            id: RUN,
-            params: json!({"query": query}),
-        },
-        Then::DaxQuery(Step::Run(id)),
-    );
+    let params = if app.cmd.dax_query.detail {
+        json!({"query": query, "detail": true})
+    } else {
+        json!({"query": query})
+    };
+    let sent = app.run(Call { id: RUN, params }, Then::DaxQuery(Step::Run(id)));
     if !sent && let Some(t) = app.cmd.dax_query.by_id(id) {
         t.running = false;
     }
@@ -683,6 +693,7 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                         .map(result)
                         .collect(),
                     elapsed_ms: v.get("elapsed_ms").and_then(Value::as_f64),
+                    detail: v.get("detail").cloned(),
                 },
                 Err(e) => Outcome::Error(crate::app::clip(&e, 2000)),
             });
@@ -1335,6 +1346,24 @@ fn editor_ui(app: &mut App, ui: &mut Ui, rect: Rect, lens_list: &[Lens], act: &m
 fn results_ui(app: &mut App, ui: &mut Ui, rect: Rect) {
     let l = app.lang;
     let t = Tokens::of(app.prefs.theme);
+    // view state like the Data pane: Run then asks for the query detail too (above the results,
+    // where it stays in view whatever the tool bar's width in the language)
+    let on = app.cmd.dax_query.detail;
+    let r = widgets::small_button(
+        ui,
+        Icon::Analytics,
+        l.t("Query detail", "Détail de la requête"),
+        true,
+        on,
+    );
+    let tip = l.t(
+        "Also measure where the query spends its time: BIcraft's column-store requests and the rest of its evaluation",
+        "Mesurer aussi où la requête passe son temps : les requêtes de BIcraft au stockage en colonnes et le reste de son évaluation",
+    );
+    if r.on_hover_text(tip).clicked() {
+        app.cmd.dax_query.detail = !on;
+    }
+    ui.add_space(4.0);
     let v = &mut app.cmd.dax_query;
     let Some(tab) = v.tabs.get_mut(v.active) else {
         return;
@@ -1369,13 +1398,38 @@ fn results_ui(app: &mut App, ui: &mut Ui, rect: Rect) {
         }
         return;
     };
-    let (results, elapsed) = match outcome {
+    let (results, elapsed, detail) = match outcome {
         Outcome::Error(e) => {
             status_line(ui, &t, false, e, l);
             return;
         }
-        Outcome::Rows { results, elapsed_ms } => (results, *elapsed_ms),
+        Outcome::Rows {
+            results,
+            elapsed_ms,
+            detail,
+        } => (results, *elapsed_ms, detail.as_ref()),
     };
+    // Results or Query detail, when the run returned a detail
+    if let Some(d) = detail {
+        ui.horizontal(|ui| {
+            if ui
+                .selectable_label(!tab.show_detail, l.t("Results", "Résultats"))
+                .clicked()
+            {
+                tab.show_detail = false;
+            }
+            if ui
+                .selectable_label(tab.show_detail, l.t("Time and requests", "Temps et requêtes"))
+                .clicked()
+            {
+                tab.show_detail = true;
+            }
+        });
+        if tab.show_detail {
+            crate::query_detail::show(ui, &t, l, d, ("dax-query", tab_id));
+            return;
+        }
+    }
     if results.is_empty() {
         ui.label(
             RichText::new(l.t(

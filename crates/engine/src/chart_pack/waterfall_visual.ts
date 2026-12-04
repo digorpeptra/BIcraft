@@ -8,14 +8,15 @@
 import powerbi from "powerbi-visuals-api";
 import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructorOptions;
 import IVisual = powerbi.extensibility.visual.IVisual;
-import { Point, PackVisual, RoleColumn, cellOf, formatsOf, idOf, roleColumn, rowsOf, tipLine } from "./base";
+import { Point, PackVisual, RoleColumn, cellOf, formatsOf, idOf, lineOptions, lineStyleItems, roleColumn, rowsOf, tipLine, tooltipColumns, tooltipLines } from "./base";
 import { Hit, Out, optNum } from "./kit";
-import { Look } from "./runtime/style";
+import { Look, minimal, mix } from "./runtime/style";
 import { TextShown } from "./runtime/textsettings";
 import { MAX_MEASURES, MAX_ROWS, fmtNum, layoutWaterfall, pctText, signed } from "./waterfall";
 import { objectValue } from "./runtime/data";
 import { formatValue } from "./runtime/format";
-import { Slice, card, color, group, number, toggle } from "./runtime/formatting";
+import { Slice, card, color, colorRule, group, number, toggle } from "./runtime/formatting";
+import { fillsOfView } from "./runtime/fills";
 import { pick } from "./runtime/strings";
 import { TooltipItem } from "./runtime/tooltips";
 
@@ -115,6 +116,7 @@ function measureId(host: any, cols: (RoleColumn | null)[], row: number, m: RoleC
 export class Visual extends PackVisual implements IVisual {
     private cols: (RoleColumn | null)[] = [];
     private measures: RoleColumn[] = [];
+    private tips: RoleColumn[] = [];
 
     constructor(options: VisualConstructorOptions) {
         super(options, "bicraft-waterfall");
@@ -130,13 +132,18 @@ export class Visual extends PackVisual implements IVisual {
 
     protected input(dv: any): any {
         this.measures = roleColumns(dv, "values");
+        this.tips = tooltipColumns(dv);
         this.cols = [roleColumn(dv, "category"), roleColumn(dv, "group"), roleColumn(dv, "subtotal"), roleColumn(dv, "target")];
         const all = this.cols.concat(this.measures);
         const input: any = {
             rows: rowsOf(all),
             formats: formatsOf(all),
+            // the colours a measure sets row by row (the format pane's fx)
+            fills: fillsOfView(dv, MAX_ROWS),
             names: this.measures.map((m) => m.name),
-            options: {
+            // the category axis title
+            categoryName: this.cols[0] ? this.cols[0].name : "",
+            options: Object.assign(lineOptions(dv), {
                 orientation: choice(dv, "waterfall", "orientation", ORIENTATIONS),
                 showTotal: objectValue(dv, "waterfall", "showTotal", true),
                 subtotalEvery: objectValue(dv, "waterfall", "subtotalEvery", 0),
@@ -151,10 +158,19 @@ export class Visual extends PackVisual implements IVisual {
                 ruleBelow: objectValue(dv, "colors", "ruleBelow", ""),
                 labelMode: choice(dv, "labels", "mode", LABELS),
                 fontSize: objectValue(dv, "labels", "fontSize", NaN),
+                labelBackground: objectValue(dv, "labels", "enableBackground", false),
+                labelBackgroundColor: objectValue(dv, "labels", "backgroundColor", ""),
+                labelBackgroundTransparency: objectValue(dv, "labels", "backgroundTransparency", 0),
                 yStart: objectValue(dv, "valueAxis", "start", NaN),
                 yEnd: objectValue(dv, "valueAxis", "end", NaN),
                 targetFill: objectValue(dv, "target", "fill", ""),
-            },
+                targetWidth: objectValue(dv, "target", "width", NaN),
+                targetStyle: objectValue(dv, "target", "style", "solid"),
+                varianceColor: objectValue(dv, "target", "varianceColor", ""),
+                subtotalFill: objectValue(dv, "colors", "subtotal", ""),
+                connectorColor: objectValue(dv, "waterfall", "connectorColor", ""),
+                barWidth: objectValue(dv, "waterfall", "barWidth", NaN),
+            }),
         };
         // another visual's selection highlighting this one: each row's highlighted parts of the measures
         const lit = this.measures.some((m) => m.source && Array.isArray(m.source.highlights));
@@ -194,6 +210,9 @@ export class Visual extends PackVisual implements IVisual {
             if (hit.start !== 0) {
                 tip.push({ displayName: pick(this.locale, CHANGE), value: pctText(hit.value / Math.abs(hit.start), this.locale) });
             }
+            if (hit.row >= 0) {
+                tip = tip.concat(tooltipLines(this.tips, hit.row, this.locale));
+            }
         } else if (hit.kind === "sub" || hit.kind === "total") {
             tip.push({ displayName: hit.kind === "total" ? "Total" : pick(this.locale, SUBTOTAL), value: String(hit.label) });
             const first = this.measures[0];
@@ -226,6 +245,9 @@ export class Visual extends PackVisual implements IVisual {
             labels: this.shownText(text, "labels", optNum(o, "fontSize", 8, 20, k.value), k.label, o.labelMode !== "none"),
             x: this.shownText(text, "x", k.tick, k.text, true),
             y: this.shownText(text, "y", k.tick, k.text, true),
+            // the axis titles: hidden until their Title switch is on
+            xTitle: this.shownText(text, "xTitle", k.tick, k.text, false, false),
+            yTitle: this.shownText(text, "yTitle", k.tick, k.text, false, false),
         };
     }
 
@@ -240,14 +262,17 @@ export class Visual extends PackVisual implements IVisual {
                 number("waterfall", "subtotalEvery", fr ? "Sous-total toutes les N étapes (0 : aucun)" : "Subtotal every N steps (0: none)", objectValue(dv, "waterfall", "subtotalEvery", 0), 0, 100),
                 toggle("waterfall", "connectors", fr ? "Connecteurs" : "Connectors", objectValue(dv, "waterfall", "connectors", true)),
                 toggle("waterfall", "breakdown", fr ? "Détailler chaque mesure par catégorie" : "Break each measure down by category", objectValue(dv, "waterfall", "breakdown", false)),
+                color("waterfall", "connectorColor", fr ? "Couleur des connecteurs" : "Connector color", objectValue(dv, "waterfall", "connectorColor", this.look().axis)),
+                number("waterfall", "barWidth", fr ? "Largeur des barres (% de l'emplacement)" : "Bar width (% of the slot)", objectValue(dv, "waterfall", "barWidth", minimal(this.look()) ? 60 : 68), 10, 100),
             ]),
         ]);
         const colors = card("colors", fr ? "Couleurs" : "Colors", [
             group("colors_group", fr ? "Couleurs" : "Colors", [
                 dropdown("colors", "colorBy", fr ? "Couleur selon" : "Color by", choice(dv, "colors", "colorBy", COLOR_BY), items(COLOR_BY)),
-                color("colors", "increase", fr ? "Hausse" : "Increase", objectValue(dv, "colors", "increase", "#1F9D55")),
-                color("colors", "decrease", fr ? "Baisse" : "Decrease", objectValue(dv, "colors", "decrease", "#D64545")),
+                colorRule("colors", "increase", fr ? "Hausse" : "Increase", objectValue(dv, "colors", "increase", "#1F9D55")),
+                colorRule("colors", "decrease", fr ? "Baisse" : "Decrease", objectValue(dv, "colors", "decrease", "#D64545")),
                 color("colors", "total", "Total", objectValue(dv, "colors", "total", this.look().palette[0] || "#4A5BE8")),
+                color("colors", "subtotal", fr ? "Sous-total" : "Subtotal", objectValue(dv, "colors", "subtotal", mix(objectValue(dv, "colors", "total", this.look().palette[0] || "#4A5BE8"), "#FFFFFF", 0.35))),
                 number("colors", "ruleValue", fr ? "Seuil de la règle" : "Rule threshold", objectValue(dv, "colors", "ruleValue", 0)),
                 color("colors", "ruleAbove", fr ? "Au seuil ou au-dessus" : "At or above the threshold", objectValue(dv, "colors", "ruleAbove", "#1C8FCC")),
                 color("colors", "ruleBelow", fr ? "Sous le seuil" : "Below the threshold", objectValue(dv, "colors", "ruleBelow", "#BF8700")),
@@ -257,13 +282,24 @@ export class Visual extends PackVisual implements IVisual {
             group("labels_group", fr ? "Étiquettes" : "Labels", [
                 dropdown("labels", "mode", fr ? "Afficher" : "Show", choice(dv, "labels", "mode", LABELS), items(LABELS)),
                 number("labels", "fontSize", fr ? "Taille du texte" : "Text size", objectValue(dv, "labels", "fontSize", this.look().value), 8, 20),
+                toggle("labels", "enableBackground", fr ? "Arrière-plan" : "Background", objectValue(dv, "labels", "enableBackground", false)),
+                color("labels", "backgroundColor", fr ? "Couleur d'arrière-plan" : "Background color", objectValue(dv, "labels", "backgroundColor", "#FFFFFF")),
+                number("labels", "backgroundTransparency", fr ? "Transparence de l'arrière-plan (%)" : "Background transparency (%)", objectValue(dv, "labels", "backgroundTransparency", 0), 0, 100),
             ]),
         ]);
         const target = card("target", fr ? "Cible" : "Target", [
-            group("target_group", fr ? "Cible" : "Target", [color("target", "fill", fr ? "Couleur de la cible" : "Target color", objectValue(dv, "target", "fill", this.look().label))]),
+            group("target_group", fr ? "Cible" : "Target", [
+                color("target", "fill", fr ? "Couleur de la cible" : "Target color", objectValue(dv, "target", "fill", this.look().label)),
+                number("target", "width", fr ? "Épaisseur de la cible" : "Target width", objectValue(dv, "target", "width", minimal(this.look()) ? 2 : 3), 1, 10),
+                dropdown("target", "style", fr ? "Style de la cible" : "Target style", choice(dv, "target", "style", lineStyleItems(fr)), lineStyleItems(fr)),
+                color("target", "varianceColor", fr ? "Couleur du texte de l'écart" : "Variance text color", objectValue(dv, "target", "varianceColor", this.look().label)),
+            ]),
         ]);
-        const valueAxis = card("valueAxis", fr ? "Axe Y" : "Y axis", [group("valueAxis_range", fr ? "Plage" : "Range", this.rangeRows("valueAxis"))]);
-        return this.pane([waterfall, colors, labels, target, valueAxis]) as any;
+        const valueAxis = card("valueAxis", fr ? "Axe Y" : "Y axis", [
+            group("valueAxis_range", fr ? "Plage" : "Range", this.rangeRows("valueAxis")),
+            group("valueAxis_grid", fr ? "Quadrillage" : "Gridlines", this.gridRows()),
+        ]);
+        return this.pane([waterfall, colors, labels, target, valueAxis], [this.plotAreaCard(), this.outlineCard()]) as any;
     }
 }
 

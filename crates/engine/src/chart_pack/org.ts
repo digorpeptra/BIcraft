@@ -147,7 +147,8 @@ export function layoutOrg(input: any, w: number, h: number): Out {
         };
     };
     const labelWeight = minimal(lk) ? 400 : valueWeight(lk);
-    const link = minimal(lk) ? 1 : 1.5;
+    const link = optNum(o, "linkWidth", 0.5, 10, minimal(lk) ? 1 : 1.5);
+    const linkInk = optColor(o, "linkColor", lk.axis);
     // the Data labels card: the values (show, colour, units, decimals) and the font of names and values
     const tl = textIn(input, "labels", optNum(o, "fontSize", 8, 24, lk.name), lk.text);
     const size = tl.set.size;
@@ -294,22 +295,22 @@ export function layoutOrg(input: any, w: number, h: number): Out {
             const right = cx(node) + bw / 2;
             const mx = right + (lh - bw) / 2;
             const my = (m: OrgNode) => top(m) + bh / 2;
-            p.push(line(right, my(node), mx, my(node), lk.axis, link));
+            p.push(line(right, my(node), mx, my(node), linkInk, link));
             if (node.shown.length > 1) {
-                p.push(line(mx, my(nodes[node.shown[0]]), mx, my(nodes[node.shown[node.shown.length - 1]]), lk.axis, link));
+                p.push(line(mx, my(nodes[node.shown[0]]), mx, my(nodes[node.shown[node.shown.length - 1]]), linkInk, link));
             }
             for (const k of node.shown) {
-                p.push(line(mx, my(nodes[k]), cx(nodes[k]) - bw / 2, my(nodes[k]), lk.axis, link));
+                p.push(line(mx, my(nodes[k]), cx(nodes[k]) - bw / 2, my(nodes[k]), linkInk, link));
             }
             continue;
         }
         const mid = top(node) + bh + (lh - bh) / 2;
-        p.push(line(cx(node), top(node) + bh, cx(node), mid, lk.axis, link));
+        p.push(line(cx(node), top(node) + bh, cx(node), mid, linkInk, link));
         if (node.shown.length > 1) {
-            p.push(line(cx(nodes[node.shown[0]]), mid, cx(nodes[node.shown[node.shown.length - 1]]), mid, lk.axis, link));
+            p.push(line(cx(nodes[node.shown[0]]), mid, cx(nodes[node.shown[node.shown.length - 1]]), mid, linkInk, link));
         }
         for (const k of node.shown) {
-            p.push(line(cx(nodes[k]), mid, cx(nodes[k]), top(nodes[k]), lk.axis, link));
+            p.push(line(cx(nodes[k]), mid, cx(nodes[k]), top(nodes[k]), linkInk, link));
         }
     }
     // the values' largest size, for automatic display units
@@ -385,11 +386,12 @@ export function layoutOrg(input: any, w: number, h: number): Out {
             const tx = ltr ? x + bw / 2 : x;
             const ty = ltr ? y + bh / 2 : y + bh;
             if (minimal(lk)) {
-                p.push(circle(tx, ty, 6, "#605E5C", 1));
-                p.push(text(tx, ty, sign, 10, "#FFFFFF", "middle"));
+                p.push(circle(tx, ty, 6, optColor(o, "toggleColor", "#605E5C"), 1));
+                p.push(text(tx, ty, sign, 10, optColor(o, "toggleInk", "#FFFFFF"), "middle"));
             } else {
-                p.push(dot(lk, tx, ty, 6.5, pc.color, 1));
-                p.push(textW(tx, ty, sign, 11, onColor(lk, pc.color, pc.color), "middle", 0, 700));
+                const fill = optColor(o, "toggleColor", pc.color);
+                p.push(dot(lk, tx, ty, 6.5, fill, 1));
+                p.push(textW(tx, ty, sign, 11, optColor(o, "toggleInk", onColor(lk, fill, fill)), "middle", 0, 700));
             }
         }
     }

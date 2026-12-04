@@ -26,6 +26,7 @@ pub const IDS: &[&str] = &[
     "file.save_as",
     "file.convert",
     "file.redact",
+    "model.document",
     "file.diff",
     "project.new",
     "report.render",
@@ -82,6 +83,23 @@ pub fn file_convert(from: &str, to: &str, format: &str) -> Call {
 /// too with `data`.
 pub fn file_redact(from: &str, to: &str, data: bool) -> Call {
     call("file.redact", json!({"path": from, "out": to, "data": data}))
+}
+
+/// Documents the open model into `out` (`model.document`): `format` markdown, html or xlsx;
+/// `split` writes Markdown as a folder; `m_source` full, redact or omit.
+pub fn model_document(
+    out: &str,
+    format: &str,
+    split: bool,
+    usage: bool,
+    hidden: bool,
+    m_source: &str,
+) -> Call {
+    call(
+        "model.document",
+        json!({"out": out, "format": format, "split": split, "include_usage": usage,
+               "include_hidden": hidden, "m_source": m_source}),
+    )
 }
 
 /// Compares the open file (`a`) with another file (`b`), as text.

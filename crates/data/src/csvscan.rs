@@ -1,6 +1,8 @@
 //! The fast CSV paths' byte-level tokenizer and parallel driver (`docs/formats/data-sources.md`,
 //! *Fast CSV loading*).
 //!
+//! Role: parse csv (fast-path)
+//!
 //! Two dialects are tokenized here, each exactly as its reference implementation splits text:
 //!
 //! - [`Quoting::Rfc`]: [`crate::csv::read_csv`]'s RFC 4180 rules (`table.import {csv}`). A quote

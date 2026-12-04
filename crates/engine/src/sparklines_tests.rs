@@ -628,3 +628,56 @@ fn hostile_parameters_are_refused() {
         }
     }
 }
+
+/// A field's own date format with a lowercase `m` meant as the month: Power BI Desktop
+/// 2.160.1151.0's visuals read it as minutes ("31/00/2026"), so `model.validate` warns, naming
+/// the visual and the field; the model's own `dd/mm/yyyy` keeps the month and is not listed.
+#[test]
+fn a_visual_date_format_with_lowercase_m_is_flagged() {
+    let mut s = shop();
+    let t = table(&mut s);
+    run(
+        &mut s,
+        "measure.set",
+        json!({"table": "Sales", "name": "Total", "format_string": "dd/mm/yyyy"}),
+    );
+    run(
+        &mut s,
+        "visual.set_data_format",
+        json!({"page": "Main", "visual": t, "role": "Values", "field": "Sum(Sales[Amount])",
+               "format": "d mmm yy"}),
+    );
+    let v = crate::commands::model_validation(&s).unwrap();
+    let w = v["format_strings"].as_array().unwrap();
+    assert_eq!(w.len(), 1, "{v:#}");
+    assert_eq!(w[0]["visual"], json!(t));
+    assert_eq!(w[0]["format"], "d mmm yy");
+    run(
+        &mut s,
+        "visual.set_data_format",
+        json!({"page": "Main", "visual": t, "role": "Values", "field": "Sum(Sales[Amount])",
+               "format": "d MMM yy"}),
+    );
+    let v = crate::commands::model_validation(&s).unwrap();
+    assert_eq!(v["format_strings"], json!([]), "{v:#}");
+}
+
+/// G146: a sparkline's field is renamed for its visual by the text the visual's field list gives
+/// it (`field`), as any other field.
+#[test]
+fn a_sparkline_is_renamed_by_its_field_text() {
+    let mut s = shop();
+    let t = table(&mut s);
+    spark(&mut s, &t, json!({}));
+    let text = visual(&s, &t)["fields"][2]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let out = run(
+        &mut s,
+        "visual.rename_field",
+        json!({"page": "Main", "visual": t, "role": "Values", "field": text, "name": "Trend"}),
+    );
+    assert_eq!(out["renamed"], "Trend", "{out}");
+    assert_eq!(visual(&s, &t)["fields"][2]["display_name"], "Trend");
+}

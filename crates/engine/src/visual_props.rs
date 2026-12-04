@@ -943,6 +943,18 @@ enum EditOp {
     RemoveObject,
 }
 
+/// Sets `prop`: a bare Segoe UI face given to a font family property becomes the fallback list
+/// Desktop writes ([`crate::theme::font_family_list`]).
+fn set_op(prop: &str, value: Option<PropValue>) -> EditOp {
+    let value = match value {
+        Some(PropValue::Text(t)) if crate::theme::is_font_family_property(prop) => {
+            Some(PropValue::Text(crate::theme::font_family_list(&t).unwrap_or(t)))
+        }
+        other => other,
+    };
+    EditOp::Set(prop.to_string(), value)
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct Edit {
     target: Target,
@@ -1176,7 +1188,7 @@ fn group_edits(g: &Group, v: &Value, what: &str) -> Result<Vec<Edit>, String> {
         object: g.object.to_string(),
         selector: None,
         state: None,
-        op: EditOp::Set(prop.to_string(), value),
+        op: set_op(prop, value),
     };
     let prop_of = |friendly: &str| g.props.iter().find(|(f, _, _)| *f == friendly);
     match (v, g.shorthand) {
@@ -1354,7 +1366,7 @@ fn generic_edit(item: &Value, i: usize) -> Result<Edit, String> {
         object: object.to_string(),
         selector,
         state,
-        op: EditOp::Set(property.to_string(), value),
+        op: set_op(property, value),
     })
 }
 

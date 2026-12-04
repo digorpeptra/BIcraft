@@ -106,6 +106,8 @@ struct Grid<'a> {
     low: &'a str,
     high: &'a str,
     empty: &'a str,
+    /// The line between months (Modern and Bold).
+    edge: &'a str,
     fr: bool,
     /// The highlighted part of each day (`None`: nothing is highlighted).
     parts: Option<&'a HashMap<i64, f64>>,
@@ -252,7 +254,7 @@ fn modern(
                     let yr = ty + r * ch - gap / 2.0;
                     vec![(xb + cw, ty - gap / 2.0), (xb + cw, yr), (xb, yr), (xb, yb)]
                 };
-                out.prims.push(path_p(&pts, lk.axis, 1.5));
+                out.prims.push(path_p(&pts, g.edge, 1.5));
             }
         }
         if ch >= 9.0 && show_x {
@@ -445,6 +447,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     }
     if !lk.minimal() {
         // Modern and Bold: the cells fill the visual
+        let edge = opt_color(o, "monthEdge", lk.axis);
         let g = Grid {
             first_year,
             last_year,
@@ -457,6 +460,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             low: &low,
             high: &high,
             empty: &empty,
+            edge: &edge,
             fr,
             parts,
             text: text9,

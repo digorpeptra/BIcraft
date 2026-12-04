@@ -24,6 +24,12 @@ tiny-skia = { version = "0.12", default-features = false, features = ["std", "pn
 # The Linux archive's hicolor icons, drawn from assets/logo/bicraft-icon.svg by `cargo xtask dist`
 # (already in the tree through the desktop app's build script; Apache-2.0 OR MIT).
 resvg = { version = "0.48", default-features = false }
+# Rust source parsing of `cargo xtask map` (the code map and its `--dupes` report): already in
+# the tree through the workspace's proc macros; MIT OR Apache-2.0.
+# `span-locations` gives the line numbers of functions and statements.
+syn = { version = "2", default-features = false, features = ["full", "visit", "parsing", "printing"] }
+proc-macro2 = { version = "1", default-features = false, features = ["span-locations"] }
+quote = { version = "1", default-features = false }
 # In-process benchmarks (`cargo xtask bench` re-runs xtask in release with `--features bench`).
 # Optional so the other xtask commands do not have to build the whole workspace first.
 bicraft-data = { workspace = true, optional = true }
@@ -37,6 +43,7 @@ bicraft-sqlite = { workspace = true, optional = true }
 bicraft-tmdl = { workspace = true, optional = true }
 bicraft-tmsl = { workspace = true, optional = true }
 bicraft-vertipaq = { workspace = true, optional = true }
+bicraft-parquet = { workspace = true, optional = true }
 bicraft-xpress9 = { workspace = true, optional = true }
 
 [dev-dependencies]
@@ -54,6 +61,7 @@ bench = [
     "dep:bicraft-model",
     "dep:bicraft-opc",
     "dep:bicraft-pbir",
+    "dep:bicraft-parquet",
     "dep:bicraft-pbix",
     "dep:bicraft-sqlite",
     "dep:bicraft-tmdl",

@@ -65,7 +65,7 @@ use crate::data::{
     Ctx, Fmt, PT, arr, auto_title, clampf, cmp_raw, fit_of, get, img_of, key_of, nk, opacity_of, sk,
 };
 /// The date labels of BIcraft's custom visuals (twin of their TypeScript `dateLabel`).
-pub use crate::fmt::date_label;
+pub use crate::fmt::{date_label, visual_date_format};
 pub use crate::fonts::{
     BUNDLED_FALLBACKS, CARLITO_BOLD, CARLITO_BOLD_ITALIC, CARLITO_ITALIC, CARLITO_REGULAR, Font, FontBook,
     NOTO_EMOJI, NOTO_SANS_BOLD, NOTO_SANS_MATH, NOTO_SANS_MONO, NOTO_SANS_REGULAR, NOTO_SANS_SYMBOLS,
@@ -86,6 +86,24 @@ pub fn icon_rgba(name: &str, px: u32) -> Option<Vec<u8>> {
     tables::draw_icon(&mut cv, name, 0.0, 0.0, size);
     let mut out = Vec::with_capacity((px * px * 4) as usize);
     for p in cv.pm.pixels() {
+        let c = p.demultiply();
+        out.extend_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
+    }
+    Some(out)
+}
+
+/// Image bytes (an SVG, a PNG…) drawn `px` × `px` as straight RGBA, through the renderer's own
+/// decoder and its caps (`None` when they do not decode or `px` is outside 1 to 256).
+pub fn image_rgba(bytes: &[u8], px: u32) -> Option<Vec<u8>> {
+    if !(1..=256).contains(&px) {
+        return None;
+    }
+    let pm = imgs::decode(bytes)?.pixmap(px, px)?;
+    if pm.width() != px || pm.height() != px {
+        return None;
+    }
+    let mut out = Vec::with_capacity((px * px * 4) as usize);
+    for p in pm.pixels() {
         let c = p.demultiply();
         out.extend_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
     }
@@ -670,7 +688,7 @@ fn image_layer(
 
 /// Draws `img` into the rectangle, clipped to `clip`.
 #[allow(clippy::too_many_arguments)]
-fn draw_image(
+pub(crate) fn draw_image(
     cv: &mut Canvas,
     img: &imgs::Image,
     x: f32,
@@ -777,6 +795,12 @@ pub const SPOTLIGHT_OPACITY: f32 = 0.15;
 
 /// Opacity of a disabled button that sets no disabled look of its own (BIcraft's choice).
 pub const DISABLED_ALPHA: f32 = 0.45;
+
+/// How far below its container's top a BIcraft visual's drawing ends when the container is
+/// shorter: Desktop 2.160.1151.0 pushed a Spec visual 10, 12, 14 and 16 px tall down by this less
+/// its height and cut it at the container's bottom, so an 8 px one showed nothing
+/// (docs/formats/spec-visual.md).
+const OWN_VISUAL_REACH: f32 = 17.3;
 
 fn draw_page(
     snap: &Value,
@@ -1195,9 +1219,18 @@ fn draw_visual(
         body_alpha = DISABLED_ALPHA;
     }
     let v = staged.as_ref().unwrap_or(v);
+    // a BIcraft visual shorter than Desktop's custom-visual reach is pushed down and cut at the
+    // container's bottom, as Desktop 2.160 shows it (docs/formats/spec-visual.md)
+    let drop = if own {
+        (OWN_VISUAL_REACH - b.h).max(0.0)
+    } else {
+        0.0
+    };
+    let (ly, lh) = (by + drop, b.h - drop);
     if b.w >= 4.0
         && b.h >= 4.0
-        && let Some(mut body) = cv.layer(pl, by, b.w, b.h)
+        && lh >= 1.0
+        && let Some(mut body) = cv.layer(pl, ly, b.w, lh)
     {
         match kind {
             // the BIcraft Spec visual: its declarative spec drawn as its TypeScript draws it in
@@ -1420,7 +1453,7 @@ fn draw_visual(
                 ));
             }
         }
-        cv.draw(&body, pl, by, body_alpha);
+        cv.draw(&body, pl, ly, body_alpha);
     }
     if empty_prompt {
         empty_visual_prompt(&mut cv, ctx, w);

@@ -1,4 +1,6 @@
 //! `Number.*`, the typed `*.From` constructors and `Logical.*`.
+//!
+//! Role: evaluate number
 
 use super::{Builtin, arg, b, conv_err, culture_arg, number, opt_num, opt_number, opt_text};
 use crate::m::convert::{self, apply_facet};

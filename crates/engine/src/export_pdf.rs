@@ -2,6 +2,8 @@
 //! Export to PDF does, through the same snapshot and renderer as `report.render`
 //! (`docs/render.md`, "PDF"): one PDF page per report page at its size, shapes and charts as
 //! vector paths, text as real text with embedded font subsets (selectable and searchable).
+//!
+//! Role: export pdf page
 
 use std::collections::HashMap;
 use std::path::PathBuf;

@@ -230,6 +230,7 @@ fn filter_rows() {
         column: "City".into(),
         op,
         value: v,
+        and: None,
     };
     assert_eq!(
         apply(T, &f(FilterOp::Equals, Literal::Text("Paris".into()))).row_count(),
@@ -259,6 +260,7 @@ fn filter_rows() {
         column: "Qty".into(),
         op,
         value: Literal::Number(n),
+        and: None,
     };
     assert_eq!(apply(T, &q(FilterOp::Greater, 1.0)).row_count(), 2);
     assert_eq!(apply(T, &q(FilterOp::GreaterOrEqual, 3.0)).row_count(), 2);
@@ -268,6 +270,7 @@ fn filter_rows() {
         column: "Tags".into(),
         op: FilterOp::IsNull,
         value: Literal::Null,
+        and: None,
     };
     assert_eq!(apply(T, &n).row_count(), 1);
 }
@@ -541,6 +544,7 @@ fn literals_and_fields_are_escaped() {
             column: "a]b".into(),
             op: FilterOp::Equals,
             value: Literal::Number(2.0),
+            and: None,
         },
     );
     assert_eq!(t.row_count(), 1);
@@ -550,6 +554,7 @@ fn literals_and_fields_are_escaped() {
             column: "#(x)".into(),
             op: FilterOp::Equals,
             value: Literal::Text("#(x)".into()),
+            and: None,
         },
     );
     assert_eq!(t.row_count(), 1);

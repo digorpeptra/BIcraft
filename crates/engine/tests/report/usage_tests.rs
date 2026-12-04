@@ -846,7 +846,8 @@ fn remove_unused_calculated_table_and_its_members() {
     run(
         &mut s,
         "column.add",
-        json!({"table": "Scratch", "name": "A", "expression": "1", "data_type": "int64"}),
+        // `A` is the table's own column (evaluated by table.add): a calculated column beside it
+        json!({"table": "Scratch", "name": "B", "expression": "1", "data_type": "int64"}),
     );
     run(
         &mut s,

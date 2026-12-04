@@ -937,6 +937,7 @@ fn the_view_tab_speaks_french() {
     h.get_by_label("Profilage de colonne basé sur les 1000 premières lignes");
     h.get_by_label("Distribution de colonne");
     h.get_by_label("Profil de colonne");
+    h.get_by_label("Changements de l'étape");
 }
 
 fn graph(h: &mut Harness<'_, App>) -> crate::pq_deps::Graph {
@@ -1058,6 +1059,40 @@ fn the_ribbon_groups_icon_buttons_in_one_band() {
     let top = labels.iter().map(|l| r(l).min.y).fold(f32::MAX, f32::min);
     let bottom = labels.iter().map(|l| r(l).max.y).fold(f32::MIN, f32::max);
     assert!(bottom - top <= crate::widgets::RIBBON_H, "{top} {bottom}");
+}
+
+#[test]
+fn include_in_report_refresh_waits_for_close_and_apply() {
+    let mut h = opened("en-US", "Transform data");
+    preview_columns(&mut h);
+    assert!(editor(&h).queries[0].include, "Sales is refreshed");
+    h.get_all_by_label("Sales")
+        .last()
+        .expect("Sales")
+        .click_secondary();
+    steps(&mut h, 3);
+    click(&mut h, "Include in report refresh");
+    assert!(!editor(&h).queries[0].include);
+    assert_eq!(
+        count_sent(&h, "query.set_refresh"),
+        0,
+        "nothing is applied at once"
+    );
+    assert!(editor(&h).has_changes());
+    click(&mut h, "Close & Apply");
+    let p = last_sent(&h, "query.apply").expect("Close & Apply runs query.apply");
+    assert_eq!(p["includes"], json!([{"name": "Sales", "include": false}]));
+    until(&mut h, "the editor closes", |a| a.cmd.pq.is_none());
+    // reopened: the model has it
+    click(&mut h, "Transform data");
+    until(&mut h, "the queries", |a| {
+        a.cmd
+            .pq
+            .as_ref()
+            .is_some_and(|e| !e.busy && !e.queries.is_empty())
+    });
+    assert!(!editor(&h).queries[0].include);
+    assert!(!editor(&h).has_changes());
 }
 
 #[test]
@@ -1278,4 +1313,122 @@ fn cancel_in_the_advanced_editor_asks_before_dropping_its_changes() {
     let e = editor(&h);
     assert!(e.advanced.is_none());
     assert!(!e.has_changes(), "the query is as it was");
+}
+
+/// Waits for the preview of the step shown, whatever it holds.
+fn previewed(h: &mut Harness<'_, App>) -> crate::pq_editor::Editor {
+    until(h, "the preview", |a| {
+        a.cmd.pq.as_ref().is_some_and(|e| !e.busy && e.preview.is_some())
+    });
+    editor(h)
+}
+
+#[test]
+fn error_values_in_the_preview_show_their_step_row_value_and_a_fix() {
+    let mut h = opened("en-US", "Transform data");
+    preview_columns(&mut h);
+    type_into(
+        &mut h,
+        "Formula of the step",
+        "Table.TransformColumnTypes(Source, {{\"Product\", type number}})",
+    );
+    click(&mut h, "Apply formula");
+    let e = previewed(&mut h);
+    assert!(last_sent(&h, "query.preview").unwrap()["explain"] == true);
+    assert_eq!(e.error_counts, [("Product".to_string(), 3)]);
+    let c = e.error_context.expect("where the error starts");
+    assert_eq!(c.step, "Kept");
+    assert_eq!((c.row, c.column.as_deref()), (Some(0), Some("Product")));
+    assert_eq!(c.value.as_deref(), Some("\"Bike\""));
+    assert_eq!(c.kind, "type_change");
+    h.get_by_label("Where the error starts");
+    h.get_by_label("Row 1, column “Product”, value read: \"Bike\"");
+    h.get_by_label("Suggested fix");
+}
+
+#[test]
+fn a_failing_step_shows_where_it_fails_and_names_the_closest_column_in_french() {
+    let mut h = opened("fr-FR", "Transformer les données");
+    preview_columns(&mut h);
+    type_into(
+        &mut h,
+        "Formule de l'étape",
+        "Table.RenameColumns(Source, {{\"Prodct\", \"Item\"}})",
+    );
+    click(&mut h, "Appliquer la formule");
+    let e = previewed(&mut h);
+    assert!(matches!(e.preview, Some(Err(_))), "{:?}", e.preview);
+    let c = e.error_context.expect("where the error starts");
+    assert_eq!(c.step, "Kept");
+    assert_eq!(c.kind, "missing_column");
+    assert_eq!(c.closest.as_deref(), Some("Product"));
+    h.get_by_label("Où l'erreur commence");
+    h.get_by_label("Correction suggérée");
+    h.get_by_label(
+        "Aucune colonne “Prodct” n'arrive à cette étape : une étape précédente ou la source l'a renommée ou supprimée. La colonne la plus proche est “Product”.",
+    );
+}
+
+#[test]
+fn the_column_profile_draws_a_histogram_whose_ranges_filter_the_step() {
+    let mut h = opened("en-US", "Transform data");
+    preview_columns(&mut h);
+    view_tab(&mut h);
+    click(&mut h, "Column profile");
+    profiled(&mut h);
+    header(&mut h, "Qty");
+    let pr = profiled(&mut h);
+    let hist = &pr.column.expect("the column profile")["histogram"];
+    assert_eq!(hist["kind"], "number");
+    h.get_by_label("Histogram");
+    // Qty is 2, 1 and 9: a bar per range, each labelled with its range and count
+    let bar = h.get_by_label_contains("2 – 3: 1 rows");
+    assert_eq!(bar.accesskit_node().role(), Role::Button);
+    bar.click();
+    steps(&mut h, 3);
+    let p = last_sent(&h, "query.apply_step").expect("a range filters the step");
+    assert_eq!(
+        p["step"],
+        json!({"kind": "filter_rows", "column": "Qty", "op": "greater_or_equal", "value": 2,
+            "and": {"op": "less", "value": 3}})
+    );
+    // the text column has no histogram
+    header(&mut h, "City");
+    profiled(&mut h);
+    assert!(h.query_by_label("Histogram").is_none());
+}
+
+fn diffed(h: &mut Harness<'_, App>) -> Result<Value, String> {
+    until(h, "the step changes", |a| {
+        a.cmd.pq.as_ref().is_some_and(|e| e.diffed.is_some())
+    });
+    editor(h).diffed.expect("the step changes")
+}
+
+#[test]
+fn view_step_changes_compares_the_step_shown_with_the_one_before_it() {
+    let mut h = opened("en-US", "Transform data");
+    preview_columns(&mut h);
+    view_tab(&mut h);
+    assert_eq!(count_sent(&h, "query.step_diff"), 0, "off at first");
+    click(&mut h, "Step changes");
+    let p = last_sent(&h, "query.step_diff").expect("Step changes runs query.step_diff");
+    assert_eq!(p["step"], "Kept");
+    let v = diffed(&mut h).expect("Kept against Source");
+    assert_eq!(v["previous"], "Source");
+    // Kept keeps every row (Qty > 0)
+    h.get_by_label("0 rows removed, 0 rows added");
+    h.get_by_label("Columns unchanged");
+    h.get_by_label("Step changes · Kept against Source");
+    // the first step has none before it: said in the pane
+    click(&mut h, "Source");
+    assert_eq!(last_sent(&h, "query.step_diff").unwrap()["step"], "Source");
+    let err = diffed(&mut h).expect_err("no step before Source");
+    assert!(err.contains("first step"), "{err}");
+    assert!(h.query_by_label_contains("first step").is_some());
+    // off: nothing more is read
+    let before = count_sent(&h, "query.step_diff");
+    click(&mut h, "Step changes");
+    click(&mut h, "Kept");
+    assert_eq!(count_sent(&h, "query.step_diff"), before);
 }

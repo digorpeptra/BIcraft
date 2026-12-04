@@ -274,3 +274,39 @@ fn same_names_of_different_fields_are_not_flagged() {
     assert!(duplicate_issues(&mut s).is_empty());
     assert_eq!(run(&mut s, "report.repair", json!({}))["count"], 0);
 }
+
+/// A table showing `Region[Region]` and `Sales[Region]` names them apart (`Region`, `Region1`, as
+/// Power BI Desktop 2.160.1151.0 does); one `nativeQueryRef` for both made Desktop fail the
+/// visual's data. Synthetic model.
+#[test]
+fn visual_add_names_same_named_columns_apart() {
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Names"}));
+    run(
+        &mut s,
+        "table.import",
+        json!({"name": "Region", "m": "#table(type table [Region = text], {{\"West\"}})"}),
+    );
+    run(
+        &mut s,
+        "table.import",
+        json!({"name": "Sales", "m": "#table(type table [Region = text, Amount = Int64.Type], {{\"West\", 5}})"}),
+    );
+    run(&mut s, "report.new", json!({}));
+    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    let added = run(
+        &mut s,
+        "visual.add",
+        json!({"page": page, "visual_type": "tableEx", "x": 0, "y": 0, "width": 300, "height": 200,
+               "fields": [{"role": "Values", "field": "Region[Region]"},
+                          {"role": "Values", "field": "Sales[Region]"}]}),
+    );
+    let name = added["visual"].as_str().unwrap();
+    let r = s.report.as_ref().unwrap();
+    let v = r.pages[0].visuals.iter().find(|v| v.name == name).unwrap();
+    let q = bicraft_report::query::effective(v).unwrap();
+    let p = q["queryState"]["Values"]["projections"].as_array().unwrap();
+    let refs: Vec<&str> = p.iter().filter_map(|p| p["nativeQueryRef"].as_str()).collect();
+    assert_eq!(refs.len(), 2);
+    assert_ne!(refs[0], refs[1], "{q}");
+}

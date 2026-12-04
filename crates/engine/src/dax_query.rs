@@ -2,6 +2,8 @@
 //! stored data of the open file with the viewer's DAX evaluator ([`super`]), and returns the rows
 //! of each `EVALUATE` with their column names and types, as DAX Studio shows them.
 //!
+//! Role: evaluate dax-expression query
+//!
 //! Data: a PBIX's `DataModel`, a PBIP's `.pbi/cache.abf` (unless the caller passes
 //! `allow_cache_abf: false`), then the tables' own partitions (M queries run by bicraft's Power
 //! Query evaluator, DAX literal tables). The decoded columns are shared with the viewer's cache.
@@ -20,6 +22,10 @@
 //! What the evaluator does not support is an error naming the function or construct; a result is
 //! never approximated. Work is bounded by `timeout_ms`, a cap on row visits, on grouping
 //! combinations, on table sizes and on the number of rows returned (`max_rows`).
+//!
+//! `detail: true` adds the query detail (`detail`, `preview_eval_trace.rs`): the time in the
+//! column store's requests and in the rest of the evaluation, and each request with its table,
+//! columns, filters, rows and whether a cache answered it.
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -376,6 +382,7 @@ pub(crate) fn dax_evaluate(s: &Session, p: &Value) -> Result<Value, String> {
             "allow_cache_abf",
             "as_of",
             "utc_offset_minutes",
+            "detail",
         ],
     )?;
     let text = str_param(p, "query")?;
@@ -388,6 +395,7 @@ pub(crate) fn dax_evaluate(s: &Session, p: &Value) -> Result<Value, String> {
     let max_rows = usize::try_from(max_rows).unwrap_or(usize::MAX);
     let timeout_ms = uint_param(p, "timeout_ms", DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS)?;
     let allow_abf = opt_bool(p, "allow_cache_abf")?.unwrap_or(true);
+    let detail = opt_bool(p, "detail")?.unwrap_or(false);
     let as_of = opt_str(p, "as_of")?
         .map(super::super::filters::parse_as_of)
         .transpose()?;
@@ -466,6 +474,7 @@ pub(crate) fn dax_evaluate(s: &Session, p: &Value) -> Result<Value, String> {
     };
     let limits = PreviewLimits {
         rows_per_visual: max_rows,
+        top_rows: false,
         table_rows: MAX_TABLE_ROWS,
         fallback_rows: MAX_TABLE_ROWS,
         budget: timeout,
@@ -492,6 +501,8 @@ pub(crate) fn dax_evaluate(s: &Session, p: &Value) -> Result<Value, String> {
     super::super::test_gate::pass(text);
     // the DirectQuery tables this query reads from their sources (its `direct_query` entry)
     st.dq_used.clear();
+    // the query detail (`preview_eval_trace.rs`): the column store's requests, recorded
+    st.trace = detail.then(super::trace::Trace::new);
     let mut ctx = super::super::Ctx {
         s,
         st,
@@ -508,6 +519,46 @@ pub(crate) fn dax_evaluate(s: &Session, p: &Value) -> Result<Value, String> {
     // (what the measures say is kept by the session for its own model)
     eng.shadow = text.to_ascii_uppercase().contains("ALLSELECTED") || eng.measure_facts().allselected;
 
+    let run = run_query(&mut eng, &q, timeout_ms, blocked, max_rows);
+    drop(eng);
+    // the detail is taken whatever happened: it never outlives the query
+    let trace = ctx.st.trace.take();
+    let elapsed = started.elapsed();
+    let results = run?;
+    // codes that could not be unpacked under the memory limit: no answer from them (lot 5)
+    if let Some(e) = ctx.st.memory.unpack_refused.take() {
+        return Err(e);
+    }
+    // a column segment read on demand failed meanwhile: no answer from it (lot 3)
+    if bicraft_scan::lazy::load_failures() != failures {
+        ctx.st.storage = None;
+        return Err(super::super::SEGMENT_READ_FAILED.into());
+    }
+    // built by hand: `json!` would copy the results (it serializes its values)
+    let mut o = Map::with_capacity(3);
+    o.insert("results".into(), Value::Array(results));
+    o.insert("data_source".into(), json!(data_source(s, allow_abf)));
+    o.insert(
+        "elapsed_ms".into(),
+        json!(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)),
+    );
+    if let Some(tr) = &trace {
+        o.insert("detail".into(), tr.to_json(Some(elapsed)));
+    }
+    let used = std::mem::take(&mut ctx.st.dq_used);
+    let mut out = Value::Object(o);
+    super::super::dq::note(s, model, &mut out, &used, &std::collections::HashMap::new());
+    Ok(out)
+}
+
+/// The query's definitions, then each `EVALUATE`: their results.
+fn run_query(
+    eng: &mut Engine<'_, '_>,
+    q: &bicraft_dax::ast::Query,
+    timeout_ms: u64,
+    blocked: bool,
+    max_rows: usize,
+) -> Result<Vec<Value>, String> {
     let fc = FCtx::default();
     let mut env = Env::new();
     for d in &q.defines {
@@ -538,13 +589,11 @@ pub(crate) fn dax_evaluate(s: &Session, p: &Value) -> Result<Value, String> {
                 };
                 Some((name, b))
             }
-            Define::Table { name, expr, .. } => {
-                Some((name, query_table(&mut eng, expr, &scope).map(Bind::T)))
-            }
+            Define::Table { name, expr, .. } => Some((name, query_table(eng, expr, &scope).map(Bind::T))),
             Define::Column {
                 table, name, expr, ..
             } => {
-                define_column(&mut eng, table, name, expr, &env).map_err(|f| {
+                define_column(eng, table, name, expr, &env).map_err(|f| {
                     format!(
                         "COLUMN {table}[{name}]: {}",
                         noted(fail_text(f, timeout_ms), blocked)
@@ -559,6 +608,13 @@ pub(crate) fn dax_evaluate(s: &Session, p: &Value) -> Result<Value, String> {
                 let t = noted(fail_text(f, timeout_ms), blocked);
                 format!("{} {name}: {t}", d.kind().to_uppercase())
             })?;
+            // its columns, for the type of an iterator over it (`SUMX(t, [i])`)
+            let cols = match &b {
+                Bind::T(t) => Some(eng.tab_cols(t)),
+                Bind::L(l) => eng.static_cols(&l.expr, 0),
+                Bind::S(_) => None,
+            };
+            eng.type_tables.push((name.to_string(), cols));
             env.push((name.to_lowercase(), b));
         }
     }
@@ -567,7 +623,7 @@ pub(crate) fn dax_evaluate(s: &Session, p: &Value) -> Result<Value, String> {
     let mut cells = 0usize;
     let many = q.statements.len() > 1;
     for (k, stmt) in q.statements.iter().enumerate() {
-        let r = evaluate_statement(&mut eng, stmt, &env, max_rows, &mut cells).map_err(|f| {
+        let r = evaluate_statement(eng, stmt, &env, max_rows, &mut cells).map_err(|f| {
             let t = noted(fail_text(f, timeout_ms), blocked);
             if many {
                 format!("EVALUATE {}: {t}", k.saturating_add(1))
@@ -577,28 +633,7 @@ pub(crate) fn dax_evaluate(s: &Session, p: &Value) -> Result<Value, String> {
         })?;
         results.push(r);
     }
-    drop(eng);
-    // codes that could not be unpacked under the memory limit: no answer from them (lot 5)
-    if let Some(e) = ctx.st.memory.unpack_refused.take() {
-        return Err(e);
-    }
-    // a column segment read on demand failed meanwhile: no answer from it (lot 3)
-    if bicraft_scan::lazy::load_failures() != failures {
-        ctx.st.storage = None;
-        return Err(super::super::SEGMENT_READ_FAILED.into());
-    }
-    // built by hand: `json!` would copy the results (it serializes its values)
-    let mut o = Map::with_capacity(3);
-    o.insert("results".into(), Value::Array(results));
-    o.insert("data_source".into(), json!(data_source(s, allow_abf)));
-    o.insert(
-        "elapsed_ms".into(),
-        json!(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)),
-    );
-    let used = std::mem::take(&mut ctx.st.dq_used);
-    let mut out = Value::Object(o);
-    super::super::dq::note(s, model, &mut out, &used, &std::collections::HashMap::new());
-    Ok(out)
+    Ok(results)
 }
 
 /// A query `TABLE`: a new table, like a calculated table, so its columns lose the lineage of

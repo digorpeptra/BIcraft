@@ -3,6 +3,8 @@
 //! ([`ServerPolicy`]) that refuses what a server must not do (launch OS processes) and gates what
 //! needs a deployment setting (network access).
 //!
+//! Role: validate path (server)
+//!
 //! A [`Session`] built with [`Session::new`] is in local mode: no root, no policy, every command
 //! behaves exactly as before. [`Session::server`] (or [`Session::from_env`] with
 //! `BICRAFT_SERVER_ROOT` set) turns server mode on for the life of the session.

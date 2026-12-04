@@ -7,7 +7,7 @@
 import powerbi from "powerbi-visuals-api";
 import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructorOptions;
 import IVisual = powerbi.extensibility.visual.IVisual;
-import { Point, PackVisual, RoleColumn, formatsOf, idOf, roleColumn, rowsOf, tipLine } from "./base";
+import { Point, PackVisual, RoleColumn, formatsOf, idOf, lineOptions, roleColumn, rowsOf, tipLine, tooltipColumns, tooltipLines } from "./base";
 import { Hit, MS_PER_DAY, Out, cellText, optNum } from "./kit";
 import { Look, color as colorOf } from "./runtime/style";
 import { TextShown } from "./runtime/textsettings";
@@ -46,6 +46,7 @@ function items(list: [string, string, string][], fr: boolean): { value: string; 
 
 export class Visual extends PackVisual implements IVisual {
     private cols: (RoleColumn | null)[] = [];
+    private tips: RoleColumn[] = [];
     private rows: any[][] = [];
 
     constructor(options: VisualConstructorOptions) {
@@ -69,8 +70,9 @@ export class Visual extends PackVisual implements IVisual {
 
     protected input(dv: any): any {
         this.cols = ["axis", "series", "value", "value2"].map((r) => roleColumn(dv, r));
+        this.tips = tooltipColumns(dv);
         this.rows = rowsOf(this.cols);
-        const options: any = {
+        const options: any = Object.assign(lineOptions(dv), {
             lineColor: objectValue(dv, "lines", "color", ""),
             lineWidth: numberOrNull(dv, "lines", "width"),
             markers: objectValue(dv, "lines", "markers", false),
@@ -101,7 +103,8 @@ export class Visual extends PackVisual implements IVisual {
             legendPosition: objectValue(dv, "legend", "position", "Top"),
             yStart: objectValue(dv, "valueAxis", "start", NaN),
             yEnd: objectValue(dv, "valueAxis", "end", NaN),
-        };
+            forecastColor: objectValue(dv, "forecast", "color", ""),
+        });
         // the second and third thresholds and rules, the series' own colours (none set: the palette's)
         for (const i of [2, 3]) {
             options["threshold" + i] = objectValue(dv, "threshold" + i, "show", false);
@@ -161,6 +164,7 @@ export class Visual extends PackVisual implements IVisual {
             for (const c of this.cols) {
                 tip = tip.concat(tipLine(c, hit.row, this.locale));
             }
+            tip = tip.concat(tooltipLines(this.tips, hit.row, this.locale));
         }
         const ids = rows.map((r) => idOf(this.host, [axis, series], r)).filter((id) => id !== undefined);
         const id = ids.length === 0 ? undefined : ids.length === 1 ? ids[0] : ids;
@@ -244,6 +248,7 @@ export class Visual extends PackVisual implements IVisual {
         const forecast = card("forecast", fr ? "Prévision" : "Forecast", [
             group("forecast_group", fr ? "Prévision" : "Forecast", [
                 textInput("forecast", "from", fr ? "À partir du (aaaa-mm-jj ou today)" : "From date (yyyy-mm-dd or today)", objectValue(dv, "forecast", "from", ""), "2025-01-01"),
+                color("forecast", "color", fr ? "Couleur des lignes" : "Line color", objectValue(dv, "forecast", "color", k.axis)),
             ]),
         ]);
         const labels = card("labels", fr ? "Étiquettes" : "Labels", [
@@ -262,7 +267,10 @@ export class Visual extends PackVisual implements IVisual {
         const legend = card("legend", fr ? "Légende" : "Legend", [
             group("legend_group", fr ? "Légende" : "Legend", [toggle("legend", "show", show, objectValue(dv, "legend", "show", true)), this.legendPositionRow()]),
         ]);
-        const valueAxis = card("valueAxis", fr ? "Axe Y" : "Y axis", [group("valueAxis_range", fr ? "Plage" : "Range", this.rangeRows("valueAxis"))]);
-        return this.pane([lines, seriesColors, area, band].concat(thresholds, rules, [forecast, labels, axes, legend, valueAxis])) as any;
+        const valueAxis = card("valueAxis", fr ? "Axe Y" : "Y axis", [
+            group("valueAxis_range", fr ? "Plage" : "Range", this.rangeRows("valueAxis")),
+            group("valueAxis_grid", fr ? "Quadrillage" : "Gridlines", this.gridRows()),
+        ]);
+        return this.pane([lines, seriesColors, area, band].concat(thresholds, rules, [forecast, labels, axes, legend, valueAxis]), [this.plotAreaCard()]) as any;
     }
 }

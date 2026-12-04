@@ -583,6 +583,54 @@ fn row_caps_and_hostile_answers_are_errors() {
     }
 }
 
+/// G139: rows are handed over in chunks as they arrive, the same rows `fetch` returns; a chunk
+/// the receiver refuses stops the read, and the next query opens a new connection.
+#[test]
+fn rows_stream_in_chunks() {
+    const N: usize = bicraft_data::connect::CHUNK_ROWS + 5;
+    let many = Arc::new(|q: &str| {
+        if q == "SELECT n" {
+            Reply::Rows {
+                columns: vec![Col::new("n", field::LONG)],
+                rows: (0..N).map(|i| vec![Some(i.to_string().into_bytes())]).collect(),
+            }
+        } else {
+            answer(q)
+        }
+    });
+    let srv = fake::start(Script {
+        method: Method::CachingFast,
+        tls: true,
+        ..Script::new(USER, PASSWORD, many)
+    })
+    .unwrap();
+    let mut s = source(&srv, Some("SELECT n"));
+    let whole = s.fetch(&RemoteQuery::default(), N).unwrap();
+    let mut sizes = Vec::new();
+    let mut rows = Vec::new();
+    s.fetch_chunked(&RemoteQuery::default(), N, &mut |c| {
+        assert_eq!(c.columns, whole.columns);
+        sizes.push(c.rows.len());
+        rows.extend(c.rows);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(sizes, [bicraft_data::connect::CHUNK_ROWS, 5]);
+    assert_eq!(rows, whole.rows);
+    // refused in the middle of the answer: that connection is not used again
+    let mut s = source(&srv, Some("SELECT n"));
+    let before = srv.seen().logins.len();
+    let refused = s.fetch_chunked(&RemoteQuery::default(), N, &mut |_| {
+        Err(bicraft_data::connect::ConnectError::new(
+            ConnectErrorKind::DataSource,
+            "no",
+        ))
+    });
+    assert_eq!(refused.unwrap_err().message, "no");
+    assert_eq!(s.fetch(&RemoteQuery::default(), N).unwrap().rows.len(), N);
+    assert_eq!(srv.seen().logins.len(), before + 2);
+}
+
 /// Against a real MySQL, only when `BICRAFT_MYSQL_TEST_SERVER` (host or host:port) and
 /// `BICRAFT_MYSQL_USER` / `BICRAFT_MYSQL_PASSWORD` are set; optionally
 /// `BICRAFT_MYSQL_TEST_DATABASE` (default `bicraft_test`, which must exist) and the settings of

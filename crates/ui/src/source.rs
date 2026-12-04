@@ -74,6 +74,14 @@ pub enum Origin {
         name: String,
         lang: String,
     },
+    /// Report template `id` (`bicraft_templates`; `template.new {id, lang}`) in a new, empty
+    /// session of its own: a tab with no file until Save As. `name` is the template's (the tab's
+    /// label), `lang` the session's UI language and the template's.
+    Template {
+        id: String,
+        name: String,
+        lang: String,
+    },
     /// A file of the page's server workspace (the browser's document tabs): a document view of
     /// its own on the server (`POST …/api/session {file}`), with its own session, snapshot,
     /// event stream and commands.
@@ -93,7 +101,7 @@ impl Origin {
                 .unwrap_or_else(|| path.display().to_string()),
             Origin::New { name, .. } => format!("{name}.pbip"),
             Origin::Remote(s) => format!("{} · {}", s.workspace, host_of(&s.url)),
-            Origin::Recovered { name, .. } => name.clone(),
+            Origin::Recovered { name, .. } | Origin::Template { name, .. } => name.clone(),
             Origin::Workspace { file, .. } => file.rsplit('/').next().unwrap_or(file).to_string(),
         }
     }

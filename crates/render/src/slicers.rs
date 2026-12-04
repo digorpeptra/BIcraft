@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use crate::canvas::{Anchor, Base, Canvas, Rgb, Text, poly, svg_path};
 use crate::charts::Bx;
-use crate::data::{Ctx, Dataset, Fmt, PT, arr, cmp_raw, get, key_of, sel_key, sk};
+use crate::data::{Ctx, Dataset, Fmt, PT, arr, clampf, cmp_raw, fin, get, key_of, sel_key, sk};
 use crate::fmt::{fmt_cell, is_iso_date, iso_days};
 use crate::fonts::Font;
 use crate::hits::{HitAction, HitShape};
@@ -93,23 +93,33 @@ struct Pal {
     item: Rgb,
     on: Rgb,
     value: Rgb,
+    /// The items' and the header's text size (px) and background (`items`, `header`).
+    item_px: f32,
+    head_px: f32,
+    item_bg: Option<Rgb>,
+    head_bg: Option<Rgb>,
 }
 
-fn pal(ctx: &Ctx<'_>) -> Pal {
-    if ctx.classic {
-        Pal {
-            header: HEADER_C,
-            item: ITEM_C,
-            on: BOX_ON_C,
-            value: HEADER_C,
-        }
+/// The slicer's colours: the look's, then the report's `items` and `header` formatting
+/// (`format.slicer_items`, `format.slicer_header`: color, background, font_size).
+fn pal(ctx: &Ctx<'_>, st: &State) -> Pal {
+    let base = if ctx.classic {
+        (HEADER_C, ITEM_C, BOX_ON_C, HEADER_C)
     } else {
-        Pal {
-            header: ctx.fg,
-            item: ctx.fg,
-            on: ctx.fg,
-            value: ctx.fg,
-        }
+        (ctx.fg, ctx.fg, ctx.fg, ctx.fg)
+    };
+    let (it, hd) = (get(&st.look, "slicer_items"), get(&st.look, "slicer_header"));
+    let size = |v: &Value, d: f32| fin(get(v, "font_size")).map_or(d, |p| clampf(p as f32, 5.0, 60.0) * PT);
+    let item = Rgb::from_value(get(it, "color")).unwrap_or(base.1);
+    Pal {
+        header: Rgb::from_value(get(hd, "color")).unwrap_or(base.0),
+        item,
+        on: if get(it, "color").is_null() { base.2 } else { item },
+        value: Rgb::from_value(get(it, "color")).unwrap_or(base.3),
+        item_px: size(it, 10.0 * PT),
+        head_px: size(hd, 9.0 * PT),
+        item_bg: Rgb::from_value(get(it, "background")),
+        head_bg: Rgb::from_value(get(hd, "background")),
     }
 }
 
@@ -140,6 +150,8 @@ struct State {
     /// A what-if parameter's default value (the single-value slider with nothing selected).
     default: Value,
     relative: Value,
+    /// The visual's format (its `slicer_items` and `slicer_header`).
+    look: Value,
 }
 
 fn state(v: &Value, default_mode: &str) -> State {
@@ -170,6 +182,7 @@ fn state(v: &Value, default_mode: &str) -> State {
         domain: get(sl, "domain").clone(),
         default: get(sl, "default").clone(),
         relative: get(sl, "relative").clone(),
+        look: get(v, "format").clone(),
     }
 }
 
@@ -251,11 +264,14 @@ pub fn slicer_v2(
         "" => names.join(", "),
         t => t.to_string(),
     };
-    let p = pal(ctx);
+    let p = pal(ctx, &st);
     let mut top = 0.0f32;
     // the header: 12 px black (Desktop 2.158 computed style)
     if st.header_show.unwrap_or(!f.titled) && !header.is_empty() {
-        let hf = Font::new(&ctx.font, 9.0 * PT);
+        if let Some(c) = p.head_bg {
+            cv.rect(0.0, 0.0, b.w, 17.0, c, 1.0);
+        }
+        let hf = Font::new(&ctx.font, p.head_px);
         let t = ctx.fonts.fit(&hf, &header, (b.w - 9.0).max(0.0));
         base_text(cv, ctx, &t, hf, p.header, 9.0, 13.7, Anchor::Start);
         top = 17.0;
@@ -308,7 +324,7 @@ pub fn slicer_v2(
                 c.fmt.clear();
             }
             let fmt = |x: &Value| fmt_cell(x, dcf.as_ref(), &ctx.loc, false);
-            relative(cv, ctx, b, top, &st.relative, &fmt)
+            relative(cv, ctx, b, top, &st, &fmt)
         }
         _ => {
             let level2 = ds.cols.len() > 1;
@@ -390,10 +406,13 @@ fn list(
     labels: &[String],
     hierarchy: bool,
 ) {
-    let p = pal(ctx);
+    let p = pal(ctx, st);
     let w = words(ctx);
-    let fnt = Font::new(&ctx.font, 10.0 * PT);
+    let fnt = Font::new(&ctx.font, p.item_px);
     let (bx, bs, pitch) = (7.7f32, 13.3f32, 19.0f32);
+    if let Some(c) = p.item_bg {
+        cv.rect(0.0, top, b.w, (b.h - top).max(0.0), c, 1.0);
+    }
     // with the header (17 px), the first box starts at 22.3
     let mut y = top + 5.3;
     if st.search_box || !st.search.is_empty() {
@@ -471,8 +490,8 @@ fn list(
 
 #[allow(clippy::too_many_arguments)]
 fn tiles(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, top: f32, st: &State, vals: &[Value], labels: &[String]) {
-    let p = pal(ctx);
-    let fnt = Font::new(&ctx.font, 10.0 * PT);
+    let p = pal(ctx, st);
+    let fnt = Font::new(&ctx.font, p.item_px);
     let (x0, x1) = (18.5f32, (b.w - 17.5).max(19.5));
     let y0 = top + 2.0;
     let th = (b.h - y0 + 1.0).max(8.0);
@@ -484,6 +503,8 @@ fn tiles(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, top: f32, st: &State, vals: &[Va
         let on = st.is_on(x);
         if on {
             cv.rect(tx + 0.8, y0, pitch - 1.6, th, TILE_ON_C, 1.0);
+        } else if let Some(c) = p.item_bg {
+            cv.rect(tx + 0.8, y0, pitch - 1.6, th, c, 1.0);
         }
         let shape = HitShape::Rect {
             x: tx + 0.8,
@@ -514,7 +535,7 @@ fn tiles(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, top: f32, st: &State, vals: &[Va
 
 #[allow(clippy::too_many_arguments)]
 fn dropdown(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, top: f32, st: &State, vals: &[Value], labels: &[String]) {
-    let p = pal(ctx);
+    let p = pal(ctx, st);
     let w = words(ctx);
     let picked: Vec<&String> = vals
         .iter()
@@ -543,10 +564,10 @@ fn dropdown(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, top: f32, st: &State, vals: &
         bw - 1.0,
         bh - 1.0,
         0.0,
-        None,
+        p.item_bg.map(|c| (c, 1.0)),
         Some((INPUT_BORDER_C, 1.0, None)),
     );
-    let fnt = Font::new(&ctx.font, 10.0 * PT);
+    let fnt = Font::new(&ctx.font, p.item_px);
     let t = ctx.fonts.fit(&fnt, &text, (bw - 34.0).max(0.0));
     base_text(cv, ctx, &t, fnt, p.item, x0 + 6.0, y0 + 20.6, Anchor::Start);
     chevron_down(cv, x0 + bw - 18.3, y0 + 11.6, 12.0, 6.0, CHEVRON_C, 1.0);
@@ -589,7 +610,7 @@ fn range(
     vals: &[Value],
     fmt: &dyn Fn(&Value) -> String,
 ) {
-    let p = pal(ctx);
+    let p = pal(ctx, st);
     let mut sorted: Vec<Value> = vals.to_vec();
     sorted.sort_by(cmp_raw);
     // the column's exact bounds when the snapshot gives them, else those of the rows it holds
@@ -609,7 +630,7 @@ fn range(
     };
     let from = shown("from").unwrap_or_else(|| lo_v.clone());
     let to = shown("to").unwrap_or_else(|| hi_v.clone());
-    let fnt = Font::new(&ctx.font, 10.0 * PT);
+    let fnt = Font::new(&ctx.font, p.item_px);
     let (t0, t1) = (fmt(&from), fmt(&to));
     // two inputs side by side, sized to their text (at least 73 px)
     let gap = 6.7f32;
@@ -711,7 +732,7 @@ fn single(
     name: &str,
     fmt: &dyn Fn(&Value) -> String,
 ) {
-    let p = pal(ctx);
+    let p = pal(ctx, st);
     let mut seen = HashSet::new();
     let mut vals: Vec<Value> = Vec::new();
     for r in rows {
@@ -737,7 +758,7 @@ fn single(
         .or_else(|| vals.first().cloned())
         .unwrap_or(Value::Null);
     // the value box, sized to its text (at least 73 px)
-    let fnt = Font::new(&ctx.font, 10.0 * PT);
+    let fnt = Font::new(&ctx.font, p.item_px);
     let text = fmt(&value);
     let iw = (ctx.fonts.measure(&fnt, &text) + 16.0)
         .max(72.7)
@@ -859,8 +880,9 @@ fn period_word(p: &str, fr: bool, this: bool) -> Option<&'static str> {
 
 /// `rel`: the snapshot's `relative` settings (`{range, duration, period}`), absent before one is
 /// chosen (Desktop then shows "Last", 1 and an empty period).
-fn relative(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, top: f32, rel: &Value, fmt: &dyn Fn(&Value) -> String) {
-    let p = pal(ctx);
+fn relative(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, top: f32, st: &State, fmt: &dyn Fn(&Value) -> String) {
+    let rel = &st.relative;
+    let p = pal(ctx, st);
     let w = words(ctx);
     let fnt = Font::new(&ctx.font, 9.0 * PT);
     let (y0, ih) = (top + inset(top), 25.3f32);

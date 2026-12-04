@@ -3,7 +3,7 @@
 //! from the live viewer (`crates/view/src/page.html`: `renderCtx`, `visFormat`, `dataset`,
 //! `chartData`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
@@ -175,6 +175,23 @@ pub fn cmp_raw(a: &Value, b: &Value) -> std::cmp::Ordering {
     x.to_lowercase().cmp(&y.to_lowercase()).then(x.cmp(&y))
 }
 
+/// Orders two values of column `c`: by their model sort-by keys when the column has them (a
+/// value without one after those with one), then as `cmp_raw`.
+pub fn cmp_col(c: Option<&Col>, a: &Value, b: &Value) -> std::cmp::Ordering {
+    if let Some(keys) = c.and_then(|c| c.sort_keys.as_ref()) {
+        let o = match (keys.get(&key_of(a)), keys.get(&key_of(b))) {
+            (Some(x), Some(y)) => cmp_raw(x, y),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        };
+        if o.is_ne() {
+            return o;
+        }
+    }
+    cmp_raw(a, b)
+}
+
 // --- context -------------------------------------------------------------------------------
 
 /// Theme, culture and model formats, resolved once per render.
@@ -206,6 +223,8 @@ pub struct Ctx<'a> {
     /// Column format strings (`Long Date`, `#,0.00`): a column field and its implicit measures
     /// (other than the counts) display with them, as in Desktop.
     col_fmts: HashMap<(String, String), String>,
+    /// The measures and columns with the Image URL data category: their values are images.
+    images: HashSet<(String, String)>,
     /// The report's pages, for page navigators.
     pub pages: Vec<NavPage>,
     /// The report's bookmarks in their order (the snapshot's `bookmarks`), for bookmark
@@ -215,6 +234,9 @@ pub struct Ctx<'a> {
     pub bookmark: String,
     /// No theme: Desktop's classic look (light grey regular titles).
     pub classic: bool,
+    /// The theme's `title` text class (`font_face`, `font_size` pt, `color`): visual titles
+    /// that set none of these take them.
+    pub title_class: Value,
     /// The snapshot's UI phrases (`ui.strings`: blank, total, and, all…), in Desktop's UI
     /// language (M10.2).
     strings: Value,
@@ -298,6 +320,8 @@ impl<'a> Ctx<'a> {
         let mut fmts_by_name = HashMap::new();
         let mut types = HashMap::new();
         let mut col_fmts = HashMap::new();
+        let mut images = HashSet::new();
+        let image_url = |v: &Value| sk(v, "data_category").eq_ignore_ascii_case("ImageUrl");
         let mut n = 0usize;
         'outer: for tb in arr(get(model, "tables")) {
             let tn = sk(tb, "name").to_string();
@@ -307,6 +331,9 @@ impl<'a> Ctx<'a> {
                     break 'outer;
                 }
                 let (mn, f) = (sk(m, "name"), sk(m, "format_string"));
+                if image_url(m) {
+                    images.insert((tn.clone(), mn.to_string()));
+                }
                 if mn.is_empty() || f.is_empty() {
                     continue;
                 }
@@ -319,6 +346,9 @@ impl<'a> Ctx<'a> {
                 n += 1;
                 if n > 60_000 {
                     break 'outer;
+                }
+                if image_url(c) {
+                    images.insert((tn.clone(), sk(c, "name").to_string()));
                 }
                 types.insert(
                     (tn.clone(), sk(c, "name").to_string()),
@@ -366,6 +396,7 @@ impl<'a> Ctx<'a> {
             bg,
             fg,
             classic,
+            title_class: get(get(t, "text_classes"), "title").clone(),
             strings: get(get(snap, "ui"), "strings").clone(),
             ui_lang: sk(get(snap, "ui"), "strings_language").chars().take(20).collect(),
             fg2: if default {
@@ -407,6 +438,7 @@ impl<'a> Ctx<'a> {
             fmts_by_name,
             types,
             col_fmts,
+            images,
             pages,
             bookmarks,
             bookmark,
@@ -504,6 +536,11 @@ pub struct Col {
     pub func: String,
     /// A sparkline column's look (its cells are drawn as small charts).
     pub spark: Option<SparkStyle>,
+    /// A grouping column ordered by a model sort-by column: each value's sort key (by
+    /// `key_of`), from the engine's `sort_keys`.
+    pub sort_keys: Option<std::sync::Arc<HashMap<String, Value>>>,
+    /// An Image URL measure or column: its cells draw the image their URL holds.
+    pub image: bool,
 }
 
 impl Col {
@@ -531,6 +568,18 @@ impl Col {
 }
 
 pub fn is_num_col(c: &Col, rows: &[Vec<Value>], i: usize) -> bool {
+    // a measure's type is not known before it runs: one that returns text is text
+    let text_values = || {
+        rows.iter()
+            .take(20)
+            .filter_map(|r| r.get(i))
+            .find(|x| !x.is_null())
+            .and_then(Value::as_str)
+            .is_some_and(|s| !crate::fmt::is_iso_date(s))
+    };
+    if c.kind == "measure" && text_values() {
+        return false;
+    }
     if !c.typ.is_empty() || c.kind == "measure" || c.kind == "aggregation" {
         return c.is_num_type();
     }
@@ -652,6 +701,8 @@ fn field_col(f: &Value, ctx: &Ctx<'_>) -> Col {
         fmt,
         func: func.to_string(),
         spark: None,
+        sort_keys: None,
+        image: matches!(kind, "measure" | "column") && ctx.images.contains(&(t.to_string(), n.to_string())),
     }
 }
 
@@ -683,6 +734,8 @@ fn data_col(c: &Value, fields: &[Value], ctx: &Ctx<'_>) -> Col {
             fmt: ctx.fmts_by_name.get(name).cloned().unwrap_or_default(),
             func: String::new(),
             spark: None,
+            sort_keys: None,
+            image: false,
         },
     };
     let rc = match role_class(role) {
@@ -722,15 +775,31 @@ fn data_col(c: &Value, fields: &[Value], ctx: &Ctx<'_>) -> Col {
         // a data column's own format wins (a "Show value as" percentage: `0.00%`)
         fmt: if sk(c, "format_string").is_empty() {
             base.fmt
+        } else if get(c, "visual_format") == &Value::Bool(true) {
+            // the visual's own format for the field: a lowercase `m` is minutes there
+            crate::fmt::visual_date_format(&clip(sk(c, "format_string"), 200)).into_owned()
         } else {
             clip(sk(c, "format_string"), 200)
         },
         func: base.func,
+        image: base.image,
         spark: (sk(c, "kind") == "sparkline").then(|| SparkStyle {
             x_name: clip(sk(c, "x_name"), 200),
             y_name: clip(sk(c, "y_name"), 200),
             ..SparkStyle::of(get(c, "sparkline"))
         }),
+        sort_keys: {
+            let pairs = arr(get(c, "sort_keys"));
+            (!pairs.is_empty()).then(|| {
+                std::sync::Arc::new(
+                    pairs
+                        .iter()
+                        .take(5000)
+                        .filter_map(|p| Some((key_of(p.get(0)?), p.get(1)?.clone())))
+                        .collect(),
+                )
+            })
+        },
     }
 }
 
@@ -872,6 +941,9 @@ pub struct Dataset {
     pub total_rows: Option<usize>,
     /// `data.highlights`: the highlighted part of each row (a selection in another visual).
     pub hl: Option<Vec<Vec<Value>>>,
+    /// `data.row_colors`: colours a conditional format sets row by row on a property of
+    /// BIcraft's own visuals (`object.property` to one `#RRGGBB` or `None` per row).
+    pub row_colors: std::collections::BTreeMap<String, Vec<Option<String>>>,
     /// `data.error_bars`: each error bar's series column and its bounds per row.
     pub errs: Vec<ErrRows>,
 }
@@ -1029,14 +1101,22 @@ pub fn dataset(v: &Value, kind: &str, ctx: &Ctx<'_>) -> Dataset {
                 let bc = Rgb::from_value(get(bar, "color"));
                 let ic = get(s, "icon");
                 let iname = sk(ic, "name");
-                let icon = (!iname.is_empty()
-                    && iname.len() <= 100
-                    && iname
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'))
-                .then(|| {
+                // Icons › Field value: the field's image URL (a `data:` URL, drawn as an image
+                // in a table's text cells only)
+                let iurl = sk(ic, "url");
+                let name = if iurl.starts_with("data:image/") {
+                    Some(iurl)
+                } else {
+                    (!iname.is_empty()
+                        && iname.len() <= 100
+                        && iname
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+                    .then_some(iname)
+                };
+                let icon = name.map(|n| {
                     (
-                        iname.to_string(),
+                        n.to_string(),
                         sk(ic, "position").to_string(),
                         sk(ic, "align").to_string(),
                     )
@@ -1095,6 +1175,7 @@ pub fn dataset(v: &Value, kind: &str, ctx: &Ctx<'_>) -> Dataset {
                     .and_then(|n| usize::try_from(n).ok())
                     .map(|n| n.min(1_000_000)),
                 errs: err_rows(d),
+                row_colors: crate::bvis::fills_of(get(d, "row_colors")),
                 hl: get(d, "highlights").as_array().map(|a| {
                     // as many rows as BIcraft's own visuals read
                     a.iter()
@@ -1457,6 +1538,11 @@ pub struct Axis {
     /// `labelDisplayUnits` (0 auto, 1 none, 1000…).
     pub units: Option<f64>,
     pub gridlines: bool,
+    /// The gridlines' colour, width (px) and style (`gridlineColor`, `gridlineThickness`,
+    /// `gridlineStyle`) when the report or its theme sets them.
+    pub grid_color: Option<Rgb>,
+    pub grid_width: Option<f32>,
+    pub grid_style: String,
     pub color: Option<Rgb>,
     /// The axis title's colour (`titleColor`) when the report sets one.
     pub title_color: Option<Rgb>,
@@ -1502,6 +1588,9 @@ fn axis_of(a: &Value) -> Axis {
         log: get(a, "log") == &Value::Bool(true),
         units: fin(get(a, "display_units")).filter(|u| *u > 0.0),
         gridlines: get(a, "gridlines") != &Value::Bool(false),
+        grid_color: Rgb::from_value(get(a, "gridline_color")),
+        grid_width: fin(get(a, "gridline_width")).map(|w| clampf(w as f32, 0.5, 10.0)),
+        grid_style: clip(&sk(a, "gridline_style").to_ascii_lowercase(), 20),
         color: Rgb::from_value(get(a, "labels_color")),
         title_color: Rgb::from_value(get(a, "title_color")),
         px: fin(get(a, "font_size")).map(|p| clampf(p as f32, 6.0, 40.0) * PT),
@@ -1667,19 +1756,20 @@ pub fn vis_format(v: &Value, kind: &str, ctx: &Ctx<'_>) -> Fmt {
     let mut fmt = Fmt {
         title: TitleF {
             show: title_show,
-            size: if get(t, "font_size").is_null() {
-                if ctx.classic { CLASSIC_TITLE_PX } else { 14.0 }
-            } else {
-                clampf(nk(t, "font_size", 10.5) as f32, 5.0, 72.0) * PT
+            size: match (fin(get(t, "font_size")), fin(get(&ctx.title_class, "font_size"))) {
+                (Some(x), _) | (None, Some(x)) => clampf(x as f32, 5.0, 72.0) * PT,
+                (None, None) if ctx.classic => CLASSIC_TITLE_PX,
+                (None, None) => 14.0,
             },
-            color: Rgb::from_value(get(t, "color")).unwrap_or(if ctx.classic {
-                CLASSIC_TITLE
-            } else {
-                ctx.fg
-            }),
+            color: Rgb::from_value(get(t, "color"))
+                .or_else(|| Rgb::from_value(get(&ctx.title_class, "color")))
+                .unwrap_or(if ctx.classic { CLASSIC_TITLE } else { ctx.fg }),
             align: align_of(sk(t, "alignment")),
             font: {
                 let mut f = font_of(t, true);
+                if f.family.is_none() && !sk(&ctx.title_class, "font_face").is_empty() {
+                    f.family = Some(safe_font(sk(&ctx.title_class, "font_face")));
+                }
                 if ctx.classic && f.weight.is_none() {
                     f.weight = Some(400);
                 }
@@ -2135,7 +2225,7 @@ pub fn chart_data(
                 }
             }
         }
-        series.sort_by(|a, b| cmp_raw(&a.raw, &b.raw));
+        series.sort_by(|a, b| cmp_col(cols.get(li), &a.raw, &b.raw));
         let extra: Vec<usize> = vi
             .iter()
             .copied()

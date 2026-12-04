@@ -1,0 +1,229 @@
+//! The cache between refreshes (refresh_cache.rs, gap G126): a project's second refresh reuses
+//! the rows of a query whose definition, options and files did not change, and runs it again
+//! when its file, its M, a parameter it reads or `full` says otherwise; a query reading the clock
+//! always runs.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use serde_json::{Value, json};
+
+use crate::Session;
+use crate::tempdir::TempDir;
+
+fn run(s: &mut Session, id: &str, params: Value) -> Value {
+    s.execute(id, &params)
+        .unwrap_or_else(|e| panic!("{id} {params}: {e}"))
+}
+
+fn escape(p: &Path) -> String {
+    p.display().to_string().replace('\\', "\\\\")
+}
+
+/// Table `A` reads `a.csv` and keeps the rows above the parameter `MinId`; table `Clock` reads the
+/// local clock. Saved as a project, opened again and refreshed once.
+fn fixture(dir: &TempDir) -> (Session, PathBuf) {
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("a.csv"), "Id,Name\n1,x\n2,y\n3,z\n").unwrap();
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Shop"}));
+    run(
+        &mut s,
+        "expression.add",
+        json!({"name": "MinId", "expression": "0 meta [IsParameterQuery=true, Type=\"Number\", IsParameterQueryRequired=true]"}),
+    );
+    let a = format!(
+        "let Source = Csv.Document(File.Contents(\"{}\"), [Delimiter=\",\", Encoding=65001, QuoteStyle=QuoteStyle.Csv]), \
+         Promoted = Table.PromoteHeaders(Source, [PromoteAllScalars=true]), \
+         Typed = Table.TransformColumnTypes(Promoted, {{{{\"Id\", Int64.Type}}, {{\"Name\", type text}}}}), \
+         Kept = Table.SelectRows(Typed, each [Id] > MinId) in Kept",
+        escape(&data.join("a.csv"))
+    );
+    run(
+        &mut s,
+        "table.import",
+        json!({"name": "A", "m": a, "data_root": data}),
+    );
+    run(
+        &mut s,
+        "table.import",
+        json!({"name": "Clock", "m": "let Source = #table(type table [At = datetime], {{DateTime.LocalNow()}}) in Source"}),
+    );
+    let path = dir.join("Shop.pbip");
+    run(&mut s, "file.save_as", json!({"path": path}));
+    let mut s = Session::new();
+    run(&mut s, "file.open", json!({"path": path, "data_root": data}));
+    let first = run(&mut s, "model.refresh", json!({}));
+    assert_eq!(first["reused"], json!([]), "{first}");
+    (s, data)
+}
+
+fn reused(out: &Value) -> Vec<String> {
+    out["reused"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no `reused` in {out}"))
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect()
+}
+
+fn count(s: &mut Session, table: &str) -> Value {
+    let q = run(
+        s,
+        "dax.evaluate",
+        json!({"query": format!("EVALUATE ROW(\"n\", COUNTROWS('{table}'))")}),
+    );
+    q["results"][0]["rows"][0]["[n]"].clone()
+}
+
+#[test]
+fn a_second_refresh_with_nothing_changed_reuses_the_query_and_the_clock_query_runs() {
+    let dir = TempDir::new("refresh-cache-same");
+    let (mut s, _) = fixture(&dir);
+    let out = run(&mut s, "model.refresh", json!({}));
+    // the clock is no stamp: that query always runs
+    assert_eq!(reused(&out), ["A"], "{out}");
+    let row = |name: &str| {
+        out["tables"]
+            .as_array()
+            .and_then(|a| a.iter().find(|t| t["table"] == name))
+            .cloned()
+            .unwrap_or_else(|| panic!("no {name} in {out}"))
+    };
+    assert_eq!(row("A")["reused"], true);
+    assert_eq!(row("Clock")["reused"], false);
+    assert_eq!(count(&mut s, "A"), json!(3));
+    // and again: the entry travels with the snapshot it describes
+    let again = run(&mut s, "model.refresh", json!({}));
+    assert_eq!(reused(&again), ["A"], "{again}");
+}
+
+#[test]
+fn a_touched_file_an_edited_query_a_new_parameter_or_full_runs_it_again() {
+    let dir = TempDir::new("refresh-cache-changed");
+    let (mut s, data) = fixture(&dir);
+    let file = data.join("a.csv");
+
+    // the same bytes, a newer modification time
+    let f = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+    f.set_modified(SystemTime::now() + Duration::from_secs(5))
+        .unwrap();
+    drop(f);
+    let out = run(&mut s, "model.refresh", json!({}));
+    assert_eq!(reused(&out), Vec::<String>::new(), "touched: {out}");
+    assert_eq!(reused(&run(&mut s, "model.refresh", json!({}))), ["A"]);
+
+    // new rows in the file
+    std::fs::write(&file, "Id,Name\n1,x\n2,y\n3,z\n4,w\n").unwrap();
+    let out = run(&mut s, "model.refresh", json!({}));
+    assert!(reused(&out).is_empty(), "rewritten: {out}");
+    assert_eq!(count(&mut s, "A"), json!(4));
+
+    // the parameter the query reads
+    run(
+        &mut s,
+        "expression.set",
+        json!({"name": "MinId", "expression": "2 meta [IsParameterQuery=true, Type=\"Number\", IsParameterQueryRequired=true]"}),
+    );
+    let out = run(&mut s, "model.refresh", json!({}));
+    assert!(reused(&out).is_empty(), "parameter: {out}");
+    assert_eq!(count(&mut s, "A"), json!(2));
+
+    // the query's own M
+    let m = s
+        .model
+        .as_ref()
+        .unwrap()
+        .tables
+        .iter()
+        .find(|t| t.name == "A")
+        .unwrap()
+        .partitions[0]
+        .expression
+        .clone()
+        .unwrap()
+        .replace("[Id] > MinId", "[Id] >= MinId");
+    run(&mut s, "partition.set", json!({"table": "A", "expression": m}));
+    let out = run(&mut s, "model.refresh", json!({}));
+    assert!(reused(&out).is_empty(), "edited M: {out}");
+    assert_eq!(count(&mut s, "A"), json!(3));
+    assert_eq!(reused(&run(&mut s, "model.refresh", json!({}))), ["A"]);
+
+    // a full refresh runs every query
+    let out = run(&mut s, "model.refresh", json!({"full": true}));
+    assert!(reused(&out).is_empty(), "full: {out}");
+    assert_eq!(reused(&run(&mut s, "model.refresh", json!({}))), ["A"]);
+}
+
+#[test]
+fn a_missing_source_or_a_refresh_of_other_tables_never_reuses_stale_rows() {
+    let dir = TempDir::new("refresh-cache-missing");
+    let (mut s, data) = fixture(&dir);
+    // a refresh of another table keeps A and what its rows were read from
+    run(&mut s, "model.refresh", json!({"tables": ["Clock"]}));
+    let out = run(&mut s, "model.refresh", json!({}));
+    assert_eq!(reused(&out), ["A"], "{out}");
+    assert_eq!(out["written"], true, "the clock query ran: {out}");
+    // only A, unchanged: the snapshot already holds it and is not written again
+    let snapshot = std::path::PathBuf::from(out["path"].as_str().unwrap());
+    let before = std::fs::metadata(&snapshot).unwrap().modified().unwrap();
+    let out = run(&mut s, "model.refresh", json!({"tables": ["A"]}));
+    assert_eq!(
+        (reused(&out), &out["written"]),
+        (vec!["A".to_string()], &json!(false)),
+        "{out}"
+    );
+    assert_eq!(std::fs::metadata(&snapshot).unwrap().modified().unwrap(), before);
+    assert_eq!(count(&mut s, "A"), json!(3));
+    // the file gone: the query runs again (and fails), nothing is reused
+    std::fs::remove_file(data.join("a.csv")).unwrap();
+    assert!(s.execute("model.refresh", &json!({})).is_err());
+}
+
+#[test]
+fn a_pbix_keeps_the_storage_of_an_unchanged_query_and_is_not_written_when_nothing_changed() {
+    let dir = TempDir::new("refresh-cache-pbix");
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let file = data.join("a.csv");
+    std::fs::write(&file, "Id,Name\n1,x\n2,y\n").unwrap();
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Shop"}));
+    let a = format!(
+        "let Source = Csv.Document(File.Contents(\"{}\"), [Delimiter=\",\", Encoding=65001, QuoteStyle=QuoteStyle.Csv]), \
+         Promoted = Table.PromoteHeaders(Source, [PromoteAllScalars=true]), \
+         Typed = Table.TransformColumnTypes(Promoted, {{{{\"Id\", Int64.Type}}, {{\"Name\", type text}}}}) in Typed",
+        escape(&file)
+    );
+    run(
+        &mut s,
+        "table.import",
+        json!({"name": "A", "m": a, "data_root": data}),
+    );
+    let path = dir.join("Shop.pbix");
+    run(&mut s, "file.save_as", json!({"path": path}));
+    let mut s = Session::new();
+    run(&mut s, "file.open", json!({"path": path, "data_root": data}));
+    let first = run(&mut s, "model.refresh", json!({}));
+    assert_eq!(first["reused"], json!([]), "{first}");
+    let written = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let out = run(&mut s, "model.refresh", json!({}));
+    assert_eq!(reused(&out), ["A"], "{out}");
+    assert_eq!(out["tables"], json!([]), "{out}");
+    assert_eq!(out["written"], false, "{out}");
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().modified().unwrap(),
+        written,
+        "not written"
+    );
+    assert_eq!(count(&mut s, "A"), json!(2));
+    // new rows: the query runs again
+    std::fs::write(&file, "Id,Name\n1,x\n2,y\n3,z\n").unwrap();
+    let out = run(&mut s, "model.refresh", json!({}));
+    assert!(reused(&out).is_empty(), "{out}");
+    assert_eq!(count(&mut s, "A"), json!(3));
+    assert_eq!(reused(&run(&mut s, "model.refresh", json!({}))), ["A"]);
+    let out = run(&mut s, "model.refresh", json!({"full": true}));
+    assert!(reused(&out).is_empty(), "full: {out}");
+}

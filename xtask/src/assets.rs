@@ -1,7 +1,8 @@
 //! `cargo xtask assets`: every asset the project includes has a row in `ATTRIBUTION.md`
 //! (AGENTS.md §2).
 //!
-//! The files checked: everything under `assets/`, `crates/render/geo/` (the bundled map data) and
+//! The files checked: everything under `assets/`, `crates/lucide/vendor/` (the vendored icons),
+//! `crates/render/geo/` (the bundled map data) and
 //! `docs/images/` (the README's screenshots), the fonts the app and the renderer bundle
 //! (`crates/ui/fonts/`, `crates/render/fonts/`), and the UI's icons, which are drawn in code
 //! (`crates/ui/src/icons.rs`, and the drawings of BIcraft's visuals, `crates/visuals/src/icons.rs`).
@@ -22,9 +23,14 @@
 
 use std::path::Path;
 
-/// Folders whose every file is an asset (the renderer's bundled map data and the README's images
-/// included).
-const ASSET_DIRS: &[&str] = &["assets", "crates/render/geo", "docs/images"];
+/// Folders whose every file is an asset (the vendored icons, the renderer's bundled map data and
+/// the README's images included).
+const ASSET_DIRS: &[&str] = &[
+    "assets",
+    "crates/lucide/vendor",
+    "crates/render/geo",
+    "docs/images",
+];
 /// Folders whose font files are bundled.
 const FONT_DIRS: &[&str] = &["crates/ui/fonts", "crates/render/fonts"];
 const FONT_EXTS: &[&str] = &["ttf", "otf", "ttc", "woff", "woff2"];
@@ -39,7 +45,7 @@ pub fn cmd() -> Result<(), String> {
     let problems = check(&attribution, &files);
     if problems.is_empty() {
         println!(
-            "assets: {} files under assets/ and docs/images/, the map data, the bundled fonts and the UI's icons, each with an ATTRIBUTION.md row",
+            "assets: {} files under assets/ and docs/images/, the vendored icons, the map data, the bundled fonts and the UI's icons, each with an ATTRIBUTION.md row",
             files.len()
         );
         return Ok(());

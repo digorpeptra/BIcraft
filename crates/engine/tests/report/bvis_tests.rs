@@ -251,6 +251,30 @@ pub(crate) fn cases() -> Vec<(&'static str, &'static str, Value, Value, f64, f64
             240.0,
         ),
         (
+            "format_dumbbell",
+            "dumbbell",
+            json!({"columns": [
+                col("category", "Site", json!(["North", "South"])),
+                {"role": "start", "name": "Rate", "format": "0.0", "values": [39.8123, 12.0]},
+                {"role": "end", "name": "Rate", "format": "0.0", "values": [41.25, 2365.4]}
+            ]}),
+            json!({}),
+            420.0,
+            220.0,
+        ),
+        (
+            "format_slope",
+            "dumbbell",
+            json!({"columns": [
+                col("category", "Site", json!(["North", "South"])),
+                {"role": "start", "name": "Cost", "format": "#,0", "values": [1234.56, 99.4]},
+                {"role": "end", "name": "Cost", "format": "#,0", "values": [2365.4, 120.0]}
+            ]}),
+            json!({"style": {"slope": true}}),
+            420.0,
+            240.0,
+        ),
+        (
             "text_dumbbell_hidden",
             "dumbbell",
             pairs.clone(),
@@ -506,6 +530,62 @@ pub(crate) fn cases() -> Vec<(&'static str, &'static str, Value, Value, f64, f64
             120.0,
         ),
         ("bullet_narrow", "bullet", bullets.clone(), json!({}), 120.0, 90.0),
+        // the Format pane's bullet styling: band colour and opacity, bar thickness, target tick
+        (
+            "bullet_styled",
+            "bullet",
+            bullets.clone(),
+            json!({"bands": {"color": "#7B61FF", "opacity": 60}, "bar": {"thickness": 60},
+                   "target": {"width": 5, "length": 100}, "style": {"card": false}}),
+            360.0,
+            160.0,
+        ),
+        // a one-row bullet in a 32 px frame with its value axis hidden still draws
+        (
+            "bullet_small_no_axis",
+            "bullet",
+            json!({"columns": [col("value", "Peak", json!([0.8])), col("target", "Goal", json!([1]))]}),
+            json!({"$text": {"y": {"show": false}}, "style": {"card": false}}),
+            220.0,
+            32.0,
+        ),
+        // ratios to a target of 1: the axis reads percentages
+        (
+            "bullet_percent",
+            "bullet",
+            json!({"columns": [
+                col("category", "Priority", json!(["P1", "P2"])),
+                col("value", "Within target", json!([0.92, 1.1])),
+                col("target", "Goal", json!([1, 1]))
+            ]}),
+            json!({"labels": {"show": true}}),
+            360.0,
+            120.0,
+        ),
+        (
+            "bullet_percent_fr",
+            "bullet",
+            json!({"locale": "fr-FR", "columns": [
+                col("value", "Dans la cible", json!([0.92])),
+                col("target", "Objectif", json!([1]))
+            ]}),
+            json!({}),
+            360.0,
+            80.0,
+        ),
+        // the value colour set row by row by a conditional format (a measure)
+        (
+            "bullet_fx",
+            "bullet",
+            json!({"columns": [
+                col("category", "Site", json!(["A", "B", "C"])),
+                col("value", "Peak", json!([5, 9, 7])),
+                col("target", "Goal", json!([8, 8, 8]))
+            ], "fills": {"colors.value": ["#B4540A", null, "#2B6A94"]}}),
+            json!({"colors": {"value": "#123456"}}),
+            360.0,
+            160.0,
+        ),
         (
             "bullet_vertical",
             "bullet",
@@ -527,6 +607,72 @@ pub(crate) fn cases() -> Vec<(&'static str, &'static str, Value, Value, f64, f64
             220.0,
         ),
         ("box_groups", "box_plot", boxes.clone(), json!({}), 360.0, 240.0),
+        // every drawn colour has its format option (G146, 2026-12-03)
+        (
+            "box_colors",
+            "box_plot",
+            boxes.clone(),
+            json!({"colors": {"median": "#AA0001", "mean": "#AA0002", "outliers": "#AA0003", "grid": "#AA0004"}}),
+            360.0,
+            240.0,
+        ),
+        (
+            "hist_colors",
+            "histogram",
+            hist.clone(),
+            json!({"bins": {"count": 8, "density": true, "curve": true}, "colors": {"curve": "#AA0005", "grid": "#AA0006"}}),
+            360.0,
+            220.0,
+        ),
+        (
+            "dumbbell_colors",
+            "dumbbell",
+            json!({"columns": pairs["columns"].clone(), "fills": {"colors.start": ["#AA0007", null, null, null], "colors.end": [null, "#AA0008", null, null]}}),
+            json!({"colors": {"grid": "#AA0009"}}),
+            360.0,
+            200.0,
+        ),
+        // the value axis's card: a range widened to show every value, gridlines off, a title (G146, 2026-12-03)
+        (
+            "hist_axis",
+            "histogram",
+            hist.clone(),
+            json!({"bins": {"count": 8}, "axis": {"end": 50, "gridlines": false, "title": true}, "colors": {"grid": "#AB0001"}}),
+            360.0,
+            220.0,
+        ),
+        (
+            "box_axis",
+            "box_plot",
+            boxes.clone(),
+            json!({"axis": {"start": -100, "end": 50, "gridlines": false, "title": true}, "colors": {"grid": "#AB0002"}}),
+            360.0,
+            240.0,
+        ),
+        (
+            "box_axis_horizontal",
+            "box_plot",
+            boxes.clone(),
+            json!({"box": {"horizontal": true}, "axis": {"end": 300, "title": true}}),
+            360.0,
+            220.0,
+        ),
+        (
+            "dumbbell_axis",
+            "dumbbell",
+            pairs.clone(),
+            json!({"axis": {"start": 0, "end": 100, "gridlines": false}, "colors": {"grid": "#AB0003"}}),
+            400.0,
+            200.0,
+        ),
+        (
+            "slope_axis",
+            "dumbbell",
+            pairs.clone(),
+            json!({"style": {"slope": true}, "axis": {"start": 0, "end": 100}}),
+            360.0,
+            240.0,
+        ),
         // notches, violins and both (G110, 2026-12-02)
         (
             "box_notch",
@@ -866,6 +1012,258 @@ fn french_layouts_write_french_marks() {
     );
 }
 
+/// The bullet's styling (G146, from the report templates): every defect is listed, not only the
+/// first.
+#[test]
+fn bullets_take_their_styling_small_frames_percent_scales_and_conditional_colours() {
+    let r = rust_results();
+    let prims = |name: &str| r[name].as_array().unwrap().clone();
+    let mut errors: Vec<String> = Vec::new();
+    let mut check = |ok: bool, what: String| {
+        if !ok {
+            errors.push(what);
+        }
+    };
+    // two band fields and the maximum: three bands in the value's colour, translucent, the
+    // lowest the most opaque (no opaque grey track)
+    let bands: Vec<f64> = prims("bullet_bands")
+        .iter()
+        .filter(|p| p["t"] == "rect" && p["fill"] == "#000000" && p["opacity"].as_f64().unwrap_or(1.0) < 1.0)
+        .map(|p| p["opacity"].as_f64().unwrap())
+        .collect();
+    check(
+        bands.len() == 3 && bands.windows(2).all(|w| w[0] > w[1]),
+        format!("default bands: translucent value colour, lighter band by band: {bands:?}"),
+    );
+    // the styling: bands in their colour at 60 % for the lowest, the bar 60 % of the band's
+    // thickness, the target 5 px wide over the whole band, no card
+    let styled = prims("bullet_styled");
+    let band_h = styled
+        .iter()
+        .find(|p| p["t"] == "rect" && p["fill"] == "#7B61FF" && p["opacity"] == 0.6)
+        .and_then(|p| p["h"].as_f64());
+    check(band_h.is_some(), "no band in the band colour at 60 %".into());
+    let band_h = band_h.unwrap_or(f64::NAN);
+    let bar_h = styled
+        .iter()
+        .find(|p| p["t"] == "rect" && p["fill"] == "#4A5BE8" && p["role"] != "card")
+        .and_then(|p| p["h"].as_f64())
+        .unwrap_or(f64::NAN);
+    check(
+        (bar_h / band_h - 0.6).abs() < 0.01,
+        format!("bar thickness {bar_h} of the band's {band_h}, not 60 %"),
+    );
+    let tick = styled.iter().find(|p| p["t"] == "line" && p["width"] == 5.0);
+    check(
+        tick.is_some_and(|t| {
+            (t["y2"].as_f64().unwrap_or(0.0) - t["y1"].as_f64().unwrap_or(0.0) - band_h).abs() < 0.01
+        }),
+        format!("no 5 px target tick over the band's whole thickness: {tick:?}"),
+    );
+    check(
+        !styled.iter().any(|p| p["role"] == "card"),
+        "a card although style.card is off".into(),
+    );
+    // a 32 px frame without its value axis: the bands, the bar and the target, no tick text
+    let small = prims("bullet_small_no_axis");
+    check(
+        small.iter().filter(|p| p["t"] == "rect").count() >= 2
+            && small.iter().filter(|p| p["t"] == "text").count() == 0,
+        format!("a 32 px bullet without its axis draws its bands and bar only: {small:?}"),
+    );
+    // ratios to a target of 1: the ticks and labels are percentages
+    let texts: Vec<String> = prims("bullet_percent")
+        .iter()
+        .filter(|p| p["t"] == "text")
+        .map(|p| p["text"].as_str().unwrap_or("").to_string())
+        .collect();
+    check(
+        texts.iter().any(|t| t == "100%") && texts.iter().any(|t| t == "92%"),
+        format!("a scale of ratios to 1 reads as percentages: {texts:?}"),
+    );
+    let fr = prims("bullet_percent_fr");
+    check(
+        fr.iter().any(|p| p["text"] == "100\u{a0}%"),
+        "a French percent scale writes a no-break space before the sign".into(),
+    );
+    // the conditional colours where set, the format pane's colour elsewhere
+    let fx = prims("bullet_fx");
+    for c in ["#B4540A", "#2B6A94", "#123456"] {
+        let n = fx
+            .iter()
+            .filter(|p| p["t"] == "rect" && p["fill"] == c && p["opacity"] == 1.0)
+            .count();
+        check(n == 1, format!("{n} value bars in {c}, not 1"));
+    }
+    assert!(
+        errors.is_empty(),
+        "{}",
+        errors.join(
+            "
+"
+        )
+    );
+}
+
+/// Every colour the four visuals draw has its format option, and the dumbbell's dots take a
+/// measure's colours row by row (G146): every defect listed.
+#[test]
+fn every_drawn_colour_has_its_option() {
+    let r = rust_results();
+    let mut errors = Vec::new();
+    let has = |name: &str, c: &str| {
+        r[name]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["fill"] == c || p["stroke"] == c)
+            .count()
+    };
+    for (name, c, what) in [
+        ("box_colors", "#AA0001", "the median"),
+        ("box_colors", "#AA0002", "the mean"),
+        ("box_colors", "#AA0003", "the outliers"),
+        ("box_colors", "#AA0004", "the gridlines"),
+        ("hist_colors", "#AA0005", "the density curve"),
+        ("hist_colors", "#AA0006", "the gridlines"),
+        ("dumbbell_colors", "#AA0009", "the gridlines"),
+    ] {
+        if has(name, c) == 0 {
+            errors.push(format!("{name}: {what} not in {c}"));
+        }
+    }
+    for (c, what) in [("#AA0007", "France's start"), ("#AA0008", "Germany's end")] {
+        if has("dumbbell_colors", c) != 1 {
+            errors.push(format!("dumbbell_colors: {what} not in its row colour {c}"));
+        }
+    }
+    assert!(
+        errors.is_empty(),
+        "{}",
+        errors.join(
+            "
+"
+        )
+    );
+}
+
+/// The histogram, box plot and dumbbell take their value axis's range (widened where it would
+/// hide a value), gridlines and title from the `axis` card (G146).
+#[test]
+fn the_value_axis_takes_its_range_gridlines_and_title() {
+    let r = rust_results();
+    let prims = |name: &str| r[name].as_array().unwrap().clone();
+    let texts = |name: &str| -> Vec<String> {
+        prims(name)
+            .iter()
+            .filter(|p| p["t"] == "text")
+            .map(|p| p["text"].as_str().unwrap_or("").to_string())
+            .collect()
+    };
+    let mut errors = Vec::new();
+    for (name, grid) in [
+        ("hist_axis", "#AB0001"),
+        ("box_axis", "#AB0002"),
+        ("dumbbell_axis", "#AB0003"),
+    ] {
+        if prims(name).iter().any(|p| p["stroke"] == grid) {
+            errors.push(format!("{name}: gridlines drawn though turned off"));
+        }
+    }
+    for (name, want) in [
+        ("hist_axis", "50"),
+        ("dumbbell_axis", "0"),
+        ("dumbbell_axis", "100"),
+    ] {
+        if !texts(name).iter().any(|t| t == want) {
+            errors.push(format!(
+                "{name}: no tick {want} at the range's bound: {:?}",
+                texts(name)
+            ));
+        }
+    }
+    for (name, title) in [
+        ("hist_axis", "Amount"),
+        ("box_axis", "Amount"),
+        ("box_axis_horizontal", "Amount"),
+    ] {
+        if !texts(name).iter().any(|t| t == title) {
+            errors.push(format!("{name}: no axis title {title}"));
+        }
+    }
+    if !prims("box_axis")
+        .iter()
+        .any(|p| p["t"] == "text" && p["text"] == "Amount" && p["rotate"].as_f64() == Some(-90.0))
+    {
+        errors.push("box_axis: the vertical value axis's title is not turned".into());
+    }
+    // an end below the largest value (250) is moved out: nothing above the plot
+    if prims("box_axis")
+        .iter()
+        .any(|p| p["t"] == "circle" && p["cy"].as_f64().unwrap_or(0.0) < 0.0)
+    {
+        errors.push("box_axis: the range hides the outlier".into());
+    }
+    // a range from 0 to 100 lifts the slope's lowest point off the bottom
+    let lowest = |name: &str| {
+        prims(name)
+            .iter()
+            .filter(|p| p["t"] == "circle")
+            .map(|p| p["cy"].as_f64().unwrap_or(0.0))
+            .fold(f64::MIN, f64::max)
+    };
+    if lowest("slope_axis") >= lowest("slope") {
+        errors.push("slope_axis: the range does not move the points".into());
+    }
+    assert!(
+        errors.is_empty(),
+        "{}",
+        errors.join(
+            "
+"
+        )
+    );
+}
+
+/// R49: centred edge labels (the last tick, "150%") stay inside the visual, their width taken
+/// with a percent sign as wide as it draws (about 0.86 em, wider than the 0.55 em average).
+#[test]
+fn edge_labels_stay_inside_the_frame() {
+    let r = rust_results();
+    let width = |t: &str, size: f64| -> f64 {
+        t.chars()
+            .map(|c| match c {
+                '%' => 0.86,
+                '\u{a0}' | ' ' => 0.27,
+                _ => 0.56,
+            })
+            .sum::<f64>()
+            * size
+    };
+    let mut errors = Vec::new();
+    for (name, _, _, _, w, _) in cases() {
+        for p in r[name].as_array().unwrap() {
+            if p["t"] != "text" || p["anchor"] != "middle" || p["rotate"].as_f64().unwrap_or(0.0) != 0.0 {
+                continue;
+            }
+            let t = p["text"].as_str().unwrap_or("");
+            if !t.contains('%') {
+                continue;
+            }
+            let (x, size) = (p["x"].as_f64().unwrap_or(0.0), p["size"].as_f64().unwrap_or(0.0));
+            let half = width(t, size) / 2.0;
+            if x + half > w || x - half < 0.0 {
+                errors.push(format!(
+                    "{name}: {t:?} at {x} spans {:.1}..{:.1} of 0..{w}",
+                    x - half,
+                    x + half
+                ));
+            }
+        }
+    }
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+}
+
 #[test]
 fn the_layouts_draw_what_the_data_says() {
     let r = rust_results();
@@ -891,12 +1289,6 @@ fn the_layouts_draw_what_the_data_says() {
         count("bullet_rows", "line", &|p| p["width"] == 3.0),
         2,
         "two targets (one blank)"
-    );
-    // two band fields and the maximum: three bands, the darkest of the last three shades first
-    assert_eq!(
-        count("bullet_bands", "rect", &|p| ["#E2E1DC", "#ECEBE7", "#F5F4F1"]
-            .contains(&p["fill"].as_str().unwrap())),
-        3
     );
     // boxes: Alpha's 250 is an outlier, Gamma has one value
     assert_eq!(count("box_groups", "circle", &|p| p["opacity"] == 0.75), 1);
@@ -1476,6 +1868,190 @@ fn set_bicraft_visual_embeds_converts_and_the_renderer_draws_it() {
     }
 }
 
+/// A bullet's value colour set by a measure (the format pane's fx, G146 from the Energy
+/// template): written as a rule on every data point, read back, evaluated row by row and drawn.
+#[test]
+fn a_bullet_takes_its_value_colour_from_a_measure_row_by_row() {
+    let mut s = session();
+    run(
+        &mut s,
+        "measure.add",
+        json!({"table": "T", "name": "Colour", "expression": "IF(SUM(T[V]) > 100, \"#B4540A\", \"#2B6A94\")"}),
+    );
+    let p = page(&s);
+    let v = add(
+        &mut s,
+        "clusteredColumnChart",
+        json!([{"role": "Category", "field": "T[G]"}, {"role": "Y", "field": "[Total]"}, {"role": "Y", "field": "[Target]"}]),
+        10,
+    );
+    run(
+        &mut s,
+        "visual.set_bicraft_visual",
+        json!({"page": p, "visual": v, "kind": "bullet",
+               "options": {"colors": {"value": {"measure": "[Colour]"}}, "style": {"preset": "minimal"}}}),
+    );
+    // the rule sits on every data point (a data view wildcard), no constant beside it
+    let vis = s.report.as_ref().unwrap().pages[0]
+        .visuals
+        .iter()
+        .find(|x| x.name == v)
+        .unwrap()
+        .clone();
+    let colors = vis.visual_extra["objects"]["colors"].as_array().unwrap().clone();
+    let rule = colors
+        .iter()
+        .find(|e| e["selector"]["data"][0]["dataViewWildcard"].is_object())
+        .unwrap_or_else(|| panic!("no wildcard entry: {colors:?}"));
+    assert_eq!(
+        rule["properties"]["value"]["solid"]["color"]["expr"]["Measure"]["Property"],
+        "Colour"
+    );
+    assert!(
+        !colors
+            .iter()
+            .any(|e| e["selector"].is_null() && !e["properties"]["value"].is_null()),
+        "{colors:?}"
+    );
+    let sv = snap_visual(&s, &v);
+    assert_eq!(
+        sv["bicraft_visual"]["options"]["colors"]["value"],
+        json!({"measure": "[Colour]"})
+    );
+    // evaluated in each row's filters: x sums 30, y 475
+    assert_eq!(
+        sv["data"]["row_colors"]["colors.value"],
+        json!(["#2B6A94", "#B4540A"]),
+        "{}",
+        sv["data"]
+    );
+    // and drawn
+    let fonts = bicraft_render::FontBook::bundled_only();
+    let o = bicraft_render::RenderOptions {
+        system_fonts: false,
+        raw: true,
+        ..bicraft_render::RenderOptions::default()
+    };
+    let img = bicraft_render::render_page(
+        &s.snapshot(),
+        0,
+        &std::collections::HashMap::<String, Vec<u8>>::new(),
+        &fonts,
+        &o,
+    )
+    .unwrap();
+    for (r, g, b) in [(0xB4, 0x54, 0x0A), (0x2B, 0x6A, 0x94)] {
+        let n = img
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| {
+                px[3] == 255
+                    && (i32::from(px[0]) - r).abs() <= 2
+                    && (i32::from(px[1]) - g).abs() <= 2
+                    && (i32::from(px[2]) - b).abs() <= 2
+            })
+            .count();
+        assert!(n > 20, "#{r:02X}{g:02X}{b:02X}: {n} pixels");
+    }
+    // without a category Power BI Desktop 2.160.1151.0 hands the visual no row colour (it draws
+    // the static one): neither does the snapshot
+    run(
+        &mut s,
+        "visual.unbind",
+        json!({"page": p, "visual": v, "role": "category"}),
+    );
+    let sv = snap_visual(&s, &v);
+    assert!(sv["data"]["row_colors"].is_null(), "{}", sv["data"]);
+    run(&mut s, "edit.undo", json!({}));
+    // a constant replaces the rule
+    run(
+        &mut s,
+        "visual.set_bicraft_visual",
+        json!({"page": p, "visual": v, "kind": "bullet", "options": {"colors": {"value": "#123456"}}}),
+    );
+    let sv = snap_visual(&s, &v);
+    assert_eq!(sv["bicraft_visual"]["options"]["colors"]["value"], "#123456");
+    assert!(sv["data"]["row_colors"].is_null(), "{}", sv["data"]);
+    // refused: a measure where the visual reads no row colour, a column, an unknown measure
+    for (opts, want) in [
+        (
+            json!({"colors": {"target": {"measure": "[Colour]"}}}),
+            "takes a measure only on colors.value",
+        ),
+        (json!({"colors": {"value": {"measure": "T[V]"}}}), "not a measure"),
+        (json!({"colors": {"value": {"measure": "[Nope]"}}}), "Nope"),
+    ] {
+        let e = fails(
+            &mut s,
+            "visual.set_bicraft_visual",
+            json!({"page": p, "visual": v, "kind": "bullet", "options": opts}),
+        );
+        assert!(e.contains(want), "{e}");
+    }
+    // the dumbbell's dots take theirs the same way
+    let d = add(
+        &mut s,
+        "clusteredColumnChart",
+        json!([{"role": "Category", "field": "T[G]"}, {"role": "Y", "field": "[Total]"}, {"role": "Y", "field": "[Target]"}]),
+        200,
+    );
+    run(
+        &mut s,
+        "visual.set_bicraft_visual",
+        json!({"page": p, "visual": d, "kind": "dumbbell", "options": {"colors": {"end": {"measure": "[Colour]"}}}}),
+    );
+    assert_eq!(
+        snap_visual(&s, &d)["data"]["row_colors"]["colors.end"],
+        json!(["#2B6A94", "#B4540A"])
+    );
+}
+
+/// The bullet and the dumbbell, one row per category, take a tooltips well: a field in the
+/// source visual's Tooltips well lands there, and the visual's data carries it for the row's
+/// tooltip (G146). The histogram and box plot, whose units are many rows, have none.
+#[test]
+fn bullets_and_dumbbells_take_a_tooltips_well() {
+    let mut s = session();
+    let p = page(&s);
+    for (kind, fields) in [
+        (
+            "bullet",
+            json!([{"role": "Category", "field": "T[K]"}, {"role": "Y", "field": "[Total]"},
+                   {"role": "Tooltips", "field": "[Rows]"}]),
+        ),
+        (
+            "dumbbell",
+            json!([{"role": "Category", "field": "T[K]"}, {"role": "Y", "field": "[Total]"},
+                   {"role": "Y", "field": "[Target]"}, {"role": "Tooltips", "field": "[Rows]"}]),
+        ),
+    ] {
+        let v = add(&mut s, "clusteredColumnChart", fields, 10);
+        let out = run(
+            &mut s,
+            "visual.set_bicraft_visual",
+            json!({"page": p, "visual": v, "kind": kind}),
+        );
+        let got = out["fields"].as_array().cloned().unwrap_or_default();
+        assert!(
+            got.contains(&json!({"role": "tooltips", "field": "[Rows]"})),
+            "{kind}: {out}"
+        );
+        let snap = snap_visual(&s, &v);
+        let roles: Vec<&str> = snap["data"]["columns"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c["role"].as_str())
+            .collect();
+        assert!(
+            roles.iter().any(|r| r.eq_ignore_ascii_case("tooltips")),
+            "{kind}: {snap}"
+        );
+    }
+}
+
 #[test]
 fn set_bicraft_visual_checks_everything_before_changing_the_report() {
     let mut s = session();
@@ -1591,4 +2167,52 @@ require("fs").writeFileSync(process.argv[2], JSON.stringify(out));
         got,
         json!({"boxes": 2, "selected": ["E|a", "E|b", "E|c"], "on": ["true", "false"]})
     );
+}
+
+/// G146: BIcraft's own Format pane draws a card row for every format option of the four visuals
+/// (their own, then the Style card's), named in English and French, from the snapshot's
+/// `bicraft_visual.cards`; the bullet's value colour, which a measure may set row by row, has its
+/// "Bind to a measure" list.
+#[test]
+fn every_format_option_has_a_card_row_in_the_snapshot() {
+    let mut s = session();
+    for (k, d) in DEFS.iter().enumerate() {
+        let v = add(&mut s, d.guid, json!([]), 10 + 170 * k as i64);
+        let cards = snap_visual(&s, &v)["bicraft_visual"]["cards"].clone();
+        for p in bicraft_engine::bvis::props(d) {
+            let row = cards
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|c| c["object"] == p.object)
+                .flat_map(|c| c["props"].as_array().cloned().unwrap_or_default())
+                .find(|r| r["name"] == p.property);
+            let Some(row) = row else {
+                panic!("{}: no row for {}.{} in {cards}", d.kind, p.object, p.property);
+            };
+            assert!(
+                !row["en"].as_str().unwrap_or("").is_empty() && !row["fr"].as_str().unwrap_or("").is_empty(),
+                "{}: {row}",
+                d.kind
+            );
+        }
+        if let Some(axis) = cards
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|c| c["object"] == "axis")
+        {
+            assert_ne!(axis["en"], axis["fr"], "{}: the axis card is translated", d.kind);
+        }
+        if d.kind == "bullet" {
+            let value = cards
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|c| c["props"].as_array().cloned().unwrap_or_default())
+                .find(|r| r["name"] == "value")
+                .unwrap_or_default();
+            assert_eq!(value["fx"], true, "{value}");
+        }
+    }
 }

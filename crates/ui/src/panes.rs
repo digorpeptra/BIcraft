@@ -66,6 +66,7 @@ pub const COMMANDS: &[&str] = &[
     "table.entered_data",
     "column.rename",
     "column.group",
+    "column.set_value_styles",
     "measure.quick",
     "measure.rename",
     "hierarchy.set",
@@ -74,6 +75,7 @@ pub const COMMANDS: &[&str] = &[
     "column.set",
     "measure.set",
     "tmdl.script",
+    "model.lineage",
 ];
 
 /// The panes' view state (pure UI: never sent anywhere).
@@ -1367,6 +1369,8 @@ fn field_row(
                     }]}),
                     None,
                 ),
+                // where the field comes from, back to its source (`lineage_ui.rs`)
+                (crate::lineage_ui::LINEAGE, json!({"field": f.text}), None),
             ],
         );
         // New group (Edit groups on a group column): the Groups dialog (`group_dialog.rs`)
@@ -1376,11 +1380,19 @@ fn field_row(
                 cx.lang,
                 states,
                 acts,
-                &[(
-                    crate::group_dialog::GROUP,
-                    json!({"table": f.table, "column": f.name}),
-                    Some(cx.lang.t("New group", "Nouveau groupe")),
-                )],
+                &[
+                    (
+                        crate::group_dialog::GROUP,
+                        json!({"table": f.table, "column": f.name}),
+                        Some(cx.lang.t("New group", "Nouveau groupe")),
+                    ),
+                    // the Value styles dialog (`value_styles_dialog.rs`, G152)
+                    (
+                        crate::value_styles_dialog::SET,
+                        json!({"table": f.table, "column": f.name}),
+                        Some(cx.lang.t("Value styles", "Styles des valeurs")),
+                    ),
+                ],
             );
         }
     });

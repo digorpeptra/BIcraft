@@ -67,12 +67,29 @@ pub trait Source {
     fn columns(&mut self, path: &[String]) -> Result<Vec<RemoteColumn>, ConnectError>;
     /// Runs a query; at most `max_rows` rows (more is [`ConnectErrorKind::Limit`]).
     fn fetch(&mut self, query: &RemoteQuery, max_rows: usize) -> Result<RemoteRows, ConnectError>;
+    /// [`Source::fetch`] handing the rows to `chunk` in chunks of consecutive rows as they
+    /// arrive, so the answer is never held whole: at least one chunk (the first one carries the
+    /// columns even without rows), every chunk with the same columns. An error `chunk` returns
+    /// stops the read and is returned; the rows already handed over are then void, as they are
+    /// after any other error. By default, one chunk of [`Source::fetch`]'s rows.
+    fn fetch_chunked(
+        &mut self,
+        query: &RemoteQuery,
+        max_rows: usize,
+        chunk: &mut dyn FnMut(RemoteRows) -> Result<(), ConnectError>,
+    ) -> Result<(), ConnectError> {
+        chunk(self.fetch(query, max_rows)?)
+    }
     /// Whether [`RemoteQuery::sort`] may be set (the evaluator folds `Table.Sort` only then).
     fn folds_sort(&self) -> bool {
         false
     }
     /// Whether [`RemoteQuery::group`] may be set (the evaluator folds `Table.Group` only then).
     fn folds_group(&self) -> bool {
+        false
+    }
+    /// Whether a [`Grouping`] may hold [`AggFn::Products`] (only when [`Source::folds_group`]).
+    fn folds_products(&self) -> bool {
         false
     }
     /// Whether [`RemoteQuery::joins`] may be set: the evaluator folds a left outer join of two
@@ -289,6 +306,61 @@ pub struct RemoteRows {
     pub rows: Vec<Vec<RemoteValue>>,
 }
 
+/// Rows in a chunk of [`Chunks`].
+pub const CHUNK_ROWS: usize = 65_536;
+
+/// Gathers rows read one by one into the chunks [`Source::fetch_chunked`] hands over.
+pub struct Chunks<'a> {
+    rows: Vec<Vec<RemoteValue>>,
+    out: &'a mut dyn FnMut(RemoteRows) -> Result<(), ConnectError>,
+    sent: bool,
+    failed: bool,
+}
+
+impl<'a> Chunks<'a> {
+    pub fn new(out: &'a mut dyn FnMut(RemoteRows) -> Result<(), ConnectError>) -> Self {
+        Self {
+            rows: Vec::new(),
+            out,
+            sent: false,
+            failed: false,
+        }
+    }
+
+    /// One more row, of `columns`; a full chunk is handed over.
+    pub fn row(&mut self, columns: &[RemoteColumn], row: Vec<RemoteValue>) -> Result<(), ConnectError> {
+        if self.rows.capacity() == 0 {
+            self.rows.reserve_exact(CHUNK_ROWS);
+        }
+        self.rows.push(row);
+        if self.rows.len() >= CHUNK_ROWS {
+            self.send(columns.to_vec())?;
+        }
+        Ok(())
+    }
+
+    fn send(&mut self, columns: Vec<RemoteColumn>) -> Result<(), ConnectError> {
+        let rows = std::mem::take(&mut self.rows);
+        self.sent = true;
+        let r = (self.out)(RemoteRows { columns, rows });
+        self.failed |= r.is_err();
+        r
+    }
+
+    /// The last rows (or, when none was handed over, the columns alone).
+    pub fn finish(mut self, columns: Vec<RemoteColumn>) -> Result<(), ConnectError> {
+        if !self.rows.is_empty() || !self.sent {
+            self.send(columns)?;
+        }
+        Ok(())
+    }
+
+    /// Whether the receiver refused a chunk (the read was stopped in the middle of an answer).
+    pub fn failed(&self) -> bool {
+        self.failed
+    }
+}
+
 /// A literal a folded filter compares with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Literal {
@@ -425,6 +497,38 @@ pub enum AggFn {
     Count(String),
     /// `Table.RowCount(_)`: the rows.
     Rows,
+    /// `F(Table.TransformRows(_, each [c1] * [c2] * …))`, `F` the [`ListFn`]: `F` of each row's
+    /// product of the columns' values, a row with a null among them giving null (set only when
+    /// [`Source::folds_products`]). The columns are whole numbers with either doubles or one
+    /// decimal. Unlike M, which multiplies in double precision, the product of whole numbers is
+    /// the source's exact 64-bit one (a row past it fails the query) and one with a decimal is
+    /// the source's exact decimal; one with a double among its factors is a double.
+    Products(ListFn, Vec<String>),
+}
+
+/// The list function of an [`AggFn::Products`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListFn {
+    /// `List.Sum`: null when no product is.
+    Sum,
+    /// `List.Min`.
+    Min,
+    /// `List.Max`.
+    Max,
+    /// `List.NonNullCount`.
+    Count,
+}
+
+impl ListFn {
+    /// The SQL aggregate of the same meaning: `SUM`, `MIN`, `MAX`, `COUNT`.
+    pub fn sql(self) -> &'static str {
+        match self {
+            ListFn::Sum => "SUM",
+            ListFn::Min => "MIN",
+            ListFn::Max => "MAX",
+            ListFn::Count => "COUNT",
+        }
+    }
 }
 
 /// How a connector call failed.

@@ -253,9 +253,12 @@ fn snapshot_carries_wallpaper_backgrounds_and_image_visuals() {
     // Image bytes never appear in the snapshot.
     let text = snap.to_string();
     assert!(!text.contains("base64"), "data URL leaked into the snapshot");
-    // the report's settings (every `ExplorationSettings` key, G63) are not the visuals' weight
+    // the report's settings (every `ExplorationSettings` key, G63) and the disabled commands
+    // (one entry per command needing what the session lacks) are not the visuals' weight
     let settings = snap["report"]["settings"].to_string().len();
-    assert!(text.len().saturating_sub(settings) < 20_000, "{}", text.len());
+    let commands = snap["commands"].to_string().len();
+    let weight = text.len().saturating_sub(settings).saturating_sub(commands);
+    assert!(weight < 20_000, "{weight} of {}", text.len());
 }
 
 #[test]

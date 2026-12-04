@@ -416,6 +416,8 @@ struct Loaded {
     data: TableData,
     millis: u64,
     statements: Vec<Value>,
+    /// Its rows are the previous refresh's, its sources unchanged (`refresh_cache.rs`).
+    reused: bool,
 }
 
 /// Values converted to the column type, as Analysis Services stores them.
@@ -438,7 +440,37 @@ fn stored_column(
 /// `model.refresh`; see the module docs. A refresh that succeeds also makes the session read its
 /// DirectQuery tables from their sources again (`direct_query.rs`).
 pub(crate) fn model_refresh(s: &mut Session, p: &Value) -> Result<Value, String> {
-    let r = refresh_tables(s, p);
+    let schema = opt_bool(p, "schema")?.unwrap_or(false);
+    // a project's schema step changes the session's model first (a PBIX's goes into the file's
+    // saved model, refresh_pbix.rs); put back when the rows do not load
+    let mut saved = None;
+    let mut schema_out = None;
+    if schema && matches!(s.source, Some(Source::Project { .. })) {
+        saved = Some(crate::model_props::Saved::take(s));
+        match project_schema(s, p) {
+            Ok(v) => schema_out = Some(v),
+            Err(e) => {
+                if let Some(x) = saved {
+                    x.restore(s);
+                }
+                return Err(e);
+            }
+        }
+    }
+    let r = refresh_tables(s, p, schema);
+    let r = match (r, saved) {
+        (Ok(mut v), _) => {
+            if let Some(x) = schema_out {
+                v["schema"] = x;
+            }
+            Ok(v)
+        }
+        (Err(e), Some(x)) => {
+            x.restore(s);
+            Err(e)
+        }
+        (Err(e), None) => Err(e),
+    };
     if r.is_ok() {
         s.direct_query.invalidate();
         s.preview.dq_clear();
@@ -448,10 +480,32 @@ pub(crate) fn model_refresh(s: &mut Session, p: &Value) -> Result<Value, String>
     r
 }
 
-fn refresh_tables(s: &mut Session, p: &Value) -> Result<Value, String> {
+/// The schema step of `model.refresh {schema: true}` on a project: the session's model takes
+/// each refreshed table's query columns (`refresh_scope.rs`).
+fn project_schema(s: &mut Session, p: &Value) -> Result<Value, String> {
+    let wanted = string_list(p, "tables")?;
+    let (root, connectors) = crate::refresh_scope::reader_params(s, p)?;
+    let r = crate::refresh_scope::Reader {
+        root: root.as_deref(),
+        connectors,
+        privacy: s.privacy.clone(),
+    };
+    let model = s.model.as_ref().ok_or("no model is open (file.open first)")?;
+    let plan = crate::refresh_scope::read(model, wanted.as_deref(), &r)?;
+    let mut next = model.clone();
+    let (changed, unchanged) = crate::refresh_scope::apply_plan(&mut next, &plan)?;
+    if !changed.is_empty() {
+        s.model = Some(next);
+        s.dirty = true;
+    }
+    Ok(json!({"tables": changed, "unchanged": unchanged}))
+}
+
+fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, String> {
     allow(
         p,
         &[
+            "schema",
             "tables",
             "allow_connectors",
             "external_links",
@@ -459,8 +513,11 @@ fn refresh_tables(s: &mut Session, p: &Value) -> Result<Value, String> {
             "force",
             "backup",
             "utc_offset_minutes",
+            "full",
         ],
     )?;
+    // `full`: every query runs again, none is reused from the previous refresh (G126)
+    let full = opt_bool(p, "full")?.unwrap_or(false);
     // `utc_offset_minutes`: local time minus UTC for the M clock functions and the calculated
     // tables' and columns' NOW()/UTCNOW(), as dax.evaluate's (default the process's local clock)
     let offset_minutes = match p.get("utc_offset_minutes") {
@@ -496,6 +553,8 @@ fn refresh_tables(s: &mut Session, p: &Value) -> Result<Value, String> {
                 refreshed_at,
                 force,
                 backup,
+                schema,
+                full,
             },
         );
     }
@@ -520,20 +579,33 @@ fn refresh_tables(s: &mut Session, p: &Value) -> Result<Value, String> {
             }
         }
     }
-    let in_scope = |t: &Table| {
-        wanted
-            .as_ref()
-            .is_none_or(|w| w.iter().any(|n| n.eq_ignore_ascii_case(&t.name)))
+    // a refresh of the whole model leaves out the tables whose Include in report refresh is off
+    let in_scope = |t: &Table| match &wanted {
+        Some(w) => w.iter().any(|n| n.eq_ignore_ascii_case(&t.name)),
+        None => !crate::refresh_scope::excluded(t),
     };
     let (conns, logs) = connectors(s, &allow_list, external_links)?;
     let (clock, refreshed_at) = now();
     let started = Instant::now();
+    // the previous refresh's rows: kept for the tables out of scope, reused for the queries
+    // whose definition, options and sources did not change (refresh_cache.rs)
+    let previous = open_snapshot(s).ok().flatten();
+    let cached: Vec<crate::refresh_cache::Entry> = match &previous {
+        Some(prev) if !full => crate::refresh_cache::entries(&prev.snapshot.notes),
+        _ => Vec::new(),
+    };
+    let mut entries: Vec<crate::refresh_cache::Entry> = Vec::new();
 
     // 1. Import tables (M partitions).
     let mut loaded: Vec<Loaded> = Vec::new();
     let mut failures: Vec<String> = Vec::new();
     let mut skipped: Vec<Value> = Vec::new();
     let mut calculated: Vec<&Table> = Vec::new();
+    if wanted.is_none() {
+        for t in model.tables.iter().filter(|t| crate::refresh_scope::excluded(t)) {
+            skipped.push(json!({"table": t.name, "reason": crate::refresh_scope::EXCLUDED_REASON}));
+        }
+    }
     for t in model.tables.iter().filter(|t| in_scope(t)) {
         if t.partitions.is_empty() {
             skipped.push(json!({"table": t.name, "reason": "no partition"}));
@@ -563,8 +635,9 @@ fn refresh_tables(s: &mut Session, p: &Value) -> Result<Value, String> {
             continue;
         }
         let t0 = Instant::now();
-        let mut merged: Vec<ColumnData> = Vec::new();
-        let mut error = None;
+        let trace = bicraft_data::stamp::Trace::new();
+        let mut options: Vec<String> = Vec::with_capacity(t.partitions.len());
+        let mut part_opts = Vec::with_capacity(t.partitions.len());
         for part in &t.partitions {
             let expr = part.expression.as_deref().unwrap_or_default();
             let limits = Limits {
@@ -584,7 +657,47 @@ fn refresh_tables(s: &mut Session, p: &Value) -> Result<Value, String> {
             opts.clock_utc_ms = Some(clock);
             opts.clock_local_offset_minutes =
                 Some(offset_minutes.unwrap_or_else(|| crate::clock::offset_at_serial_ms(clock)));
-            match bicraft_data::load_partition_opts(part, &t.columns, &opts) {
+            options.push(crate::refresh_cache::options_text(expr, &opts));
+            opts.trace = Some(trace.clone());
+            part_opts.push(opts);
+        }
+        let definition = table_fingerprint(model, t);
+        // the previous rows, when nothing the query read can have changed
+        let reusable = previous.as_ref().and_then(|prev| {
+            let st = prev.fresh(model, t)?;
+            let e = cached.iter().find(|e| e.table == t.name)?;
+            e.current(definition, &options).then(|| (st, e.clone()))
+        });
+        if let Some((st, e)) = reusable {
+            // its data columns only: the calculated columns are computed again below
+            let calculated = |n: &str| {
+                t.columns
+                    .iter()
+                    .any(|c| c.expression.is_some() && c.name.eq_ignore_ascii_case(n))
+            };
+            let cols: Vec<ColumnData> = st
+                .data
+                .columns()
+                .iter()
+                .filter(|c| !calculated(&c.name))
+                .cloned()
+                .collect();
+            let data = TableData::new(cols).map_err(|e| format!("table '{}': {e}", t.name))?;
+            entries.push(e);
+            loaded.push(Loaded {
+                name: t.name.clone(),
+                origin: "m",
+                data,
+                millis: u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
+                statements: Vec::new(),
+                reused: true,
+            });
+            continue;
+        }
+        let mut merged: Vec<ColumnData> = Vec::new();
+        let mut error = None;
+        for (part, opts) in t.partitions.iter().zip(&part_opts) {
+            match bicraft_data::load_partition_opts(part, &t.columns, opts) {
                 Ok(data) => {
                     for c in data.into_columns() {
                         match merged.iter_mut().find(|m| m.name == c.name) {
@@ -615,12 +728,16 @@ fn refresh_tables(s: &mut Session, p: &Value) -> Result<Value, String> {
             cols.push(ColumnData { values, ..c });
         }
         let data = TableData::new(cols).map_err(|e| format!("table '{}': {e}", t.name))?;
+        if let Some(e) = crate::refresh_cache::Entry::recorded(&t.name, definition, &options, &trace) {
+            entries.push(e);
+        }
         loaded.push(Loaded {
             name: t.name.clone(),
             origin: "m",
             data,
             millis: u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
             statements,
+            reused: false,
         });
     }
     if !failures.is_empty() {
@@ -629,23 +746,62 @@ fn refresh_tables(s: &mut Session, p: &Value) -> Result<Value, String> {
             failures.join("; ")
         ));
     }
+    // Every table in scope kept its rows and nothing is computed over them: the snapshot already
+    // holds this refresh's data and is not written again (refresh_cache.rs).
+    let computes = !calculated.is_empty()
+        || model
+            .tables
+            .iter()
+            .filter(|t| in_scope(t))
+            .any(|t| t.columns.iter().any(|c| c.expression.is_some()));
+    if let Some(prev) = &previous
+        && !loaded.is_empty()
+        && loaded.iter().all(|l| l.reused)
+        && !computes
+    {
+        let report: Vec<Value> = loaded
+            .iter()
+            .map(|l| {
+                json!({"table": l.name, "origin": l.origin, "rows": l.data.row_count(),
+                       "columns": l.data.columns().len(), "ms": l.millis, "statements": [], "reused": true})
+            })
+            .collect();
+        let reused: Vec<&str> = loaded.iter().map(|l| l.name.as_str()).collect();
+        return Ok(json!({
+            "path": path.display().to_string(),
+            "refreshed_at": prev.snapshot.refreshed_at,
+            "bytes": std::fs::metadata(&path).map(|m| m.len()).ok(),
+            "tables": report,
+            "kept": prev.snapshot.tables.len().saturating_sub(loaded.len()),
+            "reused": reused,
+            "written": false,
+            "skipped": skipped,
+            "not_computed": [],
+            "connectors": conns.names(),
+            "elapsed_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "warnings": [],
+        }));
+    }
 
     // 2. Calculated tables and columns, over the refreshed tables (and the previous snapshot's
     //    other tables when only some were refreshed).
-    let previous = open_snapshot(s).ok().flatten();
     let mut ev = crate::preview::StructEval::new(None, model.clone(), MAX_ROWS);
     ev.set_clock(Some(clock), offset_minutes);
     ev.set_data_root(root.clone());
     let mut kept: Vec<StoredTable> = Vec::new();
-    if wanted.is_some()
-        && let Some(prev) = &previous
-    {
+    if let Some(prev) = &previous {
         for t in &model.tables {
             if in_scope(t) {
                 continue;
             }
             if let Some(st) = prev.fresh(model, t) {
                 kept.push(st.clone());
+                // a kept table keeps what its rows were read from
+                entries.extend(
+                    crate::refresh_cache::entries(&prev.snapshot.notes)
+                        .into_iter()
+                        .filter(|e| e.table == t.name),
+                );
             }
         }
     }
@@ -715,6 +871,7 @@ fn refresh_tables(s: &mut Session, p: &Value) -> Result<Value, String> {
                                 data,
                                 millis: u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
                                 statements: Vec::new(),
+                                reused: false,
                             });
                             for c in t.columns.iter().filter(|c| c.expression.is_some()) {
                                 next.push(Work::Column(t, c));
@@ -785,6 +942,13 @@ fn refresh_tables(s: &mut Session, p: &Value) -> Result<Value, String> {
     for c in conns.names() {
         notes.push(("connector".into(), c.into()));
     }
+    notes.extend(
+        entries
+            .iter()
+            .map(crate::refresh_cache::Entry::note)
+            .filter(|(_, v)| v.len() <= crate::refresh_cache::MAX_NOTE_BYTES)
+            .take(crate::refresh_cache::MAX_NOTES),
+    );
     let snap = Snapshot {
         refreshed_at: refreshed_at.clone(),
         producer: format!("bicraft {}", env!("CARGO_PKG_VERSION")),
@@ -825,8 +989,14 @@ fn refresh_tables(s: &mut Session, p: &Value) -> Result<Value, String> {
                 "columns": l.data.columns().len(),
                 "ms": l.millis,
                 "statements": l.statements,
+                "reused": l.reused,
             })
         })
+        .collect();
+    let reused: Vec<&str> = loaded
+        .iter()
+        .filter(|l| l.reused)
+        .map(|l| l.name.as_str())
         .collect();
     let out = json!({
         "path": path.display().to_string(),
@@ -834,6 +1004,8 @@ fn refresh_tables(s: &mut Session, p: &Value) -> Result<Value, String> {
         "bytes": bytes.len(),
         "tables": report,
         "kept": snap.tables.len().saturating_sub(loaded.len()),
+        "reused": reused,
+        "written": true,
         "skipped": skipped,
         "not_computed": not_computed,
         "connectors": conns.names(),

@@ -32,6 +32,9 @@ pub(crate) struct Settings {
     /// Visuals read the tables' rows even when their source could group them
     /// (`preview_dq_agg.rs`): tests compare both paths with it.
     pub rows_only: bool,
+    /// Visuals read every column of the tables' rows, not only those they may need
+    /// (`preview_dq.rs`, G141): tests compare both with it.
+    pub every_column: bool,
 }
 
 impl Settings {

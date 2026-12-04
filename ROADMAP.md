@@ -2,7 +2,7 @@
 
 Goal: an open-source, pure-Rust tool, with a CLI and an MCP server, that reads, writes, validates and compiles Power BI files (PBIX, PBIT, PBIP, PBIR) and validates DAX on Windows, Linux and macOS.
 
-**Stage: pre-1.0**, v0.3.0 released on 2026-12-02 ([CHANGELOG.md](CHANGELOG.md)) · next: the next
+**Stage: pre-1.0**, v0.4.0 released on 2026-12-04 ([CHANGELOG.md](CHANGELOG.md)) · next: the next
 release, which closes every open P1 gap, about 160–460 agent hours of planned lots away
 (**estimated**, [docs/roadmap.md](docs/roadmap.md#plan-to-the-next-release)).
 
@@ -28,12 +28,12 @@ as in [target-app-parity.md](docs/target-app-parity.md#top-20-missing-features-a
 | **Viewer** | BIcraft app (desktop and browser) **47 of 56**, weighted 93%; HTML viewer of `bicraft-cli view` 30 of 56, weighted 68%; `bicraft-cli render` 25 of 33, weighted 90% | measured: `cargo xtask parity` |
 | **Desktop UI controls covered** | **64%** of 1488 in-scope controls of Desktop 2.160 (73% without Get data's connector list) | measured: `cargo xtask parity` over the 2.160 inventory (controls counted in Desktop as a black box) |
 | Engine commands | **323**, each with its button | measured: `cargo xtask parity` counts `COMMANDS` in `crates/engine/src/commands.rs` |
-| Open gaps | <!-- OPEN-GAPS -->**89**: P0 0, P1 7, P2 42, P3 40<!-- /OPEN-GAPS --> | measured: rows of [docs/gaps.md](docs/gaps.md) by priority, written by `cargo xtask plan-check --write` |
+| Open gaps | <!-- OPEN-GAPS -->**103**: P0 0, P1 7, P2 49, P3 47<!-- /OPEN-GAPS --> | measured: rows of [docs/gaps.md](docs/gaps.md) by priority, written by `cargo xtask plan-check --write` |
 | Connectors that run | **15** of about 211 in Desktop 2.160's Get data | measured: the 2.160 inventory ([gaps.md](docs/gaps.md) G21) |
 | **Ready for real work, agent** (CLI, MCP) | **~80%** (was ~70% on 2026-11-18) | estimated: the written formula of [target-app-parity.md](docs/target-app-parity.md#readiness) on today's measured inputs |
 | **Ready for real work, person in the app** | **~75%** (was ~70% on 2026-11-18) | estimated: same section, discounted by the 2.160 inventory |
 | Hours to the next release | **~160–460** for the twelve planned lots; **~50–190** of them close every open P1 | estimated: per-gap effort sizes, [docs/roadmap.md](docs/roadmap.md#plan-to-the-next-release) |
-| Hours to the top 15 gaps closed | **~135–420** | estimated: [docs/gaps.md](docs/gaps.md#ranked-the-top-15) |
+| Hours to the top 14 gaps closed | **~125–390** | estimated: [docs/gaps.md](docs/gaps.md#ranked-the-top-14) |
 
 The two readiness figures were re-estimated on 2026-12-02 because their inputs had clearly moved
 since 2026-11-18 (authoring weighted 78% → 96%, render 80% → 90%, app viewer 81% → 93%); the method
@@ -46,7 +46,7 @@ All **estimated**. "Hours to ~95%" counts BIcraft's own work; several items also
 
 | Audience | Ready | Agent hours to ~95% | Work that dominates |
 |---|---:|---|---|
-| An agent authoring through MCP or the CLI | ~80% | 120–250 | Connectors on real servers and more of them (G21, G68, G69); refresh beyond 16.7 M rows and other sources streamed (G50); the DAX evaluator's leftovers and visual calculations (G30, G71); options that change results applied (G106); the generated M opened in Desktop (G67) |
+| An agent authoring through MCP or the CLI | ~80% | 120–250 | Connectors on real servers and more of them (G21, G68, G69); refresh beyond 16.7 M rows and other sources streamed (G50); visual calculations (G71); options that change results applied (G106); the generated M opened in Desktop (G67) |
 | A report author in the app | ~75% | 150–300 | Dialogs (34% of Desktop's dialog controls covered) and the Model view (57%, G61); Power Query interoperability and refresh scope (G67, G130); maps and the mobile layout (G92, G72); ribbon placement (G127). Look-only differences are not counted ("Interoperability first") |
 | A reader in the browser | ~80% | 40–90 | The app in the browser scores 93% weighted, the HTML viewer 68%; maps (G92), key influencers (G33), drill mode and matrix expansion observed in Desktop (G51), highlight compared (G29), high contrast compared (G73) |
 | A data engineer refreshing from sources | ~45% | 200–400 | 16 connectors run, the others are named and refused (G21); every database connector tested only against fake, test or trial servers (G68, G69); non-CSV sources loaded whole (G50); no schema-only or per-query refresh (G130); DirectQuery not compared (G10) |
@@ -70,7 +70,7 @@ BIcraft matches Desktop where files and results need it and is free elsewhere
 | UI and workflow (low weight; 64% of Desktop's in-scope controls, measured) | ~65% | 60–120 | [parity-checklist.md](docs/parity-checklist.md#desktop-ui-inventory) |
 | File formats and round trip (every format opens, saves and converts; three Desktop releases checked) | ~90% | 20–50 | [FEATURES.md](docs/FEATURES.md#supported-formats), [packaging-verification.md](docs/formats/packaging-verification.md) |
 | Data sources and refresh | ~45% | 200–400 | [data-sources.md](docs/formats/data-sources.md) |
-| DAX and M engine (DAX oracle and signature corpora, M signatures; leftovers G30, G71, G65) | ~85% | 40–90 | [dax-oracle.md](docs/dax-oracle.md) |
+| DAX and M engine (DAX oracle and signature corpora, M signatures; leftovers G71, G65) | ~85% | 40–90 | [dax-oracle.md](docs/dax-oracle.md) |
 | Performance (BIcraft's own numbers only; the 100 M tier measured once) | ~70% | 30–80 | [benchmarks.md](docs/benchmarks.md) |
 | Platforms: Windows and Linux x86-64 released; macOS a target since 2026-12-02, its runner jobs not on `main` yet | ~75% | 10–30 | [releasing.md](docs/releasing.md), AGENTS.md §5 |
 | Accessibility (AccessKit tree, keyboard to every control and visual, tagged PDF; high contrast not compared with Desktop) | ~70% | 20–50 | [desktop.md](docs/desktop.md#keyboard-navigation-and-screen-readers-2026-11-20) |
@@ -80,7 +80,7 @@ BIcraft matches Desktop where files and results need it and is free elsewhere
 ## What is left (2026-12-02)
 
 Every item of M0–M12 is ✅, and every milestone is marked done (2026-11-25). What is
-left is tracked as open gaps in [docs/gaps.md](docs/gaps.md) (counts in the headline above; seven
+left is tracked as open gaps in [docs/gaps.md](docs/gaps.md) (counts in the headline above; four
 of the P3 gaps are BIcraft's own Power Query ideas), above all:
 
 - **Parity with Desktop 2.160** (coverage in the headline; inventory in
@@ -104,17 +104,17 @@ of the P3 gaps are BIcraft's own Power Query ideas), above all:
   against one local test server each, Databricks against no real workspace; the privacy firewall enforced
   (2026-12-01) but not compared with Desktop; the Power Query editor's tools landed (2026-12-02),
   its generated M and the group order annotation not opened in Desktop (G67).
-- **Engine** (G10, G30, G31, G32): DirectQuery read live from allowed sources (filters and, for
-  visuals of simple aggregates, grouping sent to the source; not compared with Desktop); a few
-  DAX forms; the 100 M tier rebuilt by BIcraft and measured once, not against reference results;
+- **Engine** (G10, G31, G32): DirectQuery read live from allowed sources (filters and, for
+  visuals of simple aggregates, grouping sent to the source; not compared with Desktop); the
+  100 M tier rebuilt by BIcraft and measured once, not against reference results;
   data beyond RAM; aggregation leftovers.
 - **Reader** (G51): drill, drillthrough, tooltip pages and View as agree with Desktop 2.160 on a
   synthetic report; drill mode, header icons, matrix expansion and saved drill state not observed
   in Desktop; cross-report drillthrough is BIcraft's own reading.
-- **Distribution**: v0.1.0 (2026-11-28), v0.2.0 and v0.3.0 (2026-12-02) published on
+- **Distribution**: v0.1.0 (2026-11-28), v0.2.0 and v0.3.0 (2026-12-02), v0.4.0 (2026-12-04) published on
   github.com/digorpeptra/BIcraft with Windows, Linux and (since v0.3.0) macOS archives built by `release.yml`
-  ([CHANGELOG.md](CHANGELOG.md)); `bicraft-cli` and its 43 library crates packaged for crates.io
-  at 0.3.0, not yet published; the binaries are not code-signed.
+  ([CHANGELOG.md](CHANGELOG.md)); `bicraft-cli` and its library crates packaged for crates.io
+  at 0.4.0 (`bicraft-templates` not yet, it reads `assets/`), not yet published; the binaries are not code-signed.
 - **Server and sign-in**: `bicraft-cli serve`'s OIDC is tested only against a local test provider
   with generated keys, never against a real identity provider (the Entra ID, Google, Keycloak and
   Okta setups in docs/auth.md are documentation, not tested); no token introspection, no logout,
@@ -233,7 +233,7 @@ recreated, and no listing text, image or code is copied (AGENTS.md §1, §2). Re
 | Item | Status |
 |---|---|
 | `docs/mcp.md`: MCP tools reference and client configuration | ✅ |
-| Release packaging (Windows, Linux and macOS binaries) | ✅ `cargo xtask dist`: the desktop app `bicraft` and the CLI `bicraft-cli` (names as in DeckCraft) in a Windows x64 zip (static CRT) and a Linux x64 tar.gz (glibc, built in WSL; `bin/`, menu entry, hicolor icons, MIME types, AppStream metadata) with install scripts, licenses, generated crate notices and `SHA256SUMS`, smoke-tested from the extracted archives ([releasing.md](docs/releasing.md)), locally or by `release.yml` on a `v*` tag (v0.1.0 published 2026-11-28, v0.2.0 and v0.3.0 on 2026-12-02, [CHANGELOG.md](CHANGELOG.md)); `bicraft-cli` and its 43 library crates packaged for crates.io at 0.3.0, not yet published |
+| Release packaging (Windows, Linux and macOS binaries) | ✅ `cargo xtask dist`: the desktop app `bicraft` and the CLI `bicraft-cli` (names as in DeckCraft) in a Windows x64 zip (static CRT) and a Linux x64 tar.gz (glibc, built in WSL; `bin/`, menu entry, hicolor icons, MIME types, AppStream metadata) with install scripts, licenses, generated crate notices and `SHA256SUMS`, smoke-tested from the extracted archives ([releasing.md](docs/releasing.md)), locally or by `release.yml` on a `v*` tag (v0.1.0 published 2026-11-28, v0.2.0 and v0.3.0 on 2026-12-02, v0.4.0 on 2026-12-04, [CHANGELOG.md](CHANGELOG.md)); `bicraft-cli` and its library crates packaged for crates.io at 0.4.0, not yet published |
 | `docs/gaps.md`: ranked list of known shortfalls | ✅ |
 | MAX_PATH guard: Power BI Desktop cannot read files whose full path is ≥ 260 chars (PBIR visual paths are deep). `report.validate`, `file.save`, `project.new` must warn (error with `strict`) when a written path would exceed it, on every OS (output is opened on Windows) | ✅ |
 | Format version watch: every written `$schema`/file version in one table (`bicraft-versions`), `cargo xtask schema-watch` compares it with Microsoft's published schemas (`docs/schema-watch.md`; run by hand, not in CI) | ✅ |

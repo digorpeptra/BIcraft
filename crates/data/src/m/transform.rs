@@ -389,11 +389,14 @@ impl JoinKind {
 /// One transform of the editor's ribbon.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Transform {
-    /// Keep the rows where `column op value` holds.
+    /// Keep the rows where `column op value` holds, and also `column and.0 and.1` when `and` is
+    /// given (two conditions joined by `and`, as the editor's advanced filter writes them; a
+    /// histogram range is `>= from and < to`).
     FilterRows {
         column: String,
         op: FilterOp,
         value: Literal,
+        and: Option<(FilterOp, Literal)>,
     },
     /// The value list of a column's filter menu: keep the rows whose `column` is one of `values`
     /// (`exclude`: is none of them), as `each ([C] = a or [C] = b)` / `each ([C] <> a and …)`.
@@ -544,11 +547,23 @@ impl Transform {
     pub fn m(&self, prev: &str) -> Result<String, String> {
         let p = ident(prev);
         Ok(match self {
-            Transform::FilterRows { column, op, value } => {
+            Transform::FilterRows {
+                column,
+                op,
+                value,
+                and,
+            } => {
                 if column.is_empty() {
                     return Err("filter_rows: name the column".into());
                 }
-                format!("Table.SelectRows({p}, each {})", op.condition(column, value))
+                let first = op.condition(column, value);
+                match and {
+                    None => format!("Table.SelectRows({p}, each {first})"),
+                    Some((op2, v2)) => format!(
+                        "Table.SelectRows({p}, each {first} and {})",
+                        op2.condition(column, v2)
+                    ),
+                }
             }
             Transform::FilterValues {
                 column,

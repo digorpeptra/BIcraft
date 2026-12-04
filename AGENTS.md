@@ -155,6 +155,10 @@ configuration do not become active merely by reading these instructions.
    [docs/mcp.md](docs/mcp.md) for commands and MCP, [docs/webui.md](docs/webui.md) and
    [docs/desktop.md](docs/desktop.md) for the UI.
 3. Run `cargo xtask ci` before changing anything to establish the baseline.
+4. Run `cargo xtask map` and read `target/code-map.md` for the crates you touch before writing
+   new code, so you reuse the functions that exist instead of writing new ones (the map: every
+   module's role, public items, commands and hubs; `--dupes` adds near-duplicates and
+   same-purpose pairs; [docs/architecture.md](docs/architecture.md#code-map)).
 
 Machine-specific notes (paths, locks, build slots, installed tools) stay out of the committed
 tree: in the maintainers' local notes or the gitignored `plan/`. Scripts read them from environment
@@ -305,7 +309,9 @@ The tool must build and pass its tests on all three.
 
 `cargo xtask ci` = `cargo fmt --all -- --check`, no git conflict marker in a tracked text file,
 `cargo xtask layers`, `cargo xtask docs` (no Desktop performance figure in committed Markdown,
-`licenses/` up to date), `cargo xtask assets`
+`licenses/` up to date), `cargo xtask module-docs` (every non-test module starts with a `//!`
+line saying its role and a valid `Role:` line, except the modules on `xtask/map-undocumented.txt`),
+`cargo xtask assets`
 (every asset has an `ATTRIBUTION.md` row), the profile check
 (tests keep overflow checks and debug assertions), `cargo clippy --workspace --all-targets
 --all-features -- -D warnings`, the workspace tests (cargo-nextest when installed, else `cargo
@@ -352,6 +358,9 @@ log) runs at each merge and in its own CI job, apart from the code gate.
   ([SECURITY.md](SECURITY.md)).
 - Commit messages start with the milestone id (`M1.2: TMDL writer`), or with the area when the
   change belongs to no ROADMAP item (`Desktop: …`, `dax: …`), and say what the code does now.
+- A new module starts with a `//!` line saying its role, then a line `//! Role: <verb> <noun> […]
+  [(<qualifier>)]` whose words come from `xtask/vocabulary.toml` (synonyms allowed; a new word is a
+  reviewed edit of that file); `cargo xtask module-docs` checks it in the gate.
 - [docs/gaps.md](docs/gaps.md) lists every open shortfall in one line, with its full entry in
   [docs/gaps-open.md](docs/gaps-open.md); when work lands, update both, and when a gap closes, move
   its entry whole to `docs/history/gaps-done.md` and drop its row. Every number in ROADMAP and

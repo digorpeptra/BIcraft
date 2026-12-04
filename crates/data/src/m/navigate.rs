@@ -158,8 +158,16 @@ fn run(kind: NavKind, path: &str, opts: &SourceOptions, nav: &NavOptions) -> Res
 
 /// Evaluates `expr` to a value (no shared queries).
 fn value_of(expr: &str, opts: &SourceOptions) -> Result<(Interp, Value), Error> {
+    value_with_hint(expr, opts, None)
+}
+
+/// [`value_of`], the first source call only looking at its first `hint` rows
+/// ([`Interp::row_hint`], [`Interp::peek_rows`]).
+fn value_with_hint(expr: &str, opts: &SourceOptions, hint: Option<usize>) -> Result<(Interp, Value), Error> {
     let e = super::parser::parse(expr, &opts.limits)?;
     let mut interp = Interp::new(opts, Vec::new());
+    interp.row_hint = hint;
+    interp.peek_rows = hint.is_some();
     match interp.eval(&e, &None) {
         Ok(v) => Ok((interp, v)),
         Err(Flow::Fatal(e)) => Err(e),
@@ -271,7 +279,8 @@ fn step_name(item: &str, kind: &str) -> String {
 
 fn excel(path: &str, opts: &SourceOptions) -> Result<Vec<Draft>, Error> {
     let source = format!("Excel.Workbook({}, null, true)", contents(path));
-    let (_, v) = value_of(&source, opts)?;
+    // two rows of each sheet tell whether its first row holds headers: the rest is not read
+    let (_, v) = value_with_hint(&source, opts, Some(2))?;
     let Value::Table(t) = v else {
         return Err(Error::UnsupportedSource(
             "the workbook did not list its sheets".into(),
@@ -343,13 +352,19 @@ fn head_bytes(path: &str, opts: &SourceOptions) -> Result<Vec<u8>, Error> {
 }
 
 fn bytes_head(v: &Value) -> Result<Vec<u8>, Error> {
-    let b = super::lib::misc::binary(v).map_err(|f| match f {
+    let flow = |f: Flow| match f {
         Flow::Fatal(e) => e,
         Flow::Err(e) => Error::Evaluation {
             reason: e.reason.clone(),
             message: e.message.clone(),
         },
-    })?;
+    };
+    // a file is read only as far as the sniffed bytes
+    if let Value::Binary(bin) = v {
+        let (head, _) = bin.head(SNIFF_BYTES).map_err(flow)?;
+        return Ok(head.to_vec());
+    }
+    let b = super::lib::misc::binary(v).map_err(flow)?;
     Ok(b.get(..b.len().min(SNIFF_BYTES)).unwrap_or_default().to_vec())
 }
 

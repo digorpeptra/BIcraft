@@ -3,8 +3,9 @@
 //! The binary embeds third-party material (the MIT XPress9 port, the MIT PBIR and report theme
 //! schemas, the MIT best-practice rules, the OFL Selawik fonts, the OFL Carlito and Noto subsets (the
 //! renderer's fallback faces and the UI's symbols), Unicode CLDR data, the MIT DashCraft port of
-//! M library functions and the M formatter). Their licences require the notices to travel with every
-//! copy, so the binary carries them itself: `bicraft-cli licenses`, the MCP `run_command`, and the
+//! M library functions and the M formatter, the ISC Lucide icons and the MIT Feather ones among
+//! them). Their licences require the notices to travel with every copy, so the binary carries
+//! them itself: `bicraft-cli licenses`, the MCP `run_command`, and the
 //! container image all reach this text.
 
 use serde_json::{Value, json};
@@ -86,6 +87,10 @@ pub const LICENSE_FILES: &[(&str, &str)] = &[
     (
         "licenses/deckcraft/LICENSE-MIT-deckcraft",
         include_str!("../about/licenses/deckcraft/LICENSE-MIT-deckcraft"),
+    ),
+    (
+        "licenses/lucide/LICENSE",
+        include_str!("../about/licenses/lucide/LICENSE"),
     ),
 ];
 

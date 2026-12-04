@@ -1,5 +1,7 @@
 //! Power Query (M) evaluation.
 //!
+//! Role: evaluate m-expression
+//!
 //! A small, sandboxed evaluator for the subset of the M language that agents
 //! and Power BI Desktop commonly write: `let`/`in`, records, lists, `each`,
 //! functions, `if`, `try`/`otherwise`, the operators, typed `#table` literals,
@@ -23,12 +25,18 @@ pub mod entered;
 mod eval;
 mod fastcsv;
 pub use fastcsv::Sink;
+mod fastexcel;
+mod fastjson;
+mod fastload;
+mod fastparquet;
+mod fastremote;
 mod firewall;
 pub mod folding;
 mod format;
 mod json;
 mod lexer;
 mod lib;
+pub mod lineage;
 pub mod navigate;
 mod parser;
 mod remote;
@@ -86,8 +94,9 @@ pub fn load_m_with(expression: &str, opts: &SourceOptions) -> Result<TableData, 
 /// What [`load_m_chunked`] did with a query's rows.
 #[derive(Debug)]
 pub enum Chunked {
-    /// The rows went to the sink in chunks (the CSV fast path, region by region): the table's
-    /// columns without rows, and how many rows the chunks held.
+    /// The rows went to the sink in chunks (the CSV fast path region by region, the Parquet one
+    /// row group by row group): the table's columns without rows, and how many rows the chunks
+    /// held.
     Streamed { columns: TableData, rows: usize },
     /// The query was evaluated whole: its table. Any chunk the sink received before is void.
     Whole(TableData),
@@ -95,8 +104,9 @@ pub enum Chunked {
 
 /// [`load_m_with`] that hands the rows to `sink` in chunks of consecutive rows (one table of
 /// the same columns each) when the query takes the CSV fast path
-/// (`docs/formats/data-sources.md`, *Fast CSV loading*), so a large file is never held whole;
-/// other queries are evaluated whole. The result, errors included, is [`load_m_with`]'s: an
+/// (`docs/formats/data-sources.md`, *Fast CSV loading*) or the Parquet one
+/// (`docs/formats/parquet.md`, *Large files*), so a large file is never held whole; other
+/// queries are evaluated whole. The result, errors included, is [`load_m_with`]'s: an
 /// error found after some chunks (a value error, a limit) fails the whole load, and the caller
 /// drops what its sink kept. An error the sink returns stops the load.
 pub fn load_m_chunked(
@@ -117,13 +127,20 @@ pub fn load_m_chunked(
             .spawn_scoped(scope, move || {
                 let (main, shared) = parsed(expression, &opts)?;
                 let mut interp = eval::Interp::new(&opts, shared.clone());
-                if let Some(r) = fastcsv::try_load_into(&main, &mut interp, &opts, Some(sink)) {
+                let mut counted = |t: TableData, _: &[usize]| sink(t);
+                if let Some(r) = try_fast(&main, &mut interp, &opts, Some(&mut counted)) {
                     let (columns, rows) = r?;
                     return Ok(Chunked::Streamed { columns, rows });
                 }
                 drop(interp);
-                let t = evaluate_parsed(&main, shared, &opts)?;
-                to_table_data(&t, !opts.strict_errors).map(Chunked::Whole)
+                // a connector's folded query streams too
+                let mut interp = eval::Interp::new(&opts, shared);
+                match fastremote::evaluate(&main, &mut interp, !opts.strict_errors, Some(&mut counted))? {
+                    fastremote::Outcome::Streamed(columns, rows) => Ok(Chunked::Streamed { columns, rows }),
+                    fastremote::Outcome::Whole(t) => {
+                        to_table_data(&t, !opts.strict_errors).map(Chunked::Whole)
+                    }
+                }
             });
         match handle {
             Ok(h) => h
@@ -152,15 +169,127 @@ pub fn load_m_counting_errors(
     let opts = opts.clone();
     on_eval_thread(move || {
         let t = evaluate_table(&expr, &opts)?;
-        let errors = (0..t.columns.len())
-            .map(|ci| {
-                t.rows
-                    .iter()
-                    .filter(|r| matches!(r.get(ci), Some(Value::Error(_))))
-                    .count()
-            })
-            .collect();
+        let errors = error_counts(&t);
         Ok((to_table_data(&t, true)?, errors))
+    })
+}
+
+/// Receives a query's rows in chunks of consecutive rows (one table of the same columns each)
+/// with the error values each column held (loaded as blanks). `restart` is true when the
+/// chunks received before are void: the query is read again from its start.
+pub type CountingSink<'s> = &'s mut (dyn FnMut(TableData, &[usize], bool) -> Result<(), Error> + Send);
+
+/// Reads every row of a query once, handing them to `sink` in chunks with each column's error
+/// count, and returns the query's columns (without rows) and the rows read: the Power Query
+/// editor's profile of the entire data set.
+///
+/// A query the fast paths stream (a CSV file, `docs/formats/data-sources.md` *Fast CSV
+/// loading*; a Parquet file, `docs/formats/parquet.md` *Large files*) is read region by region
+/// or row group by row group and never held: the row cap ([`Limits::max_rows`]) does not apply
+/// to it, every other cap and the memory budget do. Any other query is evaluated whole under
+/// every cap, as [`load_m_counting_errors`] does, and given as one chunk.
+pub fn load_m_streamed_counting(
+    expression: &str,
+    opts: &SourceOptions,
+    sink: CountingSink<'_>,
+) -> Result<(TableData, usize), Error> {
+    opts.limits.check_bytes(expression.len(), "M expression")?;
+    for (name, e) in &opts.shared {
+        opts.limits
+            .check_bytes(e.len(), &format!("M expression `{name}`"))?;
+    }
+    let opts = opts.clone();
+    std::thread::scope(|scope| {
+        let handle = std::thread::Builder::new()
+            .name("bicraft-m".into())
+            .stack_size(EVAL_STACK)
+            .spawn_scoped(scope, move || {
+                let (main, shared) = parsed(expression, &opts)?;
+                // nothing is kept: the rows are not capped
+                let mut streamed = opts.clone();
+                streamed.limits.max_rows = usize::MAX;
+                let mut interp = eval::Interp::new(&streamed, shared.clone());
+                let mut first = true;
+                let mut chunks = |t: TableData, errors: &[usize]| -> Result<(), Error> {
+                    let restart = std::mem::take(&mut first);
+                    sink(t, errors, restart)
+                };
+                if let Some(r) = try_fast(&main, &mut interp, &streamed, Some(&mut chunks)) {
+                    return r;
+                }
+                drop(interp);
+                let t = evaluate_parsed(&main, shared, &opts)?;
+                let errors = error_counts(&t);
+                let data = to_table_data(&t, true)?;
+                drop(t);
+                let rows = data.row_count();
+                let columns = without_rows(&data)?;
+                sink(data, &errors, true)?;
+                Ok((columns, rows))
+            });
+        match handle {
+            Ok(h) => h
+                .join()
+                .unwrap_or_else(|_| Err(Error::LimitExceeded("M evaluation aborted".into()))),
+            Err(e) => Err(Error::LimitExceeded(format!(
+                "could not start the M evaluation thread: {e}"
+            ))),
+        }
+    })
+}
+
+/// The columns of `d`, without its rows.
+fn without_rows(d: &TableData) -> Result<TableData, Error> {
+    let columns = d
+        .columns()
+        .iter()
+        .map(|c| ColumnData {
+            name: c.name.clone(),
+            data_type: c.data_type,
+            values: Vec::new(),
+        })
+        .collect();
+    let mut out = TableData::new(columns)?;
+    out.set_date_kinds((0..d.columns().len()).map(|i| d.date_kind(i)).collect());
+    Ok(out)
+}
+
+/// The error values of each column of `t`.
+fn error_counts(t: &Table) -> Vec<usize> {
+    (0..t.columns.len())
+        .map(|ci| {
+            t.rows
+                .iter()
+                .filter(|r| matches!(r.get(ci), Some(Value::Error(_))))
+                .count()
+        })
+        .collect()
+}
+
+/// A fast path: the table of a query of its shape, or `None` for the evaluator.
+type FastPath = fn(
+    &ast::Expr,
+    &mut eval::Interp,
+    &SourceOptions,
+    Option<fastcsv::CountSink<'_>>,
+) -> Option<Result<(TableData, usize), Error>>;
+
+/// The fast paths (CSV, Parquet, Excel, JSON) for `main`, when one has its shape.
+fn try_fast(
+    main: &ast::Expr,
+    interp: &mut eval::Interp,
+    opts: &SourceOptions,
+    mut sink: Option<fastcsv::CountSink<'_>>,
+) -> Option<Result<(TableData, usize), Error>> {
+    let paths: [FastPath; 4] = [
+        fastcsv::try_load_into,
+        fastparquet::try_load_into,
+        fastexcel::try_load_into,
+        fastjson::try_load_into,
+    ];
+    paths.iter().find_map(|path| {
+        let sink = sink.as_mut().map(|s| &mut **s as fastcsv::CountSink<'_>);
+        path(main, interp, opts, sink)
     })
 }
 
@@ -220,12 +349,6 @@ fn finish_table(r: Result<Value, Flow>) -> Result<Rc<Table>, Error> {
     }
 }
 
-/// An evaluation's outcome as table data.
-fn finish(r: Result<Value, Flow>, opts: &SourceOptions) -> Result<TableData, Error> {
-    let t = finish_table(r)?;
-    to_table_data(&t, !opts.strict_errors)
-}
-
 /// The table an expression evaluates to, without the CSV fast path.
 fn evaluate_table(expression: &str, opts: &SourceOptions) -> Result<Rc<Table>, Error> {
     let (main, shared) = parsed(expression, opts)?;
@@ -249,9 +372,15 @@ fn evaluate_with(expression: &str, opts: &SourceOptions, fast: bool) -> Result<T
     let (main, shared) = parsed(expression, opts)?;
     if fast {
         let mut interp = eval::Interp::new(opts, shared.clone());
-        if let Some(r) = fastcsv::try_load(&main, &mut interp, opts) {
-            return r;
+        if let Some(r) = try_fast(&main, &mut interp, opts, None) {
+            return r.map(|(t, _)| t);
         }
+        drop(interp);
+        let mut interp = eval::Interp::new(opts, shared);
+        return match fastremote::evaluate(&main, &mut interp, !opts.strict_errors, None)? {
+            fastremote::Outcome::Streamed(t, _) => Ok(t),
+            fastremote::Outcome::Whole(t) => to_table_data(&t, !opts.strict_errors),
+        };
     }
     let t = evaluate_parsed(&main, shared, opts)?;
     to_table_data(&t, !opts.strict_errors)
@@ -407,9 +536,15 @@ mod tests_desktop;
 #[cfg(test)]
 mod tests_fastcsv;
 #[cfg(test)]
+mod tests_fastexcel;
+#[cfg(test)]
+mod tests_fastjson;
+#[cfg(test)]
 mod tests_firewall;
 #[cfg(test)]
 mod tests_format;
+#[cfg(test)]
+mod tests_large;
 #[cfg(test)]
 mod tests_library;
 #[cfg(test)]
@@ -422,6 +557,8 @@ mod tests_library_lot5;
 mod tests_library_more;
 #[cfg(test)]
 mod tests_library_types;
+#[cfg(test)]
+mod tests_lineage;
 #[cfg(test)]
 mod tests_navigate;
 #[cfg(test)]

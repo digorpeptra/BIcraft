@@ -38,7 +38,9 @@ const SLICER_STATES: &[&str] = &[
 const CARD_STATES: &[&str] = &["default"];
 
 const BUTTON_OBJECTS: &[&str] = &["fill", "glow", "icon", "outline", "shadow", "shape", "text"];
-const NAVIGATOR_OBJECTS: &[&str] = &["accentBar", "fill", "glow", "outline", "shadow", "text"];
+/// A navigator's `shape` is written to the `default` state: Power BI Desktop 2.160.1151.0 drew
+/// the buttons' tile shape from that entry only (docs/formats/pbir.md, "Chart specifics").
+const NAVIGATOR_OBJECTS: &[&str] = &["accentBar", "fill", "glow", "outline", "shadow", "shape", "text"];
 const SHAPE_OBJECTS: &[&str] = &["fill", "outline", "text"];
 const CARD_OBJECTS: &[&str] = &[
     "accentBar",

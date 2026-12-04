@@ -1,6 +1,8 @@
 //! .NET-style custom date and time patterns (`yyyy-MM-dd`, `dddd d MMMM yyyy`, `HH:mm:ss.fff`,
 //! `h:mm tt`, `zzz`), with the names and separators of a culture.
 //!
+//! Role: format date format-string (locale)
+//!
 //! Tokens: `d`/`dd` day, `ddd`/`dddd` day name, `M`/`MM` month, `MMM`/`MMMM` month name (the
 //! genitive form when the pattern also has a day number, as .NET does), `y`… `yyyyy` year,
 //! `h`/`hh` 12-hour, `H`/`HH` 24-hour, `m`/`mm`, `s`/`ss`, `f`… / `F`… fractions, `t`/`tt`

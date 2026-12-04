@@ -468,3 +468,72 @@ fn a_source_without_a_level_sends_its_data_only_to_its_own_place() {
     load_m_with(&e.replace(&s.folder, &off.folder), &off.opts).unwrap();
     assert_eq!(off.web.lock().unwrap().len(), 1);
 }
+
+/// The first rows of a query of one source (the Power Query editor's preview, G140) with the
+/// firewall on and no level set: the row limit still reaches the source through a step that
+/// adds a column.
+#[test]
+fn the_first_rows_of_one_source_fold_their_limit_under_the_firewall() {
+    let s = setup(None, None, None);
+    let e = "let S = Sql.Database(\"Srv\", \"db\"), T = S{[Name = \"t\"]}[Data], \
+             A = Table.AddColumn(T, \"x\", each 1) in Table.FirstN(A, 1)";
+    let t = load_m_with(e, &s.opts).unwrap();
+    assert_eq!(t.row_count(), 1);
+    let log = s.sql.lock().unwrap().join("\n");
+    assert!(log.contains("limit: Some(1)"), "{log}");
+}
+
+/// The first rows of a query (`Table.FirstN` with a literal count, read step by step) and the
+/// same rows cut after the whole evaluation (`1 + 0` is no literal): the firewall allows and
+/// refuses the same requests, with the same message.
+#[test]
+fn the_first_rows_are_refused_as_the_whole_query_is() {
+    let outcome = |s: &Setup, e: &str| {
+        let r = load_m_with(e, &s.opts).map(|t| t.row_count());
+        let r = match r {
+            Err(Error::Evaluation { reason, message }) => Err(format!("{reason}: {message}")),
+            Err(other) => panic!("{e}: {other:?}"),
+            Ok(n) => Ok(n),
+        };
+        let mut sent = s.sql.lock().unwrap().clone();
+        sent.retain(|l| l.contains("SECRET42"));
+        s.sql.lock().unwrap().clear();
+        (r, !sent.is_empty())
+    };
+    for file in LEVELS {
+        for sql in LEVELS {
+            let s = setup(file, None, sql);
+            let q = |count: &str| {
+                format!(
+                    "let K = {}, S = Sql.Database(\"Srv\", \"db\"), T = S{{[Name = \"t\"]}}[Data], \
+                     F = Table.SelectRows(T, each [name] = K), A = Table.AddColumn(F, \"x\", each 1), \
+                     O = Table.Sort(A, {{\"name\"}}), R = Table.FirstN(O, {count}) in R",
+                    secret(&s)
+                )
+            };
+            let first = outcome(&s, &q("1"));
+            let whole = outcome(&s, &q("1 + 0"));
+            assert_eq!(first, whole, "{file:?} -> {sql:?}");
+        }
+    }
+    // a file value in a web request, the first rows of the result
+    for file in LEVELS {
+        for web in LEVELS {
+            let s = setup(file, web, None);
+            let q = |count: &str| {
+                format!(
+                    "let K = {}, R = Web.Contents(\"{WEB}?q=\" & K), \
+                     T = Table.AddColumn(#table({{\"n\"}}, {{{{Binary.Length(R)}}}}), \"x\", each 1) \
+                     in Table.FirstN(T, {count})",
+                    secret(&s)
+                )
+            };
+            let run = |e: &str| {
+                let r = load_m_with(e, &s.opts).map_err(|e| format!("{e:?}"));
+                let sent = std::mem::take(&mut *s.web.lock().unwrap());
+                (r.map(|t| t.row_count()), sent)
+            };
+            assert_eq!(run(&q("1")), run(&q("1 + 0")), "{file:?} -> {web:?}");
+        }
+    }
+}

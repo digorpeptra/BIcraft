@@ -1,0 +1,25 @@
+{
+  "id": "supply-chain",
+  "category": "operations",
+  "as_of": "2026-11-30",
+  "name": {
+    "en": "Supply chain",
+    "fr": "Chaîne d'approvisionnement"
+  },
+  "description": {
+    "en": "Weekly on time in full, stock cover and stock-outs, and supplier delays and scores.",
+    "fr": "Service à l'heure et complet par semaine, couverture et ruptures, retards et notes des fournisseurs."
+  },
+  "pages": {
+    "en": [
+      "Operations",
+      "Suppliers"
+    ],
+    "fr": [
+      "Opérations",
+      "Fournisseurs"
+    ]
+  },
+  "thumbnail": "thumb.png",
+  "variants": []
+}

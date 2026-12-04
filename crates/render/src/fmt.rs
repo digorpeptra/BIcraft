@@ -2,6 +2,8 @@
 //! format string that matter for display (%, decimals, grouping, currency), per-culture
 //! separators. A port of the live viewer's formatting (`crates/view/src/page.html`), which uses
 //! the browser's `Intl`; here the culture data come from `bicraft-locale`.
+//!
+//! Role: format number date (locale)
 
 use serde_json::Value;
 
@@ -226,16 +228,15 @@ pub fn fmt_parts(f: &str) -> FmtParts {
     let (cur, pre, sp) = match cm {
         Some((ci, c)) => {
             let pre = fi.is_none_or(|fi| ci < fi);
+            // the character beside the symbol, past its quotes: `"€"#,0` has no space,
+            // `#,0 "€"` has one
             let probe = if pre {
-                raw.get(ci + c.len()..).and_then(|s| s.chars().next())
+                raw.get(ci + c.len()..)
+                    .and_then(|s| s.chars().find(|ch| *ch != '"'))
             } else {
-                raw.get(..ci).and_then(|s| s.chars().last())
+                raw.get(..ci).and_then(|s| s.chars().rev().find(|ch| *ch != '"'))
             };
-            (
-                c.to_string(),
-                pre,
-                probe.is_some_and(|ch| ch.is_whitespace() || ch == '"'),
-            )
+            (c.to_string(), pre, probe.is_some_and(char::is_whitespace))
         }
         None => (String::new(), false, false),
     };
@@ -496,6 +497,23 @@ pub fn fmt_label(
     if p.pct {
         return pct_text(loc, n, prec, prec, &p);
     }
+    // display units "none" (or auto, under 1000) with a format of its own (scaling commas, literal text, signed
+    // sections): the whole format string, with the label's decimals
+    // (auto units under 1000 scale nothing either)
+    let unscaled = match units {
+        Some(u) => (1.0..1000.0).contains(&u),
+        None => n.abs() < 1000.0,
+    };
+    if unscaled
+        && let Some(c) = col
+            .filter(|c| wants_full_format(&c.fmt) || has_negative_section(&c.fmt) || fmt_parts(&c.fmt).plus)
+    {
+        let c = ColFmt {
+            fmt: with_decimals(&c.fmt, prec),
+            ..c.clone()
+        };
+        return fmt_val(n, Some(&c), loc, false);
+    }
     match units {
         Some(u) if u >= 1000.0 => scaled(n, u, prec, prec, &p, loc),
         Some(u) if u >= 1.0 => with_cur(loc.number(n, prec, prec, true), &p),
@@ -505,6 +523,62 @@ pub fn fmt_label(
         }
         _ => with_cur(loc.number(n, prec, prec, true), &p),
     }
+}
+
+/// Format string `f` with `d` decimals in each section: its decimal placeholders replaced by
+/// `d` zeros (none: no decimal point), or added after the last digit placeholder of a section
+/// without them. Quoted and escaped text is kept.
+fn with_decimals(f: &str, d: usize) -> String {
+    let zeros = "0".repeat(d.min(10));
+    let mut out = String::new();
+    for (k, sec) in f.split(';').enumerate() {
+        if k > 0 {
+            out.push(';');
+        }
+        // (char, plain: outside quotes and escapes)
+        let mut cs: Vec<(char, bool)> = Vec::new();
+        let (mut quoted, mut esc) = (false, false);
+        for c in sec.chars() {
+            let plain = !quoted && !esc && c != '"' && c != '\\';
+            if esc {
+                esc = false;
+            } else if c == '"' {
+                quoted = !quoted;
+            } else if c == '\\' && !quoted {
+                esc = true;
+            }
+            cs.push((c, plain));
+        }
+        let ph = |c: char| c == '0' || c == '#';
+        let dot = cs.iter().position(|&(c, p)| p && c == '.');
+        let mut s = String::new();
+        match dot {
+            Some(i) => {
+                let end = cs
+                    .iter()
+                    .skip(i + 1)
+                    .position(|&(c, p)| !(p && ph(c)))
+                    .map_or(cs.len(), |j| i + 1 + j);
+                s.extend(cs.iter().take(i).map(|x| x.0));
+                if d > 0 {
+                    s.push('.');
+                    s.push_str(&zeros);
+                }
+                s.extend(cs.iter().skip(end).map(|x| x.0));
+            }
+            None => match cs.iter().rposition(|&(c, p)| p && ph(c)) {
+                Some(l) if d > 0 => {
+                    s.extend(cs.iter().take(l + 1).map(|x| x.0));
+                    s.push('.');
+                    s.push_str(&zeros);
+                    s.extend(cs.iter().skip(l + 1).map(|x| x.0));
+                }
+                _ => s.extend(cs.iter().map(|x| x.0)),
+            },
+        }
+        out.push_str(&s);
+    }
+    out
 }
 
 /// The literal text before the first and after the last digit placeholder of a format
@@ -661,10 +735,17 @@ pub fn axis_fmt_units(
         String::new()
     };
     move |x: f64| {
-        if p.pct {
+        let s = if p.pct {
             pct_text(&loc, x, 0, dec, &p)
         } else {
             with_cur(format!("{}{suf}", loc.number(x / d, dec, dec, true)), &p)
+        };
+        // a format whose positive section starts with "+" signs the positive ticks too
+        // (Desktop 2.160 drew "+50" and "+€100K" on such axes)
+        if p.plus && x > 0.0 && !s.is_empty() {
+            format!("+{s}")
+        } else {
+            s
         }
     }
 }
@@ -798,6 +879,64 @@ pub fn fmt_cell(x: &Value, col: Option<&ColFmt>, loc: &Locale, abbrev: bool) -> 
         }
         _ => String::new(),
     }
+}
+
+/// A visual-scoped date format string (a projection's `format`, Desktop's Format pane › General ›
+/// Data format) as Power BI's report visuals read it: a lowercase `m` is minutes wherever it
+/// stands, an uppercase `M` the month. Power BI Desktop 2.160.1151.0 drew such a `d mmm yy` as
+/// "31 000 26" and `dd/mm/yyyy` as "31/00/2026", while the same `dd/mm/yyyy` as the model's
+/// format string gave "27/11/2026" (docs/formats/locales.md, "Visuals: a field's own date
+/// format"). The result is for [`bicraft_locale::vb::format_date`], whose `n` is minutes: each
+/// lowercase `m` outside quotes, escapes and `AM/PM` / `A/P` / `AMPM` becomes `n`.
+pub fn visual_date_format(f: &str) -> std::borrow::Cow<'_, str> {
+    const NAMED: [&str; 7] = [
+        "general date",
+        "long date",
+        "medium date",
+        "short date",
+        "long time",
+        "medium time",
+        "short time",
+    ];
+    if !f.contains('m') || NAMED.contains(&f.trim().to_ascii_lowercase().as_str()) {
+        return std::borrow::Cow::Borrowed(f);
+    }
+    let chars: Vec<char> = f.chars().collect();
+    let mut out = String::with_capacity(f.len());
+    let (mut i, mut quoted) = (0usize, false);
+    while let Some(&c) = chars.get(i) {
+        if c == '"' {
+            quoted = !quoted;
+        } else if !quoted && c == '\\' {
+            out.push(c);
+            if let Some(&n) = chars.get(i + 1) {
+                out.push(n);
+            }
+            i += 2;
+            continue;
+        } else if !quoted {
+            let rest: String = chars
+                .get(i..)
+                .unwrap_or_default()
+                .iter()
+                .take(5)
+                .collect::<String>()
+                .to_ascii_lowercase();
+            if let Some(w) = ["am/pm", "ampm", "a/p"].iter().find(|w| rest.starts_with(**w)) {
+                out.extend(chars.get(i..i + w.len()).unwrap_or_default());
+                i += w.len();
+                continue;
+            }
+            if c == 'm' {
+                out.push('n');
+                i += 1;
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 /// A named date / time format string as Desktop's visuals draw it: `General Date` is the short
@@ -1016,6 +1155,45 @@ mod tests {
         assert_eq!(f(0.25), "0.25");
     }
 
+    /// R6, R7: labels with display units "none" keep the whole format string (scaling commas,
+    /// signed sections); a quoted currency symbol takes no space it does not have.
+    #[test]
+    fn labels_keep_the_format_string() {
+        let en = Locale::new("en-US");
+        let col = |f: &str| ColFmt {
+            fmt: f.into(),
+            kind: "measure".into(),
+            data_type: "double".into(),
+        };
+        let signed = "+0;\u{2212}0;0";
+        assert_eq!(
+            fmt_label(13_463_014.0, Some(&col("#,0,")), &en, Some(1.0), None),
+            "13,463"
+        );
+        assert_eq!(
+            fmt_label(13_463_014.0, Some(&col("#,0,")), &en, Some(1.0), Some(0)),
+            "13,463"
+        );
+        assert_eq!(fmt_label(30.0, Some(&col(signed)), &en, Some(1.0), None), "+30");
+        assert_eq!(
+            fmt_label(-12.0, Some(&col(signed)), &en, Some(1.0), None),
+            "\u{2212}12"
+        );
+        assert_eq!(
+            fmt_label(30.0, Some(&col(signed)), &en, Some(1.0), Some(0)),
+            "+30"
+        );
+        assert_eq!(fmt_val(371_161.0, Some(&col("\"€\"#,0")), &en, false), "€371,161");
+        assert_eq!(
+            fmt_val(371_161.0, Some(&col("#,0 \"€\"")), &en, false),
+            "371,161\u{a0}€"
+        );
+        assert_eq!(
+            fmt_label(371_161.0, Some(&col("\"€\"#,0")), &en, None, None),
+            "€371K"
+        );
+    }
+
     #[test]
     fn dates() {
         assert_eq!(
@@ -1040,6 +1218,33 @@ mod tests {
             fmt_cell(&Value::from("2025-02-03"), None, &Locale::new("de-DE"), false),
             "03.02.2025"
         );
+    }
+
+    /// Power BI Desktop 2.160.1151.0: a field's own (visual-scoped) date format reads a lowercase
+    /// `m` as minutes ("31 000 26" for `d mmm yy`, "31/00/2026" for `dd/mm/yyyy`); the model's
+    /// format string keeps the month ("27/11/2026" for `dd/mm/yyyy`).
+    #[test]
+    fn lowercase_m_is_minutes_in_a_visuals_own_format() {
+        let date = |f: &str, tag: &str| {
+            let c = ColFmt {
+                fmt: f.into(),
+                kind: "column".into(),
+                data_type: "dateTime".into(),
+            };
+            fmt_cell(
+                &Value::from("2026-10-31T00:00:00"),
+                Some(&c),
+                &Locale::new(tag),
+                false,
+            )
+        };
+        assert_eq!(date(&visual_date_format("d mmm yy"), "en-US"), "31 000 26");
+        assert_eq!(date(&visual_date_format("dd/mm/yyyy"), "fr-FR"), "31/00/2026");
+        assert_eq!(date(&visual_date_format("dd/MM/yyyy"), "fr-FR"), "31/10/2026");
+        assert_eq!(date("dd/mm/yyyy", "fr-FR"), "31/10/2026");
+        // named formats, AM/PM and quoted text keep their letters
+        assert_eq!(visual_date_format("Short Time"), "Short Time");
+        assert_eq!(visual_date_format("h:mm AM/PM \"m\""), "h:nn AM/PM \"m\"");
     }
 
     /// The Data format card's scientific and General formats go through the VB `FORMAT` rules;

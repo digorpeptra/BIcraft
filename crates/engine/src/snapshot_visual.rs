@@ -150,9 +150,9 @@ fn table_layout(v: &Visual) -> Map<String, Value> {
 }
 
 /// A Gantt's per-row and per-column settings (docs/formats/gantt.md): `gantt_rows` (`row`
-/// entries with a `data` selector: `[{path: [{c, v}], collapsed}]`, the category members they
-/// name and their `isCollapsed`) and `gantt_widths` (`columnWidth` entries with a `metadata`
-/// selector: `[{column, width}]`).
+/// entries with a `data` selector: `[{path: [{c, v}], collapsed?, color?}]`, the category
+/// members they name, their `isCollapsed` and their `color`) and `gantt_widths` (`columnWidth`
+/// entries with a `metadata` selector: `[{column, width}]`).
 fn gantt_layout(v: &Visual) -> Map<String, Value> {
     let mut out = Map::new();
     let objects = v.visual_extra.get("objects");
@@ -173,9 +173,13 @@ fn gantt_layout(v: &Visual) -> Map<String, Value> {
         ) else {
             continue;
         };
-        let Some(collapsed) = lit_bool(props, "isCollapsed") else {
+        // a member's collapse (`isCollapsed`) and its colour (`color`: Desktop 2.160 colours the
+        // member's row and its tasks' bars with it)
+        let collapsed = lit_bool(props, "isCollapsed");
+        let color = lit_color(props, "color");
+        if collapsed.is_none() && color.is_none() {
             continue;
-        };
+        }
         let mut path = Vec::new();
         for d in data.iter().take(8) {
             let Some(cmp) = d.get("scopeId").and_then(|s| s.get("Comparison")) else {
@@ -196,7 +200,15 @@ fn gantt_layout(v: &Visual) -> Map<String, Value> {
             }
         }
         if !path.is_empty() {
-            rows.push(json!({"path": path, "collapsed": collapsed}));
+            let mut e = Map::new();
+            e.insert("path".into(), Value::Array(path));
+            if let Some(c) = collapsed {
+                e.insert("collapsed".into(), Value::Bool(c));
+            }
+            if let Some(c) = color {
+                e.insert("color".into(), Value::String(c));
+            }
+            rows.push(Value::Object(e));
         }
     }
     // the reader's expanded and collapsed categories (view.interact gantt_toggle) come last,
@@ -1002,10 +1014,15 @@ fn series_colors(v: &Visual) -> Vec<Value> {
         let Some(props) = e.get("properties").and_then(Value::as_object) else {
             continue;
         };
-        let Some(color) = lit_color(props, "fill") else {
+        let sel = e.get("selector").filter(|x| !x.is_null());
+        // `defaultColor` without a selector colours every data point too (Desktop 2.160.1151.0
+        // drew a scatter's dots in it)
+        let Some(color) = lit_color(props, "fill")
+            .or_else(|| sel.is_none().then(|| lit_color(props, "defaultColor")).flatten())
+        else {
             continue;
         };
-        let Some(sel) = e.get("selector").filter(|x| !x.is_null()) else {
+        let Some(sel) = sel else {
             // the default color of every data point (a single-series chart's color)
             out.push(json!({"color": color}));
             continue;
@@ -1049,17 +1066,19 @@ fn series_colors(v: &Visual) -> Vec<Value> {
     out
 }
 
-/// Table/matrix per-column styles (`values` entries with a `metadata` selector):
-/// `[{column, bg?, fg?}]`.
+/// Table/matrix per-column styles (`values` entries with a `metadata` selector, and the
+/// alignment of `columnFormatting` entries): `[{column, bg?, fg?, align?}]`.
 fn column_styles(v: &Visual) -> Vec<Value> {
     let refs = query_refs(v);
     let mut out = Vec::new();
-    let list = v
-        .visual_extra
-        .get("objects")
-        .and_then(|o| o.get("values"))
-        .and_then(Value::as_array);
-    for e in list.into_iter().flatten() {
+    let objects = v.visual_extra.get("objects");
+    let list = |name: &str| objects.and_then(|o| o.get(name)).and_then(Value::as_array);
+    let entries = list("values")
+        .into_iter()
+        .flatten()
+        .map(|e| (e, false))
+        .chain(list("columnFormatting").into_iter().flatten().map(|e| (e, true)));
+    for (e, formatting) in entries {
         let Some(r) = e
             .get("selector")
             .and_then(|s| s.get("metadata"))
@@ -1074,11 +1093,21 @@ fn column_styles(v: &Visual) -> Vec<Value> {
             continue;
         };
         let mut item = Map::new();
-        if let Some(x) = lit_color(props, "backColor") {
-            item.insert("bg".into(), json!(x));
-        }
-        if let Some(x) = lit_color(props, "fontColor") {
-            item.insert("fg".into(), json!(x));
+        if formatting {
+            // only the alignment: the colours of `columnFormatting` go with its `style…` switches
+            if let Some(a) = lit_text(props, "alignment") {
+                let a = a.to_ascii_lowercase();
+                if matches!(a.as_str(), "left" | "center" | "right") {
+                    item.insert("align".into(), json!(a));
+                }
+            }
+        } else {
+            if let Some(x) = lit_color(props, "backColor") {
+                item.insert("bg".into(), json!(x));
+            }
+            if let Some(x) = lit_color(props, "fontColor") {
+                item.insert("fg".into(), json!(x));
+            }
         }
         if item.is_empty() {
             continue;
@@ -1128,6 +1157,8 @@ fn reference_lines(v: &Visual, props: &Value, model: Option<&SemanticModel>) -> 
         );
         for k in [
             "value",
+            // a constant line's measure: `bound_values::apply` puts its value in `value`
+            "value_measure",
             "percentile",
             "color",
             "style",
@@ -1225,9 +1256,11 @@ fn navigator(v: &Visual) -> Value {
             styles.insert(state.into(), Value::Object(s));
         }
     }
-    // the buttons' shape (`objects.shape`, one for every state)
+    // the buttons' shape (`objects.shape`), for every state from the entry of the `default`
+    // state: Power BI Desktop 2.160.1151.0 drew square buttons for a rounded shape set without a
+    // selector or for `selected`, rounded ones (selected too) for `{"id": "default"}`
     let mut shape = Map::new();
-    if let Some(s) = entry(v, "shape", None) {
+    if let Some(s) = default_state(v, "shape") {
         tile_shape(s, &mut shape);
     }
     json!({
@@ -1319,6 +1352,9 @@ fn nav_style(v: &Visual, state: &str) -> Map<String, Value> {
         }
         if let Some(b) = lit_bool(t, "italic") {
             o.insert("italic".into(), json!(b));
+        }
+        if let Some(h) = lit_text(t, "horizontalAlignment") {
+            o.insert("align".into(), json!(h.to_ascii_lowercase()));
         }
     }
     effects(

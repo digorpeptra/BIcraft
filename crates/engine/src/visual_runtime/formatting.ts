@@ -35,6 +35,20 @@ export function color(objectName: string, propertyName: string, displayName: str
     return slice("ColorPicker", objectName, propertyName, displayName, { value });
 }
 
+/**
+ * A colour picker for a `fill` property that also takes a conditional format (the public API's
+ * `instanceKind` ConstantOrRule, 3): the rule applies to every data point (a data view wildcard
+ * selector, InstancesAndTotals, 0), a constant colour stays on the whole visual.
+ */
+export function colorRule(objectName: string, propertyName: string, displayName: string, value: string): Slice {
+    const s = color(objectName, propertyName, displayName, value);
+    const d = s.control.properties.descriptor;
+    d.selector = { data: [{ dataViewWildcard: { matchingOption: 0 } }] };
+    d.altConstantValueSelector = null;
+    d.instanceKind = 3;
+    return s;
+}
+
 /** A number box for a `numeric` property, optionally bounded. */
 export function number(objectName: string, propertyName: string, displayName: string, value: number, min?: number, max?: number): Slice {
     const options: { [k: string]: any } = {};

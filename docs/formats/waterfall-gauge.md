@@ -15,11 +15,11 @@ BIcraft's (no visual's code, text or image was read or copied).
 | display name | BIcraft Waterfall+ | BIcraft Gauge / KPI+ |
 | guid (visual type) | `bicraftWaterfallPlus3C5E7A9B1D2F4A6C8E0B` | `bicraftGaugeKpi9E1A3C5B7D2F4E6A8C0B1D3F` |
 | name (`visual.add`, `bicraft-cli visual export`) | `bicraftWaterfallPlus` | `bicraftGaugeKpi` |
-| version | 1.0.8.0 (1.0.8.0, 2026-12-02, the tooltips write a measure without a format string as the labels do, `Cumul 1 490`, below; 1.0.7.0, 2026-12-02, only the runtime it bundles, whose tooltips write a date field in its format; 1.0.6.0, 2026-12-02, the measures broken down by category and steps of several measures that select, G117; 1.0.5.0, 2026-12-02, the text cards and the value axis range, G119; 1.0.3.0 until 2026-11-27, 1.0.2.0, 1.0.1.0 and 1.0.0.0 until 2026-11-25; 1.0.3.0 only the runtime it bundles, G119; 1.0.4.0 the whole format string in its labels, below) | 1.0.9.0 (1.0.9.0, 2026-12-02, the tooltips write a measure without a format string as the labels do, below; 1.0.8.0, 2026-12-02, the trend date in its format in the tooltip, "Seen in Desktop"; 1.0.7.0, 2026-12-02, small multiples, G118; 1.0.6.0, 2026-12-02, the Data labels card for the value, G119; 1.0.4.0 until 2026-12-01, 1.0.3.0 until 2026-11-27, 1.0.2.0 until 2026-11-26, 1.0.1.0 and 1.0.0.0 until 2026-11-25; 1.0.2.0 only the runtime it bundles, G119; 1.0.3.0 the whole format string, the arc's variance and the KPI card's sparkline, "Gauge / KPI+"; 1.0.4.0 only the runtime it bundles, which now reads the scaling commas itself; 1.0.5.0 the arc's threshold ticks and needle and the sparkline's axis, each off by default, G118) |
-| data roles | `category`, `group`, `subtotal` (Grouping), `target` (Measure), `values` (Measure, required, up to 8 fields) | `trend` (Grouping), `value` (Measure, required), `target`, `min`, `max`, `threshold1`–`threshold3`, `previous` (Measure), `multiples` (Grouping, Small multiples, Multiples; since 1.0.7.0) |
+| version | 1.0.13.0 (1.0.13.0, the data labels' background (G146), 2026-12-04; 1.0.12.0, the rise and fall colours from a measure (fx, G151), 2026-12-03; 1.0.11.0, the axis titles (G151), 2026-12-03; 1.0.10.0, the Tooltips well (G151), 2026-12-03; 1.0.9.0, 2026-12-03, every ink, the gridlines, plot area, outline, target style and bar width in the format pane, G151; 1.0.8.0, 2026-12-02, the tooltips write a measure without a format string as the labels do, `Cumul 1 490`, below; 1.0.7.0, 2026-12-02, only the runtime it bundles, whose tooltips write a date field in its format; 1.0.6.0, 2026-12-02, the measures broken down by category and steps of several measures that select, G117; 1.0.5.0, 2026-12-02, the text cards and the value axis range, G119; 1.0.3.0 until 2026-11-27, 1.0.2.0, 1.0.1.0 and 1.0.0.0 until 2026-11-25; 1.0.3.0 only the runtime it bundles, G119; 1.0.4.0 the whole format string in its labels, below) | 1.0.13.0 (1.0.13.0, the good and bad colours from a measure (fx, G151), 2026-12-03; 1.0.12.0, the scale and target label cards (G151), 2026-12-03; 1.0.11.0, the Tooltips well (G151), 2026-12-03; 1.0.10.0, 2026-12-03, every ink and the target width in the format pane, G151; 1.0.9.0, 2026-12-02, the tooltips write a measure without a format string as the labels do, below; 1.0.8.0, 2026-12-02, the trend date in its format in the tooltip, "Seen in Desktop"; 1.0.7.0, 2026-12-02, small multiples, G118; 1.0.6.0, 2026-12-02, the Data labels card for the value, G119; 1.0.4.0 until 2026-12-01, 1.0.3.0 until 2026-11-27, 1.0.2.0 until 2026-11-26, 1.0.1.0 and 1.0.0.0 until 2026-11-25; 1.0.2.0 only the runtime it bundles, G119; 1.0.3.0 the whole format string, the arc's variance and the KPI card's sparkline, "Gauge / KPI+"; 1.0.4.0 only the runtime it bundles, which now reads the scaling commas itself; 1.0.5.0 the arc's threshold ticks and needle and the sparkline's axis, each off by default, G118) |
+| data roles | `category`, `group`, `subtotal` (Grouping), `target` (Measure), `values` (Measure, required, up to 8 fields), `tooltips` (Measure, up to 10 fields, since 1.0.10.0) | `trend` (Grouping), `value` (Measure, required), `target`, `min`, `max`, `threshold1`–`threshold3`, `previous` (Measure), `multiples` (Grouping, Small multiples, Multiples; since 1.0.7.0), `tooltips` (Measure, up to 10 fields, since 1.0.11.0) |
 | data view | categorical: categories `category`, `group`, `subtotal` (top 1,000), values `values`, `target` | categorical: categories `multiples` and `trend` (top 1,000 rows together), values the eight measures |
-| format objects | `waterfall`: `orientation` (`vertical`, `horizontal`), `showTotal`, `subtotalEvery`, `connectors`, `breakdown` (since 1.0.6.0); `colors`: `colorBy` (`sign`, `category`, `rule`), `increase`, `decrease`, `total`, `ruleValue`, `ruleAbove`, `ruleBelow`; `labels`: `mode` (`value`, `percent`, `both`, `none`), `fontSize`; `target`: `fill`; `style` | `gauge`: `style` (`arc`, `bullet`, `kpi`), `compareTo` (`target`, `previous`), `lowerIsBetter`, `showTrend`, `ticks`, `needle`, `trendAxis` (since 1.0.5.0); `range`: `min`, `max`, `target`, `threshold1`–`threshold3`; `colors`: `value`, `valueByBand`, `band1`–`band4`, `target`; `style` |
-| layout options | `orientation`, `showTotal`, `subtotalEvery`, `showConnectors`, `colorBy`, `increaseFill`, `decreaseFill`, `totalFill`, `ruleValue`, `ruleAbove`, `ruleBelow`, `labelMode`, `fontSize`, `targetFill` | `gaugeStyle`, `compareTo`, `lowerIsBetter`, `showTrend`, `thresholdTicks`, `needle`, `trendAxis`, `min`, `max`, `target`, `threshold1`–`threshold3`, `valueFill`, `valueByBand`, `band1`–`band4`, `targetFill` |
+| format objects | `waterfall`: `orientation` (`vertical`, `horizontal`), `showTotal`, `subtotalEvery`, `connectors`, `breakdown` (since 1.0.6.0); `colors`: `colorBy` (`sign`, `category`, `rule`), `increase`, `decrease`, `total`, `ruleValue`, `ruleAbove`, `ruleBelow`; `labels`: `mode` (`value`, `percent`, `both`, `none`), `fontSize`, since 1.0.13.0 `enableBackground`, `backgroundColor`, `backgroundTransparency`; `target`: `fill`; `style`; since 1.0.9.0 `waterfall`: `connectorColor`, `barWidth`; `colors`: `subtotal`; `target`: `width`, `style`, `varianceColor`; `valueAxis`: `gridlineShow`, `gridlineColor`, `gridlineThickness`, `gridlineStyle`, `axisColor`; `plotArea`: `color`, `transparency`; `outline`: `show`, `color`, `width` | `gauge`: `style` (`arc`, `bullet`, `kpi`), `compareTo` (`target`, `previous`), `lowerIsBetter`, `showTrend`, `ticks`, `needle`, `trendAxis` (since 1.0.5.0); `range`: `min`, `max`, `target`, `threshold1`–`threshold3`; `colors`: `value`, `valueByBand`, `band1`–`band4`, `target`, since 1.0.10.0 `targetWidth`, `needle`, `ticks`, `scale`, `good`, `bad`, `trend`, `axisColor`; since 1.0.12.0 `scaleLabels` and `targetLabel`: `fontFamily`, `fontSize`, `color`; `style` |
+| layout options | `orientation`, `showTotal`, `subtotalEvery`, `showConnectors`, `colorBy`, `increaseFill`, `decreaseFill`, `totalFill`, `ruleValue`, `ruleAbove`, `ruleBelow`, `labelMode`, `fontSize`, `targetFill`, `connectorColor`, `barWidth`, `subtotalFill`, `targetWidth`, `targetStyle`, `varianceColor`, `gridShow`, `gridColor`, `gridWidth`, `gridStyle`, `axisColor`, `plotColor`, `plotTransparency`, `outlineShow`, `outlineColor`, `outlineWidth` | `gaugeStyle`, `compareTo`, `lowerIsBetter`, `showTrend`, `thresholdTicks`, `needle`, `trendAxis`, `min`, `max`, `target`, `threshold1`–`threshold3`, `valueFill`, `valueByBand`, `band1`–`band4`, `targetFill`, `targetWidth`, `needleColor`, `tickColor`, `scaleColor`, `goodColor`, `badColor`, `trendColor`, `axisColor`, `scaleLabelFamily`, `scaleLabelSize`, `scaleLabelColor`, `targetLabelFamily`, `targetLabelSize`, `targetLabelColor` |
 
 Both declare `supportsHighlight`, their role and option names have a `displayNameKey` with
 English and French `stringResources`, and their package icons are drawings of BIcraft's
@@ -89,6 +89,14 @@ alike in both languages, so both drawers agree to the hundredth.
   look's palette by step; `rule`: a step at or above `ruleValue` takes `ruleAbove` (`#1C8FCC`),
   below it `ruleBelow` (`#BF8700`). The total takes `totalFill` (the look's first colour), a
   subtotal the total's colour 35 % towards white. Each can be set in the format pane.
+- **Colours from a measure** (fx, since 1.0.12.0, G151). `colors.increase` and `colors.decrease`
+  can each be bound to a measure, written as PBIR writes a conditional colour: the `colors` entry whose selector is a data view wildcard (`matchingOption` 0) and whose value is `solid.color.expr.Measure`, the measure's text (`#RRGGBB`) evaluated in each row's filters. With `sign` colouring a step
+  takes its row's colour where the measure gave a valid one, else the option's. Only a step of
+  its own row takes one: the steps of several measures, the subtotals and the total have no
+  row, so `colors.total` takes no measure (the categorical data view carries no total row). The
+  engine writes the colours as `data.row_colors`; the visual reads them from the first
+  category's `objects`, as the bullet does (BIcraft's reading of the public custom visuals API,
+  not yet observed in Desktop).
 - **Connectors.** `connectors` (default on): a 1 px line in the axis colour at the running total
   from each bar to the next.
 - **Labels.** `labels.mode`: `value` (default; a step's change signed, `+120`), `percent` (the
@@ -105,6 +113,17 @@ alike in both languages, so both drawers agree to the hundredth.
 - **Target.** The `target` field's total over the rows: a 3 px line (2 in Minimal, `target.fill`,
   default the label ink) across the last bar at the target, and the header line
   `vs target: +12 (+8.0%)` (`Écart à la cible : …`), the end total against the target.
+- **Axis titles.** Since 1.0.11.0 (G151) the X axis and Y axis cards have Power BI's Title
+  switch, font and colour (`categoryAxis.showAxisTitle`, `titleColor`, `titleFontFamily`,
+  `titleFontSize`, `titleBold`, `titleItalic`, `titleUnderline`, the same on `valueAxis`; the
+  text parts `xTitle` and `yTitle`), both off by default so a report that sets none draws as
+  before. The category title is the `category` field's display name (the input's
+  `categoryName`), the value title the value fields' names joined by commas (`names`); each is
+  cut to 80 characters and drawn only when it is not empty. The title of the axis along the side
+  (the value axis when vertical, the categories when horizontal) takes a row of its own above the
+  plot, starting at the visual's left edge, as the Scatter+ draws its Y title; the other one is
+  centred under its axis's labels on a row of its own (14 px, more for a larger text). Neither is
+  turned: the pack's layouts draw no rotated text.
 - **In Power BI** a step is a data point: its tooltip gives the category and group, the change
   (signed, the measure's format), the running total and the change in percent; it selects its
   row (category, group and flag). Subtotals, the total, the target and the header show a tooltip
@@ -134,7 +153,10 @@ alike in both languages, so both drawers agree to the hundredth.
   (`previous`); when the chosen one is missing, the other. Written signed with the value's format
   and as a percentage of the reference: `-8 (-10.0%) vs target` (`vs cible`, `vs précédent`), in
   green when good and red when bad (`#137A3F` / `#C0392B`, on a dark theme `#5BD08A` / `#FF7B6E`;
-  the sign and words say it too), lower being good with `lowerIsBetter`.
+  the sign and words say it too), lower being good with `lowerIsBetter`. Since 1.0.13.0 (fx,
+  G151) `colors.good` and `colors.bad` can each be bound to a measure, written as PBIR writes a conditional colour: the `colors` entry whose selector is a data view wildcard (`matchingOption` 0) and whose value is `solid.color.expr.Measure`, the measure's text (`#RRGGBB`) evaluated in each row's filters;
+  a gauge with rows (a `multiples` or `trend` field) colours its variance with its row's
+  colour (the last trend row's), else the option's; not yet observed in Desktop.
 - **Arc** (`gauge.style: arc`, default): a half ring centred at the foot, as wide as the visual
   allows, the bands along its outer 26 %, the value as an inner ring from the minimum, the target
   a radial tick across the ring, the minimum and maximum under the ring's ends, the value (bold,
@@ -199,8 +221,110 @@ alike in both languages, so both drawers agree to the hundredth.
   row (tooltip: the trend point, the value, the target, the variance), a sparkline dot of its
   own row (trend point and value); with a trend field they select their row and cross-filter.
 
+## Format pane against Power BI's own (G151)
+
+Since the Waterfall+ 1.0.9.0 and the Gauge / KPI+ 1.0.10.0 (2026-12-03) every ink the two
+visuals draw can be set in the format pane, with the look's ink as its default, so a report that
+sets none draws exactly as before (the golden cases are unchanged). The comparison is with the
+cards of Power BI's own waterfall and gauge in the public report theme schema
+(`crates/visuals/schemas/reportThemeSchema-2.159.json`, `visualStyles` of `waterfallChart` and
+`gauge`) and in Microsoft Learn's format pane pages; where a card is Power BI's, the property
+keeps its name (`valueAxis.gridlineShow`, `gridlineColor`, `gridlineThickness`, `gridlineStyle`,
+`plotArea.color`, `transparency`), the labels are BIcraft's own. "There" means before this
+change; "added" in 1.0.9.0 / 1.0.10.0.
+
+Title, subtitle, background, visual border, shadow, padding, header icons and the tooltip
+switch are Desktop's General card for every custom visual: left out of the visuals' own cards on
+purpose, and drawn by BIcraft's renderer as for any visual.
+
+**Waterfall+** (compared with the waterfall chart)
+
+| Card | Property (object.property → layout key) | State |
+|---|---|---|
+| Fields | Category, Group, Subtotal flag, Target, Values (8) | there; the built-in Breakdown well is our breakdown switch |
+| Fields | Tooltips | added (1.0.10.0): its measures after a step's own lines; a subtotal, the total and the target show none (they are no row of the data) |
+| Waterfall | orientation, showTotal, subtotalEvery, connectors, breakdown | there |
+| Waterfall | `connectorColor` → `connectorColor` (default the axis ink) | added |
+| Waterfall | `barWidth` → `barWidth` (10–100 % of the slot; default 68, 60 in Minimal) | added |
+| Colors | colorBy, increase, decrease, total, rule threshold and colours | there |
+| Colors | `subtotal` → `subtotalFill` (default the total's colour 35 % towards white) | added |
+| Colors | fx on `increase`, `decrease` (a measure's colour row by row) | added (1.0.12.0): steps of a row of their own, with `sign` colouring; the format pane's Bind to a measure list |
+| Colors | fx on `total` | left out: the total is no data row, so no measure is evaluated for it |
+| Colors | one colour per category | left out for now: the pack reads no per-point selectors on this visual (gap G151); `category` colouring takes the palette |
+| Data labels | show, font, size, colour, bold / italic / underline, display units, decimals | there (text card, G119) |
+| Data labels | background, its colour and transparency | added (1.0.13.0): `labels.enableBackground`, `backgroundColor` (white by default), `backgroundTransparency` (0–100 %) → `labelBackground`, `labelBackgroundColor`, `labelBackgroundTransparency`: each value label on a box 8 px beyond its text and 3 px above and below it, corners rounded 3 px, the label keeping its colour (Style › Value chips stays the look's own chip) |
+| Data labels | position | left out: not relevant (above a rise, below a fall, which reads the direction) |
+| X axis | show, font, size, colour | there (text card) |
+| Y axis | show, font, colour, units, decimals, start, end | there |
+| Y axis | `gridlineShow`, `gridlineColor`, `gridlineThickness` (0.5–10), `gridlineStyle` (`solid`, `dashed`, `dotted`) → `gridShow`, `gridColor`, `gridWidth`, `gridStyle` | added |
+| Y axis | `axisColor` → `axisColor` (the zero line; default the axis ink) | added |
+| X / Y axis | `categoryAxis.showAxisTitle`, `titleColor`, `titleFontFamily`, `titleFontSize`, `titleBold`, `titleItalic`, `titleUnderline` and the same on `valueAxis` → the text parts `xTitle`, `yTitle` | added (1.0.11.0): off by default; below |
+| X / Y axis | fx on the range | left out: not relevant (the range follows the steps; a fixed start and end are there) |
+| Plot area | `plotArea.color`, `plotArea.transparency` (%) → `plotColor`, `plotTransparency` | added (no background unless a colour is set) |
+| Outline | `outline.show`, `color`, `width` → `outlineShow`, `outlineColor`, `outlineWidth` | added (off by default; the edge over each bar) |
+| Target | fill | there |
+| Target | `width` (1–10), `style` (`solid`, `dashed`, `dotted`), `varianceColor` → `targetWidth`, `targetStyle`, `varianceColor` | added |
+| Legend | – | left out: not relevant (the steps are named on the axis; the colours follow the sign, written with a sign in the labels) |
+| Small multiples | – | left out: not relevant |
+
+**Gauge / KPI+** (compared with the gauge, card and KPI)
+
+| Card | Property (object.property → layout key) | State |
+|---|---|---|
+| Fields | Value, Target, Minimum, Maximum (the gauge's own wells), thresholds 1–3, Previous value, Trend, Small multiples | there |
+| Fields | Tooltips | added (1.0.11.0): its measures after the value's and a trend point's own lines, not on the target mark |
+| Range | min, max, target, thresholds (constants when no field) | there (the built-in gauge's `axis` card) |
+| Colors | value, valueByBand, band1–band4, target | there |
+| Colors | `targetWidth` (1–10; default 3, 2 in Minimal) | added |
+| Colors | `needle` → `needleColor` (default the label ink) | added |
+| Colors | `ticks` → `tickColor` (threshold ticks; default the text ink) | added |
+| Colors | `scale` → `scaleColor` (minimum, maximum, threshold values, the trend axis values, the reference line; default the text ink) | added |
+| Colors | `good`, `bad` → `goodColor`, `badColor` (the variance; defaults `#137A3F` / `#C0392B`, on a dark theme `#5BD08A` / `#FF7B6E`) | added |
+| Colors | `trend` → `trendColor` (sparkline line and dots; default the value's colour) | added |
+| Colors | `axisColor` → `axisColor` (the trend axis line; default the axis ink) | added |
+| Colors | fx on `good`, `bad` (a measure's colour per gauge) | added (1.0.13.0): with a `multiples` or `trend` field; the format pane's Bind to a measure list |
+| Colors | fx on the value colour | left out for now (gap G151); `valueByBand` covers the common case |
+| Data labels | the value: show, font, size, colour, units, decimals | there (text card) |
+| Scale labels | `scaleLabels.fontFamily`, `fontSize` (6–60), `color` → `scaleLabelFamily`, `scaleLabelSize`, `scaleLabelColor` | added (1.0.12.0): the minimum, the maximum and the threshold values; by default the tick size and `scaleColor`, as before; the room around the arc and under the bullet follows the size |
+| Target label | `targetLabel.fontFamily`, `fontSize` (6–60), `color` → `targetLabelFamily`, `targetLabelSize`, `targetLabelColor` | added (1.0.12.0): the KPI card's reference line (`Target: 80`, or `Previous: …` when it compares with the previous value); same defaults. The arc and the bullet write no target text (the target is a mark), and the trend axis's values keep `scaleColor` at the tick size less one |
+| Target | dash style | left out: not relevant (a short tick across the band, too short to read as dashed) |
+| Outline | – | left out: not relevant (the value lies on its band, which frames it) |
+| Axes, gridlines, legend | – | left out: not relevant (no axis besides the trend's, no series) |
+
 ## Checks
 
+- G151 (Waterfall+ 1.0.9.0, Gauge / KPI+ 1.0.10.0): golden cases `wf_inks`,
+  `wf_inks_horizontal`, `wf_inks_dotted_grid`, `gauge_inks_arc`, `gauge_inks_bullet`,
+  `gauge_inks_kpi` (every new option, out-of-range and unknown values), the TypeScript equal to
+  the Rust; `each_format_ink_changes_the_drawing` (each colour absent before and drawn after, each
+  width, style, switch and the bar width changing the drawing) and
+  `format_inks_reach_the_layout_options` (`visual.format` on every new property reaching the
+  snapshot's options, then drawn), both seen failing before the layouts read the options.
+- Axis titles (Waterfall+ 1.0.11.0): golden cases `wf_titles_default` (a category name and a
+  measure name but no switch: the drawing of `wf_basic`), `wf_titles`, `wf_titles_horizontal`
+  (font, size and colour) and `wf_titles_measures` (no category name, several measure names, a
+  long one cut), the TypeScript equal to the Rust; `waterfall_axis_titles_name_the_fields` (a
+  report: no title until `showAxisTitle`, then `Month` and `Profit, Costs` drawn), seen failing
+  before the renderer drew them.
+- Scale and target label cards (Gauge / KPI+ 1.0.12.0): golden cases `gauge_text_scale_arc`
+  (threshold values, minimum and maximum larger, in Georgia and their own colour, the ring
+  smaller to keep them inside), `gauge_text_scale_bullet`, `gauge_text_target_kpi` and
+  `gauge_text_hostile` (a size of 200, a colour `red`, a family with a control character: the
+  defaults), no earlier case moved, the TypeScript equal to the Rust;
+  `gauge_text_cards_reach_the_layout_options` (`visual.format` on both cards, a size of 99 not
+  read); all seen failing before the engine and the renderer read them.
+- Data labels' background (Waterfall+ 1.0.13.0): golden cases `wf_label_chips` and
+  `wf_label_chips_horizontal`, the TypeScript equal to the Rust; `waterfall_labels_sit_on_their_background`
+  checks each box holds its label at the set opacity;
+- Colours from a measure (Waterfall+ 1.0.12.0, Gauge / KPI+ 1.0.13.0): golden cases `wf_fx`
+  (a row's colour over the option, a malformed colour and a missing row ignored, a total
+  colour not read), `wf_fx_measures` (steps of several measures: no row colour),
+  `wf_fx_breakdown_horizontal`, `gauge_fx_multiples` and `gauge_fx_hostile` (row colours that
+  are not a map), the TypeScript equal to the Rust;
+  `pack_colours_bound_to_a_measure_are_evaluated_row_by_row` (a report: the rule written as
+  PBIR's measure expression on a data view wildcard, `chart_pack.rules`, `data.row_colors`, both
+  colours drawn, unbinding removing them, a gauge by quarter taking one); seen failing before
+  the engine and the renderer read them.
 - `crates/render/src/chart_pack/waterfall.rs` and `gauge.rs` tests: subtotals after flags and
   every N, never doubled, the total replacing a final subtotal; the caps (200 bars, 8 measures);
   formatted and signed numbers; the series against the platform's sine and cosine (to 10⁻⁹); the

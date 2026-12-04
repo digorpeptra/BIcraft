@@ -3,8 +3,9 @@
 // TypeScript twin of crates/render/src/chart_pack/mekko.rs.
 "use strict";
 
-import { Out, PAD, cellLabel, cellNum, cellText, dressed, est, fit, fmtFixed, highlighted, hlNum, langOf, legend, legendExtra, line, lookOfInput, pctLabel, optBool, optColor, optEnum, optNum, optionsOf, rowsOf, shownOr, text, textIn } from "./kit";
+import { Out, PAD, axisInk, cellLabel, cellNum, cellText, dressed, est, fit, fmtFixed, gridLine, highlighted, hlNum, langOf, legend, legendExtra, line, lookOfInput, pctLabel, optBool, optColor, optEnum, optNum, optionsOf, outlined, plotBack, rowsOf, shownOr, text, textIn } from "./kit";
 import { color, dim, minimal, onColor, part, pushCard, textW, tile, valueWeight } from "./runtime/style";
+import { rowColorIn } from "./runtime/fills";
 
 export const MAX_ROWS = 3000;
 export const MAX_CATEGORIES = 50;
@@ -86,7 +87,12 @@ export function layoutMekko(input: any, w: number, h: number): Out {
     const p = out.prims;
     // a series takes the look's palette colour (the theme's or BIcraft's), or its colour option
     // when one is set (the first six)
-    const colors = series.map((s, i) => (i < SERIES_COLORS ? optColor(o, "color" + (i + 1), color(k, i)) : color(k, i)));
+    // over them, the default colour when set
+    const colors = series.map((s, i) => {
+        const base = optColor(o, "segmentFill", color(k, i));
+        return i < SERIES_COLORS ? optColor(o, "color" + (i + 1), base) : base;
+    });
+    const fills = input ? input.fills : undefined;
     pushCard(p, k, w, h);
     // Modern and Bold part the columns and the segments with a surface gap
     const gap = minimal(k) ? 0 : 2;
@@ -108,9 +114,11 @@ export function layoutMekko(input: any, w: number, h: number): Out {
     if (pw < 8 || ph < 8) {
         return out;
     }
+    plotBack(p, o, x0, y0, pw, ph);
+    const axis = axisInk(o, k);
     for (const t of [0, 25, 50, 75, 100]) {
         const y = y1 - (ph * t) / 100;
-        p.push(line(x0, y, x1, y, k.grid, 1));
+        gridLine(p, o, k, x0, y, x1, y);
         if (showY) {
             p.push(dressed(text(x0 - 4, y, pctLabel(t, 0, fr), ty.set.size, k.text, "end"), ty));
         }
@@ -119,7 +127,7 @@ export function layoutMekko(input: any, w: number, h: number): Out {
         // the columns' widths: shares of the grand total along the top
         for (const t of [0, 25, 50, 75, 100]) {
             const x = x0 + (pw * t) / 100;
-            p.push(line(x, y0 - 3, x, y0, k.axis, 1));
+            p.push(line(x, y0 - 3, x, y0, axis, 1));
             p.push(text(x, y0 - 9, pctLabel(t, 0, fr), k.tick - 1, k.text, t === 0 ? "start" : t === 100 ? "end" : "middle"));
         }
     }
@@ -161,20 +169,23 @@ export function layoutMekko(input: any, w: number, h: number): Out {
                 out.hits.push({ row: first[ci][si], prim: p.length, category: ci, series: si, share });
                 // the gap under every segment but the lowest, when the segment keeps 2 px
                 const g = !lowest && sh - gap >= 2 ? gap : 0;
-                const seg = tile(k, x, base - sh, inner, sh - g, colors[si], 3, true);
-                const top = seg.grad ? seg.grad : colors[si];
+                // a colour from a measure on the segment's first row, else its series'
+                const fx = rowColorIn(fills, "colors.default", first[ci][si]);
+                const ink = fx !== null ? fx : colors[si];
+                const seg = outlined(tile(k, x, base - sh, inner, sh - g, ink, 3, true), o, k);
+                const top = seg.grad ? seg.grad : ink;
                 p.push(lit ? dim(seg) : seg);
                 // its highlighted part from its foot, over the dimmed segment
                 const hv = lit ? part(v, hcell[ci][si] === undefined ? null : hcell[ci][si]) : null;
                 if (hv !== null) {
                     const hp = ((sh - g) * hv) / v;
                     out.hits.push({ row: first[ci][si], prim: p.length, category: ci, series: si, share });
-                    p.push(tile(k, x, base - g - hp, inner, hp, colors[si], 3, true));
+                    p.push(tile(k, x, base - g - hp, inner, hp, ink, 3, true));
                 }
                 if (showLabels) {
                     const label = pctLabel(share * 100, dec, fr);
                     if (est(label, size) + 4 <= inner && sh >= size + 4) {
-                        p.push(dressed(textW(x + inner / 2, base - (sh + g) / 2, label, size, onColor(k, top, colors[si]), "middle", 0, valueWeight(k)), tl));
+                        p.push(dressed(textW(x + inner / 2, base - (sh + g) / 2, label, size, onColor(k, top, ink), "middle", 0, valueWeight(k)), tl));
                     }
                 }
                 base -= sh;
@@ -187,6 +198,6 @@ export function layoutMekko(input: any, w: number, h: number): Out {
             x += cw;
         }
     }
-    p.push(line(x0, y1, x1, y1, k.axis, 1));
+    p.push(line(x0, y1, x1, y1, axis, 1));
     return out;
 }

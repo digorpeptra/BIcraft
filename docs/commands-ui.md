@@ -10,11 +10,11 @@ Needs: `file` an open file; `saved_report_file` a PBIX, PBIT or PBIP file; `proj
 
 | Place | Groups | Commands |
 |---|---|---|
-| File | File, Info, Export, Compare, Import, About | 14 |
-| Home | Share, Queries, Data, Calculations, Clipboard, Undo | 15 |
-| Insert | Visuals, Sparklines, Elements | 11 |
+| File | File, Info, Export, Compare, Import, About | 16 |
+| Home | Share, Queries, Data, Calculations, Clipboard, Undo | 16 |
+| Insert | Visuals, Sparklines, Elements | 12 |
 | Report | Report, Visuals, Report measures, Spec, Pages, Filters | 15 |
-| Model | Properties, Relationships, Calculations, Parameters, TMDL, Calculation groups, Layouts, Security, Translations | 21 |
+| Model | Properties, Value styles, Relationships, Calculations, Parameters, TMDL, Calculation groups, Layouts, Security, Translations | 28 |
 | Design | Customize page, Themes | 9 |
 | Analyze | BIcraft deployment, Storage, Validate, Usage, DAX, Performance, Tests | 19 |
 | View | Language, Preview, Page view, Bookmarks, Mobile layout | 9 |
@@ -24,10 +24,10 @@ Needs: `file` an open file; `saved_report_file` a PBIX, PBIT or PBIP file; `proj
 | Measure (contextual) | Properties, Structure | 2 |
 | Menu: Page tab |  | 5 |
 | Menu: Visual |  | 17 |
-| Menu: Model object |  | 33 |
-| Menu: Power Query editor |  | 14 |
-| Palette |  | 101 |
-| **All** | | **323** |
+| Menu: Model object |  | 34 |
+| Menu: Power Query editor |  | 16 |
+| Palette |  | 105 |
+| **All** | | **341** |
 
 ## Shortcuts
 
@@ -59,9 +59,11 @@ Office and DeckCraft conventions (Ctrl on Windows, Linux and in the browser). Ea
 | File | File | `file.save_as` | Save as | `save-as` | Ctrl+Shift+S | model |
 | File | File | `project.new` | New project | `folder` |  |  |
 | File | File | `model.new` | New model | `plus` | Ctrl+N |  |
+| File | File | `template.new` | New from template | `page` |  |  |
 | File | Info | `file.inspect` | File info | `info` |  | file |
 | File | Export | `file.redact` | Redact a copy | `export` |  |  |
 | File | Export | `file.convert` | Convert a file | `export` |  |  |
+| File | Export | `model.document` | Document the model | `export` |  | model |
 | File | Export | `report.render` | Export to PNG | `export` |  | report |
 | File | Export | `report.export_pdf` | Export to PDF | `export` |  | report |
 | File | Export | `report.print` | Print | `print` |  | report |
@@ -73,6 +75,7 @@ Office and DeckCraft conventions (Ctrl on Windows, Linux and in the browser). Ea
 | Home | Queries | `source.settings` | Data source settings | `lock` |  |  |
 | Home | Queries | `sources.rebase` | Change sources | `link` |  | model |
 | Home | Queries | `model.refresh` | Refresh | `reload` | F5 | refreshable |
+| Home | Queries | `model.refresh_schema` | Refresh schema | `column` |  | model |
 | Home | Data | `source.navigate` | Get data | `table` |  | model |
 | Home | Data | `table.enter_data` | Enter data | `grid` |  | model |
 | Home | Data | `table.import` | Import table | `import` |  | model |
@@ -94,6 +97,7 @@ Office and DeckCraft conventions (Ctrl on Windows, Linux and in the browser). Ea
 | Insert | Elements | `image.add` | Image | `image` |  | report |
 | Insert | Elements | `button.add` | Buttons | `button` |  | report |
 | Insert | Elements | `shape.add` | Shapes | `shapes` |  | report |
+| Insert | Elements | `icon.add` | Icons | `icons` |  | report |
 | Report | Report | `report.new` | New report | `page` |  | no_report |
 | Report | Visuals | `report.custom_visuals` | Custom visuals | `chart` |  | report |
 | Report | Visuals | `visual.add` | New visual | `chart` |  | report |
@@ -110,11 +114,16 @@ Office and DeckCraft conventions (Ctrl on Windows, Linux and in the browser). Ea
 | Report | Filters | `report.filter` | Report filter | `filter` |  | report |
 | Report | Filters | `report.clear_filters` | Clear report filters | `close` |  | report |
 | Model | Properties | `model.set` | Model properties | `settings` |  | model |
+| Model | Value styles | `column.set_value_styles` | Value styles | `palette` |  | model |
+| Model | Value styles | `model.apply_value_styles` | Apply value styles | `format` |  | model, report |
 | Model | Relationships | `relationship.list` | Manage relationships | `relationship` |  | model |
 | Model | Relationships | `relationship.add` | New relationship | `relationship` |  | model |
 | Model | Relationships | `relationship.set` | Edit relationship | `edit` |  | model |
 | Model | Calculations | `table.add` | New table | `table` |  | model |
+| Model | Calculations | `model.add_date_table` | New date table | `calendar` |  | model |
 | Model | Calculations | `table.add_refresh_info` | Refresh info table | `calendar` |  | model |
+| Model | Calculations | `model.replace_dax` | Find and replace in DAX | `search` |  | model |
+| Model | Calculations | `measure.from_template` | Measures from a template | `measure` |  | model |
 | Model | Parameters | `parameter.what_if` | Numeric range | `calculator` |  | model |
 | Model | Parameters | `parameter.fields` | Fields | `list` |  | model |
 | Model | Parameters | `parameter.fix_field` | Fix field | `edit` |  | model |
@@ -130,6 +139,8 @@ Office and DeckCraft conventions (Ctrl on Windows, Linux and in the browser). Ea
 | Model | Security | `role.set_filter` | Role filter | `filter` |  | model |
 | Model | Translations | `culture.add` | New culture | `language` |  | model |
 | Model | Translations | `translation.set` | Translate | `edit` |  | model |
+| Model | Translations | `translations.export` | Export translations | `export` |  | model |
+| Model | Translations | `translations.import` | Import translations | `import` |  | model |
 | Design | Customize page | `page.format` | Page format | `palette` |  | report |
 | Design | Themes | `theme.set` | Themes | `palette` |  | report |
 | Design | Themes | `theme.import` | Browse for themes | `folder` |  | report |
@@ -229,6 +240,7 @@ Office and DeckCraft conventions (Ctrl on Windows, Linux and in the browser). Ea
 | Menu: Visual |  | `visual.copy` | Copy | `copy` | Ctrl+C | report |
 | Menu: Visual |  | `visual.cut` | Cut | `cut` | Ctrl+X | report |
 | Menu: Visual |  | `visual.duplicate` | Duplicate | `duplicate` | Ctrl+D | report |
+| Menu: Model object |  | `model.lineage` | Show lineage | `model` |  | model |
 | Menu: Model object |  | `table.entered_data` | Edit data | `edit` |  | model |
 | Menu: Model object |  | `table.remove` | Delete table | `delete` |  | model |
 | Menu: Model object |  | `table.rename` | Rename table | `rename` |  | model |
@@ -265,6 +277,7 @@ Office and DeckCraft conventions (Ctrl on Windows, Linux and in the browser). Ea
 | Menu: Power Query editor |  | `m.format` | Format M | `format` |  |  |
 | Menu: Power Query editor |  | `query.native` | View native query | `server` |  | model |
 | Menu: Power Query editor |  | `query.profile` | Column profile | `chart` |  | model |
+| Menu: Power Query editor |  | `query.step_diff` | Step changes | `compare` |  | model |
 | Menu: Power Query editor |  | `query.export` | Export query results | `export` |  | model |
 | Menu: Power Query editor |  | `query.diagnose` | Query diagnostics | `play` |  | model |
 | Menu: Power Query editor |  | `query.dependencies` | Query dependencies | `model` |  | model |
@@ -276,8 +289,10 @@ Office and DeckCraft conventions (Ctrl on Windows, Linux and in the browser). Ea
 | Menu: Power Query editor |  | `query_group.order` | Order query group | `sort` |  | model |
 | Menu: Power Query editor |  | `query.set_group` | Move query to group | `folder` |  | model |
 | Menu: Power Query editor |  | `query.set_load` | Enable load | `check` |  | model |
+| Menu: Power Query editor |  | `query.set_refresh` | Include in report refresh | `reload` |  | model |
 | Palette |  | `session.revision` | Session revision | `info` |  |  |
 | Palette |  | `file.textconv` | Text form of a file | `file` |  |  |
+| Palette |  | `template.list` | Report templates | `page` |  |  |
 | Palette |  | `model.set_annotation` | Model annotation | `edit` |  | model |
 | Palette |  | `table.set_annotation` | Table annotation | `edit` |  | model |
 | Palette |  | `column.set_annotation` | Column annotation | `edit` |  | model |
@@ -287,6 +302,7 @@ Office and DeckCraft conventions (Ctrl on Windows, Linux and in the browser). Ea
 | Palette |  | `table.get` | Table properties (read) | `table` |  | model |
 | Palette |  | `column.get` | Column properties (read) | `column` |  | model |
 | Palette |  | `column.values` | Column values | `list` |  | model |
+| Palette |  | `column.value_styles` | Column value styles | `palette` |  | model |
 | Palette |  | `table.rows` | Table rows | `table` |  | model |
 | Palette |  | `measure.get` | Measure properties (read) | `measure` |  | model |
 | Palette |  | `dax.validate` | Check DAX | `validate` |  |  |
@@ -297,6 +313,7 @@ Office and DeckCraft conventions (Ctrl on Windows, Linux and in the browser). Ea
 | Palette |  | `m.hover` | M name info | `info` |  |  |
 | Palette |  | `query.preview` | Preview query | `table` |  | model |
 | Palette |  | `query.folding` | Query folding indicators (Power Query) | `list` |  | model |
+| Palette |  | `query.check` | Check query output (Power Query) | `check` |  | model |
 | Palette |  | `query.expand_columns` | Nested columns to expand (Power Query) | `layers` |  | model |
 | Palette |  | `query.steps` | Applied steps | `list` |  | model |
 | Palette |  | `query.apply_step` | Add step | `plus` |  | model |
@@ -341,6 +358,7 @@ Office and DeckCraft conventions (Ctrl on Windows, Linux and in the browser). Ea
 | Palette |  | `visual.bind_hierarchy` | Add hierarchy | `hierarchy` |  | report, model |
 | Palette |  | `image.set` | Change image | `image` |  | report |
 | Palette |  | `shape_map.set_map` | Add a map type | `image` |  | report |
+| Palette |  | `icon.search` | Find icons | `icons` |  |  |
 | Palette |  | `page.format_filter_pane` | Format Filters pane | `palette` |  | report |
 | Palette |  | `visual.set_title` | Title | `edit` |  | report |
 | Palette |  | `filter.order` | Order filter cards | `sort` |  | report |
@@ -383,4 +401,4 @@ Office and DeckCraft conventions (Ctrl on Windows, Linux and in the browser). Ea
 
 The icon names the commands use (kebab-case, drawn in code by the UI; docs/design.md §6). A name the UI does not draw yet falls back to a generic icon until it is added.
 
-`align` (1), `button` (1), `calculator` (5), `calendar` (4), `chart` (16), `check` (7), `chevron-right` (1), `close` (5), `column` (2), `compare` (3), `copy` (1), `cut` (1), `delete` (28), `duplicate` (1), `edit` (22), `export` (12), `eye` (2), `eye-off` (2), `file` (2), `filter` (4), `fit-small` (1), `fit-width` (1), `folder` (6), `format` (9), `grid` (4), `group` (4), `help` (1), `hierarchy` (6), `image` (3), `import` (4), `info` (8), `language` (3), `layers` (3), `link` (6), `list` (17), `lock` (8), `measure` (7), `minus` (2), `mobile` (2), `model` (3), `move` (1), `open-in-desktop` (1), `page` (4), `palette` (7), `paste` (1), `pin` (2), `play` (6), `plus` (11), `print` (1), `redo` (1), `relationship` (3), `reload` (9), `rename` (11), `save` (3), `save-as` (1), `search` (3), `server` (5), `settings` (12), `shapes` (1), `sort` (5), `table` (7), `text-box` (1), `undo` (1), `ungroup` (2), `validate` (6)
+`align` (1), `button` (1), `calculator` (5), `calendar` (5), `chart` (16), `check` (8), `chevron-right` (1), `close` (5), `column` (3), `compare` (4), `copy` (1), `cut` (1), `delete` (28), `duplicate` (1), `edit` (22), `export` (14), `eye` (2), `eye-off` (2), `file` (2), `filter` (4), `fit-small` (1), `fit-width` (1), `folder` (6), `format` (10), `grid` (4), `group` (4), `help` (1), `hierarchy` (6), `icons` (2), `image` (3), `import` (5), `info` (8), `language` (3), `layers` (3), `link` (6), `list` (17), `lock` (8), `measure` (8), `minus` (2), `mobile` (2), `model` (4), `move` (1), `open-in-desktop` (1), `page` (6), `palette` (9), `paste` (1), `pin` (2), `play` (6), `plus` (11), `print` (1), `redo` (1), `relationship` (3), `reload` (10), `rename` (11), `save` (3), `save-as` (1), `search` (4), `server` (5), `settings` (12), `shapes` (1), `sort` (5), `table` (7), `text-box` (1), `undo` (1), `ungroup` (2), `validate` (6)

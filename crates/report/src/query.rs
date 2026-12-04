@@ -533,6 +533,7 @@ pub fn set_field_parameter(
     if fields.is_empty() {
         return false;
     }
+    let kept = native_refs(Some(query));
     let Some((role, at, len, old)) = locate(query, index) else {
         return false;
     };
@@ -581,6 +582,7 @@ pub fn set_field_parameter(
     entries.push(json!({"parameterExpr": field_json(param), "index": at, "length": added}));
     entries.sort_by_key(|e| e.get("index").and_then(Value::as_u64).unwrap_or(u64::MAX));
     role_state.insert("fieldParameters".into(), Value::Array(entries));
+    unique_native_refs(query, &kept);
     true
 }
 
@@ -801,12 +803,79 @@ pub fn dedupe_refs(query: &mut Value) -> Vec<(String, String)> {
     pairs
 }
 
+/// `(field, nativeQueryRef)` of every projection of `query`.
+fn native_refs(query: Option<&Value>) -> Vec<(Value, String)> {
+    projections(query)
+        .filter_map(|p| {
+            let n = p.get("nativeQueryRef")?.as_str()?;
+            Some((p.get("field")?.clone(), n.to_string()))
+        })
+        .collect()
+}
+
+/// Gives each field of `query` its own `nativeQueryRef`: a projection of another field that
+/// carries a name already taken gets the name plus the first free number (`Region1`), as Power
+/// BI Desktop 2.160.1151.0 names a second field of the same name (docs/formats/pbir.md). Two
+/// fields under one name make Desktop fail the visual's query. Projections whose
+/// `(field, nativeQueryRef)` is in `kept` (the query before the edit) claim their names first
+/// and keep them; projections of one field share its name.
+fn unique_native_refs(query: &mut Value, kept: &[(Value, String)]) {
+    let Some(state) = query.get_mut("queryState").and_then(Value::as_object_mut) else {
+        return;
+    };
+    // field -> its nativeQueryRef
+    let mut names: Vec<(Value, String)> = Vec::new();
+    for old_first in [true, false] {
+        for role in state.values_mut() {
+            let Some(list) = role.get_mut("projections").and_then(Value::as_array_mut) else {
+                continue;
+            };
+            for p in list.iter_mut() {
+                let (Some(field), Some(native)) = (
+                    p.get("field").cloned(),
+                    p.get("nativeQueryRef")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                ) else {
+                    continue;
+                };
+                let is_old = kept.iter().any(|(f, n)| *f == field && *n == native);
+                if is_old != old_first {
+                    continue;
+                }
+                let name = if let Some((_, n)) = names.iter().find(|(f, _)| *f == field) {
+                    if is_old {
+                        continue;
+                    }
+                    n.clone()
+                } else {
+                    let mut name = native.clone();
+                    let mut k = 1u32;
+                    while names.iter().any(|(_, n)| *n == name) {
+                        name = format!("{native}{k}");
+                        k = k.saturating_add(1);
+                    }
+                    names.push((field, name.clone()));
+                    name
+                };
+                if name != native
+                    && let Some(o) = p.as_object_mut()
+                {
+                    o.insert("nativeQueryRef".into(), Value::String(name));
+                }
+            }
+        }
+    }
+}
+
 /// A new `query` for `fields`, reusing projections (and role objects) of `raw` where the binding
 /// is unchanged. `None` when the visual no longer needs a query. A field projected under two
-/// queryRefs (a query saved by an older bicraft) is repaired: see [`dedupe_refs`].
+/// queryRefs (a query saved by an older bicraft) is repaired: see [`dedupe_refs`]; so are two
+/// fields under one `nativeQueryRef`: see [`unique_native_refs`].
 pub fn regenerate(raw: Option<&Value>, fields: &[FieldBinding]) -> Option<Value> {
     let mut query = regenerate_projections(raw, fields)?;
     dedupe_refs(&mut query);
+    unique_native_refs(&mut query, &native_refs(raw));
     Some(query)
 }
 
@@ -1499,5 +1568,76 @@ mod tests {
             projection_formats(Some(&q2)),
             vec![None, None, Some("#,0.00".to_string()), None]
         );
+    }
+
+    fn natives(q: &Value, role: &str) -> Vec<String> {
+        q["queryState"][role]["projections"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p["nativeQueryRef"].as_str().map(str::to_string))
+            .collect()
+    }
+
+    /// Two columns of one name from different tables get distinct `nativeQueryRef`s, the second
+    /// suffixed as Power BI Desktop 2.160.1151.0 names it (`Region1`), with no `displayName`:
+    /// Desktop still heads both columns `Region`. One `nativeQueryRef` for both made Desktop fail
+    /// the visual's data.
+    #[test]
+    fn same_named_fields_of_two_tables_get_distinct_native_refs() {
+        let col = |t: &str, c: &str| FieldRef::Column {
+            table: t.into(),
+            column: c.into(),
+        };
+        let fields = vec![
+            b("Values", col("Region", "Region")),
+            b("Values", col("Sales", "Region")),
+            b("Values", col("Sales", "Product")),
+        ];
+        let q = regenerate(None, &fields).unwrap();
+        assert_eq!(natives(&q, "Values"), ["Region", "Region1", "Product"]);
+        let p = &q["queryState"]["Values"]["projections"];
+        assert_eq!(p[1]["queryRef"], "Sales.Region");
+        assert!(p[1].get("displayName").is_none());
+        assert_eq!(derive(Some(&q)), fields);
+    }
+
+    /// An edit keeps the names a query already has: a field added in front of one named
+    /// `Region` takes `Region1`; distinct names stay as they are; a query that already names two
+    /// fields alike (as BIcraft 0.3 wrote it) is repaired on the next edit.
+    #[test]
+    fn native_refs_already_written_are_kept() {
+        let col = |t: &str, c: &str| FieldRef::Column {
+            table: t.into(),
+            column: c.into(),
+        };
+        let old = regenerate(None, &[b("Values", col("Sales", "Region"))]).unwrap();
+        let q = regenerate(
+            Some(&old),
+            &[
+                b("Values", col("Region", "Region")),
+                b("Values", col("Sales", "Region")),
+            ],
+        )
+        .unwrap();
+        assert_eq!(natives(&q, "Values"), ["Region1", "Region"]);
+
+        let distinct = json!({"queryState": {"Values": {"projections": [
+            {"field": field_json(&col("Sales", "Region")), "queryRef": "Sales.Region", "nativeQueryRef": "Area"},
+            {"field": field_json(&col("Region", "Region")), "queryRef": "Region.Region", "nativeQueryRef": "Region"},
+        ]}}});
+        let mut fields = derive(Some(&distinct));
+        fields.push(b("Values", col("Sales", "Product")));
+        let q = regenerate(Some(&distinct), &fields).unwrap();
+        assert_eq!(natives(&q, "Values"), ["Area", "Region", "Product"]);
+
+        let broken = json!({"queryState": {"Values": {"projections": [
+            {"field": field_json(&col("Region", "Region")), "queryRef": "Region.Region", "nativeQueryRef": "Region"},
+            {"field": field_json(&col("Sales", "Region")), "queryRef": "Sales.Region", "nativeQueryRef": "Region"},
+        ]}}});
+        let mut fields = derive(Some(&broken));
+        fields.push(b("Values", col("Sales", "Product")));
+        let q = regenerate(Some(&broken), &fields).unwrap();
+        assert_eq!(natives(&q, "Values"), ["Region", "Region1", "Product"]);
     }
 }

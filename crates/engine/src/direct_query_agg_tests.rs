@@ -908,6 +908,115 @@ mod postgres {
         );
         assert!(queries.iter().all(|q| !q.contains(PASSWORD)));
     }
+
+    /// G141: a visual whose measure is not sent as a grouping reads the table's rows with only
+    /// the columns it may need; a measure that reads a column left out (every column of the
+    /// table, through `DISTINCT`) gets the rows of every column instead, with the same values.
+    #[test]
+    fn postgresql_rows_read_only_the_columns_a_visual_needs() {
+        let srv = fake::start(Script::new(USER, PASSWORD, Arc::new(answer))).unwrap();
+        let query = format!(
+            "let\n    Source = PostgreSQL.Database(\"{}\", \"shop\"),\n    \
+             public_orders = Source{{[Schema=\"public\",Item=\"orders\"]}}[Data]\nin\n    public_orders",
+            srv.server()
+        );
+        let dir = TempDir::new("engine-dq-rows-columns-postgres");
+        let mut s = Session::new();
+        run(&mut s, "model.new", json!({"name": "Agg"}));
+        s.pg_settings = Some(crate::PgSettings {
+            extra_roots: tls::pem_certificates(fake::CA_PEM).unwrap(),
+            ..crate::PgSettings::default()
+        });
+        run(
+            &mut s,
+            "source.credentials",
+            json!({"kind": "postgresql", "server": srv.server(), "user": USER, "password": PASSWORD}),
+        );
+        run(
+            &mut s,
+            "table.add",
+            json!({"name": "Orders", "partition": {"source_type": "m", "expression": query}}),
+        );
+        for c in COLS {
+            run(
+                &mut s,
+                "column.add",
+                json!({"table": "Orders", "name": c, "data_type": "int64", "source_column": c}),
+            );
+        }
+        for (name, expr) in [
+            // an `IF` per row is not sent to the source as a grouping (a bare `SUMX` of a column is)
+            ("Iterated", "SUMX(Orders, IF(Orders[QTY] >= 0, Orders[QTY]))"),
+            ("Distinct rows", "COUNTROWS(DISTINCT(Orders))"),
+        ] {
+            run(
+                &mut s,
+                "measure.add",
+                json!({"table": "Orders", "name": name, "expression": expr}),
+            );
+        }
+        run(
+            &mut s,
+            "table.set_storage_mode",
+            json!({"table": "Orders", "mode": "directQuery"}),
+        );
+        run(&mut s, "report.new", json!({}));
+        run(&mut s, "page.add", json!({"display_name": "Main"}));
+        let mut visuals = Vec::new();
+        for measure in ["[Iterated]", "[Distinct rows]"] {
+            visuals.push(
+                run(
+                    &mut s,
+                    "visual.add",
+                    json!({"page": "Main", "visual_type": "tableEx", "x": 0, "y": 0, "width": 300,
+                           "height": 300, "fields": [{"role": "Values", "field": "Orders[GRP]"},
+                                                     {"role": "Values", "field": measure}]}),
+                )["visual"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            );
+        }
+        run(&mut s, "project.new", json!({"dir": dir.path(), "name": "Agg"}));
+        run(
+            &mut s,
+            "view.set_direct_query",
+            json!({"allow_connectors": ["postgresql"]}),
+        );
+        let narrow = "SELECT \"GRP\", \"QTY\" FROM \"public\".\"orders\"";
+        let every = "SELECT \"ID\", \"GRP\", \"QTY\" FROM \"public\".\"orders\"";
+        let iterated = data(&s, &visuals[0]);
+        assert_eq!(iterated["status"], "ok", "{iterated}");
+        assert_eq!(path(&iterated), "rows", "{iterated}");
+        let distinct = data(&s, &visuals[1]);
+        assert_eq!(distinct["status"], "ok", "{distinct}");
+        // the first visual's columns, then the second's (GRP), which was not enough: every column
+        let mut sent: Vec<String> = srv
+            .seen()
+            .prepared
+            .into_iter()
+            .filter(|q| !q.ends_with(" LIMIT 0"))
+            .collect();
+        sent.sort();
+        let mut want = [narrow, "SELECT \"GRP\" FROM \"public\".\"orders\"", every];
+        want.sort_unstable();
+        assert_eq!(sent, want, "{sent:?}");
+        // the same values as when every column is read from the start
+        s.direct_query.every_column = true;
+        run(
+            &mut s,
+            "view.set_direct_query",
+            json!({"allow_connectors": ["postgresql"]}),
+        );
+        for (v, got) in visuals.iter().zip([iterated, distinct]) {
+            let whole = data(&s, v);
+            assert_eq!(whole["status"], "ok", "{whole}");
+            assert!(
+                same(&values(&got), &values(&whole)),
+                "{v}:\nnarrow {got}\nwhole  {whole}"
+            );
+        }
+    }
 }
 
 mod mysql {
@@ -1786,3 +1895,6 @@ fn a_dimension_with_duplicate_keys_gives_the_values_of_the_rows() {
         "{st:?}"
     );
 }
+
+#[path = "direct_query_iter_tests.rs"]
+mod iter_tests;

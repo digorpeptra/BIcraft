@@ -630,6 +630,7 @@ fn resize(h: &mut Harness<'_, App>, r: &mut Report, b: &Budget) {
     frame(h);
     let mut frames = Frames::default();
     let mut stale = 0;
+    let mut live = 0;
     let steps = 60;
     for k in 1..=steps {
         h.event(Event::PointerMoved(corner + vec2(2.0 * k as f32, k as f32)));
@@ -644,6 +645,10 @@ fn resize(h: &mut Harness<'_, App>, r: &mut Report, b: &Budget) {
             && !same_rect(content_rect(a, &chart), g)
         {
             stale += 1;
+        }
+        // a frame showing the chart laid out again during the drag (not only stretched)
+        if crate::canvas::live_rects(a).is_some_and(|l| l.iter().any(|(n, _)| *n == chart)) {
+            live += 1;
         }
     }
     let to = corner + vec2(2.0 * steps as f32, steps as f32);
@@ -680,6 +685,12 @@ fn resize(h: &mut Harness<'_, App>, r: &mut Report, b: &Budget) {
     );
     println!("{line}");
     r.lines.push(line.clone());
+    let lline = format!(
+        "{:<34} {live:>4} of {steps} frames",
+        "resize a visual: laid out live"
+    );
+    println!("{lline}");
+    r.lines.push(lline);
     // the content follows the handle: drawn at the outline's size on every frame of the drag and
     // until the page rendered at the new size is on screen
     assert_eq!((stale, after), (0, 0), "{line}");

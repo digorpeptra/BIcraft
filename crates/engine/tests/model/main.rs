@@ -12,7 +12,9 @@ mod tempdir;
 mod analyze_tests;
 mod apply_define_tests;
 mod autodetect_tests;
+mod bulk_dax_tests;
 mod data_view_tests;
+mod date_table_tests;
 mod dax_queries_tests;
 mod edit_tests;
 mod get_data_tests;
@@ -22,6 +24,7 @@ mod import_tests;
 mod m92_tests;
 mod manage_relationships_tests;
 mod manage_roles_tests;
+mod model_doc_tests;
 mod mysql_tests;
 mod parameters_tests;
 mod perspective_edit_tests;
@@ -82,6 +85,8 @@ mod storage_stats {
 }
 #[path = "."]
 mod translations {
+    #[path = "translations_io_tests.rs"]
+    mod io_tests;
     #[path = "translations_tests.rs"]
     mod tests;
 }

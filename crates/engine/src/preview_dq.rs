@@ -156,10 +156,10 @@ fn m_text(s: &str) -> String {
     bicraft_data::m::transform::text(s)
 }
 
-/// The source column of each data column of `t` (calculated columns are computed here).
-fn source_columns(t: &Table) -> Vec<String> {
+/// The source column of each data column of `columns` (calculated columns are computed here).
+fn source_columns(columns: &[bicraft_model::Column]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for c in t.columns.iter().filter(|c| c.expression.is_none()) {
+    for c in columns.iter().filter(|c| c.expression.is_none()) {
         let name = c.source_column.clone().unwrap_or_else(|| c.name.clone());
         if !out.contains(&name) {
             out.push(name);
@@ -207,13 +207,15 @@ fn key_of(s: &Session, t: &Table, text: &str) -> Key {
     (t.name.to_lowercase(), h.finish())
 }
 
-/// The DirectQuery table `t` read from its source, with `filters` sent along (empty: the whole
-/// table): from the session's cache, else by a source query.
+/// The DirectQuery table `t` read from its source, with `filters` sent along (empty: every row)
+/// and, with `wanted`, only those of its model columns (by name; `None`: every column): from the
+/// session's cache, else by a source query.
 pub(super) fn table(
     s: &Session,
     model: &SemanticModel,
     t: &Table,
     filters: &[Pushed],
+    wanted: Option<&[String]>,
 ) -> Result<Arc<Fetched>, Miss> {
     crate::direct_query::runnable(s, t)
         .map_err(|why| Miss::Unavailable(crate::storage_mode::direct_query_reason(&t.name, &why)))?;
@@ -222,20 +224,31 @@ pub(super) fn table(
         .first()
         .and_then(|p| p.expression.as_deref())
         .unwrap_or_default();
-    let columns = source_columns(t);
+    // the model columns read: every data column, or those wanted
+    let read: Vec<bicraft_model::Column> = match wanted {
+        None => t.columns.clone(),
+        Some(w) => t
+            .columns
+            .iter()
+            .filter(|c| c.expression.is_some() || w.iter().any(|n| n.eq_ignore_ascii_case(&c.name)))
+            .cloned()
+            .collect(),
+    };
+    let whole = wanted.is_none();
+    let columns = source_columns(&read);
     let text = wrap(expr, Some(&columns), filters, None);
     let key = key_of(s, t, &text);
     {
         // one lock for the lookup and the note (a second lock here would wait on the first)
         let mut c = cache(s);
         if let Some(f) = c.get(&key) {
-            if filters.is_empty() {
+            if filters.is_empty() && whole {
                 c.last.insert(key.0.clone(), Arc::clone(&f.meta));
             }
             return Ok(f);
         }
     }
-    let shape = Shape::rows(t);
+    let shape = Shape::rows(&read);
     let r = match run(s, model, t, expr, &text, filters, &shape) {
         // a model column the query does not name exactly: the query's columns as they are
         Err(Run::Column(_)) => run(
@@ -253,7 +266,7 @@ pub(super) fn table(
         Run::Column(m) | Run::Miss(m) => m,
     })?);
     let mut c = cache(s);
-    if filters.is_empty() {
+    if filters.is_empty() && whole {
         c.last.insert(key.0.clone(), Arc::clone(&f.meta));
     }
     c.put(key, Arc::clone(&f));
@@ -331,9 +344,9 @@ struct Shape<'a> {
 }
 
 impl<'a> Shape<'a> {
-    fn rows(t: &'a Table) -> Shape<'a> {
+    fn rows(columns: &'a [bicraft_model::Column]) -> Shape<'a> {
         Shape {
-            fetched: &t.columns,
+            fetched: columns,
             absent: &[],
             zero_blank: &[],
             path: "rows",
@@ -925,7 +938,8 @@ fn isolated(st: &State) -> State {
 }
 
 /// The data of visual `v` under `applied` (`super::compute`): with its sendable filters sent to
-/// the DirectQuery sources on a state of its own, else on `st`; then the `direct_query` note.
+/// the DirectQuery sources and only the columns it may need read, on a state of its own, else on
+/// `st`; then the `direct_query` note.
 pub(super) fn compute(
     s: &Session,
     st: &mut State,
@@ -939,17 +953,30 @@ pub(super) fn compute(
     if let Some(d) = agg::compute(s, st, model, v, applied, limits) {
         return d;
     }
+    let wanted = if s.direct_query.every_column {
+        HashMap::new()
+    } else {
+        wanted_columns(model, v, applied)
+    };
     let pushed = pushable(s, st, model, v, applied);
+    if !wanted.is_empty() {
+        let mut iso = isolated(st);
+        iso.dq_columns = wanted;
+        let mut metas = send(s, model, &mut iso, &pushed);
+        let mut d = compute_visual(s, &mut iso, v, applied, limits);
+        // else a column left out was needed: every column is read
+        if !iso.dq_short {
+            for (t, m) in std::mem::take(&mut iso.dq_reads) {
+                metas.entry(t).or_insert(m);
+            }
+            let used = bound(s, model, v, iso.dq_used.clone());
+            note(s, model, &mut d, &used, &metas);
+            return d;
+        }
+    }
     if !pushed.is_empty() {
         let mut iso = isolated(st);
-        let mut metas: HashMap<String, Arc<Meta>> = HashMap::new();
-        for (t, conds) in &pushed {
-            let data = table(s, model, t, conds).map(|f| {
-                metas.insert(t.name.to_lowercase(), Arc::clone(&f.meta));
-                Arc::clone(&f.data)
-            });
-            iso.literal.insert(t.name.to_lowercase(), (literal_key(t), data));
-        }
+        let metas = send(s, model, &mut iso, &pushed);
         let mut d = compute_visual(s, &mut iso, v, applied, limits);
         note(s, model, &mut d, &iso.dq_used, &metas);
         return d;
@@ -957,8 +984,35 @@ pub(super) fn compute(
     let before = std::mem::take(&mut st.dq_used);
     let mut d = compute_visual(s, st, v, applied, limits);
     let used = std::mem::replace(&mut st.dq_used, before);
-    // a table the visual binds is read even when the storage engine kept what it needed
-    let mut used = used;
+    let used = bound(s, model, v, used);
+    note(s, model, &mut d, &used, &HashMap::new());
+    d
+}
+
+/// Reads the `pushed` tables with their conditions (and the columns `iso` reads them with) into
+/// `iso`: the reads, by lower-cased table name.
+fn send(
+    s: &Session,
+    model: &SemanticModel,
+    iso: &mut State,
+    pushed: &[(&Table, Vec<Pushed>)],
+) -> HashMap<String, Arc<Meta>> {
+    let mut metas: HashMap<String, Arc<Meta>> = HashMap::new();
+    for (t, conds) in pushed {
+        let lower = t.name.to_lowercase();
+        let wanted = iso.dq_columns.get(&lower).cloned();
+        let data = table(s, model, t, conds, wanted.as_deref()).map(|f| {
+            metas.insert(lower.clone(), Arc::clone(&f.meta));
+            Arc::clone(&f.data)
+        });
+        iso.literal.insert(lower, (literal_key(t), data));
+    }
+    metas
+}
+
+/// `used` with the DirectQuery tables the visual binds: such a table is read even when the
+/// storage engine kept what it needed.
+fn bound(s: &Session, model: &SemanticModel, v: &Visual, mut used: BTreeSet<String>) -> BTreeSet<String> {
     for f in &v.fields {
         let table = match &f.field {
             bicraft_report::FieldRef::Column { table, .. }
@@ -972,8 +1026,149 @@ pub(super) fn compute(
             used.insert(t.name.to_lowercase());
         }
     }
-    note(s, model, &mut d, &used, &HashMap::new());
-    d
+    used
+}
+
+/// The model columns visual `v` may read of each DirectQuery table, by lower-cased table name,
+/// for the tables where that leaves columns out (G141): the columns its JSON or its filters
+/// name, those named `[Column]` by the measures it reaches, by any calculated column, calculation
+/// item or role filter, the hierarchies it names, the table's relationship keys and the sort-by
+/// columns of all these (one column at least, for the row count). A generous guess, never
+/// trusted alone: an evaluation that asks for a column left out is void (`State::dq_short`) and
+/// runs again over every column.
+fn wanted_columns(model: &SemanticModel, v: &Visual, applied: &Applied) -> HashMap<String, Vec<String>> {
+    let mut out = HashMap::new();
+    let dq: Vec<&Table> = model
+        .tables
+        .iter()
+        .filter(|t| crate::storage_mode::is_direct_query(model, t))
+        .collect();
+    if dq.is_empty() {
+        return out;
+    }
+    let named = format!("{} {:?}", serde_json::to_string(v).unwrap_or_default(), applied).to_lowercase();
+    // DAX that may run: the measures reached, calculated columns, calculation items, roles
+    let mut dax: Vec<String> = reached_measures(model, &named)
+        .into_iter()
+        .map(str::to_lowercase)
+        .collect();
+    for t in &model.tables {
+        dax.extend(
+            t.columns
+                .iter()
+                .filter_map(|c| c.expression.as_deref())
+                .map(str::to_lowercase),
+        );
+        if let Some(g) = t.extra.get("calculationGroup") {
+            dax.push(g.to_string().to_lowercase());
+        }
+    }
+    for r in &model.roles {
+        dax.extend(
+            r.table_permissions
+                .iter()
+                .filter_map(|p| p.filter_expression.as_deref())
+                .map(str::to_lowercase),
+        );
+    }
+    let quote = |n: &str| serde_json::to_string(n).unwrap_or_default();
+    for t in dq {
+        // the hierarchies the visual names
+        let hierarchies: Vec<String> = t
+            .extra
+            .get("hierarchies")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|h| {
+                h.get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|n| named.contains(&quote(&n.to_lowercase())))
+            })
+            .map(|h| h.to_string().to_lowercase())
+            .collect();
+        let data: Vec<&bicraft_model::Column> = t.columns.iter().filter(|c| c.expression.is_none()).collect();
+        let mut keep: BTreeSet<String> = BTreeSet::new();
+        for c in &data {
+            let lower = c.name.to_lowercase();
+            let quoted = quote(&lower);
+            let bracketed = format!("[{lower}]");
+            if named.contains(&quoted)
+                || named.contains(&bracketed)
+                || named.contains(&format!(".{lower}"))
+                || dax.iter().any(|d| d.contains(&bracketed))
+                || hierarchies.iter().any(|h| h.contains(&quoted))
+            {
+                keep.insert(lower);
+            }
+        }
+        for r in &model.relationships {
+            if r.from_table.eq_ignore_ascii_case(&t.name) {
+                keep.insert(r.from_column.to_lowercase());
+            }
+            if r.to_table.eq_ignore_ascii_case(&t.name) {
+                keep.insert(r.to_column.to_lowercase());
+            }
+        }
+        let sorted: Vec<String> = data
+            .iter()
+            .filter(|c| keep.contains(&c.name.to_lowercase()))
+            .filter_map(|c| c.sort_by_column.as_deref())
+            .map(str::to_lowercase)
+            .collect();
+        keep.extend(sorted);
+        let mut columns: Vec<String> = data
+            .iter()
+            .filter(|c| keep.contains(&c.name.to_lowercase()))
+            .map(|c| c.name.clone())
+            .collect();
+        if columns.len() == data.len() {
+            continue;
+        }
+        if columns.is_empty()
+            && let Some(c) = data.first()
+        {
+            columns.push(c.name.clone());
+        }
+        out.insert(t.name.to_lowercase(), columns);
+    }
+    out
+}
+
+/// The expressions of the measures whose lower-cased name `named` holds as a JSON string, and of
+/// the measures they reference (`[Name]`), read generously.
+fn reached_measures<'m>(model: &'m SemanticModel, named: &str) -> Vec<&'m str> {
+    let all: Vec<(String, &str)> = model
+        .tables
+        .iter()
+        .flat_map(|t| {
+            t.measures
+                .iter()
+                .map(|m| (m.name.to_lowercase(), m.expression.as_str()))
+        })
+        .collect();
+    let mut reached: BTreeSet<usize> = BTreeSet::new();
+    let mut todo: Vec<usize> = Vec::new();
+    for (i, (name, _)) in all.iter().enumerate() {
+        if named.contains(&serde_json::to_string(name).unwrap_or_default()) {
+            reached.insert(i);
+            todo.push(i);
+        }
+    }
+    while let Some(i) = todo.pop() {
+        let Some((_, expr)) = all.get(i) else { continue };
+        let lower = expr.to_lowercase();
+        for (j, (name, _)) in all.iter().enumerate() {
+            if !reached.contains(&j) && lower.contains(&format!("[{name}]")) {
+                reached.insert(j);
+                todo.push(j);
+            }
+        }
+    }
+    reached
+        .into_iter()
+        .filter_map(|i| all.get(i).map(|(_, e)| *e))
+        .collect()
 }
 
 /// The `direct_query` entry of a result that read DirectQuery tables (lower-cased `used`):

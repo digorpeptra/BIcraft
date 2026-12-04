@@ -183,6 +183,19 @@ pub(crate) fn axis_unit(tk: &Ticks, units: Option<f64>) -> f64 {
     }
 }
 
+/// The display unit of a chart's data labels in auto mode: the axis' unit ([`axis_unit`]), but
+/// thousands from 1 000 on. Power BI Desktop 2.160.1151.0 wrote auto data labels of bars up to
+/// 7 286 as `7,3K` while its axis of the same range kept plain numbers (docs/formats/locales.md,
+/// "Visuals (display units)").
+pub(crate) fn label_unit(tk: &Ticks, units: Option<f64>) -> f64 {
+    let u = axis_unit(tk, units);
+    if units.is_none() && u == 1.0 && tk.lo.abs().max(tk.hi.abs()) >= 1e3 {
+        1e3
+    } else {
+        u
+    }
+}
+
 // --- category bands --------------------------------------------------------------------------
 
 /// Categories along an axis: d3 v3's `rangeBands(len, inner, 0.4)` (ported from
@@ -226,6 +239,29 @@ impl Bands {
             step,
             bar: step * (1.0 - inner) * BAR_SLOT,
             first: OUTER_PAD * step,
+            half: step * (1.0 - inner) / 2.0,
+            at: Vec::new(),
+        }
+    }
+    /// Categories laid edge to edge, without outer padding: a column chart whose axes are both
+    /// hidden (Power BI Desktop 2.160.1151.0: the first bar at the plot's start, the last bar's
+    /// end at its end); it scrolls only when a category would be narrower than `min_w`.
+    pub(crate) fn edge(total: usize, len: f32, inner: f32, min_w: f32) -> Bands {
+        let inner = clampf(inner, 0.0, 0.9);
+        let total = total.max(1);
+        let len = len.max(1.0);
+        let mut n = total;
+        let mut step = len / (n as f32 - inner);
+        if step < min_w && n > 1 {
+            n = ((len / min_w + inner).floor().max(1.0) as usize).min(total);
+            step = len / (n as f32 - inner);
+        }
+        Bands {
+            n,
+            total,
+            step,
+            bar: step * (1.0 - inner) * BAR_SLOT,
+            first: 0.0,
             half: step * (1.0 - inner) / 2.0,
             at: Vec::new(),
         }
@@ -372,8 +408,13 @@ pub(crate) fn cat_labels(
         .take(400)
         .map(|c| words_wrap(ctx, c, fit_w, px).filter(|l| l.len() <= max_lines))
         .collect();
-    if let Some(w) = wrapped {
+    if let Some(mut w) = wrapped {
         let lines = w.iter().map(Vec::len).max().unwrap_or(1).max(1);
+        // one breaking decision for the whole axis: a label that would fit on fewer lines is
+        // broken at its widest line's middle space too ("Jul 25" over two lines like "Sep 25")
+        for l in &mut w {
+            while l.len() < lines && split_widest(ctx, l, px) {}
+        }
         return CatLabels {
             mode: CatMode::Wrap(w),
             h: flat_h + (lines - 1) as f32 * (lh + 5.0),
@@ -398,6 +439,38 @@ pub(crate) fn cat_labels(
         len,
         px,
     }
+}
+
+/// Breaks the widest line of `lines` that has a space at the space nearest its middle; false
+/// when no line has one.
+fn split_widest(ctx: &Ctx<'_>, lines: &mut Vec<String>, px: f32) -> bool {
+    let Some((i, _)) = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.trim().contains(' '))
+        .map(|(i, l)| (i, tw(ctx, l, px)))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+    else {
+        return false;
+    };
+    let Some(line) = lines.get(i).map(|l| l.trim().to_string()) else {
+        return false;
+    };
+    let mid = line.len() / 2;
+    let Some(at) = line
+        .match_indices(' ')
+        .map(|(k, _)| k)
+        .min_by_key(|k| k.abs_diff(mid))
+    else {
+        return false;
+    };
+    let (a, b) = line.split_at(at);
+    let (a, b) = (a.trim_end().to_string(), b.trim_start().to_string());
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    lines.splice(i..=i, [a, b]);
+    true
 }
 
 /// The flat labels of a time axis' ticks, the widest `widest` px.
@@ -484,6 +557,8 @@ pub(crate) struct LabelStyle {
     pub show: bool,
     pub pos: Option<LabelPos>,
     pub color: Option<Rgb>,
+    /// The colour is the series' own (`series_labels`): drawn as set, inside bars too.
+    pub own_color: bool,
     pub units: Option<f64>,
     pub precision: Option<usize>,
     pub background: Option<(Rgb, f32)>,
@@ -528,17 +603,22 @@ fn merge_label(st: &mut LabelStyle, l: &Value) {
     }
 }
 
-/// The label style of every series (`format.labels`, `format.series_labels` by data column).
-pub(crate) fn label_styles(f: &Fmt, ser: &[&Series]) -> Vec<LabelStyle> {
-    let mut base = LabelStyle {
+fn base_style(f: &Fmt) -> LabelStyle {
+    LabelStyle {
         show: f.labels == Some(true),
         pos: None,
         color: None,
+        own_color: false,
         units: None,
         precision: None,
         background: None,
         px: None,
-    };
+    }
+}
+
+/// The label style of every series (`format.labels`, `format.series_labels` by data column).
+pub(crate) fn label_styles(f: &Fmt, ser: &[&Series]) -> Vec<LabelStyle> {
+    let mut base = base_style(f);
     let l = get(&f.raw, "labels");
     merge_label(&mut base, l);
     if let Some(b) = f.labels {
@@ -552,6 +632,7 @@ pub(crate) fn label_styles(f: &Fmt, ser: &[&Series]) -> Vec<LabelStyle> {
                 let col = get(e, "column").as_u64().map(|c| c as usize);
                 if col.is_some() && col == s.j {
                     merge_label(&mut st, e);
+                    st.own_color |= Rgb::from_value(get(e, "color")).is_some();
                 }
             }
             st
@@ -559,11 +640,15 @@ pub(crate) fn label_styles(f: &Fmt, ser: &[&Series]) -> Vec<LabelStyle> {
         .collect()
 }
 
-/// A data label's text: the series' display units and precision, else (auto) the value axis'
-/// unit with two decimals, else the measure's format string.
+/// A data label's text: the series' display units and precision, else (auto) the labels' unit
+/// ([`label_unit`]) with one decimal in thousands (`7,3K`, as Desktop) and two above, else the
+/// measure's format string.
 pub(crate) fn label_text(x: f64, col: &ColFmt, st: &LabelStyle, axis_unit: f64, ctx: &Ctx<'_>) -> String {
     match (st.units, st.precision) {
-        (None, None) if axis_unit > 1.0 => fmt_label(x, Some(col), &ctx.loc, Some(axis_unit), Some(2)),
+        (None, None) if axis_unit > 1.0 => {
+            let decimals = if axis_unit == 1e3 { 1 } else { 2 };
+            fmt_label(x, Some(col), &ctx.loc, Some(axis_unit), Some(decimals))
+        }
         (None, None) => fmt_label(x, Some(col), &ctx.loc, Some(1.0), None),
         (u, p) => fmt_label(x, Some(col), &ctx.loc, u.or(Some(axis_unit)), p),
     }
@@ -581,29 +666,66 @@ pub(crate) struct Label {
     pub px: f32,
 }
 
-/// An inside label's colour: the report's when it reads on the bar, else white or black (Desktop
+/// An inside label's colour: a series' own colour as set; the visual's or theme's when it reads
+/// on the bar; else (automatic) whichever of white and ink contrasts more with the bar (Desktop
 /// keeps inside labels legible over a theme's grey).
-pub(crate) fn inside_color(set: Option<Rgb>, bar: Rgb) -> Rgb {
-    match set {
+pub(crate) fn inside_color(st: &LabelStyle, bar: Rgb) -> Rgb {
+    match st.color {
+        Some(c) if st.own_color => c,
         Some(c) if (c.lum() - bar.lum()).abs() >= 0.35 => c,
-        _ => bar.on(),
+        _ => {
+            let ink = Rgb(0x25, 0x24, 0x23);
+            let ratio = |a: Rgb, b: Rgb| {
+                let (x, y) = (a.lum().max(b.lum()), a.lum().min(b.lum()));
+                (x + 0.05) / (y + 0.05)
+            };
+            if ratio(bar, ink) >= ratio(bar, Rgb::WHITE) {
+                ink
+            } else {
+                Rgb::WHITE
+            }
+        }
     }
 }
 
 pub(crate) fn draw_labels(cv: &mut Canvas, ctx: &Ctx<'_>, labels: &[Label]) {
     for l in labels {
-        if let Some((c, a)) = l.bg {
-            let w = tw(ctx, &l.text, l.px) + 16.0;
-            let h = line_h(l.px) + 2.4;
-            let x0 = match l.anchor {
-                Anchor::Start => l.x - 8.0,
-                Anchor::End => l.x - w + 8.0,
-                Anchor::Middle => l.x - w / 2.0,
-            };
-            cv.round_rect(x0, l.y - h / 2.0, w, h, 3.0, Some((c, a)), None);
+        if let Some(bg) = l.bg {
+            label_box(cv, ctx, l.x, l.y, &l.text, l.px, l.anchor, bg);
         }
         tx(cv, ctx, l.x, l.y, &l.text, l.px, l.color, l.anchor);
     }
+}
+
+/// A data label's background (`labels.background`): a rounded box 8 px beyond the text `t`
+/// anchored at (x, y), in colour `bg` (colour, opacity).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn label_box(
+    cv: &mut Canvas,
+    ctx: &Ctx<'_>,
+    x: f32,
+    y: f32,
+    t: &str,
+    px: f32,
+    anchor: Anchor,
+    bg: (Rgb, f32),
+) {
+    let w = tw(ctx, t, px) + 16.0;
+    let h = line_h(px) + 2.4;
+    let x0 = match anchor {
+        Anchor::Start => x - 8.0,
+        Anchor::End => x - w + 8.0,
+        Anchor::Middle => x - w / 2.0,
+    };
+    cv.round_rect(x0, y - h / 2.0, w, h, 3.0, Some(bg), None);
+}
+
+/// The data labels' background (`format.labels`: `background`, `background_color`,
+/// `background_transparency`), when it is on.
+pub(crate) fn label_background(f: &Fmt) -> Option<(Rgb, f32)> {
+    let mut st = base_style(f);
+    merge_label(&mut st, get(&f.raw, "labels"));
+    st.background
 }
 
 // --- line styles -----------------------------------------------------------------------------

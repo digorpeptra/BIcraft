@@ -10,10 +10,11 @@
 // crates/render/src/chart_pack/waterfall.rs.
 "use strict";
 
-import { Out, PAD, cellLabel, cellNum, cellText, dressed, est, fit, fmtAuto, fmtFixed, highlighted, line, lookOfInput, optBool, optColor, optNum, optNumOrNull, optionsOf, rowsOf, shownOr, text, textIn, unitText } from "./kit";
+import { GRID_STYLES, Out, PAD, axisInk, cellLabel, cellNum, cellText, dressed, est, fit, fmtAuto, fmtFixed, gridLine, highlighted, line, lookOfInput, optBool, optColor, optEnum, optNum, optNumOrNull, optionsOf, outlined, plotBack, Prim, r2, rect, rowsOf, shownOr, styledLine, text, textIn, unitText } from "./kit";
 import { TextOpts, domain, localNum, tickDecimals } from "./spec";
 import { Look, bar, color, dim, minimal, mix, part, pushCard, valueLabel } from "./runtime/style";
 import { formatNumber } from "./runtime/format";
+import { rowColorIn } from "./runtime/fills";
 
 /** Most rows read. */
 export const MAX_ROWS = 1000;
@@ -107,6 +108,24 @@ function hlAt(input: any, i: number, m: number): number | null {
     }
     const r = input.highlights[i];
     return Array.isArray(r) && m < r.length ? numOf(r[m]) : null;
+}
+
+/** A field's name as an axis title takes it (its first 80 characters; "" when it is not a text). */
+function titleText(v: any): string {
+    return typeof v === "string" ? Array.from(v).slice(0, 80).join("") : "";
+}
+
+/** The value axis title: the measures' names, joined by commas. */
+function measureTitle(input: any): string {
+    const names: any[] = input && Array.isArray(input.names) ? input.names : [];
+    const out: string[] = [];
+    for (let m = 0; m < names.length && m < MAX_MEASURES; m++) {
+        const s = titleText(names[m]);
+        if (s !== "") {
+            out.push(s);
+        }
+    }
+    return out.join(", ");
 }
 
 /** The steps, subtotals and total of the input. */
@@ -211,14 +230,14 @@ function itemsOf(input: any, o: any, fr: boolean): Item[] {
     return items;
 }
 
-/** The fill of an item. */
-function fillOf(k: Look, o: any, it: Item): string {
+/** The fill of an item (a step's colour by sign from a measure, row by row, when one is bound). */
+function fillOf(input: any, k: Look, o: any, it: Item): string {
     const total = optColor(o, "totalFill", color(k, 0));
     if (it.kind === "total") {
         return total;
     }
     if (it.kind === "sub") {
-        return mix(total, "#FFFFFF", 0.35);
+        return optColor(o, "subtotalFill", mix(total, "#FFFFFF", 0.35));
     }
     const by = o.colorBy;
     if (by === "category") {
@@ -228,10 +247,45 @@ function fillOf(k: Look, o: any, it: Item): string {
         const t = optNum(o, "ruleValue", -MAX_ABS, MAX_ABS, 0);
         return it.value >= t ? optColor(o, "ruleAbove", RULE_ABOVE) : optColor(o, "ruleBelow", RULE_BELOW);
     }
+    const fills = input ? input.fills : undefined;
+    const fx = rowColorIn(fills, it.value >= 0 ? "colors.increase" : "colors.decrease", it.row);
+    if (fx !== null) {
+        return fx;
+    }
     return it.value >= 0 ? optColor(o, "increaseFill", INCREASE) : optColor(o, "decreaseFill", DECREASE);
 }
 
 /** The label of an item for the label mode (`value`, `percent`, `both`, `none`). */
+/**
+ * The Data labels card's background (`labelBackground`, `labelBackgroundColor`, white by
+ * default, `labelBackgroundTransparency` in percent), when it is on: [colour, opacity].
+ */
+function labelBack(o: any): [string, number] | null {
+    if (!optBool(o, "labelBackground", false)) {
+        return null;
+    }
+    return [optColor(o, "labelBackgroundColor", "#FFFFFF"), r2(1 - optNum(o, "labelBackgroundTransparency", 0, 100, 0) / 100)];
+}
+
+/**
+ * Puts the label background `back` behind the value label at `at`: a box 8 px beyond its
+ * estimated width and 3 px above and below it, its corners rounded 3 px, as BIcraft draws a
+ * label background on Power BI's own charts.
+ */
+function backLabel(p: Prim[], at: number, back: [string, number]): void {
+    const t: any = p[at];
+    if (t === undefined || t.t !== "text") {
+        return;
+    }
+    const w = est(t.text, t.size) + 16;
+    const h = t.size + 6;
+    const x0 = t.anchor === "start" ? t.x - 8 : t.anchor === "end" ? t.x - w + 8 : t.x - w / 2;
+    const chip: any = rect(x0, t.y - h / 2, w, h, back[0], back[1]);
+    chip.rx = 3;
+    chip.role = "pill";
+    p.splice(at, 0, chip);
+}
+
 function labelOf(input: any, it: Item, mode: string, lang: string, t: TextOpts, maxAbs: number): string {
     if (mode === "none") {
         return "";
@@ -250,7 +304,7 @@ function labelOf(input: any, it: Item, mode: string, lang: string, t: TextOpts, 
     return v;
 }
 
-/** Lays out `{rows: [[category, group, subtotal, target, value…]], names, formats, options}` in a `w`×`h` visual. */
+/** Lays out `{rows: [[category, group, subtotal, target, value…]], names, categoryName, formats, options}` in a `w`×`h` visual. */
 export function layoutWaterfall(input: any, w: number, h: number): Out {
     const o = optionsOf(input);
     const k = lookOfInput(input);
@@ -276,12 +330,19 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
     const ty = textIn(input, "y", k.tick, k.text);
     const showX = shownOr(tx, true);
     const showY = shownOr(ty, true);
+    // the axis titles, drawn when their card's Title switch is on: the category field's name and
+    // the measures' names
+    const txt = textIn(input, "xTitle", k.tick, k.text);
+    const tyt = textIn(input, "yTitle", k.tick, k.text);
+    const catTitle = shownOr(txt, false) ? titleText(input ? input.categoryName : undefined) : "";
+    const valTitle = shownOr(tyt, false) ? measureTitle(input) : "";
     const size = tl.set.size;
     const modeSet = o.labelMode === "percent" || o.labelMode === "both" || o.labelMode === "none" ? o.labelMode : "value";
     // the Data labels switch: off draws none, on draws the values when the mode is none
     const mode = !shownOr(tl, modeSet !== "none") ? "none" : modeSet === "none" ? "value" : modeSet;
     const horizontal = o.orientation === "horizontal";
     const connectors = optBool(o, "showConnectors", true);
+    const back = labelBack(o);
     const lit = highlighted(input);
     const levels: number[] = [];
     for (const it of items) {
@@ -309,17 +370,44 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
             header += " (" + pctText(diff / Math.abs(target), lang) + ")";
         }
     }
-    const top = PAD + (header !== "" ? k.name + 8 : 0);
+    let top = PAD + (header !== "" ? k.name + 8 : 0);
     if (header !== "") {
         const s = fit(header, k.name, w - 2 * PAD);
         if (s !== "") {
             out.hits.push({ row: -1, prim: p.length, kind: "variance", value: fin - target, total: fin, target });
-            p.push(text(w - PAD, PAD + k.name / 2 + 1, s, k.name, k.label, "end"));
+            p.push(text(w - PAD, PAD + k.name / 2 + 1, s, k.name, optColor(o, "varianceColor", k.label), "end"));
         }
     }
+    // the title of the axis along the side (the value axis upright, the categories lying) on a
+    // row of its own above the plot, the other one's centred under the axis's labels
+    const upTitle = horizontal ? catTitle : valTitle;
+    const upT = horizontal ? txt : tyt;
+    const downTitle = horizontal ? valTitle : catTitle;
+    const downT = horizontal ? tyt : txt;
+    if (upTitle !== "") {
+        const grow = Math.max(upT.set.size - k.tick, 0);
+        const s = fit(upTitle, upT.set.size, w - 2 * PAD);
+        if (s !== "") {
+            p.push(dressed(text(PAD, top + 6 + grow / 2, s, upT.set.size, k.text, "start"), upT));
+        }
+        top += 16 + grow;
+    }
+    const downRow = downTitle !== "" ? 14 + Math.max(downT.set.size - k.tick, 0) : 0;
+    const downText = (x0: number, x1: number) => {
+        const s = downTitle !== "" ? fit(downTitle, downT.set.size, x1 - x0) : "";
+        if (s !== "") {
+            p.push(dressed(text((x0 + x1) / 2, h - PAD - downRow / 2, s, downT.set.size, k.text, "middle"), downT));
+        }
+    };
     const n = items.length;
     const lw = (s: string) => est(s, size) + (k.pills ? 10 : 0);
     const targetFill = optColor(o, "targetFill", k.label);
+    const targetW = optNum(o, "targetWidth", 1, 10, minimal(k) ? 2 : 3);
+    const targetStyle = optEnum(o, "targetStyle", GRID_STYLES, "solid");
+    const connector = optColor(o, "connectorColor", k.axis);
+    const axis = axisInk(o, k);
+    // a bar's share of its slot (`barWidth`, in percent)
+    const barShare = optNum(o, "barWidth", 10, 100, minimal(k) ? 60 : 68) / 100;
     if (!horizontal) {
         let gutter = 0;
         for (const t of showY ? ticks : []) {
@@ -328,22 +416,24 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
         const x0 = PAD + gutter + 6;
         const x1 = w - PAD;
         const y0 = top + (mode === "none" ? 4 : size + 8);
-        const y1 = h - PAD - (showX ? tx.set.size : 0) - 6;
+        const y1 = h - PAD - (showX ? tx.set.size : 0) - 6 - downRow;
         const pw = x1 - x0;
         const ph = y1 - y0;
         if (!(pw >= 20 && ph >= 20)) {
             return out;
         }
+        downText(x0, x1);
         const yOf = (v: number) => y1 - ((v - dom.lo) / span) * ph;
+        plotBack(p, o, x0, y0, pw, ph);
         for (let i = 0; i < dom.ticks.length; i++) {
             const y = yOf(dom.ticks[i]);
-            p.push(line(x0, y, x1, y, k.grid, 1));
+            gridLine(p, o, k, x0, y, x1, y);
             if (showY) {
                 p.push(dressed(text(x0 - 4, y, ticks[i], ty.set.size, k.text, "end"), ty));
             }
         }
         const slot = pw / n;
-        const bw = slot * (minimal(k) ? 0.6 : 0.68);
+        const bw = slot * barShare;
         for (let i = 0; i < n; i++) {
             const it = items[i];
             const cx = x0 + slot * (i + 0.5);
@@ -351,26 +441,29 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
             const b = yOf(it.end);
             const y = Math.min(a, b);
             const bh = Math.max(Math.abs(a - b), 1);
-            const fill = fillOf(k, o, it);
+            const fill = fillOf(input, k, o, it);
             const sq = it.kind === "step" ? "" : it.value >= 0 ? "b" : "t";
             const hit = { row: it.row, prim: p.length, item: i, kind: it.kind, label: it.label, value: it.value, start: it.start, end: it.end, measure: it.measure };
             out.hits.push(hit);
-            const mark = bar(k, cx - bw / 2, y, bw, bh, fill, sq);
+            const mark = outlined(bar(k, cx - bw / 2, y, bw, bh, fill, sq), o, k);
             p.push(lit && it.kind === "step" ? dim(mark) : mark);
             const hv = lit && it.kind === "step" ? part(it.value, it.hl) : null;
             if (hv !== null) {
                 const c = yOf(it.start + hv);
                 out.hits.push(Object.assign({}, hit, { prim: p.length }));
-                p.push(bar(k, cx - bw / 2, Math.min(a, c), bw, Math.max(Math.abs(a - c), 1), fill, ""));
+                p.push(outlined(bar(k, cx - bw / 2, Math.min(a, c), bw, Math.max(Math.abs(a - c), 1), fill, ""), o, k));
             }
             if (connectors && i + 1 < n) {
                 const ly = yOf(it.end);
-                p.push(line(cx + bw / 2, ly, cx + slot - bw / 2, ly, k.axis, 1));
+                p.push(line(cx + bw / 2, ly, cx + slot - bw / 2, ly, connector, 1));
             }
             const s = labels[i];
             if (s !== "" && lw(s) <= slot) {
                 const at = it.value >= 0 ? valueLabel(p, k, cx, y, s, "n", 4, size) : valueLabel(p, k, cx, y + bh, s, "s", 4, size);
                 p[at] = dressed(p[at], tl);
+                if (back !== null) {
+                    backLabel(p, at, back);
+                }
             }
             const name = showX ? fit(it.label, tx.set.size, slot - 2) : "";
             if (name !== "") {
@@ -379,11 +472,11 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
             if (hasTarget && i === n - 1) {
                 const ty = yOf(target);
                 out.hits.push({ row: -1, prim: p.length, kind: "target", value: target, total: fin });
-                p.push(line(cx - bw / 2 - 4, ty, cx + bw / 2 + 4, ty, targetFill, minimal(k) ? 2 : 3));
+                styledLine(p, [cx - bw / 2 - 4, ty], [cx + bw / 2 + 4, ty], targetFill, targetW, targetStyle);
             }
         }
         const zy = yOf(0);
-        p.push(line(x0, zy, x1, zy, k.axis, 1));
+        p.push(line(x0, zy, x1, zy, axis, 1));
         return out;
     }
     // horizontal: the steps top to bottom, the values along x
@@ -400,16 +493,18 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
     const x0 = PAD + gutter + 6;
     const x1 = w - PAD - (right > 0 ? right + 6 : 0);
     const y0 = top + 2;
-    const y1 = h - PAD - (showY ? ty.set.size : 0) - 6;
+    const y1 = h - PAD - (showY ? ty.set.size : 0) - 6 - downRow;
     const pw = x1 - x0;
     const ph = y1 - y0;
     if (!(pw >= 20 && ph >= 20)) {
         return out;
     }
+    downText(x0, x1);
     const xOf = (v: number) => x0 + ((v - dom.lo) / span) * pw;
+    plotBack(p, o, x0, y0, pw, ph);
     for (let i = 0; i < dom.ticks.length; i++) {
         const x = xOf(dom.ticks[i]);
-        p.push(line(x, y0, x, y1, k.grid, 1));
+        gridLine(p, o, k, x, y0, x, y1);
         const t = ticks[i];
         const half = est(t, ty.set.size) / 2;
         if (showY) {
@@ -417,7 +512,7 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
         }
     }
     const slot = ph / n;
-    const bh = slot * (minimal(k) ? 0.6 : 0.68);
+    const bh = slot * barShare;
     for (let i = 0; i < n; i++) {
         const it = items[i];
         const cy = y0 + slot * (i + 0.5);
@@ -425,21 +520,21 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
         const b = xOf(it.end);
         const x = Math.min(a, b);
         const bw = Math.max(Math.abs(a - b), 1);
-        const fill = fillOf(k, o, it);
+        const fill = fillOf(input, k, o, it);
         const sq = it.kind === "step" ? "" : it.value >= 0 ? "l" : "r";
         const hit = { row: it.row, prim: p.length, item: i, kind: it.kind, label: it.label, value: it.value, start: it.start, end: it.end, measure: it.measure };
         out.hits.push(hit);
-        const mark = bar(k, x, cy - bh / 2, bw, bh, fill, sq);
+        const mark = outlined(bar(k, x, cy - bh / 2, bw, bh, fill, sq), o, k);
         p.push(lit && it.kind === "step" ? dim(mark) : mark);
         const hv = lit && it.kind === "step" ? part(it.value, it.hl) : null;
         if (hv !== null) {
             const c = xOf(it.start + hv);
             out.hits.push(Object.assign({}, hit, { prim: p.length }));
-            p.push(bar(k, Math.min(a, c), cy - bh / 2, Math.max(Math.abs(a - c), 1), bh, fill, ""));
+            p.push(outlined(bar(k, Math.min(a, c), cy - bh / 2, Math.max(Math.abs(a - c), 1), bh, fill, ""), o, k));
         }
         if (connectors && i + 1 < n) {
             const lx = xOf(it.end);
-            p.push(line(lx, cy + bh / 2, lx, cy + slot - bh / 2, k.axis, 1));
+            p.push(line(lx, cy + bh / 2, lx, cy + slot - bh / 2, connector, 1));
         }
         const s = labels[i];
         // a rise's label after its bar's end; a fall's before its bar, inside the plot so it
@@ -456,6 +551,9 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
             }
             if (at >= 0) {
                 p[at] = dressed(p[at], tl);
+                if (back !== null) {
+                    backLabel(p, at, back);
+                }
             }
         }
         const name = showX ? fit(it.label, tx.set.size, gutter + 2) : "";
@@ -465,10 +563,10 @@ export function layoutWaterfall(input: any, w: number, h: number): Out {
         if (hasTarget && i === n - 1) {
             const tx = xOf(target);
             out.hits.push({ row: -1, prim: p.length, kind: "target", value: target, total: fin });
-            p.push(line(tx, cy - bh / 2 - 4, tx, cy + bh / 2 + 4, targetFill, minimal(k) ? 2 : 3));
+            styledLine(p, [tx, cy - bh / 2 - 4], [tx, cy + bh / 2 + 4], targetFill, targetW, targetStyle);
         }
     }
     const zx = xOf(0);
-    p.push(line(zx, y0, zx, y1, k.axis, 1));
+    p.push(line(zx, y0, zx, y1, axis, 1));
     return out;
 }

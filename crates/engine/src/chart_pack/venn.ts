@@ -37,7 +37,7 @@ function leftOut(more: number, cut: number, fr: boolean): string {
  * eight largest sets as rows (name, size bar), each combination of sets that holds items as a
  * column (its bar, its count, a dot per set, filled for the sets it is in), largest first.
  */
-function matrix(sets: VennSet[], colors: string[], lk: Look, tl: TextOpts, tg: TextOpts, showCounts: boolean, fr: boolean, w: number, h: number): Out {
+function matrix(sets: VennSet[], colors: string[], lk: Look, o: any, tl: TextOpts, tg: TextOpts, showCounts: boolean, fr: boolean, w: number, h: number): Out {
     const out: Out = { prims: [], hits: [] };
     const p = out.prims;
     // the eight largest sets (ties: the first seen), in the order they were seen
@@ -102,6 +102,8 @@ function matrix(sets: VennSet[], colors: string[], lk: Look, tl: TextOpts, tg: T
     const most = Math.max(combos.length > 0 ? combos[0][1] : 1, 1);
     const lang = fr ? "fr" : "en";
     const rowY = (j: number) => my + rh * (j + 0.5);
+    const combo = optColor(o, "comboColor", lk.text);
+    const emptyDot = optColor(o, "emptyDotColor", lk.grid);
     for (let c = 0; c < shown; c++) {
         const m = combos[c][0];
         const count = combos[c][1];
@@ -110,7 +112,7 @@ function matrix(sets: VennSet[], colors: string[], lk: Look, tl: TextOpts, tg: T
         const bh = (count / most) * (bb - bt);
         const y = bb - bh;
         out.hits.push({ row: -1, prim: p.length, region: m, n: count });
-        p.push(bar(lk, xc - bw / 2, y, bw, bh, lk.text, "b"));
+        p.push(bar(lk, xc - bw / 2, y, bw, bh, combo, "b"));
         if (showCounts) {
             const t = valueLabel(p, lk, xc, y, unitText(tl, count, most, lang, localNum(fmtFixed(count, 0), lang)), "n", 7, size);
             p[t] = dressed(p[t], tl);
@@ -124,11 +126,11 @@ function matrix(sets: VennSet[], colors: string[], lk: Look, tl: TextOpts, tg: T
             }
         }
         if (inside.length > 0 && inside[inside.length - 1] > inside[0]) {
-            p.push(line(xc, rowY(inside[0]), xc, rowY(inside[inside.length - 1]), lk.text, 2));
+            p.push(line(xc, rowY(inside[0]), xc, rowY(inside[inside.length - 1]), combo, 2));
         }
         const r = Math.min(rh, cw) * 0.3;
         for (let j = 0; j < n; j++) {
-            p.push(m & (1 << j) ? dot(lk, xc, rowY(j), r, colorOf(j), 1) : circle(xc, rowY(j), r, lk.grid, 1));
+            p.push(m & (1 << j) ? dot(lk, xc, rowY(j), r, colorOf(j), 1) : circle(xc, rowY(j), r, emptyDot, 1));
         }
     }
     // a row per set: its name and a bar of its size, which select the set
@@ -253,7 +255,7 @@ export function layoutVenn(input: any, w: number, h: number): Out {
     }
     // five sets or more: the combination matrix, unless the four largest are asked for
     if (sets.length >= 5 && optEnum(o, "manySets", ["matrix", "largest"], "matrix") === "matrix") {
-        return matrix(sets, colors, lk, tl, tg, showCounts, fr, w, h);
+        return matrix(sets, colors, lk, o, tl, tg, showCounts, fr, w, h);
     }
     // the four largest sets (ties: the first seen), in the order they were seen
     const ranked = sets.map((s, i) => i);

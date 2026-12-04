@@ -1517,6 +1517,55 @@ fn mobile_auto_create_stacks_the_shown_visuals_inside_the_phone() {
     fails(&mut s, "visual.mobile_auto", json!({"page": pg, "x": 1}));
 }
 
+/// W5: text boxes keep their text's height on the phone, two side by side on the desktop page
+/// share a row, and the phone page stops at its 3,600 height (the rest `left_out`).
+#[test]
+fn mobile_auto_create_sizes_text_boxes_and_stops_at_the_phone_height() {
+    let mut s = session();
+    let mut boxes = Vec::new();
+    // 50 text boxes, five to a desktop row, 30 high
+    for k in 0..50i64 {
+        boxes.push(add_at(
+            &mut s,
+            "textbox",
+            json!([]),
+            (10 + (k % 5) * 120, 10 + (k / 5) * 40, 110, 30),
+        ));
+    }
+    // a tall run of charts past them, more than the phone holds
+    let mut charts = Vec::new();
+    for k in 0..12i64 {
+        charts.push(add_at(
+            &mut s,
+            "clusteredColumnChart",
+            json!([{"role": "Category", "field": "Sales[Region]"}, {"role": "Y", "field": "[Total]"}]),
+            (700 + k * 10, 400 + k, 200, 300),
+        ));
+    }
+    let pg = page(&s);
+    let out = run(&mut s, "visual.mobile_auto", json!({"page": pg}));
+    let r = |v: &str| phone_rect(&s, &pg, v);
+    let (a, b) = (r(&boxes[0]).unwrap(), r(&boxes[1]).unwrap());
+    // under the 120 a full-width chart takes at least, and side by side
+    assert!(a.3 < 120.0 && b.3 < 120.0, "{a:?} {b:?}");
+    assert!(a.1 == b.1 && a.0 < b.0, "{a:?} {b:?}");
+    let phone_h = bicraft_render::phone::HEIGHT;
+    let placed: Vec<(f64, f64, f64, f64)> = boxes.iter().chain(&charts).filter_map(|v| r(v)).collect();
+    assert!(placed.iter().all(|p| p.1 + p.3 <= phone_h), "{placed:?}");
+    let left: Vec<&str> = out["left_out"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(!left.is_empty(), "{out}");
+    for v in &left {
+        assert!(r(v).is_none(), "{v}");
+    }
+    // every text box is placed
+    assert!(boxes.iter().all(|v| r(v).is_some()));
+}
+
 #[test]
 fn mobile_auto_create_needs_a_shown_visual() {
     let mut s = session();

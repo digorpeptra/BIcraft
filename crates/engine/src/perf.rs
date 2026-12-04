@@ -13,6 +13,9 @@
 //!   app sends the times of the drawing that shows them, after Refresh visuals and after the
 //!   viewer's own evaluations alike.
 //! - `perf.results` returns the events; `perf.export {out}` writes them as JSON.
+//! - Each event carries its query detail (`detail`, as `dax.evaluate {detail: true}` returns it):
+//!   the time in BIcraft's column-store requests and in the rest of the evaluation, and the
+//!   requests (at most 500 per visual, the others counted).
 //!
 //! Times come from a monotonic clock (`std::time::Instant`), in milliseconds. They are BIcraft's
 //! own and say nothing about another product's; tests check their structure, never a duration.
@@ -73,6 +76,8 @@ struct Event {
     rows: Option<u64>,
     query: Option<String>,
     query_notes: Vec<String>,
+    /// The query detail: BIcraft's column-store requests for this visual.
+    detail: Option<Value>,
 }
 
 #[derive(Debug, Default)]
@@ -160,6 +165,7 @@ impl Recorder {
             rows,
             query: t.query.text,
             query_notes: t.query.notes,
+            detail: t.detail,
         });
         if g.events.len() > MAX_EVENTS {
             let extra = g.events.len() - MAX_EVENTS;
@@ -196,6 +202,9 @@ fn event_json(e: &Event) -> Value {
     o.insert("rows".into(), json!(e.rows));
     o.insert("query".into(), json!(e.query));
     o.insert("query_notes".into(), json!(e.query_notes));
+    if let Some(d) = &e.detail {
+        o.insert("detail".into(), d.clone());
+    }
     Value::Object(o)
 }
 
@@ -283,6 +292,7 @@ pub(crate) fn perf_refresh(s: &mut Session, p: &Value) -> Result<Value, String> 
     }
     let limits = PreviewLimits {
         rows_per_visual: crate::snapshot::SnapshotLimits::default().data_rows_per_visual,
+        top_rows: false,
         table_rows: preview::STORAGE_TABLE_ROWS,
         fallback_rows: crate::snapshot::SnapshotLimits::default().data_table_rows,
         budget: Duration::MAX,

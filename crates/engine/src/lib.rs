@@ -45,6 +45,7 @@ mod copilot;
 mod custom_visuals;
 mod datasrc;
 mod date_table;
+mod date_table_gen;
 mod dax_define;
 mod dax_queries;
 mod dax_rename;
@@ -67,11 +68,17 @@ mod groups;
 mod hierarchy;
 mod hierarchy_set;
 mod history;
+mod icons;
 mod images;
 mod import;
 mod interact;
 mod layout;
+mod lineage;
 mod m_assist;
+mod m_error_context;
+mod measure_template;
+mod model_doc;
+mod model_doc_render;
 mod model_get;
 mod model_props;
 mod mquery;
@@ -89,14 +96,17 @@ mod perspective_edit;
 mod perspectives;
 mod postgres;
 mod preview;
+mod query_check;
 mod query_deps;
 mod query_diagnose;
 mod query_expand;
 mod query_export;
 mod query_folding;
 mod query_groups;
+mod query_histogram;
 mod query_preview;
 mod query_profile;
+mod query_step_diff;
 mod query_steps;
 mod query_transforms;
 mod quick;
@@ -104,9 +114,11 @@ pub mod readers;
 mod recovery;
 mod redact;
 mod refresh;
+mod refresh_cache;
 mod refresh_info;
 mod refresh_pbix;
 mod refresh_policy;
+mod refresh_scope;
 mod refresh_table;
 mod refs;
 mod relationship_autodetect;
@@ -115,6 +127,7 @@ mod relationship_set;
 mod rename_inferred;
 mod rename_refs;
 mod render;
+mod replace_dax;
 mod report;
 mod report_apply;
 mod report_checks;
@@ -144,14 +157,18 @@ mod sqlserver;
 mod storage_mode;
 mod storage_stats;
 mod synonyms;
+mod template;
 mod theme;
 mod theme_edit;
 mod tmdl_script;
 mod translations;
+mod translations_io;
 mod udf;
 mod ui_lang;
 mod usage;
 mod usage_report;
+mod value_styles;
+mod value_styles_apply;
 pub mod view_drawings;
 mod visual_analyze;
 mod visual_calcs;
@@ -353,6 +370,9 @@ pub struct Session {
     recovery: recovery::Recovery,
     /// Refresh state of the open file's backup, per revision (`refresh_info.rs`).
     refresh: refresh_info::Cache,
+    /// What the last refresh of a PBIX read, so the next one keeps the tables whose sources did
+    /// not change (`refresh_cache.rs`); a project keeps it in its data snapshot instead.
+    refresh_reuse: Option<refresh_cache::PbixReuse>,
     /// Server mode (`sandbox.rs`, `docs/server-mode.md`): the workspace root every path parameter is
     /// resolved under, and the command policy. `None` (the default): local mode, as before. Set
     /// only by [`Session::server`] / [`Session::from_env`], never changed afterwards.
@@ -398,14 +418,21 @@ pub const READ_ONLY_COMMANDS: &[&str] = &[
     "model.validate",
     "model.analyze",
     "model.usage",
+    "model.lineage",
+    "icon.search",
+    "template.list",
+    "model.document",
     "model.unused",
     "model.get",
     "table.get",
     "column.get",
     "column.values",
+    "column.value_styles",
     "table.rows",
     "query.preview",
     "query.profile",
+    "query.step_diff",
+    "query.check",
     "query.expand_columns",
     "query.dependencies",
     "query.list",
@@ -427,6 +454,7 @@ pub const READ_ONLY_COMMANDS: &[&str] = &[
     "measure.get",
     "relationship.list",
     "translation.list",
+    "translations.export",
     "model.storage_stats",
     "model.export_vpax",
     "dax.validate",
@@ -661,16 +689,24 @@ impl Session {
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value, String> {
         // `recovery.apply` replays commands through this function: each is its own history step
         // and journal line, so the apply itself is neither
-        let replaying = id == "recovery.apply";
+        // and so does `template.new`, whose steps run as one batch (one undo step, one journal
+        // batch)
+        let replaying = id == "recovery.apply" || id == "template.new";
         // the relationship dialogs' review (`check: true`) changes nothing: no undo step, no
         // journal line, no new revision (the preview's caches stay)
         // and so does `m.format` without `apply` (it only returns the formatted text), and the
-        // visual calculation window's live preview (`preview: true`)
+        // visual calculation window's live preview and the bulk DAX edits' and the translation import's preview (`preview: true`)
         let probe = (matches!(id, "relationship.add" | "relationship.set")
             && params.get("check") == Some(&Value::Bool(true)))
             || (id == "m.format" && params.get("apply") != Some(&Value::Bool(true)))
-            || (matches!(id, "visual.calculation.add" | "visual.calculation.set")
-                && params.get("preview") == Some(&Value::Bool(true)));
+            || (matches!(
+                id,
+                "visual.calculation.add"
+                    | "visual.calculation.set"
+                    | "model.replace_dax"
+                    | "measure.from_template"
+                    | "translations.import"
+            ) && params.get("preview") == Some(&Value::Bool(true)));
         let before = if replaying || probe {
             None
         } else {
@@ -682,7 +718,7 @@ impl Session {
             recovery::before(self, id, params)
         };
         let queries = mquery::before(self, id);
-        let result = match find_command(id) {
+        let mut result = match find_command(id) {
             None => Err(format!("unknown command `{id}` (see `list_commands`)")),
             Some(cmd) => match sandbox::prepare(self.server.as_ref(), cmd, params) {
                 Err(e) => Err(e),
@@ -692,6 +728,16 @@ impl Session {
                 },
             },
         };
+        // a visual that gets a column with value styles takes them (G152), in the command's undo
+        // step; a failure there never fails the command
+        if !probe
+            && let Ok(Value::Object(out)) = &mut result
+            && let Ok(Some(styles)) = catch_unwind(AssertUnwindSafe(|| {
+                value_styles_apply::after_bind(self, id, params, out)
+            }))
+        {
+            out.insert("value_styles".into(), styles);
+        }
         if result.is_ok() {
             mquery::after(self, queries);
         }
@@ -752,11 +798,19 @@ mod filter_edit_tests;
 #[cfg(test)]
 mod filter_relative_tests;
 #[cfg(test)]
+mod lineage_tests;
+#[cfg(test)]
 mod m92_tests;
+#[cfg(test)]
+mod m_error_context_tests;
+#[cfg(test)]
+mod query_check_tests;
 #[cfg(test)]
 mod query_deps_tests;
 #[cfg(test)]
 mod query_profile_tests;
+#[cfg(test)]
+mod query_step_diff_tests;
 #[cfg(test)]
 mod query_steps_tests;
 #[cfg(test)]

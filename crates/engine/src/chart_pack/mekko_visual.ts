@@ -6,13 +6,14 @@
 import powerbi from "powerbi-visuals-api";
 import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructorOptions;
 import IVisual = powerbi.extensibility.visual.IVisual;
-import { Point, PackVisual, RoleColumn, formatsOf, idOf, roleColumn, rowsOf, tipLine } from "./base";
+import { Point, PackVisual, RoleColumn, formatsOf, idOf, lineOptions, roleColumn, rowsOf, tipLine, tooltipColumns, tooltipLines } from "./base";
 import { Hit, Out, optNum } from "./kit";
 import { TextShown } from "./runtime/textsettings";
-import { SERIES_COLORS, layoutMekko } from "./mekko";
+import { MAX_ROWS, SERIES_COLORS, layoutMekko } from "./mekko";
 import { objectValue } from "./runtime/data";
 import { formatNumber } from "./runtime/format";
-import { card, color, group, number, toggle } from "./runtime/formatting";
+import { card, color, colorRule, group, number, toggle } from "./runtime/formatting";
+import { fillsOfView } from "./runtime/fills";
 import { Look, color as colorOf } from "./runtime/style";
 import { pick } from "./runtime/strings";
 
@@ -20,6 +21,7 @@ const SHARE = { en: "Share of the category", fr: "Part de la catégorie" };
 
 export class Visual extends PackVisual implements IVisual {
     private cols: (RoleColumn | null)[] = [];
+    private tips: RoleColumn[] = [];
 
     constructor(options: VisualConstructorOptions) {
         super(options, "bicraft-mekko");
@@ -42,7 +44,8 @@ export class Visual extends PackVisual implements IVisual {
 
     protected input(dv: any): any {
         this.cols = [roleColumn(dv, "category"), roleColumn(dv, "series"), roleColumn(dv, "value")];
-        const options: any = {
+        this.tips = tooltipColumns(dv);
+        const options: any = Object.assign(lineOptions(dv), {
             showLabels: objectValue(dv, "labels", "show", true),
             // unset: the look's text size, as report.render draws it
             fontSize: objectValue(dv, "labels", "fontSize", NaN),
@@ -50,12 +53,14 @@ export class Visual extends PackVisual implements IVisual {
             legendPosition: objectValue(dv, "legend", "position", "Top"),
             sortColumns: objectValue(dv, "columns", "sort", false),
             widthAxis: objectValue(dv, "columns", "widthAxis", false),
-        };
+        });
         // no colour set: the series take the look's palette
         for (let i = 1; i <= SERIES_COLORS; i++) {
             options["color" + i] = objectValue(dv, "colors", "series" + i, "");
         }
-        return { rows: rowsOf(this.cols), formats: formatsOf(this.cols), options };
+        options.segmentFill = objectValue(dv, "colors", "default", "");
+        // the colours a measure sets row by row (the format pane's fx)
+        return { rows: rowsOf(this.cols), formats: formatsOf(this.cols), options, fills: fillsOfView(dv, MAX_ROWS) };
     }
 
     protected layout(input: any, w: number, h: number): Out {
@@ -67,7 +72,7 @@ export class Visual extends PackVisual implements IVisual {
         const share = { displayName: pick(this.locale, SHARE), value: formatNumber(hit.share, "0.0%", this.locale) };
         return {
             id: idOf(this.host, [category, series], hit.row),
-            tip: tipLine(category, hit.row, this.locale).concat(tipLine(series, hit.row, this.locale), tipLine(value, hit.row, this.locale), [share]),
+            tip: tipLine(category, hit.row, this.locale).concat(tipLine(series, hit.row, this.locale), tipLine(value, hit.row, this.locale), [share], tooltipLines(this.tips, hit.row, this.locale)),
         };
     }
 
@@ -105,7 +110,9 @@ export class Visual extends PackVisual implements IVisual {
         for (let i = 1; i <= SERIES_COLORS; i++) {
             swatches.push(color("colors", "series" + i, (fr ? "Série " : "Series ") + i, objectValue(dv, "colors", "series" + i, colorOf(k, i - 1))));
         }
+        swatches.push(colorRule("colors", "default", fr ? "Couleur par défaut" : "Default color", objectValue(dv, "colors", "default", colorOf(k, 0))));
         const colors = card("colors", fr ? "Couleurs" : "Colors", [group("colors_group", fr ? "Couleurs" : "Colors", swatches)]);
-        return this.pane([colors, labels, legend, columns]) as any;
+        const valueAxis = card("valueAxis", fr ? "Axe Y" : "Y axis", [group("valueAxis_grid", fr ? "Quadrillage" : "Gridlines", this.gridRows())]);
+        return this.pane([colors, labels, legend, columns, valueAxis], [this.plotAreaCard(), this.outlineCard()]) as any;
     }
 }

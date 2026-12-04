@@ -224,7 +224,7 @@ fn compare(case: &Case, may_fall_back: bool) -> bool {
 /// gives up (a region that is not ASCII under a code page); then nothing else is compared.
 fn compare_chunked(case: &Case, main: &ast::Expr, fast: &Result<TableData, Error>) {
     let mut chunks: Vec<TableData> = Vec::new();
-    let mut sink = |t: TableData| -> Result<(), Error> {
+    let mut sink = |t: TableData, _: &[usize]| -> Result<(), Error> {
         chunks.push(t);
         Ok(())
     };
@@ -527,12 +527,15 @@ fn files_over_the_old_cap_and_the_budget() {
         matches!(&e, Error::LimitExceeded(m) if m.contains("load budget")),
         "{e}"
     );
-    // Other shapes keep the evaluator's cap.
+    // Other shapes that hold the whole file keep the evaluator's cap...
     let mut o = options(&dir, "en-US");
     o.limits.max_bytes = 1000;
     let p = path.display().to_string().replace('"', "\"\"");
-    let other = format!("Table.FirstN(Csv.Document(File.Contents(\"{p}\")), 2)");
+    let other = format!("Table.FirstN(Table.Buffer(Csv.Document(File.Contents(\"{p}\"))), 2)");
     assert!(matches!(load_m_with(&other, &o), Err(Error::LimitExceeded(_))));
+    // ...while the first rows read only the start of the file (G135).
+    let first = format!("Table.FirstN(Csv.Document(File.Contents(\"{p}\")), 2)");
+    assert_eq!(load_m_with(&first, &o).unwrap().row_count(), 2);
 }
 
 #[test]

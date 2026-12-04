@@ -45,7 +45,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bicraft_data::connect::{
-    Arg, ConnectError, ConnectErrorKind, Connector, NavEntry, RemoteColumn, RemoteQuery, RemoteRows,
+    Arg, Chunks, ConnectError, ConnectErrorKind, Connector, NavEntry, RemoteColumn, RemoteQuery, RemoteRows,
     RemoteValue, Source,
 };
 use rustls::ClientConfig;
@@ -495,6 +495,33 @@ impl Source for MySqlSource {
         self.run(&text, max_rows).map(rows)
     }
 
+    fn fetch_chunked(
+        &mut self,
+        q: &RemoteQuery,
+        max_rows: usize,
+        chunk: &mut dyn FnMut(RemoteRows) -> Result<(), ConnectError>,
+    ) -> Result<(), ConnectError> {
+        let text = if q.table.is_empty() {
+            let Some(native) = self.query.clone() else {
+                return Err(unsupported("a MySQL navigation table has no rows"));
+            };
+            native
+        } else {
+            self.select(q)?
+        };
+        let read = self.read;
+        let mut chunks = Chunks::new(chunk);
+        let r = self
+            .connect()?
+            .query_each(&text, max_rows, read, &mut |cols, row| chunks.row(cols, row));
+        if chunks.failed() || r.as_ref().is_err_and(|e| e.kind != ConnectErrorKind::DataSource) {
+            // a failure other than a server error, or stopped in the middle of an answer: the
+            // connection is not reused
+            self.conn = None;
+        }
+        chunks.finish(r?)
+    }
+
     fn native(&mut self, q: &RemoteQuery) -> Result<Option<String>, ConnectError> {
         if q.table.is_empty() {
             return Ok(self.query.clone());
@@ -507,6 +534,10 @@ impl Source for MySqlSource {
     }
 
     fn folds_group(&self) -> bool {
+        true
+    }
+
+    fn folds_products(&self) -> bool {
         true
     }
 

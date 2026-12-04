@@ -9,7 +9,7 @@ pub(crate) const DEF: Def = Def {
     guid: "bicraftOrgChart3C8E1A6F2D4B9E7A5C1F0D2B",
     name: "bicraftOrgChart",
     display_name: "BIcraft Org Chart",
-    version: "1.4.2.0",
+    version: "1.4.5.0",
     description: "An organization or hierarchy chart from id and parent id columns, drawn as a tidy tree with collapsible nodes (BIcraft, docs/formats/chart-pack.md)",
     roles: &[
         Role {
@@ -104,6 +104,36 @@ pub(crate) const DEF: Def = Def {
                     display: "Left to right",
                     kind: PropKind::Bool,
                     key: "leftToRight",
+                },
+                Prop {
+                    name: "buttonColor",
+                    display: "Button color",
+                    kind: PropKind::Fill,
+                    key: "toggleColor",
+                },
+                Prop {
+                    name: "buttonSign",
+                    display: "Button sign color",
+                    kind: PropKind::Fill,
+                    key: "toggleInk",
+                },
+            ],
+        },
+        Object {
+            name: "links",
+            display: "Connector lines",
+            props: &[
+                Prop {
+                    name: "color",
+                    display: "Color",
+                    kind: PropKind::Fill,
+                    key: "linkColor",
+                },
+                Prop {
+                    name: "width",
+                    display: "Width",
+                    kind: PropKind::Numeric,
+                    key: "linkWidth",
                 },
             ],
         },

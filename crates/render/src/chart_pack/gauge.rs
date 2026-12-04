@@ -12,8 +12,8 @@ use serde_json::{Value, json};
 
 use super::waterfall::{fmt_num, format_at, pct_text, signed};
 use super::{
-    Out, PAD, cell_label, cell_num, circle, est, fit, highlighted, hl_num, is_fr, line, look_of, opt_bool,
-    opt_color, options_of, poly, rows_of, text, text_in,
+    Out, PAD, axis_ink, cell_label, cell_num, circle, est, fit, highlighted, hl_num, is_fr, line, look_of,
+    opt_bool, opt_color, opt_num, options_of, poly, rows_of, text, text_in,
 };
 use crate::data::{Ctx, Dataset};
 use crate::look::{Look, dim, mix, part, text_w};
@@ -192,10 +192,22 @@ struct G {
     bands: Vec<String>,
     value_fill: String,
     target_fill: String,
+    target_w: f64,
+    /// The inks the format pane can set: the needle, the threshold ticks, the secondary texts
+    /// (minimum, maximum, thresholds, trend axis, reference), the trend line and its axis.
+    needle_ink: String,
+    tick_ink: String,
+    scale_ink: String,
+    trend_ink: String,
+    axis_ink: String,
     val_text: String,
     /// The Data labels card's settings of the value, and its size when set (else each style's
     /// own).
     tl: TextOpts,
+    /// The scale's texts (minimum, maximum, thresholds) and the KPI card's reference line: their
+    /// cards' font, size and colour, by default the tick size and `scale_ink`.
+    st: TextOpts,
+    rt: TextOpts,
     vs_own: Option<f64>,
     min_text: String,
     max_text: String,
@@ -227,6 +239,14 @@ impl G {
         json!({"part": "value", "value": self.val, "target": self.target, "ref": self.reference,
                "refKind": self.ref_kind, "min": self.min, "max": self.max})
     }
+}
+
+/// A text card of the gauge's (`<prefix>Family`, `<prefix>Size`, `<prefix>Color`) over `size`
+/// and `ink`.
+fn label_opts(o: &Value, prefix: &str, size: f64, ink: &str) -> TextOpts {
+    let at = |k: &str| o.get(format!("{prefix}{k}")).cloned().unwrap_or(Value::Null);
+    let t = json!({"t": {"family": at("Family"), "size": at("Size"), "color": at("Color")}});
+    crate::spec::text_opts(&t, "t", size, ink)
 }
 
 fn prepare(input: &Value, k: &Look, keep: &[usize]) -> Option<G> {
@@ -337,7 +357,16 @@ fn prepare(input: &Value, k: &Look, keep: &[usize]) -> Option<G> {
         });
         let good = if lower { diff <= 0.0 } else { diff >= 0.0 };
         let i = usize::from(k.night);
-        var_ink = (if good { GOOD } else { BAD })[i].to_string();
+        // a colour from a measure on the gauge's row, else the option's
+        let fx_key = if good { "colors.good" } else { "colors.bad" };
+        var_ink = match super::fill_at(input, fx_key, cur.row as i64) {
+            Some(c) => c,
+            None => opt_color(
+                o,
+                if good { "goodColor" } else { "badColor" },
+                (if good { GOOD } else { BAD })[i],
+            ),
+        };
         ref_text = format!(
             "{}{}",
             match (ref_kind == "target", fr) {
@@ -360,6 +389,8 @@ fn prepare(input: &Value, k: &Look, keep: &[usize]) -> Option<G> {
         .collect();
     let lo = pts.iter().map(|p| p.v).fold(f64::INFINITY, f64::min);
     let hi = pts.iter().map(|p| p.v).fold(f64::NEG_INFINITY, f64::max);
+    let trend_ink = opt_color(o, "trendColor", &value_fill);
+    let scale_ink = opt_color(o, "scaleColor", k.text);
     Some(G {
         ticks,
         spark_lo: (lo, fmt_value(lo, &f, fr)),
@@ -373,6 +404,14 @@ fn prepare(input: &Value, k: &Look, keep: &[usize]) -> Option<G> {
         bands,
         value_fill,
         target_fill: opt_color(o, "targetFill", k.label),
+        target_w: opt_num(o, "targetWidth", 1.0, 10.0, if k.minimal() { 2.0 } else { 3.0 }),
+        needle_ink: opt_color(o, "needleColor", k.label),
+        tick_ink: opt_color(o, "tickColor", k.text),
+        st: label_opts(o, "scaleLabel", k.tick, &scale_ink),
+        rt: label_opts(o, "targetLabel", k.tick, &scale_ink),
+        scale_ink,
+        trend_ink,
+        axis_ink: axis_ink(o, k),
         val_text: if tl.shown(true) {
             unit_text(
                 &tl,
@@ -414,14 +453,14 @@ fn spark(out: &mut Out, k: &Look, g: &G, input: &Value, x0: f64, y0: f64, x1: f6
     if opt_bool(options_of(input), "trendAxis", false) && y1 - y0 >= 2.0 * size && aw + 6.0 <= (x1 - x0) / 3.0
     {
         let ax = x0 + aw + 3.0;
-        out.prims.push(line(ax, y0, ax, y1, k.axis, 1.0));
+        out.prims.push(line(ax, y0, ax, y1, &g.axis_ink, 1.0));
         if hi > lo {
             out.prims.push(text(
                 x0 + aw,
                 y0 + size / 2.0,
                 g.spark_hi.1.clone(),
                 size,
-                k.text,
+                &g.scale_ink,
                 "end",
             ));
             out.prims.push(text(
@@ -429,7 +468,7 @@ fn spark(out: &mut Out, k: &Look, g: &G, input: &Value, x0: f64, y0: f64, x1: f6
                 y1 - size / 2.0,
                 g.spark_lo.1.clone(),
                 size,
-                k.text,
+                &g.scale_ink,
                 "end",
             ));
         } else {
@@ -438,7 +477,7 @@ fn spark(out: &mut Out, k: &Look, g: &G, input: &Value, x0: f64, y0: f64, x1: f6
                 (y0 + y1) / 2.0,
                 g.spark_hi.1.clone(),
                 size,
-                k.text,
+                &g.scale_ink,
                 "end",
             ));
         }
@@ -462,7 +501,7 @@ fn spark(out: &mut Out, k: &Look, g: &G, input: &Value, x0: f64, y0: f64, x1: f6
     for (i, w) in g.pts.windows(2).enumerate() {
         if let [a, b] = w {
             out.prims
-                .push(line(xs(i), ys(a.v), xs(i + 1), ys(b.v), &g.value_fill, lw));
+                .push(line(xs(i), ys(a.v), xs(i + 1), ys(b.v), &g.trend_ink, lw));
         }
     }
     let from = if n <= MAX_DOTS { 0 } else { n - 1 };
@@ -472,7 +511,7 @@ fn spark(out: &mut Out, k: &Look, g: &G, input: &Value, x0: f64, y0: f64, x1: f6
             json!({"part": "point", "value": q.v, "label": q.label}),
         );
         let r = if i == n - 1 { 3.5 } else { 2.5 };
-        let d = k.dot(xs(i), ys(q.v), r, &g.value_fill, 1.0);
+        let d = k.dot(xs(i), ys(q.v), r, &g.trend_ink, 1.0);
         let faded = g.lit && part(q.v, hl_num(input, q.row)).is_none();
         out.prims.push(if faded { dim(d) } else { d });
     }
@@ -503,18 +542,19 @@ fn ray_exit(cx: f64, cy: f64, dx: f64, dy: f64, boxes: &[(f64, f64, f64, f64)]) 
 
 fn arc_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64, h: f64) {
     let o = options_of(input);
+    let ss = g.st.set.size;
     let trend_h = if trend && h >= 120.0 {
         (h * 0.22).min(40.0)
     } else {
         0.0
     };
-    let ah = h - 2.0 * PAD - if trend_h > 0.0 { trend_h + 6.0 } else { 0.0 } - (k.tick + 6.0);
+    let ah = h - 2.0 * PAD - if trend_h > 0.0 { trend_h + 6.0 } else { 0.0 } - (ss + 6.0);
     let mut big_r = ((w - 2.0 * PAD) / 2.0 - 4.0).min(ah - 4.0);
     // threshold ticks (option `thresholdTicks`): their values outside the ring take room around
     // it when the ring keeps a radius of 16 px or more, else the ticks go without their values
     let ticks = opt_bool(o, "thresholdTicks", false) && !g.ticks.is_empty();
-    let side = g.ticks.iter().map(|t| est(&t.1, k.tick)).fold(0.0, f64::max) + 6.0;
-    let top = k.tick + 6.0;
+    let side = g.ticks.iter().map(|t| est(&t.1, ss)).fold(0.0, f64::max) + 6.0;
+    let top = ss + 6.0;
     let with_r = ((w - 2.0 * PAD) / 2.0 - 4.0 - side).min(ah - 4.0 - top);
     let tick_texts = ticks && with_r >= 16.0;
     if tick_texts {
@@ -564,15 +604,21 @@ fn arc_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64,
         for (t, label) in &g.ticks {
             let (s, c) = sin_cos(PI * (1.0 - g.frac(*t)));
             let (a, b) = (big_r - thick, big_r + 4.0);
-            out.prims
-                .push(line(cx + a * c, cy - a * s, cx + b * c, cy - b * s, k.text, 1.5));
+            out.prims.push(line(
+                cx + a * c,
+                cy - a * s,
+                cx + b * c,
+                cy - b * s,
+                &g.tick_ink,
+                1.5,
+            ));
             if !tick_texts {
                 continue;
             }
-            let tw = est(label, k.tick);
+            let tw = est(label, ss);
             let px = cx + (big_r + 6.0) * c + c * tw / 2.0;
-            let py = cy - (big_r + 6.0) * s - s * k.tick / 2.0;
-            let bx = (px - tw / 2.0, py - k.tick / 2.0, px + tw / 2.0, py + k.tick / 2.0);
+            let py = cy - (big_r + 6.0) * s - s * ss / 2.0;
+            let bx = (px - tw / 2.0, py - ss / 2.0, px + tw / 2.0, py + ss / 2.0);
             if placed
                 .iter()
                 .any(|p| bx.0 < p.2 && p.0 < bx.2 && bx.1 < p.3 && p.1 < bx.3)
@@ -580,8 +626,10 @@ fn arc_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64,
                 continue;
             }
             placed.push(bx);
-            out.prims
-                .push(text(px, py, label.clone(), k.tick, k.text, "middle"));
+            out.prims.push(dressed(
+                text(px, py, label.clone(), ss, &g.scale_ink, "middle"),
+                &g.st,
+            ));
         }
     }
     if let Some(t) = g.target {
@@ -595,23 +643,23 @@ fn arc_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64,
             cx + b * c,
             cy - b * s,
             &g.target_fill,
-            if k.minimal() { 2.0 } else { 3.0 },
+            g.target_w,
         ));
     }
-    let ly = cy + 4.0 + k.tick / 2.0;
-    let min_x = inside(cx - big_r + thick / 2.0, &g.min_text, k.tick, w);
-    let max_x = inside(cx + big_r - thick / 2.0, &g.max_text, k.tick, w);
+    let ly = cy + 4.0 + ss / 2.0;
+    let min_x = inside(cx - big_r + thick / 2.0, &g.min_text, ss, w);
+    let max_x = inside(cx + big_r - thick / 2.0, &g.max_text, ss, w);
     let inner = big_r - thick;
     let vs = g.vs_own.unwrap_or_else(|| (big_r * 0.3).clamp(12.0, 40.0));
     let vy = cy - inner * 0.35;
     let s = fit(&g.val_text, vs, 2.0 * inner - 8.0);
     // the variance under the value: the most of it that fits whole inside the ring, and between
     // the minimum and the maximum when it reaches their line, at the name size, else the tick size
-    let gap = (cx - min_x - est(&g.min_text, k.tick) / 2.0).min(max_x - est(&g.max_text, k.tick) / 2.0 - cx);
+    let gap = (cx - min_x - est(&g.min_text, ss) / 2.0).min(max_x - est(&g.max_text, ss) / 2.0 - cx);
     let var_y = |size: f64| vy + vs / 2.0 + 3.0 + size / 2.0;
     let room = |size: f64| {
         let r = 2.0 * inner - 8.0;
-        if var_y(size) + size / 2.0 > ly - k.tick / 2.0 {
+        if var_y(size) + size / 2.0 > ly - ss / 2.0 {
             r.min(2.0 * gap - 8.0)
         } else {
             r
@@ -648,16 +696,20 @@ fn arc_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64,
             ];
             let faded = g.lit && g.hv.is_none();
             out.hit(g.row as i64, g.value_hit());
-            let p = poly(&pts, k.label, 1.0);
+            let p = poly(&pts, &g.needle_ink, 1.0);
             out.prims.push(if faded { dim(p) } else { p });
-            let hub = circle(bx, by, hw, k.label, 1.0);
+            let hub = circle(bx, by, hw, &g.needle_ink, 1.0);
             out.prims.push(if faded { dim(hub) } else { hub });
         }
     }
-    out.prims
-        .push(text(min_x, ly, g.min_text.clone(), k.tick, k.text, "middle"));
-    out.prims
-        .push(text(max_x, ly, g.max_text.clone(), k.tick, k.text, "middle"));
+    out.prims.push(dressed(
+        text(min_x, ly, g.min_text.clone(), ss, &g.scale_ink, "middle"),
+        &g.st,
+    ));
+    out.prims.push(dressed(
+        text(max_x, ly, g.max_text.clone(), ss, &g.scale_ink, "middle"),
+        &g.st,
+    ));
     if !s.is_empty() {
         out.hit(g.row as i64, g.value_hit());
         out.prims
@@ -690,6 +742,7 @@ fn arc_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64,
 }
 
 fn bullet_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64, h: f64) {
+    let ss = g.st.set.size;
     let vs = g.vs_own.unwrap_or_else(|| (h * 0.2).clamp(12.0, 30.0));
     let hy = PAD + vs / 2.0 + 2.0;
     let s = fit(&g.val_text, vs, (w - 2.0 * PAD) * 0.6);
@@ -712,7 +765,7 @@ fn bullet_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f
         0.0
     };
     let by0 = PAD + vs + 10.0;
-    let avail = h - by0 - PAD - (k.tick + 8.0) - if trend_h > 0.0 { trend_h + 6.0 } else { 0.0 };
+    let avail = h - by0 - PAD - (ss + 8.0) - if trend_h > 0.0 { trend_h + 6.0 } else { 0.0 };
     let bh = avail.clamp(0.0, 40.0);
     let bx0 = PAD + 2.0;
     let bx1 = w - PAD - 2.0;
@@ -760,25 +813,31 @@ fn bullet_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f
                 tx,
                 by0 + bh + 3.0,
                 &g.target_fill,
-                if k.minimal() { 2.0 } else { 3.0 },
+                g.target_w,
             ));
         }
-        let ly = by0 + bh + 4.0 + k.tick / 2.0;
-        out.prims.push(text(
-            bx0,
-            ly,
-            fit(&g.min_text, k.tick, bw / 2.0 - 4.0),
-            k.tick,
-            k.text,
-            "start",
+        let ly = by0 + bh + 4.0 + ss / 2.0;
+        out.prims.push(dressed(
+            text(
+                bx0,
+                ly,
+                fit(&g.min_text, ss, bw / 2.0 - 4.0),
+                ss,
+                &g.scale_ink,
+                "start",
+            ),
+            &g.st,
         ));
-        out.prims.push(text(
-            bx1,
-            ly,
-            fit(&g.max_text, k.tick, bw / 2.0 - 4.0),
-            k.tick,
-            k.text,
-            "end",
+        out.prims.push(dressed(
+            text(
+                bx1,
+                ly,
+                fit(&g.max_text, ss, bw / 2.0 - 4.0),
+                ss,
+                &g.scale_ink,
+                "end",
+            ),
+            &g.st,
         ));
     }
     if trend_h > 0.0 {
@@ -796,6 +855,7 @@ fn bullet_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f
 }
 
 fn kpi_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64, h: f64) {
+    let rs = g.rt.set.size;
     let mut trend_h = if trend && h >= 80.0 {
         (h * 0.3).min(60.0)
     } else {
@@ -808,7 +868,7 @@ fn kpi_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64,
     let mut show_var = !g.var_text.is_empty();
     let mut show_ref = !g.ref_text.is_empty();
     let block_of =
-        |var: bool, rf: bool| vs + if var { k.name + 6.0 } else { 0.0 } + if rf { k.tick + 4.0 } else { 0.0 };
+        |var: bool, rf: bool| vs + if var { k.name + 6.0 } else { 0.0 } + if rf { rs + 4.0 } else { 0.0 };
     // the text first: the sparkline takes what it leaves (none under 16 px), then the reference
     // and the variance lines give way when even that is too little
     if trend_h > 0.0 && block_of(show_var, show_ref) > area_of(trend_h) {
@@ -861,10 +921,12 @@ fn kpi_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64,
         ));
         y += k.name + 6.0;
     }
-    let r = fit(&g.ref_text, k.tick, w - 2.0 * PAD);
+    let r = fit(&g.ref_text, rs, w - 2.0 * PAD);
     if show_ref && !r.is_empty() {
-        out.prims
-            .push(text(cx, y + 4.0 + k.tick / 2.0, r, k.tick, k.text, "middle"));
+        out.prims.push(dressed(
+            text(cx, y + 4.0 + rs / 2.0, r, rs, &g.scale_ink, "middle"),
+            &g.rt,
+        ));
     }
     if trend_h > 0.0 {
         spark(
@@ -1098,6 +1160,9 @@ pub(crate) fn targets(out: &Out, ds: &Dataset, ctx: &Ctx<'_>) -> Vec<Target> {
                     };
                     tip.push((name, s));
                 }
+                if let Some(r) = row {
+                    tip.extend(super::tooltip_lines(ds, r, ctx));
+                }
             }
             Some("target") => {
                 if let Some(r) = row {
@@ -1114,6 +1179,9 @@ pub(crate) fn targets(out: &Out, ds: &Dataset, ctx: &Ctx<'_>) -> Vec<Target> {
                     tip.extend(tip_line(ds, role_col(ds, "trend"), r, ctx));
                 }
                 tip.push((value_name.clone(), value(num(h, "value").unwrap_or(f64::NAN))));
+                if let Some(r) = row {
+                    tip.extend(super::tooltip_lines(ds, r, ctx));
+                }
             }
             _ => continue,
         }

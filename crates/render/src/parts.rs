@@ -389,6 +389,7 @@ pub fn pie_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, d
     } else {
         ctx.muted
     };
+    let lbg = crate::axes::label_background(f);
     for l in &labels {
         let dir = if l.right { 1.0 } else { -1.0 };
         let p2 = (l.p2.0, l.y);
@@ -398,6 +399,10 @@ pub fn pie_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, d
         let n = l.lines.len() as f32;
         for (k, t) in l.lines.iter().enumerate() {
             let y = l.y + (k as f32 - (n - 1.0) / 2.0) * line_h;
+            if let Some(bg) = lbg {
+                let anchor = if l.right { Anchor::Start } else { Anchor::End };
+                crate::axes::label_box(cv, ctx, x, y, t, lpx, anchor, bg);
+            }
             cv.text(
                 ctx.fonts,
                 &Text::new(t, lf.clone(), lcolor)
@@ -822,6 +827,7 @@ pub fn funnel_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
     let px = 12.0;
     let (vx, vy, vw, vh) = viewport(f, ctx, b);
     let cpx = LABEL_PX;
+    let lbg = crate::axes::label_background(f);
     let cat_w = (vw * 0.3).min(
         cd.cats
             .iter()
@@ -831,8 +837,23 @@ pub fn funnel_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
     );
     let x0 = vx + cat_w;
     let w_all = (vw - cat_w - 4.0).max(1.0);
-    let rates = vh > px * 6.0 && n > 1;
+    // the conversion rate bar (`percentBarLabel.show`, on by default)
+    let bar_on = get(get(&f.raw, "funnel"), "percent_bar").as_bool() != Some(false);
+    let rates = bar_on && vh > px * 6.0 && n > 1;
     let slot = vh / (n as f32 + 2.0);
+    // the label style (`labels.funnelLabelStyle`): the value, a percent of the first or the
+    // previous stage, or both as "value (percent)"
+    let style = sk(get(&f.raw, "labels"), "label_style").to_ascii_lowercase();
+    let pp = fin(get(get(&f.raw, "labels"), "percent_precision")).map_or(1, |p| p.clamp(0.0, 6.0) as usize);
+    let share = |i: usize| {
+        let at = |k: usize| se.vals.get(k).copied().flatten().unwrap_or(0.0);
+        let base = if style.contains("previous") {
+            if i == 0 { at(0) } else { at(i - 1) }
+        } else {
+            at(0)
+        };
+        (base != 0.0).then(|| ctx.loc.percent(at(i) / base, pp, pp))
+    };
     let reg = if rates { slot.max(22.7) } else { 0.0 };
     let band = (vh - 2.0 * reg) / n as f32;
     let gh = band * 0.89;
@@ -884,11 +905,28 @@ pub fn funnel_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
             let prec = fin(get(get(&f.raw, "labels"), "precision")).map(|p| p.clamp(0.0, 10.0) as usize);
             fmt_label(x, Some(&se.col.cf()), &ctx.loc, Some(u), prec)
         };
+        let t = match (style.as_str(), share(i)) {
+            ("percent of first" | "percent of previous", Some(p)) => p,
+            (s, Some(p)) if s.starts_with("data, percent") => format!("{t} ({p})"),
+            _ => t,
+        };
         let tw_ = ctx.fonts.measure(&bold, &t);
         if gh >= lh && tw_ + 6.0 < w {
+            if let Some(bg) = lbg {
+                crate::axes::label_box(
+                    cv,
+                    ctx,
+                    x0 + w_all / 2.0,
+                    y + gh / 2.0,
+                    &t,
+                    cpx,
+                    Anchor::Middle,
+                    bg,
+                );
+            }
             cv.text(
                 ctx.fonts,
-                &Text::new(&t, bold.clone(), se.ptc(i).on())
+                &Text::new(&t, bold.clone(), lbg.map_or(se.ptc(i), |b| b.0).on())
                     .anchor(Anchor::Middle)
                     .base(Base::Central),
                 x0 + w_all / 2.0,
@@ -896,6 +934,24 @@ pub fn funnel_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
             );
         } else if band >= cpx && x0 + (w_all + w) / 2.0 + 8.0 + tw_ < vx + vw {
             // a bar too thin for its label: the label after it
+            if let Some(bg) = lbg {
+                crate::axes::label_box(
+                    cv,
+                    ctx,
+                    x0 + (w_all + w) / 2.0 + 8.0,
+                    y + gh / 2.0,
+                    &t,
+                    cpx,
+                    Anchor::Start,
+                    bg,
+                );
+            }
+            // on a chip, the author's label colour (the chip is its backdrop, not the page)
+            let ink = if lbg.is_some() {
+                label_font(f, cpx, ctx.muted).1
+            } else {
+                ctx.muted
+            };
             label_tx(
                 cv,
                 ctx,
@@ -903,7 +959,7 @@ pub fn funnel_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
                 y + gh / 2.0,
                 &t,
                 cpx,
-                ctx.muted,
+                ink,
                 Anchor::Start,
             );
         }

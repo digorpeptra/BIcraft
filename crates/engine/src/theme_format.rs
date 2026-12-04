@@ -51,6 +51,7 @@ const LABELS: &Spec = &[
     ("background_color", "backgroundColor", K::Plain),
     ("background_transparency", "backgroundTransparency", K::Num),
     ("label_style", "labelStyle", K::Plain),
+    ("label_style", "funnelLabelStyle", K::Plain),
     ("percent_precision", "percentageLabelPrecision", K::Num),
     ("overflow", "overflow", K::Plain),
 ];
@@ -88,6 +89,27 @@ const CARD_VALUE: &Spec = &[
     ("precision", "labelPrecision", K::Num),
     ("alignment", "horizontalAlignment", K::Lower),
     ("blank_as", "showBlankAs", K::Plain),
+];
+
+/// A classic slicer's items and header (`items`, `header`).
+const SLICER_PART: &Spec = &[
+    ("color", "fontColor", K::Plain),
+    ("background", "background", K::Plain),
+    ("font_size", "textSize", K::Num),
+];
+
+/// A new card tile's outline (`outline`) and fill (`fillCustom`).
+const CARD_OUTLINE: &Spec = &[
+    ("show", "show", K::Plain),
+    ("color", "lineColor", K::Plain),
+    ("width", "weight", K::Num),
+    ("transparency", "transparency", K::Num),
+];
+
+const CARD_FILL: &Spec = &[
+    ("show", "show", K::Plain),
+    ("color", "fillColor", K::Plain),
+    ("transparency", "transparency", K::Num),
 ];
 
 const CARD_LABEL: &Spec = &[
@@ -209,6 +231,36 @@ const TABLE_GRID: &Spec = &[("row_padding", "rowPadding", K::Num)];
 
 const TABLE_FONT: &Spec = &[("font_size", "fontSize", K::Num)];
 
+/// A table or matrix part's text and fill (`columnHeaders`, `rowHeaders`, `total`): font colour,
+/// background, bold and alignment.
+const TABLE_PART: &Spec = &[
+    ("color", "fontColor", K::Plain),
+    ("background", "backColor", K::Plain),
+    ("bold", "bold", K::Plain),
+    ("alignment", "alignment", K::Lower),
+];
+
+/// A table or matrix's value cells (`values`): one colour and fill for every row
+/// (`fontColor`, `backColor`), or the banded pair (`…Primary` on the first row and every other
+/// one, `…Secondary` on the rows between).
+const TABLE_VALUES: &Spec = &[
+    ("color", "fontColor", K::Plain),
+    ("background", "backColor", K::Plain),
+    ("color_primary", "fontColorPrimary", K::Plain),
+    ("background_primary", "backColorPrimary", K::Plain),
+    ("color_secondary", "fontColorSecondary", K::Plain),
+    ("background_secondary", "backColorSecondary", K::Plain),
+];
+
+/// A table's column widths when not sized to their content (`columnHeaders`).
+const TABLE_WIDTHS: &Spec = &[
+    ("auto_width", "autoSizeColumnWidth", K::Plain),
+    ("default_width", "defaultColumnWidth", K::Num),
+];
+
+/// A table's Totals switch (`total.totals`).
+const TABLE_TOTALS: &Spec = &[("totals", "totals", K::Plain)];
+
 /// A matrix's row headers: the +/- icons (`showExpandCollapseButtons`, Desktop's "+/- icons").
 const MATRIX_ROW_HEADERS: &Spec = &[("expand_buttons", "showExpandCollapseButtons", K::Plain)];
 
@@ -248,6 +300,27 @@ const MATRIX_TOTALS: &Spec = &[
     ("row_subtotals_position", "rowSubtotalsPosition", K::Lower),
     ("row_subtotals_label", "rowSubtotalsLabel", K::Plain),
     ("column_subtotals_label", "columnSubtotalsLabel", K::Plain),
+];
+
+/// A scatter chart's bubbles and markers: their size (`bubbles.bubbleSize`) and transparency
+/// (`markers.transparency`).
+const SCATTER_BUBBLES: &Spec = &[("bubble_size", "bubbleSize", K::Num)];
+const SCATTER_MARKERS: &Spec = &[("transparency", "transparency", K::Num)];
+
+/// A scatter chart's category labels (`categoryLabels`).
+/// A line chart's series labels at the end of each line (`seriesLabels`).
+const END_LABELS: &Spec = &[
+    ("show", "show", K::Plain),
+    ("position", "seriesPosition", K::Lower),
+    ("color", "seriesColor", K::Plain),
+    ("match_color", "seriesMatchColor", K::Plain),
+    ("font_size", "textSize", K::Num),
+];
+
+const CATEGORY_LABELS: &Spec = &[
+    ("show", "show", K::Plain),
+    ("color", "color", K::Plain),
+    ("font_size", "fontSize", K::Num),
 ];
 
 /// Whether a visual object entry applies to the whole visual: no selector, or the `default`
@@ -424,6 +497,25 @@ fn gantt(v: &Visual, theme: Option<&Theme>) -> Option<Value> {
     (!g.is_empty()).then_some(Value::Object(g))
 }
 
+/// The value cells' font size (pt): `values.fontSize`, else the older `grid.textSize`; the
+/// visual's own entries win over the theme's, and within one of them `values` wins.
+fn table_font(v: &Visual, theme: Option<&Theme>) -> Option<Value> {
+    let mut out = None;
+    for pass_theme in [true, false] {
+        for (object, name) in [("grid", "textSize"), ("values", "fontSize")] {
+            for (e, from_theme) in entries(v, theme, object) {
+                if from_theme != pass_theme {
+                    continue;
+                }
+                if let Some(x) = prop(e, name, from_theme, theme).and_then(|p| convert(K::Num, &p)) {
+                    out = (!x.is_null()).then_some(x);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Sources of `object`, lowest priority first: theme styles, then every whole-visual entry.
 fn entries<'a>(v: &'a Visual, theme: Option<&'a Theme>, object: &str) -> Vec<(&'a Value, bool)> {
     let mut out: Vec<(&Value, bool)> = sources(v, theme, object)
@@ -524,7 +616,9 @@ pub(super) fn add(o: &mut Map<String, Value>, v: &Visual, theme: Option<&Theme>)
     }
     if is_type(v, &["cardVisual"]) {
         let mut card = Map::new();
-        let parts: [(&str, &str, &Spec); 5] = [
+        let parts: [(&str, &str, &Spec); 7] = [
+            ("outline", "outline", CARD_OUTLINE),
+            ("fill", "fillCustom", CARD_FILL),
             ("accent_bar", "accentBar", ACCENT_BAR),
             ("value", "value", CARD_VALUE),
             ("label", "label", CARD_LABEL),
@@ -585,8 +679,26 @@ pub(super) fn add(o: &mut Map<String, Value>, v: &Visual, theme: Option<&Theme>)
     }
     if is_type(v, &["tableEx", "pivotTable"]) {
         let mut t = collect(v, theme, "grid", TABLE_GRID).unwrap_or_default();
-        if let Some(x) = collect(v, theme, "values", TABLE_FONT).and_then(|m| m.get("font_size").cloned()) {
+        if let Some(x) = table_font(v, theme) {
             t.insert("font_size".into(), x);
+        }
+        for (key, object, spec) in [
+            ("header", "columnHeaders", TABLE_PART),
+            ("row_headers", "rowHeaders", TABLE_PART),
+            ("total", "total", TABLE_PART),
+            ("values", "values", TABLE_VALUES),
+        ] {
+            if let Some(x) = collect(v, theme, object, spec) {
+                t.insert(key.into(), Value::Object(x));
+            }
+        }
+        if let Some(x) = collect(v, theme, "columnHeaders", TABLE_WIDTHS) {
+            t.extend(x);
+        }
+        if is_type(v, &["tableEx"])
+            && let Some(x) = collect(v, theme, "total", TABLE_TOTALS)
+        {
+            t.extend(x);
         }
         if let Some(x) =
             collect(v, theme, "columnHeaders", TABLE_FONT).and_then(|m| m.get("font_size").cloned())
@@ -621,6 +733,38 @@ pub(super) fn add(o: &mut Map<String, Value>, v: &Visual, theme: Option<&Theme>)
         }
         if !k.is_empty() {
             o.insert("kpi".into(), Value::Object(k));
+        }
+    }
+    if is_type(v, &["funnel"])
+        && let Some(x) = collect(v, theme, "percentBarLabel", &[("percent_bar", "show", K::Plain)])
+    {
+        o.insert("funnel".into(), Value::Object(x));
+    }
+    if is_type(v, &["slicer"]) {
+        for (key, object) in [("slicer_items", "items"), ("slicer_header", "header")] {
+            if let Some(x) = collect(v, theme, object, SLICER_PART) {
+                o.insert(key.into(), Value::Object(x));
+            }
+        }
+    }
+    if is_type(v, &["card"])
+        && let Some(x) = collect(v, theme, "categoryLabels", CATEGORY_LABELS)
+    {
+        o.insert("category_labels".into(), Value::Object(x));
+    }
+    if let Some(x) = collect(v, theme, "seriesLabels", END_LABELS) {
+        o.insert("end_labels".into(), Value::Object(x));
+    }
+    if is_type(v, &["scatterChart"]) {
+        let mut sc = collect(v, theme, "bubbles", SCATTER_BUBBLES).unwrap_or_default();
+        if let Some(x) = collect(v, theme, "markers", SCATTER_MARKERS) {
+            sc.extend(x);
+        }
+        if let Some(x) = collect(v, theme, "categoryLabels", CATEGORY_LABELS) {
+            sc.insert("category_labels".into(), Value::Object(x));
+        }
+        if !sc.is_empty() {
+            o.insert("scatter".into(), Value::Object(sc));
         }
     }
     if is_type(v, &["pieChart", "donutChart"])

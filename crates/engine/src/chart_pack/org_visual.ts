@@ -95,6 +95,10 @@ export class Visual extends PackVisual implements IVisual {
                 levels: objectValue(dv, "tree", "levels", 0),
                 compact: objectValue(dv, "tree", "compact", true),
                 leftToRight: objectValue(dv, "tree", "leftToRight", false),
+                toggleColor: objectValue(dv, "tree", "buttonColor", ""),
+                toggleInk: objectValue(dv, "tree", "buttonSign", ""),
+                linkColor: objectValue(dv, "links", "color", ""),
+                linkWidth: objectValue(dv, "links", "width", NaN),
                 toggled: this.toggled(),
             },
         };
@@ -212,8 +216,16 @@ export class Visual extends PackVisual implements IVisual {
                 number("tree", "levels", fr ? "Niveaux ouverts (0 : tous)" : "Open levels (0: all)", objectValue(dv, "tree", "levels", 0), 0, 20),
                 toggle("tree", "compact", fr ? "Arbre compact" : "Compact tree", objectValue(dv, "tree", "compact", true)),
                 toggle("tree", "leftToRight", fr ? "De gauche à droite" : "Left to right", objectValue(dv, "tree", "leftToRight", false)),
+                color("tree", "buttonColor", fr ? "Couleur des boutons" : "Button color", objectValue(dv, "tree", "buttonColor", minimal(k) ? "#605E5C" : colorOf(k, 0))),
+                color("tree", "buttonSign", fr ? "Couleur du signe des boutons" : "Button sign color", objectValue(dv, "tree", "buttonSign", "#FFFFFF")),
             ]),
         ]);
-        return this.pane([nodes, tree]) as any;
+        const links = card("links", fr ? "Lignes de liaison" : "Connector lines", [
+            group("links_group", fr ? "Lignes de liaison" : "Connector lines", [
+                color("links", "color", fr ? "Couleur" : "Color", objectValue(dv, "links", "color", k.axis)),
+                number("links", "width", fr ? "Largeur" : "Width", objectValue(dv, "links", "width", minimal(k) ? 1 : 1.5), 0.5, 10),
+            ]),
+        ]);
+        return this.pane([nodes, tree, links]) as any;
     }
 }

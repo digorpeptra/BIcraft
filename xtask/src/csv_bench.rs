@@ -168,7 +168,7 @@ fn one(args: &[String]) -> Result<(), String> {
 
 /// This process' peak memory in MiB: the peak working set on Windows, `VmHWM` on Linux.
 #[cfg(feature = "bench")]
-fn peak_mb() -> Option<f64> {
+pub(crate) fn peak_mb() -> Option<f64> {
     if cfg!(windows) {
         let pid = std::process::id();
         let out = Command::new("powershell")

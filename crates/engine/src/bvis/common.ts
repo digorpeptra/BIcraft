@@ -3,10 +3,11 @@
 // browser, so BIcraft's golden tests run the layouts under Node.
 "use strict";
 
-import { Domain, Prim, TextOpts, clip, dateText, dressed, est, fmtAuto, fmtFixed, inside, localNum, parseIso, r2, shownOr, text, textOpts, tickDecimals, line, unitText } from "./spec";
+import { Domain, Prim, TextOpts, clip, dateText, domain, dressed, est, fmtAuto, fmtFixed, localNum, parseIso, r2, shownOr, text, textOpts, tickDecimals, line, unitText } from "./spec";
 import { dateLabel } from "./runtime/format";
 import { langOf } from "./runtime/strings";
 import { Look, swatch } from "./runtime/style";
+import { Fills, fillsFromJson, fillsOf, rowColorIn } from "./runtime/fills";
 
 export const MAX_ROWS = 30000;
 export const MAX_COLUMNS = 16;
@@ -34,6 +35,13 @@ export interface Column {
 
 export interface Data {
     cols: Column[];
+    /** Colours set row by row (`object.property` to one `#RRGGBB` or null per row): a conditional format's results, the data view's `categories[0].objects`. */
+    fills?: Fills;
+}
+
+/** Row `i`'s colour of property `key` (`object.property`) when a conditional format set one, else null. */
+export function rowColor(d: Data, key: string, i: number): string | null {
+    return rowColorIn(d.fills, key, i);
 }
 
 /** A unit the user selects and hovers (a bin, a bullet, a box, a row): its data rows and numbers. */
@@ -104,6 +112,7 @@ export function dataFromJson(v: any): Data {
             hl: c && Array.isArray(c.highlights) ? c.highlights.slice(0, MAX_ROWS).map(cellOf) : null,
             source: null,
         })),
+        fills: fillsFromJson(v ? v.fills : undefined, MAX_ROWS),
     };
 }
 
@@ -140,7 +149,7 @@ export function dataOf(dataView: any, locale?: string): Data {
     for (let k = 0; k < vals.length && k < MAX_COLUMNS; k++) {
         add(vals[k], true);
     }
-    return { cols };
+    return { cols, fills: fillsOf(cats, MAX_ROWS) };
 }
 
 export function rows(d: Data): number {
@@ -288,6 +297,41 @@ export function optColor(o: any, obj: string, prop: string, def: string): string
     return isColor(v) ? String(v).toUpperCase() : def;
 }
 
+/** The value axis's card (`axis`): its start and end (unset: from the data), gridlines and title. */
+export interface Axis {
+    start: number | null;
+    end: number | null;
+    gridlines: boolean;
+    title: boolean;
+}
+
+export function axisOf(o: any): Axis {
+    const bound = (p: string) => {
+        const v = optGet(o, "axis", p);
+        return typeof v === "number" && isFinite(v) ? v : null;
+    };
+    return { start: bound("start"), end: bound("end"), gridlines: optFlag(o, "axis", "gridlines", true), title: optFlag(o, "axis", "title", false) };
+}
+
+/** The value axis's scale over `vals`: the card's start and end, each moved out where it would hide a value. */
+export function axisDomain(a: Axis, vals: number[], zero: boolean): Domain {
+    let lo = zero ? 0 : Infinity;
+    let hi = zero ? 0 : -Infinity;
+    for (const v of vals) {
+        lo = Math.min(lo, v);
+        hi = Math.max(hi, v);
+    }
+    return domain(vals, zero, a.start === null ? null : Math.min(a.start, lo), a.end === null ? null : Math.max(a.end, hi), 5);
+}
+
+/** The height an axis title takes. */
+export const TITLE_H = 16;
+
+/** An axis title: `s` centred on (x, y) in the axis text `t`, turned by `rotate`, clipped to `room`. */
+export function axisTitle(out: Prim[], k: Look, s: string, x: number, y: number, room: number, rotate: number, t: TextOpts): void {
+    out.push(dressed(text(x, y, fit(s, room, t.set.size), t.set.size, k.text, "middle", rotate), t));
+}
+
 // ---------------------------------------------------------------------------------------------
 // Drawing helpers (the same in bvis.rs)
 // ---------------------------------------------------------------------------------------------
@@ -364,41 +408,41 @@ function most(d: Domain): number {
 }
 
 /** A tick's label: in the display units and decimals of `t` when set, else with the step's decimals. */
-export function tickText(t: TextOpts, d: Domain, v: number, lang: string): string {
-    return unitText(t, v, most(d), lang, localNum(fmtFixed(v, tickDecimals(d.step)), lang));
+export function tickText(t: TextOpts, d: Domain, v: number, lang: string, sfx?: string): string {
+    return unitText(t, v, most(d), lang, localNum(fmtFixed(v, tickDecimals(d.step)), lang)) + (sfx || "");
 }
 
 /** How much wider than at the look's size the widest tick label of `d` is in the text of `t` (0 when not shown or not wider). */
-export function gutterExtra(k: Look, t: TextOpts, d: Domain, lang: string): number {
+export function gutterExtra(k: Look, t: TextOpts, d: Domain, lang: string, sfx?: string): number {
     if (!shownOr(t, true)) {
         return 0;
     }
     let a = 0;
     let b = 0;
     for (const v of d.ticks) {
-        a = Math.max(a, est(tickText(t, d, v, lang), t.set.size));
+        a = Math.max(a, est(tickText(t, d, v, lang, sfx), t.set.size));
         b = Math.max(b, est(fmtFixed(v, tickDecimals(d.step)), k.tick));
     }
     return Math.max(a - b, 0);
 }
 
-export function yLabels(out: Prim[], k: Look, d: Domain, x: number, top: number, bottom: number, t: TextOpts, lang: string): void {
+export function yLabels(out: Prim[], k: Look, d: Domain, x: number, top: number, bottom: number, t: TextOpts, lang: string, sfx?: string): void {
     if (!shownOr(t, true)) {
         return;
     }
     for (const v of d.ticks) {
-        out.push(dressed(text(x, scale(d, bottom, top, v), tickText(t, d, v, lang), t.set.size, k.text, "end", 0), t));
+        out.push(dressed(text(x, scale(d, bottom, top, v), tickText(t, d, v, lang, sfx), t.set.size, k.text, "end", 0), t));
     }
 }
 
-export function yGrid(out: Prim[], k: Look, d: Domain, left: number, right: number, top: number, bottom: number): void {
+export function yGrid(out: Prim[], k: Look, d: Domain, left: number, right: number, top: number, bottom: number, color?: string): void {
     for (const t of d.ticks) {
         const y = scale(d, bottom, top, t);
-        out.push(line(left, y, right, y, k.grid, 1));
+        out.push(line(left, y, right, y, color || k.grid, 1));
     }
 }
 
-export function xAxis(out: Prim[], k: Look, d: Domain, left: number, right: number, bottom: number, w: number, t: TextOpts, lang: string): void {
+export function xAxis(out: Prim[], k: Look, d: Domain, left: number, right: number, bottom: number, w: number, t: TextOpts, lang: string, sfx?: string): void {
     out.push(line(left, bottom, right, bottom, k.axis, 1));
     if (!shownOr(t, true)) {
         return;
@@ -406,15 +450,25 @@ export function xAxis(out: Prim[], k: Look, d: Domain, left: number, right: numb
     const size = t.set.size;
     let end = -Infinity;
     for (const v of d.ticks) {
-        const s = tickText(t, d, v, lang);
+        const s = tickText(t, d, v, lang, sfx);
         const half = est(s, size) / 2;
-        const x = inside(scale(d, left, right, v), s, size, w);
+        const x = tickInside(scale(d, left, right, v), s, size, w);
         if (x - half < end + 4) {
             continue;
         }
         end = x + half;
         out.push(dressed(text(x, bottom + 9 + (size - k.tick) / 2, s, size, k.text, "middle", 0), t));
     }
+}
+
+/**
+ * The centre of a tick label moved so it stays 1 px within [0, w], a percent sign counted at the
+ * 0.86 em it draws (the estimate's 0.55 em left "150%" clipped at the edge).
+ */
+export function tickInside(x: number, s: string, size: number, w: number): number {
+    const wide = s.split("%").length - 1;
+    const half = (est(s, size) + wide * 0.31 * size) / 2 + 1;
+    return Math.max(Math.min(x, w - half), half);
 }
 
 /** The height an axis's labels of text `t` take beyond the look's (larger text only). */

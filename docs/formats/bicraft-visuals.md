@@ -22,10 +22,12 @@ the registry (missing or older replaced, newer kept).
 | kind | Display name | guid (visual type) | Roles (kind, most fields) |
 |---|---|---|---|
 | `histogram` | BIcraft Histogram | `bicraftHistogram4C8E1A7D3F9B2E6A0D5C` | `values` (Grouping, 1): the numeric column; `frequency` (Measure, 1): each value's weight |
-| `bullet` | BIcraft Bullet | `bicraftBullet9A3D6F1C8E2B5A7D4F0E` | `category` (Grouping, 1); `value` (Measure, 1); `target` (Measure, 1); `bands` (Measure, 4): band thresholds; `maximum` (Measure, 1) |
+| `bullet` | BIcraft Bullet | `bicraftBullet9A3D6F1C8E2B5A7D4F0E` | `category` (Grouping, 1); `value` (Measure, 1); `target` (Measure, 1); `bands` (Measure, 4): band thresholds; `maximum` (Measure, 1); `tooltips` (Measure, 5, since 1.6.0.0) |
 | `box_plot` | BIcraft Box Plot | `bicraftBoxPlot2E7B4D9A1F6C3E8B5D0A` | `category` (Grouping, 1): one box per value; `sample` (Grouping, 1): the items whose values make the distribution; `value` (Measure, 1) |
-| `dumbbell` | BIcraft Dumbbell | `bicraftDumbbell6F1A8C3E9D2B7F4A0C5E` | `category` (Grouping, 1); `start` (Measure, 1); `end` (Measure, 1) |
+| `dumbbell` | BIcraft Dumbbell | `bicraftDumbbell6F1A8C3E9D2B7F4A0C5E` | `category` (Grouping, 1); `start` (Measure, 1); `end` (Measure, 1); `tooltips` (Measure, 5, since 1.6.0.0) |
 
+Since 2026-12-03 all four are 1.4.1.0: only the shared reader of a measure's row colours they
+bundle moved to the runtime, for the chart pack's fx (G151); nothing they draw changed.
 The bullet chart is version 1.3.5.0, the histogram and box plot 1.3.6.0, the dumbbell 1.3.8.0
 (2026-12-02: every number in French marks, below; the histogram and box plot's 1.3.5.0, 2026-12-02: the
 histogram's density bars and curve, the box plot's notches and violins, G110; raised with every change of its TypeScript or of what it
@@ -54,9 +56,9 @@ rasterized at 20 × 20 into `assets/icon.png` (docs/community-visuals.md "Icons"
 | kind | Categorical mapping |
 |---|---|
 | `histogram` | categories: `values` (top 30,000: each distinct value one row); values: `frequency` |
-| `bullet` | categories: `category` (top 100); values: `value`, `target`, `bands`, `maximum` |
+| `bullet` | categories: `category` (top 100); values: `value`, `target`, `bands`, `maximum`, `tooltips` |
 | `box_plot` | categories: `category` and `sample` (top 30,000 rows); values: `value` |
-| `dumbbell` | categories: `category` (top 200); values: `start`, `end` |
+| `dumbbell` | categories: `category` (top 200); values: `start`, `end`, `tooltips` |
 
 A histogram over a column without a frequency counts each distinct value once: bind a count
 measure (`COUNTROWS`) to `frequency` to count rows.
@@ -90,8 +92,13 @@ checked: an unknown option or a value out of range is refused):
 
 The values are stored as PBIR literals of the visual's `objects` (`12D`, `true`, a fill's
 `{solid: {color}}`), the entry without selector. The snapshot gives them to the renderer as
-`bicraft_visual: {kind, options: {object: {property: value}}}`; a value of the wrong type or
-out of range falls back to its default in both drawers.
+`bicraft_visual: {kind, options: {object: {property: value}}, cards, rules?}`; a value of the
+wrong type or out of range falls back to its default in both drawers. `cards` (G146, as the
+chart pack's `chart_pack.cards`, [chart-pack.md](chart-pack.md)) lists one card per format
+object of the capabilities, each option with its control and its English and French names, and
+`rules` the colours a measure sets row by row (`{"object.property": "[Measure]"}`): BIcraft's
+own Format pane draws a row for every option above, with a "Bind to a measure" list under the
+bullet's value colour and the dumbbell's start and end colours.
 
 ### Names in English and French
 
@@ -168,17 +175,73 @@ fields (sorted), else `bands.first/second/third` percent of the row's target (no
 target). One scale for every row, from 0 (or the smallest value) to the largest value, target,
 threshold or maximum, nice. In each row (height 70% of its share, at most 32 px): the bands from
 the scale's start to each threshold and the last one to the row's `maximum` (else the scale's
-end), shaded `#9E9E9E`, `#BDBDBD`, `#D3D3D3`, `#E4E4E4`, `#F0F0F0`, the last band always the
-lightest; the value as a bar of a third of the height from 0; the target as a 2 px tick over 70%
-of the height. Category labels (11 px, at most 24 characters, the label column at most 40% of the
-width) on the left; value labels (`labels.show`) 4 px past the bar's end.
+end). Since 1.4.0.0 (G146) the bands are one colour, `bands.color` (default the value's colour),
+translucent: the lowest band at `bands.opacity` percent (default 30), band `j` of `n` at
+`opacity × (n − j) / n`, so each next band is lighter (before 1.4.0.0: opaque grey shades). The
+value is a bar from 0, `bar.thickness` percent of the band's thickness (default a third),
+centred; its colour is `colors.value`, or row by row a measure's text when `colors.value` is a
+measure (the format pane's fx: the rule sits in the `colors` entry whose selector is a data view
+wildcard, `matchingOption` 0, as the format pane declares it; the evaluated colours reach the
+visual in the first category's `objects`, BIcraft's reading of the public custom visuals API
+and its sample bar chart; BIcraft's engine writes them as `data.row_colors`). Power BI Desktop
+2.160.1151.0 drew a bullet's colours from such a measure row by row when the bullet had a
+category; **without a category** it drew the static `colors.value` (wildcard `matchingOption` 0
+or 1 alike), since the rule is evaluated per category instance and there is none. BIcraft's
+engine and renderer follow it (no `row_colors` without a bound category role); a one-row bullet
+whose colour must follow a measure needs a category, even a one-value one. The target is a tick `target.width` px wide (default 3, Minimal 2) over
+`target.length` percent of the band's thickness (default 70), centred. When every target is 1
+(the values are ratios to their target) the scale, the ticks and the value labels are percents
+(`100%`, French `100 %` with a no-break space). A hidden value axis (`valueAxis.show` false)
+takes no room: no 18 px strip and no axis line, so a 32 px frame still draws its bullet. Category
+labels (11 px, at most 24 characters, the label column at most 40% of the width) on the left;
+value labels (`labels.show`) 4 px past the bar's end. `style.card` false draws no card.
 
 With `style.vertical` (since 1.0.2.0) each row is a column on the same scale, now vertical: the
 plot from 44 px (the y axis labels) to the right, 14 px from the top, 18 px above the bottom when
 there is a category. Each column is 70% of its share of the width, at most 32 px; bands from
-the scale's start up to each threshold, the value as a bar a third of the column wide from 0, the
-target as a 2 px tick over 70% of the width, value labels 7 px above the bar's end (below it for a
+the scale's start up to each threshold, the value as a bar `bar.thickness` of the column wide
+from 0, the target as a tick over `target.length` of the width (a hidden value axis leaves no
+left margin), value labels 7 px above the bar's end (below it for a
 negative value), category names (10 px, cut to the column's width less 4 px) under the axis.
+
+### Colours of the four chart visuals (1.4.0.0, G146)
+
+Every colour these visuals draw from data has a format option in `colors`, its default the
+earlier drawing: the histogram's `curve` (the density curve, default the bars' colour mixed 35%
+towards black) and `grid`; the box plot's `median` (default Minimal the boxes' colour, else mixed
+25% towards black), `mean` (default the look's label ink), `outliers` (default the boxes'
+colour) and `grid`; the dumbbell's `grid`; the look's gridline ink is every `grid` default. The
+bullet's and the dumbbell's per-row colours (`colors.value`; `colors.start`, `colors.end`) also
+take a measure row by row (fx, see "Bullet chart"). The axis lines and the slope chart's
+verticals and leader lines keep the look's neutral axis ink, and the text colours come from the
+text cards.
+
+### Value axis card (1.5.0.0, G146)
+
+The histogram, the box plot and the dumbbell have an `axis` object for their value scale (the
+histogram's counts, the box plot's values, the dumbbell's and slope chart's values): `start` and
+`end` (numbers; unset: from the data, nice), each moved out to the nearest value it would
+otherwise hide, so the range never hides data; a set bound is kept as given, not rounded;
+`gridlines` (default on); and `title` (default off; histogram and box plot only): the value
+column's name, 16 px below the axis's labels (the histogram, the horizontal box plot) or turned
+on the left of a vertical box plot, in the value axis's text. The dumbbell has no title: its
+legend names both values. Left out, with the reason: a range bound to a measure (fx), since
+Power BI applies conditional formatting in a custom visual's pane to colours only; a target well
+on the dumbbell (a comparison of two values; the bullet is the goal chart); a target on the
+histogram and the box plot (no meaningful goal for a distribution).
+
+### Container and Style card (G146 audit, 2026-12-04)
+
+The visual's container (the General cards Power BI gives every visual) and the Style card
+(`style`, the look's options) both touch the outline, the shadow, the title and the padding.
+What each one does, and where BIcraft's renderer stands:
+
+| Element | Container (General) | Style card | BIcraft's renderer | Result |
+|---|---|---|---|---|
+| Outline | Visual border (`border`: show, colour, radius, width; off by default), drawn by Power BI around the visual | `style.card`: a surface behind the plot with a 1 px edge, 1 px inside the visual (on except in Minimal) | Draws both: the container's border around the visual, the card from the same layout as the TypeScript | Two separate choices, no conflict: with both on, the card's edge shows just inside the border; a report that wants one line turns the card or the border off |
+| Shadow | Shadow (`dropShadow`), drawn by Power BI outside the visual | `style.shadow`: the shadow of the marks (Bold's bars, cards, discs), inside the plot | Draws the marks' shadow; the container's shadow is not drawn, for any visual type | No overlap; the missing container shadow is a renderer limit shared by every visual, not one of these four |
+| Title | Title (`title`, `subTitle`), drawn by Power BI above the visual's area | None (the value axis's `axis.title` is an axis title inside the plot) | Draws the container's title; the plot starts under it as Desktop 2.159.1231.0 placed it | Consistent |
+| Padding | Padding (`padding`), which shrinks the area Power BI gives the visual | None (the layouts keep their own 8 px inside) | Takes the container's padding off the visual's box before the layout | Consistent; with no padding in the report or theme the renderer uses 5 px, the viewer's default for visuals that are not built-in charts (Desktop's default for custom visuals not measured) |
 
 ### Box plot
 
@@ -260,7 +323,10 @@ What one selects:
 
 - **histogram**: a bin, that is every distinct value in it (an array of selection ids, at most
   5,000); the tooltip gives the bin's range (`from – to`, in the column's format) and its count;
-- **bullet**: a row's category value; the tooltip lists the row's fields;
+- **bullet**: a row's category value; the tooltip lists the row's fields, the `tooltips` well's
+  measures among them (since 1.6.0.0; `visual.set_bicraft_visual` moves a source visual's
+  Tooltips well there; the histogram and box plot have no such well, each of their units being
+  many rows);
 - **box plot**: a box's category value, that is every row of the box (an array of selection ids, at
   most 5,000: Power BI gives one identity per category and sample row; seen in Desktop
   2.159.1231.0, 2026-11-24, where the first row's id selected one sample); the tooltip gives the count,

@@ -3,6 +3,8 @@
 //! (DAX, M, the readers and writers, the timestamps of logs and files) goes through these
 //! functions.
 //!
+//! Role: evaluate date
+//!
 //! Two day numbers are used:
 //! - *Unix days*: days from 1970-01-01;
 //! - *serials* (OLE Automation dates): days from 1899-12-30, what DAX, M and the VertiPaq

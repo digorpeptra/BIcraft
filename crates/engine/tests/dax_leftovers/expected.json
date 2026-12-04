@@ -4,7 +4,7 @@
   "version": "2.160.1151.0",
   "locale": 1033
  },
- "recorded": "2026-12-02",
+ "recorded": "2026-12-03",
  "queries": [
   {
    "id": "cal-001",
@@ -24257,6 +24257,3467 @@
        "Sales[Product]": "B",
        "[T]": 40,
        "[S]": 133
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "sxt-01",
+   "model": "win",
+   "query": "EVALUATE ROW(\"s\", SUMX(SELECTCOLUMNS(Sales, \"i\", Sales[Id]), [i]))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[s]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[s]": 45
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "sxt-02",
+   "model": "win",
+   "query": "EVALUATE ROW(\"s\", SUMX(ADDCOLUMNS(Sales, \"i\", Sales[Id] * 2), [i]))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[s]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[s]": 90
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "sxt-03",
+   "model": "win",
+   "query": "EVALUATE ROW(\"s\", SUMX(SUMMARIZE(Sales, Sales[Region], \"n\", COUNTROWS(Sales)), [n]))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[s]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[s]": 9
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "sxt-04",
+   "model": "win",
+   "query": "EVALUATE ROW(\"s\", SUMX({1, 2, 3}, [Value]))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[s]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[s]": 6
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "sxt-05",
+   "model": "win",
+   "query": "EVALUATE ROW(\"s\", SUMX(DATATABLE(\"k\", INTEGER, {{1}, {2}}), [k]))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[s]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[s]": 3
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "sxt-06",
+   "model": "win",
+   "query": "EVALUATE ROW(\"s\", MAXX(SELECTCOLUMNS(Sales, \"i\", Sales[Id]), [i]))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[s]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[s]": 9
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "sxt-07",
+   "model": "win",
+   "query": "EVALUATE ROW(\"s\", MINX(ADDCOLUMNS(VALUES(Sales[Region]), \"n\", CALCULATE(COUNTROWS(Sales))), [n]))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[s]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[s]": 4
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "sxt-08",
+   "model": "win",
+   "query": "EVALUATE ROW(\"s\", SUMX(FILTER(SELECTCOLUMNS(Sales, \"i\", Sales[Id]), [i] > 2), [i]))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[s]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[s]": 42
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "sxt-09",
+   "model": "win",
+   "query": "EVALUATE ROW(\"s\", SUMX(TOPN(2, SELECTCOLUMNS(Sales, \"i\", Sales[Id]), [i]), [i]))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[s]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[s]": 17
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "sxt-10",
+   "model": "win",
+   "query": "EVALUATE ROW(\"s\", SUMX(SELECTCOLUMNS(Sales, \"a\", Sales[Amount]), [a]))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[s]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "[s]": 133
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "sxt-11",
+   "model": "win",
+   "query": "EVALUATE ROW(\"s\", SUMX(SELECTCOLUMNS(Sales, \"i\", Sales[Id]), [i] + 1))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[s]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[s]": 54
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "sxt-12",
+   "model": "win",
+   "query": "EVALUATE ROW(\"s\", SUMX(GROUPBY(Sales, Sales[Region], \"n\", SUMX(CURRENTGROUP(), Sales[Id])), [n]))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[s]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[s]": 45
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "sxt-13",
+   "model": "win",
+   "query": "EVALUATE ROW(\"s\", SUMX(SUMMARIZECOLUMNS(Sales[Region], \"n\", COUNTROWS(Sales)), [n]))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[s]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[s]": 9
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "sxt-14",
+   "model": "win",
+   "query": "EVALUATE ROW(\"s\", SUMX(SELECTCOLUMNS(Sales, \"i\", Sales[Id]), [i] * 1.5))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[s]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "[s]": 67.5
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "sxt-15",
+   "model": "win",
+   "query": "EVALUATE ROW(\"s\", SUMX(SELECTCOLUMNS(Sales, \"r\", Sales[Region]), LEN([r])))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[s]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[s]": 36
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "sxt-16",
+   "model": "win",
+   "query": "EVALUATE ROW(\"s\", SUMX(CALCULATETABLE(SELECTCOLUMNS(Sales, \"i\", Sales[Id]), Sales[Region] = \"East\"), [i]))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[s]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[s]": 13
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "sxt-17",
+   "model": "win",
+   "query": "EVALUATE ROW(\"s\", SUMX(UNION(SELECTCOLUMNS(Sales, \"i\", Sales[Id]), {10}), [i]))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[s]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[s]": 55
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "sxt-18",
+   "model": "win",
+   "query": "DEFINE VAR t = SELECTCOLUMNS(Sales, \"i\", Sales[Id]) EVALUATE ROW(\"s\", SUMX(t, [i]))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[s]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[s]": 45
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "sxt-19",
+   "model": "win",
+   "query": "EVALUATE ADDCOLUMNS(VALUES(Sales[Region]), \"s\", SUMX(SELECTCOLUMNS(CALCULATETABLE(Sales), \"i\", Sales[Id]), [i]))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "[s]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "[s]": 13
+      },
+      {
+       "Sales[Region]": "West",
+       "[s]": 32
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "sxt-20",
+   "model": "win",
+   "query": "EVALUATE ROW(\"s\", SUMX(SELECTCOLUMNS(FILTER(Sales, FALSE()), \"i\", Sales[Id]), [i]))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[s]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[s]": null
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "sxt-21",
+   "model": "win",
+   "query": "EVALUATE ROW(\"s\", SUMX(Sales, Sales[Id]))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[s]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[s]": 45
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "sxt-22",
+   "model": "win",
+   "query": "EVALUATE ROW(\"s\", SUMX(DISTINCT(SELECTCOLUMNS(Sales, \"i\", Sales[Id])), [i]))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[s]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[s]": 45
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "sxt-23",
+   "model": "win",
+   "query": "EVALUATE ROW(\"s\", SUMX(SELECTCOLUMNS(Sales, \"i\", Sales[Id], \"a\", Sales[Amount]), [i]))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[s]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[s]": 45
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "sxt-24",
+   "model": "win",
+   "query": "EVALUATE ROW(\"s\", SUMX(ADDCOLUMNS(SELECTCOLUMNS(Sales, \"i\", Sales[Id]), \"j\", [i] * 2), [j]))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[s]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[s]": 90
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "sxt-25",
+   "model": "win",
+   "query": "EVALUATE ROW(\"s\", SUMX(SUMMARIZE(Sales, ROLLUP(Sales[Region]), \"n\", COUNTROWS(Sales)), [n]))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[s]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[s]": 18
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "sxt-26",
+   "model": "win",
+   "query": "EVALUATE ROW(\"s\", SUMX(SELECTCOLUMNS(Sales, \"i\", Sales[Id]), IF([i] > 3, [i], 0)))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[s]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[s]": 39
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "sxt-27",
+   "model": "win",
+   "query": "EVALUATE ROW(\"s\", SUMX(SELECTCOLUMNS(Sales, \"i\", Sales[Id]), [i] / 2))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[s]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "[s]": 22.5
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "sxt-28",
+   "model": "win",
+   "query": "EVALUATE ROW(\"s\", MAXX(SELECTCOLUMNS(Sales, \"i\", Sales[Id]), [i] * 1.5))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[s]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "[s]": 13.5
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "sxt-29",
+   "model": "win",
+   "query": "EVALUATE ROW(\"s\", SUMX(SELECTCOLUMNS(Sales, \"i\", Sales[Id] + 0.5), [i]))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[s]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "[s]": 49.5
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "sxt-30",
+   "model": "win",
+   "query": "EVALUATE ROW(\"s\", SUMX(SELECTCOLUMNS(Sales, \"i\", CURRENCY(Sales[Id])), [i]))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[s]",
+       "type": "decimal"
+      }
+     ],
+     "rows": [
+      {
+       "[s]": 45
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "sxt-31",
+   "model": "win",
+   "query": "EVALUATE ROW(\"s\", MINX(SELECTCOLUMNS(Sales, \"d\", Sales[Day]), [d]))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[s]",
+       "type": "dateTime"
+      }
+     ],
+     "rows": [
+      {
+       "[s]": "2024-01-05T00:00:00"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "sxt-32",
+   "model": "win",
+   "query": "EVALUATE ROW(\"s\", SUMX(NATURALINNERJOIN(SELECTCOLUMNS(Sales, \"i\", Sales[Id]), SELECTCOLUMNS(Sales, \"i\", Sales[Id])), [i]))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[s]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[s]": 45
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "sxt-33",
+   "model": "win",
+   "query": "EVALUATE ROW(\"s\", SUMX(EXCEPT(SELECTCOLUMNS(Sales, \"i\", Sales[Id]), {1}), [i]))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[s]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[s]": 44
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "sxt-34",
+   "model": "win",
+   "query": "EVALUATE ROW(\"s\", SUMX({1.5, 2}, [Value]))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[s]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "[s]": 3.5
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "sxt-35",
+   "model": "win",
+   "query": "EVALUATE ROW(\"s\", SUMX(GENERATESERIES(1, 3), [Value]))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[s]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[s]": 6
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "sxt-36",
+   "model": "win",
+   "query": "EVALUATE ROW(\"s\", SUMX(ROW(\"i\", 5), [i]))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[s]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "[s]": 5
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "nvv-01",
+   "model": "win",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], NONVISUAL(VALUES(Sales[Region])), \"T\", [Total])",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "[T]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "[T]": 80
+      },
+      {
+       "Sales[Region]": "West",
+       "[T]": 53
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "nvv-02",
+   "model": "win",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Product], NONVISUAL(VALUES(Sales[Region])), \"T\", [Total])",
+   "ordered": false,
+   "error": true
+  },
+  {
+   "id": "nvv-03",
+   "model": "win",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], NONVISUAL(ALL(Sales[Region])), \"T\", [Total])",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "[T]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "[T]": 80
+      },
+      {
+       "Sales[Region]": "West",
+       "[T]": 53
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "nvv-04",
+   "model": "win",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], NONVISUAL(DISTINCT(Sales[Region])), \"T\", [Total])",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "[T]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "[T]": 80
+      },
+      {
+       "Sales[Region]": "West",
+       "[T]": 53
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "nvv-05",
+   "model": "win",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], NONVISUAL(FILTER(VALUES(Sales[Region]), Sales[Region] = \"East\")), \"T\", [Total])",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "[T]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "[T]": 80
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "nvv-06",
+   "model": "win",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], NONVISUAL(CALCULATETABLE(VALUES(Sales[Region]), Sales[Region] = \"East\")), \"T\", [Total])",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "[T]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "[T]": 80
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "nvv-07",
+   "model": "win",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Region[Region], NONVISUAL(VALUES(Region[Region])), \"T\", [Total])",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Region[Region]",
+       "type": "string"
+      },
+      {
+       "name": "[T]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "Region[Region]": "East",
+       "[T]": 80
+      },
+      {
+       "Region[Region]": "West",
+       "[T]": 53
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "nvv-08",
+   "model": "win",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], NONVISUAL(SUMMARIZE(Sales, Sales[Region])), \"T\", [Total])",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "[T]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "[T]": 80
+      },
+      {
+       "Sales[Region]": "West",
+       "[T]": 53
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "nvv-09",
+   "model": "win",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], NONVISUAL({\"East\"}), \"T\", [Total])",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "[T]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "[T]": 80
+      },
+      {
+       "Sales[Region]": "West",
+       "[T]": 53
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "nvv-10",
+   "model": "win",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], NONVISUAL(KEEPFILTERS(TREATAS({\"East\"}, Sales[Region]))), \"T\", [Total])",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "[T]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "[T]": 80
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "nvv-11",
+   "model": "win",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], VALUES(Sales[Region]), \"T\", [Total])",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "[T]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "[T]": 80
+      },
+      {
+       "Sales[Region]": "West",
+       "[T]": 53
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "nvv-12",
+   "model": "win",
+   "query": "EVALUATE CALCULATETABLE(SUMMARIZECOLUMNS(Sales[Region], NONVISUAL(VALUES(Sales[Region])), \"T\", [Total]), Sales[Region] = \"East\")",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "[T]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "[T]": 80
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "nvv-13",
+   "model": "win",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], NONVISUAL(ALLSELECTED(Sales[Region])), \"T\", [Total])",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "[T]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "[T]": 80
+      },
+      {
+       "Sales[Region]": "West",
+       "[T]": 53
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "nvv-14",
+   "model": "win",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], NONVISUAL(TREATAS(VALUES(Sales[Region]), Sales[Region])), \"T\", [Total])",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "[T]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "[T]": 80
+      },
+      {
+       "Sales[Region]": "West",
+       "[T]": 53
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "nvv-15",
+   "model": "win",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], NONVISUAL(SELECTCOLUMNS(Sales, \"r\", Sales[Region])), \"T\", [Total])",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "[T]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "[T]": 80
+      },
+      {
+       "Sales[Region]": "West",
+       "[T]": 53
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "nvv-16",
+   "model": "win",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], NONVISUAL(VALUES(Sales[Product])), \"T\", [Total])",
+   "ordered": false,
+   "error": true
+  },
+  {
+   "id": "nvv-17",
+   "model": "win",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], NONVISUAL(FILTER(ALL(Sales[Region]), TRUE())), \"T\", [Total])",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "[T]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "[T]": 80
+      },
+      {
+       "Sales[Region]": "West",
+       "[T]": 53
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "nvv-18",
+   "model": "win",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], NONVISUAL(VALUES(Sales)), \"T\", [Total])",
+   "ordered": false,
+   "error": true
+  },
+  {
+   "id": "nvv-19",
+   "model": "win",
+   "query": "DEFINE VAR v = VALUES(Sales[Region]) EVALUATE SUMMARIZECOLUMNS(Sales[Region], NONVISUAL(v), \"T\", [Total])",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "[T]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "[T]": 80
+      },
+      {
+       "Sales[Region]": "West",
+       "[T]": 53
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "nvv-20",
+   "model": "win",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], Sales[Product], NONVISUAL(ALL(Sales[Region], Sales[Product])), \"T\", [Total])",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "Sales[Product]",
+       "type": "string"
+      },
+      {
+       "name": "[T]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "Sales[Product]": "A",
+       "[T]": 40
+      },
+      {
+       "Sales[Region]": "West",
+       "Sales[Product]": "A",
+       "[T]": 13
+      },
+      {
+       "Sales[Region]": "East",
+       "Sales[Product]": "B",
+       "[T]": 40
+      },
+      {
+       "Sales[Region]": "West",
+       "Sales[Product]": "B",
+       "[T]": 40
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "nvv-21",
+   "model": "win",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], NONVISUAL(FILTER(VALUES(Sales[Region]), TRUE())), \"T\", [Total])",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "[T]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "[T]": 80
+      },
+      {
+       "Sales[Region]": "West",
+       "[T]": 53
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "nvv-22",
+   "model": "win",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], NONVISUAL(TREATAS({\"East\", \"West\"}, Sales[Region])), \"T\", [Total])",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "[T]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "[T]": 80
+      },
+      {
+       "Sales[Region]": "West",
+       "[T]": 53
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "nvv-23",
+   "model": "win",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], NONVISUAL(FILTER(ALL(Sales[Region]), Sales[Region] = \"East\")), \"T\", [Total])",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "[T]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "[T]": 80
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "nvv-24",
+   "model": "win",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], NONVISUAL(CALCULATETABLE(ALL(Sales[Region]), Sales[Region] = \"East\")), \"T\", [Total])",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "[T]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "[T]": 80
+      },
+      {
+       "Sales[Region]": "West",
+       "[T]": 53
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "nvv-25",
+   "model": "win",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], Sales[Product], NONVISUAL(VALUES(Sales[Region])), \"T\", [Total])",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "Sales[Product]",
+       "type": "string"
+      },
+      {
+       "name": "[T]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "Sales[Product]": "A",
+       "[T]": 40
+      },
+      {
+       "Sales[Region]": "West",
+       "Sales[Product]": "A",
+       "[T]": 13
+      },
+      {
+       "Sales[Region]": "East",
+       "Sales[Product]": "B",
+       "[T]": 40
+      },
+      {
+       "Sales[Region]": "West",
+       "Sales[Product]": "B",
+       "[T]": 40
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "nvv-26",
+   "model": "win",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], NONVISUAL(VALUES(Sales[Region])))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East"
+      },
+      {
+       "Sales[Region]": "West"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "nvv-27",
+   "model": "win",
+   "query": "EVALUATE CALCULATETABLE(SUMMARIZECOLUMNS(Sales[Region], NONVISUAL(DISTINCT(Sales[Region])), \"T\", [Total]), Sales[Region] = \"East\")",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "[T]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "[T]": 80
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "nvv-28",
+   "model": "win",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], NONVISUAL(EXCEPT(VALUES(Sales[Region]), {\"West\"})), \"T\", [Total])",
+   "ordered": false,
+   "error": true
+  },
+  {
+   "id": "nvv-29",
+   "model": "win",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], NONVISUAL(INTERSECT(VALUES(Sales[Region]), {\"East\"})), \"T\", [Total])",
+   "ordered": false,
+   "error": true
+  },
+  {
+   "id": "nvv-30",
+   "model": "win",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], NONVISUAL(TOPN(1, VALUES(Sales[Region]), Sales[Region])), \"T\", [Total])",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "[T]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "West",
+       "[T]": 53
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rqo-01",
+   "model": "win",
+   "query": "EVALUATE TOPN(2, SUMMARIZE(Sales, ROLLUP(Sales[Region]), \"T\", [Total]), [T])",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "[T]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "[T]": 80
+      },
+      {
+       "Sales[Region]": null,
+       "[T]": 133
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rqo-02",
+   "model": "win",
+   "query": "EVALUATE TOPN(10, SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])), Sales[Region])",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "Sales[Product]",
+       "type": "string"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "Sales[Product]": "A"
+      },
+      {
+       "Sales[Region]": "West",
+       "Sales[Product]": "A"
+      },
+      {
+       "Sales[Region]": "East",
+       "Sales[Product]": "B"
+      },
+      {
+       "Sales[Region]": "West",
+       "Sales[Product]": "B"
+      },
+      {
+       "Sales[Region]": "East",
+       "Sales[Product]": null
+      },
+      {
+       "Sales[Region]": "West",
+       "Sales[Product]": null
+      },
+      {
+       "Sales[Region]": null,
+       "Sales[Product]": null
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rqo-03",
+   "model": "win",
+   "query": "EVALUATE TOPN(1, SUMMARIZE(Sales, ROLLUP(Sales[Region])), 1)",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East"
+      },
+      {
+       "Sales[Region]": "West"
+      },
+      {
+       "Sales[Region]": null
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rqo-04",
+   "model": "win",
+   "query": "EVALUATE CROSSJOIN(SUMMARIZE(Sales, ROLLUP(Sales[Region])), VALUES(Sales[Product]))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "Sales[Product]",
+       "type": "string"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "Sales[Product]": "A"
+      },
+      {
+       "Sales[Region]": "West",
+       "Sales[Product]": "A"
+      },
+      {
+       "Sales[Region]": null,
+       "Sales[Product]": "A"
+      },
+      {
+       "Sales[Region]": "East",
+       "Sales[Product]": "B"
+      },
+      {
+       "Sales[Region]": "West",
+       "Sales[Product]": "B"
+      },
+      {
+       "Sales[Region]": null,
+       "Sales[Product]": "B"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rqo-05",
+   "model": "win",
+   "query": "EVALUATE CROSSJOIN(SUMMARIZE(Sales, ROLLUP(Sales[Region])), SUMMARIZE(Sales, ROLLUP(Sales[Product])))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "Sales[Product]",
+       "type": "string"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "Sales[Product]": "A"
+      },
+      {
+       "Sales[Region]": "West",
+       "Sales[Product]": "A"
+      },
+      {
+       "Sales[Region]": null,
+       "Sales[Product]": "A"
+      },
+      {
+       "Sales[Region]": "East",
+       "Sales[Product]": "B"
+      },
+      {
+       "Sales[Region]": "West",
+       "Sales[Product]": "B"
+      },
+      {
+       "Sales[Region]": null,
+       "Sales[Product]": "B"
+      },
+      {
+       "Sales[Region]": "East",
+       "Sales[Product]": null
+      },
+      {
+       "Sales[Region]": "West",
+       "Sales[Product]": null
+      },
+      {
+       "Sales[Region]": null,
+       "Sales[Product]": null
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rqo-06",
+   "model": "win",
+   "query": "EVALUATE CROSSJOIN(SUMMARIZE(Sales, ROLLUP(Sales[Region]), \"IsT\", ISSUBTOTAL(Sales[Region])), {1, 2})",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "[IsT]",
+       "type": "boolean"
+      },
+      {
+       "name": "[Value]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "[IsT]": false,
+       "[Value]": 1
+      },
+      {
+       "Sales[Region]": "West",
+       "[IsT]": false,
+       "[Value]": 1
+      },
+      {
+       "Sales[Region]": null,
+       "[IsT]": true,
+       "[Value]": 1
+      },
+      {
+       "Sales[Region]": "East",
+       "[IsT]": false,
+       "[Value]": 2
+      },
+      {
+       "Sales[Region]": "West",
+       "[IsT]": false,
+       "[Value]": 2
+      },
+      {
+       "Sales[Region]": null,
+       "[IsT]": true,
+       "[Value]": 2
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rqo-07",
+   "model": "win",
+   "query": "EVALUATE TOPN(3, SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product]), \"T\", [Total]), [T], DESC)",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "Sales[Product]",
+       "type": "string"
+      },
+      {
+       "name": "[T]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "West",
+       "Sales[Product]": null,
+       "[T]": 53
+      },
+      {
+       "Sales[Region]": "East",
+       "Sales[Product]": null,
+       "[T]": 80
+      },
+      {
+       "Sales[Region]": null,
+       "Sales[Product]": null,
+       "[T]": 133
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rqo-08",
+   "model": "win",
+   "query": "EVALUATE TOPN(2, SUMMARIZE(Sales, ROLLUP(Sales[Region]), \"T\", [Total]), [T], ASC)",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "[T]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "[T]": 80
+      },
+      {
+       "Sales[Region]": "West",
+       "[T]": 53
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rqo-09",
+   "model": "win",
+   "query": "EVALUATE TOPN(2, SUMMARIZE(Sales, Sales[Product], ROLLUP(Sales[Region])), Sales[Product], ASC, Sales[Region], ASC)",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Product]",
+       "type": "string"
+      },
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Product]": "A",
+       "Sales[Region]": "East"
+      },
+      {
+       "Sales[Product]": "A",
+       "Sales[Region]": null
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rqo-10",
+   "model": "win",
+   "query": "EVALUATE CROSSJOIN(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])), SUMMARIZE(Region, Region[Manager]))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "Sales[Product]",
+       "type": "string"
+      },
+      {
+       "name": "Region[Manager]",
+       "type": "string"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "Sales[Product]": "A",
+       "Region[Manager]": "Ann"
+      },
+      {
+       "Sales[Region]": "West",
+       "Sales[Product]": "A",
+       "Region[Manager]": "Ann"
+      },
+      {
+       "Sales[Region]": "East",
+       "Sales[Product]": "B",
+       "Region[Manager]": "Ann"
+      },
+      {
+       "Sales[Region]": "West",
+       "Sales[Product]": "B",
+       "Region[Manager]": "Ann"
+      },
+      {
+       "Sales[Region]": "East",
+       "Sales[Product]": null,
+       "Region[Manager]": "Ann"
+      },
+      {
+       "Sales[Region]": "West",
+       "Sales[Product]": null,
+       "Region[Manager]": "Ann"
+      },
+      {
+       "Sales[Region]": null,
+       "Sales[Product]": null,
+       "Region[Manager]": "Ann"
+      },
+      {
+       "Sales[Region]": "East",
+       "Sales[Product]": "A",
+       "Region[Manager]": "Bob"
+      },
+      {
+       "Sales[Region]": "West",
+       "Sales[Product]": "A",
+       "Region[Manager]": "Bob"
+      },
+      {
+       "Sales[Region]": "East",
+       "Sales[Product]": "B",
+       "Region[Manager]": "Bob"
+      },
+      {
+       "Sales[Region]": "West",
+       "Sales[Product]": "B",
+       "Region[Manager]": "Bob"
+      },
+      {
+       "Sales[Region]": "East",
+       "Sales[Product]": null,
+       "Region[Manager]": "Bob"
+      },
+      {
+       "Sales[Region]": "West",
+       "Sales[Product]": null,
+       "Region[Manager]": "Bob"
+      },
+      {
+       "Sales[Region]": null,
+       "Sales[Product]": null,
+       "Region[Manager]": "Bob"
+      },
+      {
+       "Sales[Region]": "East",
+       "Sales[Product]": "A",
+       "Region[Manager]": "Cid"
+      },
+      {
+       "Sales[Region]": "West",
+       "Sales[Product]": "A",
+       "Region[Manager]": "Cid"
+      },
+      {
+       "Sales[Region]": "East",
+       "Sales[Product]": "B",
+       "Region[Manager]": "Cid"
+      },
+      {
+       "Sales[Region]": "West",
+       "Sales[Product]": "B",
+       "Region[Manager]": "Cid"
+      },
+      {
+       "Sales[Region]": "East",
+       "Sales[Product]": null,
+       "Region[Manager]": "Cid"
+      },
+      {
+       "Sales[Region]": "West",
+       "Sales[Product]": null,
+       "Region[Manager]": "Cid"
+      },
+      {
+       "Sales[Region]": null,
+       "Sales[Product]": null,
+       "Region[Manager]": "Cid"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rqo-11",
+   "model": "win",
+   "query": "EVALUATE TOPN(5, CROSSJOIN(SUMMARIZE(Sales, ROLLUP(Sales[Region])), {1, 2}), [Value])",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "[Value]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "[Value]": 1
+      },
+      {
+       "Sales[Region]": "West",
+       "[Value]": 1
+      },
+      {
+       "Sales[Region]": null,
+       "[Value]": 1
+      },
+      {
+       "Sales[Region]": "East",
+       "[Value]": 2
+      },
+      {
+       "Sales[Region]": "West",
+       "[Value]": 2
+      },
+      {
+       "Sales[Region]": null,
+       "[Value]": 2
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rqo-12",
+   "model": "win",
+   "query": "EVALUATE TOPN(2, SUMMARIZE(Sales, ROLLUP(Sales[Region])))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East"
+      },
+      {
+       "Sales[Region]": "West"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rqo-13",
+   "model": "win",
+   "query": "EVALUATE CROSSJOIN(SUMMARIZE(Sales, ROLLUP(Sales[Region])), SUMMARIZE(Sales, ROLLUP(Sales[Region])))",
+   "ordered": false,
+   "error": true
+  },
+  {
+   "id": "rqo-14",
+   "model": "win",
+   "query": "EVALUATE CROSSJOIN(SUMMARIZE(Sales, ROLLUPGROUP(Sales[Region], Sales[Product])), {\"x\"})",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "Sales[Product]",
+       "type": "string"
+      },
+      {
+       "name": "[Value]",
+       "type": "string"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "Sales[Product]": "A",
+       "[Value]": "x"
+      },
+      {
+       "Sales[Region]": "West",
+       "Sales[Product]": "A",
+       "[Value]": "x"
+      },
+      {
+       "Sales[Region]": "East",
+       "Sales[Product]": "B",
+       "[Value]": "x"
+      },
+      {
+       "Sales[Region]": "West",
+       "Sales[Product]": "B",
+       "[Value]": "x"
+      },
+      {
+       "Sales[Region]": "East",
+       "Sales[Product]": null,
+       "[Value]": "x"
+      },
+      {
+       "Sales[Region]": "West",
+       "Sales[Product]": null,
+       "[Value]": "x"
+      },
+      {
+       "Sales[Region]": null,
+       "Sales[Product]": null,
+       "[Value]": "x"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rqo-15",
+   "model": "win",
+   "query": "EVALUATE TOPN(3, SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product]), \"T\", [Total]), Sales[Product], DESC)",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "Sales[Product]",
+       "type": "string"
+      },
+      {
+       "name": "[T]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "Sales[Product]": "A",
+       "[T]": 40
+      },
+      {
+       "Sales[Region]": "West",
+       "Sales[Product]": "A",
+       "[T]": 13
+      },
+      {
+       "Sales[Region]": "East",
+       "Sales[Product]": "B",
+       "[T]": 40
+      },
+      {
+       "Sales[Region]": "West",
+       "Sales[Product]": "B",
+       "[T]": 40
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rqo-16",
+   "model": "win",
+   "query": "EVALUATE CROSSJOIN(SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product]), \"T\", [Total]), ROW(\"q\", 1))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "Sales[Product]",
+       "type": "string"
+      },
+      {
+       "name": "[T]",
+       "type": "double"
+      },
+      {
+       "name": "[q]",
+       "type": "int64"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "Sales[Product]": "A",
+       "[T]": 40,
+       "[q]": 1
+      },
+      {
+       "Sales[Region]": "West",
+       "Sales[Product]": "A",
+       "[T]": 13,
+       "[q]": 1
+      },
+      {
+       "Sales[Region]": "East",
+       "Sales[Product]": "B",
+       "[T]": 40,
+       "[q]": 1
+      },
+      {
+       "Sales[Region]": "West",
+       "Sales[Product]": "B",
+       "[T]": 40,
+       "[q]": 1
+      },
+      {
+       "Sales[Region]": "East",
+       "Sales[Product]": null,
+       "[T]": 80,
+       "[q]": 1
+      },
+      {
+       "Sales[Region]": "West",
+       "Sales[Product]": null,
+       "[T]": 53,
+       "[q]": 1
+      },
+      {
+       "Sales[Region]": null,
+       "Sales[Product]": null,
+       "[T]": 133,
+       "[q]": 1
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rqo-17",
+   "model": "win",
+   "query": "EVALUATE TOPN(1, SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])), 1)",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "Sales[Product]",
+       "type": "string"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "Sales[Product]": "A"
+      },
+      {
+       "Sales[Region]": "West",
+       "Sales[Product]": "A"
+      },
+      {
+       "Sales[Region]": "East",
+       "Sales[Product]": "B"
+      },
+      {
+       "Sales[Region]": "West",
+       "Sales[Product]": "B"
+      },
+      {
+       "Sales[Region]": "East",
+       "Sales[Product]": null
+      },
+      {
+       "Sales[Region]": "West",
+       "Sales[Product]": null
+      },
+      {
+       "Sales[Region]": null,
+       "Sales[Product]": null
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rqo-18",
+   "model": "win",
+   "query": "EVALUATE TOPN(4, SUMMARIZE(Sales, ROLLUP(Sales[Region], Sales[Product])), Sales[Product], ASC)",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "Sales[Product]",
+       "type": "string"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "West",
+       "Sales[Product]": "A"
+      },
+      {
+       "Sales[Region]": "East",
+       "Sales[Product]": null
+      },
+      {
+       "Sales[Region]": "East",
+       "Sales[Product]": "A"
+      },
+      {
+       "Sales[Region]": "West",
+       "Sales[Product]": null
+      },
+      {
+       "Sales[Region]": null,
+       "Sales[Product]": null
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rqo-19",
+   "model": "win",
+   "query": "EVALUATE CROSSJOIN({1, 2}, SUMMARIZE(Sales, ROLLUP(Sales[Product])))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[Value]",
+       "type": "int64"
+      },
+      {
+       "name": "Sales[Product]",
+       "type": "string"
+      }
+     ],
+     "rows": [
+      {
+       "[Value]": 1,
+       "Sales[Product]": "A"
+      },
+      {
+       "[Value]": 2,
+       "Sales[Product]": "A"
+      },
+      {
+       "[Value]": 1,
+       "Sales[Product]": "B"
+      },
+      {
+       "[Value]": 2,
+       "Sales[Product]": "B"
+      },
+      {
+       "[Value]": 1,
+       "Sales[Product]": null
+      },
+      {
+       "[Value]": 2,
+       "Sales[Product]": null
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rqo-20",
+   "model": "win",
+   "query": "EVALUATE TOPN(2, CROSSJOIN(SUMMARIZE(Sales, ROLLUP(Sales[Region])), SUMMARIZE(Sales, ROLLUP(Sales[Product]))), Sales[Region], DESC, Sales[Product], DESC)",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "Sales[Product]",
+       "type": "string"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "West",
+       "Sales[Product]": "A"
+      },
+      {
+       "Sales[Region]": "West",
+       "Sales[Product]": "B"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rqo-21",
+   "model": "win",
+   "query": "EVALUATE CROSSJOIN(SUMMARIZE(Sales, ROLLUP(Sales[Region]), \"T\", [Total]), SUMMARIZE(Sales, ROLLUP(Sales[Product]), \"U\", [Total]))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "[T]",
+       "type": "double"
+      },
+      {
+       "name": "Sales[Product]",
+       "type": "string"
+      },
+      {
+       "name": "[U]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "[T]": 80,
+       "Sales[Product]": "A",
+       "[U]": 53
+      },
+      {
+       "Sales[Region]": "West",
+       "[T]": 53,
+       "Sales[Product]": "A",
+       "[U]": 53
+      },
+      {
+       "Sales[Region]": null,
+       "[T]": 133,
+       "Sales[Product]": "A",
+       "[U]": 53
+      },
+      {
+       "Sales[Region]": "East",
+       "[T]": 80,
+       "Sales[Product]": "B",
+       "[U]": 80
+      },
+      {
+       "Sales[Region]": "West",
+       "[T]": 53,
+       "Sales[Product]": "B",
+       "[U]": 80
+      },
+      {
+       "Sales[Region]": null,
+       "[T]": 133,
+       "Sales[Product]": "B",
+       "[U]": 80
+      },
+      {
+       "Sales[Region]": "East",
+       "[T]": 80,
+       "Sales[Product]": null,
+       "[U]": 133
+      },
+      {
+       "Sales[Region]": "West",
+       "[T]": 53,
+       "Sales[Product]": null,
+       "[U]": 133
+      },
+      {
+       "Sales[Region]": null,
+       "[T]": 133,
+       "Sales[Product]": null,
+       "[U]": 133
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rqo-22",
+   "model": "win",
+   "query": "EVALUATE TOPN(2, SUMMARIZE(Sales, ROLLUP(Sales[Region]), \"T\", [Total], \"S\", ISSUBTOTAL(Sales[Region])), [S], DESC, [T], DESC)",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "[T]",
+       "type": "double"
+      },
+      {
+       "name": "[S]",
+       "type": "boolean"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "[T]": 80,
+       "[S]": false
+      },
+      {
+       "Sales[Region]": null,
+       "[T]": 133,
+       "[S]": true
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rgo-01",
+   "model": "win",
+   "query": "EVALUATE ROW(\"s\", CONCATENATEX(SUMMARIZE(Sales, ROLLUP(ROLLUPGROUP(Sales[Region], Sales[Product]))), Sales[Region] & \"/\" & Sales[Product], \"|\"))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[s]",
+       "type": "string"
+      }
+     ],
+     "rows": [
+      {
+       "[s]": "East/A|West/A|East/B|West/B|/"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rgo-02",
+   "model": "win",
+   "query": "EVALUATE ROW(\"s\", CONCATENATEX(SUMMARIZE(Sales, ROLLUP(ROLLUPGROUP(Sales[Product], Sales[Region]))), Sales[Region] & \"/\" & Sales[Product], \"|\"))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[s]",
+       "type": "string"
+      }
+     ],
+     "rows": [
+      {
+       "[s]": "East/A|West/A|East/B|West/B|/"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rgo-03",
+   "model": "win",
+   "query": "EVALUATE ROW(\"s\", CONCATENATEX(SUMMARIZE(Sales, ROLLUPGROUP(Sales[Region], Sales[Product])), Sales[Region] & \"/\" & Sales[Product], \"|\"))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[s]",
+       "type": "string"
+      }
+     ],
+     "rows": [
+      {
+       "[s]": "East/A|West/A|East/B|West/B|East/|West/|/"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rgo-04",
+   "model": "win",
+   "query": "EVALUATE ROW(\"s\", CONCATENATEX(SUMMARIZE(Sales, ROLLUPGROUP(Sales[Product], Sales[Region])), Sales[Region] & \"/\" & Sales[Product], \"|\"))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[s]",
+       "type": "string"
+      }
+     ],
+     "rows": [
+      {
+       "[s]": "East/A|West/A|East/B|West/B|/A|/B|/"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rgo-05",
+   "model": "win",
+   "query": "EVALUATE ROW(\"s\", CONCATENATEX(SUMMARIZE(Sales, ROLLUP(Sales[Region], ROLLUPGROUP(Sales[Product], Sales[Day]))), Sales[Region] & \"/\" & Sales[Product] & \"/\" & Sales[Day], \"|\"))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[s]",
+       "type": "string"
+      }
+     ],
+     "rows": [
+      {
+       "[s]": "East/A/1/5/2024|East/B/1/20/2024|East/A/2/10/2024|West/A/1/15/2024|West/B/2/29/2024|East/B/3/31/2024|West/B/3/31/2024|West/A/4/10/2024|West/B/4/20/2024|East//|West//|//"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rgo-06",
+   "model": "win",
+   "query": "EVALUATE ROW(\"s\", CONCATENATEX(SUMMARIZE(Sales, ROLLUP(ROLLUPGROUP(Sales[Region], Sales[Product]), Sales[Day])), Sales[Region] & \"/\" & Sales[Product] & \"/\" & Sales[Day], \"|\"))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[s]",
+       "type": "string"
+      }
+     ],
+     "rows": [
+      {
+       "[s]": "East/A/1/5/2024|East/B/1/20/2024|East/A/2/10/2024|West/A/1/15/2024|West/B/2/29/2024|East/B/3/31/2024|West/B/3/31/2024|West/A/4/10/2024|West/B/4/20/2024|East/A/|West/A/|East/B/|West/B/|//"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rgo-07",
+   "model": "win",
+   "query": "EVALUATE ROW(\"s\", CONCATENATEX(SUMMARIZE(Sales, Sales[Product], ROLLUP(ROLLUPGROUP(Sales[Region], Sales[Day]))), Sales[Region] & \"/\" & Sales[Product] & \"/\" & Sales[Day], \"|\"))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[s]",
+       "type": "string"
+      }
+     ],
+     "rows": [
+      {
+       "[s]": "East/A/1/5/2024|East/B/1/20/2024|East/A/2/10/2024|West/A/1/15/2024|West/B/2/29/2024|East/B/3/31/2024|West/B/3/31/2024|West/A/4/10/2024|West/B/4/20/2024|/A/|/B/"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rgo-08",
+   "model": "win",
+   "query": "EVALUATE ROW(\"s\", CONCATENATEX(SUMMARIZE(Sales, ROLLUP(ROLLUPGROUP(Sales[Day], Sales[Region]))), Sales[Day] & \"/\" & Sales[Region], \"|\"))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[s]",
+       "type": "string"
+      }
+     ],
+     "rows": [
+      {
+       "[s]": "1/5/2024/East|1/20/2024/East|2/10/2024/East|1/15/2024/West|2/29/2024/West|3/31/2024/East|3/31/2024/West|4/10/2024/West|4/20/2024/West|/"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rgo-09",
+   "model": "win",
+   "query": "EVALUATE ROW(\"s\", CONCATENATEX(SUMMARIZE(Sales, ROLLUP(ROLLUPGROUP(Sales[Region], Sales[Product]), ROLLUPGROUP(Sales[Day], Sales[Id]))), Sales[Region] & \"/\" & Sales[Product] & \"/\" & Sales[Day] & \"/\" & Sales[Id], \"|\"))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[s]",
+       "type": "string"
+      }
+     ],
+     "rows": [
+      {
+       "[s]": "East/A/1/5/2024/1|East/B/1/20/2024/2|East/A/2/10/2024/3|West/A/1/15/2024/4|West/B/2/29/2024/5|East/B/3/31/2024/7|West/B/3/31/2024/6|West/A/4/10/2024/8|West/B/4/20/2024/9|East/A//|West/A//|East/B//|West/B//|///"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rgo-10",
+   "model": "win",
+   "query": "EVALUATE ROW(\"s\", CONCATENATEX(SUMMARIZE(Sales, ROLLUP(ROLLUPGROUP(Sales[Region], Sales[Product])), \"t\", [Total]), Sales[Region] & \"/\" & Sales[Product] & \":\" & [t], \"|\"))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[s]",
+       "type": "string"
+      }
+     ],
+     "rows": [
+      {
+       "[s]": "East/A:40|West/A:13|East/B:40|West/B:40|/:133"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rgo-11",
+   "model": "win",
+   "query": "EVALUATE ROW(\"s\", CONCATENATEX(SUMMARIZE(Region, ROLLUP(ROLLUPGROUP(Region[Manager], Region[Region]))), Region[Manager] & \"/\" & Region[Region], \"|\"))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[s]",
+       "type": "string"
+      }
+     ],
+     "rows": [
+      {
+       "[s]": "Ann/East|Bob/West|Cid/North|/"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "rgo-12",
+   "model": "win",
+   "query": "EVALUATE ROW(\"s\", CONCATENATEX(SUMMARIZE(Sales, Sales[Region], ROLLUP(ROLLUPGROUP(Sales[Product], Sales[Id]))), Sales[Region] & \"/\" & Sales[Product] & \"/\" & Sales[Id], \"|\"))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[s]",
+       "type": "string"
+      }
+     ],
+     "rows": [
+      {
+       "[s]": "East/A/1|East/A/3|West/A/4|West/A/8|East/B/2|East/B/7|West/B/5|West/B/6|West/B/9|East//|West//"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "nvv-31",
+   "model": "win",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], NONVISUAL(UNION(VALUES(Sales[Region]), {\"West\"})), \"T\", [Total])",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "[T]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "[T]": 80
+      },
+      {
+       "Sales[Region]": "West",
+       "[T]": 53
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "nvv-32",
+   "model": "win",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], EXCEPT(VALUES(Sales[Region]), {\"West\"}), \"T\", [Total])",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "[T]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "[T]": 80
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "nvv-33",
+   "model": "win",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], INTERSECT(VALUES(Sales[Region]), {\"East\"}), \"T\", [Total])",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "[T]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "[T]": 80
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "nvv-34",
+   "model": "win",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], NONVISUAL(FILTER(EXCEPT(VALUES(Sales[Region]), {\"West\"}), TRUE())), \"T\", [Total])",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "[T]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "[T]": 80
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "nvv-35",
+   "model": "win",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], NONVISUAL(CALCULATETABLE(EXCEPT(VALUES(Sales[Region]), {\"West\"}))), \"T\", [Total])",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "[T]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "[T]": 80
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "nvv-36",
+   "model": "win",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], {\"East\"}, \"T\", [Total])",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "[T]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "[T]": 80
+      },
+      {
+       "Sales[Region]": "West",
+       "[T]": 53
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "nvv-37",
+   "model": "win",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], NONVISUAL({\"East\", \"Nowhere\"}), \"T\", [Total])",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "[T]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "[T]": 80
+      },
+      {
+       "Sales[Region]": "West",
+       "[T]": 53
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "nvv-38",
+   "model": "win",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], NONVISUAL(ROW(\"r\", \"East\")), \"T\", [Total])",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "[T]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "[T]": 80
+      },
+      {
+       "Sales[Region]": "West",
+       "[T]": 53
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "nvv-39",
+   "model": "win",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], NONVISUAL(DATATABLE(\"r\", STRING, {{\"East\"}})), \"T\", [Total])",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "[T]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "[T]": 80
+      },
+      {
+       "Sales[Region]": "West",
+       "[T]": 53
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "nvv-40",
+   "model": "win",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], NONVISUAL(SELECTCOLUMNS({\"East\"}, \"r\", [Value])), \"T\", [Total])",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "[T]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "[T]": 80
+      },
+      {
+       "Sales[Region]": "West",
+       "[T]": 53
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "nvv-41",
+   "model": "win",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], NONVISUAL(CROSSJOIN(VALUES(Sales[Region]), {1})), \"T\", [Total])",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "[T]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "[T]": 80
+      },
+      {
+       "Sales[Region]": "West",
+       "[T]": 53
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "nvv-42",
+   "model": "win",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], NONVISUAL(NATURALINNERJOIN(VALUES(Sales[Region]), VALUES(Sales[Region]))), \"T\", [Total])",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "[T]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "[T]": 80
+      },
+      {
+       "Sales[Region]": "West",
+       "[T]": 53
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "nvv-43",
+   "model": "win",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], UNION(VALUES(Sales[Region]), {\"West\"}), \"T\", [Total])",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "[T]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "[T]": 80
+      },
+      {
+       "Sales[Region]": "West",
+       "[T]": 53
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "nvv-44",
+   "model": "win",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Product], NONVISUAL(EXCEPT(VALUES(Sales[Region]), {\"West\"})), \"T\", [Total])",
+   "ordered": false,
+   "error": true
+  },
+  {
+   "id": "nvv-45",
+   "model": "win",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], NONVISUAL(UNION(TREATAS({\"East\"}, Sales[Region]), TREATAS({\"West\"}, Sales[Region]))), \"T\", [Total])",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "[T]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "[T]": 80
+      },
+      {
+       "Sales[Region]": "West",
+       "[T]": 53
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "nvv-46",
+   "model": "win",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], NONVISUAL(GENERATESERIES(1, 2)), \"T\", [Total])",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "[T]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "[T]": 80
+      },
+      {
+       "Sales[Region]": "West",
+       "[T]": 53
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "nvv-47",
+   "model": "win",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], NONVISUAL(ADDCOLUMNS(VALUES(Sales[Region]), \"x\", 1)), \"T\", [Total])",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "[T]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "[T]": 80
+      },
+      {
+       "Sales[Region]": "West",
+       "[T]": 53
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "nvv-48",
+   "model": "win",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], NONVISUAL(TOPN(1, {\"East\", \"West\"}, [Value])), \"T\", [Total])",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "[T]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "[T]": 80
+      },
+      {
+       "Sales[Region]": "West",
+       "[T]": 53
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "nlf-01",
+   "model": "win",
+   "query": "EVALUATE ROW(\"s\", CALCULATE([Total], {\"East\"}))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[s]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "[s]": 133
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "nlf-02",
+   "model": "win",
+   "query": "EVALUATE CALCULATETABLE(VALUES(Sales[Region]), {\"East\"})",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East"
+      },
+      {
+       "Sales[Region]": "West"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "nlf-03",
+   "model": "win",
+   "query": "EVALUATE ROW(\"s\", CALCULATE([Total], ROW(\"r\", \"East\")))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[s]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "[s]": 133
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "nlf-04",
+   "model": "win",
+   "query": "EVALUATE ROW(\"s\", CALCULATE([Total], GENERATESERIES(1, 2)))",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "[s]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "[s]": 133
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "nlf-05",
+   "model": "win",
+   "query": "EVALUATE SUMMARIZECOLUMNS(Sales[Region], FILTER({\"East\"}, TRUE()), \"T\", [Total])",
+   "ordered": false,
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "Sales[Region]",
+       "type": "string"
+      },
+      {
+       "name": "[T]",
+       "type": "double"
+      }
+     ],
+     "rows": [
+      {
+       "Sales[Region]": "East",
+       "[T]": 80
+      },
+      {
+       "Sales[Region]": "West",
+       "[T]": 53
       }
      ]
     }

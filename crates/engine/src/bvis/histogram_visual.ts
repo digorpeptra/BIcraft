@@ -6,9 +6,9 @@ import powerbi from "powerbi-visuals-api";
 import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructorOptions;
 import { Data, Unit, col, optColor, optFlag, optInt, optNum, textAt } from "./common";
 import { paneText } from "./spec";
-import { Look, color as colorOf, lookOf } from "./runtime/style";
+import { Look, color as colorOf, lookOf, mix } from "./runtime/style";
 import { MAX_BINS, layout } from "./histogram";
-import { BVisual, Def } from "./host";
+import { BVisual, Def, axisCard } from "./host";
 import { formatValue } from "./runtime/format";
 import { card, color, group, number, toggle } from "./runtime/formatting";
 import { pick } from "./runtime/strings";
@@ -50,6 +50,8 @@ const DEF: Def = {
         };
     },
     cards(o: any, locale: string) {
+        const k = lookOf(o.style, o.$theme);
+        const fill = optColor(o, "colors", "fill", colorOf(k, 0));
         return [
             card("bins", L(locale, "Bins", "Intervalles"), [
                 group("bins_group", L(locale, "Bins", "Intervalles"), [
@@ -61,11 +63,16 @@ const DEF: Def = {
                 ]),
             ]),
             card("colors", L(locale, "Colors", "Couleurs"), [
-                group("colors_group", L(locale, "Colors", "Couleurs"), [color("colors", "fill", L(locale, "Bars", "Barres"), optColor(o, "colors", "fill", colorOf(lookOf(o.style, o.$theme), 0)))]),
+                group("colors_group", L(locale, "Colors", "Couleurs"), [
+                    color("colors", "fill", L(locale, "Bars", "Barres"), fill),
+                    color("colors", "curve", L(locale, "Density curve", "Courbe de densité"), optColor(o, "colors", "curve", mix(fill, "#000000", 0.35))),
+                    color("colors", "grid", L(locale, "Gridlines", "Quadrillage"), optColor(o, "colors", "grid", k.grid)),
+                ]),
             ]),
             card("labels", L(locale, "Data labels", "Étiquettes de données"), [
                 group("labels_group", L(locale, "Data labels", "Étiquettes de données"), [toggle("labels", "show", L(locale, "Show", "Afficher"), optFlag(o, "labels", "show", false))]),
             ]),
+            axisCard(o, locale, true),
         ];
     },
 };

@@ -41,6 +41,7 @@ pub(in crate::preview) mod aggs;
 #[path = "preview_eval_iterx.rs"]
 pub(super) mod iterx;
 
+use super::trace;
 use super::{
     Agg, ColId, Combos, Dir, Engine, Env, FCtx, FKind, Fail, Filter, MAX_FILTER_HOPS, MeasureDef, NONE,
     Scope, Tab, TabId, V, agg_function, as_num, currency, internal, overflow,
@@ -552,8 +553,19 @@ impl Engine<'_, '_> {
 
     /// [`Engine::visible_rows`] by one parallel scan.
     pub(super) fn visible_rows_storage(&mut self, fc: &FCtx, t: TabId) -> Result<Vec<u32>, Fail> {
+        if !self.tracing() {
+            return self.visible_rows_scan(fc, t);
+        }
+        self.trace_begin(trace::Kind::Rows, t, &[], &[], &fc.filters);
+        let r = self.visible_rows_scan(fc, t);
+        self.trace_end(r.is_ok(), r.as_ref().ok().map(Vec::len));
+        r
+    }
+
+    fn visible_rows_scan(&mut self, fc: &FCtx, t: TabId) -> Result<Vec<u32>, Fail> {
         let n = self.rows(t)?;
         self.tick(n)?;
+        self.trace_scanned(n);
         let p = self.pred(fc, t)?.unwrap_or_else(|| PredSet::all(n));
         let _rows = self.charge_bytes(
             &move || format!("the visible rows of a table of {n} rows"),
@@ -565,6 +577,33 @@ impl Engine<'_, '_> {
     /// [`Engine::values_codes`] by one parallel scan; `None`: a small table, or a bitmap too
     /// large (the reference path runs).
     pub(super) fn values_codes_storage(
+        &mut self,
+        fc: &FCtx,
+        c: ColId,
+        blank_row: bool,
+    ) -> Result<Option<Vec<u32>>, Fail> {
+        if !self.tracing() {
+            return self.values_codes_cached(fc, c, blank_row);
+        }
+        let t = self.col_table(c)?;
+        // a cell's own value, read from its filter: no request to the column store
+        if !self.hides_blank(t) {
+            self.rows(t)?;
+            if let Some(v) = self.values_of_one_code(fc, c, t, blank_row)? {
+                return Ok(Some(v));
+            }
+        }
+        self.trace_begin(trace::Kind::Values, t, &[c], &[], &fc.filters);
+        let r = self.values_codes_cached(fc, c, blank_row);
+        let returned = match &r {
+            Ok(Some(v)) => Some(v.len()),
+            _ => None,
+        };
+        self.trace_end(matches!(r, Ok(Some(_))), returned);
+        r
+    }
+
+    fn values_codes_cached(
         &mut self,
         fc: &FCtx,
         c: ColId,
@@ -592,9 +631,11 @@ impl Engine<'_, '_> {
         let key = (c, fps, rel_key(fc), blank_row);
         if let Some(v) = self.store_mut()?.values.get(&key) {
             let v = v.as_ref().clone();
+            self.trace_cache(trace::Cache::Hit);
             self.tick(v.len())?;
             return Ok(Some(v));
         }
+        self.trace_cache(trace::Cache::Miss);
         let out = self.values_codes_scan(fc, c, blank_row, t, n)?;
         if let Some(v) = &out {
             let store = self.store_mut()?;
@@ -693,6 +734,7 @@ impl Engine<'_, '_> {
             return Ok(None);
         };
         self.tick(n)?;
+        self.trace_scanned(n);
         let p = pred.unwrap_or_else(|| PredSet::all(n));
         let sel = p.selection();
         let (threads, _sinks) = self.scan_threads(n, card / 8, &move || {
@@ -729,6 +771,20 @@ impl Engine<'_, '_> {
         t: TabId,
         cols: &[ColId],
     ) -> Result<Option<Combos>, Fail> {
+        if !self.tracing() {
+            return self.combos_scan(fc, t, cols);
+        }
+        self.trace_begin(trace::Kind::Group, t, &[], cols, &fc.filters);
+        let r = self.combos_scan(fc, t, cols);
+        let returned = match &r {
+            Ok(Some(c)) => Some(c.len()),
+            _ => None,
+        };
+        self.trace_end(matches!(r, Ok(Some(_))), returned);
+        r
+    }
+
+    fn combos_scan(&mut self, fc: &FCtx, t: TabId, cols: &[ColId]) -> Result<Option<Combos>, Fail> {
         let n = self.rows(t)?;
         let datas = cols.iter().map(|c| self.col(*c)).collect::<Result<Vec<_>, _>>()?;
         let p = self.pred(fc, t)?;
@@ -792,6 +848,7 @@ impl Engine<'_, '_> {
         }
         let (states, routed) = self.grouped_scan_charge("a grouping's combinations", n, groups, 4)?;
         self.tick(n)?;
+        self.trace_scanned(n);
         let p = p.unwrap_or_else(|| PredSet::all(n));
         let sel = p.selection();
         let Some(first) = scan::scan_groups_within(&sel, &key, None, 4, routed, scan::FirstRow::new) else {
@@ -1213,6 +1270,7 @@ impl Engine<'_, '_> {
         self.keep_charge(&|| "a column's rows per value".into(), card.saturating_mul(8))?;
         let n = d.codes.len();
         self.tick(n)?;
+        self.trace_scanned(n);
         // a compressed column counts its RLE runs one step per run
         if let Some(p) = d.codes.as_packed()
             && card.saturating_mul(8) <= MAX_ENTRY_BYTES
@@ -1504,9 +1562,36 @@ impl Engine<'_, '_> {
     }
 
     /// The cached scan of `agg(c)` under `base` (filters of `fc`'s relationship state) grouped by
-    /// `keys`, computed on first use; `None`: the reference path runs.
+    /// `keys`, computed on first use; `None`: the reference path runs. A request of the query
+    /// detail when it is on (`preview_eval_trace.rs`).
     #[allow(clippy::too_many_arguments)]
     fn entry(
+        &mut self,
+        agg: Agg,
+        c: ColId,
+        d: &ColData,
+        t: TabId,
+        n: usize,
+        fc: &FCtx,
+        base: Vec<Filter>,
+        keys: &[(ColId, Arc<Lut>)],
+    ) -> Result<Option<Arc<Entry>>, Fail> {
+        if !self.tracing() {
+            return self.entry_scan(agg, c, d, t, n, fc, base, keys);
+        }
+        let groups: Vec<ColId> = keys.iter().map(|(g, _)| *g).collect();
+        self.trace_begin(trace::Kind::Aggregate(agg), t, &[c], &groups, &base);
+        let r = self.entry_scan(agg, c, d, t, n, fc, base, keys);
+        let returned = match &r {
+            Ok(Some(e)) => Some(e.cards.iter().fold(1usize, |a, k| a.saturating_mul((*k).max(1)))),
+            _ => None,
+        };
+        self.trace_end(matches!(r, Ok(Some(_))), returned);
+        r
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn entry_scan(
         &mut self,
         agg: Agg,
         c: ColId,
@@ -1530,11 +1615,14 @@ impl Engine<'_, '_> {
             rels: rel_key(fc),
         };
         if let Some(e) = self.store_mut()?.entries.get(&key) {
-            return Ok(Some(Arc::clone(e)));
+            let e = Arc::clone(e);
+            self.trace_cache(trace::Cache::Hit);
+            return Ok(Some(e));
         }
         // a cached scan of the same aggregation under the same filters grouped by more columns:
         // its groups folded together (subtotals, totals beside a grouping)
         if let Some(e) = self.fold_from_finer(&key) {
+            self.trace_cache(trace::Cache::Derived);
             let e = Arc::new(e);
             let bytes = entry_bytes(&e);
             self.keep_charge(&|| "a grouped scan's result".into(), bytes)?;
@@ -1549,6 +1637,7 @@ impl Engine<'_, '_> {
             applied: fc.applied,
             memo: Default::default(),
         };
+        self.trace_cache(trace::Cache::Miss);
         let Some(e) = self.compute(agg, c, d, t, n, &base_fc, keys)? else {
             return Ok(None);
         };
@@ -1805,6 +1894,21 @@ impl Engine<'_, '_> {
         fc: &FCtx,
         groups: &[ColId],
     ) -> Result<(), Fail> {
+        if !self.tracing() {
+            return self.prefetch_sums_scan(aggs, fc, groups);
+        }
+        let Some(t) = aggs.first().map(|(_, c)| self.col_table(*c)).transpose()? else {
+            return Ok(());
+        };
+        let cols: Vec<ColId> = aggs.iter().map(|(_, c)| *c).collect();
+        self.trace_begin(trace::Kind::Sums, t, &cols, groups, &fc.filters);
+        let r = self.prefetch_sums_scan(aggs, fc, groups);
+        // listed only when it read something: most calls find nothing to share
+        self.trace_end_if_worked(r.is_ok());
+        r
+    }
+
+    fn prefetch_sums_scan(&mut self, aggs: &[(Agg, ColId)], fc: &FCtx, groups: &[ColId]) -> Result<(), Fail> {
         let wanted: Vec<(Agg, ColId)> = aggs
             .iter()
             .copied()
@@ -1920,6 +2024,7 @@ impl Engine<'_, '_> {
                 .agg_entry(first.agg, first.c, &first.d, n, Some(&p), &keys)?
                 .is_some()
         {
+            self.trace_cache(trace::Cache::Aggregation);
             return Ok(());
         }
         let mut datas = Vec::with_capacity(keys.len());
@@ -1927,6 +2032,7 @@ impl Engine<'_, '_> {
             datas.push(self.col(l.col)?);
         }
         self.tick(n)?;
+        self.trace_scanned(n);
         let results = {
             let parts: Vec<scan::KeyPart<'_>> = keys
                 .iter()
@@ -1956,6 +2062,7 @@ impl Engine<'_, '_> {
                 spec.push((packed, vals));
             }
             let (g, ns) = (key.groups(), spec.len());
+            self.trace_returned(g);
             let (threads, _sinks) = self.scan_threads(n, g.saturating_mul(24 * ns), &move || {
                 format!("the grouped sums of {ns} columns ({g} groups)")
             })?;
@@ -2397,6 +2504,23 @@ impl Engine<'_, '_> {
     /// `ALL(cols)` (columns of one table) by one parallel scan, kept for the evaluation (the same
     /// table value each time, which the caches above key on). `None`: the reference path.
     pub(super) fn all_tuples_storage(&mut self, cols: &[ColId]) -> Result<Option<Tab>, Fail> {
+        if !self.tracing() {
+            return self.all_tuples_cached(cols);
+        }
+        let Some(t) = cols.first().map(|c| self.col_table(*c)).transpose()? else {
+            return self.all_tuples_cached(cols);
+        };
+        self.trace_begin(trace::Kind::All, t, &[], cols, &[]);
+        let r = self.all_tuples_cached(cols);
+        let returned = match &r {
+            Ok(Some(Tab::Tuples { rows, .. })) => Some(rows.len()),
+            _ => None,
+        };
+        self.trace_end(matches!(r, Ok(Some(_))), returned);
+        r
+    }
+
+    fn all_tuples_cached(&mut self, cols: &[ColId]) -> Result<Option<Tab>, Fail> {
         if self.store.is_none() {
             return Ok(None);
         }
@@ -2408,6 +2532,7 @@ impl Engine<'_, '_> {
         }
         if let Some(t) = self.store_mut()?.all.get(cols) {
             let t = t.clone();
+            self.trace_cache(trace::Cache::Hit);
             // its codes, for this evaluation's lookups of its values
             if let [c] = cols
                 && let Some(codes) = self.store_mut()?.all_codes.get(c).cloned()
@@ -2427,6 +2552,7 @@ impl Engine<'_, '_> {
                 return Ok(None);
             }
         }
+        self.trace_cache(trace::Cache::Miss);
         let Some(keys) = self.combos_storage(&FCtx::default(), t, cols)? else {
             return Ok(None);
         };
@@ -3955,6 +4081,7 @@ impl Engine<'_, '_> {
         }
         // a report-derived aggregation that covers the scan exactly (`preview_eval_aggs.rs`)
         if let Some(e) = self.agg_entry(agg, c, d, n, p.as_ref(), keys)? {
+            self.trace_cache(trace::Cache::Aggregation);
             return Ok(Some(e));
         }
         let p = p.unwrap_or_else(|| PredSet::all(n));
@@ -4044,6 +4171,7 @@ impl Engine<'_, '_> {
             String::new()
         };
         self.tick(n)?;
+        self.trace_scanned(n);
         let sel = p.selection();
         let values = Some(d.codes.col());
         let failed = || Fail::Unsupported("a storage scan failed".into());

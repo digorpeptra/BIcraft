@@ -2,8 +2,8 @@
 // crates/render/src/bvis_box.rs.
 "use strict";
 
-import { Prim, clip, domain, dressed, inside, line, shownOr, text } from "./spec";
-import { Data, Out, fade, PAD, col, density, fit, gutterExtra, labelOf, labelWidth, langIn, num, optColor, optFlag, path, poly, rowExtra, rows, scale, textAt, textOf, xAxis, yGrid, yLabels } from "./common";
+import { Prim, clip, dressed, inside, line, shownOr, text } from "./spec";
+import { Data, Out, TITLE_H, axisDomain, axisOf, axisTitle, fade, PAD, col, density, fit, gutterExtra, labelOf, labelWidth, langIn, num, optColor, optFlag, path, poly, rowExtra, rows, scale, textAt, textOf, xAxis, yGrid, yLabels } from "./common";
 import { boxPlain, boxed, color, dot, lookOf, minimal, mix, pushCard } from "./runtime/style";
 
 export const MAX_BOXES = 100;
@@ -116,7 +116,10 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
     const plain = boxPlain(k);
     const whisker = minimal(k) ? 1 : 1.5;
     const medianW = minimal(k) ? 2 : 2.5;
-    const medianC = minimal(k) ? fill : mix(fill, "#000000", 0.25);
+    const medianC = optColor(o, "colors", "median", minimal(k) ? fill : mix(fill, "#000000", 0.25));
+    const meanC = optColor(o, "colors", "mean", k.label);
+    const outC = optColor(o, "colors", "outliers", fill);
+    const grid = optColor(o, "colors", "grid", k.grid);
     const showMean = optFlag(o, "box", "mean", true);
     const showOut = optFlag(o, "box", "outliers", true);
     const horizontal = optFlag(o, "box", "horizontal", false);
@@ -154,14 +157,19 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
             }
         }
     }
-    const dom = domain(vals, false, null, null, 5);
+    const ax = axisOf(o);
+    const dom = axisDomain(ax, vals, false);
+    // the value axis's title (the values' name): turned on the left, below when horizontal
+    const vc = col(d, "value", 0);
+    const title = ax.title && vc !== null && vc.name !== "" ? vc.name : "";
+    const th = title !== "" ? TITLE_H : 0;
     // horizontal: the category names in a column on the left, the values along the bottom
     const names = boxes.map((b) => clip(b.g.name, 24));
     const lw = horizontal && showX ? labelWidth(names, tx.set.size, (w - 2 * PAD) * 0.4) : 0;
-    const left = horizontal ? PAD + lw : PAD + 36 + gutterExtra(k, ty, dom, lang);
+    const left = horizontal ? PAD + lw : PAD + th + 36 + gutterExtra(k, ty, dom, lang);
     const right = w - PAD;
     const top = horizontal ? PAD : PAD + 6;
-    const bottom = horizontal ? h - PAD - 18 - rowExtra(k, ty) : h - PAD - (showX ? 18 + Math.max(tx.set.size - k.tick, 0) : 0);
+    const bottom = horizontal ? h - PAD - 18 - rowExtra(k, ty) - th : h - PAD - (showX ? 18 + Math.max(tx.set.size - k.tick, 0) : 0);
     if (right - left < 8 || bottom - top < 8) {
         return prims;
     }
@@ -173,13 +181,13 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
         return line(a[0], a[1], b[0], b[1], fill, width);
     };
     pushCard(prims, k, w, h);
-    if (horizontal) {
+    if (ax.gridlines && horizontal) {
         for (const t of dom.ticks) {
             const x = scale(dom, left, right, t);
-            prims.push(line(x, top, x, bottom, k.grid, 1));
+            prims.push(line(x, top, x, bottom, grid, 1));
         }
-    } else {
-        yGrid(prims, k, dom, left, right, top, bottom);
+    } else if (ax.gridlines) {
+        yGrid(prims, k, dom, left, right, top, bottom, grid);
     }
     const step = (horizontal ? bottom - top : right - left) / boxes.length;
     // with violins, each violin as wide as 80 % of its band (at most 96 px), the box a quarter of it
@@ -243,12 +251,12 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
         prims.push(line(ma[0], ma[1], mb[0], mb[1], medianC, medianW));
         if (showMean) {
             const m = pt(s.mean, c);
-            prims.push(dot(k, m[0], m[1], minimal(k) ? 3 : 3.5, k.label, 1));
+            prims.push(dot(k, m[0], m[1], minimal(k) ? 3 : 3.5, meanC, 1));
         }
         if (showOut) {
             for (const v of s.outliers.slice(0, MAX_OUTLIERS)) {
                 const q = pt(v, c);
-                prims.push(dot(k, q[0], q[1], minimal(k) ? 2.5 : 3, fill, minimal(k) ? 0.6 : 0.75));
+                prims.push(dot(k, q[0], q[1], minimal(k) ? 2.5 : 3, outC, minimal(k) ? 0.6 : 0.75));
             }
         }
         if (out) {
@@ -266,6 +274,9 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
     const size = tx.set.size;
     if (horizontal) {
         xAxis(prims, k, dom, left, right, bottom, w, ty, lang);
+        if (title !== "") {
+            axisTitle(prims, k, title, (left + right) / 2, h - PAD - TITLE_H / 2, right - left, 0, ty);
+        }
         if (showX) {
             for (let g = 0; g < boxes.length; g++) {
                 prims.push(dressed(text(left - 6, top + step * (g + 0.5), fit(names[g], lw - 6, size), size, k.text, "end", 0), tx));
@@ -274,6 +285,9 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
         return prims;
     }
     yLabels(prims, k, dom, left - 4, top, bottom, ty, lang);
+    if (title !== "") {
+        axisTitle(prims, k, title, PAD + TITLE_H / 2, (top + bottom) / 2, bottom - top, -90, ty);
+    }
     prims.push(line(left, bottom, right, bottom, k.axis, 1));
     if (showX) {
         for (let g = 0; g < boxes.length; g++) {

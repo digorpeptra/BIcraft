@@ -41,14 +41,19 @@ cargo xtask ci [lint] [test] [webui] [--no-nextest]
 
 | Group | Steps |
 |---|---|
-| `lint` | `cargo fmt --check`, `conflicts`, `layers`, `docs`, `assets`, `profiles`, `cargo clippy --workspace --all-targets --all-features -D warnings`, `fuzz` (`cargo check --manifest-path fuzz/Cargo.toml --all-targets --locked`) |
+| `lint` | `cargo fmt --check`, `conflicts`, `layers`, `docs`, `module-docs`, `assets`, `profiles`, `cargo clippy --workspace --all-targets --all-features -D warnings`, `fuzz` (`cargo check --manifest-path fuzz/Cargo.toml --all-targets --locked`) |
 | `test` | the workspace tests except the heavy ones, then the doctests |
 | `webui` | `cargo check` of the browser app for wasm32 (skipped with a note without the target) |
 
 Without a group, all three run, cheap steps first; the run stops at the first failure and prints
 each step's duration. `conflicts` fails on a git conflict marker (`<<<<<<<`, a lone `=======` between
 markers, `>>>>>>>` at the start of a line) in any file `git ls-files` lists, code included, except
-`plan/` and binary files. `profiles` fails when a profile the tests use turns off overflow checks or
+`plan/` and binary files. `module-docs` fails when a non-test module has no `//!` first
+line or no valid `//! Role: <verb> <noun> […] [(<qualifier>)]` line (words from
+`xtask/vocabulary.toml`, synonyms allowed), unless `xtask/map-undocumented.txt` lists it (the
+modules without one when the step came, 2026-12-03); it also fails on an entry that no longer
+applies, and on an item's `/// Role:` line with a word outside the vocabulary (it names the
+closest allowed word). It reads the source text only (no build). `profiles` fails when a profile the tests use turns off overflow checks or
 debug assertions (below). `fuzz` checks the cargo-fuzz targets on stable: `fuzz/` is a workspace of
 its own that clippy does not reach, so a change to a reader's API or a version bump without its
 `fuzz/Cargo.lock` once broke it unnoticed (2026-12-02). Measured on Windows with 3 build jobs: 1 s

@@ -83,6 +83,17 @@ fn the_first_rows_are_those_of_the_whole_evaluation() {
         steps("Table.TransformColumns(Source, {{\"Name\", Text.Upper}})"),
         steps("Table.Sort(Source, {{\"Amount\", Order.Descending}, {\"Id\", Order.Ascending}})"),
         steps("Table.Group(Source, {\"Group\"}, {{\"Rows\", each Table.RowCount(_), Int64.Type}})"),
+        // a sort after added columns, with ties (kept in their input order), on the added
+        // column, by a key function, by a comparer, on a column that does not exist
+        steps("Table.Sort(Table.AddColumn(Source, \"X\", each [Id] * 3), {\"Group\"})"),
+        steps(
+            "Table.Sort(Table.AddColumn(Table.AddColumn(Source, \"X\", each [Id] * 3), \"Y\", each 1),              {{\"Amount\", Order.Descending}, \"Group\"})",
+        ),
+        steps("Table.Sort(Table.AddColumn(Source, \"X\", each -[Id]), {\"X\"})"),
+        steps("Table.Sort(Table.AddColumn(Source, \"X\", each [Id]), each [Amount])"),
+        steps("Table.Sort(Source, (a, b) => Value.Compare(a[Group], b[Group]))"),
+        steps("Table.Sort(Table.Sort(Source, {\"Amount\"}), {{\"Group\", Order.Descending}})"),
+        steps("Table.FirstN(Table.Sort(Source, {\"Name\"}), 30)"),
         steps(
             "Table.SelectRows(Table.AddColumn(Table.Skip(Source, 2), \"X\", each [Id] * 3), each [X] > 30)",
         ),
@@ -149,4 +160,72 @@ fn the_first_rows_do_not_pull_every_row_through_the_steps() {
     assert!(matches!(whole, Err(Error::LimitExceeded(_))), "{whole:?}");
     let first = load_m_with(&format!("Table.FirstN({generated}, 100)"), &opts).unwrap();
     assert_eq!(first.columns().first().map(|c| c.values.len()), Some(100));
+}
+
+/// The guard of a sort (G140): its first rows need every row's keys, but the steps after which
+/// it comes that add columns it does not sort on run on those first rows only.
+#[test]
+fn the_first_rows_of_a_sort_run_the_added_columns_on_those_rows_only() {
+    let mut opts = SourceOptions::default();
+    opts.limits.max_steps = 400_000;
+    let q = "let n = List.Numbers(1, 20000), t = Table.FromColumns({n, List.Transform(n, each              Number.Mod(_ * 7, 13))}, {\"Id\", \"G\"}), Added = Table.AddColumn(t, \"Sum\", each              List.Sum(List.Numbers([Id], 40))), Sorted = Table.Sort(Added, {{\"G\",              Order.Descending}}) in Sorted";
+    // the whole query is over the budget: the added column costs work on each of its rows
+    let whole = load_m_with(&format!("Table.FirstN(Table.Buffer({q}), 100)"), &opts);
+    assert!(matches!(whole, Err(Error::LimitExceeded(_))), "{whole:?}");
+    let first = load_m_with(&format!("Table.FirstN({q}, 100)"), &opts).unwrap();
+    assert_eq!(first.columns().first().map(|c| c.values.len()), Some(100));
+    let unlimited = SourceOptions::default();
+    same_first_rows(q, 100, &unlimited);
+}
+
+#[test]
+fn a_workbook_items_first_rows_are_those_of_the_whole_read() {
+    // from B3, a blank row, a header row of text, a column used only far down the sheet, and an
+    // error cell
+    let mut rows = String::from(
+        "<row r=\"3\"><c r=\"B3\" t=\"inlineStr\"><is><t>Id</t></is></c><c r=\"C3\" t=\"inlineStr\"><is><t>Name</t></is></c></row>",
+    );
+    for r in 4..=900 {
+        if r == 6 {
+            continue;
+        }
+        let far = match r {
+            900 => "<c r=\"G900\"><v>7</v></c>",
+            500 => "<c r=\"D500\" t=\"e\"><v>#N/A</v></c>",
+            // no shared strings: a null cell, which does not widen the sheet
+            600 => "<c r=\"K600\" t=\"s\"><v>3</v></c>",
+            // empty cells, a comment and a value in a CDATA section
+            700 => {
+                "<c r=\"H700\" s=\"1\"/><c r=\"I700\"><v></v></c><!-- x --><c r=\"F700\"><v><![CDATA[5]]></v></c>"
+            }
+            _ => "",
+        };
+        rows.push_str(&format!(
+            "<row r=\"{r}\"><c r=\"B{r}\"><v>{r}</v></c><c r=\"C{r}\" t=\"inlineStr\"><is><t>n{r}</t></is></c>{far}</row>"
+        ));
+    }
+    // a row of the first ones written after the others: the sheet is read whole
+    let odd = format!("{rows}<row r=\"2\"><c r=\"A2\"><v>1</v></c></row>");
+    let dir = TempDir::new("prefix-excel");
+    let path = dir.join("book.xlsx");
+    std::fs::write(
+        &path,
+        super::tests_navigate::workbook(&[("S", rows), ("Odd", odd)]),
+    )
+    .unwrap();
+    let p = path.to_string_lossy().replace('\\', "/");
+    let opts = options(&dir);
+    for (sheet, headers) in [("S", "null"), ("S", "true"), ("Odd", "null")] {
+        let item = format!(
+            "Excel.Workbook(File.Contents(\"{p}\"), {headers}, true){{[Item=\"{sheet}\",Kind=\"Sheet\"]}}[Data]"
+        );
+        for n in [1, 4, 200] {
+            same_first_rows(&item, n, &opts);
+            same_first_rows(
+                &format!("Table.PromoteHeaders({item}, [PromoteAllScalars=true])"),
+                n,
+                &opts,
+            );
+        }
+    }
 }

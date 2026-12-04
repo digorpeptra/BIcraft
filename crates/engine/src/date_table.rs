@@ -41,7 +41,7 @@ pub(crate) struct Plan {
     pub row_label: Option<Option<String>>,
 }
 
-fn is_key(c: &bicraft_model::Column) -> bool {
+pub(crate) fn is_key(c: &bicraft_model::Column) -> bool {
     c.extra.get("isKey").and_then(Value::as_bool) == Some(true)
 }
 

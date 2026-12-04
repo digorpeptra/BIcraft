@@ -10,6 +10,176 @@ files.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-04
+
+Fourth public release: report templates, value styles, the icon gallery and a closer match with
+Power BI Desktop 2.160. Archives for Windows x64, Linux x64 and macOS (Apple silicon and Intel,
+unsigned and not notarized) with `SHA256SUMS`.
+
+### Added
+
+- **Report templates** (File › New, `template.list`, `template.new`): 13 built-in reports in
+  English and French (retail, finance P&L, SaaS metrics, sales pipeline, supply chain, marketing
+  campaigns, people analytics, hospital operations with phone layouts, project portfolio, plant,
+  energy, charity, customer support), each a model with synthetic data, measures, a theme and a
+  finished report, created in one step as a new unsaved document, its dates moved forward to the
+  last complete month (docs/templates.md, G153).
+- **Model documentation** (`model.document`, File › Export › Document the model, the command
+  palette): a data dictionary of the open model (tables with storage mode, row count and source;
+  columns, measures, hierarchies, calculation groups, relationships, roles, perspectives,
+  translations, shared queries) with where each object is used, from `model.usage`'s analysis;
+  as Markdown (one file or a folder with a file per table), one self-contained HTML file with a
+  contents list and search, or an XLSX workbook with a sheet per kind of object; hidden objects
+  and the Power Query text can be left out, or connection values redacted as `file.redact` does;
+  the same model gives the same bytes on every platform (G148).
+- **Date table generator** (`model.add_date_table`, Model › Calculations › New date table, the
+  command palette): a table of one row per day as a DAX calculated table (`CALENDAR` and
+  `ADDCOLUMNS`) or an M query, with year, quarter, month, month and year, week (or ISO week and
+  year), weekday, fiscal and holiday columns, month and day names in a chosen culture, sort-by
+  columns, bounds typed or taken from the model's dates in whole years; it is marked as the date
+  table, related many-to-one to the fact date columns named, and can turn the file's auto
+  date/time off, in one undo step (G145).
+- **Bulk model editing**: `model.replace_dax` finds and replaces text or a regular expression
+  (with groups, case, whole word) in the DAX of measures, calculated columns and tables, and on
+  request calculation items, KPI expressions, DAX functions, dynamic format strings and row
+  filters, scoped by table, display folder or name, with a preview before and after; every new
+  expression is validated by the DAX binder, an invalid result is refused unless forced, one undo
+  step. `measure.from_template` creates one measure per base measure from a DAX template
+  (`{measure}`, `{table}`, `{date}`) or a ready one (year to date, month to date, previous year,
+  year-over-year change), with a name pattern, target table, display folder and format string,
+  collisions refused or skipped, one undo step. Each has its dialog in the app (Modeling tab,
+  command palette, the Model explorer's menu on selected measures); README and FEATURES gain
+  "Edit a model in bulk" (G144).
+- **Step changes**: `query.step_diff` and the Power Query editor's View › Step changes compare the step shown with the step before it: rows removed and added (counts and the first rows, matched by whole value over the rows read), columns added, removed, renamed or retyped, and values changed in place when the rows stay where they were (G121).
+- **Profile histograms**: the Power Query editor's column profile and `query.profile {column}` give a histogram by value range of a number, date or datetime column (nice bounds, at most 20 bins, nulls and errors apart); a click on a bar filters the step to that range with one Filter rows step (`filter_rows` takes a second condition, `and`) (G122).
+- **Cache between refreshes**: `model.refresh` keeps the rows of an import table whose M, the
+  queries and parameters it references and the local files or folders it read (size and
+  modification time) did not change since the last refresh, lists it in `reused`, and leaves the
+  project's snapshot or the PBIX unwritten when nothing changed; a query reading a connector or
+  the clock always runs; `full: true` (CLI `--full`, the refresh form's `full` box) runs every
+  query. A no-op refresh of a 1 M-row CSV project: 0.10 s instead of 1.3 to 1.5 s (indicative,
+  one laptop) (G126).
+- **Clearer M errors**: `query.preview` with `explain`, `query.check` and the Power Query editor give, around an unchanged M error, the step where it starts, the row, column and value of an error cell, the step's M and a suggested fix for a type change over text, a missing column (with the closest name), a missing file and a key not found; refresh failures do not have it yet (G124).
+- **Query checks** (`query.check`, the command palette's Check query output): runs a Power
+  Query query, or the query up to a step, and compares its output with an expected shape:
+  columns and types, row-count bounds, chosen cell values, no error cells; it returns each
+  difference, so an agent can test the M it wrote.
+- **Refresh scope**: Include in report refresh per query (the Power Query editor's queries list,
+  `query.set_refresh`, `query.apply {includes}`), written as the table's
+  `excludeFromModelRefresh`; a refresh of the whole model skips such a table and a refresh that
+  names it still refreshes it. Refresh schema only (`model.refresh_schema`, Home › Refresh
+  schema: the queries' columns and types, no rows) and schema and data (`model.refresh {schema:
+  true}`); `model.refresh` alone stays the data-only refresh (G130).
+
+- **Value styles** (`column.set_value_styles`, `column.value_styles`, the Properties pane): a
+  column keeps a colour, an icon or an image per value (exact values, lists, ranges, text that
+  starts with or contains), so every visual shows the same value the same way; written as the
+  data colours, conditional formatting and Image URL measures Power BI Desktop reads, checked in
+  Desktop 2.160 in tables, matrices and charts (G152). `measure.add` and `measure.set` take a
+  measure's data category, Image URL among them, with its list in the Properties pane.
+- **Icon gallery** (`icon.search`, `icon.add`, Insert › Icons): the Lucide icons, searched in
+  English and French and added as image visuals at a chosen colour, size and stroke; they draw
+  the same in Desktop from PBIX and PBIP (G147).
+- **Translation spreadsheets** (`translations.export`, `translations.import`, Model › Translations): a model's captions,
+  descriptions and display folders in every culture, as a CSV or XLSX sheet to fill in and read back in
+  one undo step (G150).
+- **DAX query detail** (`dax.evaluate {detail: true}`, `bicraft-cli dax-query --detail`, the DAX
+  query view): where the query spent its time in BIcraft's own engine, split between the
+  column-store requests it made (each listed) and the rest of the evaluation (G149).
+- **Format panes for BIcraft's chart visuals**: the chart pack (Waterfall+, Scatter+ and the
+  others), the histogram, bullet, box plot and dumbbell show a Format pane card for every option,
+  in English and French, with colours that may be bound to a measure (fx), a tooltips well and
+  label backgrounds; options are offered only where they make sense for the visual (G146, G151).
+- **Images in tables and matrices**: Image URL columns and measures (an https URL, a PNG or an
+  SVG as data) are drawn in their cells, totals included, and an Icons › Field value rule draws
+  its icon before the cell's text, as Desktop does (G152).
+- **Template gallery** in the README and [docs/templates.md](docs/templates.md) (every English
+  page), and `cargo xtask templates gallery` to draw it again.
+
+### Changed
+
+- **Drawn as Power BI Desktop 2.160 draws them**, each rule observed in Desktop on synthetic
+  reports and recorded under `docs/formats/` (G146, G154, G155, G156): the Gantt (progress shading,
+  status row colours, month header, column widths, category rows with their values); data labels
+  of stacked, 100 % stacked and thin clustered bars; BIcraft visuals shorter than 17 px; the
+  scatter's colour, gridlines and axes; line value axes no longer widened to zero; ticks of a
+  measure formatted with a plus sign; a combo's hidden secondary axis with its own range;
+  lowercase `m` as minutes in a visual's own format; analytics lines behind or over the data;
+  constant lines and axis bounds bound to a measure; the page navigator's button corners and
+  top-right legends.
+- `table.add` evaluates a calculated table at once and declares its columns, as a save does.
+- **Large files in Get data and the Power Query editor**: the Navigator, the editor's preview
+  and the column profile read a CSV file only as far as the rows they show, so a file over
+  256 MB previews; the full profile of a CSV or Parquet query counts its rows as they stream,
+  never holding them; `Parquet.Document` reads a file column chunk by column chunk, capped by
+  the rows it keeps rather than the file's size, and a Parquet refresh streams row group by row
+  group without an M row per record (G135, G136).
+- **Export data at any table size**: a visual of columns only (no measure or aggregation) is
+  exported by keeping its first 30,000 or 150,000 rows in the visual's order while the rows stream
+  by, instead of grouping every row first: from a 1 M-row table 2.04 s to 0.28 s (CSV), and a
+  10 M-row table, refused before, exports in 0.92 s (measured, 3 runs). Past 2,000,000 distinct
+  rows `total_rows` is null and the warning says "more than" (G142).
+- **Export data with measures at any table size**: a visual with sums, counts or averages of
+  one table's columns (and arithmetic on them), past 20,000 combinations, is exported from its
+  first groups only when it is sorted by its columns, at any table size, and keeps only each
+  group's key and accumulators when it is sorted by a measure (up to 8,000,000 groups, 2,000,000
+  before); the rows written are the same. A table of `Date`, `ClientKey` and a sum: 1 M rows
+  3.98 s to 0.20 s, 10 M rows (refused before) 1.08 s (indicative, 3 runs; G142).
+- **Excel Navigator**: listing a workbook looks at the first two rows of each sheet, and the type
+  detection reads an item's first rows only (the rest of the sheet is scanned for its used range,
+  no value made): one 1 M-row sheet 15.2 s to 2.86 s, peak 0.63 to 0.30 GB (measured, 3 runs;
+  G138).
+- **Power Query editor preview after a sort**: the first rows of a sorted query keep the best
+  rows while the rows go by instead of ordering every row, and a column added before the sort
+  (one the sort does not name) is computed for the rows shown only; from a database (PostgreSQL,
+  MySQL, SQL Server) the filter, the sort and the row limit now reach the server as one query
+  even after an added column, instead of every row coming back to be sorted (G140, in part).
+- **Database refresh streams its rows**: a query folded into PostgreSQL or MySQL hands its rows
+  to the load in chunks of 65,536 as they arrive, plain values going straight into the coded
+  columns without an M row, and PostgreSQL decodes rows in place: a 10 M-row refresh peaks at
+  1.28 GB instead of 3.7 GB and takes about 21 s instead of 31–36 s (measured on a busy machine,
+  3 runs, indicative; G139).
+- **DirectQuery visuals read only the columns they need**: a visual answered from the source's
+  rows sends a `SELECT` of the columns its fields, filters and measures can reach, and runs again
+  over every column if it reaches one more; a 10 M-row PostgreSQL visual went from 29.1 s and
+  2.78 GB to 8.25 s and 0.80 GB (measured on a busy machine, 3 runs, indicative; G141).
+- **DirectQuery iterators sent to the source**: a `SUMX`, `AVERAGEX`, `MINX`, `MAXX` or
+  `COUNTX` over one column or a product of columns of a PostgreSQL or MySQL table
+  (`SUMX(Sales, Sales[Qty] * Sales[Price])`) goes into the visual's `GROUP BY` instead of reading
+  every row back, where SQL gives the values DAX does (whole numbers with doubles or with one
+  Currency column); at 10 M rows the statement takes 1.5 s on the server against 2.2 s just to
+  send the 8.0 M rows (measured in `psql`, 3 runs, indicative; G141).
+- **Excel and JSON refresh**: the Navigator's query of a workbook sheet or table and of a JSON
+  list of records loads without building a value per cell, with the same results as before
+  (types, blanks, errors, Excel date serials): a 1 M-row refresh from Excel 6.99 s to 2.05 s,
+  from JSON 5.13 s to 0.98 s with its peak from 1.04 to 0.38 GB (measured, 3 runs; G137).
+- **Excel workbooks read as streams**: a workbook file's sheets stay in the file and are inflated
+  only as far as they are read, a sheet read to its end is walked on several threads, and a
+  refresh's rows reach the model 65,536 at a time; the Navigator keeps a sheet's used range for its
+  second look. A 1 M-row refresh from Excel 2.05 s to 1.32 s (peak 0.41 to 0.25 GB), the
+  Navigator on that workbook 2.86 s to 0.57 s (measured on a busy machine, indicative; G137,
+  G138).
+
+### Fixed
+
+- Two fields with the same name from different tables in one visual (`Region[Region]` and
+  `Sales[Region]`) made the visual fail in Desktop; the second is now named as Desktop names it
+  (`Region1`) (G152).
+- Segoe UI fonts are written with their fallback list, a one-series chart's data colour has no
+  selector metadata, Gantt start and end bind as Min and Max, and DAX validation refuses
+  `REMOVEFILTERS` over columns of several tables, as Desktop expects (G154).
+- A value-style icon without a colour of its own no longer takes its cell's background colour.
+- The model documentation of a file whose model has no name takes the file's name.
+- The File view's side menu widens to its longest label: "Options and settings" (French "Options et paramètres") was cut off.
+- DAX: `SUMX`, `MINX` and `MAXX` over a table expression (`SELECTCOLUMNS`, `ADDCOLUMNS`,
+  `SUMMARIZE`, a table constructor, `DATATABLE`, a variable…) take the type of the column they
+  read, so the sum of an integer column is an integer, not a double (G30).
+- DAX: a filter table whose columns have no lineage (`{"East"}`, `ROW`, `GENERATESERIES`) filters
+  nothing in `CALCULATE`, `CALCULATETABLE` and `SUMMARIZECOLUMNS` instead of being refused;
+  `NONVISUAL` accepts such a table and refuses a bare `EXCEPT` or `INTERSECT` (G30).
+- DAX: the rows of each `ROLLUP` level of `SUMMARIZE` come in the table's column order, so
+  `ROLLUPGROUP(Sales[Product], Sales[Region])` lists them as the engine does (G30).
+
 ## [0.3.0] - 2026-12-02
 
 Third public release, the first with macOS. Archives for Windows x64, Linux x64 and macOS
@@ -196,7 +366,8 @@ Archives for Windows x64 and Linux x64 (glibc 2.35 or newer) with `SHA256SUMS`.
 - Many details still to be compared with Power BI Desktop ([docs/gaps.md](docs/gaps.md)).
 - The binaries are not code-signed.
 
-[Unreleased]: https://github.com/digorpeptra/BIcraft/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/digorpeptra/BIcraft/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.4.0
 [0.3.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.3.0
 [0.2.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.2.0
 [0.1.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.1.0

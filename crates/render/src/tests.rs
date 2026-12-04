@@ -549,6 +549,34 @@ fn bicraft_chart_visuals_have_the_default_title_above_their_drawing() {
 }
 
 #[test]
+fn auto_data_labels_from_a_thousand_are_in_thousands() {
+    // Power BI Desktop 2.160.1151.0 labelled bars of 7 286 down to 490 (auto display units)
+    // `7,3K` … `0,5K`, and bars of at most 217 with plain numbers
+    let bars = |vals: &[f64]| {
+        let rows: Vec<Value> = vals
+            .iter()
+            .enumerate()
+            .map(|(i, x)| json!([format!("c{i}"), x]))
+            .collect();
+        let v = json!([{"name": "b", "type": "clusteredBarChart", "x": 0, "y": 0, "width": 600, "height": 320,
+            "data": data(json!([{"name": "Site", "role": "Category", "kind": "column", "data_type": "string"},
+                                {"name": "Use", "role": "Y", "kind": "measure"}]), Value::Array(rows)),
+            "format": {"labels": {"show": true}, "x_axis": {"show": false}}}]);
+        texts(&snap(v)).into_iter().map(|r| r.text).collect::<Vec<_>>()
+    };
+    let t = bars(&[7286.0, 2656.0, 648.0, 490.0]);
+    for want in ["7.3K", "2.7K", "0.6K", "0.5K"] {
+        assert!(t.iter().any(|x| x == want), "{want} in {t:?}");
+    }
+    assert!(!t.iter().any(|x| x == "7,286"), "{t:?}");
+    let t = bars(&[217.0, 185.0, 40.0]);
+    assert!(
+        t.iter().any(|x| x == "217") && !t.iter().any(|x| x.ends_with('K')),
+        "{t:?}"
+    );
+}
+
+#[test]
 fn outside_labels_of_thin_bars_are_drawn() {
     // eight bars in a short chart are thinner than a label: Desktop still labels them, in the
     // gap to the next bar
@@ -558,8 +586,8 @@ fn outside_labels_of_thin_bars_are_drawn() {
         .enumerate()
         .map(|(i, c)| json!([c, 1000 + 100 * i]))
         .collect();
-    // (labels that are no axis tick: the ticks are multiples of 500)
-    let odd = ["1,100", "1,200", "1,300", "1,400", "1,600", "1,700"];
+    // (auto labels from 1 000 on are in thousands, the ticks plain numbers)
+    let odd = ["1.0K", "1.1K", "1.2K", "1.3K", "1.4K", "1.5K", "1.6K", "1.7K"];
     for h in (120..=320).step_by(20) {
         let v = json!([{"name": "b", "type": "clusteredBarChart", "x": 0, "y": 0, "width": 600, "height": h,
             "data": data(json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
@@ -573,12 +601,76 @@ fn outside_labels_of_thin_bars_are_drawn() {
             .filter(|x| cats.contains(x))
             .collect();
         let labels = t.iter().filter(|r| odd.contains(&r.text.as_str())).count();
-        let ticks_among = shown.iter().filter(|c| **c == "a" || **c == "f").count();
         assert!(
-            !shown.is_empty() && labels + ticks_among == shown.len(),
+            !shown.is_empty() && labels == shown.len(),
             "height {h}: {:?}",
             t.iter().map(|r| (&r.text, r.y)).collect::<Vec<_>>()
         );
+    }
+}
+
+#[test]
+fn inside_labels_need_a_bar_twelve_pixels_thick() {
+    // Power BI Desktop 2.160.1151.0 (2026-12-04, two series of four clustered bars, inside-end
+    // labels from 6 to 12 pt) left out the inside labels of bars 9 to 12 px thick and drew those
+    // of bars 12.7 px thick or more, whatever the label's size
+    let rows = json!([["a", 630, 221], ["b", 694, 8], ["c", 668, 67], ["d", 646, 420]]);
+    let mut seen = (false, false);
+    for h in (110..=200).step_by(6) {
+        for pt in [6.0, 8.0, 9.0] {
+            let v = json!([{"name": "b", "type": "clusteredBarChart", "x": 0, "y": 0, "width": 600, "height": h,
+                "data": data(json!([{"name": "Stage", "role": "Category", "kind": "column", "data_type": "string"},
+                                    {"name": "Amount", "role": "Y", "kind": "measure"},
+                                    {"name": "Weighted", "role": "Y", "kind": "measure"}]), rows.clone()),
+                "format": {"labels": {"show": true, "font_size": pt, "position": "InsideEnd"},
+                           "x_axis": {"show": false}, "legend": {"show": false}}}]);
+            let s = snap(v);
+            // the thickness of the bars, from the hit map
+            let thick = render_hits(&s)
+                .hits
+                .iter()
+                .filter_map(|x| match x.shape {
+                    hits::HitShape::Rect { w, h, .. } if w > 20.0 && h < 60.0 => Some(h),
+                    _ => None,
+                })
+                .fold(f32::MAX, f32::min);
+            let t = texts(&s);
+            let shown = t.iter().any(|r| r.text == "221");
+            if thick < 11.9 {
+                assert!(
+                    !shown,
+                    "{thick} px bars at {pt} pt: {:?}",
+                    t.iter().map(|r| &r.text).collect::<Vec<_>>()
+                );
+                seen.0 = true;
+            } else if thick > 12.6 {
+                assert!(
+                    shown,
+                    "{thick} px bars at {pt} pt: {:?}",
+                    t.iter().map(|r| (&r.text, r.x, r.y)).collect::<Vec<_>>()
+                );
+                seen.1 = true;
+            }
+        }
+    }
+    assert!(seen.0 && seen.1, "{seen:?}");
+}
+
+#[test]
+fn a_positive_line_axis_is_not_widened_to_zero() {
+    // Power BI Desktop 2.160.1151.0 (2026-12-04) drew lines of six months from 30 to 100, 60 to
+    // 168 and 125 to 285 on axes starting above zero (ticks 50 and 100, 100 and 200, 100 to 300)
+    for (lo, hi) in [(30.0, 100.0), (60.0, 168.0), (125.0, 285.0)] {
+        let rows: Vec<Value> = [lo, 0.7 * hi, hi, 0.5 * (lo + hi), 0.85 * hi, 0.75 * hi]
+            .iter()
+            .enumerate()
+            .map(|(i, y)| json!([format!("m{i}"), y]))
+            .collect();
+        let v = json!([{"name": "l", "type": "lineChart", "x": 0, "y": 0, "width": 300, "height": 170,
+            "data": data(json!([{"name": "Month", "role": "Category", "kind": "column", "data_type": "string"},
+                                {"name": "Use", "role": "Y", "kind": "measure"}]), Value::Array(rows))}]);
+        let t: Vec<String> = texts(&snap(v)).into_iter().map(|r| r.text).collect();
+        assert!(!t.iter().any(|x| x == "0"), "{lo} to {hi}: {t:?}");
     }
 }
 
@@ -626,6 +718,90 @@ fn combo_line_of_the_same_magnitude_shares_the_value_axis() {
 }
 
 #[test]
+fn an_axis_under_a_signed_format_writes_the_plus_sign() {
+    // Power BI Desktop 2.160.1151.0 wrote "+100" and "0" on the value axis of a column and of a
+    // line chart whose measure is formatted "+0;-0;0"
+    for ty in ["clusteredColumnChart", "lineChart"] {
+        let v = json!([{"name": "c", "type": ty, "x": 0, "y": 0, "width": 400, "height": 170,
+            "data": data(json!([{"name": "M", "role": "Category", "kind": "column", "data_type": "string"},
+                                {"name": "Signed", "role": "Y", "kind": "measure", "format_string": "+0;-0;0"}]),
+                         json!([["a", -40], ["b", -10], ["c", 20], ["d", 50], ["e", 35], ["f", 5]]))}]);
+        let t: Vec<String> = texts(&snap(v)).into_iter().map(|r| r.text).collect();
+        assert!(t.iter().any(|x| x.starts_with('+')), "{ty}: {t:?}");
+        assert!(t.iter().any(|x| x == "0"), "{ty}: {t:?}");
+    }
+}
+
+#[test]
+fn a_hidden_secondary_axis_with_a_range_keeps_the_lines_scale() {
+    // Power BI Desktop 2.160.1151.0 (2026-12-04): a Pareto combo (hours 5 to 40 in columns, a
+    // cumulative share 0.4 to 1 as the line) with `secShow` false and `secStart` -1, `secEnd` 1.12
+    // drew the line on its own scale, high in the plot, with no secondary labels or ticks;
+    // `secShow` false alone put the line on the columns' axis, along zero
+    let rows = json!([
+        ["k1", 40, 0.4],
+        ["k2", 25, 0.65],
+        ["k3", 15, 0.8],
+        ["k4", 9, 0.89],
+        ["k5", 6, 0.95],
+        ["k6", 5, 1.0]
+    ]);
+    let v = |y2: Value| {
+        json!([{"name": "c", "type": "lineClusteredColumnComboChart", "x": 0, "y": 0, "width": 400, "height": 230,
+            "data": data(json!([{"name": "Cause", "role": "Category", "kind": "column", "data_type": "string"},
+                                {"name": "Hours", "role": "Y", "kind": "measure"},
+                                {"name": "Cum", "role": "Y2", "kind": "measure", "format_string": "0%"}]), rows.clone()),
+            "format": {"y2_axis": y2, "legend": {"show": false}}}])
+    };
+    // the line's last point (k6, 100 %): its height in the plot from the hit map
+    let top = |y2: Value| -> f32 {
+        let img = render_hits(&snap(v(y2)));
+        let t: Vec<String> = texts(&snap(v(json!({"show": false, "min": -1, "max": 1.12}))))
+            .into_iter()
+            .map(|r| r.text)
+            .collect();
+        assert!(!t.iter().any(|x| x.ends_with('%')), "{t:?}");
+        img.hits
+            .iter()
+            .filter_map(|h| match h.shape {
+                hits::HitShape::Circle { cy, .. } => Some(cy),
+                _ => None,
+            })
+            .fold(f32::MAX, f32::min)
+    };
+    let own = top(json!({"show": false, "min": -1, "max": 1.12}));
+    let merged = top(json!({"show": false}));
+    assert!(
+        own < 80.0 && merged > 150.0,
+        "own scale at {own}, merged at {merged}"
+    );
+}
+
+#[test]
+fn a_top_right_or_top_centre_legend_is_aligned_so() {
+    // Power BI Desktop 2.160.1151.0 (2026-12-04) drew a `TopRight` legend of two lines ending near
+    // the visual's right edge and a `TopCenter` one centred, where `Top` starts at the left
+    let x_of = |pos: &str| -> (f32, f32) {
+        let v = json!([{"name": "l", "type": "lineChart", "x": 0, "y": 0, "width": 600, "height": 170,
+            "data": data(json!([{"name": "Month", "role": "Category", "kind": "column", "data_type": "string"},
+                                {"name": "Lm1", "role": "Y", "kind": "measure"},
+                                {"name": "Lm7", "role": "Y", "kind": "measure"}]),
+                         json!([["a", 40, 60], ["b", 70, 110], ["c", 100, 168]])),
+            "format": {"legend": {"show": true, "position": pos}}}]);
+        let t = texts(&snap(v));
+        let first = t.iter().find(|r| r.text == "Lm1").map_or(-1.0, |r| r.x);
+        let last = t.iter().find(|r| r.text == "Lm7").map_or(-1.0, |r| r.x + r.w);
+        (first, last)
+    };
+    let (top, _) = x_of("Top");
+    let (_, right_end) = x_of("TopRight");
+    let (c0, c1) = x_of("TopCenter");
+    assert!(top < 30.0, "{top}");
+    assert!(right_end > 570.0 && right_end <= 600.0, "{right_end}");
+    assert!(((c0 + c1) / 2.0 - 300.0).abs() < 25.0, "{c0} {c1}");
+}
+
+#[test]
 fn combo_line_of_another_magnitude_keeps_its_own_axis() {
     let t = texts(&combo(&[0.4, -0.3, 0.2, 0.1]));
     let right: Vec<&str> = t
@@ -635,6 +811,23 @@ fn combo_line_of_another_magnitude_keeps_its_own_axis() {
         .collect();
     assert!(right.len() >= 3, "{right:?}");
     assert!(right.iter().any(|x| x.starts_with('-')), "{right:?}");
+}
+
+/// Desktop 2.160.1151.0 draws a combo's secondary axis when only the primary value axis is hidden
+/// (`valueAxis.show` false, `secShow` unset): the secondary axis has its own toggle.
+#[test]
+fn combo_secondary_axis_stays_when_the_primary_is_hidden() {
+    let right = |f: Value| -> Vec<String> {
+        let mut doc = combo(&[0.4, -0.3, 0.2, 0.1]);
+        doc["report"]["pages"][0]["visuals"][0]["format"] = f;
+        texts(&doc)
+            .into_iter()
+            .filter(|r| r.x > 540.0)
+            .map(|r| r.text)
+            .collect()
+    };
+    assert!(right(json!({"y_axis": {"show": false}})).len() >= 3);
+    assert!(right(json!({"y_axis": {"show": false}, "y2_axis": {"show": false}})).is_empty());
 }
 
 fn months_page(culture: &str, visuals: Value) -> Value {
@@ -866,6 +1059,25 @@ fn scatter_axes_take_their_font_sizes() {
         "{:?}",
         size("20")
     );
+}
+
+#[test]
+fn scatter_axis_titles_follow_show_axis_title() {
+    // Desktop 2.160.1151.0 drew no axis titles on a scatter whose theme sets `showAxisTitle`
+    // false; without the setting both titles show
+    let has = |fmt: Value| {
+        let t = texts(&snap(scatter(fmt)));
+        (
+            t.iter().any(|r| r.text == "Sales"),
+            t.iter().any(|r| r.text == "Margin"),
+        )
+    };
+    assert_eq!(has(json!({})), (true, true));
+    assert_eq!(
+        has(json!({"x_axis": {"title": false}, "y_axis": {"title": false}})),
+        (false, false)
+    );
+    assert_eq!(has(json!({"y_axis": {"title": false}})), (true, false));
 }
 
 #[test]
@@ -2409,4 +2621,886 @@ fn multi_row_and_categorized_new_cards_select_and_fade() {
         );
         assert_eq!(ink(&sel, visual, "South"), ink(&img, visual, "South"), "{visual}");
     }
+}
+
+/// R23: a series' own label colour is drawn inside its bars as set; automatic labels take the
+/// colour (white or ink) that contrasts more with the bar.
+#[test]
+fn inside_labels_keep_the_series_colour_and_contrast_when_automatic() {
+    let cols = json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
+                      {"name": "Total", "role": "Y", "kind": "measure"},
+                      {"name": "Cost", "role": "Y", "kind": "measure"}]);
+    // (stacks under 1 000: plain-number labels)
+    let rows = json!([["a", 323, 411], ["b", 407, 353]]);
+    let v = json!([{"name": "s", "type": "stackedBarChart", "x": 0, "y": 0, "width": 600, "height": 330,
+        "data": data(cols, rows),
+        "format": {"labels": {"show": true, "position": "insideCenter"},
+                   "series_colors": [{"column": 1, "color": "#B08A2E"}, {"column": 2, "color": "#A3A092"}],
+                   "series_labels": [{"column": 2, "color": "#252423"}]}}]);
+    let t = texts(&snap(v));
+    let ink = crate::canvas::Rgb(0x25, 0x24, 0x23);
+    let all = |s: &str| {
+        t.iter()
+            .filter(|r| r.text == s)
+            .map(|r| r.color)
+            .collect::<Vec<_>>()
+    };
+    // automatic on #B08A2E (ink 5.9:1, white 3.2:1): ink
+    assert_eq!(all("323"), vec![ink]);
+    // the series' own ink on #A3A092
+    assert_eq!(all("411"), vec![ink]);
+}
+
+/// R4: the value axis' gridline colour and width the report sets are drawn.
+#[test]
+fn gridlines_take_the_reports_colour() {
+    let red = |img: &PageImage| {
+        let pm = tiny_skia::Pixmap::decode_png(&img.png).unwrap();
+        pm.pixels()
+            .iter()
+            .filter(|p| p.red() > 200 && p.green() < 40 && p.blue() < 40)
+            .count()
+    };
+    let v = |y: Value| {
+        json!([{"name": "c", "type": "clusteredColumnChart", "x": 0, "y": 0, "width": 600, "height": 330,
+            "data": cat_val(), "format": {"y_axis": y, "series_colors": [{"column": 1, "color": "#1060A0"}]}}])
+    };
+    assert_eq!(red(&render(&snap(v(json!({}))))), 0);
+    let thin = red(&render(&snap(v(json!({"gridline_color": "#FF0000"})))));
+    assert!(thin > 300, "{thin}");
+    let thick = red(&render(&snap(v(
+        json!({"gridline_color": "#FF0000", "gridline_width": 3}),
+    ))));
+    assert!(thick > thin * 2, "{thin} {thick}");
+}
+
+/// R2: visual titles take the theme's `title` text class (size, colour, face) where the visual
+/// and its theme styles set none, in the classic look too; the visual's own setting wins.
+#[test]
+fn titles_take_the_themes_title_text_class() {
+    let fonts = FontBook::bundled_only();
+    for classic in [true, false] {
+        let theme = json!({"data_colors": ["#7B2CBF"], "classic": classic,
+            "text_classes": {"title": {"font_size": 16, "color": "#AA0000", "font_face": "Georgia"}}});
+        let snap = json!({"report": {"theme": theme, "pages": []}});
+        let ctx = data::Ctx::new(&snap, &fonts, None);
+        let f = data::vis_format(&json!({}), "col", &ctx);
+        assert_eq!(f.title.color, Rgb(0xaa, 0, 0));
+        assert!((f.title.size - 16.0 * data::PT).abs() < 0.01, "{}", f.title.size);
+        assert!(
+            f.title
+                .font
+                .family
+                .as_deref()
+                .is_some_and(|x| x.starts_with("Georgia"))
+        );
+        let v = json!({"format": {"title": {"color": "#0000FF", "font_size": 9}}});
+        let f = data::vis_format(&v, "col", &ctx);
+        assert_eq!(f.title.color, Rgb(0, 0, 0xff));
+        assert!((f.title.size - 9.0 * data::PT).abs() < 0.01);
+    }
+}
+
+/// A scatter of three stores with a legend (Region) and `format` keys `fmt`.
+fn scatter(fmt: Value) -> Value {
+    json!([{"name": "s", "type": "scatterChart", "x": 0, "y": 0, "width": 600, "height": 360,
+        "data": data(
+            json!([{"name": "Store", "role": "Category", "kind": "column", "data_type": "string"},
+                   {"name": "Region", "role": "Series", "kind": "column", "data_type": "string"},
+                   {"name": "Sales", "role": "X", "kind": "measure"},
+                   {"name": "Margin", "role": "Y", "kind": "measure"}]),
+            json!([["Alpha", "North", 10, 5], ["Beta", "South", 20, 9], ["Gamma", "North", 40, 20]])),
+        "format": fmt}])
+}
+
+/// Pixels of colour `c` (within 12 per channel).
+fn count_color(img: &PageImage, c: Rgb) -> usize {
+    let pm = tiny_skia::Pixmap::decode_png(&img.png).unwrap();
+    pm.pixels()
+        .iter()
+        .filter(|p| p.red().abs_diff(c.0) < 12 && p.green().abs_diff(c.1) < 12 && p.blue().abs_diff(c.2) < 12)
+        .count()
+}
+
+/// R10, R20, W3: a scatter's dots take the colour set for their legend value, its markers'
+/// transparency and size, and draw their category labels; the highest point is not cut at the
+/// plot's edge.
+#[test]
+fn scatter_colours_sizes_and_category_labels() {
+    let south = Rgb(0xd0, 0x10, 0x10);
+    let plain = render(&snap(scatter(json!({}))));
+    let set = render(&snap(scatter(
+        json!({"series_colors": [{"value": "South", "color": "#D01010"}]}),
+    )));
+    assert_eq!(count_color(&plain, south), 0);
+    assert!(count_color(&set, south) > 50, "{}", count_color(&set, south));
+    // bigger markers: more ink
+    let big = render(&snap(scatter(json!({"scatter": {"bubble_size": 100}}))));
+    assert!(ink(&big) > ink(&plain) + 0.003, "{} {}", ink(&big), ink(&plain));
+    // category labels beside the dots
+    let t = texts(&snap(scatter(json!({}))));
+    assert!(!t.iter().any(|r| r.text == "Gamma"));
+    let t = texts(&snap(scatter(
+        json!({"scatter": {"category_labels": {"show": true}}}),
+    )));
+    for s in ["Alpha", "Beta", "Gamma"] {
+        assert!(t.iter().any(|r| r.text == s), "{s}");
+    }
+    // the highest point's dot whole: its colour's pixels as many as a middle point's
+    let solo = |row: usize| {
+        let mut v = scatter(
+            json!({"scatter": {"transparency": 0}, "series_colors": [{"value": "South", "color": "#D01010"}]}),
+        );
+        let rows = v[0]["data"]["rows"].as_array_mut().unwrap();
+        rows[1] = if row == 0 {
+            json!(["Beta", "South", 20, 9])
+        } else {
+            json!(["Beta", "South", 30, 20])
+        };
+        // Gamma kept off the highest place
+        rows[2] = json!(["Gamma", "North", 40, 12]);
+        count_color(&render(&snap(v)), south)
+    };
+    let (mid, top) = (solo(0), solo(1));
+    assert!(top as f64 > mid as f64 * 0.9, "{mid} {top}");
+}
+
+/// A scatter without a legend as Power BI Desktop 2.160.1151.0 drew it (2026-12-04): dots in the
+/// visual's own `dataPoint` colour but not in one set for the X or Y measure, vertical gridlines
+/// by the X axis' setting, both axes made nice as value axes.
+#[test]
+fn a_scatter_without_legend_follows_desktops_colour_gridlines_and_ticks() {
+    let v = |w: f64, h: f64, fmt: Value| {
+        let rows: Vec<Value> = (0..40)
+            .map(|i| json!([format!("d{i}"), f64::from(i) * 0.445, 2.8 + f64::from(i) * 0.808]))
+            .collect();
+        json!([{"name": "s", "type": "scatterChart", "x": 0, "y": 0, "width": w, "height": h,
+            "data": data(json!([{"name": "Id", "role": "Category", "kind": "column", "data_type": "string"},
+                                {"name": "Xm", "role": "X", "kind": "measure"},
+                                {"name": "Ym", "role": "Y", "kind": "measure"}]), Value::Array(rows)),
+            "format": fmt}])
+    };
+    let green = Rgb(0x00, 0xa0, 0x00);
+    let dots = |fmt: Value| count_color(&render(&snap(v(620.0, 230.0, fmt))), green);
+    let opaque = json!({"transparency": 0});
+    assert!(dots(json!({"scatter": opaque, "series_colors": [{"color": "#00A000"}]})) > 200);
+    for col in [1, 2] {
+        assert_eq!(
+            dots(json!({"scatter": opaque, "series_colors": [{"column": col, "color": "#00A000"}]})),
+            0,
+            "a colour for column {col}"
+        );
+    }
+    // vertical gridlines unless the X axis turns them off
+    let on = ink(&render(&snap(v(620.0, 230.0, json!({})))));
+    let off = ink(&render(&snap(v(
+        620.0,
+        230.0,
+        json!({"x_axis": {"gridlines": false}}),
+    ))));
+    assert!(off < on, "{off} {on}");
+    // ticks: X 0 to 15 by 5 when wide, by 10 when narrow; Y by 10 up to 30, no 40
+    let ticks = |w: f64, h: f64| -> Vec<String> {
+        texts(&snap(v(w, h, json!({}))))
+            .into_iter()
+            .map(|r| r.text)
+            .collect()
+    };
+    let wide = ticks(900.0, 230.0);
+    for want in ["0", "5", "10", "15", "20", "30"] {
+        assert!(wide.iter().any(|t| t == want), "{want} in {wide:?}");
+    }
+    for no in ["2.5", "17.5", "40"] {
+        assert!(!wide.iter().any(|t| t == no), "{no} in {wide:?}");
+    }
+    let narrow = ticks(300.0, 230.0);
+    assert!(
+        narrow.iter().any(|t| t == "20") && !narrow.iter().any(|t| t == "5"),
+        "{narrow:?}"
+    );
+}
+
+/// R18: the funnel's label style writes the percent of the previous stage, and the conversion
+/// rate bar can be switched off.
+#[test]
+fn funnel_label_style_and_percent_bar() {
+    let v = |fmt: Value| {
+        json!([{"name": "f", "type": "funnel", "x": 0, "y": 0, "width": 600, "height": 360,
+            "data": data(json!([{"name": "Stage", "role": "Category", "kind": "column", "data_type": "string"},
+                                {"name": "Deals", "role": "Y", "kind": "measure", "data_type": "double"}]),
+                         json!([["Lead", 200], ["Won", 50]])),
+            "format": fmt}])
+    };
+    let t = texts(&snap(v(json!({}))));
+    assert!(t.iter().any(|r| r.text.contains('%')), "the rate bar");
+    let t = texts(&snap(v(
+        json!({"labels": {"label_style": "Data, percent of previous"}, "funnel": {"percent_bar": false}}),
+    )));
+    let all: Vec<&str> = t.iter().map(|r| r.text.as_str()).collect();
+    assert!(all.contains(&"50 (25.0%)"), "{all:?}");
+    assert!(all.contains(&"200 (100.0%)"), "{all:?}");
+    // no rate bar: no other percentage
+    assert_eq!(all.iter().filter(|s| s.ends_with('%')).count(), 0, "{all:?}");
+}
+
+/// R13: a line chart's series labels name each line beside its last point, in the line's
+/// colour, with room kept on the right; on the left they sit before the first point.
+#[test]
+fn line_series_labels_sit_at_the_line_ends() {
+    let v = |fmt: Value| {
+        json!([{"name": "l", "type": "lineChart", "x": 0, "y": 0, "width": 600, "height": 360,
+            "data": data(json!([{"name": "Month", "role": "Category", "kind": "column", "data_type": "string"},
+                                {"name": "Sales", "role": "Y", "kind": "measure", "data_type": "double"},
+                                {"name": "Target", "role": "Y", "kind": "measure", "data_type": "double"}]),
+                         json!([["Jan", 10, 30], ["Feb", 20, 25], ["Mar", 40, 20]])),
+            "format": fmt}])
+    };
+    // the series names below the legend row
+    let ends = |t: &[canvas::TextRun], s: &str| -> Vec<(f32, f32)> {
+        t.iter()
+            .filter(|r| r.text == s && r.y > 20.0)
+            .map(|r| (r.x, r.y))
+            .collect()
+    };
+    let t = texts(&snap(v(json!({}))));
+    assert!(ends(&t, "Target").is_empty(), "off by default");
+    let t = texts(&snap(v(json!({"end_labels": {"show": true}}))));
+    let last_cat = t.iter().find(|r| r.text == "Mar").map(|r| r.x).unwrap();
+    for s in ["Sales", "Target"] {
+        let e = ends(&t, s);
+        assert_eq!(e.len(), 1, "{s}: {t:?}");
+        assert!(e[0].0 > last_cat && e[0].0 < 600.0, "{s} at {:?}", e[0]);
+    }
+    // Sales ends higher than Target: its label sits above
+    assert!(ends(&t, "Sales")[0].1 < ends(&t, "Target")[0].1);
+    let t = texts(&snap(v(
+        json!({"end_labels": {"show": true, "position": "left"}}),
+    )));
+    let first_cat = t.iter().find(|r| r.text == "Jan").map(|r| r.x).unwrap();
+    let e = ends(&t, "Sales");
+    assert!(e.len() == 1 && e[0].0 < first_cat, "{e:?} {first_cat}");
+}
+
+/// R28: a navigator's text alignment (`text.horizontalAlignment` → `styles.*.align`) moves the
+/// labels to the left of their buttons.
+#[test]
+fn navigator_labels_follow_their_alignment() {
+    let nav = |styles: Value| {
+        navigators(json!([
+            {"name": "nav", "type": "bookmarkNavigator", "x": 0, "y": 0, "width": 600, "height": 60,
+             "navigator": {"styles": styles}}
+        ]))
+    };
+    let x = |s: &Value| texts(s).iter().find(|r| r.text == "First").map(|r| r.x).unwrap();
+    let centred = x(&nav(json!({})));
+    let left = x(&nav(json!({"default": {"align": "left"}})));
+    let right = x(&nav(json!({"default": {"align": "right"}})));
+    assert!(left < centred && centred < right, "{left} {centred} {right}");
+    assert!(left < 20.0, "{left}");
+}
+
+/// R26: an axis breaks all its category labels the same way: when one label goes over two
+/// lines, a shorter one that would fit on one ("Jul 25") is broken too.
+#[test]
+fn category_labels_break_alike() {
+    let v = |w: u32| {
+        json!([{"name": "c", "type": "clusteredColumnChart", "x": 0, "y": 0, "width": w, "height": 300,
+            "data": data(json!([{"name": "Month", "role": "Category", "kind": "column", "data_type": "string"},
+                                {"name": "Sales", "role": "Y", "kind": "measure", "data_type": "double"}]),
+                         json!([["Jul 25", 10], ["Septembers 2025", 20], ["Octobers 2025", 30]])),
+            "format": {}}])
+    };
+    let mut wrapped = 0;
+    for w in (160..=600).step_by(20) {
+        let t = texts(&snap(v(w)));
+        if t.iter().any(|r| r.text == "Septembers") {
+            wrapped += 1;
+            assert!(!t.iter().any(|r| r.text == "Jul 25"), "width {w}: {t:?}");
+            assert!(t.iter().any(|r| r.text == "Jul"), "width {w}");
+        }
+    }
+    assert!(wrapped > 0, "no width wraps the labels");
+}
+
+/// R5: a text box's bound number is written in the culture the page is drawn in
+/// (`format_culture`), with its format string's scaling commas after decimals.
+#[test]
+fn text_box_values_follow_the_drawing_culture() {
+    let s = snap(
+        json!([{"name": "tx", "type": "textbox", "x": 10, "y": 10, "width": 300, "height": 120,
+        "text": {"paragraphs": [{"runs": [{"text": "2.30 M€", "bound": "v1", "value": 2_300_000.0,
+                                           "format": "#,0.00,, \"M€\""}]}]}}]),
+    );
+    let run = |culture: Option<&str>| {
+        let fonts = FontBook::bundled_only();
+        let o = RenderOptions {
+            text_dump: true,
+            culture: culture.map(str::to_string),
+            ..opts()
+        };
+        render_page(&s, 0, &HashMap::<String, Vec<u8>>::new(), &fonts, &o)
+            .unwrap()
+            .texts
+            .iter()
+            .map(|r| r.text.clone())
+            .collect::<Vec<_>>()
+            .concat()
+            .split_whitespace()
+            .collect::<String>()
+    };
+    assert!(run(None).contains("2.30M€"), "{}", run(None));
+    let fr = run(Some("fr-FR"));
+    assert!(fr.contains("2,30M€"), "{fr}");
+}
+
+/// R8: a classic card keeps the size, colour and font its report sets for the value and the
+/// category label, and its format string's literal suffix when a precision is set; a new card's
+/// tile drops its outline when `outline.show` is off, takes the fill colour set, and the value's
+/// font family.
+#[test]
+fn cards_keep_their_sizes_suffixes_outline_and_fonts() {
+    let card = |fmt: Value| {
+        snap(
+            json!([{"name": "c", "type": "card", "x": 0, "y": 0, "width": 300, "height": 150,
+            "data": data(json!([{"name": "Score", "role": "Values", "kind": "measure",
+                                 "format_string": "0.0\" pts\""}]), json!([[12.34]])),
+            "format": fmt}]),
+        )
+    };
+    let t = texts(&card(
+        json!({"labels": {"precision": 1, "font_size": 20, "color": "#D01010"},
+                                "category_labels": {"font_size": 9, "color": "#10D010"}}),
+    ));
+    let v = t
+        .iter()
+        .find(|r| r.text.starts_with("12.3"))
+        .unwrap_or_else(|| panic!("{t:?}"));
+    assert_eq!(v.text, "12.3 pts");
+    assert!((v.size - 20.0 * 4.0 / 3.0).abs() < 0.5, "{}", v.size);
+    assert_eq!(v.color, Rgb(0xd0, 0x10, 0x10));
+    let l = t.iter().find(|r| r.text == "Score").unwrap();
+    assert!((l.size - 12.0).abs() < 0.5, "{}", l.size);
+    assert_eq!(l.color, Rgb(0x10, 0xd0, 0x10));
+    let t = texts(&card(json!({"category_labels": {"show": false}})));
+    assert!(!t.iter().any(|r| r.text == "Score"));
+    // the new card
+    let nc = |fmt: Value| {
+        snap(
+            json!([{"name": "n", "type": "cardVisual", "x": 0, "y": 0, "width": 300, "height": 150,
+            "data": data(json!([{"name": "Total", "role": "Data", "kind": "measure"}]), json!([[42.0]])),
+            "format": {"card": fmt}}]),
+        )
+    };
+    let plain = render(&nc(json!({})));
+    let off = render(&nc(json!({"outline": {"show": false}})));
+    assert!(ink(&off) < ink(&plain), "{} {}", ink(&off), ink(&plain));
+    let filled = render(&nc(json!({"fill": {"color": "#D01010"}})));
+    assert!(count_color(&filled, Rgb(0xd0, 0x10, 0x10)) > 10_000);
+    let t = texts(&nc(json!({"value": {"font_family": "Georgia"}})));
+    let v = t
+        .iter()
+        .find(|r| r.text == "42")
+        .unwrap_or_else(|| panic!("{t:?}"));
+    assert!(v.family.starts_with("Georgia"), "{}", v.family);
+}
+
+/// R12: a classic slicer draws its items' background (tiles, list, dropdown box), their text
+/// colour and size, and its header's colour and background.
+#[test]
+fn slicers_take_their_items_and_header_formatting() {
+    let d = data(
+        json!([{"name": "Region", "role": "Values", "kind": "column", "data_type": "string"}]),
+        json!([["North"], ["South"]]),
+    );
+    let sl = |mode: &str, fmt: Value| {
+        let mut v = vis("s1", "slicer", 10.0, 300.0, d.clone());
+        v["slicer"] = json!({"mode": mode});
+        v["format"] = fmt;
+        snap(json!([v]))
+    };
+    let look = json!({"slicer_items": {"background": "#D01010", "color": "#10D010", "font_size": 14},
+                      "slicer_header": {"color": "#1010D0", "background": "#E0E000"}});
+    let bg = Rgb(0xd0, 0x10, 0x10);
+    for mode in ["tiles", "list", "dropdown"] {
+        assert_eq!(count_color(&render(&sl(mode, json!({}))), bg), 0, "{mode}");
+        let img = render(&sl(mode, look.clone()));
+        assert!(count_color(&img, bg) > 500, "{mode}: {}", count_color(&img, bg));
+        assert!(
+            count_color(&img, Rgb(0xe0, 0xe0, 0x00)) > 500,
+            "{mode}: header background"
+        );
+    }
+    let t = texts(&sl("list", look));
+    let north = t.iter().find(|r| r.text == "North").unwrap();
+    assert_eq!(north.color, Rgb(0x10, 0xd0, 0x10));
+    assert!((north.size - 14.0 * 4.0 / 3.0).abs() < 0.5, "{}", north.size);
+    let head = t.iter().find(|r| r.text == "Region").unwrap();
+    assert_eq!(head.color, Rgb(0x10, 0x10, 0xd0));
+}
+
+/// R50: the outside label of a negative bar that reaches the plot's edge goes inside the bar
+/// (or is left out) instead of covering the category name beyond the edge, on column and bar
+/// charts.
+#[test]
+fn outside_labels_of_long_negative_bars_leave_the_category_names_clear() {
+    let rows = json!([["North", 120.0], ["South", -1000.0], ["East", 60.0]]);
+    for t in ["clusteredColumnChart", "clusteredBarChart"] {
+        let v = json!([{"name": "c", "type": t, "x": 0, "y": 0, "width": 480, "height": 260,
+            "data": data(json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
+                                {"name": "Total", "role": "Y", "kind": "measure"}]), rows.clone()),
+            "format": {"labels": {"show": true}}}]);
+        let runs = texts(&snap(v));
+        let find = |s: &str| runs.iter().filter(|r| r.text == s).collect::<Vec<_>>();
+        let names = find("South");
+        assert!(!names.is_empty(), "{t}: no category name");
+        // (the axis's own "-1,000" tick, at the left or the bottom, is not the label)
+        for l in find("-1,000").into_iter().filter(|r| r.x > 60.0 || r.y < 200.0) {
+            for n in &names {
+                let apart = l.x + l.w <= n.x || n.x + n.w <= l.x || l.y + l.h <= n.y || n.y + n.h <= l.y;
+                assert!(
+                    apart,
+                    "{t}: the label at ({}, {}, {}x{}) covers the name at ({}, {}, {}x{})",
+                    l.x, l.y, l.w, l.h, n.x, n.y, n.w, n.h
+                );
+            }
+        }
+    }
+}
+
+/// R52: data-label backgrounds (`labels.enableBackground`, `backgroundColor`,
+/// `backgroundTransparency`, as `format.labels` carries them) are drawn behind the labels.
+#[test]
+fn data_label_backgrounds_are_drawn() {
+    let mut missing = Vec::new();
+    for t in [
+        "clusteredColumnChart",
+        "clusteredBarChart",
+        "lineChart",
+        "funnel",
+        "pieChart",
+    ] {
+        let v = json!([{"name": "c", "type": t, "x": 0, "y": 0, "width": 360, "height": 240,
+            "data": cat_val(),
+            "format": {"labels": {"show": true, "background": true, "background_color": "#00FF00",
+                                  "background_transparency": 0}}}]);
+        let img = render(&snap(v));
+        let pm = tiny_skia::Pixmap::decode_png(&img.png).unwrap();
+        let green = pm
+            .pixels()
+            .iter()
+            .filter(|p| p.green() > 230 && p.red() < 40 && p.blue() < 40)
+            .count();
+        if green <= 20 {
+            missing.push(t);
+        }
+    }
+    assert!(missing.is_empty(), "no label background drawn on {missing:?}");
+}
+
+/// R53: a constant line placed behind the data (`position` back) is drawn under the bars, so
+/// fewer of its pixels show than when it is in front.
+#[test]
+fn constant_lines_behind_the_data_are_drawn_under_the_bars() {
+    for t in [
+        "clusteredColumnChart",
+        "clusteredBarChart",
+        "lineClusteredColumnComboChart",
+    ] {
+        let red = |position: &str| {
+            let v = json!([{"name": "c", "type": t, "x": 0, "y": 0, "width": 360, "height": 240,
+                "data": cat_val(),
+                "format": {"reference_lines": [{"kind": "constant", "axis": "y", "value": 40, "color": "#FF0000",
+                                                "width": 4, "style": "solid", "position": position}]}}]);
+            let img = render(&snap(v));
+            let pm = tiny_skia::Pixmap::decode_png(&img.png).unwrap();
+            pm.pixels()
+                .iter()
+                .filter(|p| p.red() > 200 && p.green() < 60 && p.blue() < 60)
+                .count()
+        };
+        let (front, back) = (red("front"), red("back"));
+        assert!(front > 0, "{t}: no line drawn");
+        assert!(
+            back < front,
+            "{t}: the line behind the data shows as much ({back}) as in front ({front})"
+        );
+    }
+}
+
+/// R51: data labels are drawn above a constant line: where a dashed line crosses a label, the
+/// label's ink stays on top (the reported overlap did not reproduce on these chart types; this
+/// keeps the order as R53 moves lines behind the data).
+#[test]
+fn data_labels_are_drawn_above_constant_lines() {
+    let fonts = FontBook::bundled_only();
+    let o = RenderOptions {
+        text_dump: true,
+        ..opts()
+    };
+    for t in [
+        "clusteredColumnChart",
+        "clusteredBarChart",
+        "lineChart",
+        "areaChart",
+        "lineClusteredColumnComboChart",
+    ] {
+        let chart = |line: Option<f64>| {
+            let lines = line.map_or(json!([]), |v| {
+            json!([{"kind": "constant", "axis": "y", "value": v, "color": "#FF0000", "width": 3, "style": "dashed"}])
+        });
+            let v = json!([{"name": "c", "type": t, "x": 0, "y": 0, "width": 320, "height": 240,
+            "data": data(json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
+                                {"name": "Total", "role": "Y", "kind": "measure"}]),
+                         json!([["North", 800.0], ["South", 430.0]])),
+            "format": {"labels": {"show": true, "font_size": 14}, "reference_lines": lines}}]);
+            render_page(&snap(v), 0, &HashMap::<String, Vec<u8>>::new(), &fonts, &o).unwrap()
+        };
+        let plain = chart(None);
+        let Some(label) = plain.texts.iter().find(|r| r.text == "430").cloned() else {
+            panic!("{t}: no label");
+        };
+        let px = |img: &PageImage| tiny_skia::Pixmap::decode_png(&img.png).unwrap();
+        let base = px(&plain);
+        let s = plain.scale;
+        let mut crossed = 0;
+        let mut covered = 0;
+        // lines from below to above the label's centre: some cross its glyphs
+        for k in 0..12 {
+            let img = chart(Some(430.0 + 20.0 + 6.0 * f64::from(k)));
+            let pm = px(&img);
+            let (x0, y0) = ((label.x * s) as u32, (label.y * s) as u32);
+            let (x1, y1) = (((label.x + label.w) * s) as u32, ((label.y + label.h) * s) as u32);
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let (Some(a), Some(b)) = (base.pixel(x, y), pm.pixel(x, y)) else {
+                        continue;
+                    };
+                    let red = b.red() > 200 && b.green() < 90 && b.blue() < 90;
+                    if red {
+                        crossed += 1;
+                        if u32::from(a.red()) + u32::from(a.green()) + u32::from(a.blue()) < 300 {
+                            covered += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(crossed > 0, "{t}: no line crossed the label");
+        assert_eq!(
+            covered, 0,
+            "{t}: the line covers {covered} pixels of the label's ink"
+        );
+    }
+}
+
+/// A scatter chart's constant line behind the data (`position` back) is drawn under the dots,
+/// so the dot on it hides part of it; in front it stays over the dots.
+#[test]
+fn scatter_lines_behind_the_data_are_drawn_under_the_dots() {
+    let red = Rgb(0xff, 0x00, 0x00);
+    let count = |position: &str| {
+        // Beta's dot (y 9) on the line
+        let v = scatter(json!({"scatter": {"transparency": 0, "bubble_size": 100},
+            "reference_lines": [{"kind": "constant", "axis": "y", "value": 9, "color": "#FF0000",
+                                 "width": 4, "style": "solid", "position": position}]}));
+        count_color(&render(&snap(v)), red)
+    };
+    let (front, back) = (count("front"), count("back"));
+    assert!(front > 0, "no line drawn");
+    assert!(
+        back < front,
+        "the line behind the dots shows as much ({back}) as in front ({front})"
+    );
+}
+
+/// G146: a new card draws its reference labels (`format.card.reference_labels`: title, value,
+/// detail) under its value, in one line each, the value in the value's colour, and hides them
+/// with `reference_label.title.show` / `value.show` / `detail.show` false.
+#[test]
+fn new_card_reference_labels_are_drawn_under_the_value() {
+    let nc = |refl: Value| {
+        snap(
+            json!([{"name": "n", "type": "cardVisual", "x": 0, "y": 0, "width": 300, "height": 150,
+            "data": data(json!([{"name": "Total", "role": "Data", "kind": "measure"}]), json!([[42.0]])),
+            "format": {"card": {"reference_labels": [{"title": "vs last year", "value": "+4.2 %",
+                                                     "detail": "March 2025"}],
+                                "reference_label": refl}}}]),
+        )
+    };
+    let t = texts(&nc(json!({})));
+    let value = t
+        .iter()
+        .find(|r| r.text == "42")
+        .unwrap_or_else(|| panic!("{t:?}"));
+    for part in ["vs last year", "+4.2 %", "March 2025"] {
+        let r = t
+            .iter()
+            .find(|r| r.text == part)
+            .unwrap_or_else(|| panic!("{part}: {t:?}"));
+        assert!(r.y > value.y, "{part} under the value: {} {}", r.y, value.y);
+    }
+    let title = t.iter().find(|r| r.text == "vs last year").unwrap();
+    let val = t.iter().find(|r| r.text == "+4.2 %").unwrap();
+    assert!(val.x > title.x, "the value after its title");
+    let t = texts(&nc(json!({"title": {"show": false}, "detail": {"show": false}})));
+    assert!(
+        !t.iter()
+            .any(|r| r.text == "vs last year" || r.text == "March 2025"),
+        "{t:?}"
+    );
+    assert!(t.iter().any(|r| r.text == "+4.2 %"));
+}
+
+/// A funnel label placed after a bar too thin for it keeps the author's colour when a label
+/// background is set: the chip is its backdrop, not the page.
+#[test]
+fn a_funnel_label_outside_its_bar_keeps_its_colour_on_a_chip() {
+    let fonts = FontBook::bundled_only();
+    let o = RenderOptions {
+        text_dump: true,
+        ..opts()
+    };
+    let v = json!([{"name": "c", "type": "funnel", "x": 0, "y": 0, "width": 360, "height": 240,
+        "data": data(json!([{"name": "Stage", "role": "Category", "kind": "column", "data_type": "string"},
+                            {"name": "Total", "role": "Y", "kind": "measure"}]),
+                     json!([["Lead", 90000.0], ["Won", 217.0]])),
+        "format": {"labels": {"show": true, "color": "#C00000", "display_units": 1, "background": true,
+                              "background_color": "#FFFF00", "background_transparency": 0}}}]);
+    let img = render_page(&snap(v), 0, &HashMap::<String, Vec<u8>>::new(), &fonts, &o).unwrap();
+    let Some(label) = img.texts.iter().find(|r| r.text == "217") else {
+        panic!(
+            "no label: {:?}",
+            img.texts.iter().map(|r| &r.text).collect::<Vec<_>>()
+        );
+    };
+    assert_eq!(label.color, Rgb(0xC0, 0, 0), "{label:?}");
+}
+
+/// Power BI Desktop 2.160.1151.0 marks a combo's secondary axis ticks with short strokes inside
+/// the plot while the value axis gridlines are on, whatever colour the axis labels take (white
+/// labels keep them), and draws none with the gridlines off (`gridlineShow` false).
+#[test]
+fn combo_secondary_ticks_follow_the_gridlines() {
+    let fonts = FontBook::bundled_only();
+    let o = RenderOptions {
+        text_dump: true,
+        ..opts()
+    };
+    let ticks = |f: Value| -> usize {
+        let mut doc = combo(&[0.4, -0.3, 0.2, 0.1]);
+        doc["report"]["pages"][0]["visuals"][0]["format"] = f;
+        let img = render_page(&doc, 0, &HashMap::<String, Vec<u8>>::new(), &fonts, &o).unwrap();
+        // the right axis labels start 9 px right of the plot; the strokes end at the plot's edge
+        let lx = img
+            .texts
+            .iter()
+            .filter(|r| r.x > 480.0)
+            .map(|r| r.x)
+            .fold(f32::MAX, f32::min);
+        assert!(lx < f32::MAX, "no right axis labels");
+        let s = img.scale;
+        let pm = tiny_skia::Pixmap::decode_png(&img.png).unwrap();
+        let (x0, x1) = (((lx - 16.0) * s) as u32, ((lx - 8.0) * s) as u32);
+        (0..pm.height())
+            .flat_map(|y| (x0..x1).map(move |x| (x, y)))
+            .filter(|(x, y)| {
+                pm.pixel(*x, *y)
+                    .is_some_and(|p| p.red() < 245 || p.green() < 245 || p.blue() < 245)
+            })
+            .count()
+    };
+    let white = json!({"y2_axis": {"labels_color": "#FFFFFF"}});
+    assert!(
+        ticks(white) > 0,
+        "white labels keep the strokes while the gridlines show"
+    );
+    let off = json!({"y_axis": {"gridlines": false}, "y2_axis": {"labels_color": "#FFFFFF"}});
+    assert_eq!(ticks(off), 0, "no strokes without gridlines");
+}
+
+/// A column chart with both axes hidden lays its categories edge to edge, as Power BI Desktop
+/// 2.160.1151.0 does (no outer padding: on a 92 × 40 visual it shows four of five regions,
+/// about 21.6 px each, and scrolls to the fifth); with the axes it keeps its outer padding.
+#[test]
+fn a_column_chart_without_axes_lays_its_bars_edge_to_edge() {
+    let rows = json!([["A", 30.0], ["B", 50.0], ["C", 70.0], ["D", 60.0], ["E", 40.0]]);
+    let bars = |w: f64, h: f64, hide: bool| -> Vec<(u32, u32)> {
+        let format = if hide {
+            json!({"x_axis": {"show": false}, "y_axis": {"show": false}, "title": {"show": false}})
+        } else {
+            json!({"title": {"show": false}})
+        };
+        let v = json!([{"name": "c", "type": "clusteredColumnChart", "x": 0, "y": 0, "width": w, "height": h,
+            "data": data(json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
+                                {"name": "Total", "role": "Y", "kind": "measure"}]), rows.clone()),
+            "format": format}]);
+        let img = render(&snap(v));
+        let pm = tiny_skia::Pixmap::decode_png(&img.png).unwrap();
+        let s = img.scale;
+        let coloured = |x: u32| {
+            (0..((h as f32 * s) as u32)).any(|y| {
+                pm.pixel(x, y).is_some_and(|p| {
+                    let (r, g, b) = (p.red(), p.green(), p.blue());
+                    r.max(g).max(b) - r.min(g).min(b) > 60
+                })
+            })
+        };
+        let mut out = Vec::new();
+        let mut start = None;
+        for x in 0..=((w as f32 * s) as u32) {
+            match (coloured(x), start) {
+                (true, None) => start = Some(x),
+                (false, Some(a)) => {
+                    out.push((a, x));
+                    start = None;
+                }
+                _ => {}
+            }
+        }
+        out
+    };
+    let small = bars(92.0, 40.0, true);
+    assert_eq!(small.len(), 4, "{small:?}");
+    // the first bar starts at the plot's edge, the visual's padding only
+    // (Desktop: 5.3 px on a 200 × 150 visual, the last bar ending 6 px before its edge)
+    let shown = bars(200.0, 150.0, true);
+    let s = opts().scale;
+    assert!(shown.first().is_some_and(|b| (b.0 as f32) < 8.0 * s), "{shown:?}");
+    assert!(
+        shown.last().is_some_and(|b| (b.1 as f32) > 192.0 * s),
+        "{shown:?}"
+    );
+}
+
+/// Power BI Desktop 2.160.1151.0 (2026-12-04, a stacked column bridge chart whose cost and total
+/// series ask for `labelPosition` OutsideEnd): a stacked chart has no position outside its
+/// segments, so Desktop drew those labels in the middle of each segment, as with no position.
+#[test]
+fn stacked_labels_asked_outside_are_drawn_in_their_segment() {
+    let ys = |pos: &str| {
+        let v = json!([{"name": "w", "type": "columnChart", "x": 0, "y": 0, "width": 600, "height": 320,
+            "data": data(json!([{"name": "Step", "role": "Category", "kind": "column", "data_type": "string"},
+                                {"name": "Base", "role": "Y", "kind": "measure"},
+                                {"name": "Cost", "role": "Y", "kind": "measure"}]),
+                         json!([["a", 0.0, 90.0], ["b", 50.0, 40.0], ["c", 20.0, 30.0]])),
+            "format": {"labels": {"show": true, "position": pos}, "legend": {"show": false}}}]);
+        let mut out: Vec<(String, i32)> = texts(&snap(v))
+            .into_iter()
+            .filter(|r| ["90", "40", "30", "50", "20"].contains(&r.text.as_str()))
+            .map(|r| (r.text, r.y.round() as i32))
+            .collect();
+        out.sort();
+        out
+    };
+    let centre = ys("insideCenter");
+    assert!(centre.len() >= 5, "{centre:?}");
+    assert_eq!(ys("outsideEnd"), centre);
+}
+
+/// Power BI Desktop 2.160.1151.0 (2026-12-04): inside-end labels of clustered columns 33 px wide
+/// ("88,5%", 8 pt, 29 px of text) were cut to "88,…"; the same chart 900 px wide (43 px columns)
+/// drew them whole, and so did labels of 21 px in the 33 px columns. A label has the column's
+/// width less a margin on each side.
+#[test]
+fn inside_column_labels_keep_a_margin_to_the_column_edges() {
+    let labels = |w: f64| {
+        let rows: Vec<Value> = ["a", "b", "c", "d"]
+            .iter()
+            .map(|c| json!([c, 0.885, 0.911, 0.984]))
+            .collect();
+        let m = |n: &str| json!({"name": n, "role": "Y", "kind": "measure", "format_string": "0.0%"});
+        let v = json!([{"name": "c", "type": "clusteredColumnChart", "x": 0, "y": 0, "width": w, "height": 210,
+            "data": data(json!([{"name": "Line", "role": "Category", "kind": "column", "data_type": "string"},
+                                m("A"), m("P"), m("Q")]), Value::Array(rows)),
+            "format": {"labels": {"show": true, "position": "insideEnd", "font_size": 8},
+                       "legend": {"show": false}, "y_axis": {"show": false}}}]);
+        texts(&snap(v))
+            .into_iter()
+            .map(|r| r.text)
+            .filter(|t| t.contains('%') || t.contains('…'))
+            .collect::<Vec<_>>()
+    };
+    let narrow = labels(640.0);
+    assert!(
+        narrow.len() == 12 && narrow.iter().all(|t| t.ends_with('…')),
+        "{narrow:?}"
+    );
+    let wide = labels(900.0);
+    assert!(
+        wide.len() == 12 && wide.iter().all(|t| t.ends_with('%')),
+        "{wide:?}"
+    );
+}
+
+/// Power BI Desktop 2.160.1151.0 (2026-12-04): the data labels of 100 % stacked bar and column
+/// charts were white and 10.8 px whatever the visual set (a colour for the whole visual or per
+/// series, a font size), where a stacked bar chart with the same objects drew them as set.
+#[test]
+fn hundred_percent_charts_draw_white_labels_of_their_own_size() {
+    let label_of = |t: &str| {
+        let v = json!([{"name": "s", "type": t, "x": 0, "y": 0, "width": 600, "height": 240,
+            "data": data(json!([{"name": "Line", "role": "Category", "kind": "column", "data_type": "string"},
+                                {"name": "A", "role": "Y", "kind": "measure", "format_string": "0%"},
+                                {"name": "B", "role": "Y", "kind": "measure", "format_string": "0%"}]),
+                         json!([["a", 0.7, 0.3], ["b", 0.6, 0.4]])),
+            "format": {"labels": {"show": true, "color": "#101214", "font_size": 9, "precision": 0},
+                       "series_labels": [{"column": 1, "color": "#101214"}],
+                       "legend": {"show": false}}}]);
+        texts(&snap(v))
+            .into_iter()
+            .find(|r| r.text == "70%")
+            .map(|r| (r.color, (r.size * 10.0).round() / 10.0))
+    };
+    assert_eq!(
+        label_of("hundredPercentStackedBarChart"),
+        Some((Rgb::WHITE, 10.8))
+    );
+    assert_eq!(
+        label_of("hundredPercentStackedColumnChart"),
+        Some((Rgb::WHITE, 10.8))
+    );
+    let (c, px) = label_of("barChart").unwrap();
+    assert_eq!(c, Rgb(0x10, 0x12, 0x14));
+    assert_eq!(px, 12.0);
+}
+
+/// Power BI Desktop 2.160.1151.0 (2026-12-04): a BIcraft Spec visual drawn in containers 8, 10,
+/// 12, 14, 16 and 20 px tall (the same full-height spec, no padding): the 8 px one showed
+/// nothing, the next ones only their lower part, the drawing pushed down by about 17.3 px less
+/// the height and cut at the container's bottom; 20 px and taller were whole.
+#[test]
+fn a_short_bicraft_visual_shows_only_the_lower_part_desktop_shows() {
+    let red_rows = |h: f64| {
+        let v = json!({"name": "s", "type": "bicraftSpecVisual7F3A9C2E5B1D4E6F8A0C2B4D",
+            "x": 0, "y": 0, "width": 200, "height": h,
+            "spec": {"version": 1, "padding": 0, "legend": false,
+                     "x": {"scale": "linear", "min": 0, "max": 1, "axis": false, "grid": false},
+                     "y": {"scale": "linear", "min": 0, "max": 1, "axis": false, "grid": false},
+                     "marks": [{"type": "rect", "x": {"value": 0}, "x2": {"value": 1},
+                                "y": {"value": 0}, "y2": {"value": 1}, "color": "#FF0000"},
+                               {"type": "rule", "x": "value", "color": "#000000"}]},
+            "fields": [{"role": "values", "kind": "measure", "name": "T"}],
+            "format": {"title": {"show": false}, "padding": {"top": 0, "bottom": 0, "left": 0, "right": 0}},
+            "data": data(json!([{"name": "T", "role": "values", "kind": "measure"}]), json!([[0.5]]))});
+        let fonts = FontBook::bundled_only();
+        let o = RenderOptions { raw: true, ..opts() };
+        let img = render_page(
+            &snap(json!([v])),
+            0,
+            &HashMap::<String, Vec<u8>>::new(),
+            &fonts,
+            &o,
+        )
+        .unwrap();
+        (0..h as usize)
+            .filter(|y| {
+                let i = (y * img.width as usize + 50) * 4;
+                img.rgba[i] > 200 && img.rgba[i + 1] < 80
+            })
+            .collect::<Vec<usize>>()
+    };
+    assert!(red_rows(8.0).is_empty(), "{:?}", red_rows(8.0));
+    let twelve = red_rows(12.0);
+    assert!(!twelve.is_empty() && twelve.iter().all(|y| *y >= 5), "{twelve:?}");
+    assert_eq!(red_rows(24.0).first(), Some(&0));
 }

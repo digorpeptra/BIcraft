@@ -1,6 +1,6 @@
 //! DirectQuery tables read from their sources (`view.set_direct_query`, `preview_dq.rs`) over a
 //! fake Snowflake account (`testsupport/fake_snowflake.rs`, synthetic rows): a visual evaluates
-//! from the source with the model's columns selected, its filters fold into the statement where
+//! from the source with the columns it needs selected, its filters fold into the statement where
 //! that cannot change the answer, the row cap refuses, a connector not allowed keeps "not
 //! evaluated: DirectQuery" without any request, and a refresh reads the source again.
 
@@ -198,7 +198,7 @@ fn a_direct_query_table_is_read_from_its_source_with_its_filters_folded() {
     assert_eq!(r["tables"][0]["table"], "Orders", "{r}");
     assert_eq!(r["tables"][0]["queried"], true, "{r}");
 
-    // The whole table, the model's columns only.
+    // The whole table, the columns the visual needs only (G141).
     let d = data(&s, &all);
     assert_eq!(
         amounts(&d),
@@ -208,7 +208,10 @@ fn a_direct_query_table_is_read_from_its_source_with_its_filters_folded() {
     assert_eq!(d["direct_query"]["live"], true, "{d}");
     assert_eq!(d["direct_query"]["tables"][0]["table"], "Orders", "{d}");
     assert!(
-        server.statements().iter().any(|q| q == SELECT),
+        server
+            .statements()
+            .iter()
+            .any(|q| q == "SELECT \"REGION\", \"AMOUNT\" FROM \"SALES\".\"PUBLIC\".\"ORDERS\""),
         "{:?}",
         server.statements()
     );
@@ -220,7 +223,9 @@ fn a_direct_query_table_is_read_from_its_source_with_its_filters_folded() {
         [("North".to_string(), 20.0), ("South".to_string(), 40.0)],
         "{d}"
     );
-    let filtered = format!("{SELECT} WHERE \"QTY\" >= ?");
+    let filtered =
+        "SELECT \"QTY\", \"REGION\", \"AMOUNT\" FROM \"SALES\".\"PUBLIC\".\"ORDERS\" WHERE \"QTY\" >= ?"
+            .to_string();
     assert!(
         server.statements().contains(&filtered),
         "{:?}",

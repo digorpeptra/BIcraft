@@ -67,6 +67,18 @@ pub struct Conn {
     io: BufReader<Inner>,
     max_message: usize,
     max_value: usize,
+    /// The last message's body; its allocation is reused.
+    buf: Vec<u8>,
+}
+
+/// A data row's decoding: its values or the row's own error.
+type Decoded = Result<Vec<RemoteValue>, ConnectError>;
+
+/// A message read by [`Conn::next_reply`].
+enum Reply {
+    Message(Backend),
+    /// A data row decoded in place.
+    Row(Decoded),
 }
 
 /// The first result set of a query.
@@ -74,6 +86,21 @@ pub struct Conn {
 pub struct ResultSet {
     pub columns: Vec<RemoteColumn>,
     pub rows: Vec<Vec<RemoteValue>>,
+}
+
+/// Receives each row of a query's first result set as it arrives, with the set's columns. An
+/// error it returns stops the read; the connection is then in the middle of an answer and must
+/// not be reused.
+pub type RowSink<'a> = &'a mut dyn FnMut(&[RemoteColumn], Vec<RemoteValue>) -> Result<(), ConnectError>;
+
+impl ResultSet {
+    /// A sink that keeps every row.
+    fn keep(&mut self) -> impl FnMut(&[RemoteColumn], Vec<RemoteValue>) -> Result<(), ConnectError> + '_ {
+        |_, row| {
+            self.rows.push(row);
+            Ok(())
+        }
+    }
 }
 
 fn network(message: impl Into<String>) -> ConnectError {
@@ -174,6 +201,7 @@ pub fn open(t: &Target<'_>) -> Result<Conn, ConnectError> {
         io: BufReader::with_capacity(64 << 10, inner),
         max_message: t.max_message,
         max_value: t.max_value,
+        buf: Vec::new(),
     };
     c.send(&proto::startup(&[
         ("user", t.user),
@@ -208,8 +236,32 @@ impl Conn {
     }
 
     fn next(&mut self) -> Result<Backend, ConnectError> {
-        let m = proto::read_message(&mut self.io, self.max_message)?;
-        Backend::parse(&m)
+        Ok(match self.next_reply(None)? {
+            Reply::Message(m) => m,
+            Reply::Row(_) => return Err(protocol("a data row was decoded unasked")),
+        })
+    }
+
+    /// The next message; with `row`, a data row is decoded in place with those fields and
+    /// formats (its decoding error, or its values).
+    fn next_reply(&mut self, row: Option<(&[Field], &[i16])>) -> Result<Reply, ConnectError> {
+        let mut body = std::mem::take(&mut self.buf);
+        let read = proto::read_message_into(&mut self.io, self.max_message, &mut body);
+        let reply = match (read, row) {
+            (Ok(b'D'), Some((fields, formats))) => self.decode_row(fields, formats, &body).map(Reply::Row),
+            (Ok(tag), _) => {
+                let m = proto::Message { tag, body };
+                let parsed = Backend::parse(&m);
+                body = m.body;
+                parsed.map(Reply::Message)
+            }
+            (Err(e), _) => Err(e),
+        };
+        // a large message's allocation is not kept
+        if body.capacity() <= 1 << 20 {
+            self.buf = body;
+        }
+        reply
     }
 
     fn authenticate(&mut self, user: &str, password: &str, encrypted: bool) -> Result<(), ConnectError> {
@@ -302,40 +354,57 @@ impl Conn {
         Err(protocol("the server sent too many startup messages"))
     }
 
-    fn decode_row(
-        &self,
-        fields: &[Field],
-        formats: &[i16],
-        values: Vec<Option<Vec<u8>>>,
-    ) -> Result<Vec<RemoteValue>, ConnectError> {
-        if values.len() != fields.len() {
-            return Err(protocol("a row does not have its description's columns"));
+    /// A data row's values: the body's framing error, else the row's own (a row of another
+    /// width, a value over the cap, a value that does not decode: the first in order) or its
+    /// values.
+    fn decode_row(&self, fields: &[Field], formats: &[i16], body: &[u8]) -> Result<Decoded, ConnectError> {
+        let mut values = Vec::with_capacity(fields.len());
+        let mut count = 0usize;
+        let mut first: Option<ConnectError> = None;
+        proto::data_row(body, &mut |v| {
+            let at = count;
+            count = count.saturating_add(1);
+            if first.is_some() {
+                return;
+            }
+            let (Some(f), Some(fmt)) = (fields.get(at), formats.get(at)) else {
+                return;
+            };
+            match self.decode_value(f, *fmt, v) {
+                Ok(v) => values.push(v),
+                Err(e) => first = Some(e),
+            }
+        })?;
+        if count != fields.len() {
+            return Ok(Err(protocol("a row does not have its description's columns")));
         }
-        values
-            .into_iter()
-            .zip(fields)
-            .zip(formats)
-            .map(|((v, f), fmt)| match v {
-                None => Ok(RemoteValue::Null),
-                Some(b) if b.len() > self.max_value => Err(ConnectError::new(
-                    ConnectErrorKind::Limit,
-                    format!(
-                        "PostgreSQL: a value of column `{}` is larger than the cap",
-                        f.name
-                    ),
-                )),
-                Some(b) => types::decode(f.type_oid, *fmt, &b).map_err(|e| {
-                    ConnectError::new(
-                        ConnectErrorKind::DataSource,
-                        format!("PostgreSQL: {e} (column `{}`)", f.name),
-                    )
-                }),
-            })
-            .collect()
+        Ok(match first {
+            Some(e) => Err(e),
+            None => Ok(values),
+        })
+    }
+
+    fn decode_value(&self, f: &Field, fmt: i16, v: Option<&[u8]>) -> Result<RemoteValue, ConnectError> {
+        match v {
+            None => Ok(RemoteValue::Null),
+            Some(b) if b.len() > self.max_value => Err(ConnectError::new(
+                ConnectErrorKind::Limit,
+                format!(
+                    "PostgreSQL: a value of column `{}` is larger than the cap",
+                    f.name
+                ),
+            )),
+            Some(b) => types::decode(f.type_oid, fmt, b).map_err(|e| {
+                ConnectError::new(
+                    ConnectErrorKind::DataSource,
+                    format!("PostgreSQL: {e} (column `{}`)", f.name),
+                )
+            }),
+        }
     }
 
     /// Reads to `ReadyForQuery` after an error, keeping the connection usable.
-    fn drain(&mut self, error: ConnectError) -> Result<ResultSet, ConnectError> {
+    fn drain<T>(&mut self, error: ConnectError) -> Result<T, ConnectError> {
         for _ in 0..1_000_000 {
             if let Backend::ReadyForQuery(_) = self.next()? {
                 return Err(error);
@@ -347,41 +416,64 @@ impl Conn {
     /// A simple query: the first result set (values in text format), at most `max_rows` rows
     /// (more is [`ConnectErrorKind::Limit`]; the connection is then not reused).
     pub fn simple_query(&mut self, sql: &str, max_rows: usize) -> Result<ResultSet, ConnectError> {
+        let mut out = ResultSet::default();
+        let columns = self.simple_query_each(sql, max_rows, &mut out.keep())?;
+        out.columns = columns;
+        Ok(out)
+    }
+
+    /// [`Conn::simple_query`] handing each row to `sink` as it arrives: the columns.
+    pub fn simple_query_each(
+        &mut self,
+        sql: &str,
+        max_rows: usize,
+        sink: RowSink<'_>,
+    ) -> Result<Vec<RemoteColumn>, ConnectError> {
         self.send(&proto::query(sql)?)?;
         let mut fields: Option<Vec<Field>> = None;
         let mut formats: Vec<i16> = Vec::new();
         let mut collecting = false;
-        let mut out = ResultSet::default();
+        let mut columns: Vec<RemoteColumn> = Vec::new();
+        let mut count = 0usize;
         let mut error: Option<ConnectError> = None;
         loop {
-            match self.next()? {
+            let row = match &fields {
+                Some(f) if collecting => Some((f.as_slice(), formats.as_slice())),
+                _ => None,
+            };
+            let message = match self.next_reply(row)? {
+                Reply::Message(m) => m,
+                Reply::Row(row) => {
+                    if count >= max_rows {
+                        return Err(ConnectError::new(
+                            ConnectErrorKind::Limit,
+                            format!("PostgreSQL: the query returned more than {max_rows} rows"),
+                        ));
+                    }
+                    match row {
+                        Ok(r) => {
+                            count += 1;
+                            sink(&columns, r)?;
+                        }
+                        Err(e) if e.kind == ConnectErrorKind::DataSource => {
+                            collecting = false;
+                            error.get_or_insert(e);
+                        }
+                        Err(e) => return Err(e),
+                    }
+                    continue;
+                }
+            };
+            match message {
                 Backend::RowDescription(f) => {
                     if fields.is_none() {
                         formats = f.iter().map(|x| x.format).collect();
-                        out.columns = f.iter().map(|x| types::column(&x.name, x.type_oid)).collect();
+                        columns = f.iter().map(|x| types::column(&x.name, x.type_oid)).collect();
                         fields = Some(f);
                         collecting = true;
                     }
                 }
-                Backend::DataRow(values) => {
-                    if collecting && let Some(f) = &fields {
-                        if out.rows.len() >= max_rows {
-                            return Err(ConnectError::new(
-                                ConnectErrorKind::Limit,
-                                format!("PostgreSQL: the query returned more than {max_rows} rows"),
-                            ));
-                        }
-                        let row = self.decode_row(f, &formats, values);
-                        match row {
-                            Ok(r) => out.rows.push(r),
-                            Err(e) if e.kind == ConnectErrorKind::DataSource => {
-                                collecting = false;
-                                error.get_or_insert(e);
-                            }
-                            Err(e) => return Err(e),
-                        }
-                    }
-                }
+                Backend::DataRow(_) => {}
                 Backend::CommandComplete(_) => collecting = false,
                 Backend::Error(e) => {
                     error.get_or_insert(server_error(&e));
@@ -409,7 +501,7 @@ impl Conn {
                 "PostgreSQL: the statement returned no rows",
             ));
         }
-        Ok(out)
+        Ok(columns)
     }
 
     /// The row description of `sql`, prepared as the unnamed statement but not run.
@@ -455,53 +547,70 @@ impl Conn {
 
     /// An extended query: `sql` described, then run with each column in binary format when
     /// BIcraft reads that type's binary form; at most `max_rows` rows (more is
-    /// [`ConnectErrorKind::Limit`]).
+    /// [`ConnectErrorKind::Limit`]; the connection is then not reused).
+    ///
+    /// `Execute` asks for every row and the cap is counted here: a row count in `Execute` tells
+    /// the server the portal may be suspended, and PostgreSQL then never plans the query in
+    /// parallel (its documentation, *When Can Parallel Query Be Used?*).
     pub fn extended_query(&mut self, sql: &str, max_rows: usize) -> Result<ResultSet, ConnectError> {
+        let mut out = ResultSet::default();
+        let columns = self.extended_query_each(sql, max_rows, &mut out.keep())?;
+        out.columns = columns;
+        Ok(out)
+    }
+
+    /// [`Conn::extended_query`] handing each row to `sink` as it arrives: the columns.
+    pub fn extended_query_each(
+        &mut self,
+        sql: &str,
+        max_rows: usize,
+        sink: RowSink<'_>,
+    ) -> Result<Vec<RemoteColumn>, ConnectError> {
         let fields = self.describe(sql)?;
         let formats: Vec<i16> = fields
             .iter()
             .map(|f| i16::from(types::binary(f.type_oid)))
             .collect();
-        let limit = max_rows
-            .checked_add(1)
-            .and_then(|n| i32::try_from(n).ok())
-            .unwrap_or(0);
         let mut msg = proto::bind(&formats)?;
-        msg.extend_from_slice(&proto::execute(limit)?);
+        msg.extend_from_slice(&proto::execute(0)?);
         msg.extend_from_slice(&proto::sync());
         self.send(&msg)?;
-        let mut out = ResultSet {
-            columns: fields
-                .iter()
-                .map(|f| types::column(&f.name, f.type_oid))
-                .collect(),
-            rows: Vec::new(),
-        };
+        let columns: Vec<RemoteColumn> = fields
+            .iter()
+            .map(|f| types::column(&f.name, f.type_oid))
+            .collect();
+        let mut count = 0usize;
         let mut error = None;
         loop {
-            match self.next()? {
-                Backend::BindComplete
-                | Backend::CommandComplete(_)
-                | Backend::EmptyQuery
-                | Backend::Notice(_)
-                | Backend::ParameterStatus { .. }
-                | Backend::Notification => {}
-                Backend::DataRow(values) => {
-                    if error.is_some() {
-                        continue;
-                    }
-                    if out.rows.len() >= max_rows {
+            let row = error.is_none().then_some((fields.as_slice(), formats.as_slice()));
+            let message = match self.next_reply(row)? {
+                Reply::Message(m) => m,
+                Reply::Row(row) => {
+                    if count >= max_rows {
                         return Err(ConnectError::new(
                             ConnectErrorKind::Limit,
                             format!("PostgreSQL: the query returned more than {max_rows} rows"),
                         ));
                     }
-                    match self.decode_row(&fields, &formats, values) {
-                        Ok(r) => out.rows.push(r),
+                    match row {
+                        Ok(r) => {
+                            count += 1;
+                            sink(&columns, r)?;
+                        }
                         Err(e) if e.kind == ConnectErrorKind::DataSource => error = Some(e),
                         Err(e) => return Err(e),
                     }
+                    continue;
                 }
+            };
+            match message {
+                Backend::BindComplete
+                | Backend::CommandComplete(_)
+                | Backend::EmptyQuery
+                | Backend::Notice(_)
+                | Backend::ParameterStatus { .. }
+                | Backend::Notification
+                | Backend::DataRow(_) => {}
                 Backend::PortalSuspended => {
                     let e = ConnectError::new(
                         ConnectErrorKind::Limit,
@@ -523,7 +632,7 @@ impl Conn {
         }
         match error {
             Some(e) => Err(e),
-            None => Ok(out),
+            None => Ok(columns),
         }
     }
 }

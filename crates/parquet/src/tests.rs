@@ -299,3 +299,34 @@ fn empty_file_has_columns_and_no_rows() {
     assert_eq!(doc.rows, 0);
     assert_eq!(doc.columns.len(), 1);
 }
+
+#[test]
+fn first_rows_read_only_the_groups_they_need() {
+    let ids: Vec<Option<i64>> = (0..10_000).map(Some).collect();
+    let f = File::new()
+        .group_rows(1000)
+        .page_rows(100)
+        .column(C::int64("id", ids))
+        .to_bytes();
+    // the whole file is over the row cap; its first rows are not
+    let caps = Caps {
+        max_rows: 2500,
+        ..Caps::default()
+    };
+    assert!(matches!(read(&f, &caps), Err(Error::Limit(_))));
+    let mut r = crate::Reader::open(&f[..], &caps).unwrap();
+    assert_eq!(r.rows(), 10_000);
+    assert_eq!(r.groups().len(), 10);
+    let doc = r.read_rows(Some(2050)).unwrap();
+    assert_eq!(doc.rows, 2050);
+    assert_eq!(doc.columns[0].values.len(), 2050);
+    assert_eq!(doc.columns[0].values[2049], crate::Value::Int(2049));
+    // a file on disk reads the same
+    let dir = std::env::temp_dir().join(format!("bicraft-parquet-src-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("f.parquet");
+    std::fs::write(&path, &f).unwrap();
+    let mut r = crate::Reader::open(crate::FileSource::open(&path).unwrap(), &caps).unwrap();
+    assert_eq!(r.read_rows(Some(2050)).unwrap(), doc);
+    let _ = std::fs::remove_dir_all(&dir);
+}

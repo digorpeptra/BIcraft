@@ -57,6 +57,9 @@
 //!   - `{icons: {field, cases: [{…, icon}] | preset + thresholds: [low, high], else?, position?:
 //!     before|after|only, align?: top|middle|bottom}}`. Presets: circles, traffic, triangles,
 //!     symbols, flags, stars, arrows.
+//!   - `{icon_url: {field, position?, align?: top|middle (default)|bottom}}`: Icons with Format
+//!     style Field value, each cell's icon the image URL the field gives (a measure with the
+//!     Image URL category; docs/formats/value-styles.md records what Desktop draws).
 //!   - `{data_bars: {positive?, negative?, axis?, reverse?, show_bar_only?, min?, max?}}`.
 //!   - `{web_url: {field}}`.
 //!
@@ -425,7 +428,7 @@ fn parse_target(
     let fam = family(vt);
     let default = match rule_kind {
         "data_bars" => "data_bars",
-        "icons" => "icon",
+        "icons" | "icon_url" => "icon",
         "web_url" => "web_url",
         _ => match fam {
             Family::Table => "background",
@@ -552,6 +555,12 @@ enum Rule {
         layout: String,
         align: String,
     },
+    /// Icons, Format style Field value: each cell's icon is the image URL a field gives.
+    IconUrl {
+        field: FieldRef,
+        layout: String,
+        align: String,
+    },
     DataBars {
         positive: String,
         negative: String,
@@ -573,6 +582,7 @@ impl Rule {
             Self::Rules { .. } => "rules",
             Self::FieldValue { .. } => "field_value",
             Self::Icons { .. } => "icons",
+            Self::IconUrl { .. } => "icon_url",
             Self::DataBars { .. } => "data_bars",
             Self::WebUrl { .. } => "web_url",
         }
@@ -584,6 +594,7 @@ impl Rule {
             | Self::Rules { field, .. }
             | Self::FieldValue { field }
             | Self::Icons { field, .. }
+            | Self::IconUrl { field, .. }
             | Self::WebUrl { field } => Some(field),
             Self::DataBars { .. } => None,
         }
@@ -702,6 +713,12 @@ fn render(rule: &Rule, kind: PropKind) -> Result<Value, String> {
         } => json!({
             "kind": "Icon",
             "value": {"expr": conditional(field, cases, default.as_ref())?},
+            "layout": literal(quote(layout)),
+            "verticalAlignment": literal(quote(align)),
+        }),
+        Rule::IconUrl { field, layout, align } => json!({
+            "kind": "Icon",
+            "value": {"expr": field_expr(field)?},
             "layout": literal(quote(layout)),
             "verticalAlignment": literal(quote(align)),
         }),
@@ -1183,7 +1200,7 @@ fn parse_rule(v: &Value, ctx: &Ctx<'_>, what: &str) -> Result<(Rule, Option<Prop
     let o = obj(v, what)?;
     if o.len() != 1 {
         return Err(format!(
-            "{what} must have exactly one of gradient, rules, field_value, icons, data_bars, web_url"
+            "{what} must have exactly one of gradient, rules, field_value, icons, icon_url, data_bars, web_url"
         ));
     }
     let (k, x) = o.iter().next().ok_or("internal: empty rule")?;
@@ -1192,6 +1209,16 @@ fn parse_rule(v: &Value, ctx: &Ctx<'_>, what: &str) -> Result<(Rule, Option<Prop
         "gradient" => (parse_gradient(x, ctx, &w)?, None),
         "rules" => (parse_rules(x, ctx, &w)?, None),
         "icons" => (parse_icons(x, ctx, &w)?, None),
+        "icon_url" => {
+            let fo = obj(x, &w)?;
+            check_keys(fo, &["field", "position", "align"], &w)?;
+            let rule = Rule::IconUrl {
+                field: rule_field(fo, ctx, false, &w)?,
+                layout: enum_param(fo, "position", POSITIONS, "Before", &w)?,
+                align: enum_param(fo, "align", ALIGNS, "Middle", &w)?,
+            };
+            (rule, None)
+        }
         "data_bars" => (parse_bars(x, &w)?, None),
         "field_value" | "web_url" => {
             let fo = obj(x, &w)?;
@@ -1219,7 +1246,7 @@ fn parse_rule(v: &Value, ctx: &Ctx<'_>, what: &str) -> Result<(Rule, Option<Prop
         }
         _ => {
             return Err(format!(
-                "{what}: `{k}` is not gradient, rules, field_value, icons, data_bars or web_url"
+                "{what}: `{k}` is not gradient, rules, field_value, icons, icon_url, data_bars or web_url"
             ));
         }
     })
@@ -1231,7 +1258,7 @@ fn fits(rule: &Rule, kind: PropKind) -> bool {
         Rule::Gradient { .. } | Rule::Rules { .. } => kind == PropKind::Color,
         Rule::FieldValue { .. } => matches!(kind, PropKind::Color | PropKind::Plain),
         Rule::WebUrl { .. } => kind == PropKind::Plain,
-        Rule::Icons { .. } => kind == PropKind::Icon,
+        Rule::Icons { .. } | Rule::IconUrl { .. } => kind == PropKind::Icon,
         Rule::DataBars { .. } => kind == PropKind::Bars,
     }
 }
@@ -1293,7 +1320,10 @@ fn container_item(
     if o.get("apply_to").is_some_and(|v| !v.is_null()) {
         return Err(format!("{what}.apply_to does not apply to {name}"));
     }
-    if matches!(rule, Some(Rule::DataBars { .. } | Rule::Icons { .. })) {
+    if matches!(
+        rule,
+        Some(Rule::DataBars { .. } | Rule::Icons { .. } | Rule::IconUrl { .. })
+    ) {
         return Err(format!("{what}: {name} takes gradient, rules or field_value"));
     }
     let selectors = vec![Value::Null];
@@ -1411,7 +1441,24 @@ fn parse_item(item: &Value, i: usize, ctx: &Ctx<'_>, ops: &mut Ops) -> Result<It
             }
         }
     };
-    let query_ref = series.as_ref().map(|(_, r)| r.clone());
+    // a chart with one value field (a combo: one column value, its line values aside): the data
+    // points' selector names no series, as Power BI Desktop writes it (docs/formats/pbir.md,
+    // "Conditional formats of a chart's data points"); with a `metadata` beside the wildcard
+    // Desktop drew the default colour (a combo's columns too, Desktop 2.160.1151.0)
+    let on_line = series.as_ref().is_some_and(|(_, r)| ctx.line_values.contains(r));
+    let one_value = fam == Family::Chart
+        && target.kind != PropKind::Bars
+        && !on_line
+        && ctx
+            .projections
+            .iter()
+            .filter(|(f, r)| {
+                matches!(f, FieldRef::Measure { .. } | FieldRef::Aggregation { .. })
+                    && !ctx.line_values.contains(r)
+            })
+            .count()
+            == 1;
+    let query_ref = series.as_ref().filter(|_| !one_value).map(|(_, r)| r.clone());
     let matching = match o.get("apply_to") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => Some(
@@ -1800,12 +1847,23 @@ fn decode_value(prop: &str, v: &Value) -> Option<(Rule, PropKind)> {
         if o.len() != 4 {
             return None;
         }
-        let (field, cases, default) = decode_conditional(exactly(o.get("value")?, "expr")?, true)?;
+        let value = exactly(o.get("value")?, "expr")?;
         let layout = decode_text_lit(exactly(o.get("layout")?, "expr")?)?;
         let align = decode_text_lit(exactly(o.get("verticalAlignment")?, "expr")?)?;
         if !POSITIONS.iter().any(|(_, p)| *p == layout) || !ALIGNS.iter().any(|(_, p)| *p == align) {
             return None;
         }
+        let Some((field, cases, default)) = decode_conditional(value, true) else {
+            // Field value: the icon is the image URL the field gives
+            return Some((
+                Rule::IconUrl {
+                    field: decode_field(value)?,
+                    layout,
+                    align,
+                },
+                PropKind::Icon,
+            ));
+        };
         return Some((
             Rule::Icons {
                 field,
@@ -1975,6 +2033,15 @@ fn rule_json(rule: &Rule, kind: PropKind, guessed: PropKind) -> Value {
             r.insert("position".into(), json!(friendly(POSITIONS, layout)));
             r.insert("align".into(), json!(friendly(ALIGNS, align)));
             json!({ "icons": r })
+        }
+        Rule::IconUrl { field, layout, align } => {
+            let friendly = |t: &[(&str, &str)], p: &str| {
+                t.iter()
+                    .find(|(_, x)| *x == p)
+                    .map_or(p.to_string(), |(f, _)| (*f).to_string())
+            };
+            json!({"icon_url": {"field": field_text(field),
+                "position": friendly(POSITIONS, layout), "align": friendly(ALIGNS, align)}})
         }
         Rule::DataBars {
             positive,
@@ -2160,7 +2227,7 @@ fn extract_container(v: &Visual, list: &mut Vec<Value>) {
             };
             if matches!(
                 rule,
-                Rule::DataBars { .. } | Rule::Icons { .. } | Rule::WebUrl { .. }
+                Rule::DataBars { .. } | Rule::Icons { .. } | Rule::IconUrl { .. } | Rule::WebUrl { .. }
             ) {
                 continue;
             }

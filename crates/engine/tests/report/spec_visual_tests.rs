@@ -162,6 +162,14 @@ pub(crate) fn cases() -> Vec<(&'static str, Value, Value, f64, f64)> {
             280.0,
             200.0,
         ),
+        // a text mark bound to a measure returning text (G146): its text in the plot's middle
+        (
+            "text_mark_text_values",
+            json!({"marks": [{"type": "bar", "y": "value"}, {"type": "text", "label": "value.1", "y": "value.1"}]}),
+            json!({"categories": ["a", "b", "c"], "values": [[100, 200, 442], ["High", "Low", null]]}),
+            300.0,
+            180.0,
+        ),
         (
             "rect_linear",
             json!({"x": {"scale": "linear", "zero": true}, "marks": [{"type": "rect", "x": {"value": 0}, "x2": "value", "y": "value.1", "y2": {"value": 5}, "opacity": 0.5},
@@ -719,6 +727,22 @@ fn the_rust_layout_matches_the_golden_file() {
 /// Axis texts stay clear of the legend and inside the visual (both drawers, since the
 /// TypeScript is held to the same primitives): the legend row ends above the top y tick
 /// label, and every x tick label's estimated extent lies within `[0, width]`.
+#[test]
+fn a_text_mark_shows_a_text_value() {
+    let results = rust_results();
+    let prims = results
+        .get("text_mark_text_values")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let texts: Vec<&str> = prims
+        .iter()
+        .filter(|p| p["t"] == "text")
+        .filter_map(|p| p["text"].as_str())
+        .collect();
+    assert!(texts.contains(&"High") && texts.contains(&"Low"), "{texts:?}");
+}
+
 #[test]
 fn axis_labels_clear_the_legend_and_stay_inside_the_visual() {
     let num = |p: &Value, k: &str| p[k].as_f64().unwrap();

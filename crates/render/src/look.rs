@@ -4,6 +4,8 @@
 //! tiles, cards, dots, value labels) as drawing primitives with their decorations
 //! ([`crate::spec::Deco`]).
 //!
+//! Role: render visual colour
+//!
 //! The TypeScript twin is `crates/engine/src/visual_runtime/style.ts`; both build the same
 //! primitives, which the engine's golden tests compare. Animation is the TypeScript's alone: the
 //! renderer draws the last frame.

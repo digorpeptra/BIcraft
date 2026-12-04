@@ -110,6 +110,36 @@ impl DaxSite {
         &self.text
     }
 
+    /// What the expression is: `measure`, `calculated column`, `kpi target`, …
+    pub(crate) fn kind(&self) -> &'static str {
+        self.kind
+    }
+
+    /// The table the object belongs to (empty for a function).
+    pub(crate) fn table(&self) -> &str {
+        &self.table
+    }
+
+    /// The object's name (the role of a row filter, the item of a calculation item).
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The owning measure of a measure property (`kpi`, format string, detail rows).
+    pub(crate) fn measure(&self) -> Option<&str> {
+        self.measure.as_deref()
+    }
+
+    /// The home table names resolve against (`None` for calculated tables and functions).
+    pub(crate) fn home(&self) -> Option<&str> {
+        self.home.as_deref()
+    }
+
+    /// Whether this is the body of a user-defined function.
+    pub(crate) fn is_function(&self) -> bool {
+        matches!(self.loc, Loc::Function(_))
+    }
+
     pub(crate) fn site(&self) -> Site<'_> {
         Site {
             home: self.home.as_deref(),
@@ -634,6 +664,11 @@ pub(crate) fn refusal(what: &str, labels: &[String]) -> String {
         labels.len(),
         listed.join("; ")
     )
+}
+
+/// Writes `text` as the expression of `site` (a site of [`model_sites`] of this same model).
+pub(crate) fn set_site_text(m: &mut SemanticModel, site: &DaxSite, text: String) -> bool {
+    set_text(m, &site.loc, text)
 }
 
 /// Rewrites the DAX expressions of `m` that `f` returns a new text for (`objects.import` renames

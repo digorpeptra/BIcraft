@@ -412,7 +412,8 @@ fn source(srv: &FakeServer, query: Option<&str>) -> Box<dyn bicraft_data::connec
 #[test]
 fn row_caps_and_hostile_answers_are_errors() {
     let srv = start(Method::Scram, true);
-    // more rows than asked for: the extended query asks for one more and stops there
+    // more rows than asked for: the cap is BIcraft's; `Execute` asks for every row (a row count
+    // there would keep PostgreSQL from planning the query in parallel)
     let mut s = source(&srv, None);
     let q = RemoteQuery {
         table: vec!["public.orders".into()],
@@ -420,7 +421,7 @@ fn row_caps_and_hostile_answers_are_errors() {
     };
     let e = s.fetch(&q, 1).unwrap_err();
     assert_eq!(e.kind, ConnectErrorKind::Limit);
-    assert_eq!(srv.seen().limits, [2]);
+    assert_eq!(srv.seen().limits, [0]);
     // the connection stays usable after the cap
     let r = s.fetch(&q, 10).unwrap();
     assert_eq!(r.rows.len(), 2);
@@ -448,6 +449,67 @@ fn row_caps_and_hostile_answers_are_errors() {
     let mut s = source(&srv, Some("SELECT garbage"));
     let e = s.fetch(&RemoteQuery::default(), 10).unwrap_err();
     assert!(e.message.contains("unexpected message"), "{}", e.message);
+}
+
+/// G139: rows are handed over in chunks as they arrive, the same rows `fetch` returns; a chunk
+/// the receiver refuses stops the read, and the next query opens a new connection.
+#[test]
+fn rows_stream_in_chunks() {
+    const N: usize = bicraft_data::connect::CHUNK_ROWS + 5;
+    let many = Arc::new(|q: &str| {
+        if q == "SELECT n" {
+            Reply::Rows {
+                columns: vec![("n".into(), oid::INT4)],
+                rows: (0..N).map(|i| vec![Some(i.to_string())]).collect(),
+            }
+        } else {
+            answer(q)
+        }
+    });
+    let srv = fake::start(Script {
+        method: Method::Scram,
+        tls: true,
+        ..Script::new(USER, PASSWORD, many)
+    })
+    .unwrap();
+    let mut s = source(&srv, Some("SELECT n"));
+    let whole = s.fetch(&RemoteQuery::default(), N).unwrap();
+    let mut sizes = Vec::new();
+    let mut rows = Vec::new();
+    s.fetch_chunked(&RemoteQuery::default(), N, &mut |c| {
+        assert_eq!(c.columns, whole.columns);
+        sizes.push(c.rows.len());
+        rows.extend(c.rows);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(sizes, [bicraft_data::connect::CHUNK_ROWS, 5]);
+    assert_eq!(rows, whole.rows);
+    // a folded query (extended protocol): no rows past the cap, one chunk here
+    let mut s = source(&srv, None);
+    let q = RemoteQuery {
+        table: vec!["public.orders".into()],
+        ..RemoteQuery::default()
+    };
+    let mut got = Vec::new();
+    s.fetch_chunked(&q, 10, &mut |c| {
+        got.push(c);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(got, [s.fetch(&q, 10).unwrap()]);
+    // refused in the middle of the answer: that connection is not used again
+    let mut s = source(&srv, Some("SELECT n"));
+    let before = srv.seen().logins.len();
+    let refused = s.fetch_chunked(&RemoteQuery::default(), N, &mut |_| {
+        Err(bicraft_data::connect::ConnectError::new(
+            ConnectErrorKind::DataSource,
+            "no",
+        ))
+    });
+    assert_eq!(refused.unwrap_err().message, "no");
+    assert_eq!(s.fetch(&RemoteQuery::default(), N).unwrap().rows.len(), N);
+    assert_eq!(srv.seen().logins.len(), before + 2);
 }
 
 /// A value with a zone as the UTC instant it stands for (text answers use the session's time

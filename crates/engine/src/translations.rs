@@ -73,7 +73,7 @@ fn eq(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
-fn name_of(v: &Value) -> &str {
+pub(crate) fn name_of(v: &Value) -> &str {
     v.get("name").and_then(Value::as_str).unwrap_or_default()
 }
 
@@ -85,7 +85,7 @@ fn names(list: Option<&Value>) -> Vec<String> {
         .collect()
 }
 
-fn cultures(m: &SemanticModel) -> &[Value] {
+pub(crate) fn cultures(m: &SemanticModel) -> &[Value] {
     m.extra
         .get("cultures")
         .and_then(Value::as_array)
@@ -93,7 +93,7 @@ fn cultures(m: &SemanticModel) -> &[Value] {
         .unwrap_or_default()
 }
 
-fn culture_index(m: &SemanticModel, name: &str) -> Option<usize> {
+pub(crate) fn culture_index(m: &SemanticModel, name: &str) -> Option<usize> {
     cultures(m).iter().position(|c| eq(name_of(c), name))
 }
 
@@ -120,9 +120,9 @@ fn no_culture(m: &SemanticModel, name: &str) -> String {
 /// One step of a translation path: the object kind, its name as the model spells it, and the
 /// model-order names of its siblings (where a new entry goes).
 #[derive(Debug, Clone)]
-struct Step {
-    kind: &'static str,
-    name: String,
+pub(crate) struct Step {
+    pub(crate) kind: &'static str,
+    pub(crate) name: String,
     siblings: Vec<String>,
 }
 
@@ -130,14 +130,14 @@ fn find<'a>(list: &'a [String], name: &str) -> Option<&'a String> {
     list.iter().find(|n| eq(n, name))
 }
 
-fn hierarchies_of(t: &bicraft_model::Table) -> Option<&Value> {
+pub(crate) fn hierarchies_of(t: &bicraft_model::Table) -> Option<&Value> {
     t.extra.get("hierarchies")
 }
 
 /// Resolves `object` (`{}` for the model, `{table}`, `{table, column|measure|hierarchy}`,
 /// `{table, hierarchy, level}`, `{measure}`, `{perspective}`, `{role}`, `{expression}`) to the
 /// path of model objects it names.
-fn resolve(m: &SemanticModel, object: Option<&Value>) -> Result<Vec<Step>, String> {
+pub(crate) fn resolve(m: &SemanticModel, object: Option<&Value>) -> Result<Vec<Step>, String> {
     let empty = Obj::new();
     let o = match object {
         None | Some(Value::Null) => &empty,
@@ -376,7 +376,7 @@ fn tidy_culture(c: &mut Obj) {
 }
 
 /// Sets (or with `None` removes) one translated property; whether the model changed.
-fn set_translation(
+pub(crate) fn set_translation(
     m: &mut SemanticModel,
     ci: usize,
     path: &[Step],
@@ -1192,6 +1192,11 @@ pub(crate) fn translation_list(s: &Session, p: &Value) -> Result<Value, String> 
     {
         return Err(no_culture(m, c));
     }
+    Ok(translation_list_of(m, only))
+}
+
+/// `translation.list`'s answer for model `m`, every culture or only `only`'s translations.
+pub(crate) fn translation_list_of(m: &SemanticModel, only: Option<&str>) -> Value {
     let mut list = Vec::new();
     let mut summary = Vec::new();
     for c in cultures(m) {
@@ -1215,7 +1220,7 @@ pub(crate) fn translation_list(s: &Session, p: &Value) -> Result<Value, String> 
             }));
         }
     }
-    Ok(json!({"cultures": summary, "count": list.len(), "translations": list}))
+    json!({"cultures": summary, "count": list.len(), "translations": list})
 }
 
 /// `view.set_culture`: the culture the live viewer and `report.render` show captions in.

@@ -3,6 +3,8 @@
 //! name must be less than 248 characters"), and PBIR paths are deep:
 //! `<dir>\<Name>.Report\definition\pages\<20 hex>\visuals\<20 hex>\visual.json`.
 //!
+//! Role: validate path
+//!
 //! The check runs on every OS (projects written on Linux are opened on Windows), counts UTF-16 code
 //! units like Windows does, and measures the path as it is on this machine.
 

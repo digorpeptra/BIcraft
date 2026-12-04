@@ -87,7 +87,7 @@ A mark:
 | `x`, `y`, `x2`, `y2` | a field, or `{"field": …}`, or `{"value": number \| text}`; `y` also takes `"axis": "left" \| "right"` | `x`: `category`, `y`: `value` (a rule: none); the left axis |
 | `color` | `#RRGGBB`, `{"field": "category"}` (the palette), `{"field": "value.N", "range": [c0, c1]}` | the palette's colour at the mark's index |
 | `size` | a number (point radius, line or rule width, text size) or `{"field": "value.N", "range": [a, b]}` | point 4, line 2, rule 1, text 11 |
-| `label` | a field written at each value (bar, line, area, point); the text of a `text` mark | |
+| `label` | a field written at each value (bar, line, area, point); the text of a `text` mark, which shows a measure returning text as it is (at its `y` when that is a number, else in the plot's middle) | |
 | `opacity` | 0–1 | 1 (area 0.35) |
 | `decimals` | 0–6, the label's decimals | none for whole numbers, else 2 |
 | `stack` | `true`: a bar stacked on the stacked bars before it ("Stacked bars" below); `"percent"`: in a 100 % stack | `false` |
@@ -138,6 +138,30 @@ the visual's pixels, rounded half up to hundredths):
 
 Category values: text, numbers, or dates (a `Date` from Power BI is read on its own clock; in
 BIcraft a date column's values). The order is the data view's.
+
+### Short containers (Desktop 2.160.1151.0, 2026-12-04)
+
+The Portfolio template's KPI cards carry progress bars as Spec visuals 134 × 8 px (padding 0,
+title off, theme padding 0): Desktop drew nothing there, where BIcraft drew the bars. The same
+visual drawn 300 px wide at several heights, one full-height rule and a rectangle from 0.2 to
+0.8 of the height:
+
+| Container height | What Desktop showed |
+|---|---|
+| 8 px | nothing |
+| 10 px | its last 2.7 px |
+| 12 px | its last 6.7 px |
+| 14 px | its last 10.7 px |
+| 16 px | all but the top 0.7 px |
+| 20, 24, 32, 48 px | all of it |
+
+The drawing is laid out for the container's height but starts about 17.3 px less that height
+below the container's top, and is cut at the container's bottom; a container of 8.7 px or less
+shows nothing. An 8 px Spec visual with only a static rectangle, and one with an explicit
+container padding of 0, showed nothing either. BIcraft draws its own visuals (Spec, chart pack,
+the bvis charts) the same way (`OWN_VISUAL_REACH` in `crates/render/src/lib.rs`); only the Spec
+visual was measured. A bar that Desktop shows whole needs a container at least 18 px tall (20 px
+with the bar's own `y` from 0.35 to 0.65 keeps an 8 px thin bar).
 
 ## Stacked bars
 

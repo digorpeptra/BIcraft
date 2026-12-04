@@ -375,7 +375,6 @@ pub(super) fn levels(
     let rows = group_fields(v, is_group, "Rows");
     let cols = group_fields(v, is_group, "Columns");
     let (dr, dc) = (reach(v, "Rows", rows.len()), reach(v, "Columns", cols.len()));
-    let width = v.fields.len();
     let mut out = Vec::new();
     for r in 0..=dr {
         for c in 0..=dc {
@@ -388,43 +387,77 @@ pub(super) fn levels(
                 let t = general::totals(ctx, v, filters).map_err(reason)?;
                 vec![Value::Array(t.iter().map(super::out_json).collect())]
             } else {
-                let keep: Vec<bool> = (0..width)
-                    .map(|i| !is_group.get(i).copied().unwrap_or(false) || kept.contains(&i))
-                    .collect();
-                let pv = with_fields(v, &keep);
-                let q = Query { filters, extra: &[] };
-                let mut grid = grid(ctx, &pv, &q).map_err(reason)?;
-                // "Show items with no data": a level lists its members without values too (why
-                // they could not be listed is the visual's own note, from its leaf rows)
-                let _ = super::show::add_items_with_no_data(ctx, &pv, &mut grid, filters);
-                let plan = Plan {
-                    items: Vec::new(),
-                    values: Vec::new(),
-                    ignored: Vec::new(),
-                };
-                let rules = format::Rules::of(&pv, None);
-                let d = finish_data(ctx, &pv, grid, &[], &plan, &rules, Vec::new(), &[]);
-                // back to the visual's columns
-                let at: Vec<usize> = (0..width)
-                    .filter(|i| keep.get(*i).copied().unwrap_or(false))
-                    .collect();
-                d.get("rows")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .map(|row| {
-                        let mut full = vec![Value::Null; width];
-                        for (j, x) in row.as_array().into_iter().flatten().enumerate() {
-                            if let Some(slot) = at.get(j).and_then(|i| full.get_mut(*i)) {
-                                *slot = x.clone();
-                            }
-                        }
-                        Value::Array(full)
-                    })
-                    .collect()
+                level_rows(ctx, v, is_group, &kept, filters)?
             };
             out.push(json!({"rows": r, "columns": c, "data": data}));
         }
+    }
+    Ok(Value::Array(out))
+}
+
+/// The rows of `v` evaluated with only the grouping fields `kept` (the others dropped, its
+/// values in each kept member's filter context), one cell per visual field (null under the
+/// dropped grouping fields).
+fn level_rows(
+    ctx: &mut Ctx<'_>,
+    v: &Visual,
+    is_group: &[bool],
+    kept: &[usize],
+    filters: &[Item],
+) -> Result<Vec<Value>, String> {
+    let width = v.fields.len();
+    let keep: Vec<bool> = (0..width)
+        .map(|i| !is_group.get(i).copied().unwrap_or(false) || kept.contains(&i))
+        .collect();
+    let pv = with_fields(v, &keep);
+    let q = Query { filters, extra: &[] };
+    let mut grid = grid(ctx, &pv, &q).map_err(reason)?;
+    // "Show items with no data": a level lists its members without values too (why they could
+    // not be listed is the visual's own note, from its leaf rows)
+    let _ = super::show::add_items_with_no_data(ctx, &pv, &mut grid, filters);
+    let plan = Plan {
+        items: Vec::new(),
+        values: Vec::new(),
+        ignored: Vec::new(),
+    };
+    let rules = format::Rules::of(&pv, None);
+    let d = finish_data(ctx, &pv, grid, &[], &plan, &rules, Vec::new(), &[]);
+    // back to the visual's columns
+    let at: Vec<usize> = (0..width)
+        .filter(|i| keep.get(*i).copied().unwrap_or(false))
+        .collect();
+    Ok(d.get("rows")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|row| {
+            let mut full = vec![Value::Null; width];
+            for (j, x) in row.as_array().into_iter().flatten().enumerate() {
+                if let Some(slot) = at.get(j).and_then(|i| full.get_mut(*i)) {
+                    *slot = x.clone();
+                }
+            }
+            Value::Array(full)
+        })
+        .collect())
+}
+
+/// The category rows of Gantt `v` (`data.subtotals`, as a matrix's): for each level of its
+/// `Category` fields, the visual evaluated with the categories down to that level and no task,
+/// `[{rows: level, columns: 0, data}]`. Desktop 2.160 shows each category's `Columns` measures
+/// evaluated in the category's filter context (docs/formats/gantt.md).
+pub(super) fn gantt_levels(
+    ctx: &mut Ctx<'_>,
+    v: &Visual,
+    is_group: &[bool],
+    filters: &[Item],
+) -> Result<Value, String> {
+    let cats = group_fields(v, is_group, "Category");
+    let mut out = Vec::new();
+    for k in 1..=cats.len().min(3) {
+        let kept: Vec<usize> = cats.iter().take(k).copied().collect();
+        let data = level_rows(ctx, v, is_group, &kept, filters)?;
+        out.push(json!({"rows": k, "columns": 0, "data": data}));
     }
     Ok(Value::Array(out))
 }

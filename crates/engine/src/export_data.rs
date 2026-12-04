@@ -3,6 +3,8 @@
 //! (`report.settings {export_data}`: `report.json` `settings.exportDataMode`, the PBIR report
 //! schema's values).
 //!
+//! Role: export csv excel
+//!
 //! - **Summarized data**: the fields of the visual in their order, aggregated as the visual
 //!   aggregates them, under its filters, slicers and cross-filters; every level of a hierarchy.
 //! - **Underlying data**: each aggregated column grouped instead of aggregated, and the data
@@ -25,7 +27,14 @@
 //!   values). No subtotal or total rows.
 //! - **Limits** (Microsoft Learn, "Export data from visualizations", read 2026-11-06): at most
 //!   30,000 rows to CSV and 150,000 to XLSX; past them the file holds the first rows and the
-//!   result says `truncated`.
+//!   result says `truncated`. A visual of columns only is read for its first rows in its order
+//!   while the rows stream by (`preview::export_rows`), at any table size; its `total_rows` is
+//!   null past the 2,000,000 distinct rows counted (G142). A visual with measures or
+//!   aggregations the row-by-row evaluator computes, all over one table, past the general
+//!   evaluator's combinations: in an order of its columns, its groups are found in that order
+//!   and aggregated only until the first rows are made, at any table size (`total_rows` null
+//!   when rows are left out); in an order of a value, every group is aggregated with its key and
+//!   accumulators only and the first rows kept (G142).
 //! - CSV is UTF-8 with a byte order mark, CRLF lines, RFC 4180 quoting; a text value starting
 //!   with `=`, `+`, `-` or `@` gets a leading `'` so a spreadsheet does not run it as a formula.
 //! - XLSX is a minimal SpreadsheetML workbook (ECMA-376: one sheet, inline strings, dates as
@@ -153,6 +162,8 @@ fn media_type(ext: &str) -> &'static str {
         "csv" => "text/csv",
         "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         "pdf" => "application/pdf",
+        "md" => "text/markdown",
+        "html" => "text/html",
         _ => "application/octet-stream",
     }
 }
@@ -290,10 +301,16 @@ pub(crate) fn export_data_on(
         .unwrap_or_default();
     let rows: &[Value] = d.get("rows").and_then(Value::as_array).map_or(&[], Vec::as_slice);
     let truncated = d.get("truncated").and_then(Value::as_bool).unwrap_or(false);
-    let total = d
-        .get("total_rows")
+    // the visual's rows in all; null when the export stopped counting them (past
+    // `total_rows_over` rows, `preview::export_rows`)
+    let total = match d.get("total_rows") {
+        Some(Value::Null) => None,
+        t => Some(t.and_then(Value::as_u64).unwrap_or(rows.len() as u64)),
+    };
+    let more_than = d
+        .get("total_rows_over")
         .and_then(Value::as_u64)
-        .unwrap_or(rows.len() as u64);
+        .unwrap_or(limit as u64);
     let cols: Vec<Col> = columns.iter().map(|c| Col::of(c)).collect();
     // the role of each exported column: the visual's fields, in the order export_rows keeps
     let mut roles: Vec<(&bicraft_report::FieldRef, &str)> = Vec::new();
@@ -335,8 +352,12 @@ pub(crate) fn export_data_on(
         "applied_filters": applied,
     });
     if truncated {
+        let has = match total {
+            Some(t) => format!("{t}"),
+            None => format!("more than {more_than}"),
+        };
         r["warnings"] = json!([format!(
-            "the visual has {total} rows; the {} file holds the first {limit} (Power BI's limit)",
+            "the visual has {has} rows; the {} file holds the first {limit} (Power BI's limit)",
             match format {
                 Format::Csv => "CSV",
                 Format::Xlsx => "XLSX",
@@ -483,6 +504,15 @@ pub(crate) struct Col {
 }
 
 impl Col {
+    /// A text column named `name`.
+    pub(crate) fn text(name: &str) -> Col {
+        Col {
+            name: name.to_string(),
+            text: true,
+            date: false,
+        }
+    }
+
     pub(crate) fn of(c: &Value) -> Col {
         let ty = c
             .get("data_type")
@@ -556,7 +586,7 @@ fn csv(cols: &[Col], rows: &[Value]) -> String {
     out
 }
 
-fn xml_escape(s: &str) -> String {
+pub(crate) fn xml_escape(s: &str) -> String {
     let mut o = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
@@ -574,7 +604,7 @@ fn xml_escape(s: &str) -> String {
 }
 
 /// The spreadsheet column letters of 0-based column `i` (A, B, …, Z, AA, …).
-fn col_letters(mut i: usize) -> String {
+pub(crate) fn col_letters(mut i: usize) -> String {
     let mut s = Vec::new();
     loop {
         s.push(b'A' + (i % 26) as u8);
@@ -622,7 +652,7 @@ fn serial(s: &str) -> Option<(f64, bool)> {
 /// The XLSX workbook: one sheet `Data`, the applied filters' row (`note`, when there is one), the
 /// header rows (bold; `merges` joins header cells: row, first and last column, 0-based, of the
 /// header rows), the rows; a last row notes a truncation.
-fn xlsx(
+pub(crate) fn xlsx(
     note: Option<&str>,
     head: &[Vec<String>],
     cols: &[Col],
@@ -719,14 +749,48 @@ fn xlsx(
         sheet.push_str("</mergeCells>");
     }
     sheet.push_str("</worksheet>");
-    let mut pkg = bicraft_opc::Package::default();
-    pkg.put(
-        "[Content_Types].xml",
-        br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>"#
-            .to_vec(),
-        false,
+    workbook(&[("Data", sheet)])
+}
+
+/// A workbook of `sheets` (name, worksheet XML) in their order, written through `bicraft-opc`.
+/// Cell styles: 0 general, 1 date, 2 date and time, 3 bold (headers). The names are the
+/// caller's: at most 31 characters, unique, without `[ ] : * ? / \`.
+pub(crate) fn workbook(sheets: &[(&str, String)]) -> Result<Vec<u8>, String> {
+    let mut types = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>"#,
     );
+    let mut names = String::new();
+    let mut rels = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+    );
+    for (i, (name, _)) in sheets.iter().enumerate() {
+        let n = i.saturating_add(1);
+        let _ = write!(
+            types,
+            r#"<Override PartName="/xl/worksheets/sheet{n}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>"#
+        );
+        let _ = write!(
+            names,
+            r#"<sheet name="{}" sheetId="{n}" r:id="rId{n}"/>"#,
+            xml_escape(name)
+        );
+        let _ = write!(
+            rels,
+            r#"<Relationship Id="rId{n}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{n}.xml"/>"#
+        );
+    }
+    types.push_str(
+        r#"<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>"#,
+    );
+    let _ = write!(
+        rels,
+        r#"<Relationship Id="rId{}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>"#,
+        sheets.len().saturating_add(1)
+    );
+    let mut pkg = bicraft_opc::Package::default();
+    pkg.put("[Content_Types].xml", types.into_bytes(), false);
     pkg.put(
         "_rels/.rels",
         br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -736,18 +800,14 @@ fn xlsx(
     );
     pkg.put(
         "xl/workbook.xml",
-        br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>"#
-            .to_vec(),
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>{names}</sheets></workbook>"#
+        )
+        .into_bytes(),
         false,
     );
-    pkg.put(
-        "xl/_rels/workbook.xml.rels",
-        br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>"#
-            .to_vec(),
-        false,
-    );
+    pkg.put("xl/_rels/workbook.xml.rels", rels.into_bytes(), false);
     // styles: 0 general, 1 date, 2 date and time, 3 bold (the header)
     pkg.put(
         "xl/styles.xml",
@@ -756,7 +816,13 @@ fn xlsx(
             .to_vec(),
         false,
     );
-    pkg.put("xl/worksheets/sheet1.xml", sheet.into_bytes(), false);
+    for (i, (_, xml)) in sheets.iter().enumerate() {
+        pkg.put(
+            &format!("xl/worksheets/sheet{}.xml", i.saturating_add(1)),
+            xml.clone().into_bytes(),
+            false,
+        );
+    }
     pkg.to_bytes()
         .map_err(|e| format!("cannot write the workbook: {e}"))
 }

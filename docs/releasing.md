@@ -11,7 +11,7 @@ The names and the Linux layout follow the sibling app DeckCraft. Nothing is uplo
 no release step. The GitHub workflow `.github/workflows/release.yml` runs the same `cargo xtask
 dist` for a pushed `v*` tag and attaches the archives to a draft GitHub release
 ([below](#github-release-workflow)). The first release was v0.1.0 (2026-11-28); v0.2.0 and v0.3.0 (2026-12-02, the first with macOS)
-followed.
+and v0.4.0 (2026-12-04) followed.
 
 ## Building a release
 

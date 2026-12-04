@@ -27,20 +27,30 @@ const MAX_COLUMNS: usize = 20;
 /// Most axis labels or gridlines drawn per level.
 const MAX_TICKS: usize = 2000;
 /// Height of one axis label level.
-const LEVEL_H: f32 = 20.0;
-/// Default task column width (with detail columns: their default width is 80).
-const TASK_W: f32 = 150.0;
-const DETAIL_W: f32 = 80.0;
-/// Default bar height.
-const BAR_H: f32 = 14.0;
+const LEVEL_H: f32 = 22.0;
+/// The narrowest unit of the time line that gets a label (Desktop 2.160.1151.0 labelled months
+/// 34.9 px wide and left those of 32.6 px blank, whatever the font size).
+const MIN_LABEL_UNIT: f32 = 34.0;
+/// What a time-line label leaves of its unit's width, both sides together (Desktop 2.160 cut
+/// "janv." at 12 pt to "ja…" in 36 px).
+const LABEL_MARGIN: f32 = 10.0;
+/// Default width of each column of the task list (Desktop 2.160, no `defaultColumnWidth`).
+const COLUMN_W: f32 = 200.0;
+/// The space between the task list and the time line, and after the time line (Desktop 2.160).
+const CHART_PAD: f32 = 10.0;
+/// Default bar height (Desktop 2.160 drew 15.3 px).
+const BAR_H: f32 = 15.0;
+/// The least height of a line of the list (Desktop 2.160: 22 px with 11 px and 15 px bars).
+const ROW_H: f32 = 22.0;
 /// Default indentation of each category level.
 const INDENT: f32 = 12.0;
 /// Room of the expand/collapse icon.
 const ICON_W: f32 = 14.0;
 /// Category backgrounds: the row colour at 70 %, 80 % and 90 % transparency (Microsoft Learn).
 const CATEGORY_TRANSPARENCY: [f32; 3] = [0.7, 0.8, 0.9];
-/// The progress inside a bar: the bar colour mixed with this share of black.
-const PROGRESS_SHADE: f32 = 0.35;
+/// The progress veil's transparency when the report sets none, in percent (Desktop 2.160 drew
+/// white at 30 % opacity over the bar).
+const PROGRESS_TRANSPARENCY: f32 = 70.0;
 /// Days of the serial range DAX accepts (0100-01-01 to 9999-12-31).
 const SERIAL_MIN: f64 = -657_434.0;
 const SERIAL_MAX: f64 = 2_958_466.0;
@@ -66,8 +76,8 @@ pub struct View {
     pub at: f32,
 }
 
-/// A date unit of the time axis.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A date unit of the time axis, finest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Unit {
     Day,
     Month,
@@ -135,8 +145,6 @@ pub struct Line {
     pub end: Option<f64>,
     /// Share done, 0 to 1.
     pub progress: Option<f64>,
-    /// Palette index (its top category's position with `row.colorByCategory`).
-    pub color: usize,
     /// Top of the line.
     pub y: f32,
 }
@@ -315,27 +323,30 @@ fn collapsed(v: &Value, roles: &Roles, path: &[Value]) -> bool {
     out
 }
 
+/// The engine's row of the category `path` at `level` (`data.subtotals`, the level keeping
+/// `level + 1` category fields): its `Columns` values in the category's filter context.
+fn category_row<'a>(ds: &'a Dataset, roles: &Roles, level: usize, path: &[Value]) -> Option<&'a Vec<Value>> {
+    let lv = ds.subtotals.iter().find(|l| l.rows == level + 1 && l.cols == 0)?;
+    lv.data.iter().find(|r| {
+        roles
+            .cats
+            .iter()
+            .take(level + 1)
+            .zip(path)
+            .all(|(c, m)| r.get(*c).is_some_and(|x| hits::same(x, m)))
+    })
+}
+
 /// The lines of the list: categories in the order their first task comes, each followed by its
 /// members unless collapsed; tasks in data order.
 fn lines(v: &Value, ds: &Dataset, roles: &Roles) -> Vec<Line> {
     let rows: Vec<usize> = (0..ds.rows.len().min(MAX_ROWS)).collect();
-    let by_cat = flag(opt(v, "row", "color_by_category"), false);
     let mut out = Vec::new();
-    group(v, ds, roles, &rows, &mut Vec::new(), by_cat, 0, &mut out);
+    group(v, ds, roles, &rows, &mut Vec::new(), &mut out);
     out
 }
 
-#[allow(clippy::too_many_arguments)]
-fn group(
-    v: &Value,
-    ds: &Dataset,
-    roles: &Roles,
-    rows: &[usize],
-    path: &mut Vec<Value>,
-    by_cat: bool,
-    color: usize,
-    out: &mut Vec<Line>,
-) {
+fn group(v: &Value, ds: &Dataset, roles: &Roles, rows: &[usize], path: &mut Vec<Value>, out: &mut Vec<Line>) {
     let level = path.len();
     let Some(&col) = roles.cats.get(level) else {
         for &r in rows {
@@ -350,7 +361,6 @@ fn group(
                 start,
                 end,
                 progress: share(cell(ds, r, roles.progress)),
-                color,
                 y: 0.0,
             });
         }
@@ -365,8 +375,7 @@ fn group(
             None => members.push((m.clone(), vec![r])),
         }
     }
-    for (k, (m, list)) in members.into_iter().enumerate() {
-        let color = if by_cat && level == 0 { k } else { color };
+    for (m, list) in members {
         path.push(m);
         let starts = list.iter().filter_map(|r| serial(cell(ds, *r, roles.start)));
         let ends = list
@@ -385,11 +394,10 @@ fn group(
             start,
             end,
             progress: None,
-            color,
             y: 0.0,
         });
         if !shut {
-            group(v, ds, roles, &list, path, by_cat, color, out);
+            group(v, ds, roles, &list, path, out);
         }
         path.pop();
     }
@@ -414,12 +422,16 @@ pub fn layout(v: &Value, ds: &Dataset, w: f32, h: f32) -> Layout {
     layout_in(v, ds, w, h, View::default())
 }
 
+/// The width a month needs for auto-scale to show months (Desktop 2.160 showed years at 39 px a
+/// month; where between 39 px and this it switches was not measured).
+const MONTH_MIN_PX: f64 = 40.0;
+
 /// The auto-scaled unit for `span` days on `width` pixels.
 fn auto_unit(span: f64, width: f32) -> Unit {
     let per_day = f64::from(width) / span.max(1e-9);
     if per_day >= 18.0 {
         Unit::Day
-    } else if per_day * 30.44 >= 34.0 {
+    } else if per_day * 30.44 >= MONTH_MIN_PX {
         Unit::Month
     } else {
         Unit::Year
@@ -431,40 +443,29 @@ fn auto_unit(span: f64, width: f32) -> Unit {
 pub fn layout_in(v: &Value, ds: &Dataset, w: f32, h: f32, view: View) -> Layout {
     let roles = Roles::of(&ds.cols);
     let lines = lines(v, ds, &roles);
-    // the task list: the task column, then each detail column
-    let headers_size = number(opt(v, "column_headers", "default_width"), DETAIL_W, 10.0, 2000.0);
-    let widths = arr(get(get(v, "format"), "gantt_widths"));
-    let width_of = |c: usize| {
-        widths
-            .iter()
-            .find(|x| get(x, "column").as_u64() == Some(c as u64))
-            .and_then(|x| fin(get(x, "width")))
-            .map(|x| clampf(x as f32, 10.0, 2000.0))
-    };
-    let mut detail_w: Vec<f32> = roles
-        .details
-        .iter()
-        .map(|c| width_of(*c).unwrap_or(headers_size))
-        .collect();
-    let details: f32 = detail_w.iter().sum();
+    // the task list: the task column, then each detail column, all as wide as
+    // `columnHeaders.defaultColumnWidth` (Desktop 2.160 applied it to the task column too and
+    // drew no per-column `columnWidth`); the panel is `columnPanel.width`, else the columns'
+    // sum, and cuts the columns that go past it
+    let col_w = number(opt(v, "column_headers", "default_width"), COLUMN_W, 10.0, 2000.0);
+    let natural = col_w * (1 + roles.details.len()) as f32;
     let panel = match fin(opt(v, "column_panel", "width")) {
         Some(p) => clampf(p as f32, 0.0, w),
-        None => {
-            let task = roles.task.and_then(width_of).unwrap_or(TASK_W);
-            (task + details).min(w * 0.6)
-        }
+        None => natural.min(w),
     };
-    let task_w = (panel - details).max(40.0).min(panel);
-    // detail columns that do not fit are narrowed together
-    let room = (panel - task_w).max(0.0);
-    if details > room && details > 0.0 {
-        let k = room / details;
-        for d in &mut detail_w {
-            *d *= k;
-        }
-    }
-    let chart_x = panel + if panel > 0.0 { 1.0 } else { 0.0 };
-    let mut chart_w = (w - chart_x).max(1.0);
+    let task_w = col_w.min(panel);
+    let mut room = panel - task_w;
+    let detail_w: Vec<f32> = roles
+        .details
+        .iter()
+        .map(|_| {
+            let d = col_w.min(room.max(0.0));
+            room -= d;
+            d
+        })
+        .collect();
+    let chart_x = panel + CHART_PAD;
+    let mut chart_w = (w - chart_x - CHART_PAD).max(1.0);
     // the time line: every task's dates (collapsed ones too), or the fixed bounds
     let mut lo: Option<f64> = None;
     let mut hi: Option<f64> = None;
@@ -490,33 +491,16 @@ pub fn layout_in(v: &Value, ds: &Dataset, w: f32, h: f32, view: View) -> Layout 
         let span = domain.map_or(30.0, |(a, b)| (b - a).max(1.0));
         vec![auto_unit(span, chart_w)]
     } else {
+        // Desktop 2.160: the primary unit on the lower row, the secondary unit above it (the
+        // primary again when unset or finer), no upper row when `secondaryUnit` is 'none'
         let p = Unit::of(sk(gantt_axis(v), "primary_unit")).unwrap_or(Unit::Month);
-        match Unit::of(sk(gantt_axis(v), "secondary_unit")) {
-            Some(s) if s != p => vec![p, s],
-            _ => vec![p],
+        match sk(gantt_axis(v), "secondary_unit") {
+            "none" => vec![p],
+            s => vec![Unit::of(s).map_or(p, |u| u.max(p)), p],
         }
     };
-    // a computed time line starts and ends on whole units of the finest level
-    let finest = units
-        .iter()
-        .copied()
-        .min_by_key(|u| match u {
-            Unit::Day => 0,
-            Unit::Month => 1,
-            Unit::Year => 2,
-        })
-        .unwrap_or(Unit::Month);
-    if let Some((a, b)) = domain {
-        let a = if fixed_lo.is_some() { a } else { finest.floor(a) };
-        let b = if fixed_hi.is_some() {
-            b
-        } else if finest.floor(b) == b {
-            b.max(a + 1.0)
-        } else {
-            finest.next(b)
-        };
-        domain = Some((a, b.max(a + 1.0)));
-    }
+    // the time line runs from the first date to the last, not widened to whole units (Desktop
+    // 2.160 drew part of the first and last month)
     // the reader's zoom: a window of the whole time line, at least a day wide, whose unit
     // auto-scales again
     let full = domain;
@@ -564,7 +548,8 @@ pub fn layout_in(v: &Value, ds: &Dataset, w: f32, h: f32, view: View) -> Layout 
     let footer_h = if bottom { levels } else { 0.0 };
     let bar_h = number(opt(v, "bar", "height"), BAR_H, 2.0, 80.0);
     let value_px = number(opt(v, "column_value", "font_size"), 9.0, 5.0, 40.0) * PT;
-    let row_h = (bar_h + 10.0).max(value_px * 1.9).round();
+    // Desktop 2.160: 22 px rows for 11 px and for its default 15 px bars
+    let row_h = (bar_h + 7.0).max(value_px * 1.9).max(ROW_H).round();
     // the rows' area, above the zoom bar and the bottom axis; the reader's scroll position
     // keeps it full (the last line at its bottom)
     let rows_bottom = (h - footer_h - if hbar { SCROLL_W } else { 0.0 }).max(header_h);
@@ -638,8 +623,6 @@ fn ticks(lay: &Layout, unit: Unit, v: &Value, ctx: &Ctx<'_>, single: bool) -> Ve
                 .unwrap_or("");
             match unit {
                 Unit::Year => y.to_string(),
-                // one level: the year with the first month and each January
-                Unit::Month if single && (first || m == 1) => format!("{month} {y}"),
                 Unit::Month => month.to_string(),
                 Unit::Day if single && (first || d == 1) => format!("{d} {month}"),
                 Unit::Day => d.to_string(),
@@ -735,19 +718,56 @@ fn point(lay: &Layout, l: &Line) -> Point {
     cols.into_iter().zip(l.path.iter().cloned()).collect()
 }
 
-/// The row colour of a line.
-fn row_color(v: &Value, ctx: &Ctx<'_>, l: &Line) -> Rgb {
-    if flag(opt(v, "row", "color_by_category"), false) {
-        return ctx.color(l.color);
+/// The colour a `row` entry with a data selector gives the category member it names (and the
+/// lines under it), the most specific entry first: Desktop 2.160 colours that member's row and
+/// its tasks' bars with it, whatever `colorByCategory` says (docs/formats/gantt.md).
+fn member_color(v: &Value, roles: &Roles, path: &[Value]) -> Option<Rgb> {
+    let mut best: Option<(usize, Rgb)> = None;
+    for e in arr(get(get(v, "format"), "gantt_rows")).iter().take(500) {
+        let Some(c) = color_of(get(e, "color")) else {
+            continue;
+        };
+        let pairs = arr(get(e, "path"));
+        let names = !pairs.is_empty()
+            && pairs.iter().all(|p| {
+                let col = get(p, "c").as_u64();
+                roles
+                    .cats
+                    .iter()
+                    .position(|x| Some(*x as u64) == col)
+                    .and_then(|k| path.get(k))
+                    .is_some_and(|m| hits::same(m, get(p, "v")))
+            });
+        if names && best.is_none_or(|(n, _)| pairs.len() >= n) {
+            best = Some((pairs.len(), c));
+        }
     }
-    color_of(opt(v, "row", "color")).unwrap_or_else(|| ctx.color(0))
+    best.map(|(_, c)| c)
 }
 
-/// The fill of a shape object (`bar`, `milestone`, `progress`): its own colour when customized.
+/// The row colour of a line: its category member's, else `row.color`, else the theme's first
+/// colour (`colorByCategory` alone changes no colour in Desktop 2.160).
+fn row_color(v: &Value, ctx: &Ctx<'_>, roles: &Roles, l: &Line) -> Rgb {
+    member_color(v, roles, &l.path)
+        .or_else(|| color_of(opt(v, "row", "color")))
+        .unwrap_or_else(|| ctx.color(0))
+}
+
+/// The fill of a shape object (`milestone`, `progress`): its own colour unless switched off.
 fn shape_color(v: &Value, object: &str, base: Rgb) -> Rgb {
     // a colour set without the switch (the Format pane writes only the colour) applies too
     if flag(opt(v, object, "customize_color"), true) {
         color_of(opt(v, object, "color")).unwrap_or(base)
+    } else {
+        base
+    }
+}
+
+/// A bar's fill: the row colour, unless `bar.customizeColor` is on with a colour (Desktop 2.160
+/// ignored `bar.color` without the switch).
+fn bar_color(v: &Value, base: Rgb) -> Rgb {
+    if flag(opt(v, "bar", "customize_color"), false) {
+        color_of(opt(v, "bar", "color")).unwrap_or(base)
     } else {
         base
     }
@@ -879,8 +899,10 @@ pub fn gantt_body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_>
         .map_or(lay.header_h, |l| l.y + lay.row_h)
         .min(rows_bottom);
     let value_px = number(opt(v, "column_value", "font_size"), 9.0, 5.0, 40.0) * PT;
-    let header_px = number(opt(v, "column_headers", "font_size"), 9.0, 5.0, 40.0) * PT;
-    let tick_px = number(opt(v, "axis_tick", "font_size"), 9.0, 5.0, 40.0) * PT;
+    // column headers are 12 pt unless set (Desktop 2.160)
+    let header_px = number(opt(v, "column_headers", "font_size"), 12.0, 5.0, 40.0) * PT;
+    // time-line labels are 12 pt unless set (Desktop 2.160)
+    let tick_px = number(opt(v, "axis_tick", "font_size"), 12.0, 5.0, 40.0) * PT;
     let ink = color_of(opt(v, "column_value", "color")).unwrap_or(ctx.fg);
     let head_ink = color_of(opt(v, "column_headers", "color")).unwrap_or(ctx.fg);
     let tick_ink = color_of(opt(v, "axis_tick", "color")).unwrap_or(ctx.fg2);
@@ -908,10 +930,15 @@ pub fn gantt_body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_>
         let custom = flag(opt(v, "row", "background_customize"), true);
         let (c, t) = match color_of(opt(v, "row", "background_color")) {
             Some(c) if custom => (c, alpha_of(opt(v, "row", "background_transparency"), 70.0)),
-            _ => (
-                row_color(v, ctx, l),
-                1.0 - CATEGORY_TRANSPARENCY.get(level).copied().unwrap_or(0.9),
-            ),
+            _ => {
+                // the cascade ends at the deepest level: one category level is 90 % transparent
+                // (Desktop 2.160), two are 80 % then 90 %
+                let k = MAX_CATS - lay.roles.cats.len().clamp(1, MAX_CATS) + level;
+                (
+                    row_color(v, ctx, &lay.roles, l),
+                    1.0 - CATEGORY_TRANSPARENCY.get(k).copied().unwrap_or(0.9),
+                )
+            }
         };
         cv.rect(0.0, l.y, w, lay.row_h, c, t);
     }
@@ -1035,18 +1062,14 @@ pub fn gantt_body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_>
     }
     // axis labels
     let tick_font = text_font(v, "axis_tick", ctx, tick_px);
-    let single = lay.units.len() == 1;
+    // auto-scale's one row of days names the month with the first day and each 1st; months
+    // carry no year, auto-scaled or fixed (Desktop 2.160)
+    let single = lay.units.len() == 1 && flag(opt(v, "axis", "auto_scale"), true);
     for (k, u) in lay.units.iter().enumerate() {
         let ts = ticks(&lay, *u, v, ctx, single);
-        let widest = ts
-            .iter()
-            .map(|(_, s)| ctx.fonts.measure(&tick_font, s))
-            .fold(0.0f32, f32::max);
         let Some((lo, hi)) = lay.domain else {
             break;
         };
-        let unit_w = lay.chart_w / ts.len().max(1) as f32;
-        let step = ((widest + 6.0) / unit_w.max(0.1)).ceil().max(1.0) as usize;
         let mut bands = Vec::new();
         if lay.top {
             bands.push(k as f32 * LEVEL_H);
@@ -1055,26 +1078,26 @@ pub fn gantt_body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_>
             bands.push(h - lay.footer_h + k as f32 * LEVEL_H);
         }
         for by in bands {
-            for (i, (t, s)) in ts.iter().enumerate() {
+            for (t, s) in &ts {
                 let x = lay.x_of(t.max(lo));
-                if k + 1 < lay.units.len() {
+                if k + 1 < lay.units.len() && lay.units.get(k + 1) != Some(u) {
                     // an upper level: its boundaries across the band
                     cv.line(x, by, x, by + LEVEL_H, ctx.grid, 1.0, None);
                 }
-                if i % step != 0 {
-                    continue;
-                }
                 let end = lay.x_of(u.next(*t).min(hi));
                 let (x0, x1) = (x.min(end), x.max(end));
-                let room = if step == 1 { x1 - x0 - 4.0 } else { widest + 4.0 };
-                let s = ctx.fonts.fit(&tick_font, s, room.max(0.0));
-                let tx = (x0 + 3.0).max(lay.chart_x + 2.0);
-                if tx > lay.chart_x + lay.chart_w - 2.0 {
+                // a unit narrower than MIN_LABEL_UNIT has no label; a wider one shows its label
+                // centred, cut with an ellipsis to the unit less a margin (Desktop 2.160)
+                if x1 - x0 < MIN_LABEL_UNIT {
                     continue;
                 }
+                let s = ctx.fonts.fit(&tick_font, s, (x1 - x0 - LABEL_MARGIN).max(0.0));
+                let tx = (x0 + x1) / 2.0;
                 cv.text(
                     ctx.fonts,
-                    &Text::new(&s, tick_font.clone(), tick_ink).base(Base::Central),
+                    &Text::new(&s, tick_font.clone(), tick_ink)
+                        .anchor(Anchor::Middle)
+                        .base(Base::Central),
                     tx,
                     by + LEVEL_H / 2.0,
                 );
@@ -1088,7 +1111,7 @@ pub fn gantt_body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_>
     let pr_show = flag(opt(v, "progress", "show"), true) && lay.roles.progress.is_some();
     let radius = number(opt(v, "bar", "corner_radius"), 2.0, 0.0, 40.0);
     let bar_a = alpha_of(opt(v, "bar", "transparency"), 0.0);
-    let pr_a = alpha_of(opt(v, "progress", "transparency"), 0.0);
+    let pr_a = alpha_of(opt(v, "progress", "transparency"), PROGRESS_TRANSPARENCY);
     let pr_rel = number(opt(v, "progress", "relative_height"), 100.0, 1.0, 100.0) / 100.0;
     let pr_radius = number(opt(v, "progress", "corner_radius"), radius, 0.0, 40.0);
     let ms_size = number(opt(v, "milestone", "size"), lay.bar_h, 2.0, 80.0);
@@ -1150,10 +1173,15 @@ pub fn gantt_body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_>
             lx,
             cy,
         );
-        if let Kind::Task { row } = l.kind {
+        // a task's detail values, or a category's evaluated for the category (Desktop 2.160)
+        let values = match l.kind {
+            Kind::Task { row } => ds.rows.get(row),
+            Kind::Category { level, .. } => category_row(ds, &lay.roles, level, &l.path),
+        };
+        if let Some(values) = values {
             let mut dx = lay.task_w;
             for (c, cw) in lay.roles.details.iter().zip(&lay.detail_w) {
-                let x = cell(ds, row, Some(*c));
+                let x = values.get(*c).unwrap_or(&Value::Null);
                 let s = match ds.cols.get(*c) {
                     _ if x.is_null() => String::new(),
                     Some(col) => hits::cell(x, col, ctx),
@@ -1183,17 +1211,17 @@ pub fn gantt_body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_>
             }
         }
         // the bar, clipped to the time line
-        let base = row_color(v, ctx, l);
+        let base = row_color(v, ctx, &lay.roles, l);
         let (cx0, cx1) = (lay.chart_x, lay.chart_x + lay.chart_w);
-        if bar_show && let Some((bx, bw)) = lay.bar(l) {
+        // a category row has no bar of its own (Desktop 2.160)
+        if bar_show
+            && !is_cat
+            && let Some((bx, bw)) = lay.bar(l)
+        {
             let (x0, x1) = (bx.max(cx0), (bx + bw).min(cx1));
             if x1 > x0 {
-                if is_cat {
-                    // a category: a thin summary bar over its members' dates
-                    let th = (lay.bar_h * 0.45).max(2.0);
-                    cv.rect(x0, cy - th / 2.0, x1 - x0, th, base, alpha);
-                } else {
-                    let fill = shape_color(v, "bar", base);
+                {
+                    let fill = bar_color(v, base);
                     let y0 = cy - lay.bar_h / 2.0;
                     cv.round_rect(
                         x0,
@@ -1205,8 +1233,9 @@ pub fn gantt_body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_>
                         border(v, "bar", fill, ctx).map(|(c, w)| (c, w, None)),
                     );
                     if pr_show && let Some(p) = l.progress.filter(|p| *p > 0.0) {
-                        // done: a darker shade of the bar unless the progress has its own colour
-                        let pf = shape_color(v, "progress", fill.mix(Rgb(0, 0, 0), PROGRESS_SHADE));
+                        // done: a veil over the bar's start, white unless the progress has its
+                        // own colour, 70 % transparent by default (Desktop 2.160)
+                        let pf = shape_color(v, "progress", Rgb::WHITE);
                         let ph = lay.bar_h * pr_rel;
                         let pw = bw * p as f32;
                         // done from the start: the left end, or the right when inverted

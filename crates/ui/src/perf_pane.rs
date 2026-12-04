@@ -1,6 +1,8 @@
 //! The Performance analyzer pane (ROADMAP review lot 14), as Power BI Desktop's: Start recording,
 //! Refresh visuals, Stop, Clear and Export at its top, then one row per visual evaluated with its
-//! total time, which unrolls to BIcraft's evaluation time, the render time and Copy query.
+//! total time, which unrolls to BIcraft's evaluation time, the render time, Copy query and the
+//! query detail ([`crate::query_detail`]: BIcraft's column-store requests and the rest of its
+//! evaluation).
 //!
 //! Every button runs an engine command (`perf.*`, AGENTS.md §9): the recording lives in the
 //! session; the pane only keeps the last `perf.results` it read, which rows are unrolled and the
@@ -625,6 +627,12 @@ fn row(app: &mut App, ui: &mut Ui, e: &Value, t: &Tokens) {
                         .small()
                         .color(t.text_dim),
                 );
+            }
+            // where the evaluation spent its time: BIcraft's column-store requests and the rest
+            if let Some(d) = e.get("detail").filter(|d| d.is_object()) {
+                egui::CollapsingHeader::new(l.t("Query detail", "Détail de la requête"))
+                    .id_salt(("bicraft-perf-detail", seq))
+                    .show(ui, |ui| crate::query_detail::show(ui, t, l, d, ("perf", seq)));
             }
         });
 }

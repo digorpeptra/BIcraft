@@ -240,6 +240,52 @@ fn table_column_styles_and_subtitles() {
     assert_eq!(v["format"]["subtitle"]["show"], true);
 }
 
+#[test]
+fn a_data_point_default_color_without_selector_colours_every_point() {
+    // Power BI Desktop 2.160.1151.0 drew a scatter's dots in `dataPoint.defaultColor`
+    let mut s = session();
+    let c = add_visual(
+        &mut s,
+        "clusteredColumnChart",
+        json!([{"role": "Category", "field": "Sales[Product]"}, {"role": "Y", "field": "[Total]"}]),
+    );
+    set_objects(
+        &mut s,
+        &c,
+        json!({"dataPoint": [{"properties": {"defaultColor": color("#5B9BD5")}}]}),
+    );
+    let v = visual_json(&s, &c);
+    assert_eq!(
+        v["format"]["series_colors"],
+        json!([{"color": "#5B9BD5"}]),
+        "{}",
+        v["format"]
+    );
+}
+
+#[test]
+fn a_navigators_button_shape_comes_from_the_default_state() {
+    // Power BI Desktop 2.160.1151.0 rounded a page navigator's buttons for a `shape` entry with
+    // `{"id": "default"}` and left them square for one without a selector or for `selected`
+    let mut s = session();
+    let n = add_visual(&mut s, "pageNavigator", json!([]));
+    let tile = |s: &mut Session, sel: Value| {
+        let mut e = json!({"properties": {"tileShape": lit("'rectangleRoundedByPixel'"),
+                                          "rectangleRoundedCurve": lit("18D")}});
+        if !sel.is_null() {
+            e["selector"] = sel;
+        }
+        set_objects(s, &n, json!({"shape": [e]}));
+        visual_json(s, &n)["navigator"]["shape"]["tile"].clone()
+    };
+    assert_eq!(
+        tile(&mut s, json!({"id": "default"})),
+        json!("rectangleRoundedByPixel")
+    );
+    assert_eq!(tile(&mut s, Value::Null), Value::Null);
+    assert_eq!(tile(&mut s, json!({"id": "selected"})), Value::Null);
+}
+
 /// Text runs, a slicer selection, a subtitle and a divider, as Desktop writes them.
 fn paragraphs() -> Value {
     json!([

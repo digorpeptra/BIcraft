@@ -245,6 +245,9 @@ fn object_display(name: &str) -> &'static str {
         "style" => "Style",
         "colors" => "Colors",
         "labels" => "Data labels",
+        "bar" => "Value bar",
+        "target" => "Target",
+        "axis" => "Value axis",
         _ => "Options",
     }
 }
@@ -386,9 +389,94 @@ fn plain_value(v: &Value) -> Option<Value> {
 }
 
 /// The visual's options: `{object: {property: value}}` from its objects' entries without a
-/// selector, for the properties the visual declares.
+/// selector, for the properties the visual declares; a colour set by a measure row by row as
+/// `{measure: "[Name]"}`.
 pub(crate) fn options_of(d: &Def, v: &Visual) -> Value {
-    values_of(props(d), v)
+    let mut out = values_of(props(d), v);
+    for (object, property) in row_colors(d) {
+        if let (Some(f), Some(o)) = (row_color_measure(v, object, property), out.as_object_mut()) {
+            let e = o.entry(object.to_string()).or_insert_with(|| json!({}));
+            if let Some(e) = e.as_object_mut() {
+                e.insert(property.into(), json!({"measure": field_label(&f)}));
+            }
+        }
+    }
+    out
+}
+
+/// The colour properties a measure may set row by row (a conditional format: the format pane's
+/// `fx`), by visual kind: (kind, object, property).
+pub const ROW_COLORS: &[(&str, &str, &str)] = &[
+    ("bullet", "colors", "value"),
+    ("dumbbell", "colors", "start"),
+    ("dumbbell", "colors", "end"),
+    // the chart pack (G151): where a colour from the data means something, row by row
+    ("waterfall", "colors", "increase"),
+    ("waterfall", "colors", "decrease"),
+    ("scatter", "markers", "color"),
+    ("mekko", "colors", "default"),
+    ("gauge", "colors", "good"),
+    ("gauge", "colors", "bad"),
+];
+
+/// The colour properties a measure may set row by row on a visual of type `visual_type` (one of
+/// these visuals or of BIcraft's chart pack): (object, property).
+pub fn row_colors_of_type(visual_type: &str) -> Vec<(&'static str, &'static str)> {
+    let kind = def_of_type(visual_type)
+        .map(|d| d.kind)
+        .or_else(|| crate::chart_pack::def_of_type(visual_type).map(|d| d.kind));
+    ROW_COLORS
+        .iter()
+        .filter(|(k, ..)| Some(*k) == kind)
+        .map(|(_, o, p)| (*o, *p))
+        .collect()
+}
+
+/// The selector of a conditional format that applies to every data point: a data view wildcard
+/// (the public API's InstancesAndTotals, 0), as the visual's format pane declares it.
+fn rule_selector() -> Value {
+    json!({"data": [{"dataViewWildcard": {"matchingOption": 0}}]})
+}
+
+/// The colour properties of `d` a measure may set row by row: (object, property).
+pub fn row_colors(d: &Def) -> impl Iterator<Item = (&'static str, &'static str)> {
+    let kind = d.kind;
+    ROW_COLORS
+        .iter()
+        .filter(move |(k, ..)| *k == kind)
+        .map(|(_, o, p)| (*o, *p))
+}
+
+/// The measure that sets colour `object.property` row by row: in the entry with the wildcard
+/// selector (as Desktop writes a rule the format pane declares so) or without a selector.
+pub(crate) fn row_color_measure(v: &Visual, object: &str, property: &str) -> Option<FieldRef> {
+    v.visual_extra
+        .get("objects")?
+        .get(object)?
+        .as_array()?
+        .iter()
+        .filter(|e| {
+            let sel = e.get("selector");
+            sel.is_none_or(Value::is_null) || sel.and_then(|s| s.get("data")).is_some_and(wildcard)
+        })
+        .find_map(|e| {
+            let expr = e
+                .get("properties")?
+                .get(property)?
+                .get("solid")?
+                .get("color")?
+                .get("expr")?;
+            match bicraft_report::query::field_ref(Some(expr)) {
+                f @ FieldRef::Measure { .. } => Some(f),
+                _ => None,
+            }
+        })
+}
+
+/// Whether a selector's `data` is one data view wildcard.
+fn wildcard(d: &Value) -> bool {
+    d.as_array()
+        .is_some_and(|l| l.len() == 1 && l.iter().all(|x| x.get("dataViewWildcard").is_some()))
 }
 
 /// [`options_of`] for the properties `list`.
@@ -417,13 +505,46 @@ pub(crate) fn values_of<'a>(list: impl Iterator<Item = &'a Prop>, v: &Visual) ->
     Value::Object(out)
 }
 
-/// Adds `bicraft_visual: {kind, options}` to the snapshot object of one of these visuals.
+/// The cards BIcraft's own Format pane draws for visual `d` (G146), as the chart pack's
+/// ([`crate::chart_pack::pane_cards`]): each format object of its capabilities with its
+/// properties, their controls and their English and French names. Built once per kind.
+pub fn pane_cards(d: &Def) -> Value {
+    static CARDS: std::sync::OnceLock<std::collections::BTreeMap<&'static str, Value>> =
+        std::sync::OnceLock::new();
+    CARDS
+        .get_or_init(|| {
+            DEFS.iter()
+                .map(|d| {
+                    (
+                        d.kind,
+                        crate::chart_pack::cards_of_capabilities(d.kind, capabilities(d), |_, _| false),
+                    )
+                })
+                .collect()
+        })
+        .get(d.kind)
+        .cloned()
+        .unwrap_or_else(|| json!([]))
+}
+
+/// Adds `bicraft_visual: {kind, options, cards, rules?}` to the snapshot object of one of these
+/// visuals (`rules`: the colours a measure sets row by row, `{"object.property": "[M]"}`).
 pub(crate) fn snapshot_fields(o: &mut Map<String, Value>, v: &Visual) {
     if let Some(d) = v.visual_type.as_deref().and_then(def_of_type) {
-        let mut bv = json!({"kind": d.kind, "options": options_of(d, v)});
+        let mut bv = json!({"kind": d.kind, "options": options_of(d, v), "cards": pane_cards(d)});
         let text = crate::visual_runtime::text_of(v);
         if !text.is_empty() {
             bv["text"] = Value::Object(text);
+        }
+        // the colours a measure sets row by row (the format pane's fx): `{"object.property": "[M]"}`
+        let mut rules = Map::new();
+        for (object, property) in row_colors(d) {
+            if let Some(f) = row_color_measure(v, object, property) {
+                rules.insert(format!("{object}.{property}"), json!(field_label(&f)));
+            }
+        }
+        if !rules.is_empty() {
+            bv["rules"] = Value::Object(rules);
         }
         o.insert("bicraft_visual".into(), bv);
     }
@@ -433,7 +554,7 @@ fn is_value_field(f: &FieldRef) -> bool {
     matches!(f, FieldRef::Measure { .. } | FieldRef::Aggregation { .. })
 }
 
-fn field_label(f: &FieldRef) -> String {
+pub(crate) fn field_label(f: &FieldRef) -> String {
     match f {
         FieldRef::Column { table, column } => format!("{table}[{column}]"),
         FieldRef::Measure { measure, .. } => format!("[{measure}]"),
@@ -444,6 +565,42 @@ fn field_label(f: &FieldRef) -> String {
         } => format!("{function}({table}[{column}])"),
         FieldRef::Other { .. } => "(field)".into(),
     }
+}
+
+/// The PBIR value of colour `object.property` set by measure `m` row by row, marked as a rule
+/// (`{"$rule": fill}`) for the writer.
+fn rule_value(
+    d: &Def,
+    object: &str,
+    property: &str,
+    m: &Value,
+    model: Option<&bicraft_model::SemanticModel>,
+) -> Result<Value, String> {
+    let at = format!("options.{object}.{property}.measure");
+    if !row_colors(d).any(|(o, p)| o == object && p == property) {
+        let list: Vec<String> = row_colors(d).map(|(o, p)| format!("{o}.{p}")).collect();
+        return Err(format!(
+            "{at}: the {} takes a measure only on {}",
+            d.display_name,
+            if list.is_empty() {
+                "no colour".to_string()
+            } else {
+                list.join(", ")
+            }
+        ));
+    }
+    let text = m
+        .as_str()
+        .ok_or_else(|| format!("{at}: a measure such as \"[Colour]\""))?;
+    let f = crate::refs::resolve_field(model, text)
+        .map_err(|e| format!("{at}: {e}"))?
+        .field;
+    if !matches!(f, FieldRef::Measure { .. }) {
+        return Err(format!("{at}: `{text}` is not a measure"));
+    }
+    let e = crate::visual_props::field_to_json(&f, None)
+        .ok_or_else(|| format!("{at}: `{text}` cannot be written"))?;
+    Ok(json!({"$rule": {"solid": {"color": {"expr": e}}}}))
 }
 
 /// The checked PBIR value of option `object.property` (null: remove it).
@@ -496,7 +653,11 @@ fn option_value(d: &Def, object: &str, property: &str, v: &Value) -> Result<Valu
 }
 
 /// The checked options: `(object, property, PBIR value or null to remove)`.
-fn checked_options(d: &Def, p: &Value) -> Result<Vec<(String, String, Value)>, String> {
+fn checked_options(
+    d: &Def,
+    p: &Value,
+    model: Option<&bicraft_model::SemanticModel>,
+) -> Result<Vec<(String, String, Value)>, String> {
     let mut out = Vec::new();
     let Some(o) = p.get("options") else {
         return Ok(out);
@@ -512,7 +673,10 @@ fn checked_options(d: &Def, p: &Value) -> Result<Vec<(String, String, Value)>, S
             out.push((
                 object.clone(),
                 property.clone(),
-                option_value(d, object, property, v)?,
+                match v.get("measure") {
+                    Some(m) => rule_value(d, object, property, m, model)?,
+                    None => option_value(d, object, property, v)?,
+                },
             ));
         }
     }
@@ -528,12 +692,18 @@ fn convert_fields(d: &Def, fields: &[FieldBinding]) -> (Vec<FieldBinding>, Vec<V
     for b in fields {
         let measure = is_value_field(&b.field);
         let room = |r: &Role, out: &[FieldBinding]| out.iter().filter(|f| f.role == r.name).count() < r.max;
+        // the source's Tooltips well goes to the visual's own (bullet, dumbbell)
+        let tip = d
+            .roles
+            .iter()
+            .find(|r| r.name == "tooltips" && b.role.eq_ignore_ascii_case("tooltips") && room(r, &out));
         let role = match d.one_column.filter(|_| !measure && columns == 1) {
+            _ if tip.is_some() => tip,
             Some(only) => d.roles.iter().find(|r| r.name == only),
             None => d
                 .roles
                 .iter()
-                .filter(|r| (r.kind == "Measure") == measure)
+                .filter(|r| (r.kind == "Measure") == measure && r.name != "tooltips")
                 .find(|r| room(r, &out)),
         };
         match role {
@@ -564,7 +734,7 @@ pub(crate) fn visual_set_bicraft_visual(s: &mut Session, p: &Value) -> Result<Va
             kinds()
         )
     })?;
-    let opts = checked_options(d, p)?;
+    let opts = checked_options(d, p, s.model.as_ref())?;
     // everything that can be refused is checked before the report changes
     {
         let (_, r) = parts(s)?;
@@ -600,10 +770,48 @@ pub(crate) fn visual_set_bicraft_visual(s: &mut Session, p: &Value) -> Result<Va
     }
     for (object, property, lit) in &opts {
         let list = crate::rich::object_list(v, "objects", object)?;
+        // a value replaces a rule and a rule a value: the rule sits in the wildcard entry
+        list.retain_mut(|e| {
+            let rule = e
+                .get("selector")
+                .and_then(|s| s.get("data"))
+                .is_some_and(wildcard);
+            if rule && let Some(p) = e.get_mut("properties").and_then(Value::as_object_mut) {
+                p.remove(property);
+                return !p.is_empty();
+            }
+            true
+        });
         let props = crate::rich::plain_props(list)?;
-        if lit.is_null() {
-            props.remove(property);
-        } else {
+        props.remove(property);
+        if let Some(rule) = lit.get("$rule") {
+            if props.is_empty() {
+                list.retain(|e| {
+                    !(e.get("selector").is_none_or(Value::is_null)
+                        && e.get("properties")
+                            .and_then(Value::as_object)
+                            .is_some_and(Map::is_empty))
+                });
+            }
+            let at = list.iter().position(|e| {
+                e.get("selector")
+                    .and_then(|s| s.get("data"))
+                    .is_some_and(wildcard)
+            });
+            let entry = match at {
+                Some(i) => list.get_mut(i),
+                None => {
+                    list.push(json!({"properties": {}, "selector": rule_selector()}));
+                    list.last_mut()
+                }
+            };
+            if let Some(p) = entry
+                .and_then(|e| e.get_mut("properties"))
+                .and_then(Value::as_object_mut)
+            {
+                p.insert(property.clone(), rule.clone());
+            }
+        } else if !lit.is_null() {
             props.insert(property.clone(), lit.clone());
         }
     }

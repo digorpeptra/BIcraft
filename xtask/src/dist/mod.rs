@@ -677,6 +677,8 @@ pub(crate) const BUNDLED_LICENSES: &[(&str, &str)] = &[
         "crates/ui/LICENSE-MIT-deckcraft",
         "licenses/deckcraft/LICENSE-MIT-deckcraft",
     ),
+    ("crates/lucide/vendor/LICENSE", "licenses/lucide/LICENSE"),
+    ("crates/lucide/vendor/SOURCE.txt", "licenses/lucide/SOURCE.txt"),
 ];
 
 /// Highest `GLIBC_x.y` symbol version named in an ELF binary: the oldest glibc it runs on.

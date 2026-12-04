@@ -1,0 +1,25 @@
+{
+  "id": "finance-pnl",
+  "category": "finance",
+  "as_of": "2026-11-30",
+  "name": {
+    "en": "Finance P&L",
+    "fr": "Compte de résultat"
+  },
+  "description": {
+    "en": "Profit and loss by account and department, with budget against actual to date.",
+    "fr": "Compte de résultat par compte et service, avec le budget face au réalisé à date."
+  },
+  "pages": {
+    "en": [
+      "Profit and loss",
+      "Budget vs actual"
+    ],
+    "fr": [
+      "Compte de résultat",
+      "Suivi budgétaire"
+    ]
+  },
+  "thumbnail": "thumb.png",
+  "variants": []
+}
