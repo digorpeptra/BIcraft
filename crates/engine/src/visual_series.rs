@@ -2,6 +2,8 @@
 //! `props` object, the `visual.series` command, and the selector-entry editing that conditional
 //! formatting ([`crate::visual_conditional`]) shares.
 //!
+//! Role: format visual colour
+//!
 //! # Targets
 //!
 //! A *target* says which part of the data an entry formats. It becomes the entry's `selector`:
@@ -391,11 +393,28 @@ pub(crate) fn projections(v: &Visual) -> Vec<(FieldRef, String)> {
     out
 }
 
+/// The `queryRef`s bound to a combo chart's line values (role `Y2`).
+fn line_values(v: &Visual) -> Vec<String> {
+    let query = bicraft_report::query::effective(v);
+    let y2 = query
+        .as_ref()
+        .and_then(|q| q.get("queryState"))
+        .and_then(|s| s.get("Y2"))
+        .and_then(|r| r.get("projections"))
+        .and_then(Value::as_array);
+    y2.into_iter()
+        .flatten()
+        .filter_map(|p| p.get("queryRef").and_then(Value::as_str).map(str::to_string))
+        .collect()
+}
+
 /// What fields are resolved against.
 pub(crate) struct Ctx<'a> {
     pub model: Option<&'a SemanticModel>,
     pub projections: Vec<(FieldRef, String)>,
     pub visual_type: Option<String>,
+    /// The `queryRef`s of a combo chart's line values (role `Y2`).
+    pub line_values: Vec<String>,
 }
 
 impl<'a> Ctx<'a> {
@@ -404,6 +423,7 @@ impl<'a> Ctx<'a> {
             model,
             projections: projections(v),
             visual_type: v.visual_type.clone(),
+            line_values: line_values(v),
         }
     }
 

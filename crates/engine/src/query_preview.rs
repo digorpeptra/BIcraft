@@ -31,7 +31,7 @@ const MAX_TIMEOUT_MS: u64 = 600_000;
 /// Name of the wrapped query's step.
 const STEP: &str = "__bicraft_preview_source";
 
-fn uint(p: &Value, key: &str, default: u64, min: u64, max: u64) -> Result<u64, String> {
+pub(crate) fn uint(p: &Value, key: &str, default: u64, min: u64, max: u64) -> Result<u64, String> {
     match p.get(key) {
         None | Some(Value::Null) => Ok(default),
         Some(v) => v
@@ -131,11 +131,17 @@ pub(crate) fn query_preview(s: &Session, p: &Value) -> Result<Value, String> {
             "queries",
             "scalar",
             "sort",
+            "explain",
         ],
     )?;
     let limit = usize::try_from(uint(p, "limit", DEFAULT_LIMIT as u64, 1, MAX_LIMIT as u64)?)
         .unwrap_or(DEFAULT_LIMIT);
-    let ev = evaluate(s, p, Some(limit), false)?;
+    let explain = opt_bool(p, "explain")?.unwrap_or(false);
+    let ev = match evaluate_explained(s, p, Some(limit), explain) {
+        Ok(ev) => ev,
+        Err(f) if explain && f.m_error => return failed_answer(s, p, f),
+        Err(f) => return Err(f.text()),
+    };
     let cols = ev.data.columns();
     let total = cols.first().map_or(0, |c| c.values.len());
     let shown = total.min(limit);
@@ -165,7 +171,7 @@ pub(crate) fn query_preview(s: &Session, p: &Value) -> Result<Value, String> {
             )
         })
         .collect();
-    Ok(json!({
+    let mut answer = json!({
         "name": ev.name,
         "step": ev.step,
         "source": ev.kind,
@@ -177,6 +183,44 @@ pub(crate) fn query_preview(s: &Session, p: &Value) -> Result<Value, String> {
         "sort": sort_param(p)?.map(|(column, desc)| json!({"column": column, "descending": desc})),
         "connectors": ev.connectors,
         "elapsed_ms": u64::try_from(ev.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+    });
+    if explain {
+        // the error values the rows hold (shown as null): each column's count, and where the
+        // first one starts for the first columns
+        let with: Vec<(&str, usize)> = cols
+            .iter()
+            .zip(&ev.errors)
+            .filter(|(_, n)| **n > 0)
+            .map(|(c, n)| (c.name.as_str(), *n))
+            .collect();
+        let names: Vec<&str> = with.iter().map(|(c, _)| *c).collect();
+        let contexts = explain_errors(s, p, limit.saturating_add(1), &names);
+        let errors: Vec<Value> = with
+            .iter()
+            .zip(contexts)
+            .map(|((c, n), context)| json!({"column": c, "count": n, "context": context}))
+            .collect();
+        answer["errors"] = json!(errors);
+    }
+    Ok(answer)
+}
+
+/// `query.preview {explain: true}` of a query that fails with an M error: no rows, and `error`
+/// {message (the error as the call would fail with it), context (`m_error_context`, or null)}.
+fn failed_answer(s: &Session, p: &Value, f: Failed) -> Result<Value, String> {
+    let (kind, name, _) = source(s, p)?;
+    Ok(json!({
+        "name": name,
+        "step": opt_str(p, "step")?,
+        "source": kind,
+        "columns": [],
+        "rows": [],
+        "row_count": 0,
+        "truncated": false,
+        "scalar": false,
+        "sort": sort_param(p)?.map(|(column, desc)| json!({"column": column, "descending": desc})),
+        "connectors": crate::refresh::string_list(p, "allow_connectors")?.unwrap_or_default(),
+        "error": {"message": f.message, "context": f.context},
     }))
 }
 
@@ -259,16 +303,55 @@ fn drafts(p: &Value) -> Result<Vec<(String, String)>, String> {
     Ok(out)
 }
 
-/// Evaluates the query of `p` (`name` | `expression`, `partition`, `step`, `data_root`,
-/// `allow_connectors`, `timeout_ms`): its first `limit` rows and one more (so a caller can tell
-/// there are more), or all of them (`None`, within the evaluator's row cap); with each column's
-/// errors counted when `count_errors`.
-pub(crate) fn evaluate(
-    s: &Session,
-    p: &Value,
-    limit: Option<usize>,
-    count_errors: bool,
-) -> Result<Evaluated, String> {
+/// The query of `p` at its step, and what its evaluation reads.
+struct Prepared<'a> {
+    s: &'a Session,
+    kind: &'static str,
+    name: String,
+    step: Option<String>,
+    text: String,
+    root: Option<std::path::PathBuf>,
+    allow_list: Vec<String>,
+    connectors: bicraft_data::connect::Connectors,
+    limits: Limits,
+    drafts: Vec<(String, String)>,
+    started: Instant,
+}
+
+impl Prepared<'_> {
+    /// The evaluator's options for M text of this query.
+    fn opts(&self, text: &str) -> SourceOptions {
+        let mut o = crate::datasrc::source_options(
+            self.s.model.as_ref(),
+            &self.s.privacy,
+            &self.name,
+            text,
+            self.root.as_deref(),
+            self.limits,
+        );
+        o.connectors = self.connectors.clone();
+        if !self.drafts.is_empty()
+            && let Some(m) = self.s.model.as_ref()
+        {
+            o.shared = crate::datasrc::shared_with_drafts(m, &self.name, text, &self.drafts);
+        }
+        o
+    }
+
+    /// An evaluation error, said for the caller.
+    fn describe(&self, e: &bicraft_data::Error) -> String {
+        let msg = crate::datasrc::describe(e, self.root.as_deref());
+        if msg.contains("external source, not evaluated") && self.allow_list.is_empty() {
+            format!("{msg} (pass allow_connectors, e.g. [\"databricks\"], to let bicraft run it)")
+        } else {
+            msg
+        }
+    }
+}
+
+/// Reads `p` (`name` | `expression`, `partition`, `step`, `data_root`, `allow_connectors`,
+/// `timeout_ms`, `queries`).
+fn prepare<'a>(s: &'a Session, p: &Value) -> Result<Prepared<'a>, String> {
     let timeout = uint(p, "timeout_ms", DEFAULT_TIMEOUT_MS, 1, MAX_TIMEOUT_MS)?;
     let (kind, name, text) = source(s, p)?;
     // the query at one of its applied steps (the Power Query editor's preview of a step)
@@ -291,23 +374,164 @@ pub(crate) fn evaluate(
         ..Limits::default()
     };
     let drafts = drafts(p)?;
-    let opts = |text: &str| -> SourceOptions {
-        let mut o = crate::datasrc::source_options(
-            s.model.as_ref(),
-            &s.privacy,
-            &name,
-            text,
-            root.as_deref(),
-            limits,
-        );
-        o.connectors = connectors.clone();
-        if !drafts.is_empty()
-            && let Some(m) = s.model.as_ref()
-        {
-            o.shared = crate::datasrc::shared_with_drafts(m, &name, text, &drafts);
+    Ok(Prepared {
+        s,
+        kind,
+        name,
+        step: step.map(str::to_string),
+        text,
+        root,
+        allow_list,
+        connectors,
+        limits,
+        drafts,
+        started,
+    })
+}
+
+/// What [`stream`] read: the query's columns (without rows) and its rows.
+pub(crate) struct Streamed {
+    pub kind: &'static str,
+    pub name: String,
+    pub step: Option<String>,
+    pub columns: TableData,
+    pub rows: usize,
+    pub connectors: Vec<String>,
+    pub started: Instant,
+}
+
+/// Reads every row of the query of `p` (as [`evaluate`] reads it) once, handing them to `sink`
+/// in chunks with each column's error count (`bicraft_data::m::load_m_streamed_counting`): a
+/// query the CSV or Parquet fast path reads is streamed and never held, whatever its rows;
+/// another is evaluated whole under the evaluator's caps. `Ok(None)`: the rows hold values that
+/// do not load as they are (nested tables, records, lists): the caller evaluates the query as
+/// the preview does, with those shown as `[Table]`…
+pub(crate) fn stream(
+    s: &Session,
+    p: &Value,
+    sink: bicraft_data::m::CountingSink<'_>,
+) -> Result<Option<Streamed>, String> {
+    let pr = prepare(s, p)?;
+    let opts = pr.opts(&pr.text);
+    match bicraft_data::m::load_m_streamed_counting(&pr.text, &opts, sink) {
+        Ok((columns, rows)) => Ok(Some(Streamed {
+            kind: pr.kind,
+            name: pr.name,
+            step: pr.step,
+            columns,
+            rows,
+            connectors: pr.allow_list,
+            started: pr.started,
+        })),
+        Err(bicraft_data::Error::Value { .. }) => Ok(None),
+        Err(e) => Err(pr.describe(&e)),
+    }
+}
+
+/// Evaluates the query of `p` (`name` | `expression`, `partition`, `step`, `data_root`,
+/// `allow_connectors`, `timeout_ms`): its first `limit` rows and one more (so a caller can tell
+/// there are more), or all of them (`None`, within the evaluator's row cap); with each column's
+/// errors counted when `count_errors`.
+pub(crate) fn evaluate(
+    s: &Session,
+    p: &Value,
+    limit: Option<usize>,
+    count_errors: bool,
+) -> Result<Evaluated, String> {
+    evaluate_explained(s, p, limit, count_errors).map_err(|f| f.text())
+}
+
+/// Most time the evaluations that find an M error's context may take, in milliseconds.
+const MAX_EXPLAIN_MS: u64 = 15_000;
+/// Rows each step is read for an error's context when the caller reads them all.
+const EXPLAIN_ROWS: usize = 10_000;
+/// Most columns whose error values get a context (each walks the query's steps).
+const MAX_EXPLAINED_COLUMNS: usize = 10;
+
+/// Why [`evaluate_explained`] failed: the error as [`evaluate`] says it, and, for an M error,
+/// its context (`m_error_context`).
+pub(crate) struct Failed {
+    pub message: String,
+    /// The query raised an M error (or held an error value): `context` may say where.
+    pub m_error: bool,
+    pub context: Option<Value>,
+}
+
+impl Failed {
+    /// The message, then the context as lines of text.
+    pub fn text(&self) -> String {
+        match &self.context {
+            Some(c) => format!("{}{}", self.message, crate::m_error_context::as_text(c)),
+            None => self.message.clone(),
         }
-        o
+    }
+}
+
+impl From<String> for Failed {
+    fn from(message: String) -> Self {
+        Failed {
+            message,
+            m_error: false,
+            context: None,
+        }
+    }
+}
+
+impl Prepared<'_> {
+    /// The context of the M error of this query, its steps read `rows` rows (or a column's error
+    /// values, `focus`).
+    fn explain(&self, rows: usize, focus: Option<&str>) -> Option<Value> {
+        self.explain_within(rows, focus, self.budget())
+    }
+
+    /// The time finding a context may take: [`MAX_EXPLAIN_MS`], or the call's timeout when lower.
+    fn budget(&self) -> u64 {
+        self.limits.max_millis.min(MAX_EXPLAIN_MS)
+    }
+
+    fn explain_within(&self, rows: usize, focus: Option<&str>, budget: u64) -> Option<Value> {
+        let load = |m: &str, millis: u64| {
+            let mut o = self.opts(m);
+            o.limits.max_millis = millis;
+            // an error value in a cell fails the load, which says where it is
+            o.strict_errors = true;
+            bicraft_data::m::load_m_with(m, &o)
+        };
+        crate::m_error_context::explain(&self.text, rows, focus, &load, budget)
+    }
+}
+
+/// The context of the error values of each of `columns` of the query of `p` (as [`evaluate`]
+/// reads it, `rows` rows): where the first one starts; the first [`MAX_EXPLAINED_COLUMNS`] only,
+/// all within one time budget.
+pub(crate) fn explain_errors(s: &Session, p: &Value, rows: usize, columns: &[&str]) -> Vec<Option<Value>> {
+    let Ok(pr) = prepare(s, p) else {
+        return vec![None; columns.len()];
     };
+    let started = Instant::now();
+    columns
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let spent = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let left = pr.budget().saturating_sub(spent);
+            (i < MAX_EXPLAINED_COLUMNS && left > 0)
+                .then(|| pr.explain_within(rows, Some(c), left))
+                .flatten()
+        })
+        .collect()
+}
+
+/// [`evaluate`], failing with the M error's context.
+pub(crate) fn evaluate_explained(
+    s: &Session,
+    p: &Value,
+    limit: Option<usize>,
+    count_errors: bool,
+) -> Result<Evaluated, Failed> {
+    let pr = prepare(s, p)?;
+    let text = pr.text.as_str();
+    let opts = |m: &str| pr.opts(m);
     // sorted over the whole query (a source that folds a sort sorts it) before the row limit
     let sort = sort_param(p)?;
     let sorted = |of: &str| match &sort {
@@ -356,7 +580,8 @@ pub(crate) fn evaluate(
         if load(&plain).is_ok() {
             return Err(format!(
                 "the preview cannot be sorted on `{c}`: the query has no such column, or its values do not compare"
-            ));
+            )
+            .into());
         }
     }
     let tables = match tables {
@@ -366,23 +591,27 @@ pub(crate) fn evaluate(
     let (data, errors) = match tables {
         Ok(d) => d,
         // not a table, or an error of the query: the query's own answer says which
-        Err(_) => load(&text).map_err(|e| {
-            let msg = crate::datasrc::describe(&e, root.as_deref());
-            if msg.contains("external source, not evaluated") && allow_list.is_empty() {
-                format!("{msg} (pass allow_connectors, e.g. [\"databricks\"], to let bicraft run it)")
-            } else {
-                msg
+        Err(_) => match load(text) {
+            Ok(d) => d,
+            Err(e) => {
+                let m_error = crate::m_error_context::is_m_error(&e);
+                let rows = limit.map_or(EXPLAIN_ROWS, |n| n.saturating_add(1));
+                return Err(Failed {
+                    message: pr.describe(&e),
+                    m_error,
+                    context: if m_error { pr.explain(rows, None) } else { None },
+                });
             }
-        })?,
+        },
     };
     Ok(Evaluated {
-        kind,
-        name,
-        step: step.map(str::to_string),
+        kind: pr.kind,
+        name: pr.name.clone(),
+        step: pr.step.clone(),
         data,
         errors,
-        connectors: allow_list,
-        started,
+        connectors: pr.allow_list.clone(),
+        started: pr.started,
         scalar,
     })
 }

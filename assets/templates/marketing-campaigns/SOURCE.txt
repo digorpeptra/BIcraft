@@ -1,0 +1,9 @@
+Built-in report template `marketing-campaigns` (docs/templates.md). Our own work, written for BIcraft in
+2026-12: synthetic data for a fictional organisation, its model, measures, theme and report pages,
+as BIcraft command batches (en.json, fr.json and any other layout, one engine command per line)
+that `template.new` replays. The page backgrounds and icons (*.svg) were drawn in code by the
+same design step, not traced from any vendor's artwork. Nothing comes from Power BI Desktop, its samples,
+themes or images, or from anyone else's report.
+
+The batches were made with BIcraft's own CLI and copied here by `cargo xtask templates import`;
+thumb.png is the first page rendered by BIcraft's own renderer (`cargo xtask templates thumbs`).

@@ -54,6 +54,12 @@ pub(crate) struct Request {
     pub refreshed_at: String,
     pub force: bool,
     pub backup: bool,
+    /// Schema and data: each refreshed table's columns first follow its query's
+    /// (`refresh_scope.rs`).
+    pub schema: bool,
+    /// `full`: every query runs again, none keeps its storage because its sources did not change
+    /// (`refresh_cache.rs`).
+    pub full: bool,
 }
 
 /// How a table takes part in the refresh.
@@ -124,6 +130,12 @@ fn plan(model: &SemanticModel, wanted: Option<&[String]>) -> Plan {
     for t in &model.tables {
         let chosen = wanted.is_none_or(|w| listed(w, &t.name));
         if !chosen {
+            continue;
+        }
+        // a refresh of the whole model leaves out a table whose Include in report refresh is off
+        if wanted.is_none() && crate::refresh_scope::excluded(t) {
+            out.skipped
+                .push(json!({"table": t.name, "reason": crate::refresh_scope::EXCLUDED_REASON}));
             continue;
         }
         match kind_of(t) {
@@ -335,7 +347,22 @@ pub(crate) fn refresh(s: &mut Session, req: Request) -> Result<Value, String> {
         .map_err(|e| e.to_string())?;
     held.try_grow(editor.backup_len())
         .map_err(|e| format!("nothing was refreshed: the decompressed DataModel needs memory {e}"))?;
-    let base = editor.base().clone();
+    let mut base = editor.base().clone();
+    // schema and data: the file's saved model takes the queries' columns first; the tables whose
+    // columns changed are then written whole with their new rows
+    let mut schema_out = Value::Null;
+    if req.schema {
+        let r = crate::refresh_scope::Reader {
+            root: req.root.as_deref(),
+            connectors: req.connectors.clone(),
+            privacy: req.privacy.clone(),
+        };
+        let sp = crate::refresh_scope::read(&base, req.wanted.as_deref(), &r)
+            .map_err(|e| format!("nothing was refreshed, the file is unchanged: {e}"))?;
+        let (changed, unchanged) = crate::refresh_scope::apply_plan(&mut base, &sp)
+            .map_err(|e| format!("nothing was refreshed, the file is unchanged: {e}"))?;
+        schema_out = json!({"tables": changed, "unchanged": unchanged});
+    }
     if let Some(w) = &req.wanted {
         for n in w {
             if find(&base, n).is_none() {
@@ -365,7 +392,6 @@ pub(crate) fn refresh(s: &mut Session, req: Request) -> Result<Value, String> {
             }
         ));
     }
-    let all: Vec<String> = plan.refresh.iter().chain(&plan.stored).cloned().collect();
 
     // 1. Load and evaluate (nothing is written unless every table loads).
     let held = RefCell::new(held);
@@ -379,6 +405,7 @@ pub(crate) fn refresh(s: &mut Session, req: Request) -> Result<Value, String> {
             )
         })
     };
+    let traces = RefCell::new(Vec::new());
     let ld = Load {
         root: req.root.as_deref(),
         connectors: req.connectors.clone(),
@@ -387,7 +414,71 @@ pub(crate) fn refresh(s: &mut Session, req: Request) -> Result<Value, String> {
         offset_minutes: req.offset_minutes,
         stored: plan.stored.clone(),
         admit: Some(&admit),
+        traces: Some(&traces),
     };
+    // the import tables whose query, options and sources did not change since this session's
+    // last refresh of the file keep their storage (refresh_cache.rs)
+    let valid: Vec<crate::refresh_cache::Entry> = s
+        .refresh_reuse
+        .as_ref()
+        .and_then(|r| r.valid_for(&path))
+        .map(<[_]>::to_vec)
+        .unwrap_or_default();
+    let mut entries: Vec<crate::refresh_cache::Entry> = Vec::new();
+    let mut reused: Vec<String> = Vec::new();
+    for name in plan.refresh.iter().filter(|_| !req.full) {
+        let Some(t) = find(&base, name).filter(|t| kind_of(t) == Ok(Kind::Import)) else {
+            continue;
+        };
+        let Some(e) = valid.iter().find(|e| e.table == t.name) else {
+            continue;
+        };
+        if e.current(
+            crate::refresh::table_fingerprint(&base, t),
+            &ld.options_texts(&base, t),
+        ) {
+            reused.push(t.name.clone());
+            entries.push(e.clone());
+        }
+    }
+    let all: Vec<String> = plan
+        .refresh
+        .iter()
+        .chain(&plan.stored)
+        .filter(|n| !listed(&reused, n))
+        .cloned()
+        .collect();
+    // the tables left keep what their rows were read from
+    entries.extend(
+        valid
+            .iter()
+            .filter(|e| !listed(&all, &e.table) && !listed(&reused, &e.table))
+            .cloned(),
+    );
+    if all.is_empty() {
+        // every table kept its storage: the file is not written
+        return Ok(json!({
+            "path": path.display().to_string(),
+            "format": "pbix",
+            "refreshed_at": req.refreshed_at,
+            "tables": [],
+            "kept": base.tables.len(),
+            "reused": reused,
+            "written": false,
+            "skipped": plan.skipped,
+            "stale": plan.stale,
+            "not_computed": [],
+            "connectors": req.connector_names,
+            "statements": [],
+            "bytes": previous_bytes,
+            "previous_bytes": previous_bytes,
+            "backup": Value::Null,
+            "verified": false,
+            "phases_ms": {"load": 0, "encode": 0, "write_verify": 0},
+            "elapsed_ms": crate::pbix_struct::millis_since(started),
+            "warnings": [],
+        }));
+    }
     let changes = editor.changes_refreshing(&base, &all);
     let t_load = Instant::now();
     let gathered = crate::pbix_struct::gather(&changes, &base, &editor, &part_bytes, &ld).map_err(|e| {
@@ -404,6 +495,24 @@ pub(crate) fn refresh(s: &mut Session, req: Request) -> Result<Value, String> {
     })?;
     let load_ms = crate::pbix_struct::millis_since(t_load);
     drop(part_bytes);
+    // what each loaded import table read, for the next refresh
+    for (name, trace) in traces.borrow().iter() {
+        let Some(t) = find(&gathered.model, name).filter(|t| kind_of(t) == Ok(Kind::Import)) else {
+            continue;
+        };
+        if !listed(&all, name) {
+            continue;
+        }
+        let definition = crate::refresh::table_fingerprint(&gathered.model, t);
+        if let Some(e) = crate::refresh_cache::Entry::recorded(
+            &t.name,
+            definition,
+            &ld.options_texts(&gathered.model, t),
+            trace,
+        ) {
+            entries.push(e);
+        }
+    }
 
     // 2. Encode and write the new DataModel.
     let t_write = Instant::now();
@@ -466,6 +575,13 @@ pub(crate) fn refresh(s: &mut Session, req: Request) -> Result<Value, String> {
         s.model_error = None;
     }
     s.refresh = Default::default();
+    s.refresh_reuse = bicraft_data::stamp::stamp(bicraft_data::stamp::SourceKind::File, &path).map(|file| {
+        crate::refresh_cache::PbixReuse {
+            path: path.clone(),
+            file,
+            entries,
+        }
+    });
     let bytes_now = std::fs::metadata(&path).map(|m| m.len()).ok();
     let tables: Vec<Value> = stats
         .iter()
@@ -481,12 +597,14 @@ pub(crate) fn refresh(s: &mut Session, req: Request) -> Result<Value, String> {
         })
         .collect();
     let kept = base.tables.iter().filter(|t| !listed(&all, &t.name)).count();
-    Ok(json!({
+    let mut out = json!({
         "path": path.display().to_string(),
         "format": "pbix",
         "refreshed_at": req.refreshed_at,
         "tables": tables,
         "kept": kept,
+        "reused": reused,
+        "written": true,
         "skipped": plan.skipped,
         "stale": plan.stale,
         "not_computed": [],
@@ -499,7 +617,11 @@ pub(crate) fn refresh(s: &mut Session, req: Request) -> Result<Value, String> {
         "phases_ms": {"load": load_ms, "encode": encode_ms, "write_verify": write_ms},
         "elapsed_ms": crate::pbix_struct::millis_since(started),
         "warnings": warnings,
-    }))
+    });
+    if req.schema {
+        out["schema"] = schema_out;
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

@@ -82,6 +82,8 @@ interface Grid {
     low: string;
     high: string;
     empty: string;
+    /** The line between months (Modern and Bold). */
+    edge: string;
     /** The highlighted part of each day (null: nothing is highlighted). */
     parts: Map<number, number> | null;
     /** The text cards' settings (`{part: {key: value}}`): `x` the month and weekday names, `legend` its values. */
@@ -179,10 +181,10 @@ function modern(out: Out, lk: Look, g: Grid, days: Map<number, number[]>, row: (
                 const xb = x0 + col * cw - gap / 2;
                 const yb = ty + 7 * ch - gap / 2;
                 if (r === 0) {
-                    p.push(pathP([[xb, ty - gap / 2], [xb, yb]], lk.axis, 1.5));
+                    p.push(pathP([[xb, ty - gap / 2], [xb, yb]], g.edge, 1.5));
                 } else {
                     const yr = ty + r * ch - gap / 2;
-                    p.push(pathP([[xb + cw, ty - gap / 2], [xb + cw, yr], [xb, yr], [xb, yb]], lk.axis, 1.5));
+                    p.push(pathP([[xb + cw, ty - gap / 2], [xb + cw, yr], [xb, yr], [xb, yb]], g.edge, 1.5));
                 }
             }
         }
@@ -317,7 +319,7 @@ export function layoutCalendar(input: any, w: number, h: number): Out {
     }
     if (!minimal(lk)) {
         // Modern and Bold: the cells fill the visual (calendar.rs `modern`)
-        const g: Grid = { firstYear, lastYear, weeks, sundayFirst, fiscal, showLegend, vmin, vmax, low, high, empty, parts, text: text9 };
+        const g: Grid = { firstYear, lastYear, weeks, sundayFirst, fiscal, showLegend, vmin, vmax, low, high, empty, edge: optColor(o, "monthEdge", lk.axis), parts, text: text9 };
         modern(out, lk, g, days, row, span, lang, w, h);
         return out;
     }

@@ -82,10 +82,24 @@ pub struct DocUi {
     pub viscalc: Option<crate::viscalc_dialog::Editor>,
     /// The New parameter dialog, while it is open (`crate::param_dialog`).
     pub parameter: Option<crate::param_dialog::ParamDialog>,
+    /// The New date table dialog, while it is open (`crate::date_table_dialog`).
+    pub date_table: Option<crate::date_table_dialog::Dialog>,
+    /// The Insert › Icons gallery, while it is open (`crate::icon_gallery`).
+    pub icons: Option<crate::icon_gallery::Gallery>,
     /// The Groups dialog (New group, Edit groups), while it is open (`crate::group_dialog`).
     pub group: Option<crate::group_dialog::GroupDialog>,
     /// The Quick measures dialog, while it is open (`crate::quick_dialog`).
     pub quick: Option<crate::quick_dialog::QuickDialog>,
+    /// The Find and replace in DAX dialog, while it is open (`crate::bulk_dialog`).
+    pub bulk_replace: Option<crate::bulk_dialog::Replace>,
+    /// The New measures from a template dialog, while it is open (`crate::bulk_dialog`).
+    pub bulk_template: Option<crate::bulk_dialog::Template>,
+    /// The Export translations dialog, while it is open (`crate::translations_dialog`).
+    pub translations_export: Option<crate::translations_dialog::Export>,
+    /// The Import translations dialog, while it is open (`crate::translations_dialog`).
+    pub translations_import: Option<crate::translations_dialog::Import>,
+    /// The Value styles dialog, while it is open (`crate::value_styles_dialog`).
+    pub value_styles: Option<crate::value_styles_dialog::Dialog>,
     /// The View as dialog, while it is open ([`crate::view_as`]).
     pub view_as: Option<crate::view_as::Dialog>,
     /// The Autodetect relationships dialog, while it is open ([`crate::autodetect`]).
@@ -620,6 +634,20 @@ pub fn invoke(app: &mut App, id: &str, params: Value) {
             app.backstage = Some(Backstage::new(backstage::Page::Home));
             return;
         }
+        // the gallery of File › New picks the template (and asks before replacing unsaved edits)
+        crate::template_gallery::COMMAND => {
+            match params.get("id").and_then(Value::as_str) {
+                Some(id) => {
+                    let name = crate::template_gallery::shown(l, None)
+                        .into_iter()
+                        .find(|t| t.id == id)
+                        .map_or_else(|| id.to_string(), |t| t.name);
+                    crate::template_gallery::pick(app, id, &name);
+                }
+                None => app.backstage = Some(Backstage::new(backstage::Page::Home)),
+            }
+            return;
+        }
         "file.inspect" if app.has_doc() => {
             app.backstage = Some(Backstage::new(backstage::Page::Info));
             return;
@@ -631,6 +659,7 @@ pub fn invoke(app: &mut App, id: &str, params: Value) {
         "file.save_as" if app.has_doc() => return export(app, backstage::Task::SaveAs),
         "file.convert" if app.has_doc() => return export(app, backstage::Task::Convert),
         "file.redact" if app.has_doc() => return export(app, backstage::Task::Redact),
+        "model.document" if app.has_doc() => return export(app, backstage::Task::Document),
         "report.render" if app.has_doc() => return export(app, backstage::Task::Render),
         "file.diff" if app.has_doc() => return export(app, backstage::Task::Compare),
         // the canvas's clipboard (crate::canvas): the selection, the clipboards
@@ -680,6 +709,8 @@ pub fn invoke(app: &mut App, id: &str, params: Value) {
     }
     // New parameter's Numeric range and Fields dialogs (`param_dialog.rs`)
     if crate::param_dialog::intercept(app, c.id, &params)
+        || crate::date_table_dialog::intercept(app, c.id, &params)
+        || crate::icon_gallery::intercept(app, c.id, &params)
         || crate::autodetect::intercept(app, c.id, &params)
         || crate::relationships_dialog::intercept(app, c.id, &params)
         || crate::roles_dialog::intercept(app, c.id, &params)
@@ -687,6 +718,9 @@ pub fn invoke(app: &mut App, id: &str, params: Value) {
         || crate::theme_dialog::intercept(app, c.id, &params)
         || crate::group_dialog::intercept(app, c.id, &params)
         || crate::quick_dialog::intercept(app, c.id, &params)
+        || crate::bulk_dialog::intercept(app, c.id, &params)
+        || crate::translations_dialog::intercept(app, c.id, &params)
+        || crate::value_styles_dialog::intercept(app, c.id, &params)
         || crate::custom_visuals::intercept(app, c.id, &params)
         || crate::refresh_policy_dialog::intercept(app, c.id, &params)
         || crate::source_settings::intercept(app, c.id, &params)
@@ -906,6 +940,11 @@ pub fn result_ui(app: &mut App, ctx: &egui::Context) {
                     if id == "model.analyze" {
                         act = crate::analyze_ui::show(ui, v, l, &t);
                     }
+                    // Show lineage: the tree, indented (`lineage_ui.rs`)
+                    if id == crate::lineage_ui::LINEAGE {
+                        crate::lineage_ui::show(ui, v, l, &t);
+                        return;
+                    }
                     let a = view.get_or_insert_with(|| crate::answer::Answer::new(v));
                     if a.is_empty() {
                         ui.label(RichText::new(format!("✓ {}", l.t("Done", "Terminé"))).color(t.ok));
@@ -973,6 +1012,14 @@ pub fn refresh_summary(v: &Value, l: Lang) -> String {
         s.push_str(&match l {
             Lang::En => format!(" ({skipped} skipped)"),
             Lang::Fr => format!(" ({skipped} ignorées)"),
+        });
+    }
+    // the tables whose sources did not change since the last refresh (model.refresh's `reused`)
+    let reused = v.get("reused").and_then(Value::as_array).map_or(0, Vec::len);
+    if reused > 0 {
+        s.push_str(&match l {
+            Lang::En => format!(" ({reused} reused, sources unchanged)"),
+            Lang::Fr => format!(" ({reused} réutilisées, sources inchangées)"),
         });
     }
     s

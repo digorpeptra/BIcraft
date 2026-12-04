@@ -1,6 +1,7 @@
 //! A bounded JSON reader producing M values (`Json.Document`): objects become
 //! records, arrays lists, numbers numbers.
 
+use std::borrow::Cow;
 use std::rc::Rc;
 
 use super::value::{Record, Value};
@@ -202,5 +203,196 @@ impl P<'_> {
         crate::m::value::Num::parse(t)
             .map(Value::Number)
             .ok_or_else(|| self.err("bad number"))
+    }
+}
+
+/// A JSON value that is not an object or an array, borrowed from the text where it can be.
+pub(crate) enum Scalar<'a> {
+    Null,
+    Bool(bool),
+    /// A number's text (as [`parse`] reads it: a run of `-+.eE` and digits, not checked yet).
+    Num(&'a str),
+    Str(Cow<'a, str>),
+}
+
+/// Why [`Records`] stopped.
+pub(crate) enum Stop {
+    /// Not a list of flat records: an object or an array as a field's value, an item that is not
+    /// an object.
+    Shape,
+    /// Text [`parse`] refuses, or more values than it allows.
+    Bad,
+}
+
+/// The records of a JSON array of flat objects, read one at a time as [`parse`] reads them,
+/// without making a value of each.
+pub(crate) struct Records<'a> {
+    p: P<'a>,
+    /// Before the first item.
+    first: bool,
+    /// The array and the text after it are read.
+    done: bool,
+}
+
+impl<'a> Records<'a> {
+    /// The records of `text` when it is an array (after white space); the limits are
+    /// [`parse`]'s.
+    pub(crate) fn new(text: &'a str, max_depth: usize, max_items: usize) -> Result<Self, Stop> {
+        let mut p = P {
+            s: text.as_bytes(),
+            pos: 0,
+            depth: 0,
+            max_depth,
+            items: 0,
+            max_items,
+        };
+        p.ws();
+        if p.peek() != Some(b'[') {
+            return Err(Stop::Shape);
+        }
+        p.count()?;
+        // an array of objects is nested twice
+        if max_depth < 2 {
+            return Err(Stop::Bad);
+        }
+        p.pos += 1;
+        Ok(Records {
+            p,
+            first: true,
+            done: false,
+        })
+    }
+
+    /// Reads the next record, giving each field (its key, its value) to `field`; `false` after
+    /// the last one (the text after the array checked).
+    pub(crate) fn next(
+        &mut self,
+        mut field: impl FnMut(Cow<'a, str>, Scalar<'a>) -> Result<(), Stop>,
+    ) -> Result<bool, Stop> {
+        if self.done {
+            return Ok(false);
+        }
+        let p = &mut self.p;
+        p.ws();
+        if self.first && p.peek() == Some(b']') {
+            p.pos += 1;
+            p.end()?;
+            self.done = true;
+            return Ok(false);
+        }
+        self.first = false;
+        // an item (after `[` or `,`)
+        p.count()?;
+        match p.peek() {
+            Some(b'{') => {}
+            Some(b'[' | b'"' | b't' | b'f' | b'n' | b'-' | b'0'..=b'9') => return Err(Stop::Shape),
+            _ => return Err(Stop::Bad),
+        }
+        p.pos += 1;
+        p.ws();
+        if p.peek() == Some(b'}') {
+            p.pos += 1;
+        } else {
+            loop {
+                p.ws();
+                if p.peek() != Some(b'"') {
+                    return Err(Stop::Bad);
+                }
+                let k = p.string_cow()?;
+                p.ws();
+                if p.peek() != Some(b':') {
+                    return Err(Stop::Bad);
+                }
+                p.pos += 1;
+                p.ws();
+                p.count()?;
+                let v = match p.peek() {
+                    Some(b'{' | b'[') => return Err(Stop::Shape),
+                    Some(b'"') => Scalar::Str(p.string_cow()?),
+                    Some(b't') => p.word("true", Scalar::Bool(true))?,
+                    Some(b'f') => p.word("false", Scalar::Bool(false))?,
+                    Some(b'n') => p.word("null", Scalar::Null)?,
+                    Some(b'-' | b'0'..=b'9') => Scalar::Num(p.number_text()),
+                    _ => return Err(Stop::Bad),
+                };
+                field(k, v)?;
+                p.ws();
+                match p.peek() {
+                    Some(b',') => p.pos += 1,
+                    Some(b'}') => {
+                        p.pos += 1;
+                        break;
+                    }
+                    _ => return Err(Stop::Bad),
+                }
+            }
+        }
+        p.ws();
+        match p.peek() {
+            Some(b',') => p.pos += 1,
+            Some(b']') => {
+                p.pos += 1;
+                p.end()?;
+                self.done = true;
+            }
+            _ => return Err(Stop::Bad),
+        }
+        Ok(true)
+    }
+}
+
+impl<'a> P<'a> {
+    fn count(&mut self) -> Result<(), Stop> {
+        self.items += 1;
+        if self.items > self.max_items {
+            return Err(Stop::Bad);
+        }
+        Ok(())
+    }
+
+    /// White space, then the end of the text.
+    fn end(&mut self) -> Result<(), Stop> {
+        self.ws();
+        if self.pos == self.s.len() {
+            Ok(())
+        } else {
+            Err(Stop::Bad)
+        }
+    }
+
+    fn word(&mut self, word: &str, v: Scalar<'a>) -> Result<Scalar<'a>, Stop> {
+        if self.s.get(self.pos..self.pos + word.len()) == Some(word.as_bytes()) {
+            self.pos += word.len();
+            Ok(v)
+        } else {
+            Err(Stop::Bad)
+        }
+    }
+
+    /// A number's text, as [`P::number`] reads it.
+    fn number_text(&mut self) -> &'a str {
+        let start = self.pos;
+        while matches!(self.peek(), Some(b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')) {
+            self.pos += 1;
+        }
+        std::str::from_utf8(self.s.get(start..self.pos).unwrap_or(&[])).unwrap_or("")
+    }
+
+    /// A string, borrowed when it has no escape (read by [`P::string`] otherwise).
+    fn string_cow(&mut self) -> Result<Cow<'a, str>, Stop> {
+        let start = self.pos + 1;
+        let mut i = start;
+        while let Some(&c) = self.s.get(i) {
+            if c == b'"' {
+                let t = std::str::from_utf8(self.s.get(start..i).unwrap_or(&[])).map_err(|_| Stop::Bad)?;
+                self.pos = i + 1;
+                return Ok(Cow::Borrowed(t));
+            }
+            if c == b'\\' || c < 0x20 {
+                break;
+            }
+            i += 1;
+        }
+        self.string().map(Cow::Owned).map_err(|_| Stop::Bad)
     }
 }

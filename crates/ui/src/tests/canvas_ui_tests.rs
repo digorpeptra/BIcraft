@@ -1135,3 +1135,88 @@ fn the_format_painter_copies_onto_the_clicked_visual() {
     steps(&mut h, 3);
     assert!(h.state().canvas.painter.is_none());
 }
+
+/// Every shape of the last frame, groups flattened.
+fn frame_shapes(h: &Harness<'_, App>) -> Vec<egui::Shape> {
+    fn flat(s: &egui::Shape, out: &mut Vec<egui::Shape>) {
+        match s {
+            egui::Shape::Vec(v) => v.iter().for_each(|s| flat(s, out)),
+            s => out.push(s.clone()),
+        }
+    }
+    let mut out = Vec::new();
+    for c in &h.output().shapes {
+        flat(&c.shape, &mut out);
+    }
+    out
+}
+
+/// Whether the last frame strokes a selection ring around screen rectangle `r`.
+fn ring_at(h: &Harness<'_, App>, r: Rect) -> bool {
+    let ring = crate::theme::Tokens::of(h.state().prefs.theme).ring;
+    frame_shapes(h).iter().any(|s| match s {
+        egui::Shape::Rect(x) => {
+            x.stroke.color == ring
+                && x.stroke.width >= 2.0
+                && (x.rect.min - r.min).length() < 1.0
+                && (x.rect.max - r.max).length() < 1.0
+        }
+        _ => false,
+    })
+}
+
+/// During a resize the old place shows no ring and no header, and the visual is laid out again
+/// at the outline's size before the release (a live drawing from the snapshot's data: no
+/// command until the release, which sends one `visual.move`).
+#[test]
+fn a_resize_lays_the_visual_out_at_its_outline_while_it_runs() {
+    let mut h = app();
+    let (card, r0) = find(h.state(), "card");
+    click_rep(&mut h, r0.center(), Modifiers::NONE);
+    let old = Rect::from_min_max(screen(h.state(), r0.min), screen(h.state(), r0.max));
+    assert!(ring_at(&h, old), "the selected card has its ring");
+    assert!(
+        h.query_by_label("More options").is_some(),
+        "the selected card has its header"
+    );
+    let z = zoom(h.state());
+    let from = screen(h.state(), r0.max);
+    let d = vec2(160.0, 60.0);
+    let sent = h.state().sent.len();
+    drag_with(&mut h, from, from + d * z, Modifiers::ALT, |h| {
+        let a = h.state();
+        assert!(!ring_at(h, old), "no ring at the old place during the drag");
+        assert!(
+            h.query_by_label("More options").is_none(),
+            "no header during the drag"
+        );
+        assert_eq!(a.sent.len(), sent, "no command before the release");
+        // the page on screen was rendered with the card at its outline: its hits reach the
+        // outline's far corner, beyond the old one
+        let live = canvas::live_rects(a).expect("a live drawing on screen");
+        let (_, to) = live.iter().find(|(n, _)| *n == card).cloned().unwrap();
+        // laid out at a recent outline (live drawings are made at most every 50 ms)
+        assert!(
+            to.max.x > r0.max.x + d.x * 0.5 && to.max.y > r0.max.y + d.y * 0.5,
+            "{to:?}"
+        );
+        let (_, Ok(img)) = a.shown.as_ref().unwrap() else {
+            panic!("no page")
+        };
+        let reach = img
+            .hits
+            .iter()
+            .filter(|x| x.visual == card)
+            .filter_map(|x| match x.shape {
+                bicraft_render::hits::HitShape::Rect { x, y, w, h } => Some(pos2(x + w, y + h)),
+                _ => None,
+            })
+            .fold(Pos2::ZERO, |a, b| pos2(a.x.max(b.x), a.y.max(b.y)));
+        assert!(
+            (reach.x - to.max.x).abs() < 2.0 && reach.x > r0.max.x + 1.0,
+            "{reach:?} {to:?}"
+        );
+    });
+    assert_eq!(count(&h, "visual.move"), 1);
+    assert_eq!(rect_of(h.state(), &card).max, r0.max + d);
+}

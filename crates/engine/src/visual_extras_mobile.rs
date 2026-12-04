@@ -19,7 +19,7 @@
 
 use std::collections::HashSet;
 
-use bicraft_render::phone::{GRID_X, GRID_Y, WIDTH as PHONE_WIDTH};
+use bicraft_render::phone::{GRID_X, GRID_Y, HEIGHT as PHONE_HEIGHT, WIDTH as PHONE_WIDTH};
 use bicraft_report::Position;
 
 use super::*;
@@ -561,6 +561,9 @@ const COMPACT_TYPES: [&str; 8] = [
     "listSlicer",
     "textSlicer",
 ];
+/// The least and most height of a text box in an auto-created layout: its text's height at the
+/// phone's width (BIcraft's estimate), not the full-width visuals' least height.
+const TEXT_HEIGHT: (f64, f64) = (24.0, 240.0);
 /// The least and most height (phone points) of a full-width visual in an auto-created layout.
 const FULL_HEIGHT: (f64, f64) = (120.0, 480.0);
 /// The least and most height of a half-width card or slicer in an auto-created layout.
@@ -584,6 +587,9 @@ fn ratio_height(w: f64, h: f64, width: f64, limits: (f64, f64)) -> f64 {
         .max(1.0)
 }
 
+/// A visual's name and phone rectangle (x, y, width, height).
+type Placed = (String, (f64, f64, f64, f64));
+
 /// BIcraft's Auto-create rule (docs/desktop.md "Mobile layout"): the visuals in the desktop
 /// layout's reading order (top to bottom, then left to right), stacked from the phone canvas's
 /// top with [`AUTO_GAP`] between rows. Each takes the phone's full width with its desktop ratio
@@ -592,8 +598,8 @@ fn ratio_height(w: f64, h: f64, width: f64, limits: (f64, f64)) -> f64 {
 /// lone card or slicer and the two halves are what Power BI Desktop 2.160.1151.0's Auto-create
 /// gave on BIcraft's synthetic pages; its heights follow a rule of its own, not reproduced.
 /// `items` are (name, type, desktop position); the answer is (name, (x, y, width, height)) in
-/// reading order.
-fn auto_layout(items: &[(String, String, Position)]) -> Vec<(String, (f64, f64, f64, f64))> {
+/// reading order, then the names left off below the phone's height.
+fn auto_layout(items: &[(String, String, Position)]) -> (Vec<Placed>, Vec<String>) {
     let mut order: Vec<usize> = (0..items.len()).collect();
     order.sort_by(|&a, &b| {
         let p = |i: usize| items.get(i).map(|t| (t.2.y, t.2.x));
@@ -607,32 +613,65 @@ fn auto_layout(items: &[(String, String, Position)]) -> Vec<(String, (f64, f64, 
             .get(i)
             .is_some_and(|t| COMPACT_TYPES.contains(&t.1.as_str()))
     };
+    let text = |i: usize| items.get(i).is_some_and(|t| t.1 == "textbox");
+    // two text boxes side by side on the desktop page (their heights overlap) share a row
+    let side_by_side = |a: usize, b: usize| match (items.get(a), items.get(b)) {
+        (Some(x), Some(y)) => x.2.y < y.2.y + y.2.height && y.2.y < x.2.y + x.2.height,
+        _ => false,
+    };
+    // a text box keeps its text's height: its desktop height, taller when its text wraps on a
+    // narrower slot
+    let text_h = |pos: &Position, width: f64| {
+        let sane = |v: f64| if v.is_finite() && v >= 1.0 { v } else { 1.0 };
+        (sane(pos.height) * (sane(pos.width) / width).max(1.0))
+            .clamp(TEXT_HEIGHT.0, TEXT_HEIGHT.1)
+            .round()
+    };
+    let mut left_out = Vec::new();
+    let mut full = false;
     let half = (PHONE_WIDTH - AUTO_GAP) / 2.0;
     let mut out = Vec::with_capacity(items.len());
     let mut y = 0.0;
     let mut k = 0;
     while let Some(&i) = order.get(k) {
         let Some((name, _, pos)) = items.get(i) else { break };
-        let pair = order.get(k + 1).copied().filter(|&j| compact(i) && compact(j));
-        let row_h = match pair.and_then(|j| items.get(j)) {
-            Some((other, _, opos)) => {
-                let h1 = ratio_height(pos.width, pos.height, half, HALF_HEIGHT);
-                let h2 = ratio_height(opos.width, opos.height, half, HALF_HEIGHT);
-                out.push((name.clone(), (0.0, y, half, h1)));
-                out.push((other.clone(), (half + AUTO_GAP, y, half, h2)));
-                k += 2;
-                h1.max(h2)
-            }
-            None => {
-                let h = ratio_height(pos.width, pos.height, PHONE_WIDTH, FULL_HEIGHT);
-                out.push((name.clone(), (0.0, y, PHONE_WIDTH, h)));
-                k += 1;
-                h
+        let pair = order
+            .get(k + 1)
+            .copied()
+            .filter(|&j| (compact(i) && compact(j)) || (text(i) && text(j) && side_by_side(i, j)));
+        let height = |i: usize, pos: &Position, width: f64, limits: (f64, f64)| {
+            if text(i) {
+                text_h(pos, width)
+            } else {
+                ratio_height(pos.width, pos.height, width, limits)
             }
         };
+        let row = match pair.and_then(|j| items.get(j).map(|t| (j, t))) {
+            Some((j, (other, _, opos))) => {
+                let h1 = height(i, pos, half, HALF_HEIGHT);
+                let h2 = height(j, opos, half, HALF_HEIGHT);
+                vec![
+                    (name.clone(), (0.0, y, half, h1)),
+                    (other.clone(), (half + AUTO_GAP, y, half, h2)),
+                ]
+            }
+            None => vec![(
+                name.clone(),
+                (0.0, y, PHONE_WIDTH, height(i, pos, PHONE_WIDTH, FULL_HEIGHT)),
+            )],
+        };
+        k += row.len();
+        let row_h = row.iter().map(|r| r.1.3).fold(0.0, f64::max);
+        // the phone page ends at its height (3,600): what does not fit is left off it
+        if full || y + row_h > PHONE_HEIGHT {
+            full = true;
+            left_out.extend(row.into_iter().map(|r| r.0));
+            continue;
+        }
+        out.extend(row);
         y += row_h + AUTO_GAP;
     }
-    out
+    (out, left_out)
 }
 
 /// Writes visual `vi` of page `pi` at `rect`, layer `z` and, when given, tab order `tab` on the
@@ -737,7 +776,15 @@ pub(crate) fn visual_mobile_auto(s: &mut Session, p: &Value) -> Result<Value, St
             "page `{page_name}` has no shown visual to lay out on the mobile layout"
         ));
     }
-    let placed = auto_layout(&items);
+    let (placed, left_out) = auto_layout(&items);
+    // the visuals the phone's height leaves out are taken off it too
+    for name in &left_out {
+        if let Some(v) = page.visuals.iter().find(|v| &v.name == name)
+            && on_layout(r, &page_name, v)
+        {
+            off.push(name.clone());
+        }
+    }
     let mut work = r.clone();
     let mut outs = Vec::with_capacity(placed.len());
     // the phone layers and tab order are the desktop layout's, as Desktop's Auto-create writes them
@@ -763,7 +810,7 @@ pub(crate) fn visual_mobile_auto(s: &mut Session, p: &Value) -> Result<Value, St
         *r = work;
         s.report_dirty = true;
     }
-    Ok(json!({"page": page_name, "changed": changed, "visuals": outs, "removed": off}))
+    Ok(json!({"page": page_name, "changed": changed, "visuals": outs, "removed": off, "left_out": left_out}))
 }
 
 /// `visual.mobile_remove_all {page}`: every visual taken off the page's phone layout, in one step

@@ -499,3 +499,22 @@ fn shape_maps_auto_zoom_on_the_areas_with_data() {
     let z = width(zoomed);
     assert!(z > whole * 1.5, "auto zoom: {z} against {whole}");
 }
+
+/// R11: a filled map's countries take the fill their conditional formatting gives them
+/// (`dataPoint.fill` gradient or rules, evaluated into `data.cell_styles`).
+#[test]
+fn filled_maps_take_the_conditional_fill() {
+    // strong reds (the fill over the land at 90 %)
+    let count = |img: &PageImage| {
+        img.rgba
+            .chunks(4)
+            .filter(|p| p[0] > 170 && p[1] < 90 && p[2] < 90)
+            .count()
+    };
+    let mut v = countries_visual("filledMap", json!([["France", 50], ["Germany", 30]]));
+    let plain = raw_render(&snap(json!([v.clone()]), ""));
+    v["data"]["cell_styles"] = json!([{"r": 0, "c": 1, "fill": "#D01010"}]);
+    let set = raw_render(&snap(json!([v]), ""));
+    assert_eq!(count(&plain), 0);
+    assert!(count(&set) > 100, "{}", count(&set));
+}

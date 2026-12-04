@@ -81,6 +81,7 @@ pub const COMMANDS: &[&str] = &[
     "column.remove",
     "hierarchy.add",
     "column.group",
+    "column.set_value_styles",
     "measure.rename",
     "measure.remove",
     "diagram.move",
@@ -1029,6 +1030,12 @@ impl Explorer {
                         json!({"table": name, "column": cname}),
                         Via::Invoke,
                     ),
+                    // the Value styles dialog (G152)
+                    (
+                        "column.set_value_styles",
+                        json!({"table": name, "column": cname}),
+                        Via::Invoke,
+                    ),
                 ],
             );
         }
@@ -1127,6 +1134,19 @@ fn measure_row(ui: &mut Ui, cx: &Cx<'_>, out: &mut Out, table: &str, x: &Value, 
         yes(x, "hidden"),
         false,
     );
+    // New measures from a template: on the selected measures when this one is among them
+    let bases: Vec<&str> = if cx.picked.contains(&sel) {
+        cx.picked
+            .iter()
+            .filter_map(|x| match x {
+                Sel::Measure { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect()
+    } else {
+        vec![name]
+    };
+    let bases = json!({"measures": bases});
     if resp.clicked() {
         pick(ui, out, sel);
     }
@@ -1135,6 +1155,7 @@ fn measure_row(ui: &mut Ui, cx: &Cx<'_>, out: &mut Out, table: &str, x: &Value, 
         cx,
         out,
         &[
+            (crate::bulk_dialog::TEMPLATE, bases, Via::Invoke),
             (
                 "measure.rename",
                 json!({"table": table, "name": name}),

@@ -170,6 +170,7 @@ fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits) -> Va
         let theme = theme::resolve(r);
         let preview = PreviewLimits {
             rows_per_visual: limits.data_rows_per_visual,
+            top_rows: false,
             table_rows: preview::STORAGE_TABLE_ROWS,
             fallback_rows: limits.data_table_rows,
             budget: Duration::from_millis(limits.data_budget_ms),
@@ -924,6 +925,16 @@ fn measure_json(
         "valid": valid,
         "description": x.description,
     });
+    // an Image URL measure's values are images (tables and matrices draw them)
+    if let Some(c) = x
+        .extra
+        .get("dataCategory")
+        .and_then(Value::as_str)
+        .filter(|c| c.len() <= 100)
+        && let Some(o) = v.as_object_mut()
+    {
+        o.insert("data_category".into(), json!(c));
+    }
     if cut && let Some(o) = v.as_object_mut() {
         o.insert("expression_truncated".into(), Value::Bool(true));
     }

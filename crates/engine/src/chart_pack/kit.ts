@@ -329,3 +329,52 @@ export function dashes(out: Prim[], points: number[][], stroke: string, width: n
         }
     }
 }
+
+/** The gridline styles (`gridStyle`). */
+export const GRID_STYLES = ["solid", "dashed", "dotted"];
+
+/**
+ * A gridline from (x1, y1) to (x2, y2) as the options draw it (`gridShow`, `gridColor`,
+ * `gridWidth`, `gridStyle`: solid, dashed or dotted), else as the look does (solid, 1 px).
+ */
+export function gridLine(out: Prim[], o: any, k: Look, x1: number, y1: number, x2: number, y2: number): void {
+    if (!optBool(o, "gridShow", true)) {
+        return;
+    }
+    const c = optColor(o, "gridColor", k.grid);
+    const w = optNum(o, "gridWidth", 0.5, 10, 1);
+    styledLine(out, [x1, y1], [x2, y2], c, w, optEnum(o, "gridStyle", GRID_STYLES, "solid"));
+}
+
+/** A line in style `s` (GRID_STYLES): one line, or dashes 4 by 3 widths, or dots 1 by 2. */
+export function styledLine(out: Prim[], a: number[], b: number[], c: string, w: number, s: string): void {
+    if (s === "dashed") {
+        dashes(out, [a, b], c, w, 4 * w, 3 * w);
+    } else if (s === "dotted") {
+        dashes(out, [a, b], c, w, w, 2 * w);
+    } else {
+        out.push(line(a[0], a[1], b[0], b[1], c, w));
+    }
+}
+
+/** The ink of an axis or zero line (`axisColor`, else the look's). */
+export function axisInk(o: any, k: Look): string {
+    return optColor(o, "axisColor", k.axis);
+}
+
+/** The plot area's background (`plotColor` with `plotTransparency` in percent), when one is set. */
+export function plotBack(out: Prim[], o: any, x: number, y: number, w: number, h: number): void {
+    const c = optColor(o, "plotColor", "");
+    if (c !== "") {
+        out.push(rect(x, y, w, h, c, r2(1 - optNum(o, "plotTransparency", 0, 100, 0) / 100)));
+    }
+}
+
+/** A mark with the outline the options set (`outlineShow`, `outlineColor`, `outlineWidth`). */
+export function outlined(p: Prim, o: any, k: Look): Prim {
+    if (optBool(o, "outlineShow", false) && (p.t === "rect" || p.t === "circle")) {
+        p.stroke = optColor(o, "outlineColor", k.label);
+        p.sw = r2(optNum(o, "outlineWidth", 0.5, 10, 1));
+    }
+    return p;
+}

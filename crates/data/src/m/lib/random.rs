@@ -22,7 +22,7 @@ fn random(interp: &mut Interp, a: &[Value]) -> Res<Value> {
             None => return expr_err(format!("The seed {seed} must be a whole number.")),
         },
         None => {
-            let Some(clock) = interp.clock_utc_ms else {
+            let Some(clock) = interp.clock_utc_ms() else {
                 return unsupported("`List.Random` without a seed (no clock was given)");
             };
             interp.random_draws = interp.random_draws.wrapping_add(1);

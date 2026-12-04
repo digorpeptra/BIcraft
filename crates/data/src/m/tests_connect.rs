@@ -263,6 +263,26 @@ impl Source for FakeSource {
                 rows,
             });
         }
+        if !q.sort.is_empty() {
+            // like SQL's ORDER BY: nulls first ascending (M's order), numbers by value
+            let at = |n: &str| t.columns.iter().position(|c| c.name == n).unwrap();
+            rows.sort_by(|x, y| {
+                for k in &q.sort {
+                    let i = at(&k.column);
+                    let o = match (&x[i], &y[i]) {
+                        (RemoteValue::Null, RemoteValue::Null) => std::cmp::Ordering::Equal,
+                        (RemoteValue::Null, _) => std::cmp::Ordering::Less,
+                        (_, RemoteValue::Null) => std::cmp::Ordering::Greater,
+                        (a, b) => number(a).partial_cmp(&number(b)).unwrap(),
+                    };
+                    let o = if k.descending { o.reverse() } else { o };
+                    if o.is_ne() {
+                        return o;
+                    }
+                }
+                std::cmp::Ordering::Equal
+            });
+        }
         if let Some(n) = q.limit {
             rows.truncate(n as usize);
         }
@@ -294,6 +314,25 @@ impl Source for FakeSource {
         };
         Ok(RemoteRows { columns, rows })
     }
+    /// The rows two by two, as a server sends them while they are read.
+    fn fetch_chunked(
+        &mut self,
+        q: &RemoteQuery,
+        max_rows: usize,
+        chunk: &mut dyn FnMut(RemoteRows) -> Result<(), ConnectError>,
+    ) -> Result<(), ConnectError> {
+        let all = self.fetch(q, max_rows)?;
+        if all.rows.is_empty() {
+            return chunk(all);
+        }
+        for rows in all.rows.chunks(2) {
+            chunk(RemoteRows {
+                columns: all.columns.clone(),
+                rows: rows.to_vec(),
+            })?;
+        }
+        Ok(())
+    }
     fn native(&mut self, q: &RemoteQuery) -> Result<Option<String>, ConnectError> {
         let cols = q.columns.as_ref().map_or("*".to_string(), |c| c.join(", "));
         let mut text = format!("SELECT {cols} FROM {}", q.table.join("."));
@@ -307,6 +346,9 @@ impl Source for FakeSource {
             text.push_str(&format!(" GROUP BY {:?} {:?}", g.keys, g.aggregates));
         }
         Ok(Some(text))
+    }
+    fn folds_sort(&self) -> bool {
+        true
     }
     fn folds_group(&self) -> bool {
         true
@@ -342,6 +384,7 @@ fn grouped(g: &Grouping, cols: &[RemoteColumn], rows: &[Vec<RemoteValue>]) -> Re
         let ty = match &a.function {
             AggFn::Sum(c) | AggFn::Min(c) | AggFn::Max(c) => cols[at(c)].ty,
             AggFn::Count(_) | AggFn::Rows => RemoteType::Int64,
+            AggFn::Products(..) => panic!("the fake does not fold products"),
         };
         columns.push(col(&a.name, ty));
     }
@@ -358,6 +401,7 @@ fn grouped(g: &Grouping, cols: &[RemoteColumn], rows: &[Vec<RemoteValue>]) -> Re
             };
             row.push(match &a.function {
                 AggFn::Rows => RemoteValue::Int(members.len() as i64),
+                AggFn::Products(..) => panic!("the fake does not fold products"),
                 AggFn::Count(c) => RemoteValue::Int(values(c).len() as i64),
                 AggFn::Sum(c) => {
                     let v = values(c);
@@ -1214,4 +1258,152 @@ fn joins_that_do_not_fold_run_locally() {
             assert_eq!(rows_by_value(&got), vec![vec!["3".to_string()]], "{m}");
         }
     }
+}
+
+/// The first rows of a sort after steps that add columns (the Power Query editor's preview of
+/// a sorted query, G140): the sort and the row limit go to the source together, below the added
+/// column, which is computed for those rows only; the rows are those of the local evaluation.
+#[test]
+fn the_first_rows_of_a_sort_after_an_added_column_fold_with_their_limit() {
+    let steps = |t: &str| {
+        format!(
+            "Filtered = Table.SelectRows({t}, each [id] >= 1),
+                 Added = Table.AddColumn(Filtered, \"twice\", each [id] * 2, type number),
+                 Sorted = Table.Sort(Added, {{{{\"amount\", Order.Descending}}}}),
+                 Result = Table.FirstN(Sorted, 2)"
+        )
+    };
+    let (opts, log) = fake(None);
+    let folded = load_m_with(&template("orders", &steps("TableSource")), &opts).unwrap();
+    let queries = log.lock().unwrap().queries.clone();
+    let local = load_m_with(&template("orders", &steps("Table.Buffer(TableSource)")), &opts).unwrap();
+    assert_eq!(folded, local);
+    assert_eq!(folded.row_count(), 2);
+    assert_eq!(queries.len(), 1, "{queries:?}");
+    assert!(!queries[0].filter.is_empty(), "{queries:?}");
+    assert_eq!(
+        queries[0].sort,
+        vec![crate::connect::SortKey {
+            column: "amount".into(),
+            descending: true
+        }]
+    );
+    assert_eq!(queries[0].limit, Some(2));
+
+    // the first rows of an added column alone: the limit folds
+    let (opts, log) = fake(None);
+    let first = template(
+        "orders",
+        "Added = Table.AddColumn(TableSource, \"twice\", each [id] * 2),
+    Result = Table.FirstN(Added, 1)",
+    );
+    assert_eq!(load_m_with(&first, &opts).unwrap().row_count(), 1);
+    assert_eq!(log.lock().unwrap().queries[0].limit, Some(1));
+
+    // a sort on the added column, or on a column the source does not sort: the rows are read
+    // and sorted here, with the same first rows as the local evaluation
+    for (sort, by) in [
+        ("{{\"twice\", Order.Descending}}", "the added column"),
+        (
+            "{{\"status\", Order.Ascending}, {\"id\", Order.Descending}}",
+            "text",
+        ),
+    ] {
+        let q = |t: &str| steps(t).replace("{{\"amount\", Order.Descending}}", sort);
+        let (opts, log) = fake(None);
+        let got = load_m_with(&template("orders", &q("TableSource")), &opts).unwrap();
+        let local = load_m_with(&template("orders", &q("Table.Buffer(TableSource)")), &opts).unwrap();
+        assert_eq!(got, local, "{by}");
+        let queries = log.lock().unwrap().queries.clone();
+        assert!(
+            queries.iter().all(|q| q.sort.is_empty() && q.limit.is_none()),
+            "{by}: {queries:?}"
+        );
+    }
+}
+/// Decimals the evaluator cannot read: column `a` in the third row, `b` in the first.
+fn bad() -> FakeTable {
+    use RemoteValue as R;
+    FakeTable {
+        name: "bad",
+        kind: "Table",
+        columns: vec![col("a", RemoteType::Decimal), col("b", RemoteType::Decimal)],
+        rows: vec![
+            vec![R::Decimal("1".into()), R::Decimal("x".into())],
+            vec![R::Decimal("2".into()), R::Decimal("3".into())],
+            vec![R::Decimal("y".into()), R::Decimal("4".into())],
+        ],
+    }
+}
+
+/// The table `t` as a list of (name, type, date kind, values).
+fn shape(t: &TableData) -> Vec<(String, DataType, Option<crate::DateKind>, Vec<CellValue>)> {
+    t.columns()
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.name.clone(), c.data_type, t.date_kind(i), c.values.clone()))
+        .collect()
+}
+
+/// G139: a folded query's rows go to the load chunk by chunk as the source sends them (no M row
+/// built, the answer never held whole), with the names, types, values and errors of the table
+/// evaluated whole.
+#[test]
+fn a_folded_query_streams_into_the_load_chunk_by_chunk() {
+    let (opts, _) = fake(None);
+    for steps in [
+        "Result = TableSource",
+        "Result = Table.SelectColumns(TableSource, {\"amount\", \"at\", \"id\"})",
+        "Result = Table.SelectRows(TableSource, each [id] > 5)",
+    ] {
+        let e = template("orders", steps);
+        let whole = evaluate_with(&e, &opts, false).unwrap();
+        let mut chunks: Vec<TableData> = Vec::new();
+        let mut sink = |t: TableData| -> Result<(), Error> {
+            chunks.push(t);
+            Ok(())
+        };
+        let (columns, rows) = match load_m_chunked(&e, &opts, &mut sink).unwrap() {
+            Chunked::Streamed { columns, rows } => (columns, rows),
+            Chunked::Whole(_) => panic!("{steps}: not streamed"),
+        };
+        assert_eq!(rows, whole.row_count(), "{steps}");
+        assert_eq!(chunks.len(), rows.div_ceil(2), "{steps}");
+        let mut got = shape(&columns);
+        for c in &chunks {
+            for (g, (_, ty, kind, values)) in got.iter_mut().zip(shape(c)) {
+                assert_eq!((g.1, g.2), (ty, kind), "{steps}");
+                g.3.extend(values);
+            }
+        }
+        assert_eq!(got, shape(&whole), "{steps}");
+        // without a sink: the same table
+        assert_eq!(shape(&load_m_with(&e, &opts).unwrap()), shape(&whole), "{steps}");
+    }
+    // error values: blanks, or (strict) the error the evaluator reports: the leftmost column's
+    // first one, though another column's comes in an earlier chunk
+    let mut opts = opts;
+    opts.connectors = fake_with(bad());
+    let e = template("bad", "Result = TableSource");
+    let whole = evaluate_with(&e, &opts, false).unwrap();
+    assert_eq!(shape(&load_m_with(&e, &opts).unwrap()), shape(&whole));
+    assert_eq!(whole.columns()[0].values, vec![Real(1.0), Real(2.0), Null]);
+    opts.strict_errors = true;
+    let whole = evaluate_with(&e, &opts, false).unwrap_err();
+    assert!(
+        matches!(&whole, Error::Value { row: 3, column, .. } if column == "a"),
+        "{whole:?}"
+    );
+    assert_eq!(load_m_with(&e, &opts).unwrap_err().to_string(), whole.to_string());
+}
+
+/// The fake connector over `table` alone.
+fn fake_with(table: FakeTable) -> Connectors {
+    let mut connectors = Connectors::new();
+    connectors.push(Arc::new(Fake {
+        tables: vec![table],
+        log: Arc::new(Mutex::new(Log::default())),
+        fail_with: None,
+    }));
+    connectors
 }

@@ -1,6 +1,8 @@
 //! `#date`, `#datetime`, `#datetimezone`, `#time`, `#duration` and the
 //! `Date.*`, `DateTime.*`, `DateTimeZone.*`, `Time.*`, `Duration.*` functions.
 //! Functions reading the clock need the clock the caller gives (`SourceOptions::clock_utc_ms`).
+//!
+//! Role: evaluate date
 
 use super::{Builtin, arg, b, conv_err, culture_arg, int, number, opt_number, opt_text};
 use crate::m::convert::{self, CultureInfo, days_in_month, make_date, split_ms, weekday, ymd};
@@ -92,7 +94,7 @@ pub(crate) fn clock(_: &mut Interp, _: &[Value]) -> Res<Value> {
 
 /// The UTC clock, when the caller gave one (`SourceOptions::clock_utc_ms`, set by a refresh).
 fn utc_now(interp: &mut Interp, _: &[Value]) -> Res<Value> {
-    match interp.clock_utc_ms {
+    match interp.clock_utc_ms() {
         Some(ms) => super::super::eval::in_range(Value::DateTimeZone(ms, 0)),
         None => clock(interp, &[]),
     }
@@ -109,16 +111,16 @@ fn local_now(interp: &mut Interp, _: &[Value]) -> Res<Value> {
 
 /// The local clock as a `datetimezone` with the offset.
 fn local_now_zone(interp: &mut Interp, _: &[Value]) -> Res<Value> {
-    match (local_ms(interp), interp.clock_local_offset_minutes) {
+    match (local_ms(interp), interp.clock_local_offset_minutes()) {
         (Some(ms), Some(off)) => super::super::eval::in_range(Value::DateTimeZone(ms, off)),
         _ => clock(interp, &[]),
     }
 }
 
 pub(crate) fn local_ms(interp: &Interp) -> Option<i64> {
-    let off = interp.clock_local_offset_minutes?;
+    let off = interp.clock_local_offset_minutes()?;
     interp
-        .clock_utc_ms?
+        .clock_utc_ms()?
         .checked_add(i64::from(off).checked_mul(60_000)?)
 }
 

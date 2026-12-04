@@ -259,6 +259,14 @@ impl History {
     }
 }
 
+/// Starts the history afresh, as `model.new` does (`template.new`: the template's steps are a
+/// new document, not edits to undo one by one). Inside a running batch, the batch decides.
+pub(crate) fn forget(s: &mut Session) {
+    if s.history.tx.is_none() {
+        s.history.clear();
+    }
+}
+
 /// Writes nothing, counts bytes.
 struct Counter(usize);
 
@@ -614,6 +622,42 @@ impl Session {
         }
         commit(self);
         crate::recovery::tx_commit(self);
+        Ok(out)
+    }
+
+    /// [`Session::batch_atomic`] where `fix` completes each step's params from the results of
+    /// the steps before it (`template.new`: the visuals earlier steps added) just before it runs.
+    pub(crate) fn batch_atomic_with(
+        &mut self,
+        steps: Vec<(String, Value)>,
+        mut fix: impl FnMut(&mut Value, &[Value]) -> Result<(), String>,
+    ) -> Result<Vec<Value>, (usize, String, Vec<Value>)> {
+        let nested = self.history.tx.is_some();
+        if !nested {
+            begin(self);
+            crate::recovery::tx_begin(self);
+        }
+        let mut out = Vec::with_capacity(steps.len());
+        for (i, (id, mut params)) in steps.into_iter().enumerate() {
+            let ran = match fix(&mut params, &out) {
+                Ok(()) => self.execute(&id, &params),
+                Err(e) => Err(e),
+            };
+            match ran {
+                Ok(v) => out.push(v),
+                Err(e) => {
+                    if !nested {
+                        rollback(self);
+                        crate::recovery::tx_rollback(self);
+                    }
+                    return Err((i, e, out));
+                }
+            }
+        }
+        if !nested {
+            commit(self);
+            crate::recovery::tx_commit(self);
+        }
         Ok(out)
     }
 }

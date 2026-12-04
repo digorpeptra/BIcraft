@@ -326,7 +326,7 @@ fn file_time(interp: &mut Interp, v: &Value) -> Res<Option<(i64, i32)>> {
         ));
     }
     let ticks = ticks as i64;
-    let (Some(offset), Some(_)) = (interp.clock_local_offset_minutes, interp.clock_utc_ms) else {
+    let (Some(offset), Some(_)) = (interp.clock_local_offset_minutes(), interp.clock_utc_ms()) else {
         return clock(interp, &[]).map(|_| None);
     };
     let ms = (ticks / 10_000)

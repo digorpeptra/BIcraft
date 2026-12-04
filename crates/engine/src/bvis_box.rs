@@ -10,7 +10,7 @@ pub(super) const DEF: Def = Def {
     guid: "bicraftBoxPlot2E7B4D9A1F6C3E8B5D0A",
     name: "bicraftBoxPlot",
     display_name: "BIcraft Box Plot",
-    version: "1.3.6.0",
+    version: "1.5.0.0",
     description: "Quartiles, whiskers at 1.5 IQR and outliers of a measure over a column's items (BIcraft, docs/formats/bicraft-visuals.md)",
     roles: &[
         Role {
@@ -70,6 +70,62 @@ pub(super) const DEF: Def = Def {
             property: "fill",
             kind: PropKind::Color,
             display: "Boxes",
+        },
+        Prop {
+            object: "colors",
+            property: "median",
+            kind: PropKind::Color,
+            display: "Median",
+        },
+        Prop {
+            object: "colors",
+            property: "mean",
+            kind: PropKind::Color,
+            display: "Mean",
+        },
+        Prop {
+            object: "colors",
+            property: "outliers",
+            kind: PropKind::Color,
+            display: "Outliers",
+        },
+        Prop {
+            object: "colors",
+            property: "grid",
+            kind: PropKind::Color,
+            display: "Gridlines",
+        },
+        Prop {
+            object: "axis",
+            property: "start",
+            kind: PropKind::Num {
+                min: -1e15,
+                max: 1e15,
+                int: false,
+            },
+            display: "Start",
+        },
+        Prop {
+            object: "axis",
+            property: "end",
+            kind: PropKind::Num {
+                min: -1e15,
+                max: 1e15,
+                int: false,
+            },
+            display: "End",
+        },
+        Prop {
+            object: "axis",
+            property: "gridlines",
+            kind: PropKind::Bool,
+            display: "Gridlines",
+        },
+        Prop {
+            object: "axis",
+            property: "title",
+            kind: PropKind::Bool,
+            display: "Title",
         },
     ],
     mappings,

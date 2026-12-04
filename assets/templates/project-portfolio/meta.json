@@ -1,0 +1,25 @@
+{
+  "id": "project-portfolio",
+  "category": "operations",
+  "as_of": "2026-11-30",
+  "name": {
+    "en": "Project portfolio",
+    "fr": "Portefeuille de projets"
+  },
+  "description": {
+    "en": "Project schedule and milestones, budget against cost, performance indices and risks.",
+    "fr": "Planning et jalons des projets, budget face aux coûts, indices de performance et risques."
+  },
+  "pages": {
+    "en": [
+      "Schedule",
+      "Budget and risks"
+    ],
+    "fr": [
+      "Planning",
+      "Budget et risques"
+    ]
+  },
+  "thumbnail": "thumb.png",
+  "variants": []
+}

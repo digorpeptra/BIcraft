@@ -75,7 +75,7 @@ fn ident_char(c: char) -> bool {
 }
 
 /// Whether M text `expr` mentions the query `name`: as `#"name"` or as a whole identifier.
-fn mentions(expr: &str, name: &str) -> bool {
+pub(crate) fn mentions(expr: &str, name: &str) -> bool {
     if name.is_empty() {
         return false;
     }
@@ -191,6 +191,7 @@ pub(crate) fn source_options(
         // the privacy firewall, with the user's levels; the file's option to ignore them only
         // once the user confirmed it
         privacy: crate::source_settings::privacy_of(model, privacy, table),
+        trace: None,
     }
 }
 

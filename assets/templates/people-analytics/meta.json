@@ -1,0 +1,25 @@
+{
+  "id": "people-analytics",
+  "category": "people",
+  "as_of": "2026-11-30",
+  "name": {
+    "en": "People analytics",
+    "fr": "Analyse RH"
+  },
+  "description": {
+    "en": "Headcount, hires and leavers by team, attrition and why people leave.",
+    "fr": "Effectif, arrivées et départs par équipe, taux de départ et leurs raisons."
+  },
+  "pages": {
+    "en": [
+      "Our people",
+      "Why people leave"
+    ],
+    "fr": [
+      "Nos équipes",
+      "Pourquoi on part"
+    ]
+  },
+  "thumbnail": "thumb.png",
+  "variants": []
+}

@@ -142,6 +142,47 @@ fn plan() -> (Session, String, String) {
     (s, page, v)
 }
 
+#[test]
+fn gantt_dates_bound_as_columns_take_their_earliest_and_latest() {
+    // Desktop binds a date column dropped on StartDate or EndDate as its Earliest or Latest
+    // value; bound as a plain column, Desktop 2.160.1151.0 drew no bars (docs/formats/gantt.md)
+    let (mut s, page, _) = plan();
+    let out = run(
+        &mut s,
+        "visual.add",
+        json!({"page": page, "visual_type": "ganttChart", "x": 0, "y": 320, "width": 900, "height": 300}),
+    );
+    let v = out["visual"].as_str().unwrap().to_string();
+    for (role, field) in [
+        ("Task", "Tasks[Task]"),
+        ("StartDate", "Tasks[Start]"),
+        ("EndDate", "Tasks[End]"),
+    ] {
+        run(
+            &mut s,
+            "visual.bind",
+            json!({"page": page, "visual": v, "role": role, "field": field}),
+        );
+    }
+    let vis = s.report.as_ref().unwrap().pages[0]
+        .visuals
+        .iter()
+        .find(|x| x.name == v)
+        .unwrap();
+    let fields = &vis.fields;
+    for (role, function) in [("StartDate", "Min"), ("EndDate", "Max")] {
+        let b = fields.iter().find(|b| b.role == role).unwrap();
+        assert!(
+            matches!(&b.field, bicraft_report::FieldRef::Aggregation { function: f, .. } if f == function),
+            "{role}: {:?}",
+            b.field
+        );
+    }
+    // the task column itself stays a column
+    let task = fields.iter().find(|b| b.role == "Task").unwrap();
+    assert!(matches!(task.field, bicraft_report::FieldRef::Column { .. }));
+}
+
 fn snapshot_visual(s: &Session, name: &str) -> Value {
     let snap = s.snapshot();
     snap["report"]["pages"][0]["visuals"]
@@ -151,7 +192,7 @@ fn snapshot_visual(s: &Session, name: &str) -> Value {
 }
 
 #[test]
-fn a_gantt_is_evaluated_one_row_per_task_by_start() {
+fn a_gantt_is_evaluated_one_row_per_task_by_category_and_name() {
     let (s, _, v) = plan();
     let d = snapshot_visual(&s, &v)["data"].clone();
     assert_eq!(d["status"], "ok", "{d}");
@@ -165,19 +206,71 @@ fn a_gantt_is_evaluated_one_row_per_task_by_start() {
         roles,
         ["Task", "StartDate", "EndDate", "Progress", "Category", "Columns"]
     );
-    // one row per task, earliest start first; Code takes its earliest start and latest end
+    // one row per task, without a saved sort by phase then task name (Desktop 2.160); Code
+    // takes its earliest start and latest end
     let rows = d["rows"].as_array().unwrap();
     let tasks: Vec<&str> = rows.iter().map(|r| r[0].as_str().unwrap()).collect();
-    assert_eq!(tasks, ["Design", "Code", "Review", "Ship"], "{d}");
-    assert_eq!(rows[1][1], "2025-02-03");
-    assert_eq!(rows[1][2], "2025-03-28");
-    assert!((rows[1][3].as_f64().unwrap() - 0.4).abs() < 1e-9);
+    assert_eq!(tasks, ["Code", "Design", "Review", "Ship"], "{d}");
+    assert_eq!(rows[0][1], "2025-02-03");
+    assert_eq!(rows[0][2], "2025-03-28");
+    assert!((rows[0][3].as_f64().unwrap() - 0.4).abs() < 1e-9);
     assert_eq!(
-        (rows[1][4].clone(), rows[1][5].clone()),
+        (rows[0][4].clone(), rows[0][5].clone()),
         (json!("Build"), json!("Bob"))
     );
     // the review has no end: a milestone
     assert!(rows[2][2].is_null(), "{d}");
+}
+
+#[test]
+fn a_gantts_category_rows_are_its_fields_evaluated_for_the_category() {
+    // Desktop 2.160 shows on each category row the `Columns` fields evaluated in the category's
+    // filter context (an average of the category's rows, a text column's first value, a
+    // measure seeing ISINSCOPE false): `data.subtotals`, one level per category field
+    let (mut s, page, v) = plan();
+    run(
+        &mut s,
+        "measure.add",
+        json!({"table": "Tasks", "name": "Scope", "expression": "IF(ISINSCOPE(Tasks[Task]), \"task\", \"group\")"}),
+    );
+    for field in ["Tasks[Progress]", "Tasks[Scope]"] {
+        run(
+            &mut s,
+            "visual.bind",
+            json!({"page": page, "visual": v, "role": "Columns", "field": field}),
+        );
+    }
+    let d = snapshot_visual(&s, &v)["data"].clone();
+    let levels = d["subtotals"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no subtotals: {d}"));
+    assert_eq!(levels.len(), 1, "{d}");
+    assert_eq!(levels[0]["rows"], 1);
+    let cols = d["columns"].as_array().unwrap();
+    let at = |name: &str, role: &str| {
+        cols.iter()
+            .position(|c| c["role"] == role && c["name"].as_str().is_some_and(|n| n.contains(name)))
+            .unwrap_or_else(|| panic!("{name} in {cols:?}"))
+    };
+    let (phase, done, owner, scope) = (
+        at("Phase", "Category"),
+        at("Progress", "Columns"),
+        at("Owner", "Columns"),
+        at("Scope", "Columns"),
+    );
+    let build = levels[0]["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r[phase] == "Build")
+        .unwrap_or_else(|| panic!("Build in {d}"));
+    // (1 + 0.2 + 0.6) / 3 over the category's rows, not an average of the task averages
+    assert!((build[done].as_f64().unwrap() - 0.6).abs() < 1e-9, "{build:?}");
+    assert_eq!(build[owner], "Ann");
+    assert_eq!(build[scope], "group");
+    assert!(build[at("Task", "Task")].is_null(), "{build:?}");
+    // the task rows themselves are in scope
+    assert_eq!(d["rows"][0][scope], "task", "{d}");
 }
 
 #[test]
@@ -207,6 +300,12 @@ fn a_gantt_carries_its_formatting_and_row_states_and_is_drawn() {
             "selector": {"data": [{"scopeId": {"Comparison": {"ComparisonKind": 0,
                 "Left": {"Column": {"Expression": {"SourceRef": {"Entity": "Tasks"}}, "Property": "Phase"}},
                 "Right": {"Literal": {"Value": "'Launch'"}}}}}]}}));
+        // the Build phase coloured (Desktop 2.160 colours its row and its tasks' bars)
+        objects["row"].as_array_mut().unwrap().push(json!({
+            "properties": {"color": {"solid": {"color": {"expr": {"Literal": {"Value": "'#E00000'"}}}}}},
+            "selector": {"data": [{"scopeId": {"Comparison": {"ComparisonKind": 0,
+                "Left": {"Column": {"Expression": {"SourceRef": {"Entity": "Tasks"}}, "Property": "Phase"}},
+                "Right": {"Literal": {"Value": "'Build'"}}}}}]}}));
         objects["axis"].as_array_mut().unwrap()[0]["properties"]["shadingDays"] =
             json!({"expr": {"Literal": {"Value": "'Saturday, Sunday'"}}});
     }
@@ -221,7 +320,8 @@ fn a_gantt_carries_its_formatting_and_row_states_and_is_drawn() {
     assert_eq!(g["row"]["color_by_category"], true);
     assert_eq!(
         vis["format"]["gantt_rows"],
-        json!([{"path": [{"c": 4, "v": "Launch"}], "collapsed": true}])
+        json!([{"path": [{"c": 4, "v": "Launch"}], "collapsed": true},
+               {"path": [{"c": 4, "v": "Build"}], "color": "#E00000"}])
     );
     let r = run(
         &mut s,

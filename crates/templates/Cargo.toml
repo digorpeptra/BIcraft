@@ -1,0 +1,25 @@
+[package]
+name = "bicraft-templates"
+description = "BIcraft's built-in report templates (engine command batches with synthetic data, English and French) as a compressed catalogue; part of BIcraft"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
+keywords = ["power-bi", "templates"]
+categories = ["data-structures"]
+
+[dependencies]
+# Inflates the catalogue packed at build time (the zlib codec the workspace already uses).
+flate2.workspace = true
+# Reads each template's meta.json.
+serde_json.workspace = true
+
+[build-dependencies]
+# build.rs deflates the files of assets/templates/.
+flate2.workspace = true
+
+[lints]
+workspace = true

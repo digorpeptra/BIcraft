@@ -700,7 +700,7 @@ fn a_calculated_column_and_a_calculated_table() {
         "the columns come from the expression: {:?}",
         columns(&h, "VeryBig")
     );
-    // one Ctrl+Z takes the name and the columns back (the table had none before)
+    // one Ctrl+Z takes the name and the columns back (table.add gave the table Sales's columns)
     press(&mut h, Key::Z, Modifiers::COMMAND);
     steps(&mut h, 4);
     assert_eq!(sent_ids(&h).iter().filter(|i| **i == "edit.undo").count(), 1);
@@ -714,7 +714,7 @@ fn a_calculated_column_and_a_calculated_table() {
             .collect();
         names.contains(&"Big".to_string()) && !names.contains(&"VeryBig".to_string())
     });
-    assert!(columns(&h, "Big").is_empty(), "{:?}", columns(&h, "Big"));
+    assert_eq!(columns(&h, "Big"), columns(&h, "Sales"));
 }
 
 /// Ctrl+H opens find and replace on the bar: the matches are marked, Replace all changes the

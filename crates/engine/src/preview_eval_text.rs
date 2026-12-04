@@ -4,6 +4,8 @@
 //! `CONTAINSSTRING`, `CONTAINSSTRINGEXACT`, `UNICHAR`, `UNICODE`, `VALUE`, `FORMAT`, `WEEKDAY`,
 //! `WEEKNUM`, `HOUR`, `MINUTE`, `SECOND`, `TRUNC`, `ROUNDUP`, `ROUNDDOWN`, `SQRT`, `POWER`, `MOD`.
 //!
+//! Role: evaluate dax-expression text date
+//!
 //! Semantics follow the public DAX reference; what it leaves open was checked against the
 //! Analysis Services engine of Power BI Desktop 2.158 (`tests/calc_tables/expected.json`):
 //! - a blank text argument is the empty string; text functions return text, never blank;

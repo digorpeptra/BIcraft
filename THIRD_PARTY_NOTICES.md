@@ -320,6 +320,22 @@ Only the needed subset is kept, as generated Rust data (`tools/locale-oracle/gen
 license text is in `crates/locale/LICENSE-UNICODE` and the provenance in
 `crates/locale/SOURCE.txt`. See `docs/formats/locales.md`.
 
+## Lucide icons (ISC; Feather icons, MIT)
+
+| | |
+|---|---|
+| Component | The Lucide icon set: 2,177 SVG icons with their tags, categories and former names |
+| Upstream | <https://github.com/lucide-icons/lucide>, release tag `1.87.0` |
+| Commit | `63ca41480af7e4a76d8d3484b9f61fcf96d90f9a` (2026-12-03) |
+| License | ISC. Copyright (c) 2026 Lucide Icons and Contributors. The icons its `LICENSE` lists derive from Feather: MIT, Copyright (c) 2013-present Cole Bemis. |
+| Used in | `crates/lucide` (`bicraft-lucide`): Insert › Icons and the `icon.add` / `icon.search` commands |
+
+The upstream `LICENSE` and the `icons/` folder (an `.svg` and a `.json` file per icon) are
+vendored unmodified under `crates/lucide/vendor/`, with a `SOURCE.txt`; the build packs them,
+deflated, into the binary. An inserted icon's SVG gets the chosen colour, stroke width and size
+and a comment naming the icon and its licence. The French search words in
+`crates/lucide/src/fr.txt` are BIcraft's own. See `docs/formats/icons.md`.
+
 ## HTTPS client of the Databricks, Web and OData connectors, TLS of the SQL Server, PostgreSQL and MySQL connectors
 
 `crates/databricks`, `crates/webdata`, `crates/sqlserver`, `crates/postgres` and `crates/mysql` (which use

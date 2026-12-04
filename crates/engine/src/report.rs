@@ -1049,6 +1049,7 @@ pub(crate) fn visual_add(s: &mut Session, p: &Value) -> Result<Value, String> {
             .map_or_else(|| role.clone(), str::to_string);
         let role = &role;
         let field = resolve_for_binding(model, &measures, text, force, &mut warnings)?;
+        let field = crate::roles::desktop_field(Some(visual_type), role, field);
         if fields
             .iter()
             .any(|b| b.role.eq_ignore_ascii_case(role) && same_field(&b.field, &field))
@@ -1224,6 +1225,7 @@ pub(crate) fn visual_bind(s: &mut Session, p: &Value) -> Result<Value, String> {
         .map(|b| b.role.clone())
         .or_else(|| crate::roles::canonical_role(v.visual_type.as_deref(), role).map(str::to_string))
         .unwrap_or_else(|| role.to_string());
+    let field = crate::roles::desktop_field(v.visual_type.as_deref(), &role, field);
     let at = match index {
         Some(i) if i < in_role.len() => in_role.get(i).copied().unwrap_or(v.fields.len()),
         Some(i) if i > in_role.len() => {

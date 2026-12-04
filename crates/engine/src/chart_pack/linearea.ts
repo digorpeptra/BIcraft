@@ -8,7 +8,7 @@
 // crates/render/src/timeaxis.rs (`stepsOf` here is the twin of `steps_of` there).
 "use strict";
 
-import { MS_PER_DAY, Out, PAD, fmtFixed, localNum, Prim, cellLabel, dressed, legendExtra, shownOr, textIn, unitText, cellNum, cellText, circle, civilFromDays, compact, dashes, daysFromCivil, est, fit, highlighted, hlNum, langOf, legend, lookOfInput, line, optBool, optColor, optEnum, optNum, optNumOrNull, optText, optionsOf, parseIso, poly, r2, rowsOf, text, dateText } from "./kit";
+import { MS_PER_DAY, Out, PAD, axisInk, gridLine, plotBack, fmtFixed, localNum, Prim, cellLabel, dressed, legendExtra, shownOr, textIn, unitText, cellNum, cellText, circle, civilFromDays, compact, dashes, daysFromCivil, est, fit, highlighted, hlNum, langOf, legend, lookOfInput, line, optBool, optColor, optEnum, optNum, optNumOrNull, optText, optionsOf, parseIso, poly, r2, rowsOf, text, dateText } from "./kit";
 import { Domain, domain, inside, tickDecimals } from "./spec";
 import { color, dim, dot, lineWidth, mix, pushCard, textW, valueLabel } from "./runtime/style";
 import { dateLabel } from "./runtime/format";
@@ -588,9 +588,11 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
         return n <= 1 ? (x0 + x1) / 2 : x0 + (key * (x1 - x0)) / (n - 1);
     };
     // grid, y ticks, x ticks
+    plotBack(p, o, x0, y0, x1 - x0, y1 - y0);
+    const axis = axisInk(o, k);
     for (let i = 0; i < yd.ticks.length; i++) {
         const yy = sy(yd.ticks[i]);
-        p.push(line(x0, yy, x1, yy, k.grid, 1));
+        gridLine(p, o, k, x0, yy, x1, yy);
         if (showY) {
             p.push(dressed(text(x0 - 4, yy, yLabels[i], ty.set.size, k.text, "end"), ty));
         }
@@ -620,10 +622,10 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
         if (s === "") {
             continue;
         }
-        p.push(line(xt[i][0], y1, xt[i][0], y1 + 3, k.axis, 1));
+        p.push(line(xt[i][0], y1, xt[i][0], y1 + 3, axis, 1));
         p.push(dressed(text(inside(xt[i][0], s, tx.set.size, w), y1 + 10 + (tx.set.size - k.tick) / 2, s, tx.set.size, k.text, "middle"), tx));
     }
-    p.push(line(x0, y1, x1, y1, k.axis, 1));
+    p.push(line(x0, y1, x1, y1, axis, 1));
     if (legendRow > 0 && !legendTop) {
         legend(p, k, series, colors, PAD, h - PAD - legendRow + 4, w - PAD, tg);
     }
@@ -830,7 +832,7 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
         }
     }
     if (cutoff !== null) {
-        dashes(p, [[cutoff, y0], [cutoff, y1]], k.axis, 1, 4, 3);
+        dashes(p, [[cutoff, y0], [cutoff, y1]], optColor(o, "forecastColor", k.axis), 1, 4, 3);
         const s = fit(lang === "fr" ? "Prévision" : "Forecast", k.tick, x1 - cutoff - 6);
         if (s !== "") {
             p.push(text(cutoff + 4, y0 + 6, s, k.tick, k.text, "start"));

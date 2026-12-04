@@ -1,0 +1,25 @@
+{
+  "id": "sales-pipeline",
+  "category": "sales",
+  "as_of": "2026-11-30",
+  "name": {
+    "en": "Sales pipeline",
+    "fr": "Pipeline commercial"
+  },
+  "description": {
+    "en": "Open pipeline by stage, coverage and attainment by rep, and the quarter's forecast.",
+    "fr": "Pipeline ouvert par étape, couverture et atteinte par commercial, et prévision du trimestre."
+  },
+  "pages": {
+    "en": [
+      "Pipeline",
+      "Forecast"
+    ],
+    "fr": [
+      "Pipeline",
+      "Prévision"
+    ]
+  },
+  "thumbnail": "thumb.png",
+  "variants": []
+}

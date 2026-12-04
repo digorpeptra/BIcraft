@@ -145,6 +145,8 @@ icons! {
     Image => "image",
     Button => "button",
     Shapes => "shapes",
+    // BIcraft, Insert › Icons (G147)
+    Icons => "icons",
     Logo => "logo",
     // BIcraft, the visual header's focus mode (M11.19)
     Focus => "focus",
@@ -797,6 +799,21 @@ fn draw(p: &Pen<'_>, icon: Icon) {
             p.seg((8.5, 15.8), (17.0, 3.0), K);
             p.seg((15.5, 15.8), (7.0, 3.0), K);
             p.dot((12.0, 9.8), 1.2, O);
+        }
+        I::Icons => {
+            // a star, a ring, a house and a tick: a gallery of line icons (BIcraft)
+            let star: Vec<P2> = (0..10)
+                .map(|i| {
+                    let r = if i % 2 == 0 { 4.8 } else { 2.0 };
+                    let a = rad(-90.0 + 36.0 * i as f32);
+                    (6.5 + r * a.cos(), 7.0 + r * a.sin())
+                })
+                .collect();
+            p.poly(&star, tint(Y), Y);
+            p.circle((17.5, 6.5), 4.0, N, B);
+            p.line(&[(2.5, 17.5), (6.5, 13.5), (10.5, 17.5)], K);
+            p.rline(&[(3.8, 16.5), (3.8, 21.5), (9.2, 21.5), (9.2, 16.5)], 0.6, K);
+            p.line(&[(13.5, 17.5), (16.5, 20.5), (21.5, 14.0)], G);
         }
         I::Shapes => {
             p.rect(2.5, 2.5, 12.0, 12.0, 0.8, tint(B), B);

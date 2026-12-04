@@ -82,6 +82,23 @@ pub fn multi_role(kind: &str) -> Option<(&'static str, usize)> {
     }
 }
 
+/// The most fields a Tooltips well takes (G151).
+pub const MAX_TOOLTIPS: usize = 10;
+
+/// The tooltip lines of the Tooltips well's fields at `row`, in the well's order (G151): each
+/// field's name and its value written with its format, after the point's own lines.
+pub(crate) fn tooltip_lines(ds: &Dataset, row: usize, ctx: &Ctx<'_>) -> Vec<(String, String)> {
+    (0..ds.cols.len())
+        .filter(|i| {
+            ds.cols
+                .get(*i)
+                .is_some_and(|c| c.role.eq_ignore_ascii_case("tooltips"))
+        })
+        .take(MAX_TOOLTIPS)
+        .flat_map(|c| crate::own_hits::tip_line(ds, Some(c), row, ctx))
+        .collect()
+}
+
 /// A layout's result: the primitives and the elements that belong to data.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Out {
@@ -113,6 +130,21 @@ impl Out {
         }
         self.hits.push(Value::Object(o));
     }
+}
+
+/// Row `row`'s colour of property `key` (`object.property`) in the input's `fills` (a
+/// conditional format's, `data.row_colors`), when one is set (fills.ts `rowColorIn`).
+pub(crate) fn fill_at(input: &Value, key: &str, row: i64) -> Option<String> {
+    let i = usize::try_from(row).ok()?;
+    input
+        .get("fills")?
+        .as_object()?
+        .get(key)?
+        .as_array()?
+        .get(i)?
+        .as_str()
+        .filter(|c| crate::bvis::is_color(c))
+        .map(str::to_ascii_uppercase)
 }
 
 /// The layout of a visual of the pack by its kind (an unknown kind draws nothing).
@@ -519,6 +551,57 @@ pub(crate) fn dashes(
     }
 }
 
+/// The gridline styles (`gridStyle`).
+pub(crate) const GRID_STYLES: &[&str] = &["solid", "dashed", "dotted"];
+
+/// A gridline from (`x1`, `y1`) to (`x2`, `y2`) as the options draw it (`gridShow`, `gridColor`,
+/// `gridWidth`, `gridStyle`: solid, dashed or dotted), else as the look does (solid, 1 px)
+/// (kit.ts `gridLine`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn grid_line(out: &mut Vec<Prim>, o: &Value, k: &Look, x1: f64, y1: f64, x2: f64, y2: f64) {
+    if !opt_bool(o, "gridShow", true) {
+        return;
+    }
+    let c = opt_color(o, "gridColor", k.grid);
+    let w = opt_num(o, "gridWidth", 0.5, 10.0, 1.0);
+    let s = opt_enum(o, "gridStyle", GRID_STYLES, "solid");
+    styled_line(out, (x1, y1), (x2, y2), &c, w, s);
+}
+
+/// A line in style `s` ([`GRID_STYLES`]): one line, or dashes 4 by 3 widths, or dots 1 by 2.
+pub(crate) fn styled_line(out: &mut Vec<Prim>, a: (f64, f64), b: (f64, f64), c: &str, w: f64, s: &str) {
+    match s {
+        "dashed" => dashes(out, &[a, b], c, w, 4.0 * w, 3.0 * w),
+        "dotted" => dashes(out, &[a, b], c, w, w, 2.0 * w),
+        _ => out.push(line(a.0, a.1, b.0, b.1, c, w)),
+    }
+}
+
+/// The ink of an axis or zero line (`axisColor`, else the look's).
+pub(crate) fn axis_ink(o: &Value, k: &Look) -> String {
+    opt_color(o, "axisColor", k.axis)
+}
+
+/// The plot area's background (`plotColor` with `plotTransparency` in percent), when one is set.
+pub(crate) fn plot_back(out: &mut Vec<Prim>, o: &Value, x: f64, y: f64, w: f64, h: f64) {
+    let c = opt_color(o, "plotColor", "");
+    if !c.is_empty() {
+        let t = opt_num(o, "plotTransparency", 0.0, 100.0, 0.0);
+        out.push(rect(x, y, w, h, &c, r2(1.0 - t / 100.0)));
+    }
+}
+
+/// A mark with the outline the options set (`outlineShow`, `outlineColor`, `outlineWidth`).
+pub(crate) fn outlined(mut p: Prim, o: &Value, k: &Look) -> Prim {
+    if opt_bool(o, "outlineShow", false)
+        && let Prim::Rect { deco, .. } | Prim::Circle { deco, .. } = &mut p
+    {
+        deco.stroke = opt_color(o, "outlineColor", k.label);
+        deco.sw = r2(opt_num(o, "outlineWidth", 0.5, 10.0, 1.0));
+    }
+    p
+}
+
 // ---------------------------------------------------------------------------------------------
 // Drawing (report.render, PDF export, the app's canvas)
 // ---------------------------------------------------------------------------------------------
@@ -577,6 +660,24 @@ pub fn input_of(v: &Value, ds: &Dataset, lang: &str) -> Value {
         "options": get(cp, "options"),
         "lang": if lang.to_ascii_lowercase().starts_with("fr") { "fr" } else { "en" },
     });
+    // the colours a measure sets row by row (`data.row_colors`), when the data has a category: Power
+    // BI gives a row its own colour only on the categories' rows
+    let grouping: &[&str] = match kind {
+        "waterfall" => &["category", "group", "subtotal"],
+        "scatter" => &["details", "legend"],
+        "mekko" => &["category", "series"],
+        "gauge" => &["trend", "multiples"],
+        _ => &[],
+    };
+    if !ds.row_colors.is_empty()
+        && !ds.empty
+        && ds
+            .cols
+            .iter()
+            .any(|c| grouping.iter().any(|r| c.role.eq_ignore_ascii_case(r)))
+    {
+        input["fills"] = json!(ds.row_colors);
+    }
     // the text cards' settings (`{part: {key: value}}`)
     if let Some(t) = cp.get("text").filter(|t| t.is_object()) {
         input["text"] = t.clone();
@@ -586,6 +687,8 @@ pub fn input_of(v: &Value, ds: &Dataset, lang: &str) -> Value {
         input["today"] = json!(t);
     }
     if multi.is_some() {
+        // the first role's field name (the Waterfall+'s category axis title)
+        input["categoryName"] = json!(names.first().cloned().unwrap_or_default());
         let names: Vec<&str> = many
             .iter()
             .map(|i| ds.cols.get(*i).map_or("", |c| c.name.as_str()))
@@ -711,6 +814,8 @@ fn targets(
             .and_then(|r| usize::try_from(r).ok());
         let one = |r: Option<usize>| r.map(|r| vec![r]).unwrap_or_default();
         let at = |c: Option<usize>| row.map(|r| tip_line(ds, c, r, ctx)).unwrap_or_default();
+        // the Tooltips well's fields, after the point's own lines
+        let extra = |r: Option<usize>| r.map(|r| tooltip_lines(ds, r, ctx)).unwrap_or_default();
         let (rows_sel, tip): (Vec<usize>, Vec<(String, String)>) = match kind {
             "org" => {
                 if h.get("toggle").and_then(Value::as_bool) == Some(true) {
@@ -791,6 +896,7 @@ fn targets(
                         crate::fmt::fmt_cell(&json!(share), Some(&pct), &ctx.loc, false),
                     ));
                 }
+                tip.extend(extra(row));
                 (one(row), tip)
             }
             "calendar" => {
@@ -819,6 +925,7 @@ fn targets(
                     for role in ["legend", "x", "y", "size"] {
                         tip.extend(at(col(role)));
                     }
+                    tip.extend(extra(row));
                     (one(row), tip)
                 }
             },
@@ -833,6 +940,7 @@ fn targets(
                     for role in ["series", "value", "value2"] {
                         tip.extend(at(col(role)));
                     }
+                    tip.extend(extra(row));
                     (one(row), tip)
                 }
             }

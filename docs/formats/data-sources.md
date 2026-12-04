@@ -492,7 +492,10 @@ the first line. The encoding is 65001 when the first bytes are valid UTF-8, else
 row is promoted (`Table.PromoteHeaders(…, [PromoteAllScalars=true])`) when it reads as headers:
 no cell is a number, at least one is not empty, and a second row follows (CSV). A last
 `#"Changed Type"` step types the columns detected from the first 200 rows; `detect_types: false`
-leaves it out. `Csv.Document` is written without `Columns=`, unlike Desktop's usual query. An item
+leaves it out. A workbook is listed from the first two rows of each sheet (enough to tell a
+header row); its type detection reads the first rows of the item only (*First rows only* below),
+so listing a large sheet does not load it. `Csv.Document` is written without `Columns=`, unlike
+Desktop's usual query. An item
 whose first rows do not load keeps its query and gives the reason (`error`).
 
 ### Files
@@ -580,6 +583,82 @@ CSV files load without building an M value per cell when the query has the commo
   estimated from the first region and counted while loading, would not fit. The same bytes are
   reserved against the process-wide limit (`BICRAFT_MEMORY_LIMIT`, class `io`) while loading.
   `read_csv` applies the budget too.
+- **Counted, not held** (2026-12-03, G135). The full column profile (`query.profile {full:
+  true}`) reads a query of this shape region by region through
+  `bicraft_data::m::load_m_streamed_counting`: each region's rows, with the error values each
+  column held (a text that does not convert, loaded as a blank), go to the profile's counters
+  and are dropped. Nothing is kept, so `max_rows` does not apply there; every other limit and
+  the memory budget do. Other queries are evaluated whole, under every cap.
+
+### Fast Excel and JSON loading
+
+Since 2026-12-03 (G137), the Navigator's queries of a workbook item and of a JSON list of
+records load without building an M value per cell, as CSV and Parquet files do
+(`crates/data/src/m/fastexcel.rs`, `fastjson.rs`, sharing `fastload.rs` with the Parquet path):
+
+- **Excel.** `Excel.Workbook(File.Contents(path)[, useHeaders[, delayTypes]])`, an item
+  `Source{[Item=…, Kind=…]}[Data]` (a sheet or an Excel table; the key's fields among `Name`,
+  `Item`, `Kind` and `Hidden`, naming exactly one item), optionally `Table.PromoteHeaders(…)`
+  and then `Table.TransformColumnTypes(…)`. The item's worksheet is read once, cell by cell,
+  with a tokenizer that allocates nothing per cell (`xml::Lexer`, which the evaluator's
+  `xml::Reader` and `Excel.Workbook` itself now use too), and each cell is converted straight
+  into its column. The header rows are promoted by the evaluator's own functions; the
+  workbook's other items are read for their header rows only, for the errors `Excel.Workbook`
+  raises on them (a header cell holding an error, a sheet too wide). A cell right of the first
+  row's widens the table (a promoted name depends only on the columns before it); a cell left of
+  it, rows written out of order or a cell given twice run in the evaluator.
+- **JSON.** `Json.Document(File.Contents(path)[, encoding])`, then `Table.FromRecords(…)`
+  (one argument), optionally `Table.TransformColumnTypes(…)`. The document is read record by
+  record; the columns are the first record's fields (a repeated key keeps its last value), a
+  field that is not a column is left out. A field holding an object or a list, a record without
+  one of the columns, an empty list or text `Json.Document` refuses run in the evaluator.
+- **Same result.** Names, types, values, blanks, date kinds, error counts and errors are the
+  evaluator's: differential tests compare both paths on generated workbooks (shared and inline
+  strings, rich text, numbers in every form, date styles of both date systems, phantom
+  1900-02-29 serials, booleans, error cells, ISO dates, empty cells, blank rows, sheets away
+  from A1, Excel tables, `useHeaders`, double promotion, cultures, `strict_errors`) and on
+  generated JSON lists (numbers in every form, escapes, surrogate pairs, BOM, keys in another
+  order, extra, repeated and missing keys, nested values). Cells go through the same
+  conversions (`Table.TransformColumnTypes`, then the load), with exact fast forms for whole
+  numbers, amounts with up to 4 decimals, whole date serials and ISO dates.
+- **Limits.** `max_rows` and `max_columns` apply; a JSON document past a cap and an error the
+  evaluator reports run in the evaluator, which reports them with its own messages. The rows go
+  to a refresh's sink 65,536 at a time as the sheet is read, when every column has a type (an
+  untyped column's type is inferred from all its rows: one chunk at the end). Not checked: a row cap or step limit the workbook's other
+  items would hit when read whole.
+
+### Workbook files read as streams
+
+Since 2026-12-03 (G137, G138), `Excel.Workbook` over a workbook file not read yet
+(`File.Contents(path)`, sandboxed) does not inflate the whole package. It reads the ZIP directory
+and the small parts (workbook, relationships, shared strings, styles, tables) and leaves each
+worksheet part (`xl/worksheets/*.xml`) in the file (`bicraft_opc::Package::open_deferring_if`).
+A worksheet is inflated on another thread while its cells are read, a few chunks of 64 KiB ahead
+(`xml::Stream`, whose tokens are those of the whole text whatever the pieces), and the inflating
+stops when the reading stops: the Navigator's listing (two rows per sheet) and the first rows of
+an Excel table inflate only the start of the sheet. A read to the sheet's end (a refresh, the
+used range's scan below) also walks it on several threads: the inflated text is cut into pieces
+of about 1 MiB before a `<row` tag, each piece is walked on its own thread into compact records
+of its rows and cells, and the records are taken in document order (`lib/source/par.rs`). A
+piece walked alone is used only when that is what one walk of the whole text gives there (the
+text before it ends between two tokens outside a cell, and the piece starts with a numbered
+`row` tag and reads no cell end before a cell start); otherwise it is walked again from where
+the walk before it stopped, so a comment, a CDATA section or a tag cut by a piece's end, rows
+without numbers or malformed cells give the same rows as before. The size caps are the same as for a package
+read whole, checked on the parts' declared sizes; a stream fails past its part's declared size,
+and a part read to its end is checked against its size and CRC-32 (`Part::stream`).
+
+The first rows of a sheet (`Table.FirstN`, the Navigator's type detection) also need the sheet's
+used range, so the whole sheet is scanned once. What that scan finds (the used range, the cells
+holding a value, whether the row numbers never go down) is kept for later reads of the same part,
+keyed by its CRC-32, its sizes and the number of shared strings (at most 64 entries, a few words
+each, for the process): the next read of the first rows of a sheet whose rows are in order stops
+after them. A workbook in memory (from `Binary.Combine`, a web source, …) is read whole as before.
+
+Differences on damaged files: a worksheet whose text is not UTF-8 is left out of the
+navigation table, as before, by the reads that reach its bad bytes; a read that stops before
+them shows the sheet. A worksheet whose bytes do not match the ZIP entry's CRC-32 fails when
+read to its end ("The file is not a valid Excel workbook"), not when the package is opened.
 
 ### First rows only
 
@@ -593,19 +672,39 @@ detection) evaluates its table for its first rows only (`crates/data/src/m/eval/
   `DuplicateColumn`, `ReplaceValue`, `ReplaceErrorValues`, `AddIndexColumn`,
   `ExpandRecordColumn`, `FillDown` (their row `i` depends only on rows up to `i`);
   `PromoteHeaders` takes one row more, `Skip` / `RemoveFirstN` with a literal count that many
-  more, `FirstN` the smaller count. `Csv.Document` stops after the rows wanted (it still reads
-  the file); `Table.FromColumns` of a literal list reads the first items of each list, through
+  more, `FirstN` the smaller count. `Csv.Document` stops after the rows wanted and, over a
+  file not read yet (`File.Contents` gives a binary read when its bytes are used), reads only
+  the start of the file: 64 KiB, then four times more each time, cut at a line feed, until it
+  holds the rows wanted (since 2026-12-03, G135; UTF-16 files are read whole). The text read
+  stays under `max_bytes`, so the first rows of a 348 MB file preview while the whole file is
+  still refused. `Parquet.Document` reads only the row groups the rows need
+  ([parquet.md](parquet.md), *Large files*). `Table.FromColumns` of a literal list reads the first items of each list, through
   `List.Numbers` and `List.Transform`.
+- **A workbook's item** (`Source{[Item=…,Kind=…]}[Data]` over `Excel.Workbook`, the Navigator's
+  queries): each sheet is read into values for its first rows only (one more with `useHeaders`);
+  its other cells are scanned for the used range alone, so the item has the columns and blank rows
+  of the whole read. An Excel table reads its header row and its first rows (2026-12-02, G138).
 - **A filter** (`Table.SelectRows`) runs on the first 8 × n rows (at least 8,192), then 16 times
   more, then on every row when those did not give n rows.
-- **Anything else** (a sort, a grouping, a join, a step this list does not name, a step a
-  `let` shadows) is evaluated whole and cut. A step read for its first rows is not kept: a step
+- **A sort** (`Table.Sort`) reads every row's keys but orders only its first n rows: the best n
+  are kept while the rows go by, ties in their input order as the stable sort keeps them (a
+  comparer of two rows sorts every row). A `Table.AddColumn` under the sort whose column the
+  sort does not name (by column names only, no key function) runs after it, on those n rows
+  only (2026-12-03, G140).
+- **Anything else** (a grouping, a join, a step this list does not name, a step a `let`
+  shadows) is evaluated whole and cut. A step read for its first rows is not kept: a step
   that needs it whole (a function reading `Table.RowCount(Source)`) evaluates it then.
 - **Same rows.** The rows given are the first rows of the whole evaluation (differential tests
   in `crates/data/src/m/tests_prefix.rs`). An error the whole evaluation would raise on a later
   row (a filter's condition, a list item) is not raised: those rows are not read.
-- **Not used** when a connector is allowed (its requests stay as they were), for folding probes
-  and for query diagnostics.
+- **With a connector allowed** (since 2026-12-03, G140) the steps above take exactly the rows
+  they need and a filter runs on every row (no first tries, which would send more requests); a
+  remote table is cut by folding the row limit into its query. So the first rows of a sort after
+  an added column reach the source as one query with the filter, the `ORDER BY` and the limit
+  (*Query folding*), and the column is added to those rows only.
+- **Privacy firewall.** Each `let` binding read for its first rows is a step of the firewall, as
+  when it is evaluated whole: the same requests are allowed and refused, with the same message
+  (`tests_firewall.rs` compares both). Never used for folding probes and query diagnostics.
 
 ### External sources
 
@@ -933,6 +1032,7 @@ data (`Arg`).
 | `list(path)` | The children: `NavEntry {name, kind, leaf}` |
 | `columns(path)` | A table's columns (`RemoteColumn {name, ty, comparable}`) |
 | `fetch(RemoteQuery, max_rows)` | Rows of `{table, columns?, filter: [Pred], sort: [SortKey], limit?}` |
+| `fetch_chunked(RemoteQuery, max_rows, chunk)` | The same rows handed over in chunks as they arrive (at least one chunk, the first with the columns; an error from `chunk` stops the read). The default sends `fetch`'s rows as one chunk; PostgreSQL and MySQL send chunks of 65,536 rows (`connect::CHUNK_ROWS`) |
 | `folds_sort()` | The source orders rows as M does for the columns it marks comparable (default false) |
 | `root_is_table()` | The call itself is a table that nothing folds into (a native query; default false) |
 
@@ -947,6 +1047,12 @@ In the evaluator a connector call is a lazy **remote value** (`crates/data/src/m
 - A key lookup on a node the connector can name descends without a query.
 - Any use the evaluator cannot fold fetches the rows once (kept for later uses) and continues in
   the local evaluator: operators, field access, `Table.Buffer`, every other library function.
+- A query whose value is a folded table not read yet is **streamed** into the load, the Power
+  Query editor's fast evaluation and the folding diagnostics (`crates/data/src/m/fastremote.rs`):
+  the rows come chunk by chunk from `fetch_chunked`, each value goes straight to its column (with
+  the conversions the evaluator and the load would make: the same names, types, values, error
+  values, caps and first error), and no M row is built. In the refresh each chunk is coded and
+  dropped, so the answer is never held whole.
 
 **Errors.** A source error (SQL error, missing table, unresolved column) is a catchable M
 `DataSource.Error`, as in Desktop. Missing or rejected credentials, network and service failures
@@ -966,8 +1072,14 @@ are compared). While a remote table has not been fetched:
 | `Table.FirstN(t, n)` | `LIMIT n` | `n` a whole number (not a condition) |
 | `Table.SelectRows(t, each …)` | the filter | no limit before it; the function has one parameter and its body is a conjunction (`and`) of comparisons and lists below |
 | `Table.Sort(t, keys)` | the sort (`RemoteQuery::sort`; a later sort's keys first) | only for a source whose `folds_sort` is true (SQL Server, PostgreSQL, MySQL, OData), no limit before it, every key a visible column the source compares as M does, and not text |
-| `Table.Group(t, keys, {{name, each F}, …})` | the grouping (`RemoteQuery::group`: `SELECT keys, aggregates … GROUP BY keys`; without keys `HAVING COUNT(*) > 0`, so no row for no rows, as M) | only for a source whose `folds_group` is true (Snowflake, Databricks, SQL Server, PostgreSQL, MySQL; added 2026-12-01), no sort or limit before it, `GroupKind.Global` and no comparer; every key a visible column the source compares as M does (text of a binary collation, logical, numbers, date); each aggregate a two-item `{name, each F}` (no type) where `F` is the library's `List.Sum([c])` (numbers), `List.Min([c])` / `List.Max([c])` (numbers, dates; comparable), `List.NonNullCount([c])` or `Table.RowCount(_)`. Nothing folds after it. The aggregates take the source's types (M gives them none) and a sum of fractions the source's order of additions; the groups come in the source's order. SQL Server sums `tinyint`/`smallint`/`int` as `bigint` and counts with `COUNT_BIG` |
+| `Table.Group(t, keys, {{name, each F}, …})` | the grouping (`RemoteQuery::group`: `SELECT keys, aggregates … GROUP BY keys`; without keys `HAVING COUNT(*) > 0`, so no row for no rows, as M) | only for a source whose `folds_group` is true (Snowflake, Databricks, SQL Server, PostgreSQL, MySQL; added 2026-12-01), no sort or limit before it, `GroupKind.Global` and no comparer; every key a visible column the source compares as M does (text of a binary collation, logical, numbers, date); each aggregate a two-item `{name, each F}` (no type) where `F` is the library's `List.Sum([c])` (numbers), `List.Min([c])` / `List.Max([c])` (numbers, dates; comparable), `List.NonNullCount([c])` or `Table.RowCount(_)`, or, for PostgreSQL and MySQL (`folds_products`, 2026-12-03), one of the four list functions of `Table.TransformRows(_, each [a] * [b] * …)`, a product of up to 8 columns that are whole numbers with doubles or with one decimal (`AggFn::Products`; PostgreSQL casts the factors to `bigint`, or all to `double precision` when one is a double, MySQL to `SIGNED`, or starts from `1e0`; the decimal stays exact). Unlike M, which multiplies in double precision, a product of whole numbers is the source's exact 64-bit one (a row past it fails the query) and one with a decimal the source's exact decimal. Nothing folds after it. The aggregates take the source's types (M gives them none) and a sum of fractions the source's order of additions; the groups come in the source's order. SQL Server sums `tinyint`/`smallint`/`int` as `bigint` and counts with `COUNT_BIG` |
 | `Table.NestedJoin(l, lkeys, r, rkeys, name, JoinKind.LeftOuter)` then `Table.ExpandTableColumn(…, name, columns, newNames)` | a left join (`RemoteQuery::joins`: `LEFT JOIN (SELECT rkey AS alias, column AS newName … FROM r WHERE …) AS bicraft_joinN ON lkey = alias`) | only for a source whose `folds_join` is true (Snowflake, Databricks, SQL Server, PostgreSQL, MySQL; added 2026-12-01); `r` a remote table of the same connection (the same connector function with the same arguments) only selected and filtered, its filter holding `[key] <> null` for each right key (M's join matches two nulls, SQL's does not); no sort or limit on either side; each key pair a group key (above) of the same type or both numbers. After the join only filters and a grouping fold. A nested join that is not expanded, or any other kind, runs locally (the right table fetched on its own) |
+
+The first rows of a query (`Table.FirstN` with a literal count: the editor's preview, a Keep top
+rows step) also reach the source through the steps that keep their input's rows in order:
+`Table.FirstN(Table.Sort(Table.AddColumn(t, …), keys), n)` folds the sort and `LIMIT n` into
+`t`'s query when the keys do not name the added column, which is then computed for those rows
+only (*First rows only*, 2026-12-03, G140).
 
 A comparison is `[column] op constant` or `constant op [column]`, `op` one of `=`, `<>`, `<`,
 `<=`, `>`, `>=`. The constant is evaluated once in the function's environment (literals,
@@ -1274,13 +1386,15 @@ server's signature is checked; at most 10 000 000 iterations), md5, and a cleart
 over TLS. Kerberos, GSSAPI, SSPI and certificate sign-in are not supported. Navigation and
 `[Query=…]` statements run as simple queries (text values, the first result set); folded
 `SELECT`s as extended queries (`Parse`, `Describe`, then `Bind` asking for the binary form of
-every type below except `interval` and unknown types, `Execute` with a row cap). A server error
+every type below except `interval` and unknown types, `Execute` asking for every row). A server error
 is the M error `PostgreSQL: <SQLSTATE>: <message>` (a `DataSource.Error`; class `28` is a
 credentials error), catchable with `try`.
 
 **Hostile answers.** A message is at most 512 MiB and a value 256 MiB; every length is checked
-before it is used; a result over the evaluator's `max_rows` is an error (`Execute` asks for one
-row more and the suspended portal is closed); an answer out of order, a truncated message or an
+before it is used; a result over the evaluator's `max_rows` is an error (the rows are counted as they
+arrive; `Execute` asks for every row so that PostgreSQL may plan the query in parallel). Data
+rows are decoded in place from one reused message buffer, the framing of a row checked before
+its values; an answer out of order, a truncated message or an
 unknown message type ends the connection with an error; after anything but a server error the
 connection is dropped, never reused. The fuzz smoke test `pg_messages` ([fuzzing.md](../fuzzing.md))
 runs truncated, flipped and random messages through the parser and the decoders.
@@ -1384,6 +1498,77 @@ save's loaders (at most 1,999,999,997 rows per table, the format's limit, and th
 and every calculated object must evaluate:
 the rows go into the file's `DataModel` ([`datamodel-fresh.md`](datamodel-fresh.md), *Refresh of
 an existing PBIX*), never into a snapshot.
+
+### Cache between refreshes (G126, `crates/engine/src/refresh_cache.rs`)
+
+BIcraft's own behaviour (Desktop runs every query of a refresh); the rows are the same either
+way. Sources: none beyond this repository: the cache is our own design.
+
+- **What is reused.** An import table whose query cannot give other rows keeps its previous
+  ones, listed in the result's `reused` (and `reused: true` on its row of a project's
+  `tables`). That needs, since the refresh that loaded it: the same definition (its partitions'
+  M text, every query and parameter they reference, its columns, the model's cultures, the
+  snapshot's table fingerprint); the same evaluation options (data root, privacy levels, local
+  offset, limits, the connectors allowed); and the same stamp for every local source the query
+  read.
+- **Stamps** (`bicraft_data::stamp`). The evaluator records each path it resolves through the
+  file sandbox (`File.Contents`, `Folder.Files`, `Folder.Contents`, every fast path included)
+  and its stamp at that moment, before reading: a file's size and modification time; a folder's
+  every entry under it (relative name, kind, size, modification time; linked folders listed,
+  not entered; at most 200,000 entries and 64 levels, else no stamp). A missing source has no
+  stamp.
+- **Always run again**: a query that read a connector (web, OData, SharePoint, every database),
+  or the clock (`DateTime.LocalNow`, `DateTimeZone.UtcNow`, unseeded random numbers and
+  evaluation ids, which derive from it), or a source without a stamp; every query with
+  `full: true` (CLI `--full`, MCP `refresh_model {full}`, the `full` box of Refresh's form:
+  command palette, Shift+Enter on Refresh). Calculated tables and columns are always computed again.
+- **Where the entries live.** A project keeps them as `reuse` notes of its data snapshot
+  (`bicraft-data.bin`), next to the rows they describe, so they last across sessions; a reused
+  table's data columns are read back from the previous snapshot, and when every table in scope
+  is reused and no calculated table or column is computed over them, the snapshot is not
+  written again (`written: false`, its refresh time stays the previous one). A PBIX keeps them in the
+  session, valid while the file keeps the size and modification time it had once written; a
+  reused table keeps its storage byte for byte, and when every table is reused the file is not
+  written (`written: false`). Nothing else is held in memory between refreshes.
+- **Limits.** A source changed without changing its size or modification time (a tool that
+  restores the time) is not seen; `full: true` covers that case.
+
+### Refresh scope (G130, `crates/engine/src/refresh_scope.rs`)
+
+Sources: the TMSL and TMDL table property `excludeFromModelRefresh` (Microsoft Learn's Tabular
+Object Model reference, `Table.ExcludeFromModelRefresh`: the table is left out of a refresh of
+the whole model) and the `ExcludeFromModelRefresh` column of the `Table` rows of a PBIX's
+`metadata.sqlitedb` ([metadata-sqlitedb.md](metadata-sqlitedb.md)); Desktop 2.160.1151.0's Home ›
+Refresh menu (schema and data, schema only, data only) and the queries list's "Include in report
+refresh", read as UI items only ([parity-checklist.md](../parity-checklist.md) "Desktop UI
+inventory").
+
+- **Include in report refresh** is written as the table's `excludeFromModelRefresh: true` (absent
+  when on), the documented model property for it. Not observed: what a file Desktop saves with the
+  box cleared holds (no such file was compared); if Desktop keeps the flag elsewhere too (the
+  query's mashup metadata), BIcraft does not write or read that. `query.set_refresh {name,
+  include}` and `query.apply {includes}` set it, for a table loaded by an M query only (a query
+  that is not loaded takes no part in a refresh).
+- `model.refresh` and `model.refresh_schema` without `tables` skip such a table: it is listed in
+  `skipped` with the reason and keeps its rows (a PBIX's storage byte for byte, a project's
+  previous snapshot). Naming it in `tables` refreshes it, as Desktop's refresh of one table does.
+- **Data only** is `model.refresh`: the rows load into the columns the model has; a column the
+  query adds is not taken, a column the model has and the query no longer gives fails the load
+  (`conform`, *Mapping onto the model*).
+- **Schema only** is `model.refresh_schema`: each query runs as `Table.Schema(Table.FirstN(query,
+  0))`, so its columns and M types are read without its rows (a source that folds a row limit
+  reads none; one that does not, a plain CSV file for example, is still read up to its first
+  rows only where *First rows only* applies). The table's data columns follow: a new column is
+  added with Desktop's defaults for a new column (`pbix_struct::new_column`; text when the
+  query gives no type), a column the query no longer gives is removed (refused while a
+  relationship uses it), a column whose M type maps to another model type takes it (*Result
+  mapping*); an untyped (`any`) column keeps its type. One undo step; nothing is loaded. On a
+  project the snapshot of a changed table is then stale until the next data refresh; on a PBIX
+  `file.save` reads the new columns' values from the queries (the structural save's rule for an
+  added column).
+- **Schema and data** is `model.refresh {schema: true}`: the schema step, then the rows. On a PBIX
+  the file's saved model takes the new columns and each table whose columns changed is written
+  whole with its new rows, as a refreshed table always is (*Refresh of an existing PBIX*).
 
 ### BIcraft data snapshot (`bicraft_data::store`)
 

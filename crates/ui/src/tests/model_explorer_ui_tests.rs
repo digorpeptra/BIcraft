@@ -385,3 +385,38 @@ fn a_tables_menu_adds_edits_and_deletes_a_partition() {
         assert!(!ribbon.contains(&id), "{id} is a ribbon button");
     }
 }
+
+fn with_measure() -> Session {
+    let mut s = rich();
+    s.execute(
+        "measure.add",
+        &json!({"table": "Sales", "name": "Pic", "expression": "\"data:image/png;base64,\""}),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    s.dirty = false;
+    s
+}
+
+/// A measure's Data category list in the Properties pane sends `measure.set {data_category}`,
+/// and the snapshot then shows it (Image URL, further down the list, draws the measure's text as
+/// an image).
+#[test]
+fn a_measure_takes_its_data_category_in_the_properties_pane() {
+    let mut h = app_with("en-US", with_measure);
+    h.state_mut().show_tab(crate::app::Tab::Model);
+    steps(&mut h, 4);
+    row(&mut h, "Sales");
+    row(&mut h, "Pic");
+    // the list's first entries are in view (the Image URL entry is below them, in its scroll)
+    pick(&mut h, "Data category", "City");
+    assert_eq!(
+        last_sent(&h, "measure.set"),
+        Some(json!({"table": "Sales", "name": "Pic", "data_category": "City"}))
+    );
+    assert!(h.state().error.is_none(), "{:?}", h.state().error);
+    let measures = snap(&h, "/model/tables");
+    assert!(
+        measures.to_string().contains("\"data_category\":\"City\""),
+        "{measures}"
+    );
+}

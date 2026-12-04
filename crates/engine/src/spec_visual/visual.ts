@@ -13,7 +13,7 @@ import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructor
 import VisualUpdateOptions = powerbi.extensibility.visual.VisualUpdateOptions;
 import IVisual = powerbi.extensibility.visual.IVisual;
 import DataView = powerbi.DataView;
-import { Cat, Hit, Prim, Spec, SpecData, catOf, formatOf, layout, parseText, resolve, textSet } from "./spec";
+import { Cat, Hit, Prim, Spec, SpecData, catOf, formatOf, layout, parseText, resolve, someTexts, textCell, textSet } from "./spec";
 import { Contrast, contrastOf, contrastPrim } from "./runtime/contrast";
 import { Table, boundRoles, tableOf } from "./runtime/data";
 import { formatValue } from "./runtime/format";
@@ -237,6 +237,8 @@ export class Visual implements IVisual {
         const cats: Cat[] = category && Array.isArray(category.values) ? category.values.map((v: any) => catOf(v)) : [];
         const facets: Cat[] = facet && Array.isArray(facet.values) ? facet.values.map((v: any) => catOf(v)) : [];
         const values: (number | null)[][] = [];
+        // a measure returning text: its cells' text, which a text mark shows
+        const texts: (string | null)[][] = [];
         // another visual's selection highlighting this one: each value column's `highlights`
         const highlights: (number | null)[][] = [];
         const num = (v: any) => (typeof v === "number" && isFinite(v) ? v : null);
@@ -244,6 +246,7 @@ export class Visual implements IVisual {
         for (let k = 0; k < columns.length && k < 16; k++) {
             const col = columns[k] && columns[k].values ? columns[k].values : [];
             values.push(col.map(num));
+            texts.push(col.map(textCell));
             const hl = columns[k] && Array.isArray(columns[k].highlights) ? columns[k].highlights : null;
             if (hl) {
                 highlights.push(hl.map(num));
@@ -252,7 +255,7 @@ export class Visual implements IVisual {
         const source = category && category.source ? category.source : {};
         const names = columns.slice(0, 16).map((c: any) => (c && c.source && typeof c.source.displayName === "string" ? c.source.displayName : ""));
         const catName = typeof source.displayName === "string" ? source.displayName : "";
-        return { cats, values, highlights: highlights.length === values.length ? highlights : [], catFormat: formatOf(source.format), lang: langOf(this.locale), catName, names, facets };
+        return { cats, values, highlights: highlights.length === values.length ? highlights : [], catFormat: formatOf(source.format), lang: langOf(this.locale), catName, names, facets, texts: someTexts(texts) };
     }
 
     private element(p: Prim): Element | null {

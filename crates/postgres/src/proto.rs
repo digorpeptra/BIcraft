@@ -173,6 +173,13 @@ pub struct Message {
 
 /// Reads one message: at most `max` bytes of body (more is [`ConnectErrorKind::Limit`]).
 pub fn read_message<R: Read>(r: &mut R, max: usize) -> Result<Message, ConnectError> {
+    let mut body = Vec::new();
+    let tag = read_message_into(r, max, &mut body)?;
+    Ok(Message { tag, body })
+}
+
+/// [`read_message`] into `body`, whose allocation is reused: the tag.
+pub fn read_message_into<R: Read>(r: &mut R, max: usize, body: &mut Vec<u8>) -> Result<u8, ConnectError> {
     let mut head = [0u8; 5];
     r.read_exact(&mut head).map_err(|e| io_error(&e))?;
     let [tag, a, b, c, d] = head;
@@ -187,14 +194,29 @@ pub fn read_message<R: Read>(r: &mut R, max: usize) -> Result<Message, ConnectEr
             format!("PostgreSQL: a message of {body_len} bytes is larger than the cap of {max} bytes"),
         ));
     }
-    let mut body = Vec::new();
+    body.clear();
     r.take(body_len as u64)
-        .read_to_end(&mut body)
+        .read_to_end(body)
         .map_err(|e| io_error(&e))?;
     if body.len() != body_len {
         return Err(protocol("the server's answer ended early"));
     }
-    Ok(Message { tag, body })
+    Ok(tag)
+}
+
+/// The values of a `DataRow` body in order (`None` for NULL), read in place.
+pub fn data_row<'a>(body: &'a [u8], each: &mut dyn FnMut(Option<&'a [u8]>)) -> Result<(), ConnectError> {
+    let mut rd = Rd::new(body);
+    let n = usize::try_from(rd.i16()?).map_err(|_| protocol("a negative value count"))?;
+    for _ in 0..n {
+        let len = rd.i32()?;
+        each(match usize::try_from(len) {
+            Ok(l) => Some(rd.bytes(l)?),
+            Err(_) if len == -1 => None,
+            Err(_) => return Err(protocol(format!("a value has the length {len}"))),
+        });
+    }
+    Ok(())
 }
 
 /// A bounded reader of a message body.
@@ -401,16 +423,8 @@ impl Backend {
                 Backend::RowDescription(fields)
             }
             b'D' => {
-                let n = usize::try_from(rd.i16()?).map_err(|_| protocol("a negative value count"))?;
-                let mut values = Vec::with_capacity(n.min(m.body.len() / 4));
-                for _ in 0..n {
-                    let len = rd.i32()?;
-                    values.push(match usize::try_from(len) {
-                        Ok(l) => Some(rd.bytes(l)?.to_vec()),
-                        Err(_) if len == -1 => None,
-                        Err(_) => return Err(protocol(format!("a value has the length {len}"))),
-                    });
-                }
+                let mut values = Vec::with_capacity((m.body.len() / 4).min(1_024));
+                data_row(&m.body, &mut |v| values.push(v.map(<[u8]>::to_vec)))?;
                 Backend::DataRow(values)
             }
             b'C' => Backend::CommandComplete(rd.cstr()?),

@@ -2,26 +2,43 @@
 // slope chart"), the same as crates/render/src/bvis_dumbbell.rs.
 "use strict";
 
-import { Prim, TextOpts, clip, domain, dressed, est, fmtAuto, inside, line, localNum, shownOr, text, unitText } from "./spec";
-import { Data, Out, fade, PAD, col, fit, labelOf, labelWidth, langIn, legend, num, optColor, optFlag, path, rowExtra, rows, scale, textAt, xAxis } from "./common";
+import { Prim, TextOpts, clip, dressed, est, fmtAuto, inside, line, localNum, shownOr, text, unitText } from "./spec";
+import { Axis, Data, Out, axisDomain, axisOf, fade, PAD, col, fit, labelOf, labelWidth, langIn, legend, num, optColor, optFlag, path, rowColor, rowExtra, rows, scale, textAt, xAxis } from "./common";
+import { formatNumber, isDateFormat } from "./runtime/format";
 import { Look, color, dot, lineWidth, lookOf, minimal, mix, pushCard, stemWidth, valueLabel } from "./runtime/style";
 
 export const MAX_ROWS = 200;
+
+/** A value's label: with the start (else end) measure's format string when it has one, else with up to two decimals (as `Rows::value_text` in bvis_dumbbell.rs). */
+function valueText(r: Rows, v: number, lang: string): string {
+    for (const role of ["start", "end"]) {
+        const c = col(r.d, role, 0);
+        const f = c ? c.format : "";
+        if (f && f.trim() !== "" && !isDateFormat(f)) {
+            const s = formatNumber(v, f, lang);
+            if (s !== "") return s;
+        }
+    }
+    return localNum(fmtAuto(v), lang);
+}
 const LINE = "#A6A6A6";
 
-/** The text settings: the value labels, the category names (`x`), the value scale (`y`), the legend (the start and end names). */
+/** The text settings: the value labels, the category names (`x`), the value scale (`y`), the legend (the start and end names); and the value axis's card. */
 interface Texts {
     l: TextOpts;
     x: TextOpts;
     y: TextOpts;
     g: TextOpts;
     lang: string;
+    axis: Axis;
 }
 
 interface Colors {
     start: string;
     end: string;
     line: string;
+    /** The vertical gridlines. */
+    grid: string;
 }
 
 class Rows {
@@ -63,7 +80,7 @@ class Rows {
 export function colorsOf(o: any, k: Look): Colors {
     const start = optColor(o, "colors", "start", color(k, 0));
     const end = optColor(o, "colors", "end", color(k, 1));
-    return { start, end, line: optColor(o, "colors", "line", minimal(k) ? LINE : mix(mix(start, end, 0.5), k.surface, 0.55)) };
+    return { start, end, line: optColor(o, "colors", "line", minimal(k) ? LINE : mix(mix(start, end, 0.5), k.surface, 0.55)), grid: optColor(o, "colors", "grid", k.grid) };
 }
 
 /** Lays the dumbbells or slopes out (`draw`). Another visual's selection dims the rows it does not highlight (`fade`; docs/formats/bicraft-visuals.md "Highlights"). */
@@ -87,7 +104,7 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
     const c = colorsOf(o, k);
     const tl = textAt(o, "labels", slopeMode ? k.tick : k.value, k.label);
     const labels = shownOr(tl, optFlag(o, "labels", "show", true));
-    const tt: Texts = { l: tl, x: textAt(o, "x", k.name, k.label), y: textAt(o, "y", k.tick, k.text), g: textAt(o, "legend", k.name, k.text), lang: langIn(d) };
+    const tt: Texts = { l: tl, x: textAt(o, "x", k.name, k.label), y: textAt(o, "y", k.tick, k.text), g: textAt(o, "legend", k.name, k.text), lang: langIn(d), axis: axisOf(o) };
     if (slopeMode) {
         slope(r, c, k, labels, tt, w, h, prims, out);
     } else {
@@ -144,9 +161,9 @@ function dumbbell(r: Rows, c: Colors, k: Look, labels: boolean, tt: Texts, w: nu
         }
         return [null, a !== null ? a : b];
     };
-    const dom = domain(r.values(), false, null, null, 5);
+    const dom = axisDomain(tt.axis, r.values(), false);
     const most = Math.max(Math.abs(dom.lo), Math.abs(dom.hi));
-    const tagText = (v: number) => unitText(tt.l, v, most, tt.lang, localNum(fmtAuto(v), tt.lang));
+    const tagText = (v: number) => unitText(tt.l, v, most, tt.lang, valueText(r, v, tt.lang));
     const width = (v: number) => est(tagText(v), ls) + 2 * padX;
     // the margins beside the scale: room for the widest smaller value's label on the left and
     // the widest larger one's on the right (at least the look's margin, at most 30% of the plot)
@@ -173,8 +190,10 @@ function dumbbell(r: Rows, c: Colors, k: Look, labels: boolean, tt: Texts, w: nu
     }
     pushCard(prims, k, w, h);
     const xs = (v: number) => scale(dom, left, right, v);
-    for (const t of dom.ticks) {
-        prims.push(line(xs(t), top, xs(t), bottom, k.grid, 1));
+    if (tt.axis.gridlines) {
+        for (const t of dom.ticks) {
+            prims.push(line(xs(t), top, xs(t), bottom, c.grid, 1));
+        }
     }
     // the value labels: the smaller value on the left of its dot, the larger on the right (on
     // the other side where a margin capped at 30% leaves it no room, left out where neither side
@@ -236,11 +255,11 @@ function dumbbell(r: Rows, c: Colors, k: Look, labels: boolean, tt: Texts, w: nu
         }
         if (a !== null) {
             dots.push(prims.length);
-            prims.push(dot(k, xs(a), y, rad, c.start, 1));
+            prims.push(dot(k, xs(a), y, rad, rowColor(r.d, "colors.start", i) || c.start, 1));
         }
         if (b !== null) {
             dots.push(prims.length);
-            prims.push(dot(k, xs(b), y, rad, c.end, 1));
+            prims.push(dot(k, xs(b), y, rad, rowColor(r.d, "colors.end", i) || c.end, 1));
         }
         for (let j = 0; j < tags.length; j++) {
             const t = tags[j];
@@ -363,9 +382,9 @@ export function spread(ys: number[], gap: number, hi: number): number[] {
 
 function slope(r: Rows, c: Colors, k: Look, labels: boolean, tt: Texts, w: number, h: number, prims: Prim[], out?: Out): void {
     const ls = tt.l.set.size;
-    const dom = domain(r.values(), false, null, null, 5);
+    const dom = axisDomain(tt.axis, r.values(), false);
     const most = Math.max(Math.abs(dom.lo), Math.abs(dom.hi));
-    const numText = (v: number) => unitText(tt.l, v, most, tt.lang, localNum(fmtAuto(v), tt.lang));
+    const numText = (v: number) => unitText(tt.l, v, most, tt.lang, valueText(r, v, tt.lang));
     const leftText = (i: number) => {
         const v = r.start(i);
         return v === null ? null : `${r.name(i)} ${numText(v)}`;
@@ -436,7 +455,7 @@ function slope(r: Rows, c: Colors, k: Look, labels: boolean, tt: Texts, w: numbe
         }
         if (a !== null) {
             dots.push(prims.length);
-            prims.push(dot(k, x0, ys(a), dotR, c.start, 1));
+            prims.push(dot(k, x0, ys(a), dotR, rowColor(r.d, "colors.start", i) || c.start, 1));
             const s = leftText(i);
             const ly = at[0][i];
             if (labels && s !== null && ly !== null) {
@@ -450,7 +469,7 @@ function slope(r: Rows, c: Colors, k: Look, labels: boolean, tt: Texts, w: numbe
         }
         if (b !== null) {
             dots.push(prims.length);
-            prims.push(dot(k, x1, ys(b), dotR, c.end, 1));
+            prims.push(dot(k, x1, ys(b), dotR, rowColor(r.d, "colors.end", i) || c.end, 1));
             const s = rightText(i);
             const ry = at[1][i];
             if (labels && s !== null && ry !== null) {

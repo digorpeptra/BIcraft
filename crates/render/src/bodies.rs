@@ -64,19 +64,37 @@ pub fn card_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
         if t.is_empty() { ctx.blank() } else { t }
     };
     let label = col.map(|c| c.name.clone()).unwrap_or_default();
+    // the category label (`categoryLabels`: show, colour, size)
+    let cat = get(&f.raw, "category_labels");
+    let size_of = |v: &Value| fin(get(v, "font_size")).map(|p| clampf(p as f32, 4.0, 200.0) * PT);
     // Desktop's defaults: callout 27 pt (36 px), category label 12 pt (16 px)
-    let lpx = clampf(b.h * 0.15, 8.0, 16.0);
-    let show_l = !label.is_empty() && b.h > lpx * 3.0;
-    let vfont = Font::new(&format!("DIN, {}", ctx.font), 10.0);
-    let width_at_10 = ctx.fonts.measure(&vfont, &text).max(1.0) / 10.0;
-    let vpx = clampf(
-        ((b.h - if show_l { lpx * 1.5 } else { 0.0 }) * 0.78).min(b.w * 0.92 / width_at_10),
-        6.0,
-        36.0,
+    let lpx = size_of(cat).unwrap_or_else(|| clampf(b.h * 0.15, 8.0, 16.0));
+    let show_l = !label.is_empty() && get(cat, "show").as_bool() != Some(false) && b.h > lpx * 3.0;
+    let fam = sk(lo, "font_family");
+    let vfont = Font::new(
+        &if fam.is_empty() {
+            format!("DIN, {}", ctx.font)
+        } else {
+            safe_font(fam)
+        },
+        10.0,
     );
+    let width_at_10 = ctx.fonts.measure(&vfont, &text).max(1.0) / 10.0;
+    // a size the report sets is kept (only narrowed to the card's width), else fitted to it
+    let vpx = match size_of(lo) {
+        Some(p) => clampf(p.min(b.w * 0.92 / width_at_10), 4.0, 200.0),
+        None => clampf(
+            ((b.h - if show_l { lpx * 1.5 } else { 0.0 }) * 0.78).min(b.w * 0.92 / width_at_10),
+            6.0,
+            36.0,
+        ),
+    };
     let block = vpx * 1.1 + if show_l { lpx * 1.25 + lpx * 0.25 } else { 0.0 };
     let top = (b.h - block) / 2.0;
-    let fg = cf.and_then(|c| c.fg).unwrap_or(ctx.fg);
+    let fg = cf
+        .and_then(|c| c.fg)
+        .or_else(|| Rgb::from_value(get(lo, "color")))
+        .unwrap_or(ctx.fg);
     line_text(
         cv,
         ctx,
@@ -94,7 +112,9 @@ pub fn card_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
             ctx,
             &t,
             font(ctx, lpx),
-            cf.and_then(|c| c.cat).unwrap_or(ctx.muted),
+            cf.and_then(|c| c.cat)
+                .or_else(|| Rgb::from_value(get(cat, "color")))
+                .unwrap_or(ctx.muted),
             b.w / 2.0,
             top + vpx * 1.1 + lpx * 0.25 + lpx * 0.625,
             Anchor::Middle,
@@ -112,17 +132,70 @@ struct TileText<'a> {
     lcolor: Rgb,
     vcolor: Rgb,
     vweight: u16,
+    /// The value's and the label's font families (`value.fontFamily`, `label.fontFamily`).
+    vfamily: &'a str,
+    lfamily: &'a str,
     label_below: bool,
     show_label: bool,
     show_value: bool,
     lalign: &'a str,
     valign: &'a str,
+    /// The reference labels under the value, one line each: (text, colour, weight) parts.
+    refs: &'a [Vec<(String, Rgb, u16)>],
+    rpx: f32,
+}
+
+/// Most reference labels a tile draws.
+const MAX_REF_LINES: usize = 10;
+
+/// A new card's reference labels (`card.reference_labels`, evaluated by the producer) as the
+/// parts of their lines: the title and the detail in the label's grey, the value bold in the
+/// value's colour, each part left out when `reference_label.<part>.show` is false (BIcraft's
+/// layout: Desktop's was not observed).
+fn ref_lines(card: &Value, ctx: &Ctx<'_>) -> Vec<Vec<(String, Rgb, u16)>> {
+    let opts = get(card, "reference_label");
+    let part = |key: &str, default: Rgb, bold: bool| {
+        let o = get(opts, key);
+        let on = get(o, "show").as_bool() != Some(false);
+        let weight = match get(o, "bold").as_bool() {
+            Some(true) => 700,
+            Some(false) => 400,
+            None if bold => 600,
+            None => 400,
+        };
+        on.then(|| (Rgb::from_value(get(o, "color")).unwrap_or(default), weight))
+    };
+    let title = part("title", ctx.muted, false);
+    let value = part("value", ctx.fg, true);
+    let detail = part("detail", ctx.muted, false);
+    arr(get(card, "reference_labels"))
+        .iter()
+        .take(MAX_REF_LINES)
+        .map(|l| {
+            [("title", title), ("value", value), ("detail", detail)]
+                .into_iter()
+                .filter_map(|(k, p)| {
+                    let (c, w) = p?;
+                    let t = crate::data::clip(sk(l, k), 200);
+                    (!t.is_empty()).then_some((t, c, w))
+                })
+                .collect::<Vec<_>>()
+        })
+        .filter(|l| !l.is_empty())
+        .collect()
 }
 
 fn card_tile(cv: &mut Canvas, ctx: &Ctx<'_>, t: &TileText<'_>, x: f32, y: f32, w: f32, h: f32) {
     let inner = (w - 26.6).max(4.0);
     // Desktop truncates a long value with an ellipsis, at its size
-    let vf = font(ctx, t.vpx).weight(t.vweight);
+    let face = |fam: &str, px: f32| {
+        if fam.is_empty() {
+            font(ctx, px)
+        } else {
+            Font::new(&safe_font(fam), px)
+        }
+    };
+    let vf = face(t.vfamily, t.vpx).weight(t.vweight);
     let vpx = t.vpx;
     let lpx = t.lpx;
     let (first, second) = if t.label_below { (vpx, lpx) } else { (lpx, vpx) };
@@ -139,6 +212,8 @@ fn card_tile(cv: &mut Canvas, ctx: &Ctx<'_>, t: &TileText<'_>, x: f32, y: f32, w
         (false, true) => 1.33 * second,
         (false, false) => 0.0,
     };
+    let main_block = block;
+    let block = block + t.refs.len() as f32 * (gap + 1.33 * t.rpx);
     let top = y + (h - block) / 2.0 + if ctx.classic { 2.0 } else { 0.0 };
     let b1 = top + 1.06 * first;
     let b2 = if first_on {
@@ -153,7 +228,7 @@ fn card_tile(cv: &mut Canvas, ctx: &Ctx<'_>, t: &TileText<'_>, x: f32, y: f32, w
         _ => (x + 13.3, Anchor::Start),
     };
     if t.show_label {
-        let lf = font(ctx, lpx);
+        let lf = face(t.lfamily, lpx);
         let s = ctx.fonts.fit(&lf, t.label, inner);
         let (lx, la) = place(t.lalign);
         cv.text(
@@ -173,6 +248,33 @@ fn card_tile(cv: &mut Canvas, ctx: &Ctx<'_>, t: &TileText<'_>, x: f32, y: f32, w
             vx,
             vb,
         );
+    }
+    // the reference labels, one line each under the value, aligned as the value
+    let mut ry = top + main_block;
+    for line in t.refs {
+        let baseline = ry + if main_block > 0.0 { gap } else { 0.0 } + 1.06 * t.rpx;
+        let space = ctx.fonts.measure(&font(ctx, t.rpx), " ");
+        let widths: Vec<f32> = line
+            .iter()
+            .map(|(s, _, w)| ctx.fonts.measure(&font(ctx, t.rpx).weight(*w), s))
+            .collect();
+        let total = widths.iter().sum::<f32>() + space * line.len().saturating_sub(1) as f32;
+        let mut px = match t.valign {
+            "center" => x + (w - total) / 2.0,
+            "right" => x + w - 13.3 - total,
+            _ => x + 13.3,
+        };
+        for ((s, c, wt), pw) in line.iter().zip(&widths) {
+            let f = font(ctx, t.rpx).weight(*wt);
+            cv.text(
+                ctx.fonts,
+                &Text::new(s, f, *c).anchor(Anchor::Start).base(Base::Alphabetic),
+                px,
+                baseline,
+            );
+            px += pw + space;
+        }
+        ry = baseline - 1.06 * t.rpx + 1.33 * t.rpx;
     }
 }
 
@@ -222,6 +324,9 @@ pub fn card_new_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
         }
     };
     let label_text = sk(lo, "text").to_string();
+    let refs = ref_lines(card, ctx);
+    // the reference labels' size: their title's (9 pt by default)
+    let rpx = pt(get(get(card, "reference_label"), "title"), 9.0 * PT);
     let draw_tile = |cv: &mut Canvas, label: &str, value: &str, x: f32, y: f32, w: f32, h: f32| {
         let t = TileText {
             label,
@@ -241,11 +346,15 @@ pub fn card_new_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
             } else {
                 600
             },
+            vfamily: sk(vo, "font_family"),
+            lfamily: sk(lo, "font_family"),
             label_below: sk(lo, "position") == "belowvalue",
             show_label: get(lo, "show").as_bool() != Some(false),
             show_value: get(vo, "show").as_bool() != Some(false),
             lalign: sk(lo, "alignment"),
             valign: sk(vo, "alignment"),
+            refs: &refs,
+            rpx,
         };
         card_tile(cv, ctx, &t, x, y, w, h);
     };
@@ -401,19 +510,35 @@ pub fn card_new_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
     };
     let tw = (b.w - gap * ncol.saturating_sub(1) as f32) / ncol as f32;
     let th = (b.h - gap * nrow.saturating_sub(1) as f32) / nrow as f32;
-    let border = ctx.fg.mix(ctx.bg, 0.7);
+    // the tile's outline (`outline`: show, colour, weight, transparency) and fill
+    // (`fillCustom`): by default a light outline over the page colour
+    let (ol, fl) = (get(card, "outline"), get(card, "fill"));
+    let opacity = |v: &Value| 1.0 - clampf(nk(v, "transparency", 0.0) as f32 / 100.0, 0.0, 1.0);
+    let border = (get(ol, "show").as_bool() != Some(false)).then(|| {
+        (
+            Rgb::from_value(get(ol, "color")).unwrap_or(ctx.fg.mix(ctx.bg, 0.7)),
+            opacity(ol),
+            clampf(nk(ol, "width", 1.0) as f32, 0.0, 20.0),
+        )
+    });
+    let fill = (get(fl, "show").as_bool() != Some(false))
+        .then(|| (Rgb::from_value(get(fl, "color")).unwrap_or(ctx.bg), opacity(fl)));
     for (k, i) in vi.iter().enumerate() {
         let Some(c) = cols.get(*i) else { continue };
         let x = (k % ncol) as f32 * (tw + gap);
         let y = (k / ncol) as f32 * (th + gap);
+        let ow = border.map_or(0.0, |b| b.2);
         cv.round_rect(
-            x + 0.5,
-            y + 0.5,
-            tw - 1.0,
-            th - 1.0,
+            x + ow / 2.0,
+            y + ow / 2.0,
+            tw - ow,
+            th - ow,
             0.0,
-            Some((ctx.bg, 1.0)),
-            Some((border, 1.0, None)),
+            fill,
+            // a transparent outline drawn as its colour toward the page's
+            border
+                .filter(|b| b.2 > 0.0)
+                .map(|(c, a, w)| (c.mix(ctx.bg, 1.0 - a), w, None)),
         );
         accent(cv, x, y, tw, th);
         draw_tile(
@@ -594,7 +719,23 @@ pub fn text_body(cv: &mut Canvas, v: &Value, b: Bx, ctx: &Ctx<'_>) {
                                 .italic(get(r, "italic") == &Value::Bool(true));
                             let color = Rgb::from_value(get(r, "color")).unwrap_or(ctx.fg);
                             let ul = get(r, "underline") == &Value::Bool(true) || !sk(r, "url").is_empty();
-                            Some((sk(r, "text").chars().take(20_000).collect(), f, color, ul))
+                            // a bound number: written again in the culture drawn in
+                            let text = get(r, "value")
+                                .as_f64()
+                                .filter(|x| x.is_finite())
+                                .map(|x| {
+                                    // as the visuals write a measure (scaling commas after the
+                                    // decimals included)
+                                    let cf = crate::fmt::ColFmt {
+                                        fmt: sk(r, "format").chars().take(200).collect(),
+                                        kind: "measure".into(),
+                                        data_type: "double".into(),
+                                    };
+                                    crate::fmt::fmt_val(x, Some(&cf), &ctx.loc, false)
+                                })
+                                .filter(|t| !t.is_empty())
+                                .unwrap_or_else(|| sk(r, "text").to_string());
+                            Some((text.chars().take(20_000).collect(), f, color, ul))
                         })
                         .collect();
                     // a list item: its marker in the first run's font and colour (`list`: bullet,
@@ -1333,7 +1474,13 @@ fn nav_buttons(
             .italic(st.flag("italic") == Some(true));
         let t = ctx.fonts.fit(&f, label, bw - 12.0);
         let color = Rgb::from_value(st.get("font_color")).unwrap_or(if on { ctx.accent } else { ctx.fg });
-        line_text(cv, ctx, &t, f, color, x + bw / 2.0, y + bh / 2.0, Anchor::Middle);
+        // the text's alignment in its button (`text.horizontalAlignment`), 6 px in
+        let (tx, anchor) = match st.text("align") {
+            "left" => (x + 6.0, Anchor::Start),
+            "right" => (x + bw - 6.0, Anchor::End),
+            _ => (x + bw / 2.0, Anchor::Middle),
+        };
+        line_text(cv, ctx, &t, f, color, tx, y + bh / 2.0, anchor);
     }
 }
 

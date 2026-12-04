@@ -9,7 +9,7 @@ pub(crate) const DEF: Def = Def {
     guid: "bicraftWaterfallPlus3C5E7A9B1D2F4A6C8E0B",
     name: "bicraftWaterfallPlus",
     display_name: "BIcraft Waterfall+",
-    version: "1.0.8.0",
+    version: "1.0.13.0",
     description: "A waterfall: a running total step by step with subtotals, a total and a target, vertical or horizontal, coloured by sign, category or rule; several measures become the steps, each broken down by category or not (BIcraft, docs/formats/chart-pack.md)",
     roles: &[
         Role {
@@ -42,6 +42,7 @@ pub(crate) const DEF: Def = Def {
             display: "Values",
             required: true,
         },
+        super::TOOLTIPS,
     ],
     objects: &[
         super::STYLE,
@@ -79,6 +80,18 @@ pub(crate) const DEF: Def = Def {
                     kind: PropKind::Bool,
                     key: "breakdown",
                 },
+                Prop {
+                    name: "connectorColor",
+                    display: "Connector color",
+                    kind: PropKind::Fill,
+                    key: "connectorColor",
+                },
+                Prop {
+                    name: "barWidth",
+                    display: "Bar width (% of the slot)",
+                    kind: PropKind::Numeric,
+                    key: "barWidth",
+                },
             ],
         },
         Object {
@@ -112,6 +125,12 @@ pub(crate) const DEF: Def = Def {
                     display: "Total",
                     kind: PropKind::Fill,
                     key: "totalFill",
+                },
+                Prop {
+                    name: "subtotal",
+                    display: "Subtotal",
+                    kind: PropKind::Fill,
+                    key: "subtotalFill",
                 },
                 Prop {
                     name: "ruleValue",
@@ -154,17 +173,50 @@ pub(crate) const DEF: Def = Def {
                     kind: PropKind::Numeric,
                     key: "fontSize",
                 },
+                Prop {
+                    name: "enableBackground",
+                    display: "Background",
+                    kind: PropKind::Bool,
+                    key: "labelBackground",
+                },
+                Prop {
+                    name: "backgroundColor",
+                    display: "Background color",
+                    kind: PropKind::Fill,
+                    key: "labelBackgroundColor",
+                },
+                Prop {
+                    name: "backgroundTransparency",
+                    display: "Background transparency (%)",
+                    kind: PropKind::Numeric,
+                    key: "labelBackgroundTransparency",
+                },
             ],
         },
         Object {
             name: "target",
             display: "Target",
-            props: &[Prop {
-                name: "fill",
-                display: "Target color",
-                kind: PropKind::Fill,
-                key: "targetFill",
-            }],
+            props: &[
+                Prop {
+                    name: "fill",
+                    display: "Target color",
+                    kind: PropKind::Fill,
+                    key: "targetFill",
+                },
+                Prop {
+                    name: "width",
+                    display: "Target width",
+                    kind: PropKind::Numeric,
+                    key: "targetWidth",
+                },
+                super::line_style("style", "Target style", "targetStyle"),
+                Prop {
+                    name: "varianceColor",
+                    display: "Variance text color",
+                    kind: PropKind::Fill,
+                    key: "varianceColor",
+                },
+            ],
         },
         Object {
             name: "valueAxis",
@@ -182,10 +234,17 @@ pub(crate) const DEF: Def = Def {
                     kind: PropKind::Numeric,
                     key: "yEnd",
                 },
+                super::GRIDLINES[0],
+                super::GRIDLINES[1],
+                super::GRIDLINES[2],
+                super::GRIDLINES[3],
+                super::AXIS_COLOR,
             ],
         },
+        super::PLOT_AREA,
+        super::OUTLINE,
     ],
-    text: &["labels", "x", "y"],
+    text: &["labels", "x", "xTitle", "y", "yTitle"],
     visual_ts: include_str!("waterfall_visual.ts"),
     layout_ts: ("waterfall.ts", include_str!("waterfall.ts")),
     categorical,
@@ -197,6 +256,6 @@ fn categorical() -> Value {
             "select": [{"bind": {"to": "category"}}, {"bind": {"to": "group"}}, {"bind": {"to": "subtotal"}}],
             "dataReductionAlgorithm": {"top": {"count": bicraft_render::chart_pack::waterfall::MAX_ROWS}}
         },
-        "values": {"select": [{"bind": {"to": "values"}}, {"bind": {"to": "target"}}]}
+        "values": {"select": [{"bind": {"to": "values"}}, {"bind": {"to": "target"}}, {"bind": {"to": "tooltips"}}]}
     })
 }

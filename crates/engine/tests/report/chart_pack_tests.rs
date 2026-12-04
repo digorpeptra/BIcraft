@@ -131,7 +131,70 @@ pub(crate) fn cases() -> Vec<(&'static str, &'static str, Value, f64, f64)> {
     let mut all = base_cases();
     let fr = french_cases(&all);
     all.extend(fr);
+    let inks = ink_cases(&all);
+    all.extend(inks);
     all
+}
+
+/// Copies of cases with every format-pane ink, line and plot-area setting of G151 set, so both
+/// drawers are held to the same custom drawing.
+fn ink_cases(
+    base: &[(&'static str, &'static str, Value, f64, f64)],
+) -> Vec<(&'static str, &'static str, Value, f64, f64)> {
+    let lines = json!({"gridColor": "#AB0001", "gridWidth": 2, "gridStyle": "dashed", "axisColor": "#AB0002",
+                       "plotColor": "#AB0003", "plotTransparency": 40});
+    let mut out = Vec::new();
+    for (name, from, options) in [
+        (
+            "scatter_inks",
+            "scatter_box_quadrants",
+            json!({"markerBorderColor": "#AB0004", "marginalColor": "#AB0005", "quadrantColor": "#AB0006"}),
+        ),
+        (
+            "scatter_inks_trend",
+            "scatter_histograms_trend",
+            json!({"trendColor": "#AB0007", "marginalColor": "#CD0005", "gridStyle": "dotted"}),
+        ),
+        (
+            "scatter_inks_density",
+            "scatter_density_auto",
+            json!({"densityColor": "#CD0008", "gridShow": false}),
+        ),
+        ("line_inks", "line_forecast", json!({"forecastColor": "#AB0009"})),
+        (
+            "mekko_inks",
+            "mekko_sorted_axis",
+            json!({"outlineShow": true, "outlineColor": "#AB000A", "outlineWidth": 2}),
+        ),
+        (
+            "org_inks",
+            "org_toggled",
+            json!({"linkColor": "#AB000B", "linkWidth": 3, "toggleColor": "#AB000C", "toggleInk": "#AB000D"}),
+        ),
+        (
+            "org_inks_minimal",
+            "org_left_to_right_slots_minimal",
+            json!({"linkColor": "#AB000B", "toggleColor": "#AB000C", "toggleInk": "#AB000D"}),
+        ),
+        ("calendar_inks", "calendar_year", json!({"monthEdge": "#AB000E"})),
+        (
+            "venn_inks",
+            "venn_matrix",
+            json!({"comboColor": "#AB000F", "emptyDotColor": "#AB0010"}),
+        ),
+    ] {
+        if let Some((_, kind, input, w, h)) = base.iter().find(|c| c.0 == from) {
+            let mut input = input.clone();
+            let mut o = input["options"].as_object().cloned().unwrap_or_default();
+            if matches!(*kind, "scatter" | "linearea" | "mekko") {
+                o.extend(lines.as_object().cloned().unwrap_or_default());
+            }
+            o.extend(options.as_object().cloned().unwrap_or_default());
+            input["options"] = Value::Object(o);
+            out.push((name, *kind, input, *w, *h));
+        }
+    }
+    out
 }
 
 /// French copies of the cases that write numbers, and French cases of their own: every number
@@ -570,6 +633,16 @@ fn base_cases() -> Vec<(&'static str, &'static str, Value, f64, f64)> {
             360.0,
         ),
         ("mekko_basic", "mekko", json!({"rows": mekko}), 480.0, 300.0),
+        // a default colour over the palette, a series colour over it, and colours from a measure
+        // on each segment's first row (the format pane's fx, G151)
+        (
+            "mekko_fx",
+            "mekko",
+            json!({"rows": mekko, "options": {"segmentFill": "#556677", "color2": "#112233"},
+                   "fills": {"colors.default": ["#AA0000", null, "#00AA00", null, "#0000AA", null, "bad", null, "#FFFFFF"]}}),
+            480.0,
+            300.0,
+        ),
         // series colours (G109, 2026-11-24): the first and third set, the second the theme's
         // second colour, an invalid one ignored
         (
@@ -916,6 +989,16 @@ fn scatter_cases() -> Vec<(&'static str, &'static str, Value, f64, f64)> {
         |o: Value, t: Value| json!({"rows": rows.clone(), "names": SCATTER_NAMES, "options": o, "text": t});
     vec![
         ("scatter_basic", "scatter", with(json!({})), 520.0, 340.0),
+        // one marker colour for every group, and colours from a measure on some points' rows
+        // (the format pane's fx, G151)
+        (
+            "scatter_fx",
+            "scatter",
+            json!({"rows": rows.clone(), "names": SCATTER_NAMES, "options": {"markerColor": "#334455"},
+                   "fills": {"markers.color": (0..40).map(|i| if i % 4 == 0 { json!("#C00000") } else { Value::Null }).collect::<Vec<_>>()}}),
+            520.0,
+            340.0,
+        ),
         // the text cards and axis ranges (G119)
         (
             "text_scatter",
@@ -2645,7 +2728,7 @@ fn the_packaged_visuals_run_under_node() {
             "rects": 5, "targets": 4, "role": "listbox", "label": "Label: B, Id: b, Parent: a, Value: 2",
             "tip": ["show", 4], "selected": ["b|a|B"], "dimmed": 3, "menu": "b|a|B",
             "toggle": ["button", "true", "Collapse A"], "persisted": "[\"a\"]", "after_toggle": 2,
-            "contrast": "#FFFF00", "cards": ["nodes", "tree", "labels", "style"],
+            "contrast": "#FFFF00", "cards": ["nodes", "tree", "links", "labels", "style"],
             "images": [["data:image/png;base64,iVBORw0KGgo=", "circle(50%)", "true"]], "avatars": 3
         },
         "venn": {
@@ -2660,8 +2743,9 @@ fn the_packaged_visuals_run_under_node() {
             "landing": "BIcraft Marimekko|Add fields to Category and Value to draw this visual.",
             "missing": "Ajoutez des champs dans Valeur pour dessiner ce visuel.",
             "rects": 6, "targets": 3, "role": "listbox", "label": "Region: N, Kind: y, Amount: 3.0, Share of the category: 75.0%",
+            "tooltips": "Region: N, Kind: y, Amount: 3.0, Share of the category: 75.0%, Units: 42",
             "tip": ["show", 4], "selected": ["N|y"], "dimmed": 2, "menu": "N|y",
-            "contrast": "#FFFF00", "cards": ["colors", "labels", "legend", "columns", "categoryAxis", "valueAxis", "style"]
+            "contrast": "#FFFF00", "cards": ["colors", "labels", "legend", "columns", "valueAxis", "categoryAxis", "plotArea", "outline", "style"]
         },
         "calendar": {
             "landing": "BIcraft Calendar Heatmap|Add fields to Date and Value to draw this visual.",
@@ -2683,19 +2767,21 @@ fn the_packaged_visuals_run_under_node() {
             "landing": "BIcraft Scatter+|Add fields to Details, X axis and Y axis to draw this visual.",
             "missing": "Ajoutez des champs dans Axe X et Axe Y pour dessiner ce visuel.",
             "targets": 3, "role": "listbox", "label": "Name: q, Seg: s1, Price: 2, Margin: 1.0",
+            "tooltips": "Name: q, Seg: s1, Price: 2, Margin: 1.0, Units: 42",
             "tip": ["show", 4], "selected": ["q|s1"], "dimmed": 2, "menu": "q|s1",
             // labels on the selected points: none before, the clicked point's after
             "labels": [0, ["q"]], "cells": 3,
             "contrast": "#FFFF00",
-            "cards": ["markers", "density", "marginals", "trend", "quadrants", "labels", "legend", "valueAxis", "categoryAxis", "style"]
+            "cards": ["markers", "density", "marginals", "trend", "quadrants", "labels", "legend", "valueAxis", "categoryAxis", "plotArea", "style"]
         },
         "linearea": {
             "landing": "BIcraft Line / Area+|Add fields to Axis and Value to draw this visual.",
             "missing": "Ajoutez des champs dans Valeur pour dessiner ce visuel.",
             "targets": 3, "role": "listbox", "label": "Day: 2024-01-02, Sales: 7",
+            "tooltips": "Day: 2024-01-02, Sales: 7, Units: 42",
             "tip": ["show", 2], "selected": ["2024-01-02"], "dimmed": 2, "menu": "2024-01-02",
             "lines": 1, "contrast": "#FFFF00",
-            "cards": ["lines", "seriesColors", "area", "band", "threshold", "threshold2", "threshold3", "rule", "rule2", "rule3", "forecast", "labels", "axes", "legend", "valueAxis", "categoryAxis", "style"]
+            "cards": ["lines", "seriesColors", "area", "band", "threshold", "threshold2", "threshold3", "rule", "rule2", "rule3", "forecast", "labels", "axes", "legend", "valueAxis", "categoryAxis", "plotArea", "style"]
         }
     });
     let mut errors = Vec::new();
@@ -2901,6 +2987,15 @@ Object.keys(CASES).forEach(function (kind) {
     r.images = isvg.all("image").map(function (e) { return [e.attrs.href, e.attrs["clip-path"], e.attrs["aria-hidden"]]; });
     r.avatars = isvg.all("circle").filter(function (e) { return e.attrs.role !== "button"; }).length;
   }
+  if (["mekko", "scatter", "linearea"].indexOf(kind) >= 0) {
+    // the Tooltips well (G151): its field after the point's own lines
+    var tEl = new El("div"); var th = makeHost("en-US"); th.cats = c.cats;
+    var tv = PLUGINS[kind].create({ element: tEl, host: th });
+    tv.update({ dataViews: [dataView(c.cats, c.vals.concat([col("Units", "tooltips", [41, 42, 43], "0")]))], viewport: { width: 600, height: 300 } });
+    var tsvg = tEl.all("svg")[0];
+    var tps = tsvg.all("rect").concat(tsvg.all("circle"), tsvg.all("text"), tsvg.all("polygon")).filter(function (e) { return e.attrs.tabindex === "0" && e.attrs.role !== "button"; });
+    r.tooltips = tps[c.target] ? tps[c.target].attrs["aria-label"] : null;
+  }
   var hcEl = new El("div"); var hc = PLUGINS[kind].create({ element: hcEl, host: makeHost("en-US", true) });
   hc.update({ dataViews: [dataView(c.cats, c.vals)], viewport: { width: 600, height: 300 } });
   var anyText = hcEl.all("svg")[0].all("text")[0];
@@ -3046,6 +3141,133 @@ fn snap_visual(s: &Session, name: &str) -> Value {
 fn rendered(s: &mut Session) -> Value {
     let p = page(s);
     run(s, "report.render", json!({"page": p, "system_fonts": false}))
+}
+
+/// The Tooltips well (G151): the visuals whose built-in counterpart has one take several measures
+/// there, and the renderer shows them after a point's own tooltip lines; the others have none.
+#[test]
+fn the_tooltips_well_adds_its_fields_to_the_tooltips() {
+    let with_well = ["mekko", "scatter", "linearea", "waterfall", "gauge"];
+    for d in VISUALS {
+        let caps = bicraft_engine::chart_pack::capabilities(d);
+        let has = caps["dataRoles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["name"] == "tooltips");
+        assert_eq!(has, with_well.contains(&d.kind), "{}", d.kind);
+        if has {
+            let max = &caps["dataViewMappings"][0]["conditions"][0]["tooltips"]["max"];
+            assert!(max.as_u64().unwrap() > 1, "{}: {max}", d.kind);
+        }
+    }
+    let mut s = session();
+    run(
+        &mut s,
+        "measure.add",
+        json!({"table": "M", "name": "Units", "expression": "COUNTROWS(M)"}),
+    );
+    let tip = json!({"role": "tooltips", "field": "[Units]"});
+    let fields = [
+        (
+            "mekko",
+            json!([{"role": "category", "field": "M[Grp]"}, {"role": "value", "field": "[Total]"}, tip]),
+        ),
+        (
+            "scatter",
+            json!([{"role": "details", "field": "M[Item]"}, {"role": "x", "field": "[Total]"}, {"role": "y", "field": "[Total]"}, tip]),
+        ),
+        (
+            "linearea",
+            json!([{"role": "axis", "field": "M[Day]"}, {"role": "value", "field": "[Total]"}, tip]),
+        ),
+        (
+            "waterfall",
+            json!([{"role": "category", "field": "M[Grp]"}, {"role": "values", "field": "[Total]"}, tip]),
+        ),
+        ("gauge", json!([{"role": "value", "field": "[Total]"}, tip])),
+    ];
+    let mut added = Vec::new();
+    for (i, (kind, f)) in fields.into_iter().enumerate() {
+        added.push((add(&mut s, kind, i as f64 * 130.0, f), kind));
+    }
+    let fonts = bicraft_render::FontBook::bundled_only();
+    let o = bicraft_render::RenderOptions {
+        system_fonts: false,
+        hits: true,
+        ..bicraft_render::RenderOptions::default()
+    };
+    let hits = bicraft_render::render_page(
+        &s.snapshot(),
+        0,
+        &std::collections::HashMap::<String, Vec<u8>>::new(),
+        &fonts,
+        &o,
+    )
+    .unwrap()
+    .hits;
+    for (name, kind) in &added {
+        let tips: Vec<_> = hits
+            .iter()
+            .filter(|h| h.visual == *name)
+            .map(|h| h.tip.clone())
+            .collect();
+        assert!(
+            tips.iter()
+                .any(|t| t.last().is_some_and(|l| l.0 == "Units" && !l.1.is_empty())),
+            "{kind}: {tips:?}"
+        );
+    }
+}
+
+/// BIcraft's Format pane draws a pack visual's cards from its snapshot entry (G151): every format
+/// property the visual reads has a row with a control and its English and French names, except
+/// the organization chart's toggled list, which only its clicks keep.
+#[test]
+fn the_snapshot_carries_a_card_for_every_format_property() {
+    let mut s = session();
+    let added = add_all(&mut s);
+    let mut french = 0;
+    for (name, kind) in &added {
+        let d = VISUALS.iter().find(|d| d.kind == *kind).unwrap();
+        let cards = snap_visual(&s, name)["chart_pack"]["cards"].clone();
+        let row = |object: &str, prop: &str| {
+            cards
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["object"] == object)
+                .and_then(|c| {
+                    c["props"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|r| r["name"] == prop)
+                        .cloned()
+                })
+        };
+        for o in d.objects {
+            for p in o.props {
+                let r = row(o.name, p.name);
+                if matches!(p.kind, bicraft_engine::chart_pack::PropKind::TextList) {
+                    assert!(r.is_none(), "{kind} {}.{} is kept by clicks", o.name, p.name);
+                    continue;
+                }
+                let r = r.unwrap_or_else(|| panic!("{kind}: no row for {}.{}: {cards}", o.name, p.name));
+                assert!(r["control"].is_string(), "{kind}: {r}");
+                assert!(!r["en"].as_str().unwrap().is_empty(), "{kind}: {r}");
+                if r["fr"] != r["en"] {
+                    french += 1;
+                }
+                if let bicraft_engine::chart_pack::PropKind::Enum(items) = p.kind {
+                    assert_eq!(r["items"].as_array().unwrap().len(), items.len(), "{kind}: {r}");
+                }
+            }
+        }
+        // the text objects the pack adds (labels, axes, legend) have their cards too
+        assert!(cards.as_array().unwrap().len() >= d.objects.len(), "{kind}");
+    }
+    assert!(french > 100, "the rows are named in French too ({french})");
 }
 
 #[test]
@@ -3292,4 +3514,158 @@ fn colours_desktop_saves_from_the_theme_reach_the_layout() {
         json!([["P", "#FD625E"], ["i1", "#000000"]])
     );
     assert_eq!(cp["text"]["labels"]["color"], "#F2C80F");
+}
+
+/// Each ink the format pane sets on the other pack visuals (G151) reaches the Rust drawing:
+/// absent from the case it copies, drawn in its ink case; the widths and the gridline switch
+/// change the drawing too.
+#[test]
+fn each_pack_ink_changes_the_drawing() {
+    let all = cases();
+    let find_case = |name: &str| all.iter().find(|c| c.0 == name).cloned().unwrap();
+    let draw = |c: &(&str, &str, Value, f64, f64)| chart_pack::layout(c.1, &c.2, c.3, c.4).json().to_string();
+    for (ink, from) in [
+        ("scatter_inks", "scatter_box_quadrants"),
+        ("scatter_inks_trend", "scatter_histograms_trend"),
+        ("scatter_inks_density", "scatter_density_auto"),
+        ("line_inks", "line_forecast"),
+        ("mekko_inks", "mekko_sorted_axis"),
+        ("org_inks", "org_toggled"),
+        ("org_inks_minimal", "org_left_to_right_slots_minimal"),
+        ("calendar_inks", "calendar_year"),
+        ("venn_inks", "venn_matrix"),
+    ] {
+        let (after, before) = (find_case(ink), find_case(from));
+        let (drawn, plain) = (draw(&after), draw(&before));
+        let opts = after.2["options"].as_object().cloned().unwrap();
+        for (key, v) in &opts {
+            let Some(hex) = v.as_str().filter(|h| h.starts_with("#AB00")) else {
+                continue;
+            };
+            assert!(!plain.contains(hex), "{from} already draws {hex}");
+            if key == "gridColor" && opts.get("gridShow") == Some(&json!(false)) {
+                assert!(!drawn.contains(hex), "{ink}: hidden gridlines draw {hex}");
+                continue;
+            }
+            assert!(drawn.contains(hex), "{ink}: {key} draws no {hex}");
+        }
+    }
+    // the gridline switch, the gridline and link widths, and the inks drawn mixed (the density
+    // cells' and the histograms' shades)
+    let base = find_case("scatter_box_quadrants");
+    let mut off = base.clone();
+    off.2["options"]["gridShow"] = json!(false);
+    assert!(
+        draw(&off).len() < draw(&base).len(),
+        "gridShow off removes the gridlines"
+    );
+    for (name, key, value) in [
+        ("mekko_basic", "gridWidth", json!(3)),
+        ("org_toggled", "linkWidth", json!(4)),
+        ("scatter_density_auto", "densityColor", json!("#AB0008")),
+        ("scatter_histograms_trend", "marginalColor", json!("#AB0005")),
+    ] {
+        let base = find_case(name);
+        let mut wide = base.clone();
+        wide.2["options"][key] = json!(value);
+        assert_ne!(draw(&wide), draw(&base), "{name}: {key} changes nothing");
+    }
+}
+
+/// The new format-pane properties (G151), set with `visual.format`, reach each layout's
+/// options in the snapshot.
+#[test]
+fn pack_format_inks_reach_the_layout_options() {
+    let mut s = session();
+    let added = add_all(&mut s);
+    let p = page(&s);
+    let (scatter, line) = (added[5].0.clone(), added[6].0.clone());
+    let c = |hex: &str| json!({"color": hex});
+    let grid = || {
+        vec![
+            json!({"object": "valueAxis", "property": "gridlineColor", "value": c("#000001")}),
+            json!({"object": "valueAxis", "property": "gridlineThickness", "value": 2}),
+            json!({"object": "valueAxis", "property": "gridlineStyle", "value": "dashed"}),
+            json!({"object": "valueAxis", "property": "axisColor", "value": c("#000002")}),
+            json!({"object": "plotArea", "property": "color", "value": c("#000003")}),
+        ]
+    };
+    let lines = json!({"gridColor": "#000001", "gridWidth": 2.0, "gridStyle": "dashed", "axisColor": "#000002", "plotColor": "#000003"});
+    let merge = |b: Value| {
+        let mut m = lines.as_object().cloned().unwrap();
+        m.extend(b.as_object().cloned().unwrap());
+        Value::Object(m)
+    };
+    let with = |b: Vec<Value>| {
+        let mut v = grid();
+        v.extend(b);
+        Value::Array(v)
+    };
+    let checks: Vec<(String, Value, Value)> = vec![
+        (
+            scatter,
+            with(vec![
+                json!({"object": "markers", "property": "borderColor", "value": c("#000004")}),
+                json!({"object": "density", "property": "color", "value": c("#000005")}),
+                json!({"object": "marginals", "property": "color", "value": c("#000006")}),
+                json!({"object": "trend", "property": "color", "value": c("#000007")}),
+                json!({"object": "quadrants", "property": "lineColor", "value": c("#000008")}),
+            ]),
+            merge(
+                json!({"markerBorderColor": "#000004", "densityColor": "#000005", "marginalColor": "#000006",
+                         "trendColor": "#000007", "quadrantColor": "#000008"}),
+            ),
+        ),
+        (
+            line,
+            with(vec![
+                json!({"object": "forecast", "property": "color", "value": c("#000009")}),
+            ]),
+            merge(json!({"forecastColor": "#000009"})),
+        ),
+        (
+            added[2].0.clone(),
+            with(vec![
+                json!({"object": "outline", "property": "show", "value": true}),
+                json!({"object": "outline", "property": "color", "value": c("#00000A")}),
+                json!({"object": "outline", "property": "width", "value": 2}),
+            ]),
+            merge(json!({"outlineShow": true, "outlineColor": "#00000A", "outlineWidth": 2.0})),
+        ),
+        (
+            added[0].0.clone(),
+            json!([
+                {"object": "tree", "property": "buttonColor", "value": c("#00000B")},
+                {"object": "tree", "property": "buttonSign", "value": c("#00000C")},
+                {"object": "links", "property": "color", "value": c("#00000D")},
+                {"object": "links", "property": "width", "value": 3}
+            ]),
+            json!({"toggleColor": "#00000B", "toggleInk": "#00000C", "linkColor": "#00000D", "linkWidth": 3.0}),
+        ),
+        (
+            added[3].0.clone(),
+            json!([{"object": "colors", "property": "monthEdge", "value": c("#00000E")}]),
+            json!({"monthEdge": "#00000E"}),
+        ),
+        (
+            added[1].0.clone(),
+            json!([
+                {"object": "sets", "property": "comboColor", "value": c("#00000F")},
+                {"object": "sets", "property": "emptyDotColor", "value": c("#000010")}
+            ]),
+            json!({"comboColor": "#00000F", "emptyDotColor": "#000010"}),
+        ),
+    ];
+    for (visual, objects, want) in checks {
+        run(
+            &mut s,
+            "visual.format",
+            json!({"page": p, "visual": visual, "objects": objects}),
+        );
+        assert_eq!(
+            snap_visual(&s, &visual)["chart_pack"]["options"],
+            want,
+            "{visual}"
+        );
+    }
 }

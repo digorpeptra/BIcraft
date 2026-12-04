@@ -948,3 +948,48 @@ fn the_snapshot_details_shared_expressions_cultures_and_data_sources() {
         "no secret in the snapshot"
     );
 }
+
+/// A measure's data category (Desktop's Measure tools › Data category): `measure.add` and
+/// `measure.set` take it in Desktop's spelling or the menu's words, `null` clears it, an
+/// unknown one is kept with a warning, and one undo takes it back.
+#[test]
+fn measures_take_a_data_category() {
+    let mut s = session();
+    let category =
+        |s: &mut Session, name: &str| run(s, "measure.get", json!({"name": name}))["data_category"].clone();
+    run(
+        &mut s,
+        "measure.add",
+        json!({"table": "Sales", "name": "Pic", "expression": "\"data:image/png;base64,\"", "data_category": "Image URL"}),
+    );
+    assert_eq!(category(&mut s, "Pic"), "ImageUrl");
+    let out = run(
+        &mut s,
+        "measure.set",
+        json!({"name": "Total", "data_category": "webUrl"}),
+    );
+    assert_eq!(out["data_category"], "WebUrl", "{out}");
+    assert_eq!(category(&mut s, "Total"), "WebUrl");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(category(&mut s, "Total"), Value::Null);
+    // with a rename in the same call, on the renamed measure
+    run(
+        &mut s,
+        "measure.set",
+        json!({"name": "Pic", "new_name": "Picture", "data_category": null}),
+    );
+    assert_eq!(category(&mut s, "Picture"), Value::Null);
+    let out = run(
+        &mut s,
+        "measure.set",
+        json!({"name": "Total", "data_category": "Mood"}),
+    );
+    assert!(out["warnings"].to_string().contains("Mood"), "{out}");
+    assert_eq!(category(&mut s, "Total"), "Mood");
+    let e = fails(
+        &mut s,
+        "measure.set",
+        json!({"name": "Total", "data_category": 3}),
+    );
+    assert!(e.contains("data_category"), "{e}");
+}

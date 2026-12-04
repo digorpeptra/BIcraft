@@ -1,6 +1,6 @@
 # BIcraft roadmap: milestones and what's next
 
-> **Last updated:** 2026-12-02 · **BIcraft:** v0.3.0 released · **Target:**
+> **Last updated:** 2026-12-04 · **BIcraft:** v0.4.0 released · **Target:**
 > Power BI Desktop 2.160.1151.0 (Store), under the "Interoperability first" rule of
 > [gaps.md](gaps.md)
 
@@ -23,7 +23,7 @@ closed service): BIcraft's files are checked in Desktop only.
 | Build a model and a report from scratch, save a PBIX or a PBIP, and open it in Desktop | yes | `model.new`, `project.new`, `report.apply` and the model and visual commands; the PBIX writer's facts verified in Desktop (`crates/pbixwriter/tests/verified_facts.rs`, [packaging-verification.md](formats/packaging-verification.md)); `tools/packaging-oracle` and `tools/layout-oracle` open BIcraft's files in Desktop | 0–5 |
 | Open a received PBIX, edit it, save it back, and Desktop opens it | partial (not blocking) | The structural writer keeps what it does not change byte for byte (`crates/pbix/tests/structural_synthetic.rs`, `real_structural.rs` on the maintainers' local files through `BICRAFT_TESTDATA`); the corpus test opens and round-trips the synthetic files Desktop saved (`crates/engine/tests/corpus.rs`, skipped without `BICRAFT_CORPUS`). Checked on three Desktop releases only (G17); a few `metadata.sqlitedb` objects stay opaque (G16) | 10–30 |
 | Refresh a model from files and databases | partial (not blocking) | Files: CSV, Excel, JSON, XML, text, web pages and folders, into a PBIP's data or a PBIX's `DataModel` (`model.refresh`, M11.18); a 20 M-row table BIcraft built opens in Desktop with the same answers. Databases: SQL Server, PostgreSQL, Snowflake and Databricks, Web, OData and SharePoint run only when allowed, tested against fake, test or trial servers (G68, G69, G21); a refresh over 16.7 M rows not yet opened in Desktop (G50) | 40–120 |
-| Author DAX and M with validation | yes | The DAX validator's verdicts replayed from Microsoft's engine (`crates/dax/tests/oracle.rs`, 1166 expressions; the signature corpus of 472 functions); the evaluator's query results compared on the engine's recorded answers ([dax-oracle.md](dax-oracle.md)); M signatures of 416 functions agree with Desktop's M engine; the formula bar, the Advanced editor and `m.validate` check as you type. A few DAX forms left (G30) | 10–30 |
+| Author DAX and M with validation | yes | The DAX validator's verdicts replayed from Microsoft's engine (`crates/dax/tests/oracle.rs`, 1166 expressions; the signature corpus of 472 functions); the evaluator's query results compared on the engine's recorded answers ([dax-oracle.md](dax-oracle.md)); M signatures of 416 functions agree with Desktop's M engine; the formula bar, the Advanced editor and `m.validate` check as you type | — |
 | Share: a PDF of the report, a browser viewer | yes | `report.export_pdf` (tagged PDF, veraPDF finds no failed rule on synthetic exports, G53); `bicraft-cli view` and `bicraft-cli serve` serve the app in a browser with roles; reader interactions agree with the interaction oracle (180 of 180 visuals over 20 click states, [interaction-oracle.md](interaction-oracle.md)) | 5–15 |
 | Read a report: cross-filter, drill, drillthrough, tooltips, bookmarks | yes | The app and the HTML viewer, measured against the interaction oracle; drill, drillthrough, tooltip pages and View as agree with Desktop 2.160 on a synthetic report; drill mode and matrix expansion not observed there (G51) | 3–30 |
 | An agent authors a report through MCP | yes | 323 engine commands, every one reachable from `bicraft-cli mcp` (`run_command`, `batch`) and the CLI; every command run with hostile parameters returns an error, never a panic (`crates/engine/tests/hostile_params.rs`); undo, atomic batches, `report.apply` | 0–5 |
@@ -55,7 +55,7 @@ proposal for the maintainers, who decide what a release holds. Ranked:
 | 6 | Options that change results: auto date/time, privacy levels, relationships on load applied | G106 | 3–10 | DAX and M engine; File formats | |
 | 7 | Power Query interoperability: the generated M and the group order opened in Desktop's editor; schema-only, data-only and per-query refresh | G67, G130 | 20–60 | Data sources; File formats | a Desktop session |
 | 8 | More connectors by weight: MySQL, Oracle, ODBC, Parquet and PDF files first | G21 | 30–60 | Data sources and refresh | test servers |
-| 9 | DAX leftovers: the evaluator's last forms, visual calculations beyond tables and matrices, several roles' blank rows | G30, G71, G65 | 25–70 | DAX and M engine | |
+| 9 | DAX leftovers: visual calculations beyond tables and matrices, several roles' blank rows | G71, G65 | 25–70 | DAX and M engine | |
 | 10 | Model and page authoring left: field parameter and group forms Desktop writes, page duplicate compared | G64, G75, G129 | 10–40 | Features | a Desktop session |
 | 11 | The current Desktop release checked for written files | G17 | 3–10 | File formats and round trip | a Desktop session |
 | 12 | macOS built and tested on GitHub's runners (AGENTS.md §5); the Linux desktop app in a full session | — | 5–15 | Platforms | |
@@ -72,7 +72,7 @@ The rest of the P2 and P3 list in [gaps.md](gaps.md): the Model view (G61), ribb
 G33), BIcraft's visuals in high contrast and their leftovers in Desktop (G105, G109, G110, G119),
 high contrast compared (G73), CJK glyphs (G43), the readers of real exports (G103, G104),
 legal review (G22, not an engineering estimate), the look of 2.160's surfaces (G128, G132) and
-BIcraft's own Power Query ideas (G120–G126), and the remaining Desktop feature holes that change
+BIcraft's own Power Query ideas (G120, G123, G124, G126), and the remaining Desktop feature holes that change
 files or results (G46, sized XL). About 250–500 hours (**estimated**, rough: the effort sizes of
 the open P2 gaps not in the plan, P3 items counted at their low end).
 
@@ -86,6 +86,7 @@ the open P2 gaps not in the plan, P3 items counted at their low end).
 | v0.1.0 | First release (2026-11-28) | ✅ ([CHANGELOG.md](../CHANGELOG.md)) |
 | v0.2.0 | Second release (2026-12-02) | ✅ ([CHANGELOG.md](../CHANGELOG.md)) |
 | v0.3.0 | Third release, macOS archives (2026-12-02) | ✅ ([CHANGELOG.md](../CHANGELOG.md)) |
+| v0.4.0 | Fourth release: report templates, value styles, icon gallery, closer match with Desktop 2.160 (2026-12-04) | ✅ ([CHANGELOG.md](../CHANGELOG.md)) |
 | next | Every open P1 gap closed, the plan above | ⏳ |
 
 ## Revision history

@@ -10,7 +10,7 @@ pub(super) const DEF: Def = Def {
     guid: "bicraftDumbbell6F1A8C3E9D2B7F4A0C5E",
     name: "bicraftDumbbell",
     display_name: "BIcraft Dumbbell",
-    version: "1.3.8.0",
+    version: "1.6.0.0",
     description: "Two values per category as dumbbells or a slope chart (BIcraft, docs/formats/bicraft-visuals.md)",
     roles: &[
         Role {
@@ -30,6 +30,12 @@ pub(super) const DEF: Def = Def {
             kind: "Measure",
             display: "End",
             max: 1,
+        },
+        Role {
+            name: "tooltips",
+            kind: "Measure",
+            display: "Tooltips",
+            max: 5,
         },
     ],
     required: &["category", "start", "end"],
@@ -60,10 +66,42 @@ pub(super) const DEF: Def = Def {
             display: "Line",
         },
         Prop {
+            object: "colors",
+            property: "grid",
+            kind: PropKind::Color,
+            display: "Gridlines",
+        },
+        Prop {
             object: "labels",
             property: "show",
             kind: PropKind::Bool,
             display: "Show",
+        },
+        Prop {
+            object: "axis",
+            property: "start",
+            kind: PropKind::Num {
+                min: -1e15,
+                max: 1e15,
+                int: false,
+            },
+            display: "Start",
+        },
+        Prop {
+            object: "axis",
+            property: "end",
+            kind: PropKind::Num {
+                min: -1e15,
+                max: 1e15,
+                int: false,
+            },
+            display: "End",
+        },
+        Prop {
+            object: "axis",
+            property: "gridlines",
+            kind: PropKind::Bool,
+            display: "Gridlines",
         },
     ],
     mappings,
@@ -75,10 +113,10 @@ pub(super) const DEF: Def = Def {
 /// One row per category value (up to 200), the two measures bound.
 fn mappings() -> Value {
     json!([{
-        "conditions": [{"category": {"max": 1}, "start": {"max": 1}, "end": {"max": 1}}],
+        "conditions": [{"category": {"max": 1}, "start": {"max": 1}, "end": {"max": 1}, "tooltips": {"max": 5}}],
         "categorical": {
             "categories": {"for": {"in": "category"}, "dataReductionAlgorithm": {"top": {"count": 200}}},
-            "values": {"select": [{"bind": {"to": "start"}}, {"bind": {"to": "end"}}]}
+            "values": {"select": [{"bind": {"to": "start"}}, {"bind": {"to": "end"}}, {"bind": {"to": "tooltips"}}]}
         }
     }])
 }

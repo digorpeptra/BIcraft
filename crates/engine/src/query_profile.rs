@@ -11,15 +11,21 @@
 //! profiling based on the entire data set"). The query is evaluated by BIcraft's M evaluator as
 //! `query.preview` evaluates it (the same sources, connectors and roles); nothing is loaded or
 //! changed. Error values are counted per column and profiled as errors, not as blanks.
+//!
+//! The counts are kept column by column as the rows come ([`Acc`]): with `full`, a query the CSV
+//! or Parquet fast path reads is streamed in chunks and never held whole, whatever its rows
+//! (`query_preview::stream`); what is kept is each column's distinct values and their counts.
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
-use bicraft_data::ColumnData;
+use bicraft_data::{DataType, DateKind, TableData};
 use bicraft_vertipaq::CellValue;
 use serde_json::{Value, json};
 
 use crate::Session;
 use crate::params::{allow, opt_bool, opt_str};
+use crate::query_histogram as hist;
 
 /// Rows profiled by default (the editor's "top 1000 rows").
 pub const TOP_ROWS: usize = 1_000;
@@ -47,55 +53,271 @@ pub(crate) fn query_profile(s: &Session, p: &Value) -> Result<Value, String> {
     )?;
     let full = opt_bool(p, "full")?.unwrap_or(false);
     let column = opt_str(p, "column")?;
-    let ev = crate::query_preview::evaluate(s, p, if full { None } else { Some(TOP_ROWS) }, true)?;
-    let cols = ev.data.columns();
-    let total = cols.first().map_or(0, |c| c.values.len());
-    let rows = if full { total } else { total.min(TOP_ROWS) };
-    let profiled: Vec<Profiled> = cols
+    let (head, accs) = if full { entire(s, p)? } else { top(s, p)? };
+    // the column profiled in full (exact name first): its histogram is counted
+    let wanted = column.and_then(|n| {
+        let names = || head.columns.iter().map(|(c, _)| c.as_str());
+        names()
+            .position(|c| c == n)
+            .or_else(|| names().position(|c| c.eq_ignore_ascii_case(n)))
+    });
+    let profiled: Vec<Profiled> = head
+        .columns
         .iter()
+        .zip(accs)
         .enumerate()
-        .map(|(i, c)| Profiled::of(c, rows, ev.errors.get(i).copied().unwrap_or(0)))
+        .map(|(i, ((name, ty), a))| {
+            let kind = (wanted == Some(i))
+                .then(|| histogram_kind(*ty, head.kinds.get(i).copied().flatten()))
+                .flatten();
+            a.finish(name.clone(), *ty, kind)
+        })
         .collect();
     let columns: Vec<Value> = profiled.iter().map(Profiled::summary).collect();
     let one = match column {
         None => Value::Null,
         Some(n) => {
-            let at = cols
-                .iter()
-                .position(|c| c.name == n)
-                .or_else(|| cols.iter().position(|c| c.name.eq_ignore_ascii_case(n)))
-                .ok_or_else(|| format!("the query has no column `{n}` at this step"))?;
-            match (cols.get(at), profiled.get(at)) {
-                (Some(c), Some(pr)) => pr.profile(c, rows),
-                _ => return Err(format!("the query has no column `{n}` at this step")),
-            }
+            let at = wanted.ok_or_else(|| format!("the query has no column `{n}` at this step"))?;
+            profiled
+                .get(at)
+                .map(Profiled::profile)
+                .ok_or_else(|| format!("the query has no column `{n}` at this step"))?
         }
     };
     Ok(json!({
-        "name": ev.name,
-        "step": ev.step,
-        "source": ev.kind,
+        "name": head.name,
+        "step": head.step,
+        "source": head.kind,
         "full": full,
-        "rows": rows,
-        "truncated": !full && total > TOP_ROWS,
+        "rows": head.rows,
+        "truncated": head.truncated,
         "columns": columns,
         "column": one,
-        "connectors": ev.connectors,
-        "elapsed_ms": u64::try_from(ev.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        "connectors": head.connectors,
+        "elapsed_ms": u64::try_from(head.started.elapsed().as_millis()).unwrap_or(u64::MAX),
     }))
 }
 
-/// A column's counts.
-struct Profiled {
+/// What was profiled, beside the counts.
+struct Head {
+    kind: &'static str,
     name: String,
-    data_type: &'static str,
+    step: Option<String>,
+    columns: Vec<(String, DataType)>,
+    /// Each column's M date type, when the load kept it.
+    kinds: Vec<Option<DateKind>>,
+    rows: usize,
+    truncated: bool,
+    connectors: Vec<String>,
+    started: std::time::Instant,
+}
+
+fn kinds_of(d: &TableData) -> Vec<Option<DateKind>> {
+    (0..d.columns().len()).map(|i| d.date_kind(i)).collect()
+}
+
+/// The histogram a column of type `ty` (M date type `kind`) gets: numbers, dates and datetimes
+/// (times and datetimezones have none).
+fn histogram_kind(ty: DataType, kind: Option<DateKind>) -> Option<hist::Kind> {
+    match ty {
+        DataType::Int64 => Some(hist::Kind::Number { whole: true }),
+        DataType::Double | DataType::Decimal => Some(hist::Kind::Number { whole: false }),
+        DataType::DateTime => match kind {
+            Some(DateKind::Date) => Some(hist::Kind::Date),
+            None | Some(DateKind::DateTime) => Some(hist::Kind::DateTime),
+            Some(DateKind::Time | DateKind::DateTimeZone) => None,
+        },
+        _ => None,
+    }
+}
+
+fn columns_of(d: &TableData) -> Vec<(String, DataType)> {
+    d.columns()
+        .iter()
+        .map(|c| (c.name.clone(), c.data_type))
+        .collect()
+}
+
+/// The first [`TOP_ROWS`] rows.
+fn top(s: &Session, p: &Value) -> Result<(Head, Vec<Acc>), String> {
+    let ev = crate::query_preview::evaluate(s, p, Some(TOP_ROWS), true)?;
+    let cols = ev.data.columns();
+    let total = cols.first().map_or(0, |c| c.values.len());
+    let rows = total.min(TOP_ROWS);
+    let accs = cols
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let mut a = Acc::default();
+            a.add(
+                c.values.get(..rows).unwrap_or_default(),
+                ev.errors.get(i).copied().unwrap_or(0),
+            );
+            a
+        })
+        .collect();
+    let head = Head {
+        kind: ev.kind,
+        name: ev.name,
+        step: ev.step,
+        columns: columns_of(&ev.data),
+        kinds: kinds_of(&ev.data),
+        rows,
+        truncated: total > TOP_ROWS,
+        connectors: ev.connectors,
+        started: ev.started,
+    };
+    Ok((head, accs))
+}
+
+/// Every row, streamed when the query allows it.
+fn entire(s: &Session, p: &Value) -> Result<(Head, Vec<Acc>), String> {
+    let mut accs: Vec<Acc> = Vec::new();
+    let streamed = {
+        let mut sink = |t: TableData, errors: &[usize], restart: bool| -> Result<(), bicraft_data::Error> {
+            if restart || accs.len() != t.columns().len() {
+                accs = t.columns().iter().map(|_| Acc::default()).collect();
+            }
+            for (i, (c, a)) in t.columns().iter().zip(accs.iter_mut()).enumerate() {
+                a.add(&c.values, errors.get(i).copied().unwrap_or(0));
+            }
+            Ok(())
+        };
+        crate::query_preview::stream(s, p, &mut sink)?
+    };
+    if let Some(st) = streamed {
+        let columns = columns_of(&st.columns);
+        let kinds = kinds_of(&st.columns);
+        accs.resize_with(columns.len(), Acc::default);
+        let head = Head {
+            kind: st.kind,
+            name: st.name,
+            step: st.step,
+            columns,
+            kinds,
+            rows: st.rows,
+            truncated: false,
+            connectors: st.connectors,
+            started: st.started,
+        };
+        return Ok((head, accs));
+    }
+    // values that do not load as they are: evaluated whole as the preview shows them
+    let ev = crate::query_preview::evaluate(s, p, None, true)?;
+    let accs = ev
+        .data
+        .columns()
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let mut a = Acc::default();
+            a.add(&c.values, ev.errors.get(i).copied().unwrap_or(0));
+            a
+        })
+        .collect();
+    let head = Head {
+        kind: ev.kind,
+        name: ev.name,
+        step: ev.step,
+        columns: columns_of(&ev.data),
+        kinds: kinds_of(&ev.data),
+        rows: ev.data.columns().first().map_or(0, |c| c.values.len()),
+        truncated: false,
+        connectors: ev.connectors,
+        started: ev.started,
+    };
+    Ok((head, accs))
+}
+
+/// A cell as a key of the distinct values (doubles by their bits).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Key {
+    Null,
+    Int(i64),
+    Real(u64),
+    Text(Box<str>),
+    Bool(bool),
+    DateTime(u64),
+    Decimal(i64),
+}
+
+impl Key {
+    fn of(v: &CellValue) -> Self {
+        match v {
+            CellValue::Null => Key::Null,
+            CellValue::Int(n) => Key::Int(*n),
+            CellValue::Real(x) => Key::Real(x.to_bits()),
+            CellValue::Text(t) => Key::Text(t.as_str().into()),
+            CellValue::Bool(b) => Key::Bool(*b),
+            CellValue::DateTime(x) => Key::DateTime(x.to_bits()),
+            CellValue::Decimal(n) => Key::Decimal(*n),
+        }
+    }
+
+    fn json(&self) -> Value {
+        let cell = match self {
+            Key::Null => CellValue::Null,
+            Key::Int(n) => CellValue::Int(*n),
+            Key::Real(b) => CellValue::Real(f64::from_bits(*b)),
+            Key::Text(t) => CellValue::Text(t.to_string()),
+            Key::Bool(b) => CellValue::Bool(*b),
+            Key::DateTime(b) => CellValue::DateTime(f64::from_bits(*b)),
+            Key::Decimal(n) => CellValue::Decimal(*n),
+        };
+        crate::preview::cell_json(&cell)
+    }
+}
+
+/// A column's numbers: their count, bounds, sum and spread (Welford's running variance).
+#[derive(Default)]
+struct Numbers {
+    n: usize,
+    min: f64,
+    max: f64,
+    sum: f64,
+    mean: f64,
+    m2: f64,
+    zero: usize,
+    even: usize,
+    odd: usize,
+}
+
+impl Numbers {
+    fn add(&mut self, x: f64) {
+        if self.n == 0 {
+            self.min = x;
+            self.max = x;
+        }
+        self.n += 1;
+        self.min = self.min.min(x);
+        self.max = self.max.max(x);
+        self.sum += x;
+        let d = x - self.mean;
+        self.mean += d / self.n as f64;
+        self.m2 += d * (x - self.mean);
+        if x == 0.0 {
+            self.zero += 1;
+        }
+        if x.fract() == 0.0 {
+            if x % 2.0 == 0.0 {
+                self.even += 1;
+            } else {
+                self.odd += 1;
+            }
+        }
+    }
+}
+
+/// One column's counts as rows come: what [`Profiled`] needs and no row.
+#[derive(Default)]
+struct Acc {
     count: usize,
     errors: usize,
     empty: usize,
-    distinct: usize,
-    unique: usize,
-    /// (value, count), most frequent first; ties in the order they first appear.
-    values: Vec<(Value, usize)>,
+    empty_string: usize,
+    /// Each distinct value: how often it was seen, and in which order it was first seen.
+    seen: HashMap<Key, (usize, usize)>,
+    numbers: Numbers,
 }
 
 fn is_empty(v: &CellValue) -> bool {
@@ -104,6 +326,136 @@ fn is_empty(v: &CellValue) -> bool {
         CellValue::Text(t) => t.is_empty(),
         _ => false,
     }
+}
+
+impl Acc {
+    /// Counts `cells`, of which `errors` were error values loaded as blanks.
+    fn add(&mut self, cells: &[CellValue], errors: usize) {
+        let errors = errors.min(cells.len());
+        self.count = self.count.saturating_add(cells.len());
+        self.errors = self.errors.saturating_add(errors);
+        // errors were loaded as blanks: they are not empty values
+        let nulls = cells.iter().filter(|v| is_empty(v)).count();
+        self.empty = self.empty.saturating_add(nulls.saturating_sub(errors));
+        let mut blanks_left = errors;
+        for v in cells {
+            match v {
+                CellValue::Int(n) => self.numbers.add(*n as f64),
+                CellValue::Real(x) if x.is_finite() => self.numbers.add(*x),
+                CellValue::Decimal(n) => self.numbers.add(*n as f64 / 10_000.0),
+                CellValue::Text(t) if t.is_empty() => self.empty_string += 1,
+                _ => {}
+            }
+            // the blanks the errors became are left out of the values (the first ones: the
+            // evaluator does not say which)
+            if matches!(v, CellValue::Null) && blanks_left > 0 {
+                blanks_left -= 1;
+                continue;
+            }
+            let order = self.seen.len();
+            self.seen
+                .entry(Key::of(v))
+                .and_modify(|e| e.0 = e.0.saturating_add(1))
+                .or_insert((1, order));
+        }
+    }
+
+    /// The column's values counted by range ([`hist`]), nulls and errors apart.
+    fn histogram(&self, kind: hist::Kind) -> Option<Value> {
+        let values: Vec<(f64, usize)> = self
+            .seen
+            .iter()
+            .filter_map(|(k, (c, _))| {
+                let x = match (k, kind) {
+                    (Key::Int(n), hist::Kind::Number { .. }) => *n as f64,
+                    (Key::Real(b), hist::Kind::Number { .. }) => f64::from_bits(*b),
+                    (Key::Decimal(n), hist::Kind::Number { .. }) => *n as f64 / 10_000.0,
+                    (Key::DateTime(b), hist::Kind::Date | hist::Kind::DateTime) => f64::from_bits(*b),
+                    _ => return None,
+                };
+                Some((x, *c))
+            })
+            .collect();
+        let nulls = self.seen.get(&Key::Null).map_or(0, |e| e.0);
+        hist::histogram(kind, &values, nulls, self.errors)
+    }
+
+    fn finish(self, name: String, data_type: DataType, hist: Option<hist::Kind>) -> Profiled {
+        let histogram = hist.and_then(|k| self.histogram(k));
+        let distinct = self.seen.len();
+        let unique = self.seen.values().filter(|e| e.0 == 1).count();
+        // the most frequent values, ties in the order they were first seen
+        let mut best: BinaryHeap<Reverse<(usize, Reverse<usize>)>> = BinaryHeap::new();
+        for &(count, first) in self.seen.values() {
+            let e = (count, Reverse(first));
+            if best.len() < PROFILE_VALUES {
+                best.push(Reverse(e));
+            } else if best.peek().is_some_and(|Reverse(low)| e > *low) {
+                best.pop();
+                best.push(Reverse(e));
+            }
+        }
+        let wanted: HashSet<usize> = best.iter().map(|Reverse((_, Reverse(f)))| *f).collect();
+        let mut values: Vec<(usize, usize, Value)> = self
+            .seen
+            .iter()
+            .filter(|(_, (_, f))| wanted.contains(f))
+            .map(|(k, (c, f))| (*c, *f, k.json()))
+            .collect();
+        values.sort_by_key(|x| (Reverse(x.0), x.1));
+        // text, dates and true/false: the smallest and largest values, ordinal
+        let numeric = matches!(data_type.as_tmsl(), Some("int64" | "double" | "decimal"));
+        let (mut min, mut max) = (None::<Value>, None::<Value>);
+        if !numeric {
+            for k in self.seen.keys() {
+                let v = k.json();
+                if v.is_null() || v.as_str() == Some("") {
+                    continue;
+                }
+                if min.as_ref().is_none_or(|m| order(&v, m).is_lt()) {
+                    min = Some(v.clone());
+                }
+                if max.as_ref().is_none_or(|m| order(&v, m).is_gt()) {
+                    max = Some(v);
+                }
+            }
+        }
+        Profiled {
+            name,
+            data_type,
+            count: self.count,
+            errors: self.errors,
+            empty: self.empty,
+            empty_string: self.empty_string,
+            distinct,
+            unique,
+            values: values.into_iter().map(|(c, _, v)| (v, c)).collect(),
+            numbers: self.numbers,
+            min,
+            max,
+            histogram,
+        }
+    }
+}
+
+/// A column's profile.
+struct Profiled {
+    name: String,
+    data_type: DataType,
+    count: usize,
+    errors: usize,
+    empty: usize,
+    empty_string: usize,
+    distinct: usize,
+    unique: usize,
+    /// (value, count), most frequent first, at most [`PROFILE_VALUES`].
+    values: Vec<(Value, usize)>,
+    numbers: Numbers,
+    /// The smallest and largest values of a column that is not numeric.
+    min: Option<Value>,
+    max: Option<Value>,
+    /// The histogram by value range of the column profiled in full (G122).
+    histogram: Option<Value>,
 }
 
 fn share(n: usize, of: usize) -> f64 {
@@ -116,55 +468,12 @@ fn share(n: usize, of: usize) -> f64 {
 }
 
 impl Profiled {
-    fn of(c: &ColumnData, rows: usize, errors: usize) -> Self {
-        let cells = c.values.get(..rows.min(c.values.len())).unwrap_or_default();
-        let count = cells.len();
-        let errors = errors.min(count);
-        // errors were loaded as blanks: they are not empty values
-        let nulls = cells.iter().filter(|v| is_empty(v)).count();
-        let empty = nulls.saturating_sub(errors);
-        let mut seen: HashMap<String, usize> = HashMap::new();
-        let mut values: Vec<(Value, usize)> = Vec::new();
-        let mut blanks_left = errors;
-        for v in cells {
-            // the blanks the errors became are left out of the values (the first ones: the
-            // evaluator does not say which)
-            if matches!(v, CellValue::Null) && blanks_left > 0 {
-                blanks_left = blanks_left.saturating_sub(1);
-                continue;
-            }
-            let j = crate::preview::cell_json(v);
-            let key = j.to_string();
-            match seen.get(&key) {
-                Some(&i) => {
-                    if let Some(x) = values.get_mut(i) {
-                        x.1 = x.1.saturating_add(1);
-                    }
-                }
-                None => {
-                    seen.insert(key, values.len());
-                    values.push((j, 1));
-                }
-            }
-        }
-        let distinct = values.len();
-        let unique = values.iter().filter(|x| x.1 == 1).count();
-        // a stable sort keeps the first-seen order among ties
-        values.sort_by_key(|x| std::cmp::Reverse(x.1));
-        Self {
-            name: c.name.clone(),
-            data_type: c.data_type.as_tmsl().unwrap_or("unknown"),
-            count,
-            errors,
-            empty,
-            distinct,
-            unique,
-            values,
-        }
-    }
-
     fn valid(&self) -> usize {
         self.count.saturating_sub(self.errors).saturating_sub(self.empty)
+    }
+
+    fn type_name(&self) -> &'static str {
+        self.data_type.as_tmsl().unwrap_or("unknown")
     }
 
     fn values_json(&self, n: usize) -> Value {
@@ -180,7 +489,7 @@ impl Profiled {
     fn summary(&self) -> Value {
         json!({
             "name": self.name,
-            "data_type": self.data_type,
+            "data_type": self.type_name(),
             "count": self.count,
             "valid": self.valid(),
             "errors": self.errors,
@@ -195,8 +504,7 @@ impl Profiled {
     }
 
     /// The column profile: statistics and value distribution.
-    fn profile(&self, c: &ColumnData, rows: usize) -> Value {
-        let cells = c.values.get(..rows.min(c.values.len())).unwrap_or_default();
+    fn profile(&self) -> Value {
         let mut stats = json!({
             "count": self.count,
             "errors": self.errors,
@@ -204,73 +512,38 @@ impl Profiled {
             "distinct": self.distinct,
             "unique": self.unique,
         });
-        let nums: Vec<f64> = cells
-            .iter()
-            .filter_map(|v| match v {
-                CellValue::Int(n) => Some(*n as f64),
-                CellValue::Real(x) => Some(*x),
-                CellValue::Decimal(n) => Some(*n as f64 / 10_000.0),
-                _ => None,
-            })
-            .filter(|x| x.is_finite())
-            .collect();
-        let numeric = matches!(c.data_type.as_tmsl(), Some("int64" | "double" | "decimal"));
+        let numeric = matches!(self.data_type.as_tmsl(), Some("int64" | "double" | "decimal"));
         if numeric {
-            let n = nums.len();
-            let min = nums.iter().copied().fold(f64::INFINITY, f64::min);
-            let max = nums.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let sum: f64 = nums.iter().sum();
-            let mean = if n == 0 { 0.0 } else { sum / n as f64 };
+            let nb = &self.numbers;
+            let n = nb.n;
+            let mean = if n == 0 { 0.0 } else { nb.sum / n as f64 };
             // the sample standard deviation
             let sd = if n < 2 {
                 0.0
             } else {
-                (nums.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1) as f64).sqrt()
+                (nb.m2.max(0.0) / (n - 1) as f64).sqrt()
             };
-            let whole: Vec<f64> = nums.iter().copied().filter(|x| x.fract() == 0.0).collect();
-            stats["min"] = if n == 0 { Value::Null } else { num(min) };
-            stats["max"] = if n == 0 { Value::Null } else { num(max) };
+            stats["min"] = if n == 0 { Value::Null } else { num(nb.min) };
+            stats["max"] = if n == 0 { Value::Null } else { num(nb.max) };
             stats["average"] = if n == 0 { Value::Null } else { num(mean) };
             stats["standard_deviation"] = if n == 0 { Value::Null } else { num(sd) };
-            stats["zero"] = json!(nums.iter().filter(|x| **x == 0.0).count());
-            stats["even"] = json!(whole.iter().filter(|x| (*x % 2.0) == 0.0).count());
-            stats["odd"] = json!(whole.iter().filter(|x| (*x % 2.0) != 0.0).count());
+            stats["zero"] = json!(nb.zero);
+            stats["even"] = json!(nb.even);
+            stats["odd"] = json!(nb.odd);
         } else {
-            // text, dates and true/false: the smallest and largest values, ordinal
-            let mut present = self
-                .values
-                .iter()
-                .map(|x| &x.0)
-                .filter(|v| !v.is_null() && v.as_str() != Some(""));
-            let first = present.next().cloned();
-            let (min, max) = present.fold((first.clone(), first), |(lo, hi), v| {
-                let lo = match lo {
-                    Some(l) if order(&l, v).is_le() => Some(l),
-                    _ => Some(v.clone()),
-                };
-                let hi = match hi {
-                    Some(h) if order(&h, v).is_ge() => Some(h),
-                    _ => Some(v.clone()),
-                };
-                (lo, hi)
-            });
-            stats["min"] = min.unwrap_or(Value::Null);
-            stats["max"] = max.unwrap_or(Value::Null);
-            if c.data_type.as_tmsl() == Some("string") {
-                stats["empty_string"] = json!(
-                    cells
-                        .iter()
-                        .filter(|v| matches!(v, CellValue::Text(t) if t.is_empty()))
-                        .count()
-                );
+            stats["min"] = self.min.clone().unwrap_or(Value::Null);
+            stats["max"] = self.max.clone().unwrap_or(Value::Null);
+            if self.data_type.as_tmsl() == Some("string") {
+                stats["empty_string"] = json!(self.empty_string);
             }
         }
         json!({
             "name": self.name,
-            "data_type": self.data_type,
+            "data_type": self.type_name(),
             "statistics": stats,
             "values": self.values_json(PROFILE_VALUES),
             "values_listed": self.values.len().min(PROFILE_VALUES),
+            "histogram": self.histogram.clone().unwrap_or(Value::Null),
         })
     }
 }

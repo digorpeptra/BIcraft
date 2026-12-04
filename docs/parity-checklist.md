@@ -82,11 +82,11 @@ Open P0 authoring items: Refresh from databases and online services (SQL Server,
 
 Open P0 viewer items in the app: none.
 
-**Desktop UI inventory** (183 groups, 1615 controls read in Desktop, 127 of them out of scope): of the 1488 in-scope controls, 610 sit in groups BIcraft has done, 686 partial, 192 missing; **coverage 64%** (done 1, partial 0.5, weighted by controls).
+**Desktop UI inventory** (183 groups, 1615 controls read in Desktop, 127 of them out of scope): of the 1488 in-scope controls, 613 sit in groups BIcraft has done, 683 partial, 192 missing; **coverage 64%** (done 1, partial 0.5, weighted by controls).
 
 | Surface | Groups | Controls | Done | Partial | Missing | Out of scope | Coverage |
 |---|---|---|---|---|---|---|---|
-| Report ribbon | 39 | 182 | 96 | 60 | 1 | 25 | 80% |
+| Report ribbon | 39 | 182 | 99 | 57 | 1 | 25 | 81% |
 | Visual tabs | 7 | 18 | 18 | 0 | 0 | 0 | 100% |
 | Table view | 6 | 69 | 33 | 36 | 0 | 0 | 74% |
 | Model view | 11 | 96 | 19 | 71 | 6 | 0 | 57% |
@@ -386,7 +386,7 @@ Publish, Share and sign-in (they need an account).
 | Report ribbon | Home › Get data menu (first read): the common sources of the File view's list, More, and the switch to the new Power Query experience (new in 2.160) | 13 | P | Get data · user's own; Fabric items closed (Microsoft cloud/Fabric) · Home › Data › Get data (placed) · G58 |
 | Report ribbon | Home › Queries: transform data, refresh | 2 | D | Power Query editor; Refresh · none · Home › Queries (placed) |
 | Report ribbon | Home › Transform data menu (first read): transform data, data source settings, edit parameters, edit variables | 4 | P | Data source settings; Power Query parameters (variables are a Fabric item) · none; variables closed (Microsoft cloud/Fabric) · Home › Queries; parameters only inside the Power Query editor (misplaced) · G67, G127 |
-| Report ribbon | Home › Refresh menu (first read): refresh schema and data, schema only, data only | 3 | P | Refresh (one refresh, schema and data) · user's own · Home › Queries (placed) · G130 |
+| Report ribbon | Home › Refresh menu (first read): refresh schema and data, schema only, data only | 3 | D | Refresh (data only; `schema: true` schema and data), Refresh schema (schema only) · user's own · Home › Queries (placed) · G130 |
 | Report ribbon | Home › Insert: new visual, text box, more visuals | 3 | D | Add visuals; Text boxes; Custom visuals · none · Report › Visuals, Insert › Elements and Visuals (placed) |
 | Report ribbon | Home › Calculations: new visual calculation, new measure, quick measure | 3 | P | Visual calculations (P); Measures; Quick measures · none · Home › Calculations, the visual menu (placed) · G71 |
 | Report ribbon | Home › Sensitivity, Share, Copilot: sensitivity label, publish, prepare data for AI, Copilot | 4 | O | Out of scope · closed (Microsoft cloud/Fabric, sign-in/tenant, Copilot/AI service) · none |
@@ -561,7 +561,7 @@ Publish, Share and sign-in (they need an account).
 | Power Query | Tools: diagnose step, start diagnostics, stop diagnostics, diagnostic options | 4 | P | Query diagnostics · none · Power Query editor › Tools (diagnose step) and the step menu (placed) · G67 |
 | Power Query | Help (first read): guided learning, documentation, training videos, support, about; blog, community, developers, samples, community galleries, submit an idea | 11 | O | Links · closed (Microsoft's sites) · none |
 | Power Query | Panes: queries list, formula bar, data grid with column type icons, query settings (name, all properties, applied steps), status bar | 5 | D | Power Query editor · none · Power Query editor (placed) |
-| Power Query | A query's menu in the queries list (first read): copy, paste, delete, rename, enable load, include in report refresh, duplicate, reference, move to group, move up, move down, create function, convert to parameter, advanced editor, properties | 15 | P | Power Query editor; query groups · none · the queries list and its menu (placed) · G67, G130 |
+| Power Query | A query's menu in the queries list (first read): copy, paste, delete, rename, enable load, include in report refresh, duplicate, reference, move to group, move up, move down, create function, convert to parameter, advanced editor, properties | 15 | P | Power Query editor; query groups; Include in report refresh (`excludeFromModelRefresh`) · none · the queries list and its menu (placed) · G67, G130 |
 | Power Query | A column header's menu (first read): copy, remove, remove other columns, duplicate, add column from examples, remove duplicates, remove errors, change type, transform, replace values, replace errors, group by, fill, unpivot columns, unpivot other columns, unpivot only selected columns, rename, move, drill down, add as new query | 20 | P | Editor's other transforms · none · the editor's column header menu (placed) · G67 |
 | Power Query | An applied step's menu (first read): edit settings, rename, delete, delete until end, insert step after, move before, move after, extract previous, view native query, diagnose, properties | 11 | P | Power Query editor · none · the step menu; native query and diagnose also on the editor's Tools tab (placed) · G67 |
 

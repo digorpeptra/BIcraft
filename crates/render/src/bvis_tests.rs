@@ -150,3 +150,32 @@ fn hostile_data_never_panics() {
     }
     assert!(layout("pie", &Data::default(), &Value::Null, 10.0, 10.0).is_err());
 }
+
+/// R24: the dumbbell's and slope chart's value labels follow the measure's format string.
+#[test]
+fn dumbbell_labels_follow_the_format_string() {
+    let d = data(json!([
+        {"role": "category", "values": ["North", "South"]},
+        {"role": "start", "format": "0.0", "values": [39.8123, 12.0]},
+        {"role": "end", "format": "0.0", "values": [41.25, 2365.4]}
+    ]));
+    let texts = |opts: Value| -> Vec<String> {
+        layout("dumbbell", &d, &opts, 600.0, 300.0)
+            .unwrap()
+            .into_iter()
+            .filter_map(|p| match p {
+                crate::spec::Prim::Text { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect()
+    };
+    let t = texts(json!({}));
+    assert!(t.iter().any(|s| s == "39.8"), "{t:?}");
+    assert!(t.iter().any(|s| s == "2365.4"), "{t:?}");
+    assert!(!t.iter().any(|s| s.contains("39.81")), "{t:?}");
+    let t = texts(json!({"style": {"slope": true}}));
+    assert!(
+        t.iter().any(|s| s.contains("39.8") && !s.contains("39.81")),
+        "{t:?}"
+    );
+}

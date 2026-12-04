@@ -1,6 +1,6 @@
 # Parquet files (`Parquet.Document`, `crates/parquet`)
 
-Status (G21, 2026-12-02): `Parquet.Document` runs over `bicraft-parquet`, BIcraft's reader of
+Status (G21, 2026-12-02; large files G135, 2026-12-03): `Parquet.Document` runs over `bicraft-parquet`, BIcraft's reader of
 the flat subset described below. What it refuses is listed under *Refused*; nothing here has
 been compared with Desktop yet (no Desktop round read a Parquet file).
 
@@ -82,13 +82,36 @@ A date or timestamp outside years 1–9999 becomes an error in its cell; a time 
   above. Options: `null` or a record; Learn documents none, so any field is refused rather than
   ignored (an unsupported-source error).
 - Errors: a damaged file is a catchable `DataFormat.Error` (`try` sees it); a refused feature
-  (below) is an unsupported-source error naming the column; a file over the evaluator's caps
-  (`bicraft_data::Limits`: rows, columns, a cell's bytes, a page at most `max_bytes`, text and
-  binary values at most four times `max_bytes` in all) stops the evaluation.
+  (below) is an unsupported-source error naming the column; a read over the evaluator's caps
+  (`bicraft_data::Limits`: rows and cells kept, columns, a cell's bytes, a page at most
+  `max_bytes`, the text and binary values kept at most four times `max_bytes` in all) stops the
+  evaluation. The file's own size is not capped (see *Large files*).
 - Get data: a Parquet entry beside JSON (`source.navigate {kind: parquet}`, also chosen by the
   `.parquet` extension) lists the file as one item whose query is
   `Parquet.Document(File.Contents(path))`, with no type step (the file types its columns).
 - Folding: none (a file).
+
+## Large files
+
+Since 2026-12-03 (G135, G136) a Parquet file is never read whole into memory:
+
+- **By range.** `File.Contents` gives a binary that is read only when its bytes are used. When
+  `Parquet.Document` gets such a binary (or a `Folder.Files` item), it reads the footer from the
+  end of the file, then each column chunk it needs by its offset and length, one at a time
+  (`bicraft_parquet::Reader` over a `FileSource`); a column chunk is at most 1 GiB
+  (`Caps::max_chunk_bytes`). A binary already in memory is read the same way from memory.
+- **Caps on what is kept.** The rows and cells kept are capped (`max_rows`, `max_cells`), and
+  the text and binary values kept, not the file's bytes: a 288 MB file of 10 M rows loads.
+- **First rows.** Under `Table.FirstN` (the editor's preview, the Navigator's listing; data-
+  sources.md, *First rows only*) only the first row groups are read, and in the last one the
+  pages after the rows wanted are not decoded.
+- **Fast path** (`crates/data/src/m/fastparquet.rs`). A query that is `Parquet.Document` of a
+  file not read yet (the Navigator's query, through `let` steps or nested) is loaded without an
+  M row per record: each row group's columns are converted straight into the loaded columns,
+  with the same conversions as `Parquet.Document` and the load. A refresh hands each row group
+  to its sink and drops it; the full column profile (`query.profile {full: true}`) counts each
+  row group as it comes. Anything else (a step after the source, a value the evaluator would
+  raise on, strict errors) runs through the evaluator as before.
 
 ## Refused
 
@@ -99,9 +122,8 @@ A date or timestamp outside years 1–9999 becomes an error in its cell; a time 
 
 ## Not yet
 
-- Large files are read whole into memory, every column decoded: no fast path like the CSV one
-  ([data-sources.md](data-sources.md), *Fast CSV loading*), no row-group streaming into the
-  load's sink, no column pruning under `Table.SelectColumns`.
+- No column pruning under `Table.SelectColumns`, no type step on the fast path (a query with a
+  step after `Parquet.Document` is evaluated with an M row per record, under the caps).
 - Folders: no combine of a folder's `.parquet` files in Get data (`Table.Combine` over
   `Parquet.Document(_)` written by hand runs).
 - `Parquet.Metadata` stays named and type-checked only.

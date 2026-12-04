@@ -1,0 +1,25 @@
+{
+  "id": "saas-metrics",
+  "category": "finance",
+  "as_of": "2026-11-30",
+  "name": {
+    "en": "SaaS metrics",
+    "fr": "Indicateurs SaaS"
+  },
+  "description": {
+    "en": "Recurring revenue, its movements and net retention by signup cohort.",
+    "fr": "Revenu récurrent, ses mouvements et la rétention nette par cohorte d'inscription."
+  },
+  "pages": {
+    "en": [
+      "Recurring revenue",
+      "Cohorts"
+    ],
+    "fr": [
+      "Revenu récurrent",
+      "Cohortes"
+    ]
+  },
+  "thumbnail": "thumb.png",
+  "variants": []
+}

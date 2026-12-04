@@ -55,6 +55,76 @@ pub fn decode(bytes: &[u8]) -> Option<Image> {
         .flatten()
 }
 
+/// Longest `data:` URL a cell's image is read from.
+const MAX_DATA_URL: usize = 4_000_000;
+
+/// The image of a `data:` URL as Power BI Desktop 2.160.1151.0 draws one in a table cell
+/// (docs/formats/value-styles.md, "What Desktop draws"): a utf8 SVG (percent-encoded, cut at a
+/// `#` as a browser cuts a URL's fragment) or a base64 PNG. Anything else, a base64 SVG among
+/// them, gives none.
+pub fn from_data_url(url: &str) -> Option<Image> {
+    if url.len() > MAX_DATA_URL {
+        return None;
+    }
+    let (head, data) = url.split_once(',')?;
+    let svg = head.eq_ignore_ascii_case("data:image/svg+xml;utf8");
+    let bytes = if svg {
+        percent_decode(data.split('#').next().unwrap_or(""))
+    } else if head.eq_ignore_ascii_case("data:image/png;base64") {
+        base64(data)?
+    } else {
+        return None;
+    };
+    match decode(&bytes)? {
+        img @ Image::Svg(_) if svg => Some(img),
+        img @ Image::Raster(_) if !svg => Some(img),
+        _ => None,
+    }
+}
+
+fn percent_decode(text: &str) -> Vec<u8> {
+    let b = text.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0usize;
+    while let Some(&c) = b.get(i) {
+        let hex = |x: &u8| (*x as char).to_digit(16);
+        if c == b'%'
+            && let (Some(h), Some(l)) = (b.get(i + 1).and_then(hex), b.get(i + 2).and_then(hex))
+        {
+            out.push((h << 4 | l) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+fn base64(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() / 4 * 3);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for c in text.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            b' ' | b'\t' | b'\r' | b'\n' => continue,
+            _ => return None,
+        };
+        acc = (acc << 6 | u32::from(v)) & 0xFF_FFFF;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> bits) & 0xFF) as u8);
+        }
+    }
+    Some(out)
+}
+
 fn decode_inner(b: &[u8]) -> Option<Image> {
     if b.starts_with(b"\x89PNG\r\n\x1a\n") {
         let w = u32::from_be_bytes(b.get(16..20)?.try_into().ok()?);

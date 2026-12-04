@@ -1368,6 +1368,19 @@ pub(crate) fn model_usage(s: &Session, p: &Value) -> Result<Value, String> {
     Ok(Value::Object(out))
 }
 
+/// Each object with its direct usages, and the analysis's warnings.
+pub(crate) type DirectUsages = (Vec<(Value, Vec<Value>)>, Vec<String>);
+
+/// Every object of the open model and report with its direct usages (what `model.usage` lists
+/// as `used_by`, not capped), and the analysis's warnings: `model.document`'s "Used by".
+pub(crate) fn direct_usages(s: &Session) -> Result<DirectUsages, String> {
+    let g = graph_of(s, &Value::Null)?;
+    let all = (0..g.nodes.len())
+        .map(|i| (g.object(i), direct_of(&g, i)))
+        .collect();
+    Ok((all, g.warnings))
+}
+
 fn one_object(g: &Graph, v: &Verdict, i: usize, with_graph: bool, out: &mut Map<String, Value>) {
     out.insert("object".into(), g.object(i));
     out.insert("used".into(), json!(flag(&v.used, i)));

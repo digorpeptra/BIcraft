@@ -1,5 +1,7 @@
 //! Value helpers shared by every loader: OLE dates, culture-aware number and
 //! date parsing, invariant formatting, type inference and coercion.
+//!
+//! Role: convert value number date (locale)
 
 use bicraft_locale::calendar::{self, days_in_month};
 use bicraft_model::DataType;

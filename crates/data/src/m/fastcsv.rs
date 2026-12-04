@@ -1,5 +1,7 @@
 //! The fast path of the common CSV query (`docs/formats/data-sources.md`, *Fast CSV loading*):
 //!
+//! Role: load csv (fast-path)
+//!
 //! ```text
 //! let
 //!     Source = Csv.Document(File.Contents("…"), [Delimiter = ",", Columns = 6, Encoding = 65001, QuoteStyle = QuoteStyle.None]),
@@ -83,6 +85,7 @@ impl From<Flow> for Outcome {
 
 /// Loads `main` by the fast path when it has the shape; `None` otherwise (the caller evaluates
 /// it). `interp` is a fresh interpreter for `opts`.
+#[cfg(test)]
 pub(super) fn try_load(
     main: &Expr,
     interp: &mut Interp,
@@ -94,6 +97,10 @@ pub(super) fn try_load(
 /// Receives the rows of a table in consecutive chunks (each a table of the same columns).
 pub type Sink<'s> = &'s mut (dyn FnMut(TableData) -> Result<(), Error> + Send);
 
+/// A [`Sink`] also given, with each chunk, the error values each of its columns held (loaded
+/// as blanks).
+pub type CountSink<'s> = &'s mut (dyn FnMut(TableData, &[usize]) -> Result<(), Error> + Send);
+
 /// [`try_load`], handing the rows to `sink` region by region when there is one: the table
 /// returned then has the columns and no rows, with the row count beside it. A sink that saw
 /// rows before a `None` (the evaluator runs the query after all) must drop them. An error after
@@ -102,7 +109,7 @@ pub(super) fn try_load_into(
     main: &Expr,
     interp: &mut Interp,
     opts: &SourceOptions,
-    sink: Option<Sink<'_>>,
+    sink: Option<CountSink<'_>>,
 ) -> Option<Result<(TableData, usize), Error>> {
     let plan = match plan(main, interp, opts) {
         Ok(p) => p,
@@ -117,19 +124,34 @@ pub(super) fn try_load_into(
 }
 
 /// The steps of the query, read through the `let` bindings without evaluating them.
-struct Steps<'e> {
+pub(super) struct Steps<'e> {
     bindings: Option<&'e Bindings>,
     shared: Vec<Rc<str>>,
     env: Env,
 }
 
 impl<'e> Steps<'e> {
+    /// The steps of `main` and its result's expression.
+    pub(super) fn of(main: &'e Expr, interp: &mut Interp, opts: &SourceOptions) -> (Self, &'e Expr) {
+        let (bindings, body) = match main {
+            Expr::Let(b, body) => (Some(b), &**body),
+            e => (None, e),
+        };
+        let env = bindings.map(|b| interp.lazy_frame(b, &None));
+        let steps = Steps {
+            bindings,
+            shared: opts.shared.iter().map(|(n, _)| Rc::from(n.as_str())).collect(),
+            env,
+        };
+        (steps, body)
+    }
+
     fn bound(&self, name: &str) -> bool {
         self.bindings.is_some_and(|b| b.iter().any(|(n, _)| &**n == name))
             || self.shared.iter().any(|n| &**n == name)
     }
 
-    fn resolve(&self, mut e: &'e Expr) -> &'e Expr {
+    pub(super) fn resolve(&self, mut e: &'e Expr) -> &'e Expr {
         for _ in 0..64 {
             let Expr::Ident(n) = e else { break };
             let Some(x) = self.bindings.and_then(|b| b.iter().find(|(name, _)| name == n)) else {
@@ -142,7 +164,7 @@ impl<'e> Steps<'e> {
 
     /// The arguments of `e` when it calls the library function `name` (by a name no binding
     /// shadows) with an accepted number of arguments.
-    fn call(&self, interp: &mut Interp, e: &'e Expr, name: &str) -> Option<&'e [Expr]> {
+    pub(super) fn call(&self, interp: &mut Interp, e: &'e Expr, name: &str) -> Option<&'e [Expr]> {
         let Expr::Call(f, args) = e else { return None };
         let Expr::Ident(n) = &**f else { return None };
         if self.bound(n) {
@@ -157,6 +179,11 @@ impl<'e> Steps<'e> {
         }
     }
 
+    /// The value of an argument (`None`: null); `None` when it raises.
+    pub(super) fn value(&self, interp: &mut Interp, e: Option<&Expr>) -> Option<Value> {
+        self.eval(interp, e).ok()
+    }
+
     fn eval(&self, interp: &mut Interp, e: Option<&Expr>) -> Result<Value, Outcome> {
         match e {
             None => Ok(Value::Null),
@@ -165,7 +192,7 @@ impl<'e> Steps<'e> {
     }
 }
 
-fn supported(t: &MType) -> bool {
+pub(super) fn supported(t: &MType) -> bool {
     t.fields.is_none()
         && matches!(
             t.kind,
@@ -183,16 +210,7 @@ fn supported(t: &MType) -> bool {
 
 fn plan(main: &Expr, interp: &mut Interp, opts: &SourceOptions) -> Result<Plan, Outcome> {
     use Outcome::Fallback;
-    let (bindings, body) = match main {
-        Expr::Let(b, body) => (Some(b), &**body),
-        e => (None, e),
-    };
-    let env = bindings.map(|b| interp.lazy_frame(b, &None));
-    let steps = Steps {
-        bindings,
-        shared: opts.shared.iter().map(|(n, _)| Rc::from(n.as_str())).collect(),
-        env,
-    };
+    let (steps, body) = Steps::of(main, interp, opts);
     let top = steps.resolve(body);
     let (types_args, after_types) = match steps.call(interp, top, "Table.TransformColumnTypes") {
         Some(a) => (Some(a), steps.resolve(a.first().ok_or(Fallback)?)),
@@ -379,8 +397,15 @@ enum CellErr {
     Fatal,
 }
 
-/// The evaluator's conversion of one text cell.
-fn general(s: &str, spec: &Spec, c: &CultureInfo, nulls: bool) -> Result<CellValue, CellErr> {
+/// The evaluator's conversion of one text cell; `erred` is set when it is an error value
+/// (loaded as a blank).
+fn general(
+    s: &str,
+    spec: &Spec,
+    c: &CultureInfo,
+    nulls: bool,
+    erred: &mut bool,
+) -> Result<CellValue, CellErr> {
     let ty = MType {
         kind: spec.kind,
         nullable: spec.nullable,
@@ -393,6 +418,9 @@ fn general(s: &str, spec: &Spec, c: &CultureInfo, nulls: bool) -> Result<CellVal
         Err(_) => return Err(CellErr::Fatal),
     };
     let cell = super::cell(&v, Some(spec.declared), nulls).map_err(CellErr::Cell)?;
+    if matches!(v, Value::Error(_)) {
+        *erred = true;
+    }
     cv::coerce(
         cell,
         spec.declared,
@@ -404,20 +432,24 @@ fn general(s: &str, spec: &Spec, c: &CultureInfo, nulls: bool) -> Result<CellVal
     .map_err(CellErr::Coerce)
 }
 
-/// One text cell, as `TransformColumnTypes` and the load convert it.
+/// One text cell, as `TransformColumnTypes` and the load convert it; `erred` is set when it
+/// converts to an error value (loaded as a blank).
 fn convert_cell(
     s: &str,
     spec: &Spec,
     c: &CultureInfo,
-    sep: Option<u8>,
-    nulls: bool,
+    (sep, nulls): (Option<u8>, bool),
     buf: &mut String,
+    erred: &mut bool,
 ) -> Result<CellValue, CellErr> {
     match spec.fast {
         Fast::Text => return Ok(CellValue::Text(s.to_string())),
         Fast::General => {}
         // An empty text converts to an error, loaded as a blank.
-        _ if s.is_empty() && nulls => return Ok(CellValue::Null),
+        _ if s.is_empty() && nulls => {
+            *erred = true;
+            return Ok(CellValue::Null);
+        }
         Fast::Int => {
             if let Some(i) = cv::fast_int(s) {
                 return Ok(CellValue::Int(i));
@@ -442,13 +474,15 @@ fn convert_cell(
             }
         }
     }
-    general(s, spec, c, nulls)
+    general(s, spec, c, nulls, erred)
 }
 
 /// One chunk's columns.
 struct Part {
     cols: Vec<Vec<CellValue>>,
     records: usize,
+    /// Error values per column, loaded as blanks.
+    errors: Vec<usize>,
     /// First errors per column (row in the chunk, 1-based; message).
     cell_errs: Vec<Option<(usize, String)>>,
     coerce_errs: Vec<Option<(usize, String)>>,
@@ -460,7 +494,9 @@ struct Part {
 struct Loader<'p, 's> {
     plan: &'p Plan,
     /// Where each region's rows go (`None`: kept in `cols`).
-    sink: Option<Sink<'s>>,
+    sink: Option<CountSink<'s>>,
+    /// Error values per column of the rows not handed to the sink yet.
+    errors: Vec<usize>,
     /// Chunks handed to the sink.
     sunk: usize,
     nulls: bool,
@@ -554,6 +590,7 @@ impl Loader<'_, '_> {
             }
         }
         self.cols = (0..width).map(|_| Vec::new()).collect();
+        self.errors = vec![0; width];
         self.cell_errs = vec![None; width];
         self.coerce_errs = vec![None; width];
         self.header = Some(Header { names, specs, width });
@@ -598,6 +635,7 @@ impl Loader<'_, '_> {
                 || Part {
                     cols: (0..width).map(|_| Vec::new()).collect(),
                     records: 0,
+                    errors: vec![0; width],
                     cell_errs: vec![None; width],
                     coerce_errs: vec![None; width],
                     fallback: false,
@@ -612,8 +650,14 @@ impl Loader<'_, '_> {
                     p.records += 1;
                     for (i, (col, spec)) in p.cols.iter_mut().zip(specs).enumerate() {
                         let s = rec.field(text, i).map_or("", |f| f.0);
-                        let v = match convert_cell(s, spec, culture, sep, nulls, &mut buf) {
-                            Ok(v) => v,
+                        let mut erred = false;
+                        let v = match convert_cell(s, spec, culture, (sep, nulls), &mut buf, &mut erred) {
+                            Ok(v) => {
+                                if erred && let Some(e) = p.errors.get_mut(i) {
+                                    *e += 1;
+                                }
+                                v
+                            }
                             Err(CellErr::Fatal) => {
                                 p.fallback = true;
                                 return false;
@@ -696,6 +740,9 @@ impl Loader<'_, '_> {
             for (col, mut pc) in self.cols.iter_mut().zip(p.out.cols.drain(..)) {
                 col.append(&mut pc);
             }
+            for (e, pe) in self.errors.iter_mut().zip(&p.out.errors) {
+                *e = e.saturating_add(*pe);
+            }
             self.rows += p.out.records;
         }
         self.records = self.records.saturating_add(region_records);
@@ -710,8 +757,9 @@ impl Loader<'_, '_> {
             let chunk = self.table(cols)?;
             self.text_bytes = 0;
             self.sunk = self.sunk.saturating_add(1);
+            let errors = std::mem::replace(&mut self.errors, vec![0; width]);
             if let Some(sink) = self.sink.as_mut() {
-                sink(chunk).map_err(Outcome::Fail)?;
+                sink(chunk, &errors).map_err(Outcome::Fail)?;
             }
         }
         let held: usize = self
@@ -736,6 +784,7 @@ impl Loader<'_, '_> {
         self.rows = 0;
         self.records = 0;
         self.text_bytes = 0;
+        self.errors = Vec::new();
         self.cell_errs = Vec::new();
         self.coerce_errs = Vec::new();
         self.budget = Budget::new(limits);
@@ -838,7 +887,7 @@ fn load(
     plan: &Plan,
     interp: &mut Interp,
     opts: &SourceOptions,
-    mut sink: Option<Sink<'_>>,
+    mut sink: Option<CountSink<'_>>,
 ) -> Result<(TableData, usize), Outcome> {
     interp.tick(plan.size / 64).map_err(Outcome::from)?;
     let mut file = std::fs::File::open(&plan.full).map_err(|_| Outcome::Fallback)?;
@@ -869,6 +918,7 @@ fn load(
     let mut loader = Loader {
         plan,
         sink: sink.take(),
+        errors: Vec::new(),
         sunk: 0,
         nulls: !opts.strict_errors,
         threads: csvscan::threads(),

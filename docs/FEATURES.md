@@ -19,18 +19,45 @@ go up to the format's 1,999,999,997 rows. Details: [formats/pbix-package.md](for
 **Semantic model.** Tables, columns, calculated columns and tables, measures with dynamic format
 strings, relationships, hierarchies, calculation groups, roles (RLS and OLS), perspectives,
 translations, field and what-if parameters, groups and bins, quick measures, incremental refresh
-policies, DAX user-defined functions, model settings. Renames rewrite the DAX that uses them;
+policies, DAX user-defined functions, model settings, generated date tables (DAX or M, fiscal and
+ISO weeks, holidays, marked and related in one step: `model.add_date_table`). Renames rewrite the DAX that uses them;
 undo and redo, atomic batches, auto-recovery ([recovery.md](recovery.md)). Copy objects between
 files (`objects.import`); find what is used and what is not (`model.usage`, `model.unused`);
+follow a field, measure or column back through DAX, relationships and Power Query steps to its
+source (`model.lineage`, Show lineage); write a data dictionary of the model with where each
+object is used, as Markdown, one searchable HTML file or an Excel workbook (`model.document`, File ›
+Export › Document the model);
 best-practice rules (`model.analyze`, [formats/bpa.md](formats/bpa.md)).
+
+**Edit a model in bulk.** Find and replace across the model's DAX (`model.replace_dax`: text or
+regular expression with groups, case, whole word; measures, calculated columns and tables, and on
+request calculation items, KPI expressions, DAX functions, dynamic format strings and row filters;
+a scope by table, display folder or name; a preview before and after; every new expression
+validated by the DAX binder, one undo step). New measures from a template for many base measures
+(`measure.from_template`: `{measure}`, `{table}`, `{date}`, a name pattern, ready templates for
+year to date, month to date, previous year and year-over-year change, collisions refused or
+skipped). The same properties on up to 10,000 selected objects (`model.set_properties`), renames
+that rewrite DAX, atomic `batch`, calculation groups, perspectives and translations (with a CSV or
+XLSX spreadsheet for translators: `translations.export`, `translations.import` with a preview and
+one undo step), best-practice
+rules (`model.analyze`), clean-up of what nothing uses (`model.unused`, `model.remove_unused`),
+TMDL scripts of any objects (`tmdl.script`, `tmdl.apply`) and DAX layout (`dax.format`). The app
+has a dialog for each new command (the Modeling tab, the command palette, the Model explorer's
+menu on selected measures).
 
 **Reports.** Pages (report, tooltip, drillthrough; size, background, wallpaper, hidden), visuals
 with their field wells, summarization and Show value as, every formatting option checked against
 a catalogue ([formats/visual-options.md](formats/visual-options.md)), conditional formatting,
-analytics lines, small multiples, visual, page and report filters, interactions, bookmarks, sync
+value styles (colours, table-cell icons and images kept on a column by value, list or range, and written into every visual
+that shows it as Desktop's own per-value colours and Field value formats:
+[formats/value-styles.md](formats/value-styles.md)), analytics lines, small multiples, visual, page and report filters, interactions, bookmarks, sync
 slicer groups, text boxes, images, buttons and their actions, groups, mobile layout, themes,
 sparklines, visual calculations, custom visual import (`.pbiviz`), and declarative, idempotent
-report building (`report.apply`).
+report building (`report.apply`). Thirteen built-in report templates in English and French
+(retail, finance P&L, SaaS, sales pipeline, supply chain, marketing, people, hospital, project
+portfolio, plant, energy, charity, support): a model with synthetic data, measures, a theme and a
+finished report, its dates moved to the last complete month, from File › New's gallery or
+`template.new` ([templates.md](templates.md)).
 
 **Power Query.** BIcraft's own M evaluator in Rust (`crates/data`, [formats/data-sources.md](formats/data-sources.md)):
 the language, a library checked against Desktop's M engine (see [DAX and M engines](#dax-and-m-engines)),
@@ -96,6 +123,7 @@ synthetic report: mean similarity 0.981 over 27 visual families ([render.md](ren
 | Table and matrix (totals, subtotals at every level, expand and collapse, data bars, icons, URLs) | supported | supported | Matrix expansion not observed in Desktop (G51) |
 | Slicers (list, dropdown, tiles, range, relative date, button, text) | supported | supported | |
 | Text boxes, shapes, buttons, images, page navigator | supported | supported | Button looks not compared with Desktop (G52) |
+| Icons (Insert › Icons: 2,177 Lucide icons, EN and FR search, theme or hex colour; `icon.add`) | supported | supported | Stored as an SVG image visual; not opened in Desktop yet, colour fixed at insertion (G147) |
 | Bookmark navigator | supported | not drawn | |
 | Decomposition tree | supported | not drawn | Desktop's scroll steps and some formatting need Desktop (G34) |
 | Maps: map, filled map, shape map, Azure Maps | partial | not drawn | Offline only: countries and Natural Earth places, custom TopoJSON or GeoJSON shape maps; no online tiles (G92) |
@@ -119,7 +147,7 @@ Desktop opens the file without installing anything; BIcraft's renderer draws the
 | BIcraft Histogram, Bullet, Box Plot, Dumbbell | High contrast not checked in Desktop; bin and value caps (G110) |
 | BIcraft Org Chart, Venn, Marimekko, Calendar Heatmap | Org chart images drawn as placeholders by BIcraft's renderer; no drag (G109) |
 | BIcraft Sankey | Cycles left out with a note (G113) |
-| BIcraft Line / Area+, Waterfall+, Gauge / KPI+, Scatter+ | Text format cards seen in Desktop on nine of the fourteen visuals (G119) |
+| BIcraft Line / Area+, Waterfall+, Gauge / KPI+, Scatter+ | Text format cards seen in Desktop on nine of the fourteen visuals (G119); every chart-pack visual takes every colour it draws in its format pane, with gridlines, plot area and outlines where it has them, and BIcraft's Format pane has their cards; a Tooltips well on the Scatter+, Line / Area+, Marimekko, Waterfall+ and Gauge / KPI+; but no colour from a measure (fx) (G151) |
 
 All fourteen write numbers in the report's locale; their names exist in English and French only.
 `bicraft-cli visual export` writes their `.pbiviz` files for Desktop's import; they are not
@@ -164,8 +192,13 @@ CSV are loaded whole in memory (G50).
   and `dax.evaluate`, over stored VertiPaq data or BIcraft's own columnar store, with row-level
   security, calculation groups, visual calculations and report-derived aggregations. Query
   results are compared with the engine's recorded answers on BIcraft's synthetic models (the
-  query, leftover and RLS corpora in [dax-oracle.md](dax-oracle.md)). A few forms are left (G30);
-  visual calculations are checked on tables and matrices only (G71).
+  query, leftover and RLS corpora in [dax-oracle.md](dax-oracle.md)). Visual calculations are checked on tables and matrices only (G71).
+- **Query detail** (G149): `dax.evaluate {detail: true}` (CLI `dax-query --detail`, MCP
+  `evaluate_dax_query {detail}`), the DAX query view's Query detail and each row of the
+  Performance analyzer split a query's time between BIcraft's column-store requests and the rest
+  of its evaluation, and list each request (table, columns, filters pushed into it, rows scanned
+  and returned, time, cache hit), with the rows handed to the evaluation. BIcraft's own
+  measurements of its own engine ([mcp.md](mcp.md#query-detail)).
 - **M** (`crates/data`, `crates/mlang`): the language, a lazy evaluator with caps on depth, steps,
   rows and bytes, the library recorded against Desktop's M engine (every recorded signature
   agrees; the functions Desktop has and BIcraft lacks are counted in

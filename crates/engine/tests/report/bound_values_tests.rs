@@ -500,3 +500,257 @@ fn matrices_differing_only_in_expansion_get_their_own_data() {
         );
     }
 }
+
+/// A constant line whose value is a measure (`visual.analytics {value_measure}`, the PBIR
+/// `y1AxisReferenceLine.value` as a `Measure` expression): written as Desktop writes it, read
+/// back, and its value evaluated in the visual's filter context (not per category) into the
+/// snapshot's reference line, which the renderer draws as a literal one.
+#[test]
+fn constant_lines_follow_a_measure() {
+    let mut s = model();
+    let r = run(
+        &mut s,
+        "visual.add",
+        json!({"page": "Main", "visual_type": "clusteredColumnChart", "x": 0, "y": 0, "width": 400, "height": 200,
+               "fields": [{"role": "Category", "field": "Sales[Category]"}, {"role": "Y", "field": "[Spend]"}]}),
+    );
+    let name = r["visual"].as_str().unwrap().to_string();
+    run(
+        &mut s,
+        "visual.analytics",
+        json!({"page": "Main", "visual": name,
+               "lines": [{"kind": "constant", "value_measure": "[Spend]", "color": "#C62828"}]}),
+    );
+    let v = s
+        .report
+        .as_ref()
+        .unwrap()
+        .pages
+        .iter()
+        .flat_map(|p| &p.visuals)
+        .find(|v| v.name == name)
+        .unwrap()
+        .clone();
+    let entry = &v.visual_extra["objects"]["y1AxisReferenceLine"][0];
+    assert_eq!(
+        entry["properties"]["value"]["expr"]["Measure"]["Property"], "Spend",
+        "{entry}"
+    );
+    let got = run(&mut s, "visual.props", json!({"page": "Main", "visual": name}));
+    let text = got.to_string();
+    assert!(text.contains("\"value_measure\":\"[Spend]\""), "{text}");
+    // the whole visual's Spend: 500 + 100 + 600 + 150 + 80 + 20
+    let snap = visual(&s, &name);
+    let line = &snap["format"]["reference_lines"][0];
+    assert_eq!(line["value"].as_f64(), Some(1450.0), "{snap}");
+    assert!(snap.get("preview_reason").is_none(), "{snap}");
+    // a number and a measure together are refused; a measure on another kind too
+    assert!(
+        s.execute(
+            "visual.analytics",
+            &json!({"page": "Main", "visual": name,
+                    "lines": [{"kind": "constant", "value": 3, "value_measure": "[Spend]"}]})
+        )
+        .is_err()
+    );
+    assert!(
+        s.execute(
+            "visual.analytics",
+            &json!({"page": "Main", "visual": name,
+                    "lines": [{"kind": "average", "value_measure": "[Spend]"}]})
+        )
+        .is_err()
+    );
+}
+
+/// R47: a constant line bound to a measure on a visual with a measure filter is evaluated over
+/// the categories the filter keeps (the visual's filter context), not blank: the filter fails on
+/// the visual's grand total, so evaluating it there dropped the one row.
+#[test]
+fn bound_lines_follow_the_visuals_measure_filters() {
+    let mut s = model();
+    let r = run(
+        &mut s,
+        "visual.add",
+        json!({"page": "Main", "visual_type": "clusteredColumnChart", "x": 0, "y": 0, "width": 400, "height": 200,
+               "fields": [{"role": "Category", "field": "Sales[Category]"}, {"role": "Y", "field": "[Spend]"}]}),
+    );
+    let name = r["visual"].as_str().unwrap().to_string();
+    run(
+        &mut s,
+        "visual.filter",
+        json!({"page": "Main", "visual": name, "field": "[Spend]", "op": "<=", "value": 200}),
+    );
+    run(
+        &mut s,
+        "visual.analytics",
+        json!({"page": "Main", "visual": name,
+               "lines": [{"kind": "constant", "value_measure": "[Spend]", "color": "#C62828"}]}),
+    );
+    // the categories kept: Fuel 80 and Toys 20 (Rent 1100 and Food 250 are over 200)
+    let snap = visual(&s, &name);
+    let line = &snap["format"]["reference_lines"][0];
+    assert_eq!(line["value"].as_f64(), Some(100.0), "{snap}");
+    // on a date axis: the days with 100, 80 and 20 are kept
+    let r = run(
+        &mut s,
+        "visual.add",
+        json!({"page": "Main", "visual_type": "lineChart", "x": 0, "y": 220, "width": 400, "height": 200,
+               "fields": [{"role": "Category", "field": "Sales[Date]"}, {"role": "Y", "field": "[Spend]"}]}),
+    );
+    let dated = r["visual"].as_str().unwrap().to_string();
+    run(
+        &mut s,
+        "visual.filter",
+        json!({"page": "Main", "visual": dated, "field": "[Spend]", "op": "<=", "value": 100}),
+    );
+    run(
+        &mut s,
+        "visual.analytics",
+        json!({"page": "Main", "visual": dated,
+               "lines": [{"kind": "constant", "value_measure": "[Spend]", "color": "#C62828"}]}),
+    );
+    let snap = visual(&s, &dated);
+    assert_eq!(
+        snap["format"]["reference_lines"][0]["value"].as_f64(),
+        Some(200.0),
+        "{snap}"
+    );
+}
+
+/// R47 on a hierarchy: an axis bound to a hierarchy's top level (Desktop's binding, the other
+/// levels drilled out) keeps the categories its measure filter passes at that level.
+#[test]
+fn bound_lines_follow_measure_filters_on_a_hierarchy_axis() {
+    let mut s = model();
+    run(
+        &mut s,
+        "hierarchy.add",
+        json!({"table": "Sales", "name": "Spending", "levels": ["Category", "Date"]}),
+    );
+    let r = run(
+        &mut s,
+        "visual.add",
+        json!({"page": "Main", "visual_type": "clusteredColumnChart", "x": 0, "y": 0, "width": 400, "height": 200,
+               "fields": []}),
+    );
+    let name = r["visual"].as_str().unwrap().to_string();
+    run(
+        &mut s,
+        "visual.bind_hierarchy",
+        json!({"page": "Main", "visual": name, "role": "Category", "table": "Sales", "hierarchy": "Spending"}),
+    );
+    run(
+        &mut s,
+        "visual.bind",
+        json!({"page": "Main", "visual": name, "role": "Y", "field": "[Spend]"}),
+    );
+    run(
+        &mut s,
+        "visual.filter",
+        json!({"page": "Main", "visual": name, "field": "[Spend]", "op": "<=", "value": 200}),
+    );
+    run(
+        &mut s,
+        "visual.analytics",
+        json!({"page": "Main", "visual": name,
+               "lines": [{"kind": "constant", "value_measure": "[Spend]", "color": "#C62828"}]}),
+    );
+    // by category, Fuel 80 and Toys 20 pass (by day, Food's 100 and 150 would pass too)
+    let snap = visual(&s, &name);
+    assert_eq!(
+        snap["format"]["reference_lines"][0]["value"].as_f64(),
+        Some(100.0),
+        "{snap}"
+    );
+}
+
+/// An axis bound set by a measure (`valueAxis.start` / `end` as a Measure expr, the format
+/// pane's fx, G146 from the Plant template) is written, read back and evaluated in the visual's
+/// filters into the snapshot's axis range.
+#[test]
+fn axis_bounds_follow_a_measure() {
+    let mut s = model();
+    let r = run(
+        &mut s,
+        "visual.add",
+        json!({"page": "Main", "visual_type": "clusteredColumnChart", "x": 0, "y": 0, "width": 400, "height": 200,
+               "fields": [{"role": "Category", "field": "Sales[Category]"}, {"role": "Y", "field": "[Spend]"}]}),
+    );
+    let name = r["visual"].as_str().unwrap().to_string();
+    run(
+        &mut s,
+        "visual.axis",
+        json!({"page": "Main", "visual": name, "axis": "y", "max_measure": "[Spend]", "min": 0}),
+    );
+    let v = s
+        .report
+        .as_ref()
+        .unwrap()
+        .pages
+        .iter()
+        .flat_map(|p| &p.visuals)
+        .find(|v| v.name == name)
+        .unwrap()
+        .clone();
+    let props = &v.visual_extra["objects"]["valueAxis"][0]["properties"];
+    assert_eq!(props["end"]["expr"]["Measure"]["Property"], "Spend", "{props}");
+    let got = run(&mut s, "visual.props", json!({"page": "Main", "visual": name})).to_string();
+    assert!(got.contains("\"max_measure\":\"[Spend]\""), "{got}");
+    // the whole visual's Spend, as the range's end
+    let snap = visual(&s, &name);
+    assert_eq!(snap["format"]["y_axis"]["max"].as_f64(), Some(1450.0), "{snap}");
+    assert_eq!(snap["format"]["y_axis"]["min"].as_f64(), Some(0.0), "{snap}");
+    // a number and a measure for the same bound are refused, a column too
+    for bad in [
+        json!({"max": 3, "max_measure": "[Spend]"}),
+        json!({"min_measure": "Sales[Category]"}),
+    ] {
+        let mut p = json!({"page": "Main", "visual": name, "axis": "y"});
+        for (k, x) in bad.as_object().unwrap() {
+            p[k] = x.clone();
+        }
+        assert!(s.execute("visual.axis", &p).is_err(), "{p}");
+    }
+}
+
+/// G146: a new card's reference labels (`referenceLabel.value`, a measure; its title from
+/// `referenceLabelTitle.titleText`, else the measure's name; its detail from
+/// `referenceLabelDetail.detailValue`) are evaluated in the card's filter context and given to
+/// the renderer as `format.card.reference_labels`.
+#[test]
+fn new_card_reference_labels_are_evaluated() {
+    let mut s = model();
+    let r = run(
+        &mut s,
+        "visual.add",
+        json!({"page": "Main", "visual_type": "cardVisual", "x": 0, "y": 0, "width": 400, "height": 200,
+               "fields": [{"role": "Data", "field": "[Spend]"}]}),
+    );
+    let card = r["visual"].as_str().map(str::to_string).unwrap_or_default();
+    run(
+        &mut s,
+        "visual.format",
+        json!({"page": "Main", "visual": card, "objects": [
+            {"object": "referenceLabel", "property": "value", "value": measure("Share")},
+            {"object": "referenceLabelTitle", "property": "titleText", "value": "of all spending"},
+            {"object": "referenceLabelDetail", "property": "detailValue", "value": measure("Period")}]}),
+    );
+    let snap = visual(&s, &card);
+    let labels = &snap["format"]["card"]["reference_labels"];
+    assert_eq!(labels[0]["title"], "of all spending", "{snap}");
+    assert_eq!(labels[0]["value"], "100.0 %", "{snap}");
+    assert_eq!(labels[0]["detail"], "January 2024", "{snap}");
+    // without a title of its own, the label is titled with its measure's name
+    run(
+        &mut s,
+        "visual.format",
+        json!({"page": "Main", "visual": card, "objects": [
+            {"object": "referenceLabelTitle", "property": "titleText", "value": null}]}),
+    );
+    let snap = visual(&s, &card);
+    assert_eq!(
+        snap["format"]["card"]["reference_labels"][0]["title"], "Share",
+        "{snap}"
+    );
+}

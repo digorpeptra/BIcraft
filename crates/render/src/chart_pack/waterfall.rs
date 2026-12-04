@@ -12,13 +12,16 @@
 use serde_json::{Value, json};
 
 use super::{
-    Out, PAD, cell_label, cell_num, cell_text, est, fit, highlighted, is_fr, line, look_of, opt_bool,
-    opt_color, opt_num, opt_num_or_none, options_of, rows_of, text, text_in,
+    GRID_STYLES, Out, PAD, axis_ink, cell_label, cell_num, cell_text, est, fit, grid_line, highlighted,
+    is_fr, line, look_of, opt_bool, opt_color, opt_enum, opt_num, opt_num_or_none, options_of, outlined,
+    plot_back, rows_of, styled_line, text, text_in,
 };
 use crate::data::{Ctx, Dataset};
 use crate::look::{Look, dim, mix, part};
 use crate::own_hits::{Target, num_text, role_col, tip_line, word};
-use crate::spec::{TextOpts, domain, dressed, fmt_auto, fmt_fixed, local_num, tick_decimals, unit_text};
+use crate::spec::{
+    Prim, TextOpts, domain, dressed, fmt_auto, fmt_fixed, local_num, r2, tick_decimals, unit_text,
+};
 
 /// Most rows read.
 pub const MAX_ROWS: usize = 1000;
@@ -309,12 +312,12 @@ fn items_of(input: &Value, o: &Value, fr: bool) -> Vec<Item> {
     items
 }
 
-/// The fill of an item.
-fn fill_of(k: &Look, o: &Value, it: &Item) -> String {
+/// The fill of an item (a step's colour by sign from a measure, row by row, when one is bound).
+fn fill_of(input: &Value, k: &Look, o: &Value, it: &Item) -> String {
     let total = opt_color(o, "totalFill", &k.color(0));
     match it.kind {
         "total" => return total,
-        "sub" => return mix(&total, "#FFFFFF", 0.35),
+        "sub" => return opt_color(o, "subtotalFill", &mix(&total, "#FFFFFF", 0.35)),
         _ => {}
     }
     match o.get("colorBy").and_then(Value::as_str) {
@@ -328,13 +331,61 @@ fn fill_of(k: &Look, o: &Value, it: &Item) -> String {
             }
         }
         _ => {
-            if it.value >= 0.0 {
+            let key = if it.value >= 0.0 {
+                "colors.increase"
+            } else {
+                "colors.decrease"
+            };
+            if let Some(c) = super::fill_at(input, key, it.row) {
+                c
+            } else if it.value >= 0.0 {
                 opt_color(o, "increaseFill", INCREASE)
             } else {
                 opt_color(o, "decreaseFill", DECREASE)
             }
         }
     }
+}
+
+/// The Data labels card's background (`labelBackground`, `labelBackgroundColor`, white by
+/// default, `labelBackgroundTransparency` in percent), when it is on: (colour, opacity).
+fn label_back(o: &Value) -> Option<(String, f64)> {
+    opt_bool(o, "labelBackground", false).then(|| {
+        (
+            opt_color(o, "labelBackgroundColor", "#FFFFFF"),
+            r2(1.0 - opt_num(o, "labelBackgroundTransparency", 0.0, 100.0, 0.0) / 100.0),
+        )
+    })
+}
+
+/// Puts the label background `back` behind the value label at `at`: a box 8 px beyond its
+/// estimated width and 3 px above and below it, its corners rounded 3 px, as BIcraft draws a
+/// label background on Power BI's own charts.
+fn back_label(prims: &mut Vec<Prim>, at: usize, back: &(String, f64)) {
+    let Some(Prim::Text {
+        x,
+        y,
+        text: s,
+        size,
+        anchor,
+        ..
+    }) = prims.get(at)
+    else {
+        return;
+    };
+    let w = est(s, *size) + 16.0;
+    let h = size + 6.0;
+    let x0 = match *anchor {
+        "start" => x - 8.0,
+        "end" => x - w + 8.0,
+        _ => x - w / 2.0,
+    };
+    let mut chip = super::rect(x0, y - h / 2.0, w, h, &back.0, back.1);
+    if let Prim::Rect { deco, .. } = &mut chip {
+        deco.rx = 3.0;
+        deco.role = "pill";
+    }
+    prims.insert(at, chip);
 }
 
 /// The label of an item for the label mode (`value`, `percent`, `both`, `none`).
@@ -365,13 +416,33 @@ fn label_of(input: &Value, it: &Item, mode: &str, fr: bool, t: &TextOpts, max_ab
     v
 }
 
+/// A field's name as an axis title takes it (its first 80 characters; empty when not a text).
+fn title_text(v: Option<&Value>) -> String {
+    v.and_then(Value::as_str)
+        .map(|s| s.chars().take(80).collect())
+        .unwrap_or_default()
+}
+
+/// The value axis title: the measures' names, joined by commas.
+fn measure_title(input: &Value) -> String {
+    let names = input.get("names").and_then(Value::as_array);
+    let list: Vec<String> = names
+        .into_iter()
+        .flatten()
+        .take(MAX_MEASURES)
+        .map(|n| title_text(Some(n)))
+        .filter(|s| !s.is_empty())
+        .collect();
+    list.join(", ")
+}
+
 fn item_hit(i: usize, it: &Item) -> Value {
     json!({"item": i, "kind": it.kind, "label": it.label, "value": it.value, "start": it.start,
            "end": it.end, "measure": it.measure})
 }
 
-/// Lays out `{rows: [[category, group, subtotal, target, value…]], names, formats, options}` in
-/// a `w`×`h` visual.
+/// Lays out `{rows: [[category, group, subtotal, target, value…]], names, categoryName, formats,
+/// options}` in a `w`×`h` visual.
 pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let o = options_of(input);
     let k = look_of(input);
@@ -398,6 +469,20 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let tcat = text_in(input, "x", k.tick, k.text);
     let tval = text_in(input, "y", k.tick, k.text);
     let (show_x, show_y) = (tcat.shown(true), tval.shown(true));
+    // the axis titles, drawn when their card's Title switch is on: the category field's name and
+    // the measures' names
+    let tcat_title = text_in(input, "xTitle", k.tick, k.text);
+    let tval_title = text_in(input, "yTitle", k.tick, k.text);
+    let cat_title = if tcat_title.shown(false) {
+        title_text(input.get("categoryName"))
+    } else {
+        String::new()
+    };
+    let val_title = if tval_title.shown(false) {
+        measure_title(input)
+    } else {
+        String::new()
+    };
     let size = tl.set.size;
     let mode_set = o
         .get("labelMode")
@@ -414,6 +499,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     };
     let horizontal = o.get("orientation").and_then(Value::as_str) == Some("horizontal");
     let connectors = opt_bool(o, "showConnectors", true);
+    let back = label_back(o);
     let lit = highlighted(input);
     let mut levels: Vec<f64> = Vec::new();
     for it in &items {
@@ -467,7 +553,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             header.push_str(&format!(" ({})", pct_text(diff / target.abs(), fr)));
         }
     }
-    let top = PAD + if header.is_empty() { 0.0 } else { k.name + 8.0 };
+    let mut top = PAD + if header.is_empty() { 0.0 } else { k.name + 8.0 };
     if !header.is_empty() {
         let s = fit(&header, k.name, w - 2.0 * PAD);
         if !s.is_empty() {
@@ -475,15 +561,64 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 -1,
                 json!({"kind": "variance", "value": fin - target, "total": fin, "target": target}),
             );
+            let ink = opt_color(o, "varianceColor", k.label);
             out.prims
-                .push(text(w - PAD, PAD + k.name / 2.0 + 1.0, s, k.name, k.label, "end"));
+                .push(text(w - PAD, PAD + k.name / 2.0 + 1.0, s, k.name, &ink, "end"));
         }
     }
+    // the title of the axis along the side (the value axis upright, the categories lying) on a
+    // row of its own above the plot, the other one's centred under the axis's labels
+    let (up_title, up_t, down_title, down_t) = if horizontal {
+        (&cat_title, &tcat_title, &val_title, &tval_title)
+    } else {
+        (&val_title, &tval_title, &cat_title, &tcat_title)
+    };
+    if !up_title.is_empty() {
+        let grow = (up_t.set.size - k.tick).max(0.0);
+        let s = fit(up_title, up_t.set.size, w - 2.0 * PAD);
+        if !s.is_empty() {
+            out.prims.push(dressed(
+                text(PAD, top + 6.0 + grow / 2.0, s, up_t.set.size, k.text, "start"),
+                up_t,
+            ));
+        }
+        top += 16.0 + grow;
+    }
+    let down_row = if down_title.is_empty() {
+        0.0
+    } else {
+        14.0 + (down_t.set.size - k.tick).max(0.0)
+    };
+    let down_text = |prims: &mut Vec<crate::spec::Prim>, x0: f64, x1: f64| {
+        let s = if down_title.is_empty() {
+            String::new()
+        } else {
+            fit(down_title, down_t.set.size, x1 - x0)
+        };
+        if !s.is_empty() {
+            prims.push(dressed(
+                text(
+                    (x0 + x1) / 2.0,
+                    h - PAD - down_row / 2.0,
+                    s,
+                    down_t.set.size,
+                    k.text,
+                    "middle",
+                ),
+                down_t,
+            ));
+        }
+    };
     let n = items.len();
     let pills = if k.pills { 10.0 } else { 0.0 };
     let lw = |s: &str| est(s, size) + pills;
     let target_fill = opt_color(o, "targetFill", k.label);
-    let target_w = if k.minimal() { 2.0 } else { 3.0 };
+    let target_w = opt_num(o, "targetWidth", 1.0, 10.0, if k.minimal() { 2.0 } else { 3.0 });
+    let target_style = opt_enum(o, "targetStyle", GRID_STYLES, "solid");
+    let connector = opt_color(o, "connectorColor", k.axis);
+    let axis = axis_ink(o, &k);
+    // a bar's share of its slot (`barWidth`, in percent)
+    let bar_share = opt_num(o, "barWidth", 10.0, 100.0, if k.minimal() { 60.0 } else { 68.0 }) / 100.0;
     if !horizontal {
         let mut gutter: f64 = 0.0;
         for t in ticks.iter().filter(|_| show_y) {
@@ -492,16 +627,18 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         let x0 = PAD + gutter + 6.0;
         let x1 = w - PAD;
         let y0 = top + if mode == "none" { 4.0 } else { size + 8.0 };
-        let y1 = h - PAD - if show_x { tcat.set.size } else { 0.0 } - 6.0;
+        let y1 = h - PAD - if show_x { tcat.set.size } else { 0.0 } - 6.0 - down_row;
         let pw = x1 - x0;
         let ph = y1 - y0;
         if !(pw >= 20.0 && ph >= 20.0) {
             return out;
         }
+        down_text(&mut out.prims, x0, x1);
         let y_of = |v: f64| y1 - ((v - dom.lo) / span) * ph;
+        plot_back(&mut out.prims, o, x0, y0, pw, ph);
         for (t, s) in dom.ticks.iter().zip(&ticks) {
             let y = y_of(*t);
-            out.prims.push(line(x0, y, x1, y, k.grid, 1.0));
+            grid_line(&mut out.prims, o, &k, x0, y, x1, y);
             if show_y {
                 out.prims.push(dressed(
                     text(x0 - 4.0, y, s.clone(), tval.set.size, k.text, "end"),
@@ -510,14 +647,14 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             }
         }
         let slot = pw / n as f64;
-        let bw = slot * if k.minimal() { 0.6 } else { 0.68 };
+        let bw = slot * bar_share;
         for (i, (it, s)) in items.iter().zip(&labels).enumerate() {
             let cx = x0 + slot * (i as f64 + 0.5);
             let a = y_of(it.start);
             let b = y_of(it.end);
             let y = a.min(b);
             let bh = (a - b).abs().max(1.0);
-            let fill = fill_of(&k, o, it);
+            let fill = fill_of(input, &k, o, it);
             let sq = if it.kind == "step" {
                 ""
             } else if it.value >= 0.0 {
@@ -526,19 +663,22 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 "t"
             };
             out.hit(it.row, item_hit(i, it));
-            let mark = k.bar(cx - bw / 2.0, y, bw, bh, &fill, sq);
+            let mark = outlined(k.bar(cx - bw / 2.0, y, bw, bh, &fill, sq), o, &k);
             let step = it.kind == "step";
             out.prims.push(if lit && step { dim(mark) } else { mark });
             if let Some(hv) = part(it.value, it.hl.filter(|_| lit && step)) {
                 let c = y_of(it.start + hv);
                 out.hit(it.row, item_hit(i, it));
-                out.prims
-                    .push(k.bar(cx - bw / 2.0, a.min(c), bw, (a - c).abs().max(1.0), &fill, ""));
+                out.prims.push(outlined(
+                    k.bar(cx - bw / 2.0, a.min(c), bw, (a - c).abs().max(1.0), &fill, ""),
+                    o,
+                    &k,
+                ));
             }
             if connectors && i + 1 < n {
                 let ly = y_of(it.end);
                 out.prims
-                    .push(line(cx + bw / 2.0, ly, cx + slot - bw / 2.0, ly, k.axis, 1.0));
+                    .push(line(cx + bw / 2.0, ly, cx + slot - bw / 2.0, ly, &connector, 1.0));
             }
             if !s.is_empty() && lw(s) <= slot {
                 let at = if it.value >= 0.0 {
@@ -548,6 +688,9 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 };
                 if let Some(q) = out.prims.get_mut(at) {
                     *q = dressed(q.clone(), &tl);
+                }
+                if let Some(bk) = &back {
+                    back_label(&mut out.prims, at, bk);
                 }
             }
             let name = if show_x {
@@ -571,18 +714,18 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             if has_target && i == n - 1 {
                 let ty = y_of(target);
                 out.hit(-1, json!({"kind": "target", "value": target, "total": fin}));
-                out.prims.push(line(
-                    cx - bw / 2.0 - 4.0,
-                    ty,
-                    cx + bw / 2.0 + 4.0,
-                    ty,
+                styled_line(
+                    &mut out.prims,
+                    (cx - bw / 2.0 - 4.0, ty),
+                    (cx + bw / 2.0 + 4.0, ty),
                     &target_fill,
                     target_w,
-                ));
+                    target_style,
+                );
             }
         }
         let zy = y_of(0.0);
-        out.prims.push(line(x0, zy, x1, zy, k.axis, 1.0));
+        out.prims.push(line(x0, zy, x1, zy, &axis, 1.0));
         return out;
     }
     // horizontal: the steps top to bottom, the values along x
@@ -599,16 +742,18 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let x0 = PAD + gutter + 6.0;
     let x1 = w - PAD - if right > 0.0 { right + 6.0 } else { 0.0 };
     let y0 = top + 2.0;
-    let y1 = h - PAD - if show_y { tval.set.size } else { 0.0 } - 6.0;
+    let y1 = h - PAD - if show_y { tval.set.size } else { 0.0 } - 6.0 - down_row;
     let pw = x1 - x0;
     let ph = y1 - y0;
     if !(pw >= 20.0 && ph >= 20.0) {
         return out;
     }
+    down_text(&mut out.prims, x0, x1);
     let x_of = |v: f64| x0 + ((v - dom.lo) / span) * pw;
+    plot_back(&mut out.prims, o, x0, y0, pw, ph);
     for (t, s) in dom.ticks.iter().zip(&ticks) {
         let x = x_of(*t);
-        out.prims.push(line(x, y0, x, y1, k.grid, 1.0));
+        grid_line(&mut out.prims, o, &k, x, y0, x, y1);
         let half = est(s, tval.set.size) / 2.0;
         if show_y {
             out.prims.push(dressed(
@@ -625,14 +770,14 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         }
     }
     let slot = ph / n as f64;
-    let bh = slot * if k.minimal() { 0.6 } else { 0.68 };
+    let bh = slot * bar_share;
     for (i, (it, s)) in items.iter().zip(&labels).enumerate() {
         let cy = y0 + slot * (i as f64 + 0.5);
         let a = x_of(it.start);
         let b = x_of(it.end);
         let x = a.min(b);
         let bw = (a - b).abs().max(1.0);
-        let fill = fill_of(&k, o, it);
+        let fill = fill_of(input, &k, o, it);
         let sq = if it.kind == "step" {
             ""
         } else if it.value >= 0.0 {
@@ -641,19 +786,22 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             "r"
         };
         out.hit(it.row, item_hit(i, it));
-        let mark = k.bar(x, cy - bh / 2.0, bw, bh, &fill, sq);
+        let mark = outlined(k.bar(x, cy - bh / 2.0, bw, bh, &fill, sq), o, &k);
         let step = it.kind == "step";
         out.prims.push(if lit && step { dim(mark) } else { mark });
         if let Some(hv) = part(it.value, it.hl.filter(|_| lit && step)) {
             let c = x_of(it.start + hv);
             out.hit(it.row, item_hit(i, it));
-            out.prims
-                .push(k.bar(a.min(c), cy - bh / 2.0, (a - c).abs().max(1.0), bh, &fill, ""));
+            out.prims.push(outlined(
+                k.bar(a.min(c), cy - bh / 2.0, (a - c).abs().max(1.0), bh, &fill, ""),
+                o,
+                &k,
+            ));
         }
         if connectors && i + 1 < n {
             let lx = x_of(it.end);
             out.prims
-                .push(line(lx, cy + bh / 2.0, lx, cy + slot - bh / 2.0, k.axis, 1.0));
+                .push(line(lx, cy + bh / 2.0, lx, cy + slot - bh / 2.0, &connector, 1.0));
         }
         // a rise's label after its bar's end; a fall's before its bar, inside the plot so it
         // keeps clear of the category names, else after the bar's other end
@@ -671,6 +819,9 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             if let Some(q) = at.and_then(|at| out.prims.get_mut(at)) {
                 *q = dressed(q.clone(), &tl);
             }
+            if let (Some(at), Some(bk)) = (at, &back) {
+                back_label(&mut out.prims, at, bk);
+            }
         }
         let name = if show_x {
             fit(&it.label, tcat.set.size, gutter + 2.0)
@@ -686,18 +837,18 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         if has_target && i == n - 1 {
             let tx = x_of(target);
             out.hit(-1, json!({"kind": "target", "value": target, "total": fin}));
-            out.prims.push(line(
-                tx,
-                cy - bh / 2.0 - 4.0,
-                tx,
-                cy + bh / 2.0 + 4.0,
+            styled_line(
+                &mut out.prims,
+                (tx, cy - bh / 2.0 - 4.0),
+                (tx, cy + bh / 2.0 + 4.0),
                 &target_fill,
                 target_w,
-            ));
+                target_style,
+            );
         }
     }
     let zx = x_of(0.0);
-    out.prims.push(line(zx, y0, zx, y1, k.axis, 1.0));
+    out.prims.push(line(zx, y0, zx, y1, &axis, 1.0));
     out
 }
 
@@ -778,6 +929,9 @@ pub(crate) fn targets(input: &Value, out: &Out, ds: &Dataset, ctx: &Ctx<'_>) -> 
                 let start = num(h, "start");
                 if start != 0.0 && start.is_finite() {
                     tip.push((word(ctx, "Change", "Variation"), pct_text(v / start.abs(), fr)));
+                }
+                if let Some(r) = row {
+                    tip.extend(super::tooltip_lines(ds, r, ctx));
                 }
             }
             "sub" | "total" => {

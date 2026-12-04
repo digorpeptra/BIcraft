@@ -76,6 +76,10 @@ which is not installed on the test machine).
 A server error is the M error `MySQL: <code> (<SQLSTATE>): <message>` (a `DataSource.Error`,
 catchable with `try`); SQLSTATE class `28` or error 1045 is a credentials error.
 
+The rows of the first result set are handed over as they arrive, in chunks of 65,536
+(`Source::fetch_chunked`, see [data-sources.md](data-sources.md) "Interface"), so a refresh never
+holds the whole answer; a chunk the receiver refuses ends the read and the connection is dropped.
+
 **Hostile answers.** A payload (its 16 MiB packets joined) is at most 512 MiB and a value
 256 MiB; every length and every sequence id is checked before it is used, and buffers grow only
 with bytes that arrived; a result over the evaluator's `max_rows` is an error; an answer out of

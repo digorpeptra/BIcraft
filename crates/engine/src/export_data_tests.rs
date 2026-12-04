@@ -343,6 +343,333 @@ fn row_limits_are_enforced() {
     assert_eq!(read_xlsx(&out).len(), 40_001);
 }
 
+/// A table `name` of `rows` rows: `K` the numbers 0..rows in a scrambled order (each once), `T`
+/// one of seven texts, `G` one of thirteen numbers or blank (one row in fifty).
+fn add_scrambled(s: &mut Session, name: &str, rows: u32) {
+    let m = format!(
+        "let n = List.Numbers(0, {rows}) in Table.FromColumns({{\
+         List.Transform(n, each Number.Mod(_ * 7919, {rows})), \
+         List.Transform(n, each \"t\" & Text.From(Number.Mod(_ * 3, 7))), \
+         List.Transform(n, each if Number.Mod(_, 50) = 0 then null else Number.Mod(_ * 5, 13))}}, \
+         {{\"K\", \"T\", \"G\"}})"
+    );
+    run(
+        s,
+        "table.add",
+        json!({"name": name, "partition": {"source_type": "m", "expression": m}}),
+    );
+    for (c, t) in [("K", "int64"), ("T", "string"), ("G", "int64")] {
+        run(s, "column.add", json!({"table": name, "name": c, "data_type": t}));
+    }
+}
+
+/// The rows of [`add_scrambled`] as (K, T, G) strings, in table order.
+fn scrambled(rows: u32) -> Vec<(u32, String, Option<u32>)> {
+    (0..rows)
+        .map(|i| {
+            let g = (i % 50 != 0).then_some((i * 5) % 13);
+            (
+                ((u64::from(i) * 7919) % u64::from(rows)) as u32,
+                format!("t{}", (i * 3) % 7),
+                g,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn an_export_past_the_grouping_caps_writes_the_first_rows_in_the_visual_order() {
+    // 60,000 distinct rows: more than the row-by-row evaluator groups in tests (50,000) and the
+    // general evaluator's 20,000 combinations, which refused the export before
+    let mut s = shop();
+    add_scrambled(&mut s, "Huge", 60_000);
+    let v = add_visual(
+        &mut s,
+        "tableEx",
+        json!([{"role": "Values", "field": "Huge[T]"}, {"role": "Values", "field": "Huge[K]"}]),
+    );
+    let out = tmp("huge.csv");
+    let r = run(
+        &mut s,
+        "visual.export_data",
+        json!({"visual": v, "out": out.display().to_string()}),
+    );
+    assert_eq!(
+        (r["rows"].as_u64(), r["truncated"].as_bool()),
+        (Some(30_000), Some(true)),
+        "{r}"
+    );
+    // the rows past the counting cap are not counted, and the answer says so
+    assert!(r["total_rows"].is_null(), "{r}");
+    assert!(r["warnings"][0].as_str().unwrap().contains("more than"), "{r}");
+    // the visual's order: T, then K (its grouping columns in field order)
+    let mut want: Vec<(String, u32)> = scrambled(60_000).into_iter().map(|(k, t, _)| (t, k)).collect();
+    want.sort();
+    let csv = read_csv(&out);
+    let body: Vec<(String, u32)> = csv[1..]
+        .iter()
+        .map(|r| (r[0].clone(), r[1].parse().unwrap()))
+        .collect();
+    assert_eq!(body.len(), 30_000);
+    assert!(body == want[..30_000], "the first rows differ");
+    // a saved sort: K descending; XLSX takes every row, none left out
+    run(
+        &mut s,
+        "visual.set_sort",
+        json!({"page": "Main", "visual": v, "field": "Huge[K]", "direction": "desc"}),
+    );
+    let out = tmp("huge.xlsx");
+    let r = run(
+        &mut s,
+        "visual.export_data",
+        json!({"visual": v, "out": out.display().to_string()}),
+    );
+    assert_eq!(
+        (
+            r["rows"].as_u64(),
+            r["truncated"].as_bool(),
+            r["total_rows"].as_u64()
+        ),
+        (Some(60_000), Some(false), Some(60_000)),
+        "{r}"
+    );
+    let x = read_xlsx(&out);
+    let ks: Vec<u32> = x[1..].iter().map(|r| r[1].parse().unwrap()).collect();
+    assert!(ks.windows(2).all(|w| w[0] > w[1]), "not K descending");
+}
+
+#[test]
+fn a_columns_only_export_writes_the_rows_the_visual_shows() {
+    // duplicates, blanks, text and a saved sort: the export's first rows are the visual's
+    let mut s = shop();
+    add_scrambled(&mut s, "Mixed", 3_000);
+    let v = add_visual(
+        &mut s,
+        "tableEx",
+        json!([{"role": "Values", "field": "Mixed[G]"}, {"role": "Values", "field": "Mixed[T]"}]),
+    );
+    run(
+        &mut s,
+        "visual.set_sort",
+        json!({"page": "Main", "visual": v, "field": "Mixed[T]", "direction": "desc"}),
+    );
+    run(
+        &mut s,
+        "visual.filter",
+        json!({"page": "Main", "visual": v, "field": "Mixed[T]", "not_in": ["t3"]}),
+    );
+    let d = shown(&s, &v);
+    assert_eq!(d["status"], "ok", "{d}");
+    let want: Vec<Vec<String>> = d["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r.as_array().unwrap().iter().map(cell_text).collect())
+        .collect();
+    // (G, T) pairs: at most 14 × 6 of them, every one shown
+    assert!(want.len() > 20 && !d["truncated"].as_bool().unwrap(), "{d}");
+    let out = tmp("mixed.csv");
+    let r = run(
+        &mut s,
+        "visual.export_data",
+        json!({"visual": v, "out": out.display().to_string()}),
+    );
+    assert_eq!(r["total_rows"].as_u64(), Some(want.len() as u64), "{r}");
+    assert_eq!(read_csv(&out)[1..].to_vec(), want);
+}
+
+/// Adds measure `name` = `dax` to table `table`.
+fn add_measure(s: &mut Session, table: &str, name: &str, dax: &str) {
+    run(
+        s,
+        "measure.add",
+        json!({"table": table, "name": name, "expression": dax}),
+    );
+}
+
+#[test]
+fn an_export_with_a_measure_past_the_grouping_caps_writes_its_first_rows() {
+    // 60,000 groups: more than the row-by-row evaluator groups in tests (50,000) and the general
+    // evaluator's 20,000 combinations, which refused the export before
+    let mut s = shop();
+    add_scrambled(&mut s, "Huge", 60_000);
+    add_measure(&mut s, "Huge", "SumG", "SUM(Huge[G])");
+    let v = add_visual(
+        &mut s,
+        "tableEx",
+        json!([{"role": "Values", "field": "Huge[K]"}, {"role": "Values", "field": "[SumG]"}]),
+    );
+    // each K once with its G; a blank G is a blank sum, a row the visual does not show
+    let mut want: Vec<(u32, u32)> = scrambled(60_000)
+        .into_iter()
+        .filter_map(|(k, _, g)| g.map(|g| (k, g)))
+        .collect();
+    assert_eq!(want.len(), 58_800);
+    // the visual's order: K, its grouping column
+    want.sort();
+    let out = tmp("huge_measure.csv");
+    let r = run(
+        &mut s,
+        "visual.export_data",
+        json!({"visual": v, "out": out.display().to_string()}),
+    );
+    assert_eq!(
+        (r["rows"].as_u64(), r["truncated"].as_bool()),
+        (Some(30_000), Some(true)),
+        "{r}"
+    );
+    assert!(r["warnings"][0].as_str().unwrap().contains("30000"), "{r}");
+    let parse = |csv: &[Vec<String>]| -> Vec<(u32, u32)> {
+        csv.iter()
+            .map(|r| (r[0].parse().unwrap(), r[1].parse().unwrap()))
+            .collect()
+    };
+    let body = parse(&read_csv(&out)[1..]);
+    assert!(body == want[..30_000], "the first rows differ");
+    // sorted by the measure, largest first (ties by K, ascending): every group's sum is needed
+    run(
+        &mut s,
+        "visual.set_sort",
+        json!({"page": "Main", "visual": v, "field": "[SumG]", "direction": "desc"}),
+    );
+    want.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let r = run(
+        &mut s,
+        "visual.export_data",
+        json!({"visual": v, "out": out.display().to_string()}),
+    );
+    assert_eq!(
+        (
+            r["rows"].as_u64(),
+            r["truncated"].as_bool(),
+            r["total_rows"].as_u64()
+        ),
+        (Some(30_000), Some(true), Some(58_800)),
+        "{r}"
+    );
+    let body = parse(&read_csv(&out)[1..]);
+    assert!(body == want[..30_000], "the first rows by the measure differ");
+    // XLSX takes every row, none left out
+    let out = tmp("huge_measure.xlsx");
+    let r = run(
+        &mut s,
+        "visual.export_data",
+        json!({"visual": v, "out": out.display().to_string()}),
+    );
+    assert_eq!(
+        (r["rows"].as_u64(), r["truncated"].as_bool()),
+        (Some(58_800), Some(false)),
+        "{r}"
+    );
+    let body = parse(&read_xlsx(&out)[1..]);
+    assert!(body == want, "the rows by the measure differ");
+}
+
+#[test]
+fn an_export_with_values_writes_the_rows_the_visual_shows() {
+    // the visual's rows as the row-by-row evaluator computes every group of them (the old path
+    // of an export over the general evaluator's cap) against the export's first rows: blank
+    // grouping values, rows of blank measures left out, sorts by a grouping column or a value,
+    // a relationship, an aggregation and a filter
+    let mut s = shop();
+    add_scrambled(&mut s, "Mixed", 3_000);
+    add_measure(&mut s, "Mixed", "SumK", "SUM(Mixed[K])");
+    add_measure(&mut s, "Mixed", "SumG", "SUM(Mixed[G])");
+    add_measure(&mut s, "Mixed", "Rows", "COUNTROWS(Mixed)");
+    let field = |f: &str| json!({"role": "Values", "field": f});
+    // fields, saved sort (field, direction), filtered by Mixed[T]
+    type Case = (Value, Option<(&'static str, &'static str)>, bool);
+    let cases: Vec<Case> = vec![
+        (
+            json!([field("Mixed[T]"), field("Mixed[G]"), field("[SumK]")]),
+            None,
+            false,
+        ),
+        (
+            json!([field("Mixed[T]"), field("Mixed[G]"), field("[SumK]")]),
+            Some(("[SumK]", "asc")),
+            false,
+        ),
+        (
+            json!([field("Mixed[G]"), field("[SumG]")]),
+            Some(("Mixed[G]", "desc")),
+            false,
+        ),
+        (
+            json!([field("Mixed[K]"), field("[SumG]"), field("[Rows]")]),
+            Some(("[Rows]", "desc")),
+            false,
+        ),
+        (json!([field("Mixed[K]"), field("[SumG]")]), None, true),
+        (
+            json!([field("Mixed[T]"), field("Sum(Mixed[G])"), field("[Rows]")]),
+            None,
+            true,
+        ),
+        (
+            json!([
+                field("Product[Category]"),
+                field("Sales[Product]"),
+                field("[Total]")
+            ]),
+            None,
+            false,
+        ),
+        (
+            json!([field("Sales[Product]"), field("[Total]")]),
+            Some(("[Total]", "desc")),
+            false,
+        ),
+    ];
+    crate::preview::set_row_by_row_first(true);
+    for (i, (fields, sort, filtered)) in cases.into_iter().enumerate() {
+        let v = add_visual(&mut s, "tableEx", fields.clone());
+        if let Some((f, dir)) = sort {
+            run(
+                &mut s,
+                "visual.set_sort",
+                json!({"page": "Main", "visual": v, "field": f, "direction": dir}),
+            );
+        }
+        if filtered {
+            run(
+                &mut s,
+                "visual.filter",
+                json!({"page": "Main", "visual": v, "field": "Mixed[T]", "not_in": ["t3"]}),
+            );
+        }
+        let d = shown(&s, &v);
+        assert_eq!(d["status"], "ok", "case {i}: {d}");
+        let want: Vec<Vec<String>> = d["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                r.as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|c| match c.as_str() {
+                        Some(t) if t.starts_with('=') => format!("'{t}"),
+                        _ => cell_text(c),
+                    })
+                    .collect()
+            })
+            .collect();
+        assert!(!want.is_empty(), "case {i}: {d}");
+        let out = tmp(&format!("values{i}.csv"));
+        let r = run(
+            &mut s,
+            "visual.export_data",
+            json!({"visual": v, "out": out.display().to_string()}),
+        );
+        assert_eq!(r["total_rows"], d["total_rows"], "case {i} {fields}: {r}");
+        let csv = read_csv(&out);
+        let got: Vec<Vec<String>> = csv[1..].iter().take(want.len()).cloned().collect();
+        assert_eq!(got, want, "case {i} {fields}");
+    }
+    crate::preview::set_row_by_row_first(false);
+}
+
 #[test]
 fn hostile_and_missing_params_are_errors() {
     let mut s = shop();

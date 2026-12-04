@@ -84,7 +84,9 @@ BIcraft's Power Query evaluator (`crates/data/src/m`) returns errors with the sa
 (`Expression.Error`, `DataFormat.Error`, …) and the same short messages as Power Query, for
 example "The key didn't match any rows in the table.". They are observed by running M queries
 and reading the errors. They are reproduced on purpose: M code can test an error's `[Message]`,
-so a different text would change what a query returns. The privacy firewall's two short
+so a different text would change what a query returns. What BIcraft adds to help (the step
+where an error starts, the cell and value, a suggested fix: [mcp.md](mcp.md) "M error context")
+sits beside the message, in its own fields and words, never inside it. The privacy firewall's two short
 `Formula.Firewall` messages, as Learn's *Behind the scenes of the Data Privacy Firewall* shows
 Desktop raising them, are reproduced for the same reason a user meets them: to recognize the
 refusal and find what it means ([formats/data-sources.md](formats/data-sources.md), *Privacy

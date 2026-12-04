@@ -131,6 +131,10 @@ const COMPUTED_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PreviewLimits {
     pub rows_per_visual: usize,
+    /// Only the first `rows_per_visual` rows are wanted (an export, `export_rows`): a visual of
+    /// grouping columns only keeps the first combinations in its order while it reads the rows,
+    /// instead of grouping every row ([`Eval::top_rows`]).
+    pub top_rows: bool,
     /// Largest table (rows) read: the storage engine's limit for the viewer's visuals
     /// ([`STORAGE_TABLE_ROWS`]), the caller's own cap elsewhere.
     pub table_rows: usize,
@@ -466,6 +470,16 @@ struct State {
     /// The model a visual is evaluated against instead of the session's: a DirectQuery table
     /// read as the groups its source sent back (`preview_dq_agg.rs`), on a state of its own.
     dq_model: Option<Arc<SemanticModel>>,
+    /// DirectQuery tables read with some of their columns only (`preview_dq.rs`), on a state of
+    /// the visual's own: the model columns to read, by lower-cased table name.
+    dq_columns: HashMap<String, Vec<String>>,
+    /// Set when an evaluation asked for a column such a read left out: its result is void.
+    dq_short: bool,
+    /// Those reads, by lower-cased table name.
+    dq_reads: HashMap<String, Arc<dq::Meta>>,
+    /// The column store's requests of the evaluations running now, recorded while a caller asks
+    /// for the query detail (`preview_eval_trace.rs`); `None` otherwise.
+    trace: Option<general::trace::Trace>,
 }
 
 fn hash_of(parts: &[&[u8]]) -> u64 {
@@ -580,6 +594,7 @@ pub(crate) fn column_values(
     let mut st = s.preview.acquire_raw(s);
     let limits = PreviewLimits {
         rows_per_visual: 0,
+        top_rows: false,
         table_rows: max_rows,
         fallback_rows: max_rows,
         budget: Duration::from_secs(60),
@@ -625,6 +640,7 @@ pub(crate) fn distinct_values(
     let mut st = s.preview.acquire(s);
     let limits = PreviewLimits {
         rows_per_visual: 0,
+        top_rows: false,
         table_rows: max_rows,
         fallback_rows: max_rows,
         budget: Duration::from_secs(60),
@@ -717,6 +733,7 @@ pub(crate) fn column_bounds(s: &Session, table: &str, column: &str) -> Option<(f
     let mut st = s.preview.acquire(s);
     let limits = PreviewLimits {
         rows_per_visual: 0,
+        top_rows: false,
         table_rows: MAX_DOMAIN_ROWS,
         fallback_rows: MAX_DOMAIN_ROWS,
         budget: Duration::from_secs(30),
@@ -901,6 +918,7 @@ pub(crate) fn dax_aggregations(s: &Session, p: &Value) -> Result<Value, String> 
         };
         let limits = PreviewLimits {
             rows_per_visual: 0,
+            top_rows: false,
             table_rows: usize::MAX,
             fallback_rows: usize::MAX,
             budget: Duration::from_secs(3600),
@@ -1645,15 +1663,21 @@ pub(crate) fn report_data(
                     // a hierarchical axis is queried at its displayed level
                     let drilled = at_drill_level(v);
                     let v = drilled.as_ref().unwrap_or(v);
+                    // the Performance analyzer records the page the viewer shows, with its detail
+                    let recorded = i == active && s.perf.recording();
+                    if recorded {
+                        st.trace = Some(general::trace::Trace::capped(perf::MAX_REQUESTS));
+                    }
                     let t0 = Instant::now();
                     let d = match catch_unwind(AssertUnwindSafe(|| compute(s, &mut st, v, &applied, limits)))
                     {
                         Ok(d) => d,
                         Err(_) => status("error", "internal error while computing the preview"),
                     };
-                    // the Performance analyzer records the page the viewer shows
-                    if i == active {
-                        perf::viewed(s, page, v, &applied, &d, t0.elapsed());
+                    let elapsed = t0.elapsed();
+                    let detail = st.trace.take().map(|t| t.to_json(Some(elapsed)));
+                    if recorded {
+                        perf::viewed(s, page, v, &applied, &d, elapsed, detail);
                     }
                     st.results.insert(key, d.clone());
                     d
@@ -1720,6 +1744,7 @@ pub(crate) fn export_rows(
     let now = filters::clock(s);
     let limits = PreviewLimits {
         rows_per_visual: rows,
+        top_rows: true,
         table_rows: STORAGE_TABLE_ROWS,
         fallback_rows: crate::SnapshotLimits::default().data_table_rows,
         budget: Duration::from_secs(120),
@@ -1820,6 +1845,7 @@ pub(crate) fn visual_data(s: &Session, page: &str, v: &Visual) -> Value {
     let defaults = crate::SnapshotLimits::default();
     let limits = PreviewLimits {
         rows_per_visual: defaults.data_rows_per_visual,
+        top_rows: false,
         table_rows: STORAGE_TABLE_ROWS,
         fallback_rows: defaults.data_table_rows,
         budget: Duration::from_secs(60),
@@ -1864,6 +1890,7 @@ pub(crate) fn grouped_rows(
     let now = filters::clock(s);
     let limits = PreviewLimits {
         rows_per_visual: rows,
+        top_rows: false,
         table_rows: STORAGE_TABLE_ROWS,
         fallback_rows: crate::SnapshotLimits::default().data_table_rows,
         budget: Duration::from_secs(60),
@@ -1915,7 +1942,18 @@ pub(crate) fn report_bound(
                 continue;
             }
             let sv = crate::bound_values::synthetic(v, &bound);
-            let applied = filters::collect(report, page, &sv, now);
+            let mut applied = filters::collect(report, page, &sv, now);
+            if applied.items.iter().any(is_value_filter) {
+                // the measure filters keep some of the visual's categories: the bound measures
+                // are evaluated over those (the visual's filter context), not on the grand total
+                let kept = catch_unwind(AssertUnwindSafe(|| {
+                    kept_groups(s, &mut st, report, page, v, now, limits, clock)
+                }));
+                if let Ok(Some(c)) = kept {
+                    applied.items.retain(|it| !is_value_filter(it));
+                    applied.items.push(Item::Cond(c));
+                }
+            }
             let key = hash_of(&[
                 b"bound",
                 &generation.to_le_bytes(),
@@ -1958,6 +1996,133 @@ pub(crate) fn report_bound(
     }
     *s.preview.shown_bound() = out.clone();
     out
+}
+
+/// A filter on measures (a visual-level measure filter): evaluated on each of the visual's
+/// categories.
+fn is_value_filter(it: &Item) -> bool {
+    match it {
+        Item::Cond(c) => {
+            let ops = c.operands();
+            !ops.is_empty() && !ops.iter().any(|o| matches!(o, Operand::Col { .. }))
+        }
+        Item::TopN(_) => false,
+    }
+}
+
+/// The categories of visual `v` its measure filters keep, as a condition on its grouping
+/// columns, a hierarchy's levels read as their columns and the levels drilled out left out
+/// (`None` when it groups by something else, or the rows were cut).
+#[allow(clippy::too_many_arguments)]
+fn kept_groups(
+    s: &Session,
+    st: &mut State,
+    report: &Report,
+    page: &bicraft_report::Page,
+    v: &Visual,
+    now: f64,
+    limits: &PreviewLimits,
+    clock: u64,
+) -> Option<Cond> {
+    let levels = s.model.as_ref().and_then(|m| normalized(m, v));
+    let v = levels.as_ref().unwrap_or(v);
+    let out = drilled_out(v);
+    let mut cols: Vec<FieldRef> = Vec::new();
+    for (i, b) in v.fields.iter().enumerate() {
+        if out.get(i).copied().unwrap_or(false) {
+            continue;
+        }
+        match &b.field {
+            FieldRef::Column { .. } => {
+                if !cols.iter().any(|c| same_field(c, &b.field)) {
+                    cols.push(b.field.clone());
+                }
+            }
+            FieldRef::Measure { .. } | FieldRef::Aggregation { .. } => {}
+            FieldRef::Other { .. } => return None,
+        }
+    }
+    if cols.is_empty() {
+        return None;
+    }
+    let gv = Visual {
+        name: v.name.clone(),
+        position: v.position,
+        visual_type: Some("tableEx".into()),
+        fields: cols
+            .iter()
+            .map(|f| bicraft_report::FieldBinding {
+                display_name: None,
+                show_as: None,
+                role: "Values".into(),
+                field: f.clone(),
+            })
+            .collect(),
+        parent_group: None,
+        is_hidden: false,
+        filter_config: v.filter_config.clone(),
+        visual_extra: Default::default(),
+        extra: Default::default(),
+    };
+    let applied = filters::collect(report, page, &gv, now);
+    let key = hash_of(&[
+        b"bound-groups",
+        &st.generation.to_le_bytes(),
+        &st.model_hash(s).to_le_bytes(),
+        &visual_hash(&gv).to_le_bytes(),
+        &applied.hash.to_le_bytes(),
+        &clock.to_le_bytes(),
+    ]);
+    let d = match st.results.get(&key) {
+        Some(d) => d.clone(),
+        None => {
+            let d = compute(s, st, &gv, &applied, limits);
+            st.results.insert(key, d.clone());
+            d
+        }
+    };
+    if d.get("status").and_then(Value::as_str) != Some("ok")
+        || d.get("truncated").and_then(Value::as_bool) != Some(false)
+    {
+        return None;
+    }
+    let dates: Vec<bool> = d
+        .get("columns")?
+        .as_array()?
+        .iter()
+        .map(|c| {
+            c.get("data_type")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.eq_ignore_ascii_case("dateTime") || t.eq_ignore_ascii_case("date"))
+        })
+        .collect();
+    if dates.len() != cols.len() {
+        return None;
+    }
+    let mut rows = Vec::new();
+    for r in d.get("rows")?.as_array()? {
+        let r = r.as_array()?;
+        let mut out = Vec::with_capacity(cols.len());
+        for (k, date) in dates.iter().enumerate() {
+            out.push(match r.get(k)? {
+                Value::Null => filters::Val::Null,
+                Value::Bool(b) => filters::Val::Bool(*b),
+                Value::Number(n) => filters::Val::Num(n.as_f64()?),
+                Value::String(t) if *date => filters::Val::Date(filters::parse_date(t)?),
+                Value::String(t) => filters::Val::Text(t.clone()),
+                _ => return None,
+            });
+        }
+        rows.push(out);
+    }
+    let exprs = cols
+        .into_iter()
+        .filter_map(|f| match f {
+            FieldRef::Column { table, column } => Some(Operand::Col { table, column }),
+            _ => None,
+        })
+        .collect();
+    Some(Cond::In { exprs, rows })
 }
 
 fn status(kind: &str, reason: impl Into<String>) -> Value {
@@ -2017,7 +2182,25 @@ struct Grid {
     rows: Vec<Vec<Out>>,
     /// Filters the evaluation could not apply, and why.
     ignored: Vec<String>,
+    /// How many rows the visual has: `rows` all of them, or its first rows only
+    /// ([`Eval::top_rows`]).
+    total: Total,
 }
+
+/// How many rows a visual has against the rows its [`Grid`] holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Total {
+    /// The grid holds every row.
+    All,
+    /// The grid holds the first rows of this many.
+    Counted(usize),
+    /// The grid holds the first rows of more than this many (counting stopped there).
+    Over(usize),
+}
+
+/// The first rows of a visual of grouping columns, each its values by grouping column, and how
+/// many rows the visual has ([`Eval::top_rows`]).
+type TopRows = (Vec<Vec<Out>>, Total);
 
 /// The visual's filters, split by how they apply.
 struct Plan {
@@ -2170,8 +2353,26 @@ fn compute_inner(
     };
     let normal = normalized(model, v);
     let v = normal.as_ref().unwrap_or(v);
-    let mut ctx = Ctx { s, st, model, limits };
     let plan = plan(applied);
+    // the first rows only when nothing after the grid needs the others: measure filters,
+    // items with no data, "Show value as" and visual calculations read every row
+    let query = v.visual_extra.get("query");
+    let every_row = PreviewLimits {
+        top_rows: false,
+        ..*limits
+    };
+    let limits = if limits.top_rows
+        && (!plan.values.is_empty()
+            || calcs.is_some()
+            || v.fields
+                .iter()
+                .any(|b| b.show_as.is_some() || bicraft_report::query::show_all(query, &b.role)))
+    {
+        &every_row
+    } else {
+        limits
+    };
+    let mut ctx = Ctx { s, st, model, limits };
     if v.visual_type.as_deref() == Some("decompositionTreeVisual") {
         let notes = plan.ignored.clone();
         return decomp::compute(&mut ctx, v, &plan, notes);
@@ -2294,6 +2495,17 @@ fn compute_inner(
                 if grouped && plan.values.is_empty() && v.visual_type.as_deref() == Some("pivotTable") {
                     o.extend(matrix::hierarchy_keys(v, &is_group));
                     match matrix::levels(&mut ctx, v, &is_group, used_filters) {
+                        Ok(l) => {
+                            o.insert("subtotals".into(), l);
+                        }
+                        Err(r) => {
+                            o.insert("subtotals_reason".into(), json!(r));
+                        }
+                    }
+                }
+                // a Gantt's category rows: its Columns in each category's filter context
+                if grouped && plan.values.is_empty() && v.visual_type.as_deref() == Some("ganttChart") {
+                    match matrix::gantt_levels(&mut ctx, v, &is_group, used_filters) {
                         Ok(l) => {
                             o.insert("subtotals".into(), l);
                         }
@@ -2497,7 +2709,13 @@ impl Ctx<'_> {
         let keep_errors = self.limits.table_rows >= STORAGE_TABLE_ROWS;
         // a DirectQuery table the session may query: its rows from the source (`preview_dq.rs`)
         if crate::storage_mode::is_direct_query(self.model, t) {
-            let data = dq::table(self.s, self.model, t, &[]).map(|f| Arc::clone(&f.data));
+            let columns = self.st.dq_columns.get(&lower).cloned();
+            let data = dq::table(self.s, self.model, t, &[], columns.as_deref()).map(|f| {
+                if columns.is_some() {
+                    self.st.dq_reads.insert(lower.clone(), Arc::clone(&f.meta));
+                }
+                Arc::clone(&f.data)
+            });
             self.st.literal.insert(lower, (key, data.clone()));
             return data;
         }
@@ -2707,9 +2925,15 @@ impl Ctx<'_> {
             // a calculated column its partitions do not give (a group, `column.group`, or any
             // other): its expression over every row
             None if calculated => self.computed(table, column),
-            None => Err(Miss::Unavailable(format!(
-                "no data for column '{table}'[{column}]"
-            ))),
+            None => {
+                // a DirectQuery table read without this column: the evaluation is void
+                if self.st.dq_columns.contains_key(&table.to_lowercase()) {
+                    self.st.dq_short = true;
+                }
+                Err(Miss::Unavailable(format!(
+                    "no data for column '{table}'[{column}]"
+                )))
+            }
         }
     }
 
@@ -3325,19 +3549,23 @@ fn out_json(o: &Out) -> Value {
 
 /// Total order for sorting: blank first, then numbers, then text (case-insensitive), then bools.
 fn compare(a: &Out, b: &Out) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    fn rank(o: &Out) -> (u8, f64, String) {
-        match o {
-            Out::Blank | Out::Cell(CellValue::Null) => (0, 0.0, String::new()),
-            Out::Num(x) => (1, *x, String::new()),
-            Out::Cell(CellValue::Text(s)) => (2, 0.0, s.to_lowercase()),
-            Out::Cell(CellValue::Bool(b)) => (3, f64::from(u8::from(*b)), String::new()),
-            Out::Cell(v) => (1, as_num(v).unwrap_or(0.0), String::new()),
-        }
+    compare_keys(&sort_key(a), &sort_key(b))
+}
+
+/// What [`compare`] compares a cell by.
+fn sort_key(o: &Out) -> (u8, f64, String) {
+    match o {
+        Out::Blank | Out::Cell(CellValue::Null) => (0, 0.0, String::new()),
+        Out::Num(x) => (1, *x, String::new()),
+        Out::Cell(CellValue::Text(s)) => (2, 0.0, s.to_lowercase()),
+        Out::Cell(CellValue::Bool(b)) => (3, f64::from(u8::from(*b)), String::new()),
+        Out::Cell(v) => (1, as_num(v).unwrap_or(0.0), String::new()),
     }
-    let (ra, rb) = (rank(a), rank(b));
+}
+
+fn compare_keys(ra: &(u8, f64, String), rb: &(u8, f64, String)) -> std::cmp::Ordering {
     ra.0.cmp(&rb.0)
-        .then_with(|| ra.1.partial_cmp(&rb.1).unwrap_or(Ordering::Equal))
+        .then_with(|| ra.1.partial_cmp(&rb.1).unwrap_or(std::cmp::Ordering::Equal))
         .then_with(|| ra.2.cmp(&rb.2))
 }
 
@@ -3664,6 +3892,10 @@ struct Eval<'c, 'a> {
     /// Under a memory limit, the bytes its groups are estimated to hold, reserved in the
     /// session's pool ([`GROUP_BYTES`] a group); dropped with the evaluation.
     group_charge: Option<bicraft_mem::Reservation>,
+    /// Its groups keep their key and accumulators only, not a row of values each (an export's
+    /// best rows, [`Eval::best_rows`]): counted at [`TOP_GROUP_BYTES`] each, up to
+    /// [`MAX_TOP_GROUPS`].
+    compact: bool,
 }
 
 /// `row_group` of a row the outer filters hide.
@@ -3697,6 +3929,12 @@ const GROUP_CAP: &str = "groups (preview limit)";
 const GROUP_BYTES: usize = 512;
 /// Groups reserved at a time under a memory limit.
 const GROUP_CHARGE_STEP: usize = 1 << 14;
+/// Bytes one group of an export's best rows ([`Eval::best_rows`]) is estimated to hold: its key,
+/// its index entry and one accumulator, without the rows of values the full grouping keeps.
+const TOP_GROUP_BYTES: usize = 128;
+/// Most groups an export's best rows make without a memory limit: as many as fit in the memory
+/// [`MAX_FALLBACK_GROUPS`] groups of the full grouping are estimated to take.
+const MAX_TOP_GROUPS: usize = MAX_FALLBACK_GROUPS / TOP_GROUP_BYTES * GROUP_BYTES;
 
 /// How a row of a grouped table reaches a grouping column's code ([`Eval::reach`]).
 struct Reach {
@@ -3896,11 +4134,16 @@ impl Eval<'_, '_> {
     /// [`MAX_FALLBACK_GROUPS`]; under one, as many as the limit admits ([`GROUP_BYTES`] each,
     /// reserved [`GROUP_CHARGE_STEP`] groups at a time), up to the group numbers' range.
     fn count_group(&mut self, table: &str, n: usize) -> Result<(), Fail> {
+        let (cap, bytes) = if self.compact {
+            (MAX_TOP_GROUPS, TOP_GROUP_BYTES)
+        } else {
+            (MAX_FALLBACK_GROUPS, GROUP_BYTES)
+        };
         let pool = self.ctx.st.memory.pool();
         if pool.limit().is_none() {
-            if n > MAX_FALLBACK_GROUPS {
+            if n > cap {
                 return Err(Fail::Miss(Miss::Error(format!(
-                    "'{table}' has more than {MAX_FALLBACK_GROUPS} {GROUP_CAP}"
+                    "'{table}' has more than {cap} {GROUP_CAP}"
                 ))));
             }
             return Ok(());
@@ -3918,7 +4161,7 @@ impl Eval<'_, '_> {
             .group_charge
             .get_or_insert_with(|| pool.empty(bicraft_mem::Class::Query));
         charge
-            .try_grow(GROUP_CHARGE_STEP.saturating_mul(GROUP_BYTES))
+            .try_grow(GROUP_CHARGE_STEP.saturating_mul(bytes))
             .map_err(|r| {
                 Fail::Miss(Miss::Error(format!(
                     "'{table}' needs more memory than the limit admits ({r}) after {} {GROUP_CAP}",
@@ -3932,6 +4175,19 @@ impl Eval<'_, '_> {
     /// rendered PNGs would vary from run to run).
     fn leaf_values(&mut self, leaf: &Leaf) -> Result<(Vec<(u128, Out)>, Kind), Fail> {
         let tg = self.table_groups(&leaf.table)?;
+        let (accs, col) = self.leaf_accs(leaf, &tg)?;
+        let view = col.as_deref().map(|c| ColView::new(c, leaf.agg));
+        let kind = leaf_kind(leaf.agg, view.as_ref());
+        let values = accs
+            .into_iter()
+            .zip(&tg.keys)
+            .map(|(acc, k)| (*k, finish(acc, leaf.agg, view.as_ref())))
+            .collect();
+        Ok((values, kind))
+    }
+
+    /// The accumulator of `leaf` per group of `tg` (its table's groups), and the column it reads.
+    fn leaf_accs(&mut self, leaf: &Leaf, tg: &TableGroups) -> Result<(Vec<Acc>, Option<Arc<ColData>>), Fail> {
         let col = match &leaf.column {
             Some(c) => Some(self.ctx.column(&leaf.table, c)?),
             None => None,
@@ -3968,13 +4224,8 @@ impl Eval<'_, '_> {
                 }
             }
         }
-        let kind = leaf_kind(leaf.agg, view.as_ref());
-        let values = accs
-            .into_iter()
-            .zip(&tg.keys)
-            .map(|(acc, k)| (*k, finish(acc, leaf.agg, view.as_ref())))
-            .collect();
-        Ok((values, kind))
+        drop(view);
+        Ok((accs, col))
     }
 
     /// A table every grouping column is reachable from (for column-only visuals).
@@ -4013,6 +4264,415 @@ impl Eval<'_, '_> {
             })
             .collect()
     }
+
+    /// An export's bounded read of a visual of grouping columns only (`rows_per_visual` with
+    /// [`PreviewLimits::top_rows`]): the first `n` distinct combinations of the grouping columns
+    /// among `table`'s visible rows, in the visual's order (`spec`: grouping column, descending),
+    /// each as its values per grouping column, and how many combinations there are in all
+    /// (counted up to [`MAX_FALLBACK_GROUPS`]). Each column's values are ranked once in the
+    /// order [`finish_data`] sorts them by, so a row's place is a number and at most `n` of them
+    /// are kept while the rows stream by. `None` when that order is not a strict order of the
+    /// values (two values of a column sort as equal, so the rows' first-seen order would break
+    /// the tie) or the ranks do not fit a key: the caller then groups every row, as before.
+    fn top_rows(&mut self, table: &str, spec: &[(usize, bool)], n: usize) -> Result<Option<TopRows>, Fail> {
+        let order = each_once(spec);
+        if n == 0 || order.len() != self.groups.len() {
+            return Ok(None);
+        }
+        let Some(ranked) = self.ranked(&order) else {
+            return Ok(None);
+        };
+        let rows = self.ctx.rows(table)?;
+        let mut reaches = Vec::with_capacity(order.len());
+        for (g, _) in &order {
+            reaches.push(self.reach(table, *g, rows)?);
+        }
+        let mask = self.masks.get(&table.to_lowercase()).cloned().flatten();
+        // the first `n` keys (a key: the ranks in mixed radix, most significant first), and
+        // every key seen while there are at most MAX_FALLBACK_GROUPS
+        let mut top: std::collections::BTreeSet<u128> = Default::default();
+        let mut seen: Option<HashSet<u128>> = Some(HashSet::new());
+        let mut block_keys = vec![0u128; GROUP_BLOCK.min(rows)];
+        let mut codes = vec![0u32; GROUP_BLOCK.min(rows)];
+        let mut buf = Vec::new();
+        let mut start = 0usize;
+        while start < rows {
+            let len = GROUP_BLOCK.min(rows - start);
+            let (Some(bk), Some(cs)) = (block_keys.get_mut(..len), codes.get_mut(..len)) else {
+                break;
+            };
+            rank_keys(&reaches, &ranked, start, bk, cs, &mut buf);
+            for (i, &k) in bk.iter().enumerate() {
+                if mask
+                    .as_ref()
+                    .is_some_and(|m| !m.get(start + i).copied().unwrap_or(false))
+                {
+                    continue;
+                }
+                if let Some(s) = seen.as_mut()
+                    && s.insert(k)
+                    && s.len() > MAX_FALLBACK_GROUPS
+                {
+                    seen = None;
+                }
+                if top.len() < n {
+                    top.insert(k);
+                } else if top.last().is_some_and(|last| k < *last) && top.insert(k) {
+                    top.pop_last();
+                }
+            }
+            start += len;
+        }
+        // fewer than `n`: nothing was left out
+        let total = match &seen {
+            _ if top.len() < n => Total::All,
+            Some(s) => Total::Counted(s.len()),
+            None => Total::Over(MAX_FALLBACK_GROUPS),
+        };
+        let width = self.groups.len();
+        let out = top
+            .into_iter()
+            .map(|key| ranked_values(key, &order, &ranked, width))
+            .collect();
+        Ok(Some((out, total)))
+    }
+
+    /// Per grouping column of `order` (grouping column, descending): its codes ranked in the
+    /// order [`finish_data`] sorts its values by ([`Ranked`]). `None` when that order is not
+    /// strict (two values sort as equal) or the ranks of every column do not fit a key.
+    fn ranked(&mut self, order: &[(usize, bool)]) -> Option<Vec<Ranked>> {
+        let mut ranked: Vec<Ranked> = Vec::with_capacity(order.len());
+        let mut span: u128 = 1;
+        for (g, desc) in order {
+            let group = self.groups.get(*g)?;
+            let (t, c, data) = (group.table.clone(), group.column.clone(), Arc::clone(&group.data));
+            let card = data.values.len().max(1);
+            let card32 = u32::try_from(card).ok()?;
+            let outs: Vec<Out> = (0..card)
+                .map(|code| match data.values.get(code) {
+                    Some(CellValue::Null) | None => Out::Blank,
+                    Some(v) => Out::Cell(v.clone()),
+                })
+                .collect();
+            let by = sort_by_map(self.ctx, &t, &c);
+            let keys: Vec<(u8, f64, String)> = outs
+                .iter()
+                .map(|o| match &by {
+                    Some(map) => sort_key(
+                        &out_key(o)
+                            .and_then(|k| map.get(&k).cloned())
+                            .unwrap_or_else(|| o.clone()),
+                    ),
+                    None => sort_key(o),
+                })
+                .collect();
+            let blank = (0, 0.0, String::new());
+            let key_of = |code: u32| keys.get(code as usize).unwrap_or(&blank);
+            let mut codes: Vec<u32> = (0..card32).collect();
+            codes.sort_by(|a, b| compare_keys(key_of(*a), key_of(*b)));
+            if codes
+                .windows(2)
+                .any(|w| matches!(w, [a, b] if compare_keys(key_of(*a), key_of(*b)).is_eq()))
+            {
+                return None;
+            }
+            if *desc {
+                codes.reverse();
+            }
+            let mut rank = vec![0u32; card];
+            for (r, code) in codes.iter().enumerate() {
+                if let Some(slot) = rank.get_mut(*code as usize) {
+                    *slot = u32::try_from(r).unwrap_or(u32::MAX);
+                }
+            }
+            span = span.checked_mul(card as u128)?;
+            ranked.push((rank, codes, outs));
+        }
+        Some(ranked)
+    }
+
+    /// An export's bounded read of a visual of grouping columns and values whose values all
+    /// aggregate rows of `table` (`leaves`), in an order of its grouping columns only (`spec`, as
+    /// [`Eval::top_rows`] takes it): its groups in that order, each as its values per grouping
+    /// column and its leaves' values, handed to `row` until it returns `false`. The groups are
+    /// found `m` at a time while the rows stream by, each with its accumulators, so neither every
+    /// group nor every group's values are kept: a group among the first `m` keys of the table is
+    /// among the first `m` of the rows read so far, so it is kept from its first row on. Another
+    /// pass reads the next ones (twice as many) when `row` wants more. `Some(true)` when every
+    /// group was handed over, `Some(false)` when `row` stopped first, `None` when the order is not
+    /// strict ([`Eval::ranked`]): the caller then groups every row.
+    fn first_groups(
+        &mut self,
+        table: &str,
+        spec: &[(usize, bool)],
+        leaves: &[Leaf],
+        n: usize,
+        row: &mut TakeGroup<'_>,
+    ) -> Result<Option<bool>, Fail> {
+        let order = each_once(spec);
+        if n == 0 || order.len() != self.groups.len() {
+            return Ok(None);
+        }
+        let Some(ranked) = self.ranked(&order) else {
+            return Ok(None);
+        };
+        let rows = self.ctx.rows(table)?;
+        let mut reaches = Vec::with_capacity(order.len());
+        for (g, _) in &order {
+            reaches.push(self.reach(table, *g, rows)?);
+        }
+        let mut cols: Vec<Option<Arc<ColData>>> = Vec::with_capacity(leaves.len());
+        for leaf in leaves {
+            let col = match &leaf.column {
+                Some(c) => Some(self.ctx.column(&leaf.table, c)?),
+                None => None,
+            };
+            if col.as_ref().is_some_and(|c| c.rows() != rows) {
+                return Err(Fail::Miss(Miss::Error(format!(
+                    "columns of '{}' have different lengths",
+                    leaf.table
+                ))));
+            }
+            cols.push(col);
+        }
+        let views: Vec<Option<ColView<'_>>> = cols
+            .iter()
+            .zip(leaves)
+            .map(|(c, l)| c.as_deref().map(|c| ColView::new(c, l.agg)))
+            .collect();
+        let kinds: Vec<Kind> = leaves
+            .iter()
+            .zip(&views)
+            .map(|(l, v)| leaf_kind(l.agg, v.as_ref()))
+            .collect();
+        let mask = self.masks.get(&table.to_lowercase()).cloned().flatten();
+        let width = self.groups.len();
+        let block = GROUP_BLOCK.min(rows);
+        let mut block_keys = vec![0u128; block];
+        let mut codes = vec![0u32; block];
+        let mut leaf_codes: Vec<Vec<u32>> = vec![vec![0u32; block]; leaves.len()];
+        let mut buf = Vec::new();
+        let mut after: Option<u128> = None;
+        let mut m = first_batch(n);
+        loop {
+            // the first `m` keys after `after`, each with its accumulators
+            let mut top: std::collections::BTreeMap<u128, Vec<Acc>> = Default::default();
+            let mut more = false;
+            let mut start = 0usize;
+            while start < rows {
+                let len = block.min(rows - start);
+                let (Some(bk), Some(cs)) = (block_keys.get_mut(..len), codes.get_mut(..len)) else {
+                    break;
+                };
+                rank_keys(&reaches, &ranked, start, bk, cs, &mut buf);
+                for (col, lc) in cols.iter().zip(leaf_codes.iter_mut()) {
+                    if let (Some(c), Some(lc)) = (col, lc.get_mut(..len)) {
+                        let src = c.codes.col();
+                        for (o, code) in lc.iter_mut().zip(src.block(start, len, &mut buf)) {
+                            *o = *code;
+                        }
+                    }
+                }
+                for (i, &k) in bk.iter().enumerate() {
+                    if mask
+                        .as_ref()
+                        .is_some_and(|m| !m.get(start + i).copied().unwrap_or(false))
+                        || after.is_some_and(|a| k <= a)
+                    {
+                        continue;
+                    }
+                    if top.len() >= m && top.last_key_value().is_some_and(|(last, _)| k > *last) {
+                        more = true;
+                        continue;
+                    }
+                    if let std::collections::btree_map::Entry::Vacant(e) = top.entry(k) {
+                        e.insert(leaves.iter().map(|l| Acc::new(l.agg)).collect());
+                        if top.len() > m {
+                            top.pop_last();
+                            more = true;
+                        }
+                    }
+                    let Some(accs) = top.get_mut(&k) else {
+                        continue;
+                    };
+                    for (li, (acc, leaf)) in accs.iter_mut().zip(leaves).enumerate() {
+                        let code = match cols.get(li) {
+                            Some(Some(_)) => leaf_codes.get(li).and_then(|c| c.get(i)).copied().unwrap_or(0),
+                            _ => 1,
+                        };
+                        add(acc, leaf.agg, views.get(li).and_then(Option::as_ref), code);
+                    }
+                }
+                start += len;
+            }
+            let last = top.last_key_value().map(|(k, _)| *k);
+            for (key, accs) in top {
+                let outs: Vec<Out> = accs
+                    .into_iter()
+                    .zip(leaves)
+                    .zip(&views)
+                    .map(|((acc, l), v)| finish(acc, l.agg, v.as_ref()))
+                    .collect();
+                if !row(&ranked_values(key, &order, &ranked, width), &outs, &kinds) {
+                    return Ok(Some(false));
+                }
+            }
+            if !more || last.is_none() {
+                return Ok(Some(true));
+            }
+            after = last;
+            m = m.saturating_mul(2);
+        }
+    }
+
+    /// An export's best rows of a visual of grouping columns and values whose values all
+    /// aggregate rows of `table` (`leaves`), in any order: every group is aggregated, keeping
+    /// only its key and accumulators ([`TOP_GROUP_BYTES`], up to [`MAX_TOP_GROUPS`] groups),
+    /// then each group's row is made (`row`: from its values per grouping column and its leaves'
+    /// values; `None` for a row not shown) and only the first `n` rows in the visual's order are
+    /// kept (`sorter`): the rows are sorted and cut each time `2n` of them are held, which keeps
+    /// the first `n` a stable sort of every row would. The rows kept, sorted, and how many rows
+    /// there are in all.
+    fn best_rows(
+        &mut self,
+        table: &str,
+        leaves: &[Leaf],
+        n: usize,
+        sorter: &Sorter,
+        row: &MakeRow<'_>,
+    ) -> Result<(Vec<Vec<Out>>, usize), Fail> {
+        self.compact = true;
+        let tg = self.table_groups(table);
+        self.compact = false;
+        let tg = tg?;
+        let mut accs = Vec::with_capacity(leaves.len());
+        let mut cols = Vec::with_capacity(leaves.len());
+        for leaf in leaves {
+            let (a, c) = self.leaf_accs(leaf, &tg)?;
+            accs.push(a.into_iter());
+            cols.push(c);
+        }
+        let views: Vec<Option<ColView<'_>>> = cols
+            .iter()
+            .zip(leaves)
+            .map(|(c, l)| c.as_deref().map(|c| ColView::new(c, l.agg)))
+            .collect();
+        let kinds: Vec<Kind> = leaves
+            .iter()
+            .zip(&views)
+            .map(|(l, v)| leaf_kind(l.agg, v.as_ref()))
+            .collect();
+        let flush = best_flush(n);
+        let mut kept: Vec<Vec<Out>> = Vec::new();
+        let mut total = 0usize;
+        for key in &tg.keys {
+            let outs: Vec<Out> = accs
+                .iter_mut()
+                .zip(leaves)
+                .zip(&views)
+                .map(|((a, l), v)| a.next().map_or(Out::Blank, |acc| finish(acc, l.agg, v.as_ref())))
+                .collect();
+            let Some(r) = row(&self.decode(*key), &outs, &kinds) else {
+                continue;
+            };
+            total = total.saturating_add(1);
+            kept.push(r);
+            if kept.len() >= flush {
+                sorter.sort(&mut kept);
+                kept.truncate(n);
+            }
+        }
+        sorter.sort(&mut kept);
+        kept.truncate(n);
+        Ok((kept, total))
+    }
+}
+
+/// How many groups [`Eval::first_groups`] reads in its first pass for `n` rows: a quarter more,
+/// for groups whose values are blank (fewer in tests, so the tests cross several passes).
+#[cfg(not(test))]
+fn first_batch(n: usize) -> usize {
+    n.saturating_add(1).saturating_add(n / 4).max(64)
+}
+#[cfg(test)]
+fn first_batch(n: usize) -> usize {
+    (n / 3).max(64)
+}
+
+/// How many rows [`Eval::best_rows`] holds before it sorts them and keeps the first `n` (fewer
+/// over `n` in tests, so the tests cut many times).
+#[cfg(not(test))]
+fn best_flush(n: usize) -> usize {
+    n.saturating_mul(2).max(1024)
+}
+#[cfg(test)]
+fn best_flush(n: usize) -> usize {
+    n.saturating_add(1000)
+}
+
+/// What [`Eval::first_groups`] hands each group to (its values per grouping column, its leaves'
+/// values and their kinds); `false` stops it.
+type TakeGroup<'f> = dyn FnMut(&[Out], &[Out], &[Kind]) -> bool + 'f;
+
+/// A group's row from its values per grouping column, its leaves' values and their kinds; `None`
+/// for a row the visual does not show ([`Eval::best_rows`]).
+type MakeRow<'f> = dyn Fn(&[Out], &[Out], &[Kind]) -> Option<Vec<Out>> + 'f;
+
+/// A grouping column's codes ranked in a visual's order ([`Eval::ranked`]): the rank of each
+/// code, the code of each rank, the value of each code.
+type Ranked = (Vec<u32>, Vec<u32>, Vec<Out>);
+
+/// Each grouping column of `spec` (grouping column, descending) once, most significant first.
+fn each_once(spec: &[(usize, bool)]) -> Vec<(usize, bool)> {
+    let mut order: Vec<(usize, bool)> = Vec::new();
+    for (g, desc) in spec {
+        if !order.iter().any(|o| o.0 == *g) {
+            order.push((*g, *desc));
+        }
+    }
+    order
+}
+
+/// The keys of rows `start..start + keys.len()` (`codes` as long, a scratch): each row's ranks
+/// ([`Ranked`]) of the grouping columns it reaches (`reaches`) in mixed radix, most significant
+/// first, so keys sort as the rows do.
+fn rank_keys(
+    reaches: &[Reach],
+    ranked: &[Ranked],
+    start: usize,
+    keys: &mut [u128],
+    codes: &mut [u32],
+    buf: &mut Vec<u32>,
+) {
+    keys.fill(0);
+    for (reach, (rank, _, _)) in reaches.iter().zip(ranked) {
+        reach.fill(start, codes, buf);
+        let card = rank.len().max(1) as u128;
+        for (k, c) in keys.iter_mut().zip(codes.iter()) {
+            let r = rank.get(*c as usize).copied().unwrap_or(0);
+            *k = k.saturating_mul(card).saturating_add(u128::from(r));
+        }
+    }
+}
+
+/// A key of [`rank_keys`] back to its values, by grouping column (`width` of them).
+fn ranked_values(key: u128, order: &[(usize, bool)], ranked: &[Ranked], width: usize) -> Vec<Out> {
+    let mut rest = key;
+    let mut vals = vec![Out::Blank; width];
+    for ((g, _), (rank, codes, outs)) in order.iter().zip(ranked).rev() {
+        let card = rank.len().max(1) as u128;
+        let r = usize::try_from(rest % card).unwrap_or(0);
+        rest /= card;
+        let value = codes
+            .get(r)
+            .and_then(|code| outs.get(*code as usize))
+            .cloned()
+            .unwrap_or(Out::Blank);
+        if let Some(slot) = vals.get_mut(*g) {
+            *slot = value;
+        }
+    }
+    vals
 }
 
 /// One output column of a visual.
@@ -4477,6 +5137,7 @@ fn evaluate(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>) -> Result<Grid, Fail> 
         table_groups: HashMap::new(),
         masks: general::Masks::new(),
         group_charge: None,
+        compact: false,
     };
     let base = if !ev.groups.is_empty() && leaves.is_empty() {
         match ev.base_table() {
@@ -4494,7 +5155,112 @@ fn evaluate(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>) -> Result<Grid, Fail> 
         ev.masks = masks;
         ignored = why;
     }
+    // an export of grouping columns only: the first rows in the visual's order, not every group
+    if let Some(base) = &base
+        && ev.ctx.limits.top_rows
+        && fields.len() == shown
+        && fields.iter().all(|f| matches!(f, Field::Group(_)))
+    {
+        let is_group = vec![true; shown];
+        let spec: Vec<(usize, bool)> = order_spec(v, &is_group)
+            .into_iter()
+            .filter_map(|(i, desc)| match fields.get(i) {
+                Some(Field::Group(g)) => Some((*g, desc)),
+                _ => None,
+            })
+            .collect();
+        let n = ev.ctx.limits.rows_per_visual;
+        if let Some((kept, total)) = ev.top_rows(base, &spec, n)? {
+            let rows = kept
+                .into_iter()
+                .map(|vals| {
+                    fields
+                        .iter()
+                        .map(|f| match f {
+                            Field::Group(g) => vals.get(*g).cloned().unwrap_or(Out::Blank),
+                            Field::Value(_) => Out::Blank,
+                        })
+                        .collect()
+                })
+                .collect();
+            return Ok(Grid {
+                columns: columns_json,
+                is_group,
+                groups: group_names,
+                rows,
+                ignored,
+                total,
+            });
+        }
+    }
     let has_values = fields.iter().take(shown).any(|f| matches!(f, Field::Value(_)));
+    // an export of values that aggregate one table: its first rows, not every group's row
+    if ev.ctx.limits.top_rows
+        && fields.len() == shown
+        && !ev.groups.is_empty()
+        && let Some(first) = leaves.first()
+        && leaves.iter().all(|l| l.table.eq_ignore_ascii_case(&first.table))
+    {
+        let table = first.table.clone();
+        let n = ev.ctx.limits.rows_per_visual;
+        let is_group: Vec<bool> = fields.iter().map(|f| matches!(f, Field::Group(_))).collect();
+        // a group's row as the full evaluation below makes it: none for a group no leaf has a
+        // value for, nor for a row whose values are all blank
+        let make_row = |vals: &[Out], outs: &[Out], kinds: &[Kind]| -> Option<Vec<Out>> {
+            if outs.iter().all(|o| *o == Out::Blank) {
+                return None;
+            }
+            let mut any_value = false;
+            let row: Vec<Out> = fields
+                .iter()
+                .map(|f| match f {
+                    Field::Group(g) => vals.get(*g).cloned().unwrap_or(Out::Blank),
+                    Field::Value(ir) => {
+                        let o = eval(ir, outs, kinds);
+                        any_value |= o != Out::Blank;
+                        o
+                    }
+                })
+                .collect();
+            (any_value || !has_values).then_some(row)
+        };
+        // in an order of grouping columns only: the groups in that order until `n` rows show
+        let spec: Option<Vec<(usize, bool)>> = order_spec(v, &is_group)
+            .into_iter()
+            .map(|(i, desc)| match fields.get(i) {
+                Some(Field::Group(g)) => Some((*g, desc)),
+                _ => None,
+            })
+            .collect();
+        if let Some(spec) = spec {
+            let mut kept: Vec<Vec<Out>> = Vec::new();
+            let mut take = |vals: &[Out], outs: &[Out], kinds: &[Kind]| {
+                kept.extend(make_row(vals, outs, kinds));
+                kept.len() <= n
+            };
+            if let Some(every) = ev.first_groups(&table, &spec, &leaves, n, &mut take)? {
+                return Ok(Grid {
+                    columns: columns_json,
+                    is_group,
+                    groups: group_names,
+                    rows: kept,
+                    ignored,
+                    total: if every { Total::All } else { Total::Over(n) },
+                });
+            }
+        }
+        // in any other order: every group's values, only the first `n` rows kept
+        let sorter = Sorter::new(ev.ctx, v, &is_group, &group_names);
+        let (rows, total) = ev.best_rows(&table, &leaves, n, &sorter, &make_row)?;
+        return Ok(Grid {
+            columns: columns_json,
+            is_group,
+            groups: group_names,
+            rows,
+            ignored,
+            total: Total::Counted(total),
+        });
+    }
 
     // group key → leaf values
     let mut rows: Vec<(u128, Vec<Out>)> = Vec::new();
@@ -4561,6 +5327,7 @@ fn evaluate(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>) -> Result<Grid, Fail> 
         groups: group_names,
         rows: table,
         ignored,
+        total: Total::All,
     })
 }
 
@@ -4574,41 +5341,85 @@ fn out_key(o: &Out) -> Option<Key> {
 }
 
 /// Per field: the value of its model sort-by column for each of its values (`sortByColumn`),
-/// when it is a grouping column that has one.
-fn sort_by_keys(ctx: &mut Ctx<'_>, grid: &Grid) -> Vec<Option<HashMap<Key, Out>>> {
-    let mut out = Vec::with_capacity(grid.groups.len());
-    for g in &grid.groups {
-        let Some((t, c)) = g else {
-            out.push(None);
-            continue;
-        };
-        let by = model_table(ctx.model, t)
-            .and_then(|tb| tb.columns.iter().find(|x| x.name.eq_ignore_ascii_case(c)))
-            .and_then(|x| x.sort_by_column.clone())
-            .filter(|s| !s.eq_ignore_ascii_case(c));
-        let Some(by) = by else {
-            out.push(None);
-            continue;
-        };
-        let (Ok(cd), Ok(sd)) = (ctx.column(t, c), ctx.column(t, &by)) else {
-            out.push(None);
-            continue;
-        };
-        let mut map: HashMap<Key, Out> = HashMap::new();
-        for (code, scode) in cd.codes.iter().zip(sd.codes.iter()) {
-            let Some(k) = cd.values.get(*code as usize).and_then(Key::of) else {
-                continue;
-            };
-            map.entry(k)
-                .or_insert_with(|| match sd.values.get(*scode as usize) {
-                    Some(CellValue::Null) | None => Out::Blank,
-                    Some(v) => Out::Cell(v.clone()),
-                });
-        }
-        out.push(Some(map));
-    }
-    out
+/// when it is a grouping column (`groups`: its table and column) that has one.
+fn sort_by_keys(ctx: &mut Ctx<'_>, groups: &[Option<(String, String)>]) -> Vec<Option<HashMap<Key, Out>>> {
+    groups
+        .iter()
+        .map(|g| g.as_ref().and_then(|(t, c)| sort_by_map(ctx, t, c)))
+        .collect()
 }
+
+/// A visual's order of its rows ([`order_spec`]), each grouping column ordered by its model
+/// sort-by column when it has one.
+struct Sorter {
+    spec: Vec<(usize, bool)>,
+    keys: Vec<Option<HashMap<Key, Out>>>,
+}
+
+impl Sorter {
+    /// The order of `v`'s rows, whose fields group (`is_group`) by a column (`groups`) or not.
+    fn new(ctx: &mut Ctx<'_>, v: &Visual, is_group: &[bool], groups: &[Option<(String, String)>]) -> Sorter {
+        let spec = order_spec(v, is_group);
+        let keys = if spec
+            .iter()
+            .any(|(i, _)| groups.get(*i).is_some_and(Option::is_some))
+        {
+            sort_by_keys(ctx, groups)
+        } else {
+            Vec::new()
+        };
+        Sorter { spec, keys }
+    }
+
+    /// Sorts `rows` in the visual's order; rows it does not tell apart keep their order.
+    fn sort(&self, rows: &mut [Vec<Out>]) {
+        let sort_value = |i: usize, o: &Out| -> Out {
+            match self.keys.get(i).and_then(Option::as_ref) {
+                Some(map) => out_key(o)
+                    .and_then(|k| map.get(&k).cloned())
+                    .unwrap_or_else(|| o.clone()),
+                None => o.clone(),
+            }
+        };
+        rows.sort_by(|a, b| {
+            for (i, desc) in &self.spec {
+                let (x, y) = (a.get(*i).unwrap_or(&Out::Blank), b.get(*i).unwrap_or(&Out::Blank));
+                let o = compare(&sort_value(*i, x), &sort_value(*i, y));
+                let o = if *desc { o.reverse() } else { o };
+                if o != std::cmp::Ordering::Equal {
+                    return o;
+                }
+            }
+            std::cmp::Ordering::Equal
+        });
+    }
+}
+
+/// The value of `t[c]`'s model sort-by column for each of its values; `None` when it has none.
+fn sort_by_map(ctx: &mut Ctx<'_>, t: &str, c: &str) -> Option<HashMap<Key, Out>> {
+    let by = model_table(ctx.model, t)
+        .and_then(|tb| tb.columns.iter().find(|x| x.name.eq_ignore_ascii_case(c)))
+        .and_then(|x| x.sort_by_column.clone())
+        .filter(|s| !s.eq_ignore_ascii_case(c))?;
+    let (Ok(cd), Ok(sd)) = (ctx.column(t, c), ctx.column(t, &by)) else {
+        return None;
+    };
+    let mut map: HashMap<Key, Out> = HashMap::new();
+    for (code, scode) in cd.codes.iter().zip(sd.codes.iter()) {
+        let Some(k) = cd.values.get(*code as usize).and_then(Key::of) else {
+            continue;
+        };
+        map.entry(k)
+            .or_insert_with(|| match sd.values.get(*scode as usize) {
+                Some(CellValue::Null) | None => Out::Blank,
+                Some(v) => Out::Cell(v.clone()),
+            });
+    }
+    Some(map)
+}
+
+/// Most values of a grouping column whose sort keys go to the snapshot (`sort_keys`).
+const MAX_SORT_KEYS: usize = 2000;
 
 /// The values of `table[column]`, each with the value of the column's model sort-by column (one
 /// pair per value, as the data's JSON cells); `None` when it has no sort-by column or a column
@@ -4624,6 +5435,10 @@ fn sort_by_cells(ctx: &mut Ctx<'_>, table: &str, column: &str) -> Option<Vec<(Va
     let mut seen: HashSet<u32> = HashSet::new();
     let mut out = Vec::new();
     for (code, scode) in cd.codes.iter().zip(sd.codes.iter()) {
+        // every value met: the rest of the column adds nothing
+        if seen.len() >= cd.values.len() {
+            break;
+        }
         if !seen.insert(*code) {
             continue;
         }
@@ -4669,20 +5484,115 @@ fn finish_data(
     notes.append(&mut grid.ignored);
 
     // order
+    Sorter::new(ctx, v, &grid.is_group, &grid.groups).sort(&mut grid.rows);
+
+    let cap = if is_gantt(v) {
+        ctx.limits.rows_per_visual.min(GANTT_MAX_ROWS)
+    } else {
+        ctx.limits.rows_per_visual
+    };
+    let total = match grid.total {
+        Total::All => Some(grid.rows.len()),
+        Total::Counted(n) => Some(n.max(grid.rows.len())),
+        Total::Over(_) => None,
+    };
+    let truncated = total.is_none_or(|t| t > cap);
+    let nth = |f: &FieldRef, k: usize| {
+        all.iter()
+            .enumerate()
+            .filter(|(_, x)| same_field(x, f))
+            .nth(k)
+            .map(|(i, _)| i)
+    };
+    let styles = rules.styles(&grid.rows, cap, &nth, shown);
+    // Power BI hands a custom visual its measure colours row by row in the category's objects:
+    // without a category bound, Desktop 2.160.1151.0 drew the static colour, so the renderer does
+    // too (docs/formats/bicraft-visuals.md "Bullet chart")
+    let row_colors = if has_category(v) {
+        rules.row_colors(&grid.rows, cap, &nth)
+    } else {
+        Map::new()
+    };
+    let rows_json: Vec<Value> = grid
+        .rows
+        .iter()
+        .take(cap)
+        .map(|r| Value::Array(r.iter().take(shown).map(out_json).collect()))
+        .collect();
+    // a grouping column with a model sort-by column: its values' sort keys, so the renderer
+    // orders legend series and matrix column groups as the model says (Desktop's way)
+    for (i, col) in grid.columns.iter_mut().enumerate().take(shown) {
+        let Some(Some((t, c))) = grid.groups.get(i) else {
+            continue;
+        };
+        if let Some(pairs) = sort_by_cells(ctx, t, c)
+            && pairs.len() <= MAX_SORT_KEYS
+            && let Some(o) = col.as_object_mut()
+        {
+            let keys: Vec<Value> = pairs.into_iter().map(|(v, k)| json!([v, k])).collect();
+            o.insert("sort_keys".into(), Value::Array(keys));
+        }
+    }
+    let mut o = Map::new();
+    o.insert("status".into(), json!("ok"));
+    o.insert("columns".into(), Value::Array(grid.columns));
+    o.insert("rows".into(), Value::Array(rows_json));
+    o.insert("truncated".into(), json!(truncated));
+    o.insert("total_rows".into(), json!(total));
+    if let Total::Over(n) = grid.total {
+        o.insert("total_rows_over".into(), json!(n));
+    }
+    if !styles.is_empty() {
+        o.insert("cell_styles".into(), Value::Array(styles));
+    }
+    if !row_colors.is_empty() {
+        o.insert("row_colors".into(), Value::Object(row_colors));
+    }
+    let error_bars = error_bar_values(&grid.rows, cap, &all, shown, bars);
+    if !error_bars.is_empty() {
+        o.insert("error_bars".into(), Value::Array(error_bars));
+    }
+    if let Some(a) = anomaly_values(&grid.rows, cap, v) {
+        o.insert("anomalies".into(), a);
+    }
+    if applied > 0 {
+        o.insert("filters_applied".into(), json!(applied));
+    }
+    notes.dedup();
+    if !notes.is_empty() {
+        o.insert("filters_ignored".into(), Value::Bool(true));
+        let mut text = notes.join("; ");
+        if text.len() > 1000 {
+            let cut = text.char_indices().nth(1000).map_or(text.len(), |(i, _)| i);
+            text.truncate(cut);
+        }
+        o.insert("filters_ignored_reason".into(), json!(text));
+    }
+    Value::Object(o)
+}
+
+/// The order of a visual's rows, as (field index, descending): its saved sort, else (a Gantt) its
+/// categories and task, else its grouping columns in field order; ties broken by the other grouping columns,
+/// ascending in field order (Desktop 2.158's query orders a table sorted by Date by its next
+/// columns too: rows of one date by Libellé, A to Z). `is_group`: whether each field groups.
+fn order_spec(v: &Visual, is_group: &[bool]) -> Vec<(usize, bool)> {
+    let shown = v.fields.len();
     let projections = projections(v);
-    let is_group = &grid.is_group;
     let grouped = is_group.iter().take(shown).any(|g| *g);
     let mut spec = sort_spec(v, &projections);
     let gantt = is_gantt(v);
     if spec.is_empty() && gantt {
-        // a Gantt without a saved sort: tasks by their start, earliest first (Desktop saves
-        // that sort when the start is bound, docs/formats/gantt.md)
-        spec.extend(
-            v.fields
-                .iter()
-                .position(|b| b.role.eq_ignore_ascii_case("StartDate"))
-                .map(|i| (i, false)),
-        );
+        // a Gantt without a saved sort: by its categories, then by task name, A to Z (Desktop
+        // 2.160 drew a file without `sortDefinition` so, docs/formats/gantt.md)
+        for role in ["Category", "Task"] {
+            spec.extend(
+                v.fields
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, b)| b.role.eq_ignore_ascii_case(role))
+                    .map(|(i, _)| (i, false)),
+            );
+        }
     }
     if spec.is_empty() {
         let first_value = is_group.iter().take(shown).position(|g| !*g);
@@ -4709,84 +5619,7 @@ fn finish_data(
         .map(|(i, _)| (i, false))
         .collect();
     spec.extend(tie);
-    let keys = if spec
-        .iter()
-        .any(|(i, _)| grid.groups.get(*i).is_some_and(Option::is_some))
-    {
-        sort_by_keys(ctx, &grid)
-    } else {
-        Vec::new()
-    };
-    let sort_value = |i: usize, o: &Out| -> Out {
-        match keys.get(i).and_then(Option::as_ref) {
-            Some(map) => out_key(o)
-                .and_then(|k| map.get(&k).cloned())
-                .unwrap_or_else(|| o.clone()),
-            None => o.clone(),
-        }
-    };
-    grid.rows.sort_by(|a, b| {
-        for (i, desc) in &spec {
-            let (x, y) = (a.get(*i).unwrap_or(&Out::Blank), b.get(*i).unwrap_or(&Out::Blank));
-            let o = compare(&sort_value(*i, x), &sort_value(*i, y));
-            let o = if *desc { o.reverse() } else { o };
-            if o != std::cmp::Ordering::Equal {
-                return o;
-            }
-        }
-        std::cmp::Ordering::Equal
-    });
-
-    let cap = if gantt {
-        ctx.limits.rows_per_visual.min(GANTT_MAX_ROWS)
-    } else {
-        ctx.limits.rows_per_visual
-    };
-    let total = grid.rows.len();
-    let nth = |f: &FieldRef, k: usize| {
-        all.iter()
-            .enumerate()
-            .filter(|(_, x)| same_field(x, f))
-            .nth(k)
-            .map(|(i, _)| i)
-    };
-    let styles = rules.styles(&grid.rows, cap, &nth, shown);
-    let rows_json: Vec<Value> = grid
-        .rows
-        .iter()
-        .take(cap)
-        .map(|r| Value::Array(r.iter().take(shown).map(out_json).collect()))
-        .collect();
-    let mut o = Map::new();
-    o.insert("status".into(), json!("ok"));
-    o.insert("columns".into(), Value::Array(grid.columns));
-    o.insert("rows".into(), Value::Array(rows_json));
-    o.insert("truncated".into(), json!(total > cap));
-    o.insert("total_rows".into(), json!(total));
-    if !styles.is_empty() {
-        o.insert("cell_styles".into(), Value::Array(styles));
-    }
-    let error_bars = error_bar_values(&grid.rows, cap, &all, shown, bars);
-    if !error_bars.is_empty() {
-        o.insert("error_bars".into(), Value::Array(error_bars));
-    }
-    if let Some(a) = anomaly_values(&grid.rows, cap, v) {
-        o.insert("anomalies".into(), a);
-    }
-    if applied > 0 {
-        o.insert("filters_applied".into(), json!(applied));
-    }
-    notes.dedup();
-    if !notes.is_empty() {
-        o.insert("filters_ignored".into(), Value::Bool(true));
-        let mut text = notes.join("; ");
-        if text.len() > 1000 {
-            let cut = text.char_indices().nth(1000).map_or(text.len(), |(i, _)| i);
-            text.truncate(cut);
-        }
-        o.insert("filters_ignored_reason".into(), json!(text));
-    }
-    Value::Object(o)
+    spec
 }
 
 /// `data.anomalies`: `{column, sensitivity, estimate: "bicraft", expected, low, high, anomaly}`,
@@ -4991,3 +5824,14 @@ pub(crate) mod test_gate {
 #[cfg(test)]
 #[path = "concurrency_tests.rs"]
 mod concurrency_tests;
+
+/// Whether a BIcraft visual (bvis or chart pack) binds a field to one of its grouping (category)
+/// roles.
+fn has_category(v: &Visual) -> bool {
+    let guid = v.visual_type.as_deref().unwrap_or("");
+    let mut roles = crate::bvis::registry_roles(guid);
+    roles.extend(crate::chart_pack::registry_roles(guid));
+    roles.iter().any(|(name, kind, _)| {
+        matches!(kind, bicraft_visuals::RoleKind::Grouping) && v.fields.iter().any(|f| f.role == *name)
+    })
+}

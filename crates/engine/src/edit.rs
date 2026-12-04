@@ -320,7 +320,7 @@ pub(crate) fn apply(
     Ok(Value::Object(out))
 }
 
-fn summarize(diags: &[Diagnostic]) -> String {
+pub(crate) fn summarize(diags: &[Diagnostic]) -> String {
     let errors: Vec<String> = diags
         .iter()
         .filter(|d| d.severity == Severity::Error)
@@ -962,7 +962,8 @@ pub(crate) fn table_add(s: &mut Session, p: &Value) -> Result<Value, String> {
         None | Some(Value::Null) => None,
         Some(v) => Some(parse_partition(v, &name)?),
     };
-    apply(s, p, |m| {
+    let calculated = partition.as_ref().is_some_and(|t| t.source_type == "calculated");
+    let mut out = apply(s, p, |m| {
         if let Some(t) = m.table(&name) {
             return Err(format!("a table named `{}` already exists", t.name));
         }
@@ -989,7 +990,18 @@ pub(crate) fn table_add(s: &mut Session, p: &Value) -> Result<Value, String> {
         crate::desktop_defaults::new_table(&mut table);
         m.tables.push(table);
         Ok(edit)
-    })
+    })?;
+    // a calculated table gets its columns at once, as a save would give them; when it cannot
+    // be evaluated here (no data loaded for the tables it reads), it stays without columns
+    // until a refresh or a save, as before
+    if calculated
+        && !force(p)?
+        && let Ok(rows) = crate::pbix_struct::declare_calculated(s, &name)
+        && let Some(o) = out.as_object_mut()
+    {
+        o.insert("rows".into(), json!(rows));
+    }
+    Ok(out)
 }
 
 pub(crate) fn table_remove(s: &mut Session, p: &Value) -> Result<Value, String> {

@@ -4344,6 +4344,12 @@ pub fn pane(app: &mut App, ui: &mut Ui, sel: &VisualSel, v: &Value) {
         .as_ref()
         .filter(|o| o.page == sel.page && o.visual == sel.visual)
         .map(|o| o.props.clone());
+    // the model's measures, for a chart-pack colour's "Bind to a measure" list
+    let measures = app
+        .loaded
+        .as_ref()
+        .map(|l| crate::pack_cards::measures_of(&l.snap))
+        .unwrap_or_default();
     // the colours the page draws with (the theme's, else Desktop's palette for that report)
     let palette: Vec<String> = bicraft_render::data_colors(&snap);
     let mut swatches: Vec<String> = palette.iter().take(10).cloned().collect();
@@ -4498,7 +4504,34 @@ pub fn pane(app: &mut App, ui: &mut Ui, sel: &VisualSel, v: &Value) {
         .id_salt("bicraft-format-cards")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            if list.is_empty() {
+            // BIcraft's chart-pack visuals (G151) and chart visuals (G146): their cards come with
+            // the snapshot
+            let pack = (group == Group::Visual)
+                .then(|| crate::pack_cards::cards_of(v))
+                .flatten();
+            if let (true, Some(cards)) = (list.is_empty(), pack) {
+                let enabled = cx.state("visual.format").is_ok();
+                let rules = crate::pack_cards::rules_of(v);
+                let mut pcx = crate::pack_cards::Ctx {
+                    l,
+                    own: cx.own,
+                    pending: cx.pending,
+                    drafts: &mut *cx.drafts,
+                    swatches: cx.swatches,
+                    visual: &sel.visual,
+                    enabled,
+                    measures: &measures,
+                    rules,
+                };
+                for e in crate::pack_cards::ui(ui, &mut pcx, cards, &mut open, &query) {
+                    cx.acts.push(Act::Edit {
+                        key: e.key,
+                        shown: e.shown,
+                        id: "visual.format",
+                        params: e.params,
+                    });
+                }
+            } else if list.is_empty() {
                 ui.label(
                     egui::RichText::new(l.t(
                         "This visual type has no Visual cards here yet: its title, effects and \

@@ -234,6 +234,8 @@ fn grouped(q: &RemoteQuery, g: &Grouping, table: &str, columns: &[Column]) -> Re
             AggFn::Max(c) => format!("MAX({})", ident(&col(c)?.name)),
             AggFn::Count(c) => format!("COUNT_BIG({})", ident(&col(c)?.name)),
             AggFn::Rows => "COUNT_BIG(*)".to_string(),
+            // not offered: the connector does not fold products (`Source::folds_products`)
+            AggFn::Products(..) => return Err("a product is not sent to SQL Server".into()),
         };
         items.push(format!("{e} AS {}", ident(&a.name)));
     }

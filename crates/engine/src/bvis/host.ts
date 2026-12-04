@@ -11,11 +11,11 @@ import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructor
 import VisualUpdateOptions = powerbi.extensibility.visual.VisualUpdateOptions;
 import IVisual = powerbi.extensibility.visual.IVisual;
 import { Prim } from "./spec";
-import { Data, Out, Unit, dataOf, labelOf, plainObjects } from "./common";
+import { Data, Out, Unit, axisOf, dataOf, labelOf, plainObjects } from "./common";
 import { Contrast, contrastOf, contrastPrim } from "./runtime/contrast";
 import { boundRoles } from "./runtime/data";
 import { formatValue } from "./runtime/format";
-import { Card, model, withLook } from "./runtime/formatting";
+import { Card, card, group, model, number, toggle, withLook } from "./runtime/formatting";
 import { Interactions, Target } from "./runtime/interactions";
 import { clear, landingText, showLanding, showMessage } from "./runtime/landing";
 import { decorate, freshData, hostTheme, lookSvg, motionAllowed } from "./runtime/paint";
@@ -123,6 +123,24 @@ function element(p: Prim, outline: boolean, c: Contrast | null): Element | null 
         default:
             return null;
     }
+}
+
+/**
+ * The value axis's card (`axis`): its start and end (empty: from the data; moved out where they
+ * would hide a value), gridlines and, where the visual draws one, its title.
+ */
+export function axisCard(o: any, locale: string, title: boolean): Card {
+    const L = (en: string, fr: string) => pick(locale, { en, fr });
+    const a = axisOf(o);
+    const slices = [
+        number("axis", "start", L("Start", "Début"), a.start === null ? (undefined as any) : a.start),
+        number("axis", "end", L("End", "Fin"), a.end === null ? (undefined as any) : a.end),
+        toggle("axis", "gridlines", L("Gridlines", "Quadrillage"), a.gridlines),
+    ];
+    if (title) {
+        slices.push(toggle("axis", "title", L("Title", "Titre"), a.title));
+    }
+    return card("axis", L("Value axis", "Axe des valeurs"), [group("axis_group", L("Value axis", "Axe des valeurs"), slices)]);
 }
 
 export class BVisual implements IVisual {

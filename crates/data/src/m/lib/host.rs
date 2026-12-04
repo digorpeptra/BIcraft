@@ -32,7 +32,7 @@ pub(crate) static FUNCS: &[Builtin] = &[
 /// in one evaluation (drawn from the caller's clock and a salt per function), null when the
 /// caller gave no clock.
 fn evaluation_id(interp: &Interp, salt: u64) -> Value {
-    let Some(clock) = interp.clock_utc_ms else {
+    let Some(clock) = interp.clock_utc_ms() else {
         return Value::Null;
     };
     let mix = |mut z: u64| {

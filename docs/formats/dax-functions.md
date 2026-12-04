@@ -147,6 +147,16 @@ be followed by a non-repeating *tail* that comes after the last repetition:
 - `Fixed(Scalar(Variant))` when the type depends on runtime values or on a keyword argument
   (`CONVERT`, `SELECTEDMEASURE`, `PATHITEM`, `BLANK`, `ERROR`, `EXTERNALMEASURE`).
 
+## ALL and REMOVEFILTERS over several columns
+
+`ALL`, `ALLNOBLANKROW`, `ALLSELECTED` and `REMOVEFILTERS` given more than one column take
+columns of one table only. Power BI Desktop 2.160.1151.0 refused a measure using
+`REMOVEFILTERS(T1[A], T2[B])` (columns of two related tables) when a table visual evaluated it:
+the visual showed an error whose details named the measure, the position in the model's DAX
+script and this rule. The DAX validator reports it as the error `columns-of-one-table` on the
+first column from another table (`crates/dax/src/typecheck.rs`); a measure that needs both
+filters removed writes one `REMOVEFILTERS` per table.
+
 ## Column variations (auto date/time)
 
 With auto date/time on, Desktop gives every date column a TMSL `variations` entry
@@ -665,6 +675,7 @@ Checked on 2026-12-02 (the engine, `rusf-`, `iss-`, `iss2-` and `cnt-` entries):
   the table it returns as a query. Checked on 2026-12-02 (`rlc-` entries): see below.
 
 `SUMMARIZE` with `ROLLUP` (the engine, 2026-12-02, `rlc-`, `smp-`, `scr-`, `nv-` entries;
+2026-12-03, `sxt-`, `nvv-`, `nlf-`, `rqo-`, `rgo-`;
 `preview_eval_levels.rs`):
 
 - Used inside an expression, the result keeps only the columns its reader uses: rows equal on
@@ -680,14 +691,27 @@ Checked on 2026-12-02 (the engine, `rusf-`, `iss-`, `iss2-` and `cnt-` entries):
 - A measure or `CALCULATE` evaluated in the row context of such rows (a context transition) is an
   error; a measure added by `SUMMARIZE` itself on a subtotal row does not filter the rolled-up
   columns.
-- Each level's rows come in the order of the values' first rows, the last group-by column first.
+- Each level's rows come in the order of the values' first rows, the group-by columns taken in
+  the table's column order, the last first: `ROLLUPGROUP(Sales[Product], Sales[Region])` orders
+  by Product, then Region, as Region comes before Product in `Sales` (2026-12-03, `rgo-`).
 - `ROLLUP` items are columns or `ROLLUPGROUP(columns)`, rolled up together; a bare `ROLLUPGROUP`
   in `SUMMARIZE` rolls up like a `ROLLUP` of its columns; group-by columns may follow the
   `ROLLUP`; a second `ROLLUP` or `ROLLUPGROUP` is an error.
 - `ROLLUP` in `SUMMARIZECOLUMNS` is an error.
 - `NONVISUAL(filter)` in `SUMMARIZECOLUMNS` filters the rows and the measures like any filter,
   but `ALLSELECTED` does not restore it; it may only filter plain group-by columns (not those of a
-  `ROLLUPADDISSUBTOTAL`), else it is an error. `NONVISUAL(VALUES(col))` is an error in the engine for a reason not understood; BIcraft applies it like the other filters.
+  `ROLLUPADDISSUBTOTAL`), else it is an error. `NONVISUAL(VALUES(col))` is valid when `col` is a group-by column
+  and an error otherwise, like any other filter table; a column without lineage is allowed and
+  filters nothing (`NONVISUAL({"East"})`); `EXCEPT` or `INTERSECT` straight inside `NONVISUAL` is
+  an error, but not under `FILTER` or `CALCULATETABLE` (2026-12-03, `nvv-`).
+- A filter table whose columns all lack lineage (`{"East"}`, `ROW`, `GENERATESERIES`) filters
+  nothing in `CALCULATE`, `CALCULATETABLE` and `SUMMARIZECOLUMNS` (2026-12-03, `nlf-`).
+- `SUMX`, `MINX` and `MAXX` over a table expression take the type of what they read in its
+  columns: `SUMX(SELECTCOLUMNS(Sales, "i", Sales[Id]), [i])` is `int64`, over a Currency column
+  `decimal`; the columns' types are told from `SELECTCOLUMNS`, `ADDCOLUMNS`, `SUMMARIZE`,
+  `SUMMARIZECOLUMNS`, `GROUPBY`, `ROW`, table constructors, `DATATABLE`, `GENERATESERIES`,
+  `FILTER`, `TOPN`, `CALCULATETABLE`, `UNION` (types widened), `EXCEPT`, `INTERSECT`, joins and
+  variables (2026-12-03, `sxt-`).
 - `SUMX`, `AVERAGEX` and `COUNTX` over booleans are errors, as `MINX` and `MAXX` are.
 
 Known differences (`KNOWN` in `coverage_oracle_matches_the_engine`): BIcraft has one number

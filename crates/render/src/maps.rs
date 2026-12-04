@@ -107,6 +107,12 @@ fn point(r: &[Value], groups: &[Option<usize>]) -> Point {
 }
 
 /// Legend values in their order, at most 12, and each row's colour index.
+/// The fill a row's conditional formatting gives it (`dataPoint.fill` rules or gradient, as the
+/// producer evaluated them into `data.styles`), from its first column that has one.
+fn row_fill(ds: &Dataset, row: usize) -> Option<Rgb> {
+    (0..ds.cols.len()).find_map(|j| ds.styles.get(&(row, j)).and_then(|c| c.fill))
+}
+
 fn legend(ds: &Dataset, li: Option<usize>, ctx: &Ctx<'_>) -> (Vec<(String, Rgb)>, Vec<usize>) {
     let Some(li) = li else {
         return (Vec::new(), vec![0; rows(ds).len()]);
@@ -650,7 +656,7 @@ pub(crate) fn bubble_map(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ct
             if let Some(c) = country.get(i).copied().flatten()
                 && !fills.contains_key(&c)
             {
-                let col = ctx.color(leg_idx.get(i).copied().unwrap_or(0));
+                let col = row_fill(ds, i).unwrap_or_else(|| ctx.color(leg_idx.get(i).copied().unwrap_or(0)));
                 fills.insert(c, (col, 0.9 * ctx.ix.alpha(&point(r, &groups))));
             }
         }
@@ -705,7 +711,7 @@ pub(crate) fn bubble_map(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ct
         };
         let Some(r) = rows(ds).get(ri) else { continue };
         let rad = radius(z);
-        let c = ctx.color(leg_idx.get(ri).copied().unwrap_or(0));
+        let c = row_fill(ds, ri).unwrap_or_else(|| ctx.color(leg_idx.get(ri).copied().unwrap_or(0)));
         let pt = point(r, &groups);
         let alpha = ctx.ix.alpha(&pt);
         let (x, y) = (view.px(x), view.py(y));

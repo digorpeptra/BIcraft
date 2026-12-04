@@ -10,7 +10,7 @@ pub(super) const DEF: Def = Def {
     guid: "bicraftHistogram4C8E1A7D3F9B2E6A0D5C",
     name: "bicraftHistogram",
     display_name: "BIcraft Histogram",
-    version: "1.3.6.0",
+    version: "1.5.0.0",
     description: "Counts the values of a numeric column in bins (BIcraft, docs/formats/bicraft-visuals.md)",
     roles: &[
         Role {
@@ -74,10 +74,54 @@ pub(super) const DEF: Def = Def {
             display: "Bars",
         },
         Prop {
+            object: "colors",
+            property: "curve",
+            kind: PropKind::Color,
+            display: "Density curve",
+        },
+        Prop {
+            object: "colors",
+            property: "grid",
+            kind: PropKind::Color,
+            display: "Gridlines",
+        },
+        Prop {
             object: "labels",
             property: "show",
             kind: PropKind::Bool,
             display: "Show",
+        },
+        Prop {
+            object: "axis",
+            property: "start",
+            kind: PropKind::Num {
+                min: -1e15,
+                max: 1e15,
+                int: false,
+            },
+            display: "Start",
+        },
+        Prop {
+            object: "axis",
+            property: "end",
+            kind: PropKind::Num {
+                min: -1e15,
+                max: 1e15,
+                int: false,
+            },
+            display: "End",
+        },
+        Prop {
+            object: "axis",
+            property: "gridlines",
+            kind: PropKind::Bool,
+            display: "Gridlines",
+        },
+        Prop {
+            object: "axis",
+            property: "title",
+            kind: PropKind::Bool,
+            display: "Title",
         },
     ],
     mappings,

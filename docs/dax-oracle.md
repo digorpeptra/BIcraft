@@ -559,7 +559,7 @@ balances and unquoted letters in `FORMAT` number formats.
 | `crates/engine/tests/dax_leftovers/calendar.bim` | Synthetic model, ours: the calendars model of `dax_calendar_tests.rs` (a `Cal` table with Gregorian calendars with and without time-related columns, a fiscal one and a Year–Month–Quarter one without a Date category; a `Biz` table with its own calendar; a `Stock` fact) |
 | `crates/engine/tests/dax_leftovers/weekly.bim` | Synthetic model, ours: the week-balance model of `dax_leftovers_tests.rs` |
 | `crates/engine/tests/dax_leftovers/bidi.bim` | Synthetic model, ours: `tests/window_functions/model.bim` with its `Sales`–`Region` relationship filtering both ways |
-| `crates/engine/tests/dax_leftovers/queries.json` | 957 queries, ours: every query of `dax_calendar_tests.rs` and `dax_leftovers_tests.rs` (`cal-`, `week-`, `win-`; `win` runs on `tests/window_functions/model.bim`) and probes of the rules left open (`cpx-`, `dip-`, `ymq-`, `greg-`, `ami-`, `rus-`, `tns-`, `sc-`, `fmt-`; on 2026-12-01 `sc-own-`, `rus-sc-`, `fmt-lead-`; on 2026-12-02 `iss-`, `iss2-`, `cnt-`, `fmd-`, `rusf-`, `bidi-`, `uni-`; later on 2026-12-02 `rlc-`, `smp-`, `scr-`, `nv-`) |
+| `crates/engine/tests/dax_leftovers/queries.json` | 1080 queries, ours: every query of `dax_calendar_tests.rs` and `dax_leftovers_tests.rs` (`cal-`, `week-`, `win-`; `win` runs on `tests/window_functions/model.bim`) and probes of the rules left open (`cpx-`, `dip-`, `ymq-`, `greg-`, `ami-`, `rus-`, `tns-`, `sc-`, `fmt-`; on 2026-12-01 `sc-own-`, `rus-sc-`, `fmt-lead-`; on 2026-12-02 `iss-`, `iss2-`, `cnt-`, `fmd-`, `rusf-`, `bidi-`, `uni-`; later on 2026-12-02 `rlc-`, `smp-`, `scr-`, `nv-`; on 2026-12-03 `sxt-`, `nvv-`, `nlf-`, `rqo-`, `rgo-`) |
 | `crates/engine/tests/dax_leftovers/expected.json` | The engine's columns and rows per query, or `error` (Power BI Desktop 2.160.1151.0, locale 1033) |
 | `leftovers_oracle_matches_the_engine` in `crates/engine/tests/model/dax_query_tests.rs` | Opens each model with `file.open`, runs each query with `dax.evaluate` and compares as above (runs on Linux) |
 
@@ -587,6 +587,12 @@ On 2026-12-02 199 more queries were recorded (`rlc-`: counting and iterating `SU
 `ROLLUP` and `ROLLUPGROUP` under every reader; `smp-`: `SAMPLE` without an order key; `scr-`:
 `ROLLUP` in `SUMMARIZECOLUMNS`; `nv-`: `NONVISUAL`). BIcraft was changed to follow them:
 **957 / 957 agree**, none refused, no known difference.
+
+On 2026-12-03 123 more queries were recorded on the same engine (`sxt-`: the type of `SUMX`,
+`MINX` and `MAXX` over table expressions; `nvv-`: what `NONVISUAL` accepts; `nlf-`: filter tables
+without lineage; `rqo-`: `TOPN` and `CROSSJOIN` over subtotal rows as a query's output; `rgo-`:
+the row order within `ROLLUPGROUP` levels). BIcraft was changed to follow them (the `rqo-` entries
+agreed already): **1080 / 1080 agree**, none refused, no known difference.
 
 ## Row-level security: `tests/dax_rls` (G65, 2026-12-02)
 

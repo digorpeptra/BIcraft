@@ -992,6 +992,18 @@ fn ext(p: &Path) -> Option<String> {
         .map(str::to_ascii_lowercase)
 }
 
+/// The model with its connection strings, credentials, server and database names, paths, URLs
+/// and navigated names replaced as steps 1 and 2 replace them (the model only, stored data
+/// untouched): what `model.document {m_source: "redact"}` documents.
+pub(crate) fn redact_model(model: &SemanticModel) -> Result<SemanticModel, String> {
+    let mut r = Redactor::default();
+    r.collect_model(model);
+    r.freeze();
+    let mut m = model.clone();
+    rewrite_m(&mut m, &mut |e| Ok(r.nav_rewrite(e)))?;
+    redacted(&r, &m)
+}
+
 fn redacted<T: serde::Serialize + serde::de::DeserializeOwned>(r: &Redactor, x: &T) -> Result<T, String> {
     let mut v = serde_json::to_value(x).map_err(|e| e.to_string())?;
     r.value(&mut v);

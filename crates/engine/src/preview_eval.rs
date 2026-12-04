@@ -2,6 +2,8 @@
 //! and time intelligence. Used when the fast path (one grouped pass over a table, see `Compiler`)
 //! cannot express a visual's measures.
 //!
+//! Role: evaluate dax-expression measure
+//!
 //! A visual is evaluated like `SUMMARIZECOLUMNS`: the candidate rows are the existing
 //! combinations of the grouping columns of each table (plus the blank row of a table that has
 //! unmatched related rows), crossed between tables; every value field is evaluated in the filter
@@ -822,6 +824,9 @@ struct Engine<'c, 'a> {
     rolled: Vec<(Cols, Vec<ColId>)>,
     /// The columns of the table whose rows an expression's type is guessed for (`[Name]`).
     type_scope: Vec<TCol>,
+    /// The tables of the variables in scope where an expression's type is guessed, by name
+    /// (`None`: not a table, or its columns are not known without evaluating it).
+    type_tables: Vec<(String, Option<Vec<TCol>>)>,
     /// The visual's outer filters (report, page, visual filters and slicers): what
     /// `ALLSELECTED` restores.
     outer: FCtx,
@@ -1042,6 +1047,7 @@ impl<'c, 'a> Engine<'c, 'a> {
             group_cols: Vec::new(),
             rolled: Vec::new(),
             type_scope: Vec::new(),
+            type_tables: Vec::new(),
             outer: FCtx::default(),
             day_first: reg.day_first,
             work: 0,
@@ -2016,8 +2022,9 @@ impl<'c, 'a> Engine<'c, 'a> {
                     .filter(|i| cols.get(*i).is_some_and(|c| c.lin.is_some()))
                     .collect();
                 let lineage: Vec<ColId> = cols.iter().filter_map(|c| c.lin).collect();
+                // none at all: no filter (`CALCULATE(…, {"East"})`; Desktop 2.160)
                 let Some(first) = lineage.first().copied() else {
-                    return unsupported("a filter table without column lineage");
+                    return Ok(Vec::new());
                 };
                 let projected: Vec<Vec<V>>;
                 let rows: &Vec<Vec<V>> = if at.len() == cols.len() {
@@ -4088,40 +4095,7 @@ impl<'c, 'a> Engine<'c, 'a> {
                     }
                     out.push(vals);
                 }
-                // Columns [Value], or [Value1], [Value2]…
-                let width = width.unwrap_or(1);
-                let cols = (1..=width)
-                    .map(|i| {
-                        let name = if width == 1 {
-                            "Value".to_string()
-                        } else {
-                            format!("Value{i}")
-                        };
-                        // One type for the column: numbers widen, any other mix is text
-                        // (`{1, "a"}` is a text column, `{1, 2.5}` a double one; Desktop 2.158).
-                        let mut ty: Option<DataType> = None;
-                        for r in rows {
-                            let item = match r {
-                                Expr::Tuple { items, .. } => items.get(i.saturating_sub(1)),
-                                other => Some(other),
-                            };
-                            if let Some(t) = item.and_then(|e| self.static_type(e, 0)) {
-                                ty = Some(match (ty, t) {
-                                    (None, t) => t,
-                                    (Some(a), b) if a == b => a,
-                                    (Some(DataType::Int64), DataType::Decimal)
-                                    | (Some(DataType::Decimal), DataType::Int64) => DataType::Decimal,
-                                    (
-                                        Some(DataType::Int64 | DataType::Double | DataType::Decimal),
-                                        DataType::Int64 | DataType::Double | DataType::Decimal,
-                                    ) => DataType::Double,
-                                    _ => DataType::String,
-                                });
-                            }
-                        }
-                        TCol::named(name, ty)
-                    })
-                    .collect::<Vec<TCol>>();
+                let cols = self.ctor_cols(rows, width.unwrap_or(1), 0);
                 for (i, c) in cols.iter().enumerate() {
                     if c.ty == Some(DataType::String) {
                         for r in &mut out {
@@ -4915,7 +4889,14 @@ impl Engine<'_, '_> {
             };
             let tuples = match tuples {
                 Some(t) => t,
-                None => self.combos_table(fc, *t, &cols)?,
+                None => {
+                    // past this many tuples the candidates are refused below: no need for the rest
+                    let cap = match candidates.len() {
+                        0 => usize::MAX,
+                        c => self.max_candidates / c,
+                    };
+                    self.combos_table(fc, *t, &cols, cap)?
+                }
             };
             let total = candidates.len().saturating_mul(tuples.len());
             if total > self.max_candidates {
@@ -4952,8 +4933,9 @@ impl Engine<'_, '_> {
     }
 
     /// The existing combinations of `cols` (columns of `t`) among its rows visible in `fc`, in
-    /// the order of their first row, then the blank row's when it is visible.
-    fn combos_table(&mut self, fc: &FCtx, t: TabId, cols: &[ColId]) -> Result<Combos, Fail> {
+    /// the order of their first row, then the blank row's when it is visible; only the first
+    /// `cap + 1` when there are more than `cap` (the caller refuses them, G142).
+    fn combos_table(&mut self, fc: &FCtx, t: TabId, cols: &[ColId], cap: usize) -> Result<Combos, Fail> {
         let t = &t;
         {
             let datas = cols.iter().map(|c| self.col(*c)).collect::<Result<Vec<_>, _>>()?;
@@ -4980,6 +4962,9 @@ impl Engine<'_, '_> {
                     }
                     tuples.push(&k);
                     seen.insert(k);
+                    if tuples.len() > cap {
+                        return Ok(tuples);
+                    }
                 }
             }
             let zero = vec![0u32; cols.len()];
@@ -5504,6 +5489,7 @@ pub(super) fn evaluate(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>) -> Result<G
         groups: group_names,
         rows: table,
         ignored,
+        total: super::Total::All,
     })
 }
 
@@ -5613,6 +5599,9 @@ mod calendar_ti;
 #[path = "preview_eval_storage.rs"]
 pub(super) mod storage;
 
+#[path = "preview_eval_trace.rs"]
+pub(super) mod trace;
+
 #[path = "preview_eval_pred.rs"]
 mod pred;
 
@@ -5633,6 +5622,10 @@ mod storage_tests;
 #[cfg(test)]
 #[path = "preview_eval_storage_fuzz.rs"]
 mod storage_fuzz;
+
+#[cfg(test)]
+#[path = "preview_eval_trace_tests.rs"]
+mod trace_tests;
 
 #[cfg(test)]
 #[path = "preview_eval_bigdim_tests.rs"]

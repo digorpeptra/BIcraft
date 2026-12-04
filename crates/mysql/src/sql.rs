@@ -6,7 +6,9 @@
 //! hexadecimal literal of its UTF-8 bytes with the `_utf8mb4` introducer. MySQL sorts nulls
 //! first ascending and last descending, M's order, so sorts need no null clause.
 
-use bicraft_data::connect::{AggFn, CmpOp, Grouping, Literal, Pred, RemoteColumn, RemoteQuery, RemoteType};
+use bicraft_data::connect::{
+    AggFn, CmpOp, Grouping, ListFn, Literal, Pred, RemoteColumn, RemoteQuery, RemoteType,
+};
 
 /// `` `name` ``.
 pub fn ident(name: &str) -> String {
@@ -184,7 +186,9 @@ pub fn select(
 
 /// `SELECT keys, aggregates FROM table [WHERE …] GROUP BY keys`: sums of whole numbers are cast
 /// to `SIGNED` (MySQL sums integers as `DECIMAL`); without keys, `HAVING COUNT(*) > 0` (no row
-/// for no rows, as M).
+/// for no rows, as M). A product with a double among its factors starts from the double `1e0`,
+/// so every step is a double; otherwise its whole numbers are cast to `SIGNED` (an `UNSIGNED`
+/// factor would make the product unsigned, failing on a negative) and its decimal is exact.
 fn grouped(q: &RemoteQuery, g: &Grouping, table: &str, columns: &[RemoteColumn]) -> Result<String, String> {
     let mut items: Vec<String> = Vec::new();
     for k in &g.keys {
@@ -207,6 +211,34 @@ fn grouped(q: &RemoteQuery, g: &Grouping, table: &str, columns: &[RemoteColumn])
             AggFn::Max(c) => format!("MAX({})", ident(&find(columns, c)?.name)),
             AggFn::Count(c) => format!("COUNT({})", ident(&find(columns, c)?.name)),
             AggFn::Rows => "COUNT(*)".to_string(),
+            AggFn::Products(f, cols) => {
+                let cols: Vec<&RemoteColumn> =
+                    cols.iter().map(|c| find(columns, c)).collect::<Result<_, _>>()?;
+                let whole = cols.iter().all(|c| {
+                    matches!(
+                        c.ty,
+                        RemoteType::Int8 | RemoteType::Int16 | RemoteType::Int32 | RemoteType::Int64
+                    )
+                });
+                let product: Vec<String> = if cols.iter().any(|c| c.ty == RemoteType::Double) {
+                    std::iter::once("1e0".to_string())
+                        .chain(cols.iter().map(|c| ident(&c.name)))
+                        .collect()
+                } else {
+                    cols.iter()
+                        .map(|c| match c.ty {
+                            RemoteType::Decimal => ident(&c.name),
+                            _ => format!("CAST({} AS SIGNED)", ident(&c.name)),
+                        })
+                        .collect()
+                };
+                let e = format!("{}({})", f.sql(), product.join(" * "));
+                if whole && *f == ListFn::Sum {
+                    format!("CAST({e} AS SIGNED)")
+                } else {
+                    e
+                }
+            }
         };
         items.push(format!("{e} AS {}", ident(&a.name)));
     }

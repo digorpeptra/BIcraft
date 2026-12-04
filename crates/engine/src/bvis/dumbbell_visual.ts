@@ -9,8 +9,8 @@ import { Unit, optColor, optFlag, textAt } from "./common";
 import { paneText } from "./spec";
 import { Look, color as colorOf, lookOf } from "./runtime/style";
 import { colorsOf, layout } from "./dumbbell";
-import { BVisual, Def, rowTooltip } from "./host";
-import { card, color, group, toggle } from "./runtime/formatting";
+import { BVisual, Def, axisCard, rowTooltip } from "./host";
+import { card, color, colorRule, group, toggle } from "./runtime/formatting";
 import { pick } from "./runtime/strings";
 
 const L = (locale: string, en: string, fr: string) => pick(locale, { en, fr });
@@ -21,6 +21,7 @@ const DEF: Def = {
         { name: "category", en: "Category", fr: "Catégorie" },
         { name: "start", en: "Start", fr: "Début" },
         { name: "end", en: "End", fr: "Fin" },
+        { name: "tooltips", en: "Tooltips", fr: "Info-bulles" },
     ],
     required: ["category", "start", "end"],
     idRole: "category",
@@ -42,14 +43,16 @@ const DEF: Def = {
             ]),
             card("colors", L(locale, "Colors", "Couleurs"), [
                 group("colors_group", L(locale, "Colors", "Couleurs"), [
-                    color("colors", "start", L(locale, "Start", "Début"), optColor(o, "colors", "start", colorOf(lookOf(o.style, o.$theme), 0))),
-                    color("colors", "end", L(locale, "End", "Fin"), optColor(o, "colors", "end", colorOf(lookOf(o.style, o.$theme), 1))),
+                    colorRule("colors", "start", L(locale, "Start", "Début"), colorsOf(o, lookOf(o.style, o.$theme)).start),
+                    colorRule("colors", "end", L(locale, "End", "Fin"), colorsOf(o, lookOf(o.style, o.$theme)).end),
                     color("colors", "line", L(locale, "Line", "Ligne"), colorsOf(o, lookOf(o.style, o.$theme)).line),
+                    color("colors", "grid", L(locale, "Gridlines", "Quadrillage"), colorsOf(o, lookOf(o.style, o.$theme)).grid),
                 ]),
             ]),
             card("labels", L(locale, "Data labels", "Étiquettes de données"), [
                 group("labels_group", L(locale, "Data labels", "Étiquettes de données"), [toggle("labels", "show", L(locale, "Show", "Afficher"), optFlag(o, "labels", "show", true))]),
             ]),
+            axisCard(o, locale, false),
         ];
     },
 };

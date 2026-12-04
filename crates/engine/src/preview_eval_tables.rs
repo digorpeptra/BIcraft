@@ -766,8 +766,13 @@ impl Engine<'_, '_> {
         let mut at: Vec<u64> = Vec::new();
         let group_cols: Arc<Vec<TCol>> = Arc::new(groups.iter().map(|g| g.col.clone()).collect());
         // with ROLLUP, each level's rows come in the order of the values' first rows, the last
-        // group-by column first (Desktop 2.160)
+        // group-by column of the table first (Desktop 2.160)
         let mut ranks: Vec<HashMap<Option<Key>, usize>> = vec![HashMap::new(); groups.len()];
+        // the group-by columns in the summarized table's column order (not the order written:
+        // `ROLLUPGROUP(Sales[Product], Sales[Region])` sorts by Product first, as Region comes
+        // first in Sales); related columns after them
+        let mut by_place: Vec<usize> = (0..groups.len()).collect();
+        by_place.sort_by_key(|gi| (groups.get(*gi).and_then(|g| g.pos).unwrap_or(usize::MAX), *gi));
         if rolled_from.is_some() {
             self.tick(keys.len().saturating_mul(groups.len()))?;
             for k in &keys {
@@ -815,7 +820,7 @@ impl Engine<'_, '_> {
             if rolled_from.is_some() {
                 let rank = |gi: usize, v: &V| ranks.get(gi).and_then(|m| m.get(&v.key())).copied();
                 found.sort_by(|(a, _), (b, _)| {
-                    for gi in (0..groups.len()).rev() {
+                    for gi in by_place.iter().rev().copied() {
                         let o = rank(gi, a.get(gi).unwrap_or(&V::Blank))
                             .cmp(&rank(gi, b.get(gi).unwrap_or(&V::Blank)));
                         if o != Ordering::Equal {
@@ -895,6 +900,9 @@ impl Engine<'_, '_> {
         if let Some(k) = &key
             && let Some(t) = self.cached_table(k)?
         {
+            if self.tracing() {
+                self.trace_kept_table(t.len());
+            }
             return Ok(t);
         }
         let (t, cacheable) = self.summarize_columns_eval(args, s)?;
@@ -935,6 +943,16 @@ impl Engine<'_, '_> {
                     let Some(inner) = arg(na, 0).filter(|x| self.is_table_expr(x, s.env)) else {
                         return dax_error("NONVISUAL() takes one filter table");
                     };
+                    // the engine refuses EXCEPT and INTERSECT straight inside NONVISUAL (not
+                    // under FILTER or CALCULATETABLE; Desktop 2.160)
+                    if let Expr::Call { name: set, .. } = inner
+                        && (set.eq_ignore_ascii_case("EXCEPT") || set.eq_ignore_ascii_case("INTERSECT"))
+                    {
+                        return dax_error(format!(
+                            "{}() can only filter SUMMARIZECOLUMNS() directly, not inside NONVISUAL()",
+                            set.to_ascii_uppercase()
+                        ));
+                    }
                     nonvisual.push(filters.len());
                     filters.push(Some(inner.clone()));
                 }
@@ -973,7 +991,8 @@ impl Engine<'_, '_> {
                     .enumerate()
                     .any(|(gi, g)| *g == c && !rolled.contains(&gi))
             };
-            if !self.tab_cols(&t).iter().all(|c| c.lin.is_some_and(plain)) {
+            // a column without lineage filters nothing (`NONVISUAL({"East"})`; Desktop 2.160)
+            if !self.tab_cols(&t).iter().all(|c| c.lin.is_none_or(plain)) {
                 return dax_error("NONVISUAL() filters a column that is not a group-by column");
             }
         }
@@ -1603,6 +1622,252 @@ impl Engine<'_, '_> {
         t
     }
 
+    /// [`Engine::type_in`] at a depth, inner columns `cols` found before the outer ones.
+    fn type_with(&mut self, e: &Expr, cols: Vec<TCol>, depth: usize) -> Option<DataType> {
+        let mut scope = cols;
+        scope.extend(self.type_scope.iter().cloned());
+        let saved = std::mem::replace(&mut self.type_scope, scope);
+        let t = self.static_type(e, depth);
+        self.type_scope = saved;
+        t
+    }
+
+    /// The columns `[Value]`, or `[Value1]`, `[Value2]`… of a table constructor of `width`
+    /// columns, each with one type: numbers widen, any other mix is text (`{1, "a"}` is a text
+    /// column, `{1, 2.5}` a double one; Desktop 2.158).
+    pub(super) fn ctor_cols(&mut self, rows: &[Expr], width: usize, depth: usize) -> Vec<TCol> {
+        (1..=width)
+            .map(|i| {
+                let name = if width == 1 {
+                    "Value".to_string()
+                } else {
+                    format!("Value{i}")
+                };
+                let mut ty: Option<DataType> = None;
+                for r in rows {
+                    let item = match r {
+                        Expr::Tuple { items, .. } => items.get(i.saturating_sub(1)),
+                        other => Some(other),
+                    };
+                    if let Some(t) = item.and_then(|e| self.static_type(e, depth)) {
+                        ty = Some(match (ty, t) {
+                            (None, t) => t,
+                            (Some(a), b) if a == b => a,
+                            (Some(DataType::Int64), DataType::Decimal)
+                            | (Some(DataType::Decimal), DataType::Int64) => DataType::Decimal,
+                            (
+                                Some(DataType::Int64 | DataType::Double | DataType::Decimal),
+                                DataType::Int64 | DataType::Double | DataType::Decimal,
+                            ) => DataType::Double,
+                            _ => DataType::String,
+                        });
+                    }
+                }
+                TCol::named(name, ty)
+            })
+            .collect()
+    }
+
+    /// The columns of a table expression, with their types, when they can be told without
+    /// evaluating it: what `[Name]` reads in an iterator over it (`SUMX(SELECTCOLUMNS(…, "i",
+    /// T[Int]), [i])` is an integer, as in the engine; Desktop 2.160).
+    pub(super) fn static_cols(&mut self, e: &Expr, depth: usize) -> Option<Vec<TCol>> {
+        if depth > MAX_TYPE_DEPTH {
+            return None;
+        }
+        let d = depth.saturating_add(1);
+        let col = |eng: &Self, e: &Expr| match e {
+            Expr::Column {
+                table: Some(t),
+                name,
+                variation: None,
+                ..
+            } => eng.col_id(t, name).map(TCol::of),
+            _ => None,
+        };
+        match e {
+            Expr::Name { name, .. } => {
+                if let Some((_, c)) = self
+                    .type_tables
+                    .iter()
+                    .rev()
+                    .find(|(n, _)| n.eq_ignore_ascii_case(name))
+                {
+                    return c.clone();
+                }
+                let t = self.table_id(name)?;
+                Some(self.value_cols(t).into_iter().map(TCol::of).collect())
+            }
+            Expr::Var { bindings, body, .. } => {
+                let n = self.type_tables.len();
+                for b in bindings {
+                    let c = self.static_cols(&b.value, d);
+                    self.type_tables.push((b.name.clone(), c));
+                }
+                let out = self.static_cols(body, d);
+                self.type_tables.truncate(n);
+                out
+            }
+            Expr::TableCtor { rows, .. } => {
+                let width = match rows.first() {
+                    Some(Expr::Tuple { items, .. }) => items.len(),
+                    _ => 1,
+                };
+                Some(self.ctor_cols(rows, width, d))
+            }
+            Expr::Call { name, args, .. } => {
+                let up = name.to_ascii_uppercase();
+                match up.as_str() {
+                    "FILTER" | "CALCULATETABLE" | "KEEPFILTERS" | "EXCEPT" | "INTERSECT" => {
+                        self.static_cols(arg(args, 0)?, d)
+                    }
+                    "TOPN" | "SAMPLE" | "TOPNSKIP" => self.static_cols(arg(args, 1)?, d),
+                    // the first table's columns, each of a type wide enough for every table
+                    "UNION" => {
+                        let mut out = self.static_cols(arg(args, 0)?, d)?;
+                        for a in args.iter().skip(1).flatten() {
+                            let more = self.static_cols(a, d)?;
+                            for (c, m) in out.iter_mut().zip(&more) {
+                                let ty = |eng: &Self, c: &TCol| {
+                                    c.ty.or_else(|| c.lin.and_then(|l| eng.col_type(l)))
+                                };
+                                let w = widen(ty(self, c), ty(self, m));
+                                *c = TCol::named(self.tcol_name(c), w);
+                            }
+                        }
+                        Some(out)
+                    }
+                    "VALUES" | "DISTINCT" | "ALL" | "ALLNOBLANKROW" | "ALLSELECTED" => {
+                        let first = arg(args, 0)?;
+                        if matches!(first, Expr::Column { .. }) {
+                            args.iter().flatten().map(|a| col(self, a)).collect()
+                        } else {
+                            self.static_cols(first, d)
+                        }
+                    }
+                    "SELECTCOLUMNS" => {
+                        let inner = self.static_cols(arg(args, 0)?, d).unwrap_or_default();
+                        let mut out = Vec::new();
+                        let mut i = 1usize;
+                        while i < args.len() {
+                            match arg(args, i) {
+                                Some(Expr::Str { value, .. }) => {
+                                    let e = arg(args, i.saturating_add(1))?;
+                                    out.push(TCol::named(value.clone(), self.type_with(e, inner.clone(), d)));
+                                    i = i.saturating_add(2);
+                                }
+                                Some(e @ Expr::Column { name, .. }) => {
+                                    out.push(TCol::named(name.clone(), self.type_with(e, inner.clone(), d)));
+                                    i = i.saturating_add(1);
+                                }
+                                _ => return None,
+                            }
+                        }
+                        Some(out)
+                    }
+                    "ADDCOLUMNS" => {
+                        let mut out = self.static_cols(arg(args, 0)?, d)?;
+                        for (n, e) in pairs(args, 1, &up).ok()? {
+                            let ty = self.type_with(e, out.clone(), d);
+                            out.push(TCol::named(n, ty));
+                        }
+                        Some(out)
+                    }
+                    "ROW" => {
+                        let mut out = Vec::new();
+                        for (n, e) in pairs(args, 0, &up).ok()? {
+                            out.push(TCol::named(n, self.static_type(e, d)));
+                        }
+                        Some(out)
+                    }
+                    // group-by columns (inside ROLLUP, ROLLUPGROUP or ROLLUPADDISSUBTOTAL too),
+                    // then the named expressions
+                    "SUMMARIZE" | "GROUPBY" | "SUMMARIZECOLUMNS" => {
+                        let from = if up == "SUMMARIZECOLUMNS" { 0 } else { 1 };
+                        let mut out = Vec::new();
+                        let mut i = from;
+                        while let Some(a) = arg(args, i) {
+                            match a {
+                                Expr::Str { .. } => break,
+                                Expr::Column { .. } => out.push(col(self, a)?),
+                                Expr::Call {
+                                    name, args: inner, ..
+                                } if name.eq_ignore_ascii_case("ROLLUP")
+                                    || name.eq_ignore_ascii_case("ROLLUPGROUP") =>
+                                {
+                                    for c in inner.iter().flatten() {
+                                        match c {
+                                            Expr::Call { args: g, .. } => {
+                                                for c in g.iter().flatten() {
+                                                    out.push(col(self, c)?);
+                                                }
+                                            }
+                                            c => out.push(col(self, c)?),
+                                        }
+                                    }
+                                }
+                                // subtotal flags: not told here
+                                Expr::Call { name, .. }
+                                    if name.eq_ignore_ascii_case("ROLLUPADDISSUBTOTAL") =>
+                                {
+                                    return None;
+                                }
+                                // a filter table
+                                _ if up == "SUMMARIZECOLUMNS" => {}
+                                _ => return None,
+                            }
+                            i = i.saturating_add(1);
+                        }
+                        for (n, e) in pairs(args, i, &up).ok()? {
+                            out.push(TCol::named(n, self.static_type(e, d)));
+                        }
+                        Some(out)
+                    }
+                    "DATATABLE" => {
+                        let mut out = Vec::new();
+                        let mut i = 0usize;
+                        while let (Some(Expr::Str { value, .. }), Some(t)) =
+                            (arg(args, i), arg(args, i.saturating_add(1)))
+                        {
+                            let ty = match keyword(t).as_deref() {
+                                Some("INTEGER") => DataType::Int64,
+                                Some("DOUBLE") => DataType::Double,
+                                Some("CURRENCY") => DataType::Decimal,
+                                Some("STRING") => DataType::String,
+                                Some("BOOLEAN") => DataType::Boolean,
+                                Some("DATETIME") => DataType::DateTime,
+                                _ => return None,
+                            };
+                            out.push(TCol::named(value.clone(), Some(ty)));
+                            i = i.saturating_add(2);
+                        }
+                        Some(out)
+                    }
+                    "GENERATESERIES" => {
+                        let mut ty = None;
+                        for a in args.iter().flatten() {
+                            ty = widen(ty, Some(self.static_type(a, d)?));
+                        }
+                        Some(vec![TCol::named("Value", ty)])
+                    }
+                    "CROSSJOIN"
+                    | "NATURALINNERJOIN"
+                    | "NATURALLEFTOUTERJOIN"
+                    | "GENERATE"
+                    | "GENERATEALL" => {
+                        let mut out = Vec::new();
+                        for a in args.iter().flatten() {
+                            out.extend(self.static_cols(a, d)?);
+                        }
+                        Some(out)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// The data type of a scalar expression when it can be told without evaluating it.
     pub(super) fn static_type(&mut self, e: &Expr, depth: usize) -> Option<DataType> {
         use DataType as D;
@@ -1690,7 +1955,17 @@ impl Engine<'_, '_> {
                     })
                 }
             },
-            Expr::Var { body, .. } => self.static_type(body, d),
+            Expr::Var { bindings, body, .. } => {
+                // the tables it binds, for an iterator over them in the body
+                let n = self.type_tables.len();
+                for b in bindings {
+                    let c = self.static_cols(&b.value, d);
+                    self.type_tables.push((b.name.clone(), c));
+                }
+                let t = self.static_type(body, d);
+                self.type_tables.truncate(n);
+                t
+            }
             Expr::Call { name, args, .. } => {
                 let up = name.to_ascii_uppercase();
                 let first = |eng: &mut Self| arg(args, 0).and_then(|a| eng.static_type(a, d));
@@ -1805,12 +2080,21 @@ impl Engine<'_, '_> {
                         Some(D::Int64) => Some(D::Int64),
                         _ => Some(D::Double),
                     },
-                    // over a table whose columns are not known here: a number, as most are
-                    "SUMX" | "MINX" | "MAXX" => match arg(args, 1).and_then(|a| self.static_type(a, d)) {
-                        Some(t) => Some(t),
-                        None if up == "SUMX" => Some(D::Double),
-                        None => None,
-                    },
+                    // `[Name]` read in the table's columns; over a table whose columns are not
+                    // known here: a number, as most are
+                    "SUMX" | "MINX" | "MAXX" => {
+                        let cols = arg(args, 0).and_then(|t| self.static_cols(t, d));
+                        let t = match (arg(args, 1), cols) {
+                            (Some(a), Some(cols)) => self.type_with(a, cols, d),
+                            (Some(a), None) => self.static_type(a, d),
+                            (None, _) => None,
+                        };
+                        match t {
+                            Some(t) => Some(t),
+                            None if up == "SUMX" => Some(D::Double),
+                            None => None,
+                        }
+                    }
                     "DATE" | "EOMONTH" | "EDATE" | "TODAY" | "NOW" | "UTCTODAY" | "UTCNOW" | "DATEVALUE"
                     | "MINDATE" => Some(D::DateTime),
                     "FORMAT" | "CONCATENATE" | "CONCATENATEX" | "LEFT" | "RIGHT" | "MID" | "UPPER"

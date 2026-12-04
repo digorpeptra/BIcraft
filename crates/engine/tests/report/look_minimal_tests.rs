@@ -12,7 +12,9 @@
 //! the dumbbell whose margins now hold its widest value labels and the Sankey cases whose labels
 //! now sit beside their nodes off the ribbons ([`LABELS`]); and the Venn diagrams of five sets,
 //! which draw four of them as ellipses (G109, [`FOUR_SETS`]); and French cases whose numbers
-//! now take French marks ([`FRENCH_MARKS`]).
+//! now take French marks ([`FRENCH_MARKS`]); and the bullets, whose bands are one translucent
+//! colour instead of grey shades (G146, [`BULLET_BANDS`]); and the cases whose last x tick label
+//! now stays 1 px inside the edge (R49, [`EDGE_TICKS`]).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -68,6 +70,27 @@ const FOUR_SETS: &[&str] = &["chart_pack/venn_more_fr"];
 /// G117): a Marimekko's percent axis writes `25 %` with a no-break space, as Desktop's French
 /// culture does.
 const FRENCH_MARKS: &[&str] = &["chart_pack/mekko_dates"];
+
+/// Bullet cases whose bands are now one translucent colour, the value's by default, instead of
+/// opaque grey shades, under every preset (G146, 2026-12-03: the report templates asked for no
+/// grey track).
+/// Cases whose last x tick label is now kept 1 px inside the visual's edge, a percent sign
+/// counted at its drawn width (R49, 2026-12-03: "150%" was clipped on a bullet).
+const EDGE_TICKS: &[&str] = &["bvis/box_horizontal", "bvis/hist_size"];
+
+const BULLET_BANDS: &[&str] = &[
+    "bvis/bullet_bands",
+    "bvis/bullet_dates_fr",
+    "bvis/bullet_dates_months",
+    "bvis/bullet_dates_time",
+    "bvis/bullet_narrow",
+    "bvis/bullet_negative",
+    "bvis/bullet_rows",
+    "bvis/bullet_vertical",
+    "bvis/bullet_vertical_negative",
+    "bvis/look_bullet_minimal_rounded",
+    "bvis/look_bullet_theme",
+];
 
 /// FNV-1a, 64 bits, of the layout's JSON text.
 fn fnv(s: &str) -> String {
@@ -151,7 +174,9 @@ fn minimal_draws_what_it_drew_before() {
                     || SERIES.contains(&name.as_str())
                     || LABELS.contains(&name.as_str())
                     || FOUR_SETS.contains(&name.as_str())
-                    || FRENCH_MARKS.contains(&name.as_str()) =>
+                    || FRENCH_MARKS.contains(&name.as_str())
+                    || BULLET_BANDS.contains(&name.as_str())
+                    || EDGE_TICKS.contains(&name.as_str()) =>
             {
                 assert_ne!(
                     w, hash,

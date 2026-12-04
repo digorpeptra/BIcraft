@@ -264,6 +264,10 @@ pub enum Then {
     VisualCalcPreview(String),
     /// The answer of Autodetect relationships ([`crate::autodetect::answer`]).
     Autodetect,
+    /// The answer of New date table ([`crate::date_table_dialog::answer`]).
+    DateTable,
+    /// The answer of Insert › Icons ([`crate::icon_gallery::answer`]).
+    Icon,
     /// The answers of Manage relationships and its Create / Edit window
     /// ([`crate::relationships_dialog::answer`]).
     Rels(crate::relationships_dialog::Step),
@@ -277,6 +281,13 @@ pub enum Then {
     DaxQuery(crate::dax_query::Step),
     /// The answer of the TMDL view's Script or Apply ([`crate::tmdl_view::answer`]).
     Tmdl(crate::tmdl_view::Step),
+    /// The answer of Find and replace in DAX or New measures from a template
+    /// ([`crate::bulk_dialog::answer`]).
+    Bulk(crate::bulk_dialog::Step),
+    /// The answer of Import translations' Preview or Apply ([`crate::translations_dialog::answer`]).
+    Translations(crate::translations_dialog::Step),
+    /// The answers of the Value styles dialog ([`crate::value_styles_dialog::answer`]).
+    ValueStyles(crate::value_styles_dialog::Step),
 }
 
 /// A question asked before an action that cannot be undone from the window.
@@ -288,6 +299,12 @@ pub enum Confirm {
     },
     /// Close the document at this index although it has unsaved edits.
     CloseDoc(usize),
+    /// Replace the open document, which has unsaved edits, with report template `id` (`name`
+    /// is its name; [`crate::template_gallery`]).
+    Template {
+        id: String,
+        name: String,
+    },
 }
 
 /// What the window keeps of one open document: its source and what it shows. The active
@@ -1061,10 +1078,15 @@ impl App {
                         crate::viscalc_dialog::preview_answer(self, &asked, r)
                     }
                     (Then::Autodetect, r) => crate::autodetect::answer(self, r),
+                    (Then::DateTable, r) => crate::date_table_dialog::answer(self, r),
+                    (Then::Icon, r) => crate::icon_gallery::answer(self, r),
                     (Then::Rels(step), r) => crate::relationships_dialog::answer(self, step, r),
                     (Then::Roles(step), r) => crate::roles_dialog::answer(self, step, r),
                     (Then::DaxQuery(step), r) => crate::dax_query::answer(self, step, r),
                     (Then::Tmdl(step), r) => crate::tmdl_view::answer(self, step, r),
+                    (Then::Bulk(step), r) => crate::bulk_dialog::answer(self, step, r),
+                    (Then::Translations(step), r) => crate::translations_dialog::answer(self, step, r),
+                    (Then::ValueStyles(step), r) => crate::value_styles_dialog::answer(self, step, r),
                     (Then::GroupValues, r) => crate::group_dialog::values_answer(self, r),
                     (Then::QuickValues(column), r) => crate::quick_dialog::values_answer(self, column, r),
                     (Then::GetData(step), r) => crate::get_data::answer(self, step, r),
@@ -1143,7 +1165,12 @@ impl App {
     fn local_session(&self) -> bool {
         matches!(
             self.origin,
-            Some(Origin::Local { .. } | Origin::New { .. } | Origin::Recovered { .. })
+            Some(
+                Origin::Local { .. }
+                    | Origin::New { .. }
+                    | Origin::Recovered { .. }
+                    | Origin::Template { .. }
+            )
         )
     }
 
@@ -1495,9 +1522,14 @@ impl App {
         self.popup_ui(ui.ctx());
         crate::rich::windows(self, ui.ctx());
         crate::param_dialog::show(self, ui.ctx());
+        crate::date_table_dialog::show(self, ui.ctx());
+        crate::icon_gallery::show(self, ui.ctx());
         crate::viscalc_dialog::show(self, ui.ctx());
         crate::group_dialog::show(self, ui.ctx());
         crate::quick_dialog::show(self, ui.ctx());
+        crate::bulk_dialog::show(self, ui.ctx());
+        crate::translations_dialog::show(self, ui.ctx());
+        crate::value_styles_dialog::show(self, ui.ctx());
         crate::view_as::show(self, ui.ctx());
         crate::relationships_dialog::show(self, ui.ctx());
         crate::autodetect::show(self, ui.ctx());
@@ -1690,6 +1722,26 @@ impl App {
                     l.t("Close without saving", "Fermer sans enregistrer"),
                 )
             }
+            Confirm::Template { name, .. } => {
+                let doc = self
+                    .doc_tabs()
+                    .0
+                    .get(self.active)
+                    .map(|t| t.0.clone())
+                    .unwrap_or_default();
+                (
+                    l.t("Unsaved changes", "Modifications non enregistrées"),
+                    format!(
+                        "{} “{}” {} “{}” {}",
+                        l.t("Replace", "Remplacer"),
+                        clip(&doc, 80),
+                        l.t("with the template", "par le modèle"),
+                        clip(name, 80),
+                        l.t("without saving?", "sans enregistrer ?")
+                    ),
+                    l.t("Replace without saving", "Remplacer sans enregistrer"),
+                )
+            }
         };
         let mut go = false;
         let mut cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
@@ -1736,6 +1788,7 @@ impl App {
                         self.switch_doc(if back > i { back - 1 } else { back });
                     }
                 }
+                Confirm::Template { id, .. } => crate::template_gallery::create(self, &id),
             }
         } else if cancel {
             self.confirm = None;
@@ -2049,15 +2102,91 @@ impl App {
                 cui.set_clip_rect(inner.expand2(Vec2::new(0.0, 3.0)));
                 cui.spacing_mut().item_spacing.x = 1.0;
                 let tab = self.ribbon_tab;
-                egui::ScrollArea::horizontal()
+                // a ribbon wider than the window scrolls: a thin bar under it shows where the view
+                // is, and an arrow button at each edge with more beyond scrolls by most of a view
+                let to_id = egui::Id::unique("bicraft-ribbon-scroll-to");
+                let mut area = egui::ScrollArea::horizontal()
                     .id_salt("bicraft-ribbon-scroll")
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                    .show(&mut cui, |ui| {
-                        ui.horizontal_top(|ui| {
-                            ui.spacing_mut().item_spacing.x = 1.0;
-                            crate::ribbon::show(self, ui, tab);
-                        });
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+                if let Some(x) = ui.ctx().data_mut(|d| d.remove_temp::<f32>(to_id)) {
+                    area = area.horizontal_scroll_offset(x);
+                }
+                let out = area.show(&mut cui, |ui| {
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 1.0;
+                        crate::ribbon::show(self, ui, tab);
                     });
+                });
+                let (off, content, view) = (
+                    out.state.clamped_offset().x,
+                    out.content_size.x,
+                    out.inner_rect.width(),
+                );
+                if content > view + 1.0 {
+                    let l = self.lang;
+                    let track = Rect::from_min_max(
+                        pos2(inner.min.x, card.max.y - 4.0),
+                        pos2(inner.max.x, card.max.y - 2.0),
+                    );
+                    ui.painter()
+                        .rect_filled(track, CornerRadius::same(1), t.separator);
+                    let w = (track.width() * view / content).max(16.0);
+                    let x = track.min.x + (track.width() - w) * (off / (content - view)).clamp(0.0, 1.0);
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(pos2(x, track.min.y), Vec2::new(w, track.height())),
+                        CornerRadius::same(1),
+                        t.text_dim,
+                    );
+                    let step = view * 0.8;
+                    let edge = |ui: &mut egui::Ui, r: Rect, icon: Icon, label: &str| -> bool {
+                        let resp = ui.interact(
+                            r,
+                            ui.scope_id().with(("bicraft-ribbon-edge", label)),
+                            egui::Sense::click(),
+                        );
+                        let fill = if resp.is_pointer_button_down_on() {
+                            t.pressed
+                        } else if resp.hovered() || resp.has_focus() {
+                            t.hover
+                        } else {
+                            t.card
+                        };
+                        ui.painter().rect_filled(r, CornerRadius::same(4), fill);
+                        ui.painter().rect_stroke(
+                            r,
+                            CornerRadius::same(4),
+                            egui::Stroke::new(1.0, t.border),
+                            egui::StrokeKind::Inside,
+                        );
+                        crate::icons::paint(&ui.painter_at(r), r.shrink(3.0), icon, t.text, false);
+                        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+                        resp.on_hover_text(label).clicked()
+                    };
+                    let mid = inner.center().y;
+                    if off > 0.5 {
+                        let r = Rect::from_center_size(pos2(card.min.x + 14.0, mid), Vec2::new(22.0, 30.0));
+                        if edge(
+                            ui,
+                            r,
+                            Icon::ChevronLeft,
+                            l.t("Scroll the ribbon left", "Faire défiler le ruban vers la gauche"),
+                        ) {
+                            ui.ctx().data_mut(|d| d.insert_temp(to_id, (off - step).max(0.0)));
+                        }
+                    }
+                    if off + view < content - 0.5 {
+                        let r = Rect::from_center_size(pos2(card.max.x - 14.0, mid), Vec2::new(22.0, 30.0));
+                        if edge(
+                            ui,
+                            r,
+                            Icon::ChevronRight,
+                            l.t("Scroll the ribbon right", "Faire défiler le ruban vers la droite"),
+                        ) {
+                            ui.ctx()
+                                .data_mut(|d| d.insert_temp(to_id, (off + step).min(content - view)));
+                        }
+                    }
+                }
             });
         crate::keyboard::section(self, ui, Section::Ribbon, r.response.rect);
     }
@@ -2881,6 +3010,10 @@ impl App {
         let phone = crate::mobile::loaded(self, ui.available_width());
         let focused = focused.or(phone.clone());
         let loaded = focused.clone().unwrap_or(loaded);
+        // a resize in progress: the page laid out with the visuals at their outline (drawn only;
+        // the canvas keeps working on the page itself)
+        let now = ui.input(|i| i.time);
+        let live = crate::canvas::live(self, now);
         let pv = loaded
             .snap
             .pointer(&format!("/report/pages/{page}"))
@@ -2905,7 +3038,10 @@ impl App {
             let real = focused.as_ref().map(|f| this.loaded.replace(f.clone()));
             let size = Vec2::new(pw * zoom, ph * zoom);
             let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
-            this.draw_page(ui, &loaded, page, rect, zoom * ppp);
+            match &live {
+                Some((l, view)) => this.draw_page_view(ui, l, page, rect, zoom * ppp, Some(*view)),
+                None => this.draw_page(ui, &loaded, page, rect, zoom * ppp),
+            }
             if crate::mobile::drawn(this) {
                 crate::mobile::bezel(ui, rect);
             }
@@ -2981,10 +3117,13 @@ impl App {
     }
 
     /// The texture of the page image on screen and the snapshot it was rendered from, when it is
-    /// the page shown itself (not a focus mode's or the phone layout's view of it).
+    /// the page shown itself or a resize's live drawing of it (not a focus mode's or the phone
+    /// layout's view of it).
     pub(crate) fn page_texture(&self) -> Option<(egui::TextureId, u64)> {
         let (k, t) = self.texture.as_ref()?;
-        (k.page == self.active_page() && k.view == 0).then(|| (t.id(), k.seq))
+        // a canvas resize's live drawing is the page itself, with the resized visuals elsewhere
+        let live = crate::canvas::is_live_view(self, k.view);
+        (k.page == self.active_page() && (k.view == 0 || live)).then(|| (t.id(), k.seq))
     }
 
     /// Draws page `page` into `rect`, rendered at `scale` device pixels per report pixel.
@@ -3029,6 +3168,20 @@ impl App {
     }
 
     fn draw_page(&mut self, ui: &egui::Ui, loaded: &Loaded, page: usize, rect: Rect, scale: f32) {
+        self.draw_page_view(ui, loaded, page, rect, scale, None);
+    }
+
+    /// [`App::draw_page`] as view `view` (a canvas resize's live drawing) instead of the focus
+    /// mode's or the phone canvas's.
+    fn draw_page_view(
+        &mut self,
+        ui: &egui::Ui,
+        loaded: &Loaded,
+        page: usize,
+        rect: Rect,
+        scale: f32,
+        view: Option<u64>,
+    ) {
         // DeckCraft's slide shadow under the page
         let shadow = Tokens::of(self.prefs.theme).shadow;
         ui.painter().rect_filled(
@@ -3036,8 +3189,8 @@ impl App {
             CornerRadius::same(2),
             shadow,
         );
-        let view = crate::focus::current(self)
-            .map(|f| f.view_key())
+        let view = view
+            .or_else(|| crate::focus::current(self).map(|f| f.view_key()))
             .or_else(|| crate::mobile::view_key(self))
             .unwrap_or(0);
         let pointer = self.pointer.clone();

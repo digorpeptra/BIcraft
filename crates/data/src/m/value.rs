@@ -430,6 +430,22 @@ pub(crate) struct LazyFile {
     pub max: usize,
 }
 
+impl LazyFile {
+    /// Checks the file as reading it does first: a file, within the size cap (its errors).
+    fn check(&self) -> Res<()> {
+        let shown = self.path.display().to_string();
+        match std::fs::metadata(&self.path) {
+            Ok(m) if m.is_file() && m.len() > self.max as u64 => fatal(crate::Error::LimitExceeded(format!(
+                "file `{shown}` is larger than {} bytes",
+                self.max
+            ))),
+            Ok(m) if m.is_file() => Ok(()),
+            Ok(_) => err("DataSource.Error", format!("'{shown}' is not a file.")),
+            Err(e) => err("DataSource.Error", format!("Could not read file '{shown}': {e}.")),
+        }
+    }
+}
+
 /// The bytes of a `binary` value: in memory, a sandboxed file read on first use, or a
 /// connector's content read on first use (`crate::connect::RemoteValue::Content`).
 #[derive(Debug)]
@@ -457,6 +473,51 @@ impl Bin {
         }
     }
 
+    /// The file the bytes are read from, when they are a sandboxed file not read yet: a reader
+    /// that streams it (the first rows of `Csv.Document`, `Parquet.Document`) reads it there
+    /// instead of holding it whole.
+    pub fn file_path(&self) -> Option<&std::path::Path> {
+        match (&self.file, self.bytes.get()) {
+            (Some(f), None) => Some(&f.path),
+            _ => None,
+        }
+    }
+
+    /// [`Bin::file_path`], checked as [`Bin::get`] checks the file before reading it (its
+    /// errors): a reader that takes the file's parts from it (`Excel.Workbook`'s worksheets)
+    /// instead of holding it whole.
+    pub fn unread_file(&self) -> Res<Option<&std::path::Path>> {
+        match (&self.file, self.bytes.get()) {
+            (Some(f), None) => {
+                f.check()?;
+                Ok(Some(&f.path))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// The first `n` bytes at most, and whether they are all the bytes. A file not read yet is
+    /// read only that far.
+    pub fn head(&self, n: usize) -> Res<(Rc<Vec<u8>>, bool)> {
+        if let Some(path) = self.file_path() {
+            use std::io::Read;
+            let shown = path.display().to_string();
+            let mut buf = Vec::new();
+            let read = std::fs::File::open(path).and_then(|f| f.take(n as u64 + 1).read_to_end(&mut buf));
+            if let Err(e) = read {
+                return err("DataSource.Error", format!("Could not read file '{shown}': {e}."));
+            }
+            let whole = buf.len() <= n;
+            buf.truncate(n);
+            return Ok((Rc::new(buf), whole));
+        }
+        let all = self.get()?;
+        if all.len() <= n {
+            return Ok((all, true));
+        }
+        Ok((Rc::new(all.get(..n).unwrap_or_default().to_vec()), false))
+    }
+
     /// The bytes, reading the file the first time. A file that cannot be read is a catchable
     /// `DataSource.Error`; one over the size cap is fatal.
     pub fn get(&self) -> Res<Rc<Vec<u8>>> {
@@ -482,12 +543,7 @@ impl Bin {
                 f.max
             )))
         };
-        match std::fs::metadata(&f.path) {
-            Ok(m) if m.is_file() && m.len() > f.max as u64 => return too_large(),
-            Ok(m) if m.is_file() => {}
-            Ok(_) => return err("DataSource.Error", format!("'{shown}' is not a file.")),
-            Err(e) => return err("DataSource.Error", format!("Could not read file '{shown}': {e}.")),
-        }
+        f.check()?;
         let data = match std::fs::read(&f.path) {
             Ok(d) if d.len() <= f.max => Rc::new(d),
             Ok(_) => return too_large(),

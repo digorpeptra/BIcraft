@@ -64,6 +64,7 @@ fn matrix(
     sets: &[VennSet],
     colors: &[String; 4],
     lk: &crate::look::Look,
+    o: &Value,
     tl: &crate::spec::TextOpts,
     tg: &crate::spec::TextOpts,
     show_counts: bool,
@@ -151,13 +152,15 @@ fn matrix(
     let most = combos.first().map_or(1, |c| c.1).max(1) as f64;
     let lang = if fr { "fr" } else { "en" };
     let row_y = |j: usize| my + rh * (j as f64 + 0.5);
+    let combo = opt_color(o, "comboColor", lk.text);
+    let empty_dot = opt_color(o, "emptyDotColor", lk.grid);
     for (c, (m, count)) in combos.iter().take(shown).enumerate() {
         let xc = mx + cw * (c as f64 + 0.5);
         let bw = cw * 0.6;
         let bh = *count as f64 / most * (bb - bt);
         let y = bb - bh;
         out.hit(-1, json!({"region": m, "n": count}));
-        out.prims.push(lk.bar(xc - bw / 2.0, y, bw, bh, lk.text, "b"));
+        out.prims.push(lk.bar(xc - bw / 2.0, y, bw, bh, &combo, "b"));
         if show_counts {
             let s = unit_text(
                 tl,
@@ -177,14 +180,14 @@ fn matrix(
         if let (Some(&a), Some(&b)) = (inside.first(), inside.last())
             && b > a
         {
-            out.prims.push(line(xc, row_y(a), xc, row_y(b), lk.text, 2.0));
+            out.prims.push(line(xc, row_y(a), xc, row_y(b), &combo, 2.0));
         }
         let r = rh.min(cw) * 0.3;
         for j in 0..n {
             if m & (1 << j) != 0 {
                 out.prims.push(lk.dot(xc, row_y(j), r, &color(j), 1.0));
             } else {
-                out.prims.push(circle(xc, row_y(j), r, lk.grid, 1.0));
+                out.prims.push(circle(xc, row_y(j), r, &empty_dot, 1.0));
             }
         }
     }
@@ -352,7 +355,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     }
     // five sets or more: the combination matrix, unless the four largest are asked for
     if sets.len() >= 5 && opt_enum(o, "manySets", &["matrix", "largest"], "matrix") == "matrix" {
-        return matrix(&sets, &colors, &lk, &tl, &tg, show_counts, fr, w, h);
+        return matrix(&sets, &colors, &lk, o, &tl, &tg, show_counts, fr, w, h);
     }
     // the four largest sets (ties: the first seen), in the order they were seen
     let mut ranked: Vec<usize> = (0..sets.len()).collect();

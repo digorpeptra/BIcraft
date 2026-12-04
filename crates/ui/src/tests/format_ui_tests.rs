@@ -1831,3 +1831,222 @@ fn the_pane_name_keeps_clear_of_the_tab_icons_in_a_narrow_french_pane() {
         name.rect().max.x
     );
 }
+
+/// G151: a BIcraft chart-pack visual's Format tab has its Visual cards (from the snapshot's
+/// `chart_pack.cards`), reached by keyboard-focusable controls: a list writes a property, a box
+/// writes a number on Enter, Default removes it, and the names follow the UI language.
+#[test]
+fn a_pack_visual_has_its_format_cards() {
+    let make = || {
+        let mut s = session_with(false);
+        let page = s.report.as_ref().unwrap().pages[0].name.clone();
+        assert!(bicraft_engine::chart_pack::install(&mut s, "mekko").unwrap());
+        let guid = bicraft_engine::chart_pack::find("mekko").unwrap().guid;
+        s.execute(
+            "visual.add",
+            &json!({"page": page, "visual_type": guid, "x": 20, "y": 500, "width": 500,
+                    "height": 260, "fields": [{"role": "category", "field": "Sales[Category]"},
+                    {"role": "value", "field": "[Total]"}]}),
+        )
+        .unwrap();
+        s.dirty = false;
+        s.report_dirty = false;
+        s
+    };
+    let mut app = App::new("en-US", engine_shell(Caps::DESKTOP, make)).with_sync_render();
+    app.open_path(Path::new("shop.pbip"));
+    let mut h = harness(app, (1500.0, 900.0));
+    for _ in 0..200 {
+        h.step();
+        if h.state().shown.is_some() && h.state().placed.is_some() {
+            break;
+        }
+    }
+    steps(&mut h, 2);
+    let guid = bicraft_engine::chart_pack::find("mekko").unwrap().guid;
+    let mekko = visual_of(&h, guid);
+    format_tab(&mut h, &mekko, "Visual cards");
+    assert!(
+        h.query_by_label_contains("has no Visual cards here yet")
+            .is_none(),
+        "the pack visual has its cards"
+    );
+    // Legend › Show: a list (Default, On, Off) writes the property
+    open_card(&mut h, "Legend");
+    h.get_by_role_and_label(Role::ComboBox, "Legend Show").focus();
+    steps(&mut h, 1);
+    h.get_by_role_and_label(Role::ComboBox, "Legend Show").click();
+    steps(&mut h, 2);
+    h.get_by_label("Off").click();
+    settle(&mut h);
+    assert_eq!(
+        last_edit(&h),
+        (
+            "visual.format",
+            json!({"objects": [{"object": "legend", "property": "show", "value": false}]})
+        )
+    );
+    assert_eq!(
+        snap_visual(&h, &mekko)["chart_pack"]["options"]["showLegend"],
+        false
+    );
+    // Data labels › Text size: a box committed on Enter
+    open_card(&mut h, "Data labels");
+    h.get_by_role_and_label(Role::TextInput, "Data labels Text size")
+        .focus();
+    steps(&mut h, 1);
+    h.event(egui::Event::Text("14".into()));
+    steps(&mut h, 1);
+    h.key_press(Key::Enter);
+    settle(&mut h);
+    assert_eq!(
+        last_edit(&h),
+        (
+            "visual.format",
+            json!({"objects": [{"object": "labels", "property": "fontSize", "value": 14.0}]})
+        )
+    );
+    assert_eq!(snap_visual(&h, &mekko)["chart_pack"]["options"]["fontSize"], 14.0);
+    // Default removes the property again
+    h.get_by_role_and_label(Role::ComboBox, "Legend Show").click();
+    steps(&mut h, 2);
+    h.get_by_label("Default").click();
+    settle(&mut h);
+    assert!(
+        snap_visual(&h, &mekko)["chart_pack"]["options"]
+            .get("showLegend")
+            .is_none()
+    );
+    // the cards follow the UI language
+    h.state_mut().lang = crate::i18n::Lang::Fr;
+    steps(&mut h, 3);
+    assert!(h.query_by_role_and_label(Role::Button, "Légende").is_some());
+}
+
+/// G151: a pack visual's colour read row by row has a "Bind to a measure" list under it (the
+/// format pane's fx): picking a measure writes PBIR's measure expression on a data view wildcard,
+/// the snapshot shows the rule, the list shows the measure, and Default unbinds it.
+#[test]
+fn a_pack_colour_binds_to_a_measure() {
+    let make = || {
+        let mut s = session_with(false);
+        let page = s.report.as_ref().unwrap().pages[0].name.clone();
+        assert!(bicraft_engine::chart_pack::install(&mut s, "mekko").unwrap());
+        let guid = bicraft_engine::chart_pack::find("mekko").unwrap().guid;
+        s.execute(
+            "visual.add",
+            &json!({"page": page, "visual_type": guid, "x": 20, "y": 500, "width": 500,
+                    "height": 260, "fields": [{"role": "category", "field": "Sales[Category]"},
+                    {"role": "value", "field": "[Total]"}]}),
+        )
+        .unwrap();
+        s.dirty = false;
+        s.report_dirty = false;
+        s
+    };
+    let mut app = App::new("en-US", engine_shell(Caps::DESKTOP, make)).with_sync_render();
+    app.open_path(Path::new("shop.pbip"));
+    let mut h = harness(app, (1500.0, 900.0));
+    for _ in 0..200 {
+        h.step();
+        if h.state().shown.is_some() && h.state().placed.is_some() {
+            break;
+        }
+    }
+    steps(&mut h, 2);
+    let guid = bicraft_engine::chart_pack::find("mekko").unwrap().guid;
+    let mekko = visual_of(&h, guid);
+    format_tab(&mut h, &mekko, "Visual cards");
+    open_card(&mut h, "Colors");
+    let list = "Colors Default color Bind to a measure";
+    h.get_by_role_and_label(Role::ComboBox, list).focus();
+    steps(&mut h, 1);
+    h.get_by_role_and_label(Role::ComboBox, list).click();
+    steps(&mut h, 2);
+    h.get_by_label("[Total]").click();
+    settle(&mut h);
+    let wildcard = json!({"data": [{"dataViewWildcard": {"matchingOption": 0}}]});
+    assert_eq!(
+        last_edit(&h),
+        (
+            "visual.format",
+            json!({"objects": [{"object": "colors", "property": "default", "selector": wildcard,
+                "value": {"solid": {"color": {"expr": {"Measure": {
+                    "Expression": {"SourceRef": {"Entity": "Sales"}}, "Property": "Total"}}}}}}]})
+        )
+    );
+    assert_eq!(
+        snap_visual(&h, &mekko)["chart_pack"]["rules"],
+        json!({"colors.default": "[Total]"})
+    );
+    // Default unbinds it
+    h.get_by_role_and_label(Role::ComboBox, list).click();
+    steps(&mut h, 2);
+    h.get_by_label("Default").click();
+    settle(&mut h);
+    assert!(snap_visual(&h, &mekko)["chart_pack"].get("rules").is_none());
+}
+
+/// G146: one of BIcraft's chart visuals (here the histogram) has its Visual cards in the Format
+/// tab (from the snapshot's `bicraft_visual.cards`), not only in the palette: a box writes the
+/// value axis's start on Enter, and the cards follow the UI language.
+#[test]
+fn a_bicraft_chart_visual_has_its_format_cards() {
+    let make = || {
+        let mut s = session_with(false);
+        let page = s.report.as_ref().unwrap().pages[0].name.clone();
+        let guid = bicraft_engine::bvis::def("histogram").unwrap().guid;
+        s.execute(
+            "visual.add",
+            &json!({"page": page, "visual_type": guid, "x": 20, "y": 500, "width": 500,
+                    "height": 260, "fields": [{"role": "values", "field": "Sales[Amount]"}]}),
+        )
+        .unwrap();
+        s.dirty = false;
+        s.report_dirty = false;
+        s
+    };
+    let mut app = App::new("en-US", engine_shell(Caps::DESKTOP, make)).with_sync_render();
+    app.open_path(Path::new("shop.pbip"));
+    let mut h = harness(app, (1500.0, 900.0));
+    for _ in 0..200 {
+        h.step();
+        if h.state().shown.is_some() && h.state().placed.is_some() {
+            break;
+        }
+    }
+    steps(&mut h, 2);
+    let guid = bicraft_engine::bvis::def("histogram").unwrap().guid;
+    let hist = visual_of(&h, guid);
+    format_tab(&mut h, &hist, "Visual cards");
+    assert!(
+        h.query_by_label_contains("has no Visual cards here yet")
+            .is_none(),
+        "the histogram has its cards"
+    );
+    open_card(&mut h, "Value axis");
+    h.get_by_role_and_label(Role::TextInput, "Value axis Start")
+        .focus();
+    steps(&mut h, 1);
+    h.event(egui::Event::Text("5".into()));
+    steps(&mut h, 1);
+    h.key_press(Key::Enter);
+    settle(&mut h);
+    assert_eq!(
+        last_edit(&h),
+        (
+            "visual.format",
+            json!({"objects": [{"object": "axis", "property": "start", "value": 5.0}]})
+        )
+    );
+    assert_eq!(
+        snap_visual(&h, &hist)["bicraft_visual"]["options"]["axis"]["start"],
+        5.0
+    );
+    h.state_mut().lang = crate::i18n::Lang::Fr;
+    steps(&mut h, 3);
+    assert!(
+        h.query_by_role_and_label(Role::Button, "Axe des valeurs")
+            .is_some()
+    );
+}

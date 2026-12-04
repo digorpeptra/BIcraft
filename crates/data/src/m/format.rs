@@ -7,6 +7,8 @@
 
 //! M formatter (`m.format`): lays out an M expression deterministically and idempotently.
 //!
+//! Role: format m-expression
+//!
 //! The syntax tree decides where lines break, but the output is the source's own tokens and
 //! comments: only the white space between them changes. Comments stay where they were: after a
 //! token on its line, or on their own lines before the next token. A blank line between `let`

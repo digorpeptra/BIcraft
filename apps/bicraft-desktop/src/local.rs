@@ -120,6 +120,18 @@ pub fn run_recovered(id: &str, lang: &str, journal: Option<RecoveryConfig>, link
     );
 }
 
+/// Runs report template `id` (`template.new`, in language `lang`) in a new, empty session: no
+/// file until Save As.
+pub fn run_template(id: &str, lang: &str, journal: Option<RecoveryConfig>, link: &Link) {
+    serve(
+        PathBuf::new(),
+        Start::Template(id.to_string()),
+        lang,
+        journal,
+        link,
+    );
+}
+
 /// Runs a new project `<dir>/<name>.pbip` (blank, or from `template`).
 pub fn run_new(
     dir: &Path,
@@ -153,6 +165,8 @@ enum Start {
     New(NewProject),
     /// Recovers the never-saved model of this journal id.
     Recover(String),
+    /// Creates a report from this built-in template.
+    Template(String),
 }
 
 /// `recovery.apply {id}` in an empty session; what did not come back goes to the window.
@@ -191,6 +205,11 @@ fn serve(mut path: PathBuf, start: Start, lang: &str, journal: Option<RecoveryCo
             }
         }
         Start::Recover(id) => recover(&mut session, id, link),
+        Start::Template(id) => {
+            if let Err(e) = session.execute("template.new", &json!({"id": id, "lang": lang})) {
+                link.send(Update::Error(format!("template.new: {e}")));
+            }
+        }
         Start::Open => {
             if !path.exists() {
                 link.send(Update::Error(format!(

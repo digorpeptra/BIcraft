@@ -5,11 +5,11 @@
 //! `crates/engine/src/bvis/box_plot.ts`.
 
 use super::{
-    Data, Opts, PAD, Units, density, gutter_extra, label_width, lang_in, path, poly, row_extra, scale,
-    text_at, x_axis, y_grid, y_labels,
+    Data, Opts, PAD, TITLE_H, Units, axis_domain, axis_title, density, gutter_extra, label_width, lang_in,
+    path, poly, row_extra, scale, text_at, x_axis, y_grid, y_labels,
 };
 use crate::look::mix;
-use crate::spec::{Prim, clip, domain, dressed, inside, line, text};
+use crate::spec::{Prim, clip, dressed, inside, line, text};
 
 /// Most boxes drawn.
 pub const MAX_BOXES: usize = 100;
@@ -112,6 +112,10 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     } else {
         (1.5, 2.5, mix(&fill, "#000000", 0.25))
     };
+    let median_c = o.color("colors", "median", &median_c);
+    let mean_c = o.color("colors", "mean", k.label);
+    let out_c = o.color("colors", "outliers", &fill);
+    let grid = o.color("colors", "grid", k.grid);
     let show_mean = o.flag("box", "mean", true);
     let show_out = o.flag("box", "outliers", true);
     let horizontal = o.flag("box", "horizontal", false);
@@ -146,7 +150,14 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
             vals.extend(s.outliers.iter().take(MAX_OUTLIERS));
         }
     }
-    let dom = domain(&vals, false, None, None, 5.0);
+    let ax = o.axis();
+    let dom = axis_domain(&ax, &vals, false);
+    // the value axis's title (the values' name): turned on the left, below when horizontal
+    let title = match d.col("value", 0) {
+        Some(c) if ax.title && !c.name.is_empty() => c.name.as_str(),
+        _ => "",
+    };
+    let th = if title.is_empty() { 0.0 } else { TITLE_H };
     // horizontal: the category names in a column on the left, the values along the bottom
     let names: Vec<String> = boxes.iter().map(|(n, _, _, _)| clip(n, 24)).collect();
     let lw = if horizontal && show_x {
@@ -157,12 +168,12 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     let left = if horizontal {
         PAD + lw
     } else {
-        PAD + 36.0 + gutter_extra(&k, &ty, &dom, lang)
+        PAD + th + 36.0 + gutter_extra(&k, &ty, &dom, lang, "")
     };
     let right = w - PAD;
     let top = if horizontal { PAD } else { PAD + 6.0 };
     let bottom = if horizontal {
-        h - PAD - 18.0 - row_extra(&k, &ty)
+        h - PAD - 18.0 - row_extra(&k, &ty) - th
     } else {
         h - PAD
             - if show_x {
@@ -187,13 +198,13 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         line(a.0, a.1, b.0, b.1, &fill, width)
     };
     k.push_card(out, w, h);
-    if horizontal {
+    if ax.gridlines && horizontal {
         for t in &dom.ticks {
             let x = scale(&dom, left, right, *t);
-            out.push(line(x, top, x, bottom, k.grid, 1.0));
+            out.push(line(x, top, x, bottom, &grid, 1.0));
         }
-    } else {
-        y_grid(out, &k, &dom, left, right, top, bottom);
+    } else if ax.gridlines {
+        y_grid(out, &grid, &dom, left, right, top, bottom);
     }
     let step = if horizontal { bottom - top } else { right - left } / boxes.len() as f64;
     // with violins, each violin as wide as 80 % of its band (at most 96 px), the box a quarter of it
@@ -278,13 +289,13 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         out.push(line(a.0, a.1, b.0, b.1, &median_c, median_w));
         if show_mean {
             let m = pt(s.mean, c);
-            out.push(k.dot(m.0, m.1, if k.minimal() { 3.0 } else { 3.5 }, k.label, 1.0));
+            out.push(k.dot(m.0, m.1, if k.minimal() { 3.0 } else { 3.5 }, &mean_c, 1.0));
         }
         if show_out {
             for v in s.outliers.iter().take(MAX_OUTLIERS) {
                 let q = pt(*v, c);
                 let (r, a) = if k.minimal() { (2.5, 0.6) } else { (3.0, 0.75) };
-                out.push(k.dot(q.0, q.1, r, &fill, a));
+                out.push(k.dot(q.0, q.1, r, &out_c, a));
             }
         }
         // the box first: it takes the keyboard focus
@@ -305,7 +316,19 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     }
     let size = tx.set.size;
     if horizontal {
-        x_axis(out, &k, &dom, left, right, bottom, w, &ty, lang);
+        x_axis(out, &k, &dom, left, right, bottom, w, &ty, lang, "");
+        if !title.is_empty() {
+            axis_title(
+                out,
+                &k,
+                title,
+                (left + right) / 2.0,
+                h - PAD - TITLE_H / 2.0,
+                right - left,
+                0.0,
+                &ty,
+            );
+        }
         if show_x {
             for (g, name) in names.iter().enumerate() {
                 let y = top + step * (g as f64 + 0.5);
@@ -315,7 +338,19 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         }
         return;
     }
-    y_labels(out, &k, &dom, left - 4.0, top, bottom, &ty, lang);
+    y_labels(out, &k, &dom, left - 4.0, top, bottom, &ty, lang, "");
+    if !title.is_empty() {
+        axis_title(
+            out,
+            &k,
+            title,
+            PAD + TITLE_H / 2.0,
+            (top + bottom) / 2.0,
+            bottom - top,
+            -90.0,
+            &ty,
+        );
+    }
     out.push(line(left, bottom, right, bottom, k.axis, 1.0));
     if show_x {
         for (g, (name, _, _, _)) in boxes.iter().enumerate() {

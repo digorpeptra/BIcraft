@@ -3,6 +3,8 @@
 //! `General Date`, `Long Date`, `Medium Date`, `Short Date`, `Long Time`, `Medium Time`,
 //! `Short Time`) and the custom number and date/time format strings, in a culture.
 //!
+//! Role: format value format-string (locale)
+//!
 //! Behavior follows what the engine of Power BI Desktop returns (recorded engine results,
 //! `docs/formats/locales.md`): in a custom format, `.` and `,` are the culture's decimal and
 //! group separators, `/` and `:` its date and time separators; `AM/PM`, `am/pm`, `A/P` and `a/p`

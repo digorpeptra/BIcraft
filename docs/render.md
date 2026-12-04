@@ -927,7 +927,12 @@ number formats), funnel 0.958 (its label style is not read yet).
     an outer padding of 0.4 categories each side; a bar is 0.966 of its slot. Categories never
     get narrower than `preferredCategoryWidth` (20 px): the chart then shows one category fewer
     than fit and a 9 px scroll bar (track #F4F4F4, thumb #C4C4C4) under the columns or right of
-    the bars. Clustered series share the bar without gaps. Columns on a continuous date axis sit at
+    the bars. A column chart with both axes hidden has no outer padding: its categories run
+    edge to edge (the first bar at the plot's start, the last bar's end at its end) and it
+    scrolls only when a category would be narrower than 20 px, as many as fit then (Power BI
+    Desktop 2.160.1151.0, 2026-12-04: four of five regions on a 92 × 40 visual, 21.6 px each;
+    five on 140 × 40, 184 × 80 and 200 × 150, BIcraft within 0.3 px). Clustered series share
+    the bar without gaps. Columns on a continuous date axis sit at
     their dates from edge to edge, 13 px short of the right edge, like line charts' date axes.
   - *Chart text size.* Axis labels, legends and data labels are 9 pt (12 px; 8 pt in the classic
     look) whatever the theme says: with Fluent2-CY26SU08 as base theme and a custom theme whose
@@ -956,7 +961,8 @@ number formats), funnel 0.958 (its label style is not read yet).
     domains (a signed balance next to amounts goes below zero; Desktop labels no tick there).
   - *Data labels.* Auto position: outside the end of clustered bars and columns, inside the
     centre of stacked ones; `labels.position` / `series_labels` give inside end (12 px in),
-    inside base, inside centre. Auto display units use the value axis' unit with 2 decimals
+    inside base, inside centre (outside end in a stacked chart reads as its centre, as in Desktop
+    2.160: [formats/chart-labels.md](formats/chart-labels.md)). Auto display units use the value axis' unit with 2 decimals
     ("0.07M"; 100 % charts: two-decimal percentages), else the label's units and precision.
     Inside labels are white or black unless the report's colour reads on the bar; they are cut
     to the column's width (left out on horizontal bars); stacked segments lower than a label are

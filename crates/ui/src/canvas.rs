@@ -190,7 +190,34 @@ pub struct CanvasUi {
     pub paste_at: Option<Pos2>,
     /// Home › Format painter on: the visual whose formatting the next click on a visual copies.
     pub painter: Option<VisualSel>,
+    /// A resize's live drawing: the page laid out again with the resized visuals at their
+    /// outline ([`live`]).
+    live: Option<Live>,
+    /// The latest live drawings' views and where each has the resized visuals (one may still
+    /// be on screen while the next renders).
+    live_drawn: Vec<(u64, Vec<(String, Rect)>)>,
 }
+
+/// The page drawn during a resize with the resized visuals at their outline: a view of the
+/// snapshot (no command, no undo step), rendered from its evaluated data (no new query).
+#[derive(Clone)]
+struct Live {
+    /// The snapshot it is made from.
+    seq: u64,
+    /// The visuals and the rectangles they are drawn at (whole report pixels).
+    rects: Vec<(String, Rect)>,
+    loaded: crate::source::Loaded,
+    view: u64,
+    /// When it was made (the UI's clock, seconds): a new one at most every [`LIVE_EVERY`].
+    at: f64,
+}
+
+/// Seconds between two live drawings of a resize (the render of one is never queued behind
+/// another: [`crate::pages::Pages`] keeps only the latest request).
+const LIVE_EVERY: f64 = 0.05;
+
+/// The view key of live drawings (its high bit; the rest a hash of the rectangles).
+const LIVE_VIEW: u64 = 1 << 62;
 
 /// The format painter's command (`visual.copy_format`).
 pub const PAINTER: &str = "visual.copy_format";
@@ -1050,7 +1077,8 @@ pub fn paint(app: &mut App, ui: &Ui, rect: Rect, zoom: f32) {
             t.border.gamma_multiply(0.7),
         );
     }
-    for i in items.iter().filter(|i| sel.contains(&i.name)) {
+    // no ring at the old place while the selection is moved or resized
+    for i in items.iter().filter(|i| sel.contains(&i.name) && !dragging) {
         p.rect_stroke(
             screen(i.rect),
             CornerRadius::same(2),
@@ -1156,6 +1184,132 @@ pub fn paint(app: &mut App, ui: &Ui, rect: Rect, zoom: f32) {
     }
 }
 
+/// Whether visuals are being moved or resized (their old place shows no ring and no header).
+pub(crate) fn moving(app: &App) -> bool {
+    app.canvas
+        .gesture
+        .as_ref()
+        .is_some_and(|g| matches!(g.kind, Kind::Move | Kind::Resize(_)))
+}
+
+/// The page to draw while a visual is resized: the snapshot with the resized visuals at their
+/// outline, made again (at most every [`LIVE_EVERY`] s and while no page render is in flight)
+/// as the outline changes, so their text, axes and shapes are laid out at the new size during
+/// the drag. Kept after the release until the move's snapshot arrives (or the command ends
+/// without one). `None`: the page itself (also in focus mode and on the phone canvas).
+pub(crate) fn live(app: &mut App, now: f64) -> Option<(crate::source::Loaded, u64)> {
+    let Some(l) = app.loaded.clone() else {
+        app.canvas.live = None;
+        return None;
+    };
+    if crate::focus::active(app) || crate::mobile::drawn(app) {
+        app.canvas.live = None;
+        app.canvas.live_drawn.clear();
+        return None;
+    }
+    let page = app.active_page();
+    let want: Option<Vec<(String, Rect)>> = match &app.canvas.gesture {
+        Some(g)
+            if matches!(g.kind, Kind::Resize(_))
+                && page_items(app).is_some_and(|(name, _, _)| name == g.page) =>
+        {
+            Some(g.now.iter().map(|(n, r)| (n.clone(), round(*r))).collect())
+        }
+        _ => None,
+    };
+    match want {
+        Some(rects) => {
+            let busy = app.pages.as_ref().is_some_and(|p| p.busy());
+            let fresh = match &app.canvas.live {
+                Some(lv) => lv.seq != l.seq || (lv.rects != rects && !busy && now - lv.at >= LIVE_EVERY),
+                None => true,
+            };
+            if fresh && let Some(snap) = moved_snapshot(&l.snap, page, &rects) {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                for (n, r) in &rects {
+                    n.hash(&mut h);
+                    for x in [r.min.x, r.min.y, r.max.x, r.max.y] {
+                        x.to_bits().hash(&mut h);
+                    }
+                }
+                let view = LIVE_VIEW | (h.finish() >> 2);
+                app.canvas.live_drawn.retain(|(v, _)| *v != view);
+                app.canvas.live_drawn.push((view, rects.clone()));
+                if app.canvas.live_drawn.len() > 8 {
+                    let _ = app.canvas.live_drawn.remove(0);
+                }
+                app.canvas.live = Some(Live {
+                    seq: l.seq,
+                    rects,
+                    loaded: crate::source::Loaded {
+                        snap: std::sync::Arc::new(snap),
+                        assets: std::sync::Arc::clone(&l.assets),
+                        seq: l.seq,
+                    },
+                    view,
+                    at: now,
+                });
+            }
+        }
+        // after the release: until the move's snapshot, or the command ended without one
+        None => {
+            let keep = app
+                .canvas
+                .live
+                .as_ref()
+                .is_some_and(|lv| lv.seq == l.seq && app.calls_pending() > 0);
+            if !keep {
+                app.canvas.live = None;
+                // the live drawing on screen stays (stretched to the new place) until the page
+                // drawn from the new snapshot replaces it
+                let on_screen = app.shown.as_ref().map(|(k, _)| k.view);
+                app.canvas.live_drawn.retain(|(v, _)| on_screen == Some(*v));
+            }
+        }
+    }
+    app.canvas.live.as_ref().map(|lv| (lv.loaded.clone(), lv.view))
+}
+
+/// Whether `view` is one of the latest live drawings of a resize.
+pub(crate) fn is_live_view(app: &App, view: u64) -> bool {
+    view & LIVE_VIEW != 0 && app.canvas.live_drawn.iter().any(|(v, _)| *v == view)
+}
+
+/// Where the live drawing on screen has the resized visuals (report pixels), when the page
+/// shown is one.
+pub(crate) fn live_rects(app: &App) -> Option<Vec<(String, Rect)>> {
+    let (k, _) = app.shown.as_ref()?;
+    app.canvas
+        .live_drawn
+        .iter()
+        .find(|(v, _)| *v == k.view && k.view & LIVE_VIEW != 0)
+        .map(|(_, r)| r.clone())
+}
+
+/// `snap` with the visuals `rects` of page `page` at those rectangles.
+fn moved_snapshot(snap: &Value, page: usize, rects: &[(String, Rect)]) -> Option<Value> {
+    let mut out = snap.clone();
+    let list = out
+        .pointer_mut(&format!("/report/pages/{page}/visuals"))?
+        .as_array_mut()?;
+    for v in list.iter_mut() {
+        let Some(name) = v.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some((_, r)) = rects.iter().find(|(n, _)| n == name) else {
+            continue;
+        };
+        if let Some(o) = v.as_object_mut() {
+            o.insert("x".into(), json!(r.min.x));
+            o.insert("y".into(), json!(r.min.y));
+            o.insert("width".into(), json!(r.width()));
+            o.insert("height".into(), json!(r.height()));
+        }
+    }
+    Some(out)
+}
+
 /// A visual drawn from the page image elsewhere: its name, where the image has it, where it is
 /// drawn (report pixels).
 pub(crate) type Preview = (String, Rect, Rect);
@@ -1167,6 +1321,14 @@ pub(crate) type Preview = (String, Rect, Rect);
 /// (refused: the visual keeps its size). `None`: the after-release state is over.
 pub(crate) fn previews(app: &App) -> Option<Vec<Preview>> {
     let (_, drawn) = app.page_texture()?;
+    // a live drawing on screen has the visuals where it laid them out: stretched from there
+    // into the outline (only as far as the outline moved since)
+    let live = live_rects(app);
+    let from = |n: &str, r0: Rect| {
+        live.as_ref()
+            .and_then(|l| l.iter().find(|(x, _)| x == n).map(|(_, r)| *r))
+            .unwrap_or(r0)
+    };
     if let Some(g) = &app.canvas.gesture
         && matches!(g.kind, Kind::Resize(_))
     {
@@ -1174,13 +1336,21 @@ pub(crate) fn previews(app: &App) -> Option<Vec<Preview>> {
             g.items
                 .iter()
                 .zip(&g.now)
-                .map(|((n, r0), (_, r))| (n.clone(), *r0, *r))
+                .map(|((n, r0), (_, r))| (n.clone(), from(n, *r0), *r))
                 .collect(),
         );
     }
     let Some((seq, moved)) = &app.canvas.resized else {
         return Some(Vec::new());
     };
+    if live.is_some() {
+        return Some(
+            moved
+                .iter()
+                .map(|(n, r0, to)| (n.clone(), from(n, *r0), *to))
+                .collect(),
+        );
+    }
     let latest = app.loaded.as_ref().map_or(0, |l| l.seq);
     let idle = app.calls_pending() == 0;
     // the latest snapshot has every visual at its new rectangle (whole report pixels)

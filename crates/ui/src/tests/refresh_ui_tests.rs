@@ -162,3 +162,43 @@ fn both_shells_refresh_the_same_way() {
         answer(h);
     }
 }
+
+/// A second refresh keeps the table whose query did not change and says so; the form's `full`
+/// box runs every query again (G126).
+#[test]
+fn a_second_refresh_reuses_the_unchanged_query_and_the_full_box_runs_it_again() {
+    let path = pbix("reuse");
+    let mut h = open(Caps::DESKTOP, &path);
+    press(&mut h, Key::F5);
+    answer(&mut h);
+    h.state_mut().cmd.result = None;
+    press(&mut h, Key::F5);
+    let a = answer(&mut h);
+    assert_eq!(a["reused"], json!(["Sales"]), "{a}");
+    let line = crate::ribbon::refresh_summary(&a, crate::i18n::Lang::En);
+    assert!(line.contains("1 reused, sources unchanged"), "{line}");
+    assert!(
+        crate::ribbon::refresh_summary(&a, crate::i18n::Lang::Fr).contains("1 réutilisées"),
+        "{line}"
+    );
+    h.state_mut().cmd.result = None;
+    // the form (palette, Shift+Enter): its `full` box
+    crate::form::open(h.state_mut(), "model.refresh", json!({}));
+    steps(&mut h, 2);
+    h.get_by_label("full").click();
+    steps(&mut h, 2);
+    crate::form::run(h.state_mut());
+    let mut sent = None;
+    for _ in 0..400 {
+        sent = last_refresh(&h);
+        if sent.as_ref().is_some_and(|p| p.get("full").is_some()) {
+            break;
+        }
+        h.step();
+    }
+    assert_eq!(
+        sent.as_ref().and_then(|p| p.get("full")),
+        Some(&json!(true)),
+        "{sent:?}"
+    );
+}

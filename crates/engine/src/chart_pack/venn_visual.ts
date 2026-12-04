@@ -55,6 +55,8 @@ export class Visual extends PackVisual implements IVisual {
                 color4: objectValue(dv, "sets", "color4", ""),
                 proportional: objectValue(dv, "sets", "proportional", false),
                 manySets: objectValue(dv, "sets", "many", "matrix"),
+                comboColor: objectValue(dv, "sets", "comboColor", ""),
+                emptyDotColor: objectValue(dv, "sets", "emptyDotColor", ""),
                 showCounts: objectValue(dv, "labels", "show", true),
                 legendPosition: objectValue(dv, "legend", "position", "Top"),
                 // unset: the look's text size, as report.render draws it
@@ -127,6 +129,8 @@ export class Visual extends PackVisual implements IVisual {
                     { value: "matrix", displayName: fr ? "Matrice des combinaisons" : "Combination matrix" },
                     { value: "largest", displayName: fr ? "Les quatre plus grands ensembles" : "Four largest sets" },
                 ]),
+                color("sets", "comboColor", fr ? "Barres des combinaisons" : "Combination bars", objectValue(dv, "sets", "comboColor", k.text)),
+                color("sets", "emptyDotColor", fr ? "Points des ensembles absents" : "Dots of the sets left out", objectValue(dv, "sets", "emptyDotColor", k.grid)),
             ]),
         ]);
         const labels = card("labels", fr ? "Nombres" : "Counts", [

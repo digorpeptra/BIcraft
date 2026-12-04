@@ -1182,3 +1182,32 @@ fn argument_shapes_of_specific_functions() {
     assert!(query_codes("EVALUATE INFO.TABLES(\"Name\", 'Product')").contains(&"scalar-expected"));
     assert!(query_codes("EVALUATE INFO.TABLES(\"Name\", \"Sales\")").is_empty());
 }
+
+#[test]
+fn filter_removal_columns_come_from_one_table() {
+    // Power BI Desktop 2.160.1151.0 refused a visual whose measure had
+    // REMOVEFILTERS(T1[a], T2[b]) (docs/formats/dax-functions.md)
+    rejects(
+        M,
+        "CALCULATE(SUM(Sales[Quantity]), REMOVEFILTERS(Sales[Channel], Product[Category]))",
+        "columns-of-one-table",
+    );
+    rejects(
+        M,
+        "COUNTROWS(ALL(Sales[Channel], Product[Category]))",
+        "columns-of-one-table",
+    );
+    rejects(
+        M,
+        "CALCULATE(SUM(Sales[Quantity]), ALLSELECTED(Sales[Channel], Customer[City]))",
+        "columns-of-one-table",
+    );
+    clean(
+        M,
+        "CALCULATE(SUM(Sales[Quantity]), REMOVEFILTERS(Sales[Channel], Sales[IsReturn]))",
+    );
+    clean(
+        M,
+        "CALCULATE(SUM(Sales[Quantity]), REMOVEFILTERS(Sales), REMOVEFILTERS(Product[Category]))",
+    );
+}

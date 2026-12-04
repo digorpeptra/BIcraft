@@ -16,7 +16,7 @@ import { formatValue } from "./runtime/format";
 import { Interactions, Target } from "./runtime/interactions";
 import { clear, landingText, showLanding, showMessage } from "./runtime/landing";
 import { decorate, freshData, hostTheme, lookSvg, motionAllowed } from "./runtime/paint";
-import { Card, Slice, dropdown, model, number, withLook } from "./runtime/formatting";
+import { Card, Slice, card, color, dropdown, group, model, number, toggle, withLook } from "./runtime/formatting";
 import { langOf } from "./runtime/strings";
 import { Look, lookFlat } from "./runtime/style";
 import { TextShown, textOf, withText } from "./runtime/textsettings";
@@ -129,6 +129,31 @@ export function idOf(host: any, cols: (RoleColumn | null)[], row: number): any {
     }
 }
 
+/** The most fields the Tooltips well takes (`bicraft_render::chart_pack::MAX_TOOLTIPS`). */
+const MAX_TOOLTIPS = 10;
+
+/** The Tooltips well's columns (G151), in the well's order. */
+export function tooltipColumns(dataView: any): RoleColumn[] {
+    const cat = dataView && dataView.categorical ? dataView.categorical : null;
+    const vals: any[] = cat && cat.values && typeof cat.values.length === "number" ? cat.values : [];
+    const out: RoleColumn[] = [];
+    for (let k = 0; k < vals.length && k < 64 && out.length < MAX_TOOLTIPS; k++) {
+        if (hasRole(vals[k], "tooltips")) {
+            out.push(columnOf(vals[k]));
+        }
+    }
+    return out;
+}
+
+/** The Tooltips well's lines at `row`, after a point's own lines. */
+export function tooltipLines(cols: RoleColumn[], row: number, locale: string): TooltipItem[] {
+    let out: TooltipItem[] = [];
+    for (const c of cols) {
+        out = out.concat(tipLine(c, row, locale));
+    }
+    return out;
+}
+
 /** A tooltip line: the column's name and its value at `row` written with its format. */
 export function tipLine(c: RoleColumn | null, row: number, locale: string): TooltipItem[] {
     return c && row >= 0 && row < c.values.length ? [{ displayName: c.name, value: formatValue(dateOf(c, c.values[row]), c.format, locale) }] : [];
@@ -162,6 +187,35 @@ export function styleOptions(dv: any): { [k: string]: any } {
         }
     }
     return out;
+}
+
+/**
+ * The gridline, axis line, plot area and outline options (kit.ts `gridLine`, `axisInk`,
+ * `plotBack`, `outlined`) from the format objects `valueAxis`, `plotArea` and `outline`; a
+ * value left unset is one the layout replaces with its default.
+ */
+export function lineOptions(dv: any): { [k: string]: any } {
+    return {
+        gridShow: objectValue(dv, "valueAxis", "gridlineShow", true),
+        gridColor: objectValue(dv, "valueAxis", "gridlineColor", ""),
+        gridWidth: objectValue(dv, "valueAxis", "gridlineThickness", NaN),
+        gridStyle: objectValue(dv, "valueAxis", "gridlineStyle", "solid"),
+        axisColor: objectValue(dv, "valueAxis", "axisColor", ""),
+        plotColor: objectValue(dv, "plotArea", "color", ""),
+        plotTransparency: objectValue(dv, "plotArea", "transparency", NaN),
+        outlineShow: objectValue(dv, "outline", "show", false),
+        outlineColor: objectValue(dv, "outline", "color", ""),
+        outlineWidth: objectValue(dv, "outline", "width", NaN),
+    };
+}
+
+/** The line styles' items (solid, dashed, dotted) in the format pane's language. */
+export function lineStyleItems(fr: boolean): { value: string; displayName: string }[] {
+    return [
+        { value: "solid", displayName: fr ? "Continu" : "Solid" },
+        { value: "dashed", displayName: fr ? "Tirets" : "Dashed" },
+        { value: "dotted", displayName: fr ? "Pointillés" : "Dotted" },
+    ];
 }
 
 /** What a hit becomes: its selection id and tooltip lines (null: not a data point). */
@@ -270,10 +324,53 @@ export abstract class PackVisual {
         ];
     }
 
-    /** The format pane's model: the visual's own `cards`, its text cards and the Style settings. */
-    protected pane(cards: Card[]): any {
+    /** The gridline and axis line rows of the value axis card (`valueAxis`), with the look's inks as defaults. */
+    protected gridRows(): Slice[] {
+        const fr = this.locale.toLowerCase().startsWith("fr");
+        const dv = this.dataView;
         const k = this.look();
-        return model(withLook(withText(cards, this.locale, this.textShown(this.text(), k)), this.locale, k, this.paletteOption()));
+        const style = String(objectValue(dv, "valueAxis", "gridlineStyle", "solid"));
+        return [
+            toggle("valueAxis", "gridlineShow", fr ? "Quadrillage" : "Gridlines", objectValue(dv, "valueAxis", "gridlineShow", true)),
+            color("valueAxis", "gridlineColor", fr ? "Couleur du quadrillage" : "Gridline color", objectValue(dv, "valueAxis", "gridlineColor", k.grid)),
+            number("valueAxis", "gridlineThickness", fr ? "Épaisseur du quadrillage" : "Gridline width", objectValue(dv, "valueAxis", "gridlineThickness", 1), 0.5, 10),
+            dropdown("valueAxis", "gridlineStyle", fr ? "Style du quadrillage" : "Gridline style", style, lineStyleItems(fr)),
+            color("valueAxis", "axisColor", fr ? "Couleur de la ligne d'axe" : "Axis line color", objectValue(dv, "valueAxis", "axisColor", k.axis)),
+        ];
+    }
+
+    /** The plot area card (`plotArea`: a background colour and its transparency). */
+    protected plotAreaCard(): Card {
+        const fr = this.locale.toLowerCase().startsWith("fr");
+        const dv = this.dataView;
+        const title = fr ? "Zone de traçage" : "Plot area";
+        return card("plotArea", title, [
+            group("plotArea_group", title, [
+                color("plotArea", "color", fr ? "Couleur d'arrière-plan" : "Background color", objectValue(dv, "plotArea", "color", "#FFFFFF")),
+                number("plotArea", "transparency", fr ? "Transparence de l'arrière-plan (%)" : "Background transparency (%)", objectValue(dv, "plotArea", "transparency", 0), 0, 100),
+            ]),
+        ]);
+    }
+
+    /** The outline card (`outline`: an edge around each mark, its colour and width). */
+    protected outlineCard(): Card {
+        const fr = this.locale.toLowerCase().startsWith("fr");
+        const dv = this.dataView;
+        const title = fr ? "Contour" : "Outline";
+        return card("outline", title, [
+            group("outline_group", title, [
+                toggle("outline", "show", fr ? "Afficher" : "Show", objectValue(dv, "outline", "show", false)),
+                color("outline", "color", fr ? "Couleur" : "Color", objectValue(dv, "outline", "color", this.look().label)),
+                number("outline", "width", fr ? "Largeur" : "Width", objectValue(dv, "outline", "width", 1), 0.5, 10),
+            ]),
+        ]);
+    }
+
+    /** The format pane's model: the visual's own `cards`, its text cards and the Style settings. */
+    protected pane(cards: Card[], tail?: Card[]): any {
+        const k = this.look();
+        const all = withText(cards, this.locale, this.textShown(this.text(), k)).concat(tail || []);
+        return model(withLook(all, this.locale, k, this.paletteOption()));
     }
 
     /** Called with each update before drawing. */

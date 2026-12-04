@@ -18,7 +18,7 @@ pub(crate) const DEF: Def = Def {
     guid: "bicraftScatterPlus4E8A2C6F0B3D5A7C9E1F",
     name: "bicraftScatterPlus",
     display_name: "BIcraft Scatter+",
-    version: "1.0.7.0",
+    version: "1.0.11.0",
     description: "A scatter chart that draws every point up to 10,000, switches to a density view when dense, with marginal distributions, a trend line, quadrants and point labels (BIcraft, docs/formats/chart-pack.md)",
     roles: &[
         Role {
@@ -51,6 +51,7 @@ pub(crate) const DEF: Def = Def {
             display: "Size",
             required: false,
         },
+        super::TOOLTIPS,
     ],
     objects: &[
         super::STYLE,
@@ -62,6 +63,8 @@ pub(crate) const DEF: Def = Def {
                 prop("fill", "Fill", PropKind::Bool, "markerFill"),
                 prop("border", "Border", PropKind::Bool, "markerBorder"),
                 prop("opacity", "Fill opacity (%)", PropKind::Numeric, "fillOpacity"),
+                prop("borderColor", "Border color", PropKind::Fill, "markerBorderColor"),
+                prop("color", "Marker color", PropKind::Fill, "markerColor"),
             ],
         },
         Object {
@@ -81,26 +84,33 @@ pub(crate) const DEF: Def = Def {
                     "densityThreshold",
                 ),
                 prop("cellSize", "Cell size", PropKind::Numeric, "hexSize"),
+                prop("color", "Color", PropKind::Fill, "densityColor"),
             ],
         },
         Object {
             name: "marginals",
             display: "Marginal distributions",
-            props: &[prop(
-                "kind",
-                "Kind",
-                PropKind::Enum(&[
-                    ("none", "None"),
-                    ("histogram", "Histograms"),
-                    ("box", "Box strips"),
-                ]),
-                "marginals",
-            )],
+            props: &[
+                prop(
+                    "kind",
+                    "Kind",
+                    PropKind::Enum(&[
+                        ("none", "None"),
+                        ("histogram", "Histograms"),
+                        ("box", "Box strips"),
+                    ]),
+                    "marginals",
+                ),
+                prop("color", "Color", PropKind::Fill, "marginalColor"),
+            ],
         },
         Object {
             name: "trend",
             display: "Trend line",
-            props: &[prop("show", "Show", PropKind::Bool, "trendLine")],
+            props: &[
+                prop("show", "Show", PropKind::Bool, "trendLine"),
+                prop("color", "Color", PropKind::Fill, "trendColor"),
+            ],
         },
         Object {
             name: "quadrants",
@@ -115,6 +125,7 @@ pub(crate) const DEF: Def = Def {
                 ),
                 prop("x", "X value", PropKind::Numeric, "quadrantX"),
                 prop("y", "Y value", PropKind::Numeric, "quadrantY"),
+                prop("lineColor", "Line color", PropKind::Fill, "quadrantColor"),
                 prop("topRight", "Top right label", PropKind::Text, "labelTopRight"),
                 prop("topLeft", "Top left label", PropKind::Text, "labelTopLeft"),
                 prop(
@@ -178,6 +189,11 @@ pub(crate) const DEF: Def = Def {
                     kind: PropKind::Numeric,
                     key: "yEnd",
                 },
+                super::GRIDLINES[0],
+                super::GRIDLINES[1],
+                super::GRIDLINES[2],
+                super::GRIDLINES[3],
+                super::AXIS_COLOR,
             ],
         },
         Object {
@@ -198,6 +214,7 @@ pub(crate) const DEF: Def = Def {
                 },
             ],
         },
+        super::PLOT_AREA,
     ],
     text: &["labels", "x", "xTitle", "y", "yTitle", "legend"],
     visual_ts: include_str!("scatter_visual.ts"),
@@ -211,6 +228,6 @@ fn categorical() -> Value {
             "select": [{"bind": {"to": "details"}}, {"bind": {"to": "legend"}}],
             "dataReductionAlgorithm": {"top": {"count": bicraft_render::chart_pack::scatter::MAX_POINTS}}
         },
-        "values": {"select": [{"bind": {"to": "x"}}, {"bind": {"to": "y"}}, {"bind": {"to": "size"}}]}
+        "values": {"select": [{"bind": {"to": "x"}}, {"bind": {"to": "y"}}, {"bind": {"to": "size"}}, {"bind": {"to": "tooltips"}}]}
     })
 }

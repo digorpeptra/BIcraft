@@ -98,6 +98,7 @@ pub(crate) fn query_list(s: &Session, p: &Value) -> Result<Value, String> {
             "group": crate::query_groups::table_group(t),
             "parameter": false,
             "load": true,
+            "include_in_refresh": !crate::refresh_scope::excluded(t),
         }));
     }
     for e in &model.expressions {
@@ -115,6 +116,7 @@ pub(crate) fn query_list(s: &Session, p: &Value) -> Result<Value, String> {
             "parameter": e.expression.contains("IsParameterQuery=true")
                 || e.expression.contains("IsParameterQuery = true"),
             "load": false,
+            "include_in_refresh": Value::Null,
         }));
     }
     Ok(json!({
@@ -175,6 +177,29 @@ fn objects<'a>(v: &'a Value, key: &str) -> Result<&'a [Value], String> {
     }
 }
 
+/// A filter's `{op, value}` (errors prefixed with `at`).
+fn condition(v: &Value, at: &str) -> Result<(FilterOp, Literal), String> {
+    let op = str_param(v, "op").map_err(|e| format!("{at}{e}"))?;
+    let op = FilterOp::from_name(op).ok_or_else(|| {
+        format!(
+            "{at}unknown `op` `{op}` (expected {})",
+            FilterOp::ALL.map(FilterOp::name).join(", ")
+        )
+    })?;
+    let value = literal(v.get("value"), "value").map_err(|e| format!("{at}{e}"))?;
+    if op.takes_value() && value == Literal::Null && !matches!(op, FilterOp::Equals | FilterOp::NotEquals) {
+        return Err(format!("{at}`{}` needs a `value`", op.name()));
+    }
+    if matches!(
+        op,
+        FilterOp::Contains | FilterOp::NotContains | FilterOp::BeginsWith | FilterOp::EndsWith
+    ) && !matches!(value, Literal::Text(_))
+    {
+        return Err(format!("{at}`{}` compares text: `value` must be text", op.name()));
+    }
+    Ok((op, value))
+}
+
 /// A transform from `{kind, …}`.
 pub(crate) fn transform(v: &Value) -> Result<Transform, String> {
     let kind = str_param(v, "kind")?;
@@ -182,7 +207,7 @@ pub(crate) fn transform(v: &Value) -> Result<Transform, String> {
         return m.map(Transform::More);
     }
     let keys: &[&str] = match kind {
-        "filter_rows" => &["kind", "column", "op", "value"],
+        "filter_rows" => &["kind", "column", "op", "value", "and"],
         "filter_values" => &["kind", "column", "values", "exclude"],
         "remove_columns" | "keep_columns" | "remove_duplicates" => &["kind", "columns"],
         "rename_columns" => &["kind", "renames"],
@@ -211,31 +236,21 @@ pub(crate) fn transform(v: &Value) -> Result<Transform, String> {
     allow(v, keys)?;
     Ok(match kind {
         "filter_rows" => {
-            let op = str_param(v, "op")?;
-            let op = FilterOp::from_name(op).ok_or_else(|| {
-                format!(
-                    "unknown `op` `{op}` (expected {})",
-                    FilterOp::ALL.map(FilterOp::name).join(", ")
-                )
-            })?;
-            let value = literal(v.get("value"), "value")?;
-            if op.takes_value()
-                && value == Literal::Null
-                && !matches!(op, FilterOp::Equals | FilterOp::NotEquals)
-            {
-                return Err(format!("`{}` needs a `value`", op.name()));
-            }
-            if matches!(
-                op,
-                FilterOp::Contains | FilterOp::NotContains | FilterOp::BeginsWith | FilterOp::EndsWith
-            ) && !matches!(value, Literal::Text(_))
-            {
-                return Err(format!("`{}` compares text: `value` must be text", op.name()));
-            }
+            let (op, value) = condition(v, "")?;
+            // a second condition on the column, joined by `and` (a histogram range)
+            let and = match v.get("and") {
+                None | Some(Value::Null) => None,
+                Some(a @ Value::Object(_)) => {
+                    allow(a, &["op", "value"]).map_err(|e| format!("`and`: {e}"))?;
+                    Some(condition(a, "`and`: ")?)
+                }
+                Some(_) => return Err("`and` must be {op, value}".into()),
+            };
             Transform::FilterRows {
                 column: str_param(v, "column")?.to_string(),
                 op,
                 value,
+                and,
             }
         }
         "filter_values" => {
@@ -774,6 +789,7 @@ pub(crate) fn query_apply(s: &mut Session, p: &Value) -> Result<Value, String> {
             "groups",
             "moves",
             "loads",
+            "includes",
         ],
     )?;
     let renamed = renames(p)?;
@@ -793,7 +809,7 @@ pub(crate) fn query_apply(s: &mut Session, p: &Value) -> Result<Value, String> {
     if (list.is_empty() && !others) || list.len() > MAX_QUERIES {
         return Err(format!(
             "`queries` holds 1 to {MAX_QUERIES} queries (or name `renamed`, `removed`, `groups`, \
-             `moves` or `loads`)"
+             `moves`, `loads` or `includes`)"
         ));
     }
     let refresh = opt_bool(p, "refresh")?.unwrap_or(true);
@@ -864,6 +880,7 @@ pub(crate) fn query_apply(s: &mut Session, p: &Value) -> Result<Value, String> {
         v["groups"] = json!(organize.groups.len());
         v["moves"] = json!(organize.moves.len());
         v["loads"] = json!(organize.loads.len());
+        v["includes"] = json!(organize.includes.len());
         Ok(v)
     };
     match run(s) {

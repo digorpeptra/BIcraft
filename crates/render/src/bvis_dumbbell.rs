@@ -5,12 +5,11 @@
 //! layout is in `crates/engine/src/bvis/dumbbell.ts`.
 
 use super::{
-    Data, Opts, PAD, Units, fit, label_width, lang_in, legend, path, row_extra, scale, text_at, x_axis,
+    Axis, Data, Opts, PAD, Units, axis_domain, fit, label_width, lang_in, legend, path, row_extra, scale,
+    text_at, x_axis,
 };
 use crate::look::{Look, mix};
-use crate::spec::{
-    Prim, TextOpts, clip, domain, dressed, est, fmt_auto, inside, line, local_num, text, unit_text,
-};
+use crate::spec::{Prim, TextOpts, clip, dressed, est, fmt_auto, inside, line, local_num, text, unit_text};
 
 /// Most rows drawn.
 pub const MAX_ROWS: usize = 200;
@@ -45,6 +44,21 @@ impl Rows<'_> {
         let stats = vec![self.start(i).unwrap_or(f64::NAN), self.end(i).unwrap_or(f64::NAN)];
         u.unit(vec![i], stats, marks);
     }
+    /// A value's label: with the start (else end) measure's format string when it has one
+    /// (`0.0` writes 39.8), else with up to two decimals.
+    fn value_text(&self, v: f64, lang: &str) -> String {
+        let f = ["start", "end"]
+            .iter()
+            .filter_map(|r| self.d.col(r, 0))
+            .map(|c| c.format.as_str())
+            .find(|f| !f.trim().is_empty());
+        if let Some(f) = f
+            && let Some(s) = super::number_text(v, f, lang)
+        {
+            return s;
+        }
+        local_num(&fmt_auto(v), lang)
+    }
     fn field(&self, role: &str, def: &str) -> String {
         self.d
             .col(role, 0)
@@ -77,6 +91,7 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         line: o.color("colors", "line", &line_def),
         start,
         end,
+        grid: o.color("colors", "grid", k.grid),
     };
     let tl = text_at(o.0, "labels", if slope_mode { k.tick } else { k.value }, k.label);
     let labels = tl.shown(o.flag("labels", "show", true));
@@ -86,6 +101,7 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         y: text_at(o.0, "y", k.tick, k.text),
         g: text_at(o.0, "legend", k.name, k.text),
         lang: lang_in(d).to_string(),
+        axis: o.axis(),
     };
     if slope_mode {
         slope(&r, &c, &k, labels, &tt, w, h, out, u);
@@ -95,13 +111,14 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
 }
 
 /// The text settings: the value labels, the category names (`x`), the value scale (`y`), the
-/// legend (the start and end names).
+/// legend (the start and end names); and the value axis's card.
 struct Texts {
     l: TextOpts,
     x: TextOpts,
     y: TextOpts,
     g: TextOpts,
     lang: String,
+    axis: Axis,
 }
 
 /// A line joining two points: Minimal's plain line, else a path with round caps.
@@ -118,6 +135,8 @@ struct Colors {
     start: String,
     end: String,
     line: String,
+    /// The vertical gridlines.
+    grid: String,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -165,9 +184,9 @@ fn dumbbell(
         (Some(a), Some(b)) => (Some(a), Some(b)),
         (x, None) | (None, x) => (None, x),
     };
-    let dom = domain(&r.values(), false, None, None, 5.0);
+    let dom = axis_domain(&tt.axis, &r.values(), false);
     let most = dom.lo.abs().max(dom.hi.abs());
-    let tag_text = |v: f64| unit_text(&tt.l, v, most, &tt.lang, local_num(&fmt_auto(v), &tt.lang));
+    let tag_text = |v: f64| unit_text(&tt.l, v, most, &tt.lang, r.value_text(v, &tt.lang));
     let width = |v: f64| est(&tag_text(v), ls) + 2.0 * pad_x;
     // the margins beside the scale: room for the widest smaller value's label on the left and
     // the widest larger one's on the right (at least the look's margin, at most 30% of the plot)
@@ -195,8 +214,10 @@ fn dumbbell(
     }
     k.push_card(out, w, h);
     let xs = |v: f64| scale(&dom, left, right, v);
-    for t in &dom.ticks {
-        out.push(line(xs(*t), top, xs(*t), bottom, k.grid, 1.0));
+    if tt.axis.gridlines {
+        for t in &dom.ticks {
+            out.push(line(xs(*t), top, xs(*t), bottom, &c.grid, 1.0));
+        }
     }
     // the value labels: the smaller value on the left of its dot, the larger on the right (on
     // the other side where a margin capped at 30% leaves it no room, left out where neither side
@@ -266,11 +287,23 @@ fn dumbbell(
         }
         if let Some(a) = a {
             dots.push(out.len());
-            out.push(k.dot(xs(a), y, rad, &c.start, 1.0));
+            out.push(k.dot(
+                xs(a),
+                y,
+                rad,
+                r.d.row_color("colors.start", i).unwrap_or(&c.start),
+                1.0,
+            ));
         }
         if let Some(b) = b {
             dots.push(out.len());
-            out.push(k.dot(xs(b), y, rad, &c.end, 1.0));
+            out.push(k.dot(
+                xs(b),
+                y,
+                rad,
+                r.d.row_color("colors.end", i).unwrap_or(&c.end),
+                1.0,
+            ));
         }
         for (t, ty) in tags.iter().zip(&at).filter(|(t, _)| t.row == i) {
             let Some(ty) = ty else {
@@ -300,7 +333,7 @@ fn dumbbell(
         dots.extend(marks);
         r.unit(i, &dots, u);
     }
-    x_axis(out, k, &dom, left, right, bottom, w, &tt.y, &tt.lang);
+    x_axis(out, k, &dom, left, right, bottom, w, &tt.y, &tt.lang, "");
     if show_g {
         legend(
             out,
@@ -435,9 +468,9 @@ fn slope(
     u: &mut Units,
 ) {
     let ls = tt.l.set.size;
-    let dom = domain(&r.values(), false, None, None, 5.0);
+    let dom = axis_domain(&tt.axis, &r.values(), false);
     let most = dom.lo.abs().max(dom.hi.abs());
-    let num_text = |v: f64| unit_text(&tt.l, v, most, &tt.lang, local_num(&fmt_auto(v), &tt.lang));
+    let num_text = |v: f64| unit_text(&tt.l, v, most, &tt.lang, r.value_text(v, &tt.lang));
     let left_text = |i: usize| r.start(i).map(|v| format!("{} {}", r.name(i), num_text(v)));
     let right_text = |i: usize| r.end(i).map(|v| format!("{} {}", num_text(v), r.name(i)));
     let lw = if labels {
@@ -509,7 +542,13 @@ fn slope(
         }
         if let Some(a) = a {
             dots.push(out.len());
-            out.push(k.dot(x0, ys(a), dot_r, &c.start, 1.0));
+            out.push(k.dot(
+                x0,
+                ys(a),
+                dot_r,
+                r.d.row_color("colors.start", i).unwrap_or(&c.start),
+                1.0,
+            ));
             if let Some(s) = left_text(i).filter(|_| labels)
                 && let Some(y) = at[0].get(i).copied().flatten()
             {
@@ -524,7 +563,13 @@ fn slope(
         }
         if let Some(b) = b {
             dots.push(out.len());
-            out.push(k.dot(x1, ys(b), dot_r, &c.end, 1.0));
+            out.push(k.dot(
+                x1,
+                ys(b),
+                dot_r,
+                r.d.row_color("colors.end", i).unwrap_or(&c.end),
+                1.0,
+            ));
             if let Some(s) = right_text(i).filter(|_| labels)
                 && let Some(y) = at[1].get(i).copied().flatten()
             {

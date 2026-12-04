@@ -434,3 +434,33 @@ fn fingerprints_follow_the_definition() {
         "descriptions do not"
     );
 }
+
+/// The editor's preview of a step after an added column, in a session with the privacy firewall
+/// on (the default) and no level set: the row limit reaches the warehouse (G140).
+#[test]
+fn a_preview_sends_its_row_limit_with_the_privacy_firewall_on() {
+    let server = FakeServer::start(warehouse());
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Apercu", "culture": "fr-FR"}));
+    connect(&mut s, &server, "engine-test-token-0000");
+    let m = format!(
+        "let\n    Source = DatabricksMultiCloud.Catalogs(\"{HOST}\", \"/sql/1.0/warehouses/0123abcd\", [Catalog = null, Database = null, QueryTags = null, EnableAutomaticProxyDiscovery = null, Implementation = \"2.0\", Protocol = null]),\n    \
+         Catalogue = Source{{[Name = \"main\", Kind = \"Database\"]}}[Data],\n    \
+         Schema = Catalogue{{[Name = \"comptes\", Kind = \"Schema\"]}}[Data],\n    \
+         T = Schema{{[Name = \"v_transactions\", Kind = \"Table\"]}}[Data],\n    \
+         Added = Table.AddColumn(T, \"Un\", each 1, Int64.Type)\nin\n    Added"
+    );
+    let p = run(
+        &mut s,
+        "query.preview",
+        json!({"expression": m, "limit": 1, "allow_connectors": ["databricks"]}),
+    );
+    assert_eq!(p["row_count"], 1, "{p}");
+    let statements = server.statements();
+    let rows: Vec<&String> = statements
+        .iter()
+        .filter(|q| q.contains("v_transactions") && !q.contains("LIMIT 0"))
+        .collect();
+    assert!(!rows.is_empty(), "{statements:?}");
+    assert!(rows.iter().all(|q| q.contains("LIMIT 2")), "{statements:?}");
+}

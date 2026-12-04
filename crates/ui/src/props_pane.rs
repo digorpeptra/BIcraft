@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use crate::i18n::Lang;
 use crate::registry::{self, Kind};
 
-/// The data categories `column.set` accepts (its params doc).
+/// The data categories `column.set` and `measure.set` accept (their params doc).
 const DATA_CATEGORIES: &[&str] = &[
     "Address",
     "Place",
@@ -473,6 +473,17 @@ impl Props<'_> {
                 l.t("Format", "Format"),
                 s(m, "format_string"),
                 |v| ("measure.set", with(&base, json!({"format_string": v}))),
+            );
+            // Image URL draws the measure's text as an image in tables and matrices
+            let mut cats = vec![(None, l.t("Uncategorized", "Non catégorisée").to_string())];
+            cats.extend(values(DATA_CATEGORIES));
+            p.choose(
+                ui,
+                &key("data_category"),
+                l.t("Data category", "Catégorie de données"),
+                m.get("data_category").and_then(Value::as_str),
+                &cats,
+                |v| ("measure.set", with(&base, json!({"data_category": v}))),
             );
         });
     }

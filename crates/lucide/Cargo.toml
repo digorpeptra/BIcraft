@@ -1,0 +1,24 @@
+[package]
+name = "bicraft-lucide"
+description = "The Lucide icon set (ISC; some icons from Feather, MIT) as a compressed catalogue with EN and FR search and recolouring; part of BIcraft"
+version.workspace = true
+edition.workspace = true
+license = "(MIT OR Apache-2.0) AND ISC AND MIT"
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
+keywords = ["icons", "svg", "lucide"]
+categories = ["multimedia::images"]
+
+[dependencies]
+# Inflates the catalogue packed at build time (the zlib codec the workspace already uses).
+flate2.workspace = true
+
+[build-dependencies]
+# build.rs reads the vendored icons' JSON metadata and deflates the catalogue.
+flate2.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

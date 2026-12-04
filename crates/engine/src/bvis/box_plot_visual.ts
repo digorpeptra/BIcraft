@@ -7,8 +7,8 @@ import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructor
 import { layout } from "./box_plot";
 import { Data, Unit, col, labelOf, optColor, optFlag, textAt } from "./common";
 import { paneText } from "./spec";
-import { Look, color as colorOf, lookOf } from "./runtime/style";
-import { BVisual, Def } from "./host";
+import { Look, color as colorOf, lookOf, minimal, mix } from "./runtime/style";
+import { BVisual, Def, axisCard } from "./host";
 import { formatValue } from "./runtime/format";
 import { card, color, group, toggle } from "./runtime/formatting";
 import { pick } from "./runtime/strings";
@@ -53,6 +53,8 @@ const DEF: Def = {
         };
     },
     cards(o: any, locale: string) {
+        const k = lookOf(o.style, o.$theme);
+        const fill = optColor(o, "colors", "fill", colorOf(k, 0));
         return [
             card("box", L(locale, "Boxes", "Boîtes"), [
                 group("box_group", L(locale, "Boxes", "Boîtes"), [
@@ -64,8 +66,15 @@ const DEF: Def = {
                 ]),
             ]),
             card("colors", L(locale, "Colors", "Couleurs"), [
-                group("colors_group", L(locale, "Colors", "Couleurs"), [color("colors", "fill", L(locale, "Boxes", "Boîtes"), optColor(o, "colors", "fill", colorOf(lookOf(o.style, o.$theme), 0)))]),
+                group("colors_group", L(locale, "Colors", "Couleurs"), [
+                    color("colors", "fill", L(locale, "Boxes", "Boîtes"), fill),
+                    color("colors", "median", L(locale, "Median", "Médiane"), optColor(o, "colors", "median", minimal(k) ? fill : mix(fill, "#000000", 0.25))),
+                    color("colors", "mean", L(locale, "Mean", "Moyenne"), optColor(o, "colors", "mean", k.label)),
+                    color("colors", "outliers", L(locale, "Outliers", "Valeurs aberrantes"), optColor(o, "colors", "outliers", fill)),
+                    color("colors", "grid", L(locale, "Gridlines", "Quadrillage"), optColor(o, "colors", "grid", k.grid)),
+                ]),
             ]),
+            axisCard(o, locale, true),
         ];
     },
 };

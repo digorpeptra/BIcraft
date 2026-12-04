@@ -3,8 +3,8 @@
 //! cumulatively). The same layout is in `crates/engine/src/bvis/histogram.ts`.
 
 use super::{
-    Data, Opts, PAD, Unit, Units, density, gutter_extra, lang_in, path, row_extra, scale, text_at, x_axis,
-    y_grid, y_labels,
+    Data, Opts, PAD, TITLE_H, Unit, Units, axis_domain, axis_title, density, gutter_extra, lang_in, path,
+    row_extra, scale, text_at, x_axis, y_grid, y_labels,
 };
 use crate::look::mix;
 use crate::spec::{Prim, domain, dressed, fmt_auto, local_num, unit_text};
@@ -101,6 +101,8 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     let size = o.num("bins", "size", 0.0, 0.0, 1e15);
     let k = o.look();
     let fill = o.color("colors", "fill", &k.color(0));
+    let curve_c = o.color("colors", "curve", &mix(&fill, "#000000", 0.35));
+    let grid = o.color("colors", "grid", k.grid);
     let lang = lang_in(d);
     let tl = text_at(o.0, "labels", k.value, k.label);
     let tx = text_at(o.0, "x", k.tick, k.text);
@@ -152,17 +154,25 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     };
     let xd = domain(&[], false, Some(b.start), Some(end), 5.0);
     let ys: Vec<f64> = heights.iter().chain(&curve).copied().collect();
-    let yd = domain(&ys, true, None, None, 5.0);
+    let ax = o.axis();
+    let yd = axis_domain(&ax, &ys, true);
     let most = yd.lo.abs().max(yd.hi.abs());
-    let left = PAD + 36.0 + gutter_extra(&k, &ty, &yd, lang);
+    let left = PAD + 36.0 + gutter_extra(&k, &ty, &yd, lang, "");
     let right = w - PAD;
     let top = PAD + 6.0;
-    let bottom = h - PAD - 18.0 - row_extra(&k, &tx);
+    // the axis title (the values' name) below the axis's labels
+    let title = match d.col("values", 0) {
+        Some(c) if ax.title && !c.name.is_empty() => c.name.as_str(),
+        _ => "",
+    };
+    let bottom = h - PAD - 18.0 - row_extra(&k, &tx) - if title.is_empty() { 0.0 } else { TITLE_H };
     if right - left < 8.0 || bottom - top < 8.0 {
         return;
     }
     k.push_card(out, w, h);
-    y_grid(out, &k, &yd, left, right, top, bottom);
+    if ax.gridlines {
+        y_grid(out, &grid, &yd, left, right, top, bottom);
+    }
     for (j, (count, c)) in b.counts.iter().zip(&heights).enumerate() {
         let from = if cumulative {
             b.start
@@ -219,8 +229,20 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
             })
             .collect();
         let width = if k.minimal() { 1.5 } else { 2.0 };
-        out.push(path(&pts, &mix(&fill, "#000000", 0.35), width));
+        out.push(path(&pts, &curve_c, width));
     }
-    y_labels(out, &k, &yd, left - 4.0, top, bottom, &ty, lang);
-    x_axis(out, &k, &xd, left, right, bottom, w, &tx, lang);
+    y_labels(out, &k, &yd, left - 4.0, top, bottom, &ty, lang, "");
+    x_axis(out, &k, &xd, left, right, bottom, w, &tx, lang, "");
+    if !title.is_empty() {
+        axis_title(
+            out,
+            &k,
+            title,
+            (left + right) / 2.0,
+            h - PAD - TITLE_H / 2.0,
+            right - left,
+            0.0,
+            &tx,
+        );
+    }
 }

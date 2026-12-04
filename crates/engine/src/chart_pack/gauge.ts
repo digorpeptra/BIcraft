@@ -7,10 +7,11 @@
 // (docs/formats/visual-look.md). The TypeScript twin of crates/render/src/chart_pack/gauge.rs.
 "use strict";
 
-import { Out, PAD, Prim, cellLabel, cellNum, circle, dressed, est, fit, fmtAuto, fmtFixed, hlNum, highlighted, line, lookOfInput, optBool, optColor, optionsOf, poly, r2, rowsOf, shownOr, text, textIn, unitText } from "./kit";
-import { TextOpts, domain, inside, localNum } from "./spec";
+import { Out, PAD, Prim, axisInk, cellLabel, cellNum, circle, dressed, est, fit, fmtAuto, fmtFixed, hlNum, highlighted, line, lookOfInput, optBool, optColor, optNum, optionsOf, poly, r2, rowsOf, shownOr, text, textIn, unitText } from "./kit";
+import { TextOpts, domain, inside, localNum, textOpts } from "./spec";
 import { Look, band, bar, color, dim, dot, lineWidth, minimal, mix, part, pushCard, textW } from "./runtime/style";
 import { formatNumber } from "./runtime/format";
+import { rowColorIn } from "./runtime/fills";
 
 /** Most rows (trend points) read. */
 export const MAX_ROWS = 1000;
@@ -102,9 +103,19 @@ interface G {
     bands: string[];
     valueFill: string;
     targetFill: string;
+    targetW: number;
+    /** The inks the format pane can set: the needle, the threshold ticks, the secondary texts (minimum, maximum, thresholds, trend axis, reference), the trend line and its axis. */
+    needleInk: string;
+    tickInk: string;
+    scaleInk: string;
+    trendInk: string;
+    axisInk: string;
     valText: string;
     /** The Data labels card's settings of the value, and its size when set (else each style's own). */
     tl: TextOpts;
+    /** The scale's texts (minimum, maximum, thresholds) and the KPI card's reference line: their cards' font, size and colour, by default the tick size and `scaleInk`. */
+    st: TextOpts;
+    rt: TextOpts;
     vsOwn: number | null;
     minText: string;
     maxText: string;
@@ -124,6 +135,11 @@ interface G {
     /** The sparkline's lowest and highest values and their texts (its axis). */
     sparkLo: [number, string];
     sparkHi: [number, string];
+}
+
+/** A text card of the gauge's (`<prefix>Family`, `<prefix>Size`, `<prefix>Color`) over `size` and `ink`. */
+function labelOpts(o: any, prefix: string, size: number, ink: string): TextOpts {
+    return textOpts({ t: { family: o[prefix + "Family"], size: o[prefix + "Size"], color: o[prefix + "Color"] } }, "t", size, ink);
 }
 
 function frac(g: G, v: number): number {
@@ -235,7 +251,9 @@ function prepare(input: any, k: Look, keep: number[]): G | null {
         const bare = varText;
         varText += refKind === "target" ? (fr ? " vs cible" : " vs target") : fr ? " vs précédent" : " vs previous";
         const good = lower ? diff <= 0 : diff >= 0;
-        varInk = (good ? GOOD : BAD)[k.night ? 1 : 0];
+        // a colour from a measure on the gauge's row, else the option's
+        const fx = rowColorIn(input ? input.fills : undefined, good ? "colors.good" : "colors.bad", cur.row);
+        varInk = fx !== null ? fx : optColor(o, good ? "goodColor" : "badColor", (good ? GOOD : BAD)[k.night ? 1 : 0]);
         refText = (refKind === "target" ? (fr ? "Cible : " : "Target: ") : fr ? "Précédent : " : "Previous: ") + fmtNum(ref, f, lang);
         varTexts = [varText, bare, diffText];
     }
@@ -247,6 +265,7 @@ function prepare(input: any, k: Look, keep: number[]): G | null {
         sLo = Math.min(sLo, q.v);
         sHi = Math.max(sHi, q.v);
     }
+    const scaleInk = optColor(o, "scaleColor", k.text);
     return {
         ticks,
         sparkLo: [sLo, fmtNum(sLo, f, lang)],
@@ -261,6 +280,14 @@ function prepare(input: any, k: Look, keep: number[]): G | null {
         bands,
         valueFill,
         targetFill: optColor(o, "targetFill", k.label),
+        targetW: optNum(o, "targetWidth", 1, 10, minimal(k) ? 2 : 3),
+        needleInk: optColor(o, "needleColor", k.label),
+        tickInk: optColor(o, "tickColor", k.text),
+        scaleInk,
+        st: labelOpts(o, "scaleLabel", k.tick, scaleInk),
+        rt: labelOpts(o, "targetLabel", k.tick, scaleInk),
+        trendInk: optColor(o, "trendColor", valueFill),
+        axisInk: axisInk(o, k),
         valText: !shownOr(tl, true) ? "" : unitText(tl, val, Math.abs(val), lang, fmtNum(val, f, lang)),
         tl,
         vsOwn: tl.set.size > 0 ? tl.set.size : null,
@@ -293,12 +320,12 @@ function spark(out: Out, k: Look, g: G, input: any, x0: number, y0: number, x1: 
     const aw = Math.max(est(g.sparkLo[1], size), est(g.sparkHi[1], size));
     if (optBool(optionsOf(input), "trendAxis", false) && y1 - y0 >= 2 * size && aw + 6 <= (x1 - x0) / 3) {
         const ax = x0 + aw + 3;
-        p.push(line(ax, y0, ax, y1, k.axis, 1));
+        p.push(line(ax, y0, ax, y1, g.axisInk, 1));
         if (hi > lo) {
-            p.push(text(x0 + aw, y0 + size / 2, g.sparkHi[1], size, k.text, "end"));
-            p.push(text(x0 + aw, y1 - size / 2, g.sparkLo[1], size, k.text, "end"));
+            p.push(text(x0 + aw, y0 + size / 2, g.sparkHi[1], size, g.scaleInk, "end"));
+            p.push(text(x0 + aw, y1 - size / 2, g.sparkLo[1], size, g.scaleInk, "end"));
         } else {
-            p.push(text(x0 + aw, (y0 + y1) / 2, g.sparkHi[1], size, k.text, "end"));
+            p.push(text(x0 + aw, (y0 + y1) / 2, g.sparkHi[1], size, g.scaleInk, "end"));
         }
         x0 = ax + 4;
     }
@@ -306,12 +333,12 @@ function spark(out: Out, k: Look, g: G, input: any, x0: number, y0: number, x1: 
     const ys = (v: number) => (hi > lo ? y1 - ((v - lo) / (hi - lo)) * (y1 - y0) : (y0 + y1) / 2);
     const lw = lineWidth(k);
     for (let i = 1; i < n; i++) {
-        p.push(line(xs(i - 1), ys(g.pts[i - 1].v), xs(i), ys(g.pts[i].v), g.valueFill, lw));
+        p.push(line(xs(i - 1), ys(g.pts[i - 1].v), xs(i), ys(g.pts[i].v), g.trendInk, lw));
     }
     for (let i = n <= MAX_DOTS ? 0 : n - 1; i < n; i++) {
         const q = g.pts[i];
         out.hits.push({ row: q.row, prim: p.length, part: "point", value: q.v, label: q.label });
-        const d = dot(k, xs(i), ys(q.v), i === n - 1 ? 3.5 : 2.5, g.valueFill, 1);
+        const d = dot(k, xs(i), ys(q.v), i === n - 1 ? 3.5 : 2.5, g.trendInk, 1);
         p.push(g.lit && part(q.v, hlNum(input, q.row)) === null ? dim(d) : d);
     }
 }
@@ -345,18 +372,19 @@ function rayExit(cx: number, cy: number, dx: number, dy: number, boxes: number[]
 function arcStyle(out: Out, k: Look, g: G, input: any, trend: boolean, w: number, h: number): void {
     const p = out.prims;
     const o = optionsOf(input);
+    const ss = g.st.set.size;
     const trendH = trend && h >= 120 ? Math.min(40, h * 0.22) : 0;
-    const ah = h - 2 * PAD - (trendH > 0 ? trendH + 6 : 0) - (k.tick + 6);
+    const ah = h - 2 * PAD - (trendH > 0 ? trendH + 6 : 0) - (ss + 6);
     let R = Math.min((w - 2 * PAD) / 2 - 4, ah - 4);
     // threshold ticks (option `thresholdTicks`): their values outside the ring take room around
     // it when the ring keeps a radius of 16 px or more, else the ticks go without their values
     const ticks = optBool(o, "thresholdTicks", false) && g.ticks.length > 0;
     let side = 0;
     for (const t of g.ticks) {
-        side = Math.max(side, est(t[1], k.tick));
+        side = Math.max(side, est(t[1], ss));
     }
     side += 6;
-    const top = k.tick + 6;
+    const top = ss + 6;
     const withR = Math.min((w - 2 * PAD) / 2 - 4 - side, ah - 4 - top);
     const tickTexts = ticks && withR >= 16;
     if (tickTexts) {
@@ -400,19 +428,19 @@ function arcStyle(out: Out, k: Look, g: G, input: any, trend: boolean, w: number
             const sc = sinCos(Math.PI * (1 - frac(g, t[0])));
             const a = R - thick;
             const b = R + 4;
-            p.push(line(cx + a * sc[1], cy - a * sc[0], cx + b * sc[1], cy - b * sc[0], k.text, 1.5));
+            p.push(line(cx + a * sc[1], cy - a * sc[0], cx + b * sc[1], cy - b * sc[0], g.tickInk, 1.5));
             if (!tickTexts) {
                 continue;
             }
-            const tw = est(t[1], k.tick);
+            const tw = est(t[1], ss);
             const px = cx + (R + 6) * sc[1] + (sc[1] * tw) / 2;
-            const py = cy - (R + 6) * sc[0] - (sc[0] * k.tick) / 2;
-            const bx = [px - tw / 2, py - k.tick / 2, px + tw / 2, py + k.tick / 2];
+            const py = cy - (R + 6) * sc[0] - (sc[0] * ss) / 2;
+            const bx = [px - tw / 2, py - ss / 2, px + tw / 2, py + ss / 2];
             if (placed.some((q) => bx[0] < q[2] && q[0] < bx[2] && bx[1] < q[3] && q[1] < bx[3])) {
                 continue;
             }
             placed.push(bx);
-            p.push(text(px, py, t[1], k.tick, k.text, "middle"));
+            p.push(dressed(text(px, py, t[1], ss, g.scaleInk, "middle"), g.st));
         }
     }
     if (g.target !== null) {
@@ -420,20 +448,20 @@ function arcStyle(out: Out, k: Look, g: G, input: any, trend: boolean, w: number
         const a = R - thick - 3;
         const b = R + 3;
         out.hits.push({ row: g.row, prim: p.length, part: "target", value: g.target });
-        p.push(line(cx + a * sc[1], cy - a * sc[0], cx + b * sc[1], cy - b * sc[0], g.targetFill, minimal(k) ? 2 : 3));
+        p.push(line(cx + a * sc[1], cy - a * sc[0], cx + b * sc[1], cy - b * sc[0], g.targetFill, g.targetW));
     }
-    const ly = cy + 4 + k.tick / 2;
-    const minX = inside(cx - R + thick / 2, g.minText, k.tick, w);
-    const maxX = inside(cx + R - thick / 2, g.maxText, k.tick, w);
+    const ly = cy + 4 + ss / 2;
+    const minX = inside(cx - R + thick / 2, g.minText, ss, w);
+    const maxX = inside(cx + R - thick / 2, g.maxText, ss, w);
     const inner = R - thick;
     const vs = g.vsOwn !== null ? g.vsOwn : Math.min(Math.max(R * 0.3, 12), 40);
     const vy = cy - inner * 0.35;
     const s = fit(g.valText, vs, 2 * inner - 8);
     // the variance under the value: the most of it that fits whole inside the ring, and between
     // the minimum and the maximum when it reaches their line, at the name size, else the tick size
-    const gap = Math.min(cx - minX - est(g.minText, k.tick) / 2, maxX - est(g.maxText, k.tick) / 2 - cx);
+    const gap = Math.min(cx - minX - est(g.minText, ss) / 2, maxX - est(g.maxText, ss) / 2 - cx);
     const varY = (size: number) => vy + vs / 2 + 3 + size / 2;
-    const room = (size: number) => (varY(size) + size / 2 > ly - k.tick / 2 ? Math.min(2 * inner - 8, 2 * gap - 8) : 2 * inner - 8);
+    const room = (size: number) => (varY(size) + size / 2 > ly - ss / 2 ? Math.min(2 * inner - 8, 2 * gap - 8) : 2 * inner - 8);
     let pick: [string, number] | null = null;
     for (const t of g.varTexts) {
         for (const size of [k.name, k.tick]) {
@@ -467,14 +495,14 @@ function arcStyle(out: Out, k: Look, g: G, input: any, trend: boolean, w: number
             const by = cy - from * sn;
             const faded = g.lit && g.hv === null;
             out.hits.push(valueHit(g, p.length));
-            const nd = poly([[bx + hw * sn, by + hw * cs], [cx + to * cs, cy - to * sn], [bx - hw * sn, by - hw * cs]], k.label, 1);
+            const nd = poly([[bx + hw * sn, by + hw * cs], [cx + to * cs, cy - to * sn], [bx - hw * sn, by - hw * cs]], g.needleInk, 1);
             p.push(faded ? dim(nd) : nd);
-            const hub = circle(bx, by, hw, k.label, 1);
+            const hub = circle(bx, by, hw, g.needleInk, 1);
             p.push(faded ? dim(hub) : hub);
         }
     }
-    p.push(text(minX, ly, g.minText, k.tick, k.text, "middle"));
-    p.push(text(maxX, ly, g.maxText, k.tick, k.text, "middle"));
+    p.push(dressed(text(minX, ly, g.minText, ss, g.scaleInk, "middle"), g.st));
+    p.push(dressed(text(maxX, ly, g.maxText, ss, g.scaleInk, "middle"), g.st));
     if (s !== "") {
         out.hits.push(valueHit(g, p.length));
         p.push(dressed(textW(cx, vy, s, vs, k.label, "middle", 0, 700), g.tl));
@@ -489,6 +517,7 @@ function arcStyle(out: Out, k: Look, g: G, input: any, trend: boolean, w: number
 
 function bulletStyle(out: Out, k: Look, g: G, input: any, trend: boolean, w: number, h: number): void {
     const p = out.prims;
+    const ss = g.st.set.size;
     const vs = g.vsOwn !== null ? g.vsOwn : Math.min(Math.max(h * 0.2, 12), 30);
     const hy = PAD + vs / 2 + 2;
     const s = fit(g.valText, vs, (w - 2 * PAD) * 0.6);
@@ -503,7 +532,7 @@ function bulletStyle(out: Out, k: Look, g: G, input: any, trend: boolean, w: num
     }
     const trendH = trend && h >= 120 ? Math.min(36, h * 0.22) : 0;
     const by0 = PAD + vs + 10;
-    const avail = h - by0 - PAD - (k.tick + 8) - (trendH > 0 ? trendH + 6 : 0);
+    const avail = h - by0 - PAD - (ss + 8) - (trendH > 0 ? trendH + 6 : 0);
     const bh = Math.min(Math.max(avail, 0), 40);
     const bx0 = PAD + 2;
     const bx1 = w - PAD - 2;
@@ -531,11 +560,11 @@ function bulletStyle(out: Out, k: Look, g: G, input: any, trend: boolean, w: num
         if (g.target !== null) {
             const tx = xOf(g.target);
             out.hits.push({ row: g.row, prim: p.length, part: "target", value: g.target });
-            p.push(line(tx, by0 - 3, tx, by0 + bh + 3, g.targetFill, minimal(k) ? 2 : 3));
+            p.push(line(tx, by0 - 3, tx, by0 + bh + 3, g.targetFill, g.targetW));
         }
-        const ly = by0 + bh + 4 + k.tick / 2;
-        p.push(text(bx0, ly, fit(g.minText, k.tick, bw / 2 - 4), k.tick, k.text, "start"));
-        p.push(text(bx1, ly, fit(g.maxText, k.tick, bw / 2 - 4), k.tick, k.text, "end"));
+        const ly = by0 + bh + 4 + ss / 2;
+        p.push(dressed(text(bx0, ly, fit(g.minText, ss, bw / 2 - 4), ss, g.scaleInk, "start"), g.st));
+        p.push(dressed(text(bx1, ly, fit(g.maxText, ss, bw / 2 - 4), ss, g.scaleInk, "end"), g.st));
     }
     if (trendH > 0) {
         spark(out, k, g, input, PAD + 4, h - PAD - trendH, w - PAD - 4, h - PAD - 4);
@@ -544,12 +573,13 @@ function bulletStyle(out: Out, k: Look, g: G, input: any, trend: boolean, w: num
 
 function kpiStyle(out: Out, k: Look, g: G, input: any, trend: boolean, w: number, h: number): void {
     const p = out.prims;
+    const rs = g.rt.set.size;
     let trendH = trend && h >= 80 ? Math.min(h * 0.3, 60) : 0;
     const areaOf = (t: number) => h - 2 * PAD - (t > 0 ? t + 6 : 0);
     const vs = g.vsOwn !== null ? g.vsOwn : Math.min(Math.max(Math.min(areaOf(trendH) * 0.42, w * 0.16), 12), 48);
     let showVar = g.varText !== "";
     let showRef = g.refText !== "";
-    const blockOf = (v: boolean, r: boolean) => vs + (v ? k.name + 6 : 0) + (r ? k.tick + 4 : 0);
+    const blockOf = (v: boolean, r: boolean) => vs + (v ? k.name + 6 : 0) + (r ? rs + 4 : 0);
     // the text first: the sparkline takes what it leaves (none under 16 px), then the reference
     // and the variance lines give way when even that is too little
     if (trendH > 0 && blockOf(showVar, showRef) > areaOf(trendH)) {
@@ -581,9 +611,9 @@ function kpiStyle(out: Out, k: Look, g: G, input: any, trend: boolean, w: number
         p.push(textW(cx, y + 6 + k.name / 2, v, k.name, g.varInk, "middle", 0, 600));
         y += k.name + 6;
     }
-    const r = fit(g.refText, k.tick, w - 2 * PAD);
+    const r = fit(g.refText, rs, w - 2 * PAD);
     if (showRef && r !== "") {
-        p.push(text(cx, y + 4 + k.tick / 2, r, k.tick, k.text, "middle"));
+        p.push(dressed(text(cx, y + 4 + rs / 2, r, rs, g.scaleInk, "middle"), g.rt));
     }
     if (trendH > 0) {
         spark(out, k, g, input, PAD + 6, h - PAD - trendH, w - PAD - 6, h - PAD - 4);

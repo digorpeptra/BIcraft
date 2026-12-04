@@ -76,6 +76,11 @@ pub struct ResultSet {
     pub rows: Vec<Vec<RemoteValue>>,
 }
 
+/// Receives each row of a statement's first result set as it arrives, with the set's columns.
+/// An error it returns stops the read; the connection is then in the middle of an answer and
+/// must not be reused.
+pub type RowSink<'a> = &'a mut dyn FnMut(&[RemoteColumn], Vec<RemoteValue>) -> Result<(), ConnectError>;
+
 fn network(message: impl Into<String>) -> ConnectError {
     ConnectError::new(ConnectErrorKind::Network, message.into())
 }
@@ -323,9 +328,26 @@ impl Conn {
     /// is [`ConnectErrorKind::Limit`]; the connection is then not reused). A statement without
     /// a result set is skipped; an error ends the answer.
     pub fn query(&mut self, sql: &str, max_rows: usize, o: ReadOptions) -> Result<ResultSet, ConnectError> {
+        let mut rows = Vec::new();
+        let columns = self.query_each(sql, max_rows, o, &mut |_, row| {
+            rows.push(row);
+            Ok(())
+        })?;
+        Ok(ResultSet { columns, rows })
+    }
+
+    /// [`Conn::query`] handing each row of the first result set to `sink` as it arrives: its
+    /// columns.
+    pub fn query_each(
+        &mut self,
+        sql: &str,
+        max_rows: usize,
+        o: ReadOptions,
+        sink: RowSink<'_>,
+    ) -> Result<Vec<RemoteColumn>, ConnectError> {
         self.seq = 0;
         self.send(&proto::query(sql))?;
-        let mut out: Option<ResultSet> = None;
+        let mut out: Option<Vec<RemoteColumn>> = None;
         let mut error: Option<ConnectError> = None;
         // each result: an OK, an error, or a result set; SERVER_MORE_RESULTS_EXISTS chains them
         for _ in 0..100_000 {
@@ -348,7 +370,7 @@ impl Conn {
                         .filter(|n| (1..=4096).contains(n))
                         .ok_or_else(|| protocol("a result set with an invalid column count"))?;
                     let keep = out.is_none() && error.is_none();
-                    let r = self.result_set(count, max_rows, keep, o)?;
+                    let r = self.result_set(count, max_rows, keep, o, &mut *sink)?;
                     match r {
                         (Ok(set), more) => {
                             if keep {
@@ -388,7 +410,8 @@ impl Conn {
         max_rows: usize,
         keep: bool,
         o: ReadOptions,
-    ) -> Result<(Result<ResultSet, ConnectError>, bool), ConnectError> {
+        sink: RowSink<'_>,
+    ) -> Result<(Result<Vec<RemoteColumn>, ConnectError>, bool), ConnectError> {
         let mut columns = Vec::with_capacity(count);
         for _ in 0..count {
             columns.push(proto::parse_column(&self.read()?)?);
@@ -398,10 +421,8 @@ impl Conn {
             return Err(protocol("the column definitions do not end with an EOF packet"));
         }
         let kinds: Vec<Kind> = columns.iter().map(|c| types::kind(c, o)).collect();
-        let mut set = ResultSet {
-            columns: columns.iter().map(|c| types::column(c, o)).collect(),
-            rows: Vec::new(),
-        };
+        let set: Vec<RemoteColumn> = columns.iter().map(|c| types::column(c, o)).collect();
+        let mut kept = 0usize;
         let mut error: Option<ConnectError> = None;
         loop {
             let p = self.read()?;
@@ -417,14 +438,17 @@ impl Conn {
                 proto::parse_row(&p, count)?;
                 continue;
             }
-            if set.rows.len() >= max_rows {
+            if kept >= max_rows {
                 return Err(ConnectError::new(
                     ConnectErrorKind::Limit,
                     format!("MySQL: the query returned more than {max_rows} rows"),
                 ));
             }
             match self.decode_row(&columns, &kinds, &p) {
-                Ok(r) => set.rows.push(r),
+                Ok(r) => {
+                    kept += 1;
+                    sink(&set, r)?;
+                }
                 Err(e) if e.kind == ConnectErrorKind::DataSource => error = Some(e),
                 Err(e) => return Err(e),
             }

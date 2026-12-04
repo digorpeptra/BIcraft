@@ -46,6 +46,7 @@ export class Visual extends PackVisual implements IVisual {
                 low: objectValue(dv, "colors", "low", ""),
                 high: objectValue(dv, "colors", "high", ""),
                 empty: objectValue(dv, "colors", "empty", ""),
+                monthEdge: objectValue(dv, "colors", "monthEdge", ""),
                 showLegend: objectValue(dv, "legend", "show", true),
                 monthsOnly: objectValue(dv, "range", "months", false),
                 sundayFirst: objectValue(dv, "range", "sundayFirst", false),
@@ -85,6 +86,7 @@ export class Visual extends PackVisual implements IVisual {
                 color("colors", "low", fr ? "Valeur la plus basse" : "Lowest value", objectValue(dv, "colors", "low", m ? "#D6E6EE" : mix(high, "#FFFFFF", 0.86))),
                 color("colors", "high", fr ? "Valeur la plus haute" : "Highest value", high),
                 color("colors", "empty", fr ? "Jour sans donnée" : "Day without data", objectValue(dv, "colors", "empty", m ? "#EFEFEF" : k.empty)),
+                color("colors", "monthEdge", fr ? "Ligne entre les mois" : "Line between months", objectValue(dv, "colors", "monthEdge", k.axis)),
             ]),
         ]);
         const legend = card("legend", fr ? "Légende" : "Legend", [

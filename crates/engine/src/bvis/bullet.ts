@@ -2,8 +2,8 @@
 // as crates/render/src/bvis_bullet.rs.
 "use strict";
 
-import { Prim, clip, domain, dressed, fmtAuto, inside, line, localNum, shownOr, text, unitText } from "./spec";
-import { Data, Out, PAD, col, count, fit, gutterExtra, highlighted, hlOf, labelOf, labelWidth, langIn, num, optColor, optFlag, optNum, rowExtra, rows, scale, textAt, xAxis, yLabels } from "./common";
+import { Prim, clip, domain, dressed, fmtAuto, inside, line, localNum, r2, shownOr, text, unitText } from "./spec";
+import { Data, Out, PAD, col, count, fit, gutterExtra, highlighted, hlOf, labelOf, labelWidth, langIn, num, optColor, optFlag, optNum, rowColor, rowExtra, rows, scale, textAt, xAxis, yLabels } from "./common";
 import { Look, band, bar, color, dim, lookOf, minimal, part, pushCard, valueLabel } from "./runtime/style";
 
 export const MAX_ROWS = 100;
@@ -17,17 +17,31 @@ function bandSide(j: number, n: number, first: string, last: string): string {
     return j + 1 === n ? last : "x";
 }
 
-/** The shade of band `j` of `n`: `n` bands take the last `n` of the look's five. */
-function shade(k: Look, j: number, n: number): string {
-    const idx = Math.max(k.shades.length - n, 0) + j;
-    return idx < k.shades.length ? k.shades[idx] : k.shades[4];
+/** Band `j` of `n` in colour `c`: the lowest band the most opaque (`a`), each next one lighter. */
+function shaded(p: Prim, a: number, j: number, n: number): Prim {
+    return Object.assign({}, p, { opacity: r2((a * (n - j)) / n) });
 }
 
 function targetWidth(k: Look): number {
     return minimal(k) ? 2 : 3;
 }
 
-function thresholds(d: Data, i: number, pct: number[]): number[] {
+/** Whether every target is 1 (at least one): the values are ratios to their target, read as percentages. */
+function normalised(d: Data, n: number): boolean {
+    let any = false;
+    for (let i = 0; i < n; i++) {
+        const t = num(col(d, "target", 0), i);
+        if (t !== null) {
+            if (Math.abs(t - 1) > 1e-9) {
+                return false;
+            }
+            any = true;
+        }
+    }
+    return any;
+}
+
+function thresholds(d: Data, i: number, pct: number[], m: number): number[] {
     let t: number[] = [];
     if (count(d, "bands") > 0) {
         for (let k = 0; k < MAX_BANDS; k++) {
@@ -43,7 +57,7 @@ function thresholds(d: Data, i: number, pct: number[]): number[] {
         }
     }
     t.sort((a, b) => a - b);
-    return t;
+    return t.map((x) => x * m);
 }
 
 /** Row `i`'s value bar (`draw` draws a value's): highlighted, the full value dimmed and its highlighted part over it (docs/formats/bicraft-visuals.md "Highlights"). */
@@ -65,13 +79,20 @@ function clamp(v: number, lo: number, hi: number): number {
     return Math.min(Math.max(v, lo), hi);
 }
 
-/** Lays the bullets out; `out` gets one unit per row (stats: value, target). */
+/** Lays the bullets out; `out` gets one unit per row (stats: value, target, as the data has them). */
 export function layout(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
     const prims: Prim[] = [];
     const pct = [optNum(o, "bands", "first", 60, 0, 1000), optNum(o, "bands", "second", 80, 0, 1000), optNum(o, "bands", "third", 100, 0, 1000)];
     const lk = lookOf(o && o.style, o && o.$theme);
     const vcolor = optColor(o, "colors", "value", color(lk, 0));
     const tcolor = optColor(o, "colors", "target", lk.label);
+    // the bands: one colour (the value's by default), translucent, lighter band by band
+    const bcolor = optColor(o, "bands", "color", vcolor);
+    const bopacity = optNum(o, "bands", "opacity", 30, 0, 100) / 100;
+    // the value bar's and the target tick's share of the track's thickness
+    const thick = optNum(o, "bar", "thickness", 100 / 3, 5, 100) / 100;
+    const tlen = optNum(o, "target", "length", 70, 10, 100) / 100;
+    const twidth = optNum(o, "target", "width", targetWidth(lk), 1, 12);
     const lang = langIn(d);
     const tl = textAt(o, "labels", lk.value, lk.label);
     const labels = shownOr(tl, optFlag(o, "labels", "show", false));
@@ -83,9 +104,15 @@ export function layout(d: Data, o: any, w: number, h: number, out?: Out): Prim[]
     if (n === 0) {
         return prims;
     }
-    const val = (i: number) => num(col(d, "value", 0), i);
-    const tgt = (i: number) => num(col(d, "target", 0), i);
-    const max = (i: number) => num(col(d, "maximum", 0), i);
+    // ratios to a target of 1 are drawn and read as percentages
+    const mul = normalised(d, n) ? 100 : 1;
+    // French writes a no-break space before the sign
+    const sfx = mul === 100 ? (lang === "fr" ? "\u00A0%" : "%") : "";
+    const times = (v: number | null) => (v === null ? null : v * mul);
+    const val = (i: number) => times(num(col(d, "value", 0), i));
+    const tgt = (i: number) => times(num(col(d, "target", 0), i));
+    const max = (i: number) => times(num(col(d, "maximum", 0), i));
+    const vcolorOf = (i: number) => rowColor(d, "colors.value", i) || vcolor;
     const vals: number[] = [];
     for (let i = 0; i < n; i++) {
         for (const v of [val(i), tgt(i), max(i)]) {
@@ -93,13 +120,15 @@ export function layout(d: Data, o: any, w: number, h: number, out?: Out): Prim[]
                 vals.push(v);
             }
         }
-        for (const v of thresholds(d, i, pct)) {
+        for (const v of thresholds(d, i, pct, mul)) {
             vals.push(v);
         }
     }
     const dom = domain(vals, true, null, null, 5);
     const most = Math.max(Math.abs(dom.lo), Math.abs(dom.hi));
-    const valText = (v: number) => unitText(tl, v, most, lang, localNum(fmtAuto(v), lang));
+    const valText = (v: number) => unitText(tl, v, most, lang, localNum(fmtAuto(v), lang)) + sfx;
+    // a hidden value axis takes no room
+    const showY = shownOr(ty, true);
     const cat = col(d, "category", 0);
     const showX = cat !== null && shownOr(tx, true);
     const xsz = tx.set.size;
@@ -109,7 +138,7 @@ export function layout(d: Data, o: any, w: number, h: number, out?: Out): Prim[]
     }
     if (vertical) {
         // one column per row: the scale on the left, the category names below
-        const left = PAD + 36 + gutterExtra(lk, ty, dom, lang);
+        const left = PAD + (showY ? 36 + gutterExtra(lk, ty, dom, lang, sfx) : 0);
         const right = w - PAD;
         const top = PAD + 6;
         const bottom = h - PAD - (showX ? 18 + Math.max(xsz - lk.tick, 0) : 0);
@@ -127,7 +156,7 @@ export function layout(d: Data, o: any, w: number, h: number, out?: Out): Prim[]
         for (let i = 0; i < n; i++) {
             const x0 = left + cw * i + (cw - bw) / 2;
             const mid = x0 + bw / 2;
-            const th = thresholds(d, i, pct).map((t) => clamp(t, dom.lo, dom.hi));
+            const th = thresholds(d, i, pct, mul).map((t) => clamp(t, dom.lo, dom.hi));
             const m = max(i);
             const end = m === null ? dom.hi : clamp(m, dom.lo, dom.hi);
             const k = th.length + 1;
@@ -139,7 +168,7 @@ export function layout(d: Data, o: any, w: number, h: number, out?: Out): Prim[]
                 const b = ys(Math.max(edges[j], from));
                 if (a > b) {
                     bands.push(prims.length);
-                    prims.push(band(lk, x0, b, bw, a - b, shade(lk, j, k), bandSide(j, k, "t", "b")));
+                    prims.push(shaded(band(lk, x0, b, bw, a - b, bcolor, bandSide(j, k, "t", "b")), bopacity, j, k));
                 }
                 from = Math.max(edges[j], from);
             }
@@ -148,7 +177,8 @@ export function layout(d: Data, o: any, w: number, h: number, out?: Out): Prim[]
             if (v !== null) {
                 const y = ys(v);
                 const sq = v >= 0 ? "b" : "t";
-                valueBar(d, i, v, (q) => bar(lk, x0 + bw / 3, Math.min(ys(q), zero), bw / 3, Math.abs(ys(q) - zero), vcolor, sq), prims, marks);
+                const vc = vcolorOf(i);
+                valueBar(d, i, v, (q) => bar(lk, x0 + (bw * (1 - thick)) / 2, Math.min(ys(q), zero), bw * thick, Math.abs(ys(q) - zero), vc, sq), prims, marks);
                 if (labels) {
                     const vi = valueLabel(prims, lk, mid, y, valText(v), v >= 0 ? "n" : "s", 7, tl.set.size);
                     prims[vi] = dressed(prims[vi], tl);
@@ -159,21 +189,21 @@ export function layout(d: Data, o: any, w: number, h: number, out?: Out): Prim[]
             if (t !== null) {
                 const y = ys(clamp(t, dom.lo, dom.hi));
                 marks.push(prims.length);
-                prims.push(line(x0 + bw * 0.15, y, x0 + bw * 0.85, y, tcolor, targetWidth(lk)));
+                prims.push(line(x0 + (bw * (1 - tlen)) / 2, y, x0 + (bw * (1 + tlen)) / 2, y, tcolor, twidth));
             }
             if (showX) {
                 const s = fit(names[i], cw - 4, xsz);
                 prims.push(dressed(text(inside(mid, s, xsz, w), bottom + 9 + (xsz - lk.tick) / 2, s, xsz, lk.label, "middle", 0), tx));
             }
             if (out) {
-                out.units.push({ rows: [i], stats: [v === null ? NaN : v, t === null ? NaN : t] });
+                out.units.push({ rows: [i], stats: [v === null ? NaN : v / mul, t === null ? NaN : t / mul] });
                 for (const p of marks.concat(bands)) {
                     out.hits.push({ unit: i, prim: p });
                 }
                 out.outline = (out.outline || []).concat(bands);
             }
         }
-        yLabels(prims, lk, dom, left - 4, top, bottom, ty, lang);
+        yLabels(prims, lk, dom, left - 4, top, bottom, ty, lang, sfx);
         prims.push(line(left, bottom, right, bottom, lk.axis, 1));
         return prims;
     }
@@ -181,7 +211,7 @@ export function layout(d: Data, o: any, w: number, h: number, out?: Out): Prim[]
     const left = PAD + lw;
     const right = w - PAD;
     const top = PAD;
-    const bottom = h - PAD - 18 - rowExtra(lk, ty);
+    const bottom = h - PAD - (showY ? 18 + rowExtra(lk, ty) : 0);
     if (right - left < 8 || bottom - top < 8) {
         return prims;
     }
@@ -196,7 +226,7 @@ export function layout(d: Data, o: any, w: number, h: number, out?: Out): Prim[]
     for (let i = 0; i < n; i++) {
         const y0 = top + rh * i + (rh - bh) / 2;
         const mid = y0 + bh / 2;
-        const th = thresholds(d, i, pct).map((t) => clamp(t, dom.lo, dom.hi));
+        const th = thresholds(d, i, pct, mul).map((t) => clamp(t, dom.lo, dom.hi));
         const m = max(i);
         const end = m === null ? dom.hi : clamp(m, dom.lo, dom.hi);
         const k = th.length + 1;
@@ -208,7 +238,7 @@ export function layout(d: Data, o: any, w: number, h: number, out?: Out): Prim[]
             const b = xs(Math.max(edges[j], from));
             if (b > a) {
                 bands.push(prims.length);
-                prims.push(band(lk, a, y0, b - a, bh, shade(lk, j, k), bandSide(j, k, "r", "l")));
+                prims.push(shaded(band(lk, a, y0, b - a, bh, bcolor, bandSide(j, k, "r", "l")), bopacity, j, k));
             }
             from = Math.max(edges[j], from);
         }
@@ -217,7 +247,8 @@ export function layout(d: Data, o: any, w: number, h: number, out?: Out): Prim[]
         if (v !== null) {
             const x = xs(v);
             const sq = v >= 0 ? "l" : "r";
-            valueBar(d, i, v, (q) => bar(lk, Math.min(xs(q), zero), y0 + bh / 3, Math.abs(xs(q) - zero), bh / 3, vcolor, sq), prims, marks);
+            const vc = vcolorOf(i);
+            valueBar(d, i, v, (q) => bar(lk, Math.min(xs(q), zero), y0 + (bh * (1 - thick)) / 2, Math.abs(xs(q) - zero), bh * thick, vc, sq), prims, marks);
             if (labels) {
                 const vi = valueLabel(prims, lk, x, mid, valText(v), v >= 0 ? "e" : "w", 4, tl.set.size);
                 prims[vi] = dressed(prims[vi], tl);
@@ -228,13 +259,13 @@ export function layout(d: Data, o: any, w: number, h: number, out?: Out): Prim[]
         if (t !== null) {
             const x = xs(clamp(t, dom.lo, dom.hi));
             marks.push(prims.length);
-            prims.push(line(x, y0 + bh * 0.15, x, y0 + bh * 0.85, tcolor, targetWidth(lk)));
+            prims.push(line(x, y0 + (bh * (1 - tlen)) / 2, x, y0 + (bh * (1 + tlen)) / 2, tcolor, twidth));
         }
         if (showX) {
             prims.push(dressed(text(left - 6, mid, fit(names[i], lw - 6, xsz), xsz, lk.label, "end", 0), tx));
         }
         if (out) {
-            out.units.push({ rows: [i], stats: [v === null ? NaN : v, t === null ? NaN : t] });
+            out.units.push({ rows: [i], stats: [v === null ? NaN : v / mul, t === null ? NaN : t / mul] });
             // the value bar first: it takes the keyboard focus
             for (const p of marks.concat(bands)) {
                 out.hits.push({ unit: i, prim: p });
@@ -242,6 +273,8 @@ export function layout(d: Data, o: any, w: number, h: number, out?: Out): Prim[]
             out.outline = (out.outline || []).concat(bands);
         }
     }
-    xAxis(prims, lk, dom, left, right, bottom, w, ty, lang);
+    if (showY) {
+        xAxis(prims, lk, dom, left, right, bottom, w, ty, lang, sfx);
+    }
     return prims;
 }

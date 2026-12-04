@@ -267,12 +267,15 @@ fn set_title_takes_flat_properties_and_the_font() {
     assert_eq!(props["show"]["expr"]["Literal"]["Value"], "true");
     assert_eq!(props["fontSize"]["expr"]["Literal"]["Value"], "16D");
     assert_eq!(props["underline"]["expr"]["Literal"]["Value"], "true");
+    // a bare Segoe UI face gets the fallback list Power BI Desktop writes: Desktop 2.160.1151.0
+    // drew a bare `Segoe UI Bold` in a serif face (docs/formats/pbir.md, "Font families")
+    let list = "'Segoe UI Semibold', wf_segoe-ui_semibold, helvetica, arial, sans-serif";
     assert_eq!(
         props["fontFamily"]["expr"]["Literal"]["Value"],
-        "'Segoe UI Semibold'"
+        format!("'{}'", list.replace('\'', "''"))
     );
     let p = run(&mut s, "visual.props", json!({"page": page, "visual": v}));
-    assert_eq!(p["props"]["title"]["font_family"], "Segoe UI Semibold");
+    assert_eq!(p["props"]["title"]["font_family"], list);
     assert_eq!(p["props"]["title"]["underline"], true);
     // flat alone: the text stays, the title is hidden
     run(
@@ -923,7 +926,7 @@ fn generic_objects_escape_hatch() {
     let o = &vis.visual_extra["objects"];
     assert_eq!(
         c["title"][0]["properties"]["fontFamily"]["expr"]["Literal"]["Value"],
-        "'Segoe UI'"
+        "'''Segoe UI'', wf_segoe-ui_normal, helvetica, arial, sans-serif'"
     );
     assert_eq!(
         c["general"][0]["properties"]["keepLayerOrder"]["expr"]["Literal"]["Value"],

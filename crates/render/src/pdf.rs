@@ -2,6 +2,8 @@
 //! [`crate::canvas::VectorScope`] written as one PDF page per report page, at the page's aspect
 //! ratio (one report pixel = 0.75 pt, 96 px per inch).
 //!
+//! Role: write pdf
+//!
 //! - Shapes, chart marks, lines and borders are vector paths; transparency is an `ExtGState`.
 //! - Text is real text: each face used is embedded as a TrueType subset (`ttf_subset.rs`) under
 //!   a `Type0`/`CIDFontType2` font with `Identity-H` encoding (glyph ids as codes) and a

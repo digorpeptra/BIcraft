@@ -1,6 +1,8 @@
 //! Visual calculations: DAX expressions defined on a visual and evaluated over its visual matrix
 //! (Microsoft Learn, "Visual calculations overview"; see `docs/formats/visual-calculations.md`).
 //!
+//! Role: evaluate dax-expression visual
+//!
 //! A visual calculation refers only to the visual's own fields, by name in brackets
 //! (`[Sales Amount]`), and to the visual's structure through axis keywords (`ROWS`, `COLUMNS`,
 //! `ROWPAGES` and their combinations such as `ROWS COLUMNS`) and reset keywords (`NONE`,

@@ -275,7 +275,8 @@ fn query_order_follows_partition_changes_and_case_renames() {
     run(
         &mut s,
         "table.add",
-        json!({"name": "Calc", "partition": {"source_type": "calculated", "expression": "{1}"}}),
+        // `force`: added unevaluated, without columns, so its partition may become M
+        json!({"name": "Calc", "partition": {"source_type": "calculated", "expression": "{1}"}, "force": true}),
     );
     assert_eq!(query_order(&s), None);
     run(

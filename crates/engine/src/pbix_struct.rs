@@ -195,6 +195,9 @@ pub(crate) struct Load<'a> {
     /// Called with each table's loaded data before the next one loads (a refresh reserves its
     /// memory there and can refuse).
     pub admit: Option<Admit<'a>>,
+    /// Where a refresh records what each table's query read (`refresh_cache.rs`); `None`: not
+    /// recorded.
+    pub traces: Option<&'a std::cell::RefCell<Vec<(String, bicraft_data::stamp::Trace)>>>,
 }
 
 impl<'a> Load<'a> {
@@ -222,7 +225,44 @@ impl<'a> Load<'a> {
                     .unwrap_or_else(|| crate::clock::offset_at_serial_ms(clock)),
             );
         }
+        if let Some(traces) = self.traces {
+            let mut traces = traces.borrow_mut();
+            let trace = match traces.iter().find(|(n, _)| n == table) {
+                Some((_, t)) => t.clone(),
+                None => {
+                    let t = bicraft_data::stamp::Trace::new();
+                    traces.push((table.to_string(), t.clone()));
+                    t
+                }
+            };
+            o.trace = Some(trace);
+        }
         o
+    }
+
+    /// [`crate::refresh_cache::options_text`] of each of `t`'s partitions, as this load runs them.
+    pub(crate) fn options_texts(&self, m: &SemanticModel, t: &Table) -> Vec<String> {
+        t.partitions
+            .iter()
+            .map(|p| {
+                let expr = p.expression.as_deref().unwrap_or_default();
+                let o = self.shallow().options(m, &t.name, expr, load_limits());
+                crate::refresh_cache::options_text(expr, &o)
+            })
+            .collect()
+    }
+
+    fn shallow(&self) -> Load<'a> {
+        Load {
+            root: self.root,
+            connectors: self.connectors.clone(),
+            privacy: self.privacy.clone(),
+            clock: self.clock,
+            offset_minutes: self.offset_minutes,
+            stored: Vec::new(),
+            admit: None,
+            traces: None,
+        }
     }
 
     fn is_stored(&self, table: &str) -> bool {
@@ -859,9 +899,10 @@ enum LoadError {
 }
 
 /// The rows of an `m` partition's query mapped onto `t`'s data columns (as
-/// [`calculated_table`] maps them), as coded columns: a CSV file on the fast path is read region
-/// by region and each region's rows coded before the next one is read
-/// (`bicraft_data::m::load_m_chunked`), so the table is never held one `CellValue` per cell.
+/// [`calculated_table`] maps them), as coded columns: a CSV or Parquet file on a fast path is
+/// read region by region (row group by row group) and each chunk's rows coded before the next
+/// one is read (`bicraft_data::m::load_m_chunked`), so the table is never held one `CellValue`
+/// per cell.
 fn load_m_coded(
     t: &Table,
     m: &mut SemanticModel,
@@ -1090,7 +1131,7 @@ fn calculated_table_at(
     Ok((rows, cols))
 }
 
-fn default_summarize(t: DataType) -> &'static str {
+pub(crate) fn default_summarize(t: DataType) -> &'static str {
     match t {
         DataType::Int64 | DataType::Double | DataType::Decimal => "sum",
         _ => "none",
@@ -1354,6 +1395,28 @@ fn eval_dax_table(
         });
     }
     TableData::new(columns).map_err(|e| e.to_string())
+}
+
+/// Declares the columns of the calculated table `name` from its expression evaluated now, as a
+/// save does (each column's lineage, `Table[Column]`, as its source), so `table.add` gives the
+/// table its columns at once. Returns the number of rows; the model is unchanged on an error.
+pub(crate) fn declare_calculated(s: &mut Session, name: &str) -> Result<usize, String> {
+    let model = model(s)?;
+    let expression = find_table(model, name)
+        .and_then(|t| t.partitions.first())
+        .filter(|p| p.source_type == "calculated")
+        .and_then(|p| p.expression.clone())
+        .ok_or_else(|| format!("`{name}` is not a calculated table"))?;
+    let mut m = model.clone();
+    let result = {
+        let stored = crate::preview::stored_backup(s);
+        let mut ev = StructEval::new(stored.as_deref(), m.clone(), MAX_ROWS);
+        ev.set_data_root(s.data_root.clone());
+        ev.table(&expression)?
+    };
+    let (rows, _) = calculated_table(&mut m, name, result.columns, &result.sources)?;
+    s.model = Some(m);
+    Ok(rows)
 }
 
 /// `table.import`: a new import table with data, or (with `replace`) new data for an existing one.

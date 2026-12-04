@@ -38,6 +38,16 @@ pub(crate) fn source_position(v: &Visual, p: &Value, role: &str) -> Result<usize
         (Some(_), Some(_)) => Err("give `field` or `index`, not both".into()),
         (None, None) => Err("give the field to change: `field` or `index`".into()),
         (Some(text), None) => {
+            // the text the visual's field list gives the binding (a sparkline's
+            // `sparkline of … by …`, which `parse_field` does not read)
+            let by_text = in_role.iter().copied().find(|&i| {
+                v.fields
+                    .get(i)
+                    .is_some_and(|b| field_text(&b.field).eq_ignore_ascii_case(text))
+            });
+            if let Some(i) = by_text {
+                return Ok(i);
+            }
             let parsed = parse_field(text)?;
             in_role
                 .iter()

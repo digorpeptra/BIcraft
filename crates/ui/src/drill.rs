@@ -228,7 +228,8 @@ fn paint(ui: &Ui, ic: Icon, r: Rect, color: Color32) {
 /// on one (the page's own click is then not a page click).
 pub fn header(app: &mut App, ui: &Ui, page_rect: Rect, zoom: f32) -> bool {
     // a reader's window of a report that hides the visual header (menus.rs)
-    if crate::menus::header_hidden(app) {
+    // nor while visuals are moved or resized (their old place)
+    if crate::menus::header_hidden(app) || crate::canvas::moving(app) {
         return false;
     }
     let Some(pointer) = ui.ctx().pointer_hover_pos() else {

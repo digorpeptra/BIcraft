@@ -1,0 +1,25 @@
+{
+  "id": "plant",
+  "category": "operations",
+  "as_of": "2026-11-27",
+  "name": {
+    "en": "Plant performance",
+    "fr": "Performance de l'usine"
+  },
+  "description": {
+    "en": "Overall equipment effectiveness by line and shift, downtime causes, scrap and yield.",
+    "fr": "Rendement des lignes par équipe, causes d'arrêt, rebuts et qualité du premier coup."
+  },
+  "pages": {
+    "en": [
+      "Line performance",
+      "Downtime and quality"
+    ],
+    "fr": [
+      "Performance des lignes",
+      "Arrêts et qualité"
+    ]
+  },
+  "thumbnail": "thumb.png",
+  "variants": []
+}

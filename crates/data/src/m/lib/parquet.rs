@@ -17,7 +17,7 @@ pub(crate) static FUNCS: &[Builtin] = &[b("Parquet.Document", 1, 2, parquet_docu
 /// Days from 1899-12-30 (M's day 0) to 1970-01-01 (Parquet's).
 const UNIX_DAY: i64 = 25_569;
 
-fn m_type(t: ColumnType) -> MType {
+pub(crate) fn m_type(t: ColumnType) -> MType {
     let num = |f| MType::facet(Kind::Number, f);
     match t {
         ColumnType::Logical => MType::prim(Kind::Logical),
@@ -48,7 +48,7 @@ fn ranged(v: Value) -> Res<Value> {
     }
 }
 
-fn m_value(v: bicraft_parquet::Value, t: ColumnType) -> Res<Value> {
+pub(crate) fn m_value(v: bicraft_parquet::Value, t: ColumnType) -> Res<Value> {
     use bicraft_parquet::Value as P;
     let epoch_ms = UNIX_DAY * MS_PER_DAY;
     Ok(match v {
@@ -79,36 +79,118 @@ fn m_value(v: bicraft_parquet::Value, t: ColumnType) -> Res<Value> {
     })
 }
 
-fn parquet_document(interp: &mut Interp, a: &[Value]) -> Res<Value> {
-    let bytes = binary(arg(a, 0))?;
-    match arg(a, 1) {
-        Value::Null => {}
-        Value::Record(r) => {
-            if let Some(name) = r.names.first() {
-                return unsupported(format!("`Parquet.Document` option `{name}`"));
-            }
-        }
-        other => return conv_err(other, "Record"),
-    }
-    let limits = &interp.limits;
-    let caps = bicraft_parquet::Caps {
+/// The reader's caps from the evaluator's: rows and columns as the evaluator's, a page at most
+/// [`crate::Limits::max_bytes`], the texts kept at most four times that. The file's own size is
+/// not capped: it is read column chunk by column chunk.
+pub(crate) fn caps(limits: &crate::Limits) -> bicraft_parquet::Caps {
+    bicraft_parquet::Caps {
         max_rows: limits.max_rows,
         max_columns: limits.max_columns,
         max_page_bytes: limits.max_bytes,
         max_value_bytes: limits.max_cell_bytes,
         max_value_total: limits.max_bytes.saturating_mul(4),
         ..bicraft_parquet::Caps::default()
-    };
-    let doc = match bicraft_parquet::read(&bytes, &caps) {
-        Ok(d) => d,
-        Err(PqError::Limit(m)) => return fatal(crate::Error::LimitExceeded(m)),
-        Err(PqError::Unsupported(m)) => return unsupported(format!("Parquet files: {m}")),
-        Err(e @ PqError::Malformed(_)) => {
-            return err("DataFormat.Error", format!("The file is {e}."));
+    }
+}
+
+/// A reader error as the evaluator's.
+pub(crate) fn pq_err<T>(e: PqError) -> Res<T> {
+    match e {
+        PqError::Limit(m) => fatal(crate::Error::LimitExceeded(m)),
+        PqError::Unsupported(m) => unsupported(format!("Parquet files: {m}")),
+        e @ PqError::Malformed(_) => err("DataFormat.Error", format!("The file is {e}.")),
+    }
+}
+
+/// The bytes of a Parquet file: in memory, or a file not read yet, read range by range.
+pub(crate) enum Source {
+    Memory(Rc<Vec<u8>>),
+    File(bicraft_parquet::FileSource),
+}
+
+impl bicraft_parquet::Source for Source {
+    fn size(&self) -> u64 {
+        match self {
+            Source::Memory(b) => b.len() as u64,
+            Source::File(f) => f.size(),
         }
+    }
+
+    fn read_at(&mut self, offset: u64, len: usize) -> bicraft_parquet::Result<std::borrow::Cow<'_, [u8]>> {
+        match self {
+            Source::Memory(b) => {
+                let range = usize::try_from(offset)
+                    .ok()
+                    .and_then(|start| Some(start..start.checked_add(len)?));
+                range
+                    .and_then(|r| b.get(r))
+                    .map(std::borrow::Cow::Borrowed)
+                    .ok_or_else(|| PqError::Malformed("a range lies outside the file".into()))
+            }
+            Source::File(f) => f.read_at(offset, len),
+        }
+    }
+}
+
+/// Opens the Parquet file of a binary value.
+pub(crate) fn open(interp: &Interp, v: &Value) -> Res<bicraft_parquet::Reader<Source>> {
+    let Value::Binary(bin) = v else {
+        return conv_err(v, "Binary");
+    };
+    let src = match bin.file_path() {
+        Some(path) => match bicraft_parquet::FileSource::open(path) {
+            Ok(f) => Source::File(f),
+            Err(e) => {
+                return err(
+                    "DataSource.Error",
+                    format!("Could not read file '{}': {e}.", path.display()),
+                );
+            }
+        },
+        None => Source::Memory(binary(v)?),
+    };
+    match bicraft_parquet::Reader::open(src, &caps(&interp.limits)) {
+        Ok(r) => Ok(r),
+        Err(e) => pq_err(e),
+    }
+}
+
+/// `Parquet.Document`'s options: none is read.
+pub(crate) fn check_options(v: &Value) -> Res<()> {
+    match v {
+        Value::Null => Ok(()),
+        Value::Record(r) => match r.names.first() {
+            Some(name) => unsupported(format!("`Parquet.Document` option `{name}`")),
+            None => Ok(()),
+        },
+        other => conv_err(other, "Record"),
+    }
+}
+
+/// The M columns of a file's columns.
+pub(crate) fn m_columns(cols: &[(String, ColumnType)]) -> Vec<Column> {
+    cols.iter()
+        .map(|(name, ty)| Column {
+            name: Rc::from(name.as_str()),
+            ty: m_type(*ty),
+        })
+        .collect()
+}
+
+fn parquet_document(interp: &mut Interp, a: &[Value]) -> Res<Value> {
+    // the first rows only under `Table.FirstN` (`eval::prefix`): the first row groups
+    let max = interp.row_hint.take();
+    if !matches!(arg(a, 0), Value::Binary(_)) {
+        return conv_err(arg(a, 0), "Binary");
+    }
+    check_options(arg(a, 1))?;
+    let mut reader = open(interp, arg(a, 0))?;
+    let columns = m_columns(&reader.columns());
+    let doc = match reader.read_rows(max) {
+        Ok(d) => d,
+        Err(e) => return pq_err(e),
     };
     interp.tick((doc.rows as u64).saturating_mul(doc.columns.len() as u64))?;
-    let mut columns = Vec::with_capacity(doc.columns.len());
     let mut rows: Vec<Vec<Value>> = (0..doc.rows)
         .map(|_| Vec::with_capacity(doc.columns.len()))
         .collect();
@@ -116,10 +198,6 @@ fn parquet_document(interp: &mut Interp, a: &[Value]) -> Res<Value> {
         for (row, v) in rows.iter_mut().zip(c.values) {
             row.push(m_value(v, c.ty)?);
         }
-        columns.push(Column {
-            name: Rc::from(c.name),
-            ty: m_type(c.ty),
-        });
     }
     make(interp, columns, rows)
 }

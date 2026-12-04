@@ -1,5 +1,7 @@
 //! DAX Currency (`Fixed Decimal Number`, TMSL `decimal`) arithmetic for the data preview.
 //!
+//! Role: evaluate number
+//!
 //! A Currency value is a 64-bit count of 1/10 000 units. Operations that return Currency round
 //! their exact result half away from zero to 4 decimals; the rules (which operations return
 //! Currency) are in docs/formats/dax-functions.md, "Currency arithmetic".

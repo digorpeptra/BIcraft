@@ -1,0 +1,27 @@
+{
+  "id": "care",
+  "category": "public",
+  "as_of": "2026-11-30",
+  "name": {
+    "en": "Hospital operations",
+    "fr": "Activité hospitalière"
+  },
+  "description": {
+    "en": "Emergency arrivals and waits against the four-hour standard, bed occupancy and discharges.",
+    "fr": "Arrivées et attentes aux urgences face à la norme de quatre heures, occupation des lits et sorties."
+  },
+  "pages": {
+    "en": [
+      "Emergency",
+      "Beds and flow"
+    ],
+    "fr": [
+      "Urgences",
+      "Lits et parcours"
+    ]
+  },
+  "thumbnail": "thumb.png",
+  "variants": [
+    "phone"
+  ]
+}

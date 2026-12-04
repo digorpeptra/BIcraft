@@ -45,7 +45,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bicraft_data::connect::{
-    Arg, ConnectError, ConnectErrorKind, Connector, NavEntry, RemoteColumn, RemoteQuery, RemoteRows,
+    Arg, Chunks, ConnectError, ConnectErrorKind, Connector, NavEntry, RemoteColumn, RemoteQuery, RemoteRows,
     RemoteValue, Source,
 };
 use rustls::ClientConfig;
@@ -456,6 +456,39 @@ impl Source for PgSource {
         self.with(|c| c.extended_query(&text, max_rows)).map(rows)
     }
 
+    fn fetch_chunked(
+        &mut self,
+        q: &RemoteQuery,
+        max_rows: usize,
+        chunk: &mut dyn FnMut(RemoteRows) -> Result<(), ConnectError>,
+    ) -> Result<(), ConnectError> {
+        let native = if q.table.is_empty() {
+            let Some(native) = self.query.clone() else {
+                return Err(unsupported("a PostgreSQL navigation table has no rows"));
+            };
+            Some(native)
+        } else {
+            None
+        };
+        let text = match &native {
+            Some(n) => n.clone(),
+            None => self.select(q)?,
+        };
+        let mut chunks = Chunks::new(chunk);
+        let read = self.with(|c| {
+            let mut sink = |cols: &[RemoteColumn], row| chunks.row(cols, row);
+            match native {
+                Some(_) => c.simple_query_each(&text, max_rows, &mut sink),
+                None => c.extended_query_each(&text, max_rows, &mut sink),
+            }
+        });
+        if chunks.failed() {
+            // stopped in the middle of an answer: the connection is not reused
+            self.conn = None;
+        }
+        chunks.finish(read?)
+    }
+
     fn native(&mut self, q: &RemoteQuery) -> Result<Option<String>, ConnectError> {
         if q.table.is_empty() {
             return Ok(self.query.clone());
@@ -468,6 +501,10 @@ impl Source for PgSource {
     }
 
     fn folds_group(&self) -> bool {
+        true
+    }
+
+    fn folds_products(&self) -> bool {
         true
     }
 

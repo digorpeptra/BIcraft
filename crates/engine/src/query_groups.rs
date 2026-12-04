@@ -688,6 +688,8 @@ pub(crate) struct Organize {
     pub moves: Vec<(String, Option<String>)>,
     /// (query, Enable load).
     pub loads: Vec<(String, bool)>,
+    /// (query, Include in report refresh).
+    pub includes: Vec<(String, bool)>,
 }
 
 /// List parameter `key` of `p` (absent or null: empty), at most [`MAX_CHANGES`] items.
@@ -747,11 +749,23 @@ impl Organize {
             }
             out.loads.push((name, load));
         }
+        for (i, l) in items(p, "includes")?.iter().enumerate() {
+            let at = |e: String| format!("includes[{i}]: {e}");
+            allow(l, &["name", "include"]).map_err(at)?;
+            let name = str_param(l, "name").map_err(at)?.to_string();
+            let include = opt_bool(l, "include")
+                .map_err(at)?
+                .ok_or_else(|| at("missing parameter `include` (true or false)".into()))?;
+            if out.includes.iter().any(|(n, _)| same(n, &name)) {
+                return Err(at(format!("query `{name}` is named twice")));
+            }
+            out.includes.push((name, include));
+        }
         Ok(out)
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.groups.is_empty() && self.moves.is_empty() && self.loads.is_empty()
+        self.groups.is_empty() && self.moves.is_empty() && self.loads.is_empty() && self.includes.is_empty()
     }
 
     /// The group operations, in order.
@@ -780,6 +794,11 @@ impl Organize {
                 call["data_root"] = r.clone();
             }
             query_set_load(s, &call).map_err(|e| format!("Enable load of `{name}`: {e}"))?;
+        }
+        // after Enable load: a query just loaded can be left out of report refresh
+        for (name, include) in &self.includes {
+            crate::refresh_scope::query_set_refresh(s, &json!({"name": name, "include": include}))
+                .map_err(|e| format!("Include in report refresh of `{name}`: {e}"))?;
         }
         for (name, group) in &self.moves {
             query_set_group(s, &json!({"name": name, "group": group}))

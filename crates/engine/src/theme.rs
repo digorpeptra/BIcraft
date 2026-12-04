@@ -1,5 +1,7 @@
 //! Theme and formatting for the live-viewer snapshot (M8.2, `docs/view-snapshot.md`).
 //!
+//! Role: convert theme colour
+//!
 //! - [`resolve`]: the report's theme — built-in defaults for the base theme name, overlaid with the
 //!   base theme JSON found in the report resources (Desktop embeds it under
 //!   `StaticResources/SharedResources/BaseThemes/`), overlaid with the custom theme JSON
@@ -240,6 +242,31 @@ fn first_font(list: &str) -> Option<String> {
     (!first.is_empty() && first.len() <= 128).then(|| first.to_string())
 }
 
+/// The fallback list Power BI Desktop gives a Segoe UI face (`Segoe UI Bold` → `'Segoe UI Bold',
+/// wf_segoe-ui_bold, helvetica, arial, sans-serif`), for a bare face name written into a visual's
+/// objects or a theme; any other text (a list already, another family) is kept. Desktop
+/// 2.160.1151.0 draws a bare `Segoe UI Bold` in its fallback serif face, since `Segoe UI Bold` is
+/// no font family name (docs/formats/pbir.md, "Font families").
+pub(crate) fn font_family_list(family: &str) -> Option<String> {
+    let alias = match family.trim().to_ascii_lowercase().as_str() {
+        "segoe ui" => "wf_segoe-ui_normal",
+        "segoe ui light" => "wf_segoe-ui_light",
+        "segoe ui semilight" => "wf_segoe-ui_semilight",
+        "segoe ui semibold" => "wf_segoe-ui_semibold",
+        "segoe ui bold" => "wf_segoe-ui_bold",
+        _ => return None,
+    };
+    Some(format!(
+        "'{}', {alias}, helvetica, arial, sans-serif",
+        family.trim()
+    ))
+}
+
+/// Whether a formatting property names a font family (`fontFamily`, `titleFontFamily`…).
+pub(crate) fn is_font_family_property(name: &str) -> bool {
+    name == "fontFamily" || name.ends_with("FontFamily")
+}
+
 /// The report's resolved theme; `None` when the report names no theme.
 pub(crate) fn resolve(r: &Report) -> Option<Theme> {
     let base = theme_ref(r, "baseTheme");
@@ -435,6 +462,16 @@ fn color(v: &Value, theme: Option<&Theme>) -> Option<String> {
     Some(shade(&base, percent))
 }
 
+/// The colour of the theme swatch `id` (a `ThemeDataColor` `ColorId`: 0 the background, 1 the
+/// foreground, 2 and up the data colours) under report `r`'s theme, as Desktop's swatches show it.
+pub(crate) fn swatch(r: &Report, id: i64) -> Option<String> {
+    let theme = resolve(r);
+    color(
+        &json!({"expr": {"ThemeDataColor": {"ColorId": id, "Percent": 0}}}),
+        theme.as_ref(),
+    )
+}
+
 /// `objects` with each theme colour (`{"expr": {"ThemeDataColor": …}}`, as Power BI Desktop saves
 /// a colour picked from the theme's swatches) replaced by its `'#RRGGBB'` literal under `theme`,
 /// for readers that take literals only (BIcraft's own visuals); `None` when it holds none.
@@ -612,6 +649,9 @@ pub(crate) fn visual_format(v: &Visual, theme: Option<&Theme>) -> Value {
         ("max", &["end"]),
         ("log", &["logAxisScale"]),
         ("gridlines", &["gridlineShow"]),
+        ("gridline_color", &["gridlineColor"]),
+        ("gridline_width", &["gridlineThickness"]),
+        ("gridline_style", &["gridlineStyle"]),
         ("labels_color", &["labelColor"]),
         ("title_color", &["titleColor"]),
         ("font_size", &["fontSize"]),

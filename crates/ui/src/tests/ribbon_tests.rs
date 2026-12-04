@@ -59,9 +59,13 @@ fn rich_session() -> Session {
 }
 
 fn rich_app(lang: &str) -> Harness<'static, App> {
+    rich_app_at(lang, (1280.0, 800.0))
+}
+
+fn rich_app_at(lang: &str, size: (f32, f32)) -> Harness<'static, App> {
     let mut app = App::new(lang, engine_shell(Caps::DESKTOP, rich_session)).with_sync_render();
     app.open_path(Path::new("shop.pbip"));
-    let mut h = harness(app, (1280.0, 800.0));
+    let mut h = harness(app, size);
     for _ in 0..200 {
         h.step();
         if h.state().shown.is_some() {
@@ -625,4 +629,20 @@ fn insert_and_modeling_show_new_page_and_mark_as_date_table() {
     assert_eq!(f.id, "table.set");
     assert_eq!(f.prefill["name"], "Sales");
     assert_eq!(f.prefill["data_category"], "Time");
+}
+
+/// A ribbon wider than the window shows that it scrolls: an arrow button at the edge with more
+/// beyond, which scrolls it, and then one at the other edge.
+#[test]
+fn a_narrow_window_shows_the_ribbon_scrolls() {
+    let mut h = rich_app_at("en-US", (520.0, 700.0));
+    show_ribbon(&mut h, RTab::Home);
+    assert!(h.query_by_label("Scroll the ribbon left").is_none());
+    h.get_by_label("Scroll the ribbon right").click();
+    steps(&mut h, 4);
+    assert!(h.query_by_label("Scroll the ribbon left").is_some());
+    // a window wide enough for the whole tab: no arrows
+    let mut h = rich_app_at("en-US", (2400.0, 700.0));
+    show_ribbon(&mut h, RTab::Home);
+    assert!(h.query_by_label("Scroll the ribbon right").is_none());
 }

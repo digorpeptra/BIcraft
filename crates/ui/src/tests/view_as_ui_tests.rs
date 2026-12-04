@@ -118,6 +118,9 @@ fn open_dialog(h: &mut Harness<'_, App>, tab: &str, button: &str) {
             .click();
         steps(h, 3);
     }
+    // the ribbon scrolls sideways when its groups are wider than the window (View as is last)
+    h.get_by_label(button).scroll_to_me();
+    steps(h, 3);
     h.get_by_label(button).click();
     steps(h, 3);
     assert!(h.state().cmd.view_as.is_some(), "the dialog did not open");

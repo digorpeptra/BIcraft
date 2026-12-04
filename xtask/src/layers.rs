@@ -24,6 +24,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("bicraft-mem", Class::Foundation),
     ("bicraft-opc", Class::Layer(0)),
     ("bicraft-locale", Class::Layer(0)),
+    ("bicraft-lucide", Class::Layer(0)),
+    ("bicraft-templates", Class::Layer(0)),
     ("bicraft-xpress9", Class::Layer(0)),
     // the Plain LZ77 codec of [MS-XCA] (Excel Power Pivot backups)
     ("bicraft-xpress8", Class::Layer(0)),

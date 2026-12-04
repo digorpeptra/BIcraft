@@ -9,7 +9,7 @@
 //!                                                           # {command, params} (- for stdin);
 //!                                                           # --save runs file.save at the end;
 //!                                                           # all or nothing unless --no-atomic
-//! bicraft-cli dax-query PATH (QUERY | --file PATH) [--max-rows N] [--timeout-ms N] [--no-cache-abf] [--as-of DATE] [--cache-abf F]
+//! bicraft-cli dax-query PATH (QUERY | --file PATH) [--max-rows N] [--timeout-ms N] [--no-cache-abf] [--as-of DATE] [--cache-abf F] [--detail]
 //!                                                           # dax.evaluate over the file's data
 //! bicraft-cli refresh PATH [--allow-connector databricks]... [--table T]... [--external-links] [--data-root DIR]
 //!                                                           # model.refresh (tokens: BICRAFT_DATABRICKS_TOKEN, BICRAFT_SNOWFLAKE_TOKEN)
@@ -126,11 +126,12 @@ const USAGE: &str = "usage: bicraft-cli commands [FILTER]
        bicraft-cli describe COMMAND
        bicraft-cli run [--open PATH] [--cmd 'ID[={JSON}]']... [--file COMMANDS.json] [--save] [--no-atomic]
        bicraft-cli dax-query PATH (QUERY | --file QUERY.dax) [--max-rows N] [--timeout-ms N] [--no-cache-abf]
-                              [--as-of YYYY-MM-DD[THH:MM:SS]] [--cache-abf CACHE.abf]
+                              [--as-of YYYY-MM-DD[THH:MM:SS]] [--cache-abf CACHE.abf] [--detail]
        bicraft-cli refresh PATH [--allow-connector databricks]... [--table TABLE]... [--external-links]
-                            [--data-root DIR] [--backup]
+                            [--data-root DIR] [--backup] [--full]
                             (PBIX: writes the new rows into the file's DataModel; PBIP: into
-                            .pbi/bicraft-data.bin; the Databricks token comes from BICRAFT_DATABRICKS_TOKEN,
+                            .pbi/bicraft-data.bin; a query whose M, parameters and local files did not
+                            change keeps its rows unless --full; the Databricks token comes from BICRAFT_DATABRICKS_TOKEN,
                             the Snowflake token from BICRAFT_SNOWFLAKE_TOKEN or BICRAFT_SNOWFLAKE_TOKEN_FILE,
                             else a masked prompt, never an argument)
        bicraft-cli new-project DIR NAME [--format tmdl|tmsl] [--open PATH]
@@ -615,6 +616,9 @@ fn dax_query(args: &[String]) -> Result<u8, Failure> {
             }
             "--no-cache-abf" => {
                 params.insert("allow_cache_abf".into(), json!(false));
+            }
+            "--detail" => {
+                params.insert("detail".into(), json!(true));
             }
             "--cache-abf" => cache_abf = Some(value(&mut it, "--cache-abf")?),
             // `--` ends options, so a query starting with `-` can be passed.

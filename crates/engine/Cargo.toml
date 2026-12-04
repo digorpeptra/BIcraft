@@ -39,6 +39,10 @@ bicraft-pbix.workspace = true
 bicraft-pbixwriter.workspace = true
 bicraft-powerpivot.workspace = true
 bicraft-render.workspace = true
+# Insert › Icons (icon.add, icon.search): the vendored Lucide icon set.
+bicraft-lucide.workspace = true
+# File › New from a template (template.list, template.new): the built-in report templates.
+bicraft-templates.workspace = true
 bicraft-report.workspace = true
 bicraft-visuals.workspace = true
 bicraft-sqlite.workspace = true
@@ -55,6 +59,8 @@ crc32fast.workspace = true
 # visual.scaffold draws the project's icon (the PNG encoder bicraft-render already uses)
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "png-format"] }
 serde_json.workspace = true
+# model.replace_dax: find and replace in DAX with regular expressions (replace_dax.rs)
+regex = "1.13"
 # `project.test` test files (bicraft.tests.yaml); event-level use only (citest_yaml.rs)
 yaml-rust2 = { version = "0.13", default-features = false }
 # file.redact checks that no redacted string survives in the written bytes (substring search)

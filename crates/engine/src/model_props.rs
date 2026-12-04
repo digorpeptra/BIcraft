@@ -5,6 +5,8 @@
 //!   table. As in TOM, setting it clears the static `formatString` (the engine refuses a measure
 //!   with both); `null` removes it and leaves no format string unless `format_string` is passed
 //!   in the same call;
+//! - measures: `data_category` (Desktop's Measure tools › Data category, `ImageUrl` among them),
+//!   in the TMSL spelling, `null` clearing it, an unknown one kept with a warning, as for columns;
 //! - columns: `sort_by_column`, `is_available_in_mdx`, `is_key`, `data_category`, with the
 //!   refusals of Power BI Desktop / Analysis Services (a sort-by column with more than one value
 //!   per value of the sorted column, sort-by cycles, attribute hierarchies needed by sort-by,
@@ -31,7 +33,9 @@ use crate::commands::model;
 use crate::edit::{self, Edit, apply, check_name, dax_column, dax_measure, dax_table, table_index};
 use crate::params::{allow, change_str, force, opt_bool, opt_str, str_param};
 
-const MEASURE_KEYS: &[&str] = &["format_string_definition"];
+const MEASURE_KEYS: &[&str] = &["format_string_definition", "data_category"];
+/// A measure's data category in TMSL.
+const DATA_CATEGORY: &str = "dataCategory";
 const COLUMN_KEYS: &[&str] = &["sort_by_column", "is_available_in_mdx", "is_key", "data_category"];
 /// TMSL property of a measure's dynamic format string.
 const FORMAT_STRING_DEFINITION: &str = "formatStringDefinition";
@@ -215,11 +219,18 @@ pub(crate) fn measure_add(s: &mut Session, p: &Value) -> Result<Value, String> {
         return edit::measure_add(s, p);
     }
     let definition = parse_definition(&own)?;
+    let category = parse_category(&own)?;
     let force = force(p)?;
     let name = str_param(p, "name")?.to_string();
-    combine(s, Some((edit::measure_add, &base)), |s, _| match definition {
-        Some(d) => set_definition(s, &name, None, d, force),
-        None => Ok(json!({})),
+    combine(s, Some((edit::measure_add, &base)), |s, _| {
+        let out = match definition {
+            Some(d) => set_definition(s, &name, None, d, force)?,
+            None => json!({}),
+        };
+        match category {
+            Some(c) => Ok(merge(Some(out), set_category(s, &name, None, c)?)),
+            None => Ok(out),
+        }
     })
 }
 
@@ -230,6 +241,7 @@ pub(crate) fn measure_set(s: &mut Session, p: &Value) -> Result<Value, String> {
         return edit::measure_set(s, p);
     }
     let definition = parse_definition(&own)?;
+    let category = parse_category(&own)?;
     let force = force(p)?;
     let name = str_param(p, "name")?.to_string();
     let table = opt_str(p, "table")?.map(str::to_string);
@@ -253,6 +265,7 @@ pub(crate) fn measure_set(s: &mut Session, p: &Value) -> Result<Value, String> {
                 "update_report",
                 "update_dax",
                 "format_string_definition",
+                "data_category",
             ],
         )?;
     }
@@ -262,10 +275,72 @@ pub(crate) fn measure_set(s: &mut Session, p: &Value) -> Result<Value, String> {
             .and_then(Value::as_str)
             .unwrap_or(&name)
             .to_string();
-        match definition {
-            Some(d) => set_definition(s, &current, table.as_deref(), d, force),
-            None => check_static(s, &current),
+        let out = match definition {
+            Some(d) => set_definition(s, &current, table.as_deref(), d, force)?,
+            None => check_static(s, &current)?,
+        };
+        match category {
+            Some(c) => Ok(merge(Some(out), set_category(s, &current, table.as_deref(), c)?)),
+            None => Ok(out),
         }
+    })
+}
+
+/// A measure's new data category (`None` clears it) and the warnings it gives.
+type Category = (Option<String>, Vec<String>);
+
+/// `data_category`: absent → `None`; `null`, `""` or `Uncategorized` → clear; text → set (in
+/// the TMSL spelling when it is one Desktop offers), with its warning when it is not.
+fn parse_category(own: &Map<String, Value>) -> Result<Option<Category>, String> {
+    let p = Value::Object(own.clone());
+    Ok(change_str(&p, "data_category")?.map(|c| {
+        let mut notes = Vec::new();
+        let c = c.and_then(|c| normalize_category(&c, &mut notes));
+        (c, notes)
+    }))
+}
+
+/// Sets or clears (`None`) the data category of measure `name` (TMSL `dataCategory`).
+fn set_category(
+    s: &mut Session,
+    name: &str,
+    table: Option<&str>,
+    (category, mut notes): Category,
+) -> Result<Value, String> {
+    apply(s, &force_only(false), |m| {
+        let (ti, mi) = find_measure(m, name)?;
+        let t = m
+            .tables
+            .get_mut(ti)
+            .ok_or_else(|| "internal: table index out of range".to_string())?;
+        if let Some(expected) = table
+            && !t.name.eq_ignore_ascii_case(expected)
+        {
+            return Err(format!(
+                "measure `{name}` is in table `{}`, not `{expected}`",
+                t.name
+            ));
+        }
+        let table_name = t.name.clone();
+        let x = t
+            .measures
+            .get_mut(mi)
+            .ok_or_else(|| "internal: measure index out of range".to_string())?;
+        match &category {
+            Some(c) => {
+                x.extra.insert(DATA_CATEGORY.into(), Value::String(c.clone()));
+            }
+            None => {
+                x.extra.shift_remove(DATA_CATEGORY);
+            }
+        }
+        let mut edit = Edit::new(json!({
+            "table": table_name,
+            "measure": x.name,
+            "data_category": category,
+        }));
+        edit.notes.append(&mut notes);
+        Ok(edit)
     })
 }
 

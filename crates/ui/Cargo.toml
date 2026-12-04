@@ -17,6 +17,11 @@ bicraft-visuals.workspace = true
 bicraft-mlang.workspace = true
 # Backstage dates through the shared calendar (already in the build through bicraft-render; G37)
 bicraft-locale.workspace = true
+# Insert › Icons (icon_gallery.rs): the vendored Lucide icon set the engine's icon.add inserts.
+bicraft-lucide.workspace = true
+# File › New's report templates (template_gallery.rs): their names, descriptions and first-page
+# thumbnails, shown before any file is open; the engine's template.new replays the same batches.
+bicraft-templates.workspace = true
 serde_json.workspace = true
 # The UI toolkit, the version DeckCraft uses (MIT OR Apache-2.0); `default_fonts` brings the
 # fallback faces (Hack, Ubuntu Light; crates/ui/src/fonts.rs), `monochrome_emoji_fonts` Noto Emoji and

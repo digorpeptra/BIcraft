@@ -362,6 +362,7 @@ fn navigators_reach_the_snapshot_with_the_bookmarks() {
         json!({"page": page, "visual": nav, "objects": [
             obj("fill", "fillColor", json!({"color": "#102030"}), "default"),
             obj("text", "fontColor", json!({"color": "#FFFFFF"}), "default"),
+            obj("text", "horizontalAlignment", json!("left"), "default"),
             obj("fill", "fillColor", json!({"color": "#C04000"}), "selected"),
             obj("text", "bold", json!(false), "selected"),
             obj("accentBar", "position", json!("Top"), "selected"),
@@ -380,6 +381,7 @@ fn navigators_reach_the_snapshot_with_the_bookmarks() {
     let n = &v["navigator"];
     assert_eq!(n["styles"]["default"]["fill"], json!("#102030"), "{n}");
     assert_eq!(n["styles"]["default"]["font_color"], json!("#FFFFFF"), "{n}");
+    assert_eq!(n["styles"]["default"]["align"], json!("left"), "{n}");
     assert_eq!(n["styles"]["selected"]["fill"], json!("#C04000"), "{n}");
     assert_eq!(n["styles"]["selected"]["bold"], json!(false), "{n}");
     assert_eq!(n["styles"]["selected"]["accent_position"], json!("top"), "{n}");

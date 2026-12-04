@@ -95,8 +95,8 @@ tests! {
 
 /// The local offset from UTC in minutes, when the caller gave a clock.
 fn local_offset(interp: &Interp) -> Option<i32> {
-    interp.clock_utc_ms?;
-    interp.clock_local_offset_minutes
+    interp.clock_utc_ms()?;
+    interp.clock_local_offset_minutes()
 }
 
 /// A date, datetime or datetimezone as local milliseconds since 1899-12-30; `None` for null.

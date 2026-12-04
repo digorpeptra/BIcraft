@@ -6,7 +6,8 @@
 // The TypeScript twin of crates/render/src/chart_pack/scatter.rs.
 "use strict";
 
-import { Out, PAD, Prim, cellLabel, cellNum, cellText, circle, compact, dashes, dressed, est, fit, fmtFixed, highlighted, hlNum, langOf, legend, legendExtra, line, localNum, pctLabel, lookOfInput, optBool, optEnum, optNum, optNumOrNull, optText, optionsOf, poly, rowsOf, shownOr, text, textIn, unitText } from "./kit";
+import { Out, PAD, Prim, axisInk, cellLabel, cellNum, cellText, circle, compact, dashes, dressed, est, fit, fmtFixed, gridLine, highlighted, hlNum, langOf, legend, legendExtra, line, localNum, pctLabel, lookOfInput, optBool, optColor, optEnum, optNum, optNumOrNull, optText, optionsOf, plotBack, poly, rowsOf, shownOr, text, textIn, unitText } from "./kit";
+import { rowColorIn } from "./runtime/fills";
 import { Domain, domain, inside, tickDecimals } from "./spec";
 import { Look, bar, boxed, color, dim, mix, pushCard, textW, valueWeight } from "./runtime/style";
 
@@ -163,7 +164,8 @@ export function layoutScatter(input: any, w: number, h: number): Out {
     }
     const xd = domain(xs, false, optNumOrNull(o, "xStart"), optNumOrNull(o, "xEnd"), 5);
     const yd = domain(ys, false, optNumOrNull(o, "yStart"), optNumOrNull(o, "yEnd"), 5);
-    const colors = groups.map((g, i) => color(k, i));
+    // the groups' colours, or the one marker colour set
+    const colors = groups.map((g, i) => optColor(o, "markerColor", color(k, i)));
     pushCard(p, k, w, h);
     const withLegend = showLegend && !(groups.length === 1 && groups[0] === "");
     let top = PAD;
@@ -204,9 +206,10 @@ export function layoutScatter(input: any, w: number, h: number): Out {
     }
     const sx = (v: number) => x0 + ((v - xd.lo) / (xd.hi - xd.lo)) * (x1 - x0);
     const sy = (v: number) => y1 - ((v - yd.lo) / (yd.hi - yd.lo)) * (y1 - y0);
+    plotBack(p, o, x0, y0, x1 - x0, y1 - y0);
     for (let i = 0; i < yd.ticks.length; i++) {
         const yy = sy(yd.ticks[i]);
-        p.push(line(x0, yy, x1, yy, k.grid, 1));
+        gridLine(p, o, k, x0, yy, x1, yy);
         if (showY) {
             p.push(dressed(text(x0 - 4, yy, yLabels[i], ty.set.size, k.text, "end"), ty));
         }
@@ -220,13 +223,14 @@ export function layoutScatter(input: any, w: number, h: number): Out {
     const every = Math.max(1, Math.ceil((widest + 6) / Math.max(room, 1)));
     for (let i = 0; i < xd.ticks.length; i++) {
         const xx = sx(xd.ticks[i]);
-        p.push(line(xx, y0, xx, y1, k.grid, 1));
+        gridLine(p, o, k, xx, y0, xx, y1);
         if (i % every === 0 && showX) {
             p.push(dressed(text(inside(xx, xLabels[i], tx.set.size, w), y1 + 9 + (tx.set.size - k.tick) / 2, xLabels[i], tx.set.size, k.text, "middle"), tx));
         }
     }
-    p.push(line(x0, y1, x1, y1, k.axis, 1));
-    p.push(line(x0, y0, x0, y1, k.axis, 1));
+    const axis = axisInk(o, k);
+    p.push(line(x0, y1, x1, y1, axis, 1));
+    p.push(line(x0, y0, x0, y1, axis, 1));
     if (withLegend && !legendTop) {
         legend(p, k, groups, colors, PAD, h - PAD - legendRow + 4, w - PAD, tg);
     }
@@ -260,7 +264,7 @@ export function layoutScatter(input: any, w: number, h: number): Out {
     // the marks: points (largest behind) or density cells
     const radius: number[] = [];
     if (useDensity) {
-        densityCells(out, k, pts, hexSize, sx, sy, x0, y0);
+        densityCells(out, k, o, pts, hexSize, sx, sy, x0, y0);
         for (let i = 0; i < pts.length; i++) {
             radius.push(0);
         }
@@ -285,10 +289,12 @@ export function layoutScatter(input: any, w: number, h: number): Out {
         order.sort((a, b) => radius[b] - radius[a] || a - b);
         for (const i of order) {
             const q = pts[i];
-            const c = color(k, q.g);
+            // a colour from a measure on the point's row, else its group's
+            const fx = rowColorIn(input ? input.fills : undefined, "markers.color", q.row);
+            const c = fx !== null ? fx : colors[q.g];
             const m = circle(sx(q.x), sy(q.y), radius[i], c, fill ? fillOpacity : 0);
             if (border) {
-                m.stroke = mix(c, "#000000", 0.3);
+                m.stroke = optColor(o, "markerBorderColor", mix(c, "#000000", 0.3));
                 m.sw = 1.25;
             }
             const hit: any = { row: q.row, prim: p.length, group: q.g };
@@ -300,7 +306,7 @@ export function layoutScatter(input: any, w: number, h: number): Out {
         }
     }
     if (strips) {
-        stripMarks(p, k, marginals, pts, xd, yd, sx, sy, x0, x1, y0, y1);
+        stripMarks(p, k, o, marginals, pts, xd, yd, sx, sy, x0, x1, y0, y1);
     }
     // the point labels: the top N by y, or the selected rows
     let chosen: number[] = [];
@@ -349,7 +355,7 @@ export function layoutScatter(input: any, w: number, h: number): Out {
     // the trend's R² text keeps clear of the point labels; a label it cannot avoid is left out
     let r2box: number[] | null = null;
     if (trend) {
-        r2box = trendMarks(p, k, pts, mx, my, xd, yd, sx, sy, x0, x1, y0, y1, tags.map((t) => t.box), lang);
+        r2box = trendMarks(p, k, o, pts, mx, my, xd, yd, sx, sy, x0, x1, y0, y1, tags.map((t) => t.box), lang);
     }
     for (const t of tags) {
         if (r2box !== null && meets(t.box, r2box)) {
@@ -375,11 +381,12 @@ export function meets(a: number[], b: number[]): boolean {
 }
 
 function quadrantMarks(p: Prim[], k: Look, o: any, pts: Pt[], qx: number, qy: number, xd: Domain, yd: Domain, sx: (v: number) => number, sy: (v: number) => number, x0: number, x1: number, y0: number, y1: number, lang: string): void {
+    const ink = optColor(o, "quadrantColor", k.axis);
     if (qx >= xd.lo && qx <= xd.hi) {
-        dashes(p, [[sx(qx), y0], [sx(qx), y1]], k.axis, 1, 4, 3);
+        dashes(p, [[sx(qx), y0], [sx(qx), y1]], ink, 1, 4, 3);
     }
     if (qy >= yd.lo && qy <= yd.hi) {
-        dashes(p, [[x0, sy(qy)], [x1, sy(qy)]], k.axis, 1, 4, 3);
+        dashes(p, [[x0, sy(qy)], [x1, sy(qy)]], ink, 1, 4, 3);
     }
     if (y1 - y0 < 40) {
         return;
@@ -408,7 +415,7 @@ function quadrantMarks(p: Prim[], k: Look, o: any, pts: Pt[], qx: number, qy: nu
     }
 }
 
-function densityCells(out: Out, k: Look, pts: Pt[], r: number, sx: (v: number) => number, sy: (v: number) => number, x0: number, y0: number): void {
+function densityCells(out: Out, k: Look, o: any, pts: Pt[], r: number, sx: (v: number) => number, sy: (v: number) => number, x0: number, y0: number): void {
     const p = out.prims;
     const dx = r * Math.sqrt(3);
     const dy = r * 1.5;
@@ -453,7 +460,7 @@ function densityCells(out: Out, k: Look, pts: Pt[], r: number, sx: (v: number) =
     for (const c of cells) {
         most = Math.max(most, c.n);
     }
-    const base = color(k, 0);
+    const base = optColor(o, "densityColor", color(k, 0));
     const light = mix(base, k.surface, 0.82);
     const dark = mix(base, "#000000", 0.15);
     const rr = r * 0.95;
@@ -480,8 +487,10 @@ function densityCells(out: Out, k: Look, pts: Pt[], r: number, sx: (v: number) =
     }
 }
 
-function stripMarks(p: Prim[], k: Look, mode: string, pts: Pt[], xd: Domain, yd: Domain, sx: (v: number) => number, sy: (v: number) => number, x0: number, x1: number, y0: number, y1: number): void {
-    const tone = mix(color(k, 0), k.surface, 0.35);
+function stripMarks(p: Prim[], k: Look, o: any, mode: string, pts: Pt[], xd: Domain, yd: Domain, sx: (v: number) => number, sy: (v: number) => number, x0: number, x1: number, y0: number, y1: number): void {
+    const ink = optColor(o, "marginalColor", color(k, 0));
+    const whisker = axisInk(o, k);
+    const tone = mix(ink, k.surface, 0.35);
     const xs = pts.map((q) => q.x);
     const ys = pts.map((q) => q.y);
     if (mode === "histogram") {
@@ -516,27 +525,26 @@ function stripMarks(p: Prim[], k: Look, mode: string, pts: Pt[], xd: Domain, yd:
     }
     const fx = fiveOf(xs);
     const fy = fiveOf(ys);
-    const ink = color(k, 0);
     // along x, over the plot
     const cy = y0 - STRIP / 2;
-    p.push(line(sx(fx[0]), cy, sx(fx[1]), cy, k.axis, 1));
-    p.push(line(sx(fx[3]), cy, sx(fx[4]), cy, k.axis, 1));
-    p.push(line(sx(fx[0]), cy - 4, sx(fx[0]), cy + 4, k.axis, 1));
-    p.push(line(sx(fx[4]), cy - 4, sx(fx[4]), cy + 4, k.axis, 1));
+    p.push(line(sx(fx[0]), cy, sx(fx[1]), cy, whisker, 1));
+    p.push(line(sx(fx[3]), cy, sx(fx[4]), cy, whisker, 1));
+    p.push(line(sx(fx[0]), cy - 4, sx(fx[0]), cy + 4, whisker, 1));
+    p.push(line(sx(fx[4]), cy - 4, sx(fx[4]), cy + 4, whisker, 1));
     p.push(boxed(k, sx(fx[1]), cy - 7, sx(fx[3]) - sx(fx[1]), 14, ink));
     p.push(line(sx(fx[2]), cy - 7, sx(fx[2]), cy + 7, ink, 2));
     // along y, beside the plot
     const cx = x1 + STRIP / 2;
-    p.push(line(cx, sy(fy[0]), cx, sy(fy[1]), k.axis, 1));
-    p.push(line(cx, sy(fy[3]), cx, sy(fy[4]), k.axis, 1));
-    p.push(line(cx - 4, sy(fy[0]), cx + 4, sy(fy[0]), k.axis, 1));
-    p.push(line(cx - 4, sy(fy[4]), cx + 4, sy(fy[4]), k.axis, 1));
+    p.push(line(cx, sy(fy[0]), cx, sy(fy[1]), whisker, 1));
+    p.push(line(cx, sy(fy[3]), cx, sy(fy[4]), whisker, 1));
+    p.push(line(cx - 4, sy(fy[0]), cx + 4, sy(fy[0]), whisker, 1));
+    p.push(line(cx - 4, sy(fy[4]), cx + 4, sy(fy[4]), whisker, 1));
     p.push(boxed(k, cx - 7, sy(fy[3]), 14, sy(fy[1]) - sy(fy[3]), ink));
     p.push(line(cx - 7, sy(fy[2]), cx + 7, sy(fy[2]), ink, 2));
 }
 
 /** The least-squares line and its R² text, placed clear of the boxes `avoid` where it can; returns the text's box (null: no line). */
-function trendMarks(p: Prim[], k: Look, pts: Pt[], mx: number, my: number, xd: Domain, yd: Domain, sx: (v: number) => number, sy: (v: number) => number, x0: number, x1: number, y0: number, y1: number, avoid: number[][], lang: string): number[] | null {
+function trendMarks(p: Prim[], k: Look, o: any, pts: Pt[], mx: number, my: number, xd: Domain, yd: Domain, sx: (v: number) => number, sy: (v: number) => number, x0: number, x1: number, y0: number, y1: number, avoid: number[][], lang: string): number[] | null {
     let sxx = 0;
     let sxy = 0;
     let syy = 0;
@@ -569,7 +577,8 @@ function trendMarks(p: Prim[], k: Look, pts: Pt[], mx: number, my: number, xd: D
     const ay = sy(ya + dyv * t0);
     const bx = sx(xa + (xb - xa) * t1);
     const by = sy(ya + dyv * t1);
-    p.push(line(ax, ay, bx, by, k.label, 1.5));
+    const ink = optColor(o, "trendColor", k.label);
+    p.push(line(ax, ay, bx, by, ink, 1.5));
     const r2v = syy > 0 ? (sxy * sxy) / (sxx * syy) : 1;
     const s = `R² = ${localNum(fmtFixed(r2v, 2), lang)}`;
     const tw = est(s, k.tick);
@@ -600,6 +609,6 @@ function trendMarks(p: Prim[], k: Look, pts: Pt[], mx: number, my: number, xd: D
             break;
         }
     }
-    p.push(textW(at[0], at[1], s, k.tick, k.label, "end", 0, 600));
+    p.push(textW(at[0], at[1], s, k.tick, ink, "end", 0, 600));
     return at.slice(2);
 }

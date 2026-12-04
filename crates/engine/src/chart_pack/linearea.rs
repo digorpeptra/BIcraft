@@ -27,7 +27,7 @@ pub(crate) const DEF: Def = Def {
     guid: "bicraftLineAreaPlus9D2B6F4A8C0E3B5D7F1A",
     name: "bicraftLineAreaPlus",
     display_name: "BIcraft Line / Area+",
-    version: "1.0.9.0",
+    version: "1.0.12.0",
     description: "Lines or areas on a continuous date axis, stacked or stacked to 100 %, with a band between two measures, shading beyond up to three thresholds, labels on the last or extreme points, colours by series or by up to three rules, a dashed forecast and series named at the line ends (BIcraft, docs/formats/chart-pack.md)",
     roles: &[
         Role {
@@ -54,6 +54,7 @@ pub(crate) const DEF: Def = Def {
             display: "Second value",
             required: false,
         },
+        super::TOOLTIPS,
     ],
     objects: &[
         super::STYLE,
@@ -166,12 +167,15 @@ pub(crate) const DEF: Def = Def {
         Object {
             name: "forecast",
             display: "Forecast",
-            props: &[prop(
-                "from",
-                "From date (yyyy-mm-dd or today)",
-                PropKind::Text,
-                "forecastFrom",
-            )],
+            props: &[
+                prop(
+                    "from",
+                    "From date (yyyy-mm-dd or today)",
+                    PropKind::Text,
+                    "forecastFrom",
+                ),
+                prop("color", "Line color", PropKind::Fill, "forecastColor"),
+            ],
         },
         Object {
             name: "labels",
@@ -239,8 +243,14 @@ pub(crate) const DEF: Def = Def {
                     kind: PropKind::Numeric,
                     key: "yEnd",
                 },
+                super::GRIDLINES[0],
+                super::GRIDLINES[1],
+                super::GRIDLINES[2],
+                super::GRIDLINES[3],
+                super::AXIS_COLOR,
             ],
         },
+        super::PLOT_AREA,
     ],
     text: &["labels", "x", "y", "legend"],
     visual_ts: include_str!("linearea_visual.ts"),
@@ -254,6 +264,6 @@ fn categorical() -> Value {
             "select": [{"bind": {"to": "axis"}}, {"bind": {"to": "series"}}],
             "dataReductionAlgorithm": {"top": {"count": bicraft_render::chart_pack::linearea::MAX_ROWS}}
         },
-        "values": {"select": [{"bind": {"to": "value"}}, {"bind": {"to": "value2"}}]}
+        "values": {"select": [{"bind": {"to": "value"}}, {"bind": {"to": "value2"}}, {"bind": {"to": "tooltips"}}]}
     })
 }

@@ -9,7 +9,7 @@ pub(crate) const DEF: Def = Def {
     guid: "bicraftMarimekko5D7F9B1E3A6C8E0B2D4F6A",
     name: "bicraftMarimekko",
     display_name: "BIcraft Marimekko",
-    version: "1.3.9.0",
+    version: "1.3.13.0",
     description: "A Marimekko chart: 100 % stacked columns whose widths are the categories' shares of the total (BIcraft, docs/formats/chart-pack.md)",
     roles: &[
         Role {
@@ -30,6 +30,7 @@ pub(crate) const DEF: Def = Def {
             display: "Value",
             required: true,
         },
+        super::TOOLTIPS,
     ],
     objects: &[
         super::STYLE,
@@ -43,6 +44,7 @@ pub(crate) const DEF: Def = Def {
                 series_color("series4", "Series 4", "color4"),
                 series_color("series5", "Series 5", "color5"),
                 series_color("series6", "Series 6", "color6"),
+                series_color("default", "Default color", "segmentFill"),
             ],
         },
         Object {
@@ -99,6 +101,19 @@ pub(crate) const DEF: Def = Def {
                 },
             ],
         },
+        Object {
+            name: "valueAxis",
+            display: "Y axis",
+            props: &[
+                super::GRIDLINES[0],
+                super::GRIDLINES[1],
+                super::GRIDLINES[2],
+                super::GRIDLINES[3],
+                super::AXIS_COLOR,
+            ],
+        },
+        super::PLOT_AREA,
+        super::OUTLINE,
     ],
     text: &["labels", "x", "y", "legend"],
     visual_ts: include_str!("mekko_visual.ts"),
@@ -112,7 +127,7 @@ fn categorical() -> Value {
             "select": [{"bind": {"to": "category"}}, {"bind": {"to": "series"}}],
             "dataReductionAlgorithm": {"top": {"count": bicraft_render::chart_pack::mekko::MAX_ROWS}}
         },
-        "values": {"select": [{"bind": {"to": "value"}}]}
+        "values": {"select": [{"bind": {"to": "value"}}, {"bind": {"to": "tooltips"}}]}
     })
 }
 

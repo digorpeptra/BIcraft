@@ -13,9 +13,9 @@ use std::collections::HashMap;
 use serde_json::{Value, json};
 
 use super::{
-    MS_PER_DAY, Out, PAD, cell_label, cell_num, cell_text, circle, compact, dashes, est, fit, highlighted,
-    hl_num, is_fr, legend, legend_extra, line, look_of, opt_bool, opt_color, opt_enum, opt_num,
-    opt_num_or_none, opt_text, options_of, poly, rows_of, text, text_in,
+    MS_PER_DAY, Out, PAD, axis_ink, cell_label, cell_num, cell_text, circle, compact, dashes, est, fit,
+    grid_line, highlighted, hl_num, is_fr, legend, legend_extra, line, look_of, opt_bool, opt_color,
+    opt_enum, opt_num, opt_num_or_none, opt_text, options_of, plot_back, poly, rows_of, text, text_in,
 };
 use crate::look::{dim, mix, text_w};
 use crate::spec::{
@@ -687,9 +687,11 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     };
     let p = &mut out.prims;
     // grid, y ticks, x ticks
+    plot_back(p, o, x0, y0, x1 - x0, y1 - y0);
+    let axis = axis_ink(o, &k);
     for (t, l) in yd.ticks.iter().zip(&y_labels) {
         let yy = sy(*t);
-        p.push(line(x0, yy, x1, yy, k.grid, 1.0));
+        grid_line(p, o, &k, x0, yy, x1, yy);
         if show_y {
             p.push(dressed(
                 text(x0 - 4.0, yy, l.clone(), ty.set.size, k.text, "end"),
@@ -746,7 +748,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         if s.is_empty() {
             continue;
         }
-        p.push(line(*x, y1, *x, y1 + 3.0, k.axis, 1.0));
+        p.push(line(*x, y1, *x, y1 + 3.0, &axis, 1.0));
         p.push(dressed(
             text(
                 inside(*x, &s, tx.set.size, w),
@@ -759,7 +761,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             &tx,
         ));
     }
-    p.push(line(x0, y1, x1, y1, k.axis, 1.0));
+    p.push(line(x0, y1, x1, y1, &axis, 1.0));
     if legend_row > 0.0 && !legend_top {
         legend(
             p,
@@ -1042,7 +1044,8 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         p.push(text(x1 - 2.0, (ty - 8.0).max(y0 + 4.0), s, k.tick, k.text, "end"));
     }
     if let Some(cx) = cutoff {
-        dashes(p, &[(cx, y0), (cx, y1)], k.axis, 1.0, 4.0, 3.0);
+        let ink = opt_color(o, "forecastColor", k.axis);
+        dashes(p, &[(cx, y0), (cx, y1)], &ink, 1.0, 4.0, 3.0);
         let s = fit(if fr { "Prévision" } else { "Forecast" }, k.tick, x1 - cx - 6.0);
         if !s.is_empty() {
             p.push(text(cx + 4.0, y0 + 6.0, s, k.tick, k.text, "start"));

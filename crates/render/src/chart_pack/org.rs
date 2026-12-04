@@ -211,6 +211,8 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     } else {
         (lk.value_weight(), 1.5)
     };
+    let link = opt_num(o, "linkWidth", 0.5, 10.0, link);
+    let link_ink = opt_color(o, "linkColor", lk.axis);
     // the Data labels card: the values (show, colour, units, decimals) and the font of names and
     // values
     let tl = text_in(
@@ -413,37 +415,39 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             let right = cx(node) + bw / 2.0;
             let mx = right + (lh - bw) / 2.0;
             let my = |m: &Node| top(m) + bh / 2.0;
-            out.prims.push(line(right, my(node), mx, my(node), lk.axis, link));
+            out.prims
+                .push(line(right, my(node), mx, my(node), &link_ink, link));
             if node.shown.len() > 1
                 && let (Some(a), Some(b)) = (
                     node.shown.first().and_then(|k| nodes.get(*k)),
                     node.shown.last().and_then(|k| nodes.get(*k)),
                 )
             {
-                out.prims.push(line(mx, my(a), mx, my(b), lk.axis, link));
+                out.prims.push(line(mx, my(a), mx, my(b), &link_ink, link));
             }
             for k in &node.shown {
                 if let Some(kn) = nodes.get(*k) {
                     out.prims
-                        .push(line(mx, my(kn), cx(kn) - bw / 2.0, my(kn), lk.axis, link));
+                        .push(line(mx, my(kn), cx(kn) - bw / 2.0, my(kn), &link_ink, link));
                 }
             }
             continue;
         }
         let mid = top(node) + bh + (lh - bh) / 2.0;
         out.prims
-            .push(line(cx(node), top(node) + bh, cx(node), mid, lk.axis, link));
+            .push(line(cx(node), top(node) + bh, cx(node), mid, &link_ink, link));
         if node.shown.len() > 1
             && let (Some(a), Some(b)) = (
                 node.shown.first().and_then(|k| nodes.get(*k)),
                 node.shown.last().and_then(|k| nodes.get(*k)),
             )
         {
-            out.prims.push(line(cx(a), mid, cx(b), mid, lk.axis, link));
+            out.prims.push(line(cx(a), mid, cx(b), mid, &link_ink, link));
         }
         for k in &node.shown {
             if let Some(kn) = nodes.get(*k) {
-                out.prims.push(line(cx(kn), mid, cx(kn), top(kn), lk.axis, link));
+                out.prims
+                    .push(line(cx(kn), mid, cx(kn), top(kn), &link_ink, link));
             }
         }
     }
@@ -581,12 +585,20 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 (x, y + bh)
             };
             if lk.minimal() {
-                out.prims.push(circle(tx, ty, 6.0, "#605E5C", 1.0));
                 out.prims
-                    .push(text(tx, ty, sign.to_string(), 10.0, "#FFFFFF", "middle"));
+                    .push(circle(tx, ty, 6.0, &opt_color(o, "toggleColor", "#605E5C"), 1.0));
+                out.prims.push(text(
+                    tx,
+                    ty,
+                    sign.to_string(),
+                    10.0,
+                    &opt_color(o, "toggleInk", "#FFFFFF"),
+                    "middle",
+                ));
             } else {
-                out.prims.push(lk.dot(tx, ty, 6.5, &pc.color, 1.0));
-                let on = lk.on(&pc.color, &pc.color);
+                let fill = opt_color(o, "toggleColor", &pc.color);
+                out.prims.push(lk.dot(tx, ty, 6.5, &fill, 1.0));
+                let on = opt_color(o, "toggleInk", &lk.on(&fill, &fill));
                 out.prims
                     .push(text_w(tx, ty, sign.to_string(), 11.0, &on, "middle", 0.0, 700));
             }

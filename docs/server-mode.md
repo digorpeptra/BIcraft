@@ -111,6 +111,7 @@ modules (`setup/doctor.rs`, `view_cmd.rs`) touch processes or sockets.
 |---|---|---|---|
 | `file.open_in_desktop` | launches the OS handler (`explorer.exe`, `open`, `xdg-open`) | no | **denied** |
 | `model.refresh` | no | Databricks (HTTPS to the workspace host, presigned links with `external_links`) when `allow_connectors` names it | **network**: refused unless `BICRAFT_SERVER_NETWORK` / `allow_network` |
+| `model.refresh_schema` | no | the connectors `allow_connectors` names, for the queries' columns | **network**: refused unless `BICRAFT_SERVER_NETWORK` / `allow_network` |
 | the 131 others | no | no | allowed (paths sandboxed where they take one) |
 
 The viewer's `POST /api/open-in-desktop` launches through `Session::desktop_target`; in server
@@ -156,6 +157,7 @@ command table.
 | `theme.export` | `path` | path | target |
 | `dax.evaluate` | `cache_abf` | path or null/"" | |
 | `model.refresh` | `data_root` | path or null/"" | writes `.pbi/bicraft-data.bin` inside the open project |
+| `model.refresh_schema` | `data_root` | path or null/"" | read (the queries' files) |
 | `visual.import_custom` | `path` | path | read (a `.pbiviz`; `data` takes its bytes instead) |
 | `view.interact` | `report` | delegated | cross-report `drillthrough`: resolved under the root by the action itself (a viewer's own state reaches it without `Session::execute`); only that report is read. The other reports the snapshot lists are the open file's folder's and the files opened before, kept under the root (`interact_cross.rs`) |
 

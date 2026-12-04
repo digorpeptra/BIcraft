@@ -1102,3 +1102,67 @@ fn rules_take_percent_bounds() {
         );
     }
 }
+
+/// A chart with one value field: its data colour from a field value is written with the
+/// selector Power BI Desktop writes (`data: [dataViewWildcard 1]`, no `metadata`), even when
+/// `series` names that field; Desktop drew the default colour when the entry also had a
+/// `metadata`. With two value fields the series stays named.
+#[test]
+fn one_series_charts_write_data_colours_without_metadata() {
+    let mut s = session();
+    let chart = add(
+        &mut s,
+        "clusteredColumnChart",
+        json!([{"role": "Category", "field": "Sales[Region]"}, {"role": "Y", "field": "[Total]"}]),
+    );
+    cond(
+        &mut s,
+        &chart,
+        json!({"target": "data_color", "series": "[Total]", "rule": {"field_value": {"field": "[Total]"}}}),
+    );
+    let dp = objects(&s, &chart)["dataPoint"].clone();
+    let list = dp.as_array().unwrap();
+    assert!(!list.is_empty(), "{dp}");
+    for e in list {
+        assert_eq!(
+            e["selector"],
+            json!({"data": [{"dataViewWildcard": {"matchingOption": 1}}]}),
+            "{dp}"
+        );
+    }
+    run(
+        &mut s,
+        "measure.add",
+        json!({"table": "Sales", "name": "Other", "expression": "SUM(Sales[Amount]) * 2"}),
+    );
+    let two = add(
+        &mut s,
+        "clusteredColumnChart",
+        json!([{"role": "Category", "field": "Sales[Region]"}, {"role": "Y", "field": "[Total]"},
+               {"role": "Y", "field": "[Other]"}]),
+    );
+    cond(
+        &mut s,
+        &two,
+        json!({"target": "data_color", "series": "[Other]", "rule": {"field_value": {"field": "[Total]"}}}),
+    );
+    let dp = objects(&s, &two)["dataPoint"].clone();
+    assert!(dp.to_string().contains("\"metadata\""), "{dp}");
+    // a combo with one column value and a line value: the columns' colour names no series
+    // either (Desktop 2.160.1151.0 drew the default colour with the metadata, the measure's
+    // colours without it)
+    let combo = add(
+        &mut s,
+        "lineClusteredColumnComboChart",
+        json!([{"role": "Category", "field": "Sales[Region]"}, {"role": "Y", "field": "[Total]"},
+               {"role": "Y2", "field": "[Other]"}]),
+    );
+    cond(
+        &mut s,
+        &combo,
+        json!({"target": "data_color", "series": "[Total]", "rule": {"field_value": {"field": "[Total]"}}}),
+    );
+    let dp = objects(&s, &combo)["dataPoint"].clone();
+    assert!(!dp.to_string().contains("\"metadata\""), "{dp}");
+    schema_ok(&mut s);
+}

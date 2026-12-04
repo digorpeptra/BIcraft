@@ -38,6 +38,8 @@ pub const VISUAL: &[&str] = &[
     "visual.rename_group",
     "view.keep_drill",
     "visual.expand",
+    // where the visual's fields come from (`lineage_ui.rs`)
+    "model.lineage",
 ];
 /// The empty page's menu.
 pub const EMPTY: &[&str] = &["visual.paste"];
@@ -57,9 +59,9 @@ pub const TABLE: &[&str] = &[
     "calculation_item.remove",
 ];
 /// A column row's menu.
-pub const COLUMN: &[&str] = &["column.rename", "column.remove"];
+pub const COLUMN: &[&str] = &["column.rename", "column.remove", "model.lineage"];
 /// A measure row's menu.
-pub const MEASURE: &[&str] = &["measure.rename", "measure.remove"];
+pub const MEASURE: &[&str] = &["measure.rename", "measure.remove", "model.lineage"];
 /// A relationship line's menu.
 pub const RELATIONSHIP: &[&str] = &["relationship.remove"];
 /// The diagram background's menu: the model's objects the diagram does not draw.
@@ -312,6 +314,10 @@ fn header(app: &mut App, ui: &Ui, rect: Rect, zoom: f32) {
     // the conditional-formatting dialog is open over the canvas: the header (a foreground
     // layer) would be drawn over it
     if app.panes.format.cf.is_some() {
+        return;
+    }
+    // a drag moving or resizing the visual: no header at its old place
+    if crate::canvas::moving(app) {
         return;
     }
     let Some(sel) = app.cmd.visual.clone() else { return };

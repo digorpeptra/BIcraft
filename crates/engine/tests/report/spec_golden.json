@@ -3983,6 +3983,230 @@
       "rotate": 0.0
     }
   ],
+  "text_mark_text_values": [
+    {
+      "t": "rect",
+      "x": 1.0,
+      "y": 1.0,
+      "w": 298.0,
+      "h": 178.0,
+      "fill": "#F7F6F3",
+      "opacity": 1.0,
+      "rx": 12.0,
+      "stroke": "#E9E8E3",
+      "sw": 1.0,
+      "role": "card"
+    },
+    {
+      "t": "line",
+      "x1": 44.0,
+      "y1": 154.0,
+      "x2": 292.0,
+      "y2": 154.0,
+      "stroke": "#E8E7E2",
+      "width": 1.0
+    },
+    {
+      "t": "line",
+      "x1": 44.0,
+      "y1": 124.8,
+      "x2": 292.0,
+      "y2": 124.8,
+      "stroke": "#E8E7E2",
+      "width": 1.0
+    },
+    {
+      "t": "line",
+      "x1": 44.0,
+      "y1": 95.6,
+      "x2": 292.0,
+      "y2": 95.6,
+      "stroke": "#E8E7E2",
+      "width": 1.0
+    },
+    {
+      "t": "line",
+      "x1": 44.0,
+      "y1": 66.4,
+      "x2": 292.0,
+      "y2": 66.4,
+      "stroke": "#E8E7E2",
+      "width": 1.0
+    },
+    {
+      "t": "line",
+      "x1": 44.0,
+      "y1": 37.2,
+      "x2": 292.0,
+      "y2": 37.2,
+      "stroke": "#E8E7E2",
+      "width": 1.0
+    },
+    {
+      "t": "line",
+      "x1": 44.0,
+      "y1": 8.0,
+      "x2": 292.0,
+      "y2": 8.0,
+      "stroke": "#E8E7E2",
+      "width": 1.0
+    },
+    {
+      "t": "rect",
+      "x": 52.27,
+      "y": 124.8,
+      "w": 66.13,
+      "h": 29.2,
+      "fill": "#4A5BE8",
+      "opacity": 1.0,
+      "rx": 4.0,
+      "sq": "b",
+      "grad": "#727FED"
+    },
+    {
+      "t": "rect",
+      "x": 134.93,
+      "y": 95.6,
+      "w": 66.13,
+      "h": 58.4,
+      "fill": "#4A5BE8",
+      "opacity": 1.0,
+      "rx": 4.0,
+      "sq": "b",
+      "grad": "#727FED"
+    },
+    {
+      "t": "rect",
+      "x": 217.6,
+      "y": 24.94,
+      "w": 66.13,
+      "h": 129.06,
+      "fill": "#4A5BE8",
+      "opacity": 1.0,
+      "rx": 4.0,
+      "sq": "b",
+      "grad": "#727FED"
+    },
+    {
+      "t": "text",
+      "x": 85.33,
+      "y": 81.0,
+      "text": "High",
+      "size": 11.0,
+      "fill": "#EA5A28",
+      "anchor": "middle",
+      "rotate": 0.0
+    },
+    {
+      "t": "text",
+      "x": 168.0,
+      "y": 81.0,
+      "text": "Low",
+      "size": 11.0,
+      "fill": "#EA5A28",
+      "anchor": "middle",
+      "rotate": 0.0
+    },
+    {
+      "t": "text",
+      "x": 40.0,
+      "y": 154.0,
+      "text": "0",
+      "size": 11.0,
+      "fill": "#5F5E5A",
+      "anchor": "end",
+      "rotate": 0.0
+    },
+    {
+      "t": "text",
+      "x": 40.0,
+      "y": 124.8,
+      "text": "100",
+      "size": 11.0,
+      "fill": "#5F5E5A",
+      "anchor": "end",
+      "rotate": 0.0
+    },
+    {
+      "t": "text",
+      "x": 40.0,
+      "y": 95.6,
+      "text": "200",
+      "size": 11.0,
+      "fill": "#5F5E5A",
+      "anchor": "end",
+      "rotate": 0.0
+    },
+    {
+      "t": "text",
+      "x": 40.0,
+      "y": 66.4,
+      "text": "300",
+      "size": 11.0,
+      "fill": "#5F5E5A",
+      "anchor": "end",
+      "rotate": 0.0
+    },
+    {
+      "t": "text",
+      "x": 40.0,
+      "y": 37.2,
+      "text": "400",
+      "size": 11.0,
+      "fill": "#5F5E5A",
+      "anchor": "end",
+      "rotate": 0.0
+    },
+    {
+      "t": "text",
+      "x": 40.0,
+      "y": 8.0,
+      "text": "500",
+      "size": 11.0,
+      "fill": "#5F5E5A",
+      "anchor": "end",
+      "rotate": 0.0
+    },
+    {
+      "t": "line",
+      "x1": 44.0,
+      "y1": 154.0,
+      "x2": 292.0,
+      "y2": 154.0,
+      "stroke": "#C8C7C0",
+      "width": 1.0
+    },
+    {
+      "t": "text",
+      "x": 85.33,
+      "y": 163.0,
+      "text": "a",
+      "size": 11.0,
+      "fill": "#5F5E5A",
+      "anchor": "middle",
+      "rotate": 0.0
+    },
+    {
+      "t": "text",
+      "x": 168.0,
+      "y": 163.0,
+      "text": "b",
+      "size": 11.0,
+      "fill": "#5F5E5A",
+      "anchor": "middle",
+      "rotate": 0.0
+    },
+    {
+      "t": "text",
+      "x": 250.67,
+      "y": 163.0,
+      "text": "c",
+      "size": 11.0,
+      "fill": "#5F5E5A",
+      "anchor": "middle",
+      "rotate": 0.0
+    }
+  ],
   "rect_linear": [
     {
       "t": "rect",

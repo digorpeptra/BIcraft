@@ -48,7 +48,7 @@ const MAX_TOOLTIP: usize = 1000;
 const MAX_SLUG: usize = 60;
 
 const REGISTERED: &str = "RegisteredResources";
-const IMAGE_ITEM: &str = "Image";
+pub(crate) const IMAGE_ITEM: &str = "Image";
 const INSERTED: &str = "InsertVisualButton";
 
 // ---------------------------------------------------------------------------------------------
@@ -198,7 +198,7 @@ pub(crate) fn plain_props(list: &mut Vec<Value>) -> Result<&mut Map<String, Valu
 // ---------------------------------------------------------------------------------------------
 
 /// A position for a new visual: the given values, else `w`×`h` centred on the page.
-fn place(page: &Page, p: &Value, w: f64, h: f64) -> Result<Position, String> {
+pub(crate) fn place(page: &Page, p: &Value, w: f64, h: f64) -> Result<Position, String> {
     let width = opt_num(p, "width")?
         .map(|v| check_size("width", v))
         .transpose()?
@@ -240,7 +240,12 @@ fn place(page: &Page, p: &Value, w: f64, h: f64) -> Result<Position, String> {
 }
 
 /// Adds `v` (its name chosen here) to page `pi`; returns the command's answer.
-fn insert(r: &mut Report, pi: usize, mut v: Visual, mut warnings: Vec<String>) -> Result<Value, String> {
+pub(crate) fn insert(
+    r: &mut Report,
+    pi: usize,
+    mut v: Visual,
+    mut warnings: Vec<String>,
+) -> Result<Value, String> {
     let page = page_at_mut(r, pi)?;
     warnings.extend(outside_page_warning(page, &v.position));
     let taken = |n: &str| page.visuals.iter().any(|x| x.name.eq_ignore_ascii_case(n));
@@ -1053,7 +1058,11 @@ fn scaling_param(p: &Value, key: &str) -> Result<Option<&'static str>, String> {
     }
 }
 
-fn set_image_props(v: &mut Visual, item: Option<&str>, scaling: Option<&str>) -> Result<(), String> {
+pub(crate) fn set_image_props(
+    v: &mut Visual,
+    item: Option<&str>,
+    scaling: Option<&str>,
+) -> Result<(), String> {
     if let Some(item) = item {
         let general = object_list(v, "objects", "general")?;
         plain_props(general)?.insert("imageUrl".into(), resource_url(item));

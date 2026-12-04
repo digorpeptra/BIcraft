@@ -59,6 +59,7 @@ impl StructEval {
             model,
             limits: PreviewLimits {
                 rows_per_visual: max_rows,
+                top_rows: false,
                 table_rows: max_rows,
                 fallback_rows: max_rows,
                 budget: MAX_TOTAL,

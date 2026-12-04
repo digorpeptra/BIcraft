@@ -8,14 +8,15 @@
 import powerbi from "powerbi-visuals-api";
 import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructorOptions;
 import IVisual = powerbi.extensibility.visual.IVisual;
-import { Point, PackVisual, RoleColumn, formatsOf, idOf, roleColumn, rowsOf, tipLine } from "./base";
+import { Point, PackVisual, RoleColumn, formatsOf, idOf, lineOptions, roleColumn, rowsOf, tipLine, tooltipColumns, tooltipLines } from "./base";
 import { Hit, Out, optNum } from "./kit";
-import { Look } from "./runtime/style";
+import { Look, color as colorOf, mix } from "./runtime/style";
 import { TextShown } from "./runtime/textsettings";
 import { MAX_LABELS, MAX_POINTS, layoutScatter } from "./scatter";
 import { objectValue } from "./runtime/data";
 import { formatValue } from "./runtime/format";
-import { card, dropdown, group, number, textInput, toggle } from "./runtime/formatting";
+import { card, color, colorRule, dropdown, group, number, textInput, toggle } from "./runtime/formatting";
+import { fillsOfView } from "./runtime/fills";
 import { pick } from "./runtime/strings";
 import { TooltipItem } from "./runtime/tooltips";
 
@@ -41,6 +42,7 @@ function items(list: [string, string, string][], fr: boolean): { value: string; 
 
 export class Visual extends PackVisual implements IVisual {
     private cols: (RoleColumn | null)[] = [];
+    private tips: RoleColumn[] = [];
     private rows: any[][] = [];
     /** The row of each target of the drawing being made, and of the last one. */
     private targetRows: number[] = [];
@@ -99,6 +101,7 @@ export class Visual extends PackVisual implements IVisual {
 
     protected input(dv: any): any {
         this.cols = ["details", "legend", "x", "y", "size"].map((r) => roleColumn(dv, r));
+        this.tips = tooltipColumns(dv);
         this.rows = rowsOf(this.cols);
         const sel = this.interactions.selection.selected;
         this.labelled = sel.join(",");
@@ -113,7 +116,7 @@ export class Visual extends PackVisual implements IVisual {
             formats: formatsOf(this.cols),
             names: this.cols.map((c) => (c ? c.name : "")),
             selected,
-            options: {
+            options: Object.assign(lineOptions(dv), {
                 markerSize: objectValue(dv, "markers", "size", 5),
                 markerFill: objectValue(dv, "markers", "fill", true),
                 markerBorder: objectValue(dv, "markers", "border", true),
@@ -141,7 +144,13 @@ export class Visual extends PackVisual implements IVisual {
                 xEnd: objectValue(dv, "categoryAxis", "end", NaN),
                 yStart: objectValue(dv, "valueAxis", "start", NaN),
                 yEnd: objectValue(dv, "valueAxis", "end", NaN),
-            },
+                markerBorderColor: objectValue(dv, "markers", "borderColor", ""),
+                markerColor: objectValue(dv, "markers", "color", ""),
+                densityColor: objectValue(dv, "density", "color", ""),
+                marginalColor: objectValue(dv, "marginals", "color", ""),
+                trendColor: objectValue(dv, "trend", "color", ""),
+                quadrantColor: objectValue(dv, "quadrants", "lineColor", ""),
+            }),
         };
     }
 
@@ -162,6 +171,7 @@ export class Visual extends PackVisual implements IVisual {
             for (const c of this.cols) {
                 tip = tip.concat(tipLine(c, hit.row, this.locale));
             }
+            tip = tip.concat(tooltipLines(this.tips, hit.row, this.locale));
         }
         this.targetRows.push(typeof hit.row === "number" ? hit.row : -1);
         const ids = rows.map((r) => idOf(this.host, [details, legend], r)).filter((id) => id !== undefined);
@@ -185,12 +195,15 @@ export class Visual extends PackVisual implements IVisual {
     public getFormattingModel(): powerbi.visuals.FormattingModel {
         const dv = this.dataView;
         const fr = this.locale.toLowerCase().startsWith("fr");
+        const k = this.look();
         const markers = card("markers", fr ? "Marqueurs" : "Markers", [
             group("markers_group", fr ? "Marqueurs" : "Markers", [
                 number("markers", "size", fr ? "Taille" : "Size", objectValue(dv, "markers", "size", 5), 2, 20),
                 toggle("markers", "fill", fr ? "Remplissage" : "Fill", objectValue(dv, "markers", "fill", true)),
                 toggle("markers", "border", fr ? "Bordure" : "Border", objectValue(dv, "markers", "border", true)),
                 number("markers", "opacity", fr ? "Opacité du remplissage (%)" : "Fill opacity (%)", objectValue(dv, "markers", "opacity", 70), 10, 100),
+                colorRule("markers", "color", fr ? "Couleur des marqueurs" : "Marker color", objectValue(dv, "markers", "color", colorOf(k, 0))),
+                color("markers", "borderColor", fr ? "Couleur de la bordure" : "Border color", objectValue(dv, "markers", "borderColor", mix(colorOf(k, 0), "#000000", 0.3))),
             ]),
         ]);
         const density = card("density", fr ? "Densité" : "Density", [
@@ -198,15 +211,20 @@ export class Visual extends PackVisual implements IVisual {
                 dropdown("density", "mode", "Mode", choice(dv, "density", "mode", ["auto", "on", "off"], "auto"), items([["auto", "Automatic", "Automatique"], ["on", "On", "Activé"], ["off", "Off", "Désactivé"]], fr)),
                 number("density", "threshold", fr ? "Points avant la densité" : "Points before density", objectValue(dv, "density", "threshold", 2000), 100, MAX_POINTS),
                 number("density", "cellSize", fr ? "Taille des cellules" : "Cell size", objectValue(dv, "density", "cellSize", 10), 4, 40),
+                color("density", "color", fr ? "Couleur" : "Color", objectValue(dv, "density", "color", colorOf(k, 0))),
             ]),
         ]);
         const marginals = card("marginals", fr ? "Distributions marginales" : "Marginal distributions", [
             group("marginals_group", fr ? "Distributions marginales" : "Marginal distributions", [
                 dropdown("marginals", "kind", fr ? "Type" : "Kind", choice(dv, "marginals", "kind", ["none", "histogram", "box"], "none"), items([["none", "None", "Aucun"], ["histogram", "Histograms", "Histogrammes"], ["box", "Box strips", "Bandes à boîtes"]], fr)),
+                color("marginals", "color", fr ? "Couleur" : "Color", objectValue(dv, "marginals", "color", colorOf(k, 0))),
             ]),
         ]);
         const trend = card("trend", fr ? "Courbe de tendance" : "Trend line", [
-            group("trend_group", fr ? "Courbe de tendance" : "Trend line", [toggle("trend", "show", fr ? "Afficher" : "Show", objectValue(dv, "trend", "show", false))]),
+            group("trend_group", fr ? "Courbe de tendance" : "Trend line", [
+                toggle("trend", "show", fr ? "Afficher" : "Show", objectValue(dv, "trend", "show", false)),
+                color("trend", "color", fr ? "Couleur" : "Color", objectValue(dv, "trend", "color", k.label)),
+            ]),
         ]);
         const quadrants = card("quadrants", "Quadrants", [
             group("quadrants_group", "Quadrants", [
@@ -214,6 +232,7 @@ export class Visual extends PackVisual implements IVisual {
                 dropdown("quadrants", "at", fr ? "Lignes à" : "Lines at", choice(dv, "quadrants", "at", ["average", "value"], "average"), items([["average", "Averages", "Moyennes"], ["value", "Given values", "Valeurs données"]], fr)),
                 number("quadrants", "x", fr ? "Valeur X" : "X value", objectValue(dv, "quadrants", "x", 0)),
                 number("quadrants", "y", fr ? "Valeur Y" : "Y value", objectValue(dv, "quadrants", "y", 0)),
+                color("quadrants", "lineColor", fr ? "Couleur des lignes" : "Line color", objectValue(dv, "quadrants", "lineColor", k.axis)),
                 textInput("quadrants", "topRight", fr ? "Étiquette en haut à droite" : "Top right label", objectValue(dv, "quadrants", "topRight", "")),
                 textInput("quadrants", "topLeft", fr ? "Étiquette en haut à gauche" : "Top left label", objectValue(dv, "quadrants", "topLeft", "")),
                 textInput("quadrants", "bottomLeft", fr ? "Étiquette en bas à gauche" : "Bottom left label", objectValue(dv, "quadrants", "bottomLeft", "")),
@@ -230,8 +249,11 @@ export class Visual extends PackVisual implements IVisual {
         const legend = card("legend", fr ? "Légende" : "Legend", [
             group("legend_group", fr ? "Légende" : "Legend", [toggle("legend", "show", fr ? "Afficher" : "Show", objectValue(dv, "legend", "show", true)), this.legendPositionRow()]),
         ]);
-        const valueAxis = card("valueAxis", fr ? "Axe Y" : "Y axis", [group("valueAxis_range", fr ? "Plage" : "Range", this.rangeRows("valueAxis"))]);
+        const valueAxis = card("valueAxis", fr ? "Axe Y" : "Y axis", [
+            group("valueAxis_range", fr ? "Plage" : "Range", this.rangeRows("valueAxis")),
+            group("valueAxis_grid", fr ? "Quadrillage" : "Gridlines", this.gridRows()),
+        ]);
         const categoryAxis = card("categoryAxis", fr ? "Axe X" : "X axis", [group("categoryAxis_range", fr ? "Plage" : "Range", this.rangeRows("categoryAxis"))]);
-        return this.pane([markers, density, marginals, trend, quadrants, labels, legend, valueAxis, categoryAxis]) as any;
+        return this.pane([markers, density, marginals, trend, quadrants, labels, legend, valueAxis, categoryAxis], [this.plotAreaCard()]) as any;
     }
 }

@@ -113,6 +113,8 @@ const KEYS: &[&str] = &[
     "max",
     "font_size",
     "object",
+    "index",
+    "values",
 ];
 
 fn huge() -> String {
@@ -223,8 +225,25 @@ fn valid(id: &str, kind: Kind, name: &str, n: &Names, tmp: &Path) -> Value {
     if (id, name) == ("theme.import", "path") {
         return json!(tmp.join("theme.json").to_string_lossy());
     }
+    if (id, name) == ("translations.import", "path") {
+        return json!(tmp.join("translations.csv").to_string_lossy());
+    }
     if name == "query" {
         return json!("EVALUATE ROW(\"a\", [Total])");
+    }
+    // the bulk DAX edits (G144): a base measure of the sample, a search that finds something
+    match (id, name) {
+        ("measure.from_template", "measures") => return json!(["Total"]),
+        ("model.replace_dax", "find") => return json!("SUM"),
+        // Insert › Icons (G147): an icon of the set, so the baseline inserts one
+        ("icon.add", "icon") => return json!("house"),
+        // value styles (G152): a rule on the sample's Amount column, so the baseline sets one
+        ("column.set_value_styles" | "column.value_styles", "styles") => {
+            return json!({"rules": [{"when": {"gt": 1}, "style": {"color": "#AA0000", "background": "#00AA00"}}]});
+        }
+        // File › New from a template: the smallest template, so the baseline creates one
+        ("template.new", "id") => return json!("plant"),
+        _ => {}
     }
     match kind {
         Kind::Name(o) => json!(match o {
@@ -445,6 +464,12 @@ fn build_sample(dir: &Path) {
     );
     run(&mut s, "project.new", json!({"dir": dir, "name": "Sample"}));
     run(&mut s, "theme.export", json!({"path": dir.join("theme.json")}));
+    // the translation spreadsheet translations.import reads (G150)
+    run(
+        &mut s,
+        "translations.export",
+        json!({"out": dir.join("translations.csv")}),
+    );
     // the same model and report as a PBIX, with its VertiPaq data
     run(&mut s, "file.save_as", json!({"path": dir.join("Sample.pbix")}));
     std::fs::write(

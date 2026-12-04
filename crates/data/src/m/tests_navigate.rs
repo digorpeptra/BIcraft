@@ -64,6 +64,176 @@ fn a_workbook_lists_its_sheets_and_tables_with_typed_queries() {
     );
 }
 
+/// A workbook of sheets (name, the XML of its `sheetData` rows), written with bicraft-opc.
+pub(super) fn workbook(sheets: &[(&str, String)]) -> Vec<u8> {
+    let mut pkg = bicraft_opc::Package::default();
+    let mut types = String::new();
+    let mut list = String::new();
+    let mut rels = String::new();
+    for (i, (name, rows)) in sheets.iter().enumerate() {
+        let n = i + 1;
+        types.push_str(&format!(
+            "<Override PartName=\"/xl/worksheets/sheet{n}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"
+        ));
+        list.push_str(&format!(
+            "<sheet name=\"{name}\" sheetId=\"{n}\" r:id=\"rId{n}\"/>"
+        ));
+        rels.push_str(&format!(
+            "<Relationship Id=\"rId{n}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet{n}.xml\"/>"
+        ));
+        pkg.put(
+            &format!("xl/worksheets/sheet{n}.xml"),
+            format!(
+                "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>{rows}</sheetData></worksheet>"
+            )
+            .into_bytes(),
+            false,
+        );
+    }
+    pkg.put(
+        "[Content_Types].xml",
+        format!(
+            "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>{types}</Types>"
+        )
+        .into_bytes(),
+        false,
+    );
+    pkg.put(
+        "_rels/.rels",
+        b"<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>".to_vec(),
+        false,
+    );
+    pkg.put(
+        "xl/workbook.xml",
+        format!(
+            "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets>{list}</sheets></workbook>"
+        )
+        .into_bytes(),
+        false,
+    );
+    pkg.put(
+        "xl/_rels/workbook.xml.rels",
+        format!("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">{rels}</Relationships>")
+            .into_bytes(),
+        false,
+    );
+    pkg.to_bytes().unwrap()
+}
+
+#[test]
+fn listing_a_workbook_reads_the_first_rows_of_its_sheets_only() {
+    // Big: a header row and 5,000 rows over the row limit, one cell far right on its last row;
+    // Small: three rows
+    let mut big = String::from(
+        "<row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>Id</t></is></c><c r=\"B1\" t=\"inlineStr\"><is><t>Name</t></is></c></row>",
+    );
+    for r in 2..=5001 {
+        big.push_str(&format!(
+            "<row r=\"{r}\"><c r=\"A{r}\"><v>{r}</v></c><c r=\"B{r}\" t=\"inlineStr\"><is><t>n{r}</t></is></c>{}</row>",
+            if r == 5001 { "<c r=\"E5001\"><v>1</v></c>" } else { "" }
+        ));
+    }
+    let small = "<row r=\"1\"><c r=\"A1\"><v>1</v></c></row><row r=\"2\"><c r=\"A2\"><v>2</v></c></row><row r=\"3\"><c r=\"A3\"><v>3</v></c></row>".to_string();
+    let root = crate::tempdir::TempDir::new("mq-navigate-big-sheet");
+    let p = path(&root, "big.xlsx");
+    // Gap: a header row, a blank row, then a value: two rows read, its headers promoted
+    let gap = "<row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>H</t></is></c></row><row r=\"3\"><c r=\"A3\"><v>1</v></c></row>".to_string();
+    std::fs::write(&p, workbook(&[("Big", big), ("Small", small), ("Gap", gap)])).unwrap();
+    let mut o = opts(&root, "en-US");
+    o.limits.max_rows = 1_000;
+    // loading the sheet reads every row: over the limit
+    let full =
+        format!("Excel.Workbook(File.Contents(\"{p}\"), null, true){{[Item=\"Big\",Kind=\"Sheet\"]}}[Data]");
+    let e = super::load_m_with(&full, &o).unwrap_err().to_string();
+    assert!(e.contains("rows"), "{e}");
+    // listing reads the first rows of each sheet, and the used range of the rest
+    let items = navigate(NavKind::Excel, &p, &o, &NavOptions::default()).unwrap();
+    let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(names, ["Big", "Small", "Gap"]);
+    for i in &items {
+        assert!(i.error.is_none(), "{}: {:?}", i.name, i.error);
+    }
+    let big = &items[0].m;
+    assert!(big.contains("PromoteHeaders"), "{big}");
+    // the typed step names every column of the sheet, the one past the rows read too
+    assert!(
+        big.contains("{\"Id\", Int64.Type}") && big.contains("\"Column5\""),
+        "{big}"
+    );
+    assert!(!items[1].m.contains("PromoteHeaders"), "{}", items[1].m);
+    assert!(items[2].m.contains("PromoteHeaders"), "{}", items[2].m);
+}
+
+/// A sheet of a header row and `rows` rows of numbers, with a cell far right on its last row;
+/// the sheet's XML is several times what the reader inflates ahead of the rows it reads.
+fn long_sheet(rows: usize) -> String {
+    let mut s = String::from(
+        "<row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>Id</t></is></c><c r=\"B1\" t=\"inlineStr\"><is><t>Qty</t></is></c><c r=\"C1\" t=\"inlineStr\"><is><t>Amount</t></is></c></row>",
+    );
+    let last = rows + 1;
+    for r in 2..=last {
+        s.push_str(&format!(
+            "<row r=\"{r}\"><c r=\"A{r}\"><v>{r}</v></c><c r=\"B{r}\"><v>{}</v></c><c r=\"C{r}\"><v>{}.{}</v></c>{}</row>",
+            r % 13,
+            r * 7,
+            r % 100,
+            if r == last { format!("<c r=\"F{r}\"><v>1</v></c>") } else { String::new() }
+        ));
+    }
+    s
+}
+
+/// G138: the Navigator inflates a long sheet whole once (to find its used range for the type
+/// detection); its listing and its other reads stop after the rows they look at.
+#[test]
+fn navigating_a_workbook_inflates_each_sheet_whole_once_at_most() {
+    let sheet = long_sheet(60_000);
+    let size = sheet.len() as u64;
+    let root = crate::tempdir::TempDir::new("mq-navigate-inflate");
+    let p = path(&root, "long.xlsx");
+    std::fs::write(&p, workbook(&[("LongOnce", sheet)])).unwrap();
+    let o = opts(&root, "en-US");
+    let items = navigate(NavKind::Excel, &p, &o, &NavOptions::default()).unwrap();
+    assert!(items[0].error.is_none(), "{:?}", items[0].error);
+    // the type step names every column, the one used on the last row only too
+    let m = &items[0].m;
+    assert!(
+        m.contains("{\"Id\", Int64.Type}") && m.contains("\"Column6\""),
+        "{m}"
+    );
+    let reads = super::lib::source::reads::of("LongOnce");
+    assert!(reads.whole <= 1, "{reads:?}");
+    assert!(reads.bytes < size * 3 / 2, "{reads:?} of {size} bytes");
+}
+
+/// G138: listing a workbook (its first two rows per sheet, as the Navigator asks) does not
+/// inflate a long sheet past its first rows.
+#[test]
+fn listing_a_workbook_inflates_only_the_start_of_its_sheets() {
+    let sheet = long_sheet(60_000);
+    let size = sheet.len() as u64;
+    let root = crate::tempdir::TempDir::new("mq-navigate-listing");
+    let p = path(&root, "long.xlsx");
+    std::fs::write(&p, workbook(&[("LongListed", sheet)])).unwrap();
+    let o = opts(&root, "en-US");
+    let e = super::parser::parse(
+        &format!(
+            "Excel.Workbook(File.Contents(\"{}\"), null, true)",
+            p.replace('\\', "/")
+        ),
+        &o.limits,
+    )
+    .unwrap();
+    let mut interp = super::eval::Interp::new(&o, Vec::new());
+    interp.row_hint = Some(2);
+    interp.peek_rows = true;
+    let v = interp.eval(&e, &None);
+    assert!(matches!(v, Ok(super::value::Value::Table(_))));
+    let reads = super::lib::source::reads::of("LongListed");
+    assert_eq!(reads.whole, 0, "{reads:?}");
+    assert!(reads.bytes < size / 4, "{reads:?} of {size} bytes");
+}
+
 #[test]
 fn a_text_file_is_one_item_with_its_delimiter_headers_and_types() {
     let root = data_root();

@@ -915,7 +915,7 @@ fn civil(x: i64) -> (i64, i64, i64) {
 }
 
 /// `YYYY-MM-DD[Thh:mm[:ss[.fff]]]` as a day number.
-fn parse_date(s: &str) -> Option<f64> {
+pub(super) fn parse_date(s: &str) -> Option<f64> {
     let num = |r: std::ops::Range<usize>| s.get(r).and_then(|x| x.parse::<i64>().ok());
     let (y, m, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
     if !(1..=12).contains(&m) || !(1..=31).contains(&d) || s.get(4..5) != Some("-") {

@@ -1,0 +1,524 @@
+//! The streamed read of a connector's folded query (`docs/formats/data-sources.md`,
+//! *Connectors*, streamed reads).
+//!
+//! Role: load connector (streaming)
+//!
+//! When a query evaluates to a remote table not read yet (a table of a database the evaluator
+//! folded steps into), its rows are read chunk by chunk as the source sends them
+//! ([`crate::connect::Source::fetch_chunked`]) and each value goes straight into the loaded
+//! column, with the conversions the evaluator and the load make (the source value as an M value,
+//! then `super::cell` and the coercion of `super::to_table_data`): no M row is built and the
+//! answer is never held whole. With a sink, each chunk goes to the sink and is dropped; without
+//! one, the columns are kept.
+//!
+//! The result is the evaluator's: same names, types and values, error values loaded as blanks
+//! (or, with `strict_errors`, the error the evaluator reports: each column's first one, the
+//! leftmost column's wins), the same caps. A column of no type (`any`) has its type inferred
+//! from every value, so such a table is converted whole at the end, as one chunk. Any other
+//! value is the evaluated table, for the caller to load.
+
+use std::rc::Rc;
+
+use super::ast::Expr;
+use super::eval::Interp;
+use super::fastcsv::CountSink;
+use super::remote::{self, Remote};
+use super::value::{Flow, Kind, Table, Value};
+use crate::connect::{RemoteColumn, RemoteValue};
+use crate::value::{self as cv, Coercion};
+use crate::{CellValue, ColumnData, DataType, DateKind, Error, TableData};
+
+/// What [`evaluate`] did.
+pub(super) enum Outcome {
+    /// The rows were streamed: the columns without rows (with a sink) or with every row
+    /// (without), and the row count.
+    Streamed(TableData, usize),
+    /// Not a connector's folded query: the evaluated table.
+    Whole(Rc<Table>),
+}
+
+/// Evaluates `main`; a connector's folded query is streamed (see the module).
+pub(super) fn evaluate(
+    main: &Expr,
+    interp: &mut Interp,
+    errors_as_null: bool,
+    mut sink: Option<CountSink<'_>>,
+) -> Result<Outcome, Error> {
+    let v = match interp.eval(main, &None) {
+        Ok(v) => v,
+        Err(f) => return super::finish_table(Err(f)).map(Outcome::Whole),
+    };
+    let Some(r) = remote::streamable(&v) else {
+        let forced = remote::force_value(interp, v);
+        return super::finish_table(forced).map(Outcome::Whole);
+    };
+    drop(v);
+    let mut b = Builder::new(errors_as_null);
+    let read = remote::stream(interp, &r, &mut |interp, columns, rows| {
+        b.chunk(interp, &r, columns, rows, &mut sink).map_err(Flow::Fatal)
+    });
+    if let Err(f) = read {
+        return super::finish_table(Err(f)).map(Outcome::Whole);
+    }
+    b.finish(&mut sink)
+}
+
+/// The first error of a column: before or during the coercion, its row (1-based), the message.
+type Failure = (bool, usize, String);
+
+/// The loaded columns being built.
+struct Builder {
+    errors_as_null: bool,
+    names: Vec<String>,
+    /// Each column's declared type (`None`: inferred from every value).
+    declared: Vec<Option<DataType>>,
+    kinds: Vec<Option<DateKind>>,
+    /// Converted values not coerced yet: the current chunk's, or every row's when a column's
+    /// type is inferred.
+    cells: Vec<Vec<CellValue>>,
+    /// Error values loaded as blanks in `cells`, by column.
+    errors: Vec<usize>,
+    /// Coerced values kept (no sink).
+    kept: Vec<Vec<CellValue>>,
+    /// Each column's first error; once there is one nothing more is kept, the rest is read for
+    /// the other columns' first errors.
+    failed: Vec<Option<Failure>>,
+    /// Rows converted, and the first row of `cells`.
+    rows: usize,
+    first: usize,
+    started: bool,
+    /// The columns' types once values were coerced.
+    types: Option<Vec<DataType>>,
+}
+
+impl Builder {
+    fn new(errors_as_null: bool) -> Self {
+        Self {
+            errors_as_null,
+            names: Vec::new(),
+            declared: Vec::new(),
+            kinds: Vec::new(),
+            cells: Vec::new(),
+            errors: Vec::new(),
+            kept: Vec::new(),
+            failed: Vec::new(),
+            rows: 0,
+            first: 0,
+            started: false,
+            types: None,
+        }
+    }
+
+    fn start(&mut self, columns: &[RemoteColumn]) -> Result<(), Error> {
+        for c in columns {
+            let c = remote::column_of(c);
+            self.declared
+                .push(super::column_type(&c.ty).map_err(Error::UnsupportedSource)?);
+            self.kinds.push(match c.ty.kind {
+                Kind::Date => Some(DateKind::Date),
+                Kind::Time => Some(DateKind::Time),
+                Kind::DateTime => Some(DateKind::DateTime),
+                Kind::DateTimeZone => Some(DateKind::DateTimeZone),
+                _ => None,
+            });
+            self.names.push(c.name.to_string());
+        }
+        let n = columns.len();
+        self.cells = vec![Vec::new(); n];
+        self.errors = vec![0; n];
+        self.kept = vec![Vec::new(); n];
+        self.failed = vec![None; n];
+        self.started = true;
+        Ok(())
+    }
+
+    fn typed(&self) -> bool {
+        self.declared.iter().all(Option::is_some)
+    }
+
+    fn failing(&self) -> bool {
+        self.failed.iter().any(Option::is_some)
+    }
+
+    /// Keeps the earliest error of column `ci` (any error before the coercion comes first).
+    fn fail(&mut self, ci: usize, coercing: bool, row: usize, message: String) {
+        if let Some(slot) = self.failed.get_mut(ci) {
+            let earlier = match slot {
+                None => true,
+                Some((c, r, _)) => (coercing, row) < (*c, *r),
+            };
+            if earlier {
+                *slot = Some((coercing, row, message));
+            }
+        }
+    }
+
+    fn chunk(
+        &mut self,
+        interp: &mut Interp,
+        r: &Remote,
+        columns: &[RemoteColumn],
+        rows: Vec<Vec<RemoteValue>>,
+        sink: &mut Option<CountSink<'_>>,
+    ) -> Result<(), Error> {
+        if !self.started {
+            self.start(columns)?;
+        }
+        for c in &mut self.cells {
+            c.reserve(rows.len());
+        }
+        for row in rows {
+            self.rows = self.rows.saturating_add(1);
+            let at = self.rows;
+            for (ci, v) in row.into_iter().enumerate() {
+                let declared = self.declared.get(ci).copied().flatten();
+                let v = match direct(v, declared, interp.limits.max_cell_bytes) {
+                    Ok(c) => {
+                        if let Some(col) = self.cells.get_mut(ci) {
+                            col.push(c);
+                        }
+                        continue;
+                    }
+                    Err(v) => v,
+                };
+                let v = remote::value_of(interp, r, v).map_err(|f| match f {
+                    Flow::Fatal(e) => e,
+                    Flow::Err(e) => Error::Evaluation {
+                        reason: e.reason.clone(),
+                        message: e.message.clone(),
+                    },
+                })?;
+                if matches!(v, Value::Error(_))
+                    && let Some(n) = self.errors.get_mut(ci)
+                {
+                    *n = n.saturating_add(1);
+                }
+                match super::cell(&v, declared, self.errors_as_null) {
+                    Ok(c) => {
+                        if let Some(col) = self.cells.get_mut(ci) {
+                            col.push(c);
+                        }
+                    }
+                    Err(message) => self.fail(ci, false, at, message),
+                }
+            }
+        }
+        if self.typed() {
+            self.flush(sink)?;
+        }
+        Ok(())
+    }
+
+    /// Coerces the pending values; a column of no type is given the type of its values.
+    fn coerce(&mut self) -> Vec<(DataType, Vec<CellValue>)> {
+        let cells = std::mem::take(&mut self.cells);
+        let mut out = Vec::with_capacity(cells.len());
+        for (ci, values) in cells.into_iter().enumerate() {
+            let (data_type, mode) = match self.declared.get(ci).copied().flatten() {
+                Some(t) => (
+                    t,
+                    Coercion {
+                        parse_text: false,
+                        format_text: false,
+                    },
+                ),
+                None => (
+                    cv::infer_from_values(&values),
+                    Coercion {
+                        parse_text: false,
+                        format_text: true,
+                    },
+                ),
+            };
+            let mut col = Vec::with_capacity(values.len());
+            for (i, v) in values.into_iter().enumerate() {
+                match cv::coerce(v, data_type, mode) {
+                    Ok(v) => col.push(v),
+                    Err(message) => {
+                        let row = self.first.saturating_add(i).saturating_add(1);
+                        self.fail(ci, true, row, message);
+                        col.clear();
+                        break;
+                    }
+                }
+            }
+            out.push((data_type, col));
+        }
+        self.cells = vec![Vec::new(); out.len()];
+        out
+    }
+
+    fn table(&self, columns: Vec<(DataType, Vec<CellValue>)>) -> Result<TableData, Error> {
+        let columns = columns
+            .into_iter()
+            .zip(&self.names)
+            .map(|((data_type, values), name)| ColumnData {
+                name: name.clone(),
+                data_type,
+                values,
+            })
+            .collect();
+        let mut t = TableData::new(columns)?;
+        t.set_date_kinds(self.kinds.clone());
+        Ok(t)
+    }
+
+    /// The pending rows coerced, then handed to the sink or kept.
+    fn flush(&mut self, sink: &mut Option<CountSink<'_>>) -> Result<(), Error> {
+        let pending = self.rows.saturating_sub(self.first);
+        if pending == 0 {
+            return Ok(());
+        }
+        let coerced = self.coerce();
+        self.first = self.rows;
+        self.types = Some(coerced.iter().map(|(t, _)| *t).collect());
+        if self.failing() {
+            return Ok(());
+        }
+        match sink.as_mut() {
+            Some(sink) => {
+                let errors = std::mem::replace(&mut self.errors, vec![0; coerced.len()]);
+                let t = self.table(coerced)?;
+                (*sink)(t, &errors)
+            }
+            None => {
+                for (kept, (_, mut values)) in self.kept.iter_mut().zip(coerced) {
+                    if kept.is_empty() {
+                        *kept = values;
+                    } else {
+                        kept.append(&mut values);
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn finish(mut self, sink: &mut Option<CountSink<'_>>) -> Result<Outcome, Error> {
+        let with_sink = sink.is_some();
+        self.flush(sink)?;
+        // the evaluator converts column by column: the leftmost column's first error is its
+        // error
+        if let Some((ci, (_, row, message))) = self
+            .failed
+            .iter()
+            .enumerate()
+            .find_map(|(i, f)| f.clone().map(|f| (i, f)))
+        {
+            return Err(Error::Value {
+                row,
+                column: self.names.get(ci).cloned().unwrap_or_default(),
+                message,
+            });
+        }
+        let types: Vec<DataType> = match self.types.take() {
+            Some(t) => t,
+            None => self
+                .declared
+                .iter()
+                .map(|d| d.unwrap_or_else(|| cv::infer_from_values(&[])))
+                .collect(),
+        };
+        let rows = self.rows;
+        let columns: Vec<(DataType, Vec<CellValue>)> = if with_sink {
+            types.into_iter().map(|t| (t, Vec::new())).collect()
+        } else {
+            let kept = std::mem::take(&mut self.kept);
+            types.into_iter().zip(kept).collect()
+        };
+        Ok(Outcome::Streamed(self.table(columns)?, rows))
+    }
+}
+
+/// The loaded cell of a source value when the conversion is a plain one, the same cell as the
+/// general path (the value as an M value, then `super::cell`) without building the M value;
+/// the value back otherwise.
+fn direct(v: RemoteValue, declared: Option<DataType>, max_text: usize) -> Result<CellValue, RemoteValue> {
+    // Integers up to 15 digits are M doubles (`Num::int`).
+    const WHOLE: i64 = 999_999_999_999_999;
+    let number = |x: f64| match cv::int_from_f64(x) {
+        Some(i) if declared.is_none() && x.abs() < 9.0e15 => CellValue::Int(i),
+        _ => CellValue::Real(x),
+    };
+    Ok(match v {
+        RemoteValue::Null => CellValue::Null,
+        RemoteValue::Logical(b) => CellValue::Bool(b),
+        RemoteValue::Int(i) if (-WHOLE..=WHOLE).contains(&i) && declared != Some(DataType::Decimal) => {
+            number(i as f64)
+        }
+        RemoteValue::Double(x) if declared != Some(DataType::Decimal) => number(x),
+        RemoteValue::Text(t) if t.len() <= max_text => CellValue::Text(t),
+        RemoteValue::Decimal(t) => match (declared, plain_decimal(&t)) {
+            (Some(DataType::Double), Some(_)) => match t.parse::<f64>() {
+                Ok(x) => CellValue::Real(x),
+                Err(_) => return Err(RemoteValue::Decimal(t)),
+            },
+            (Some(DataType::Decimal), Some((neg, whole, frac))) => match currency(neg, whole, frac) {
+                Some(i) => CellValue::Decimal(i),
+                None => return Err(RemoteValue::Decimal(t)),
+            },
+            _ => return Err(RemoteValue::Decimal(t)),
+        },
+        RemoteValue::Date { year, month, day } => match remote::day(year, month, day) {
+            Ok(n) => CellValue::DateTime(n as f64),
+            Err(_) => return Err(RemoteValue::Date { year, month, day }),
+        },
+        other => return Err(other),
+    })
+}
+
+/// A decimal's text when it is plain (`-`, at most 27 digits, an optional fraction): its sign,
+/// whole and fraction digits. Such a decimal is exact, so its double is the text's.
+fn plain_decimal(t: &str) -> Option<(bool, &str, &str)> {
+    let (neg, rest) = match t.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, t),
+    };
+    let (whole, frac) = rest.split_once('.').unwrap_or((rest, ""));
+    let digits = |s: &str| s.bytes().all(|c| c.is_ascii_digit());
+    (!whole.is_empty()
+        && digits(whole)
+        && digits(frac)
+        && whole.len().saturating_add(frac.len()) <= 27
+        && (!rest.contains('.') || !frac.is_empty()))
+    .then_some((neg, whole, frac))
+}
+
+/// A plain decimal with at most 4 decimals as a currency cell (ten-thousandths).
+fn currency(neg: bool, whole: &str, frac: &str) -> Option<i64> {
+    if frac.len() > 4 {
+        return None;
+    }
+    let mut n: i64 = 0;
+    for c in whole
+        .bytes()
+        .chain(frac.bytes())
+        .chain(std::iter::repeat_n(b'0', 4 - frac.len()))
+    {
+        n = n.checked_mul(10)?.checked_add(i64::from(c - b'0'))?;
+    }
+    Some(if neg { -n } else { n })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SourceOptions;
+
+    /// A small deterministic generator (xorshift), so a failure repeats.
+    struct Gen(u64);
+
+    impl Gen {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn pick<T: Clone>(&mut self, of: &[T]) -> T {
+            of[(self.next() % of.len() as u64) as usize].clone()
+        }
+
+        fn digits(&mut self, n: u64) -> String {
+            let n = self.next() % (n + 1);
+            (0..n)
+                .map(|_| char::from(b'0' + (self.next() % 10) as u8))
+                .collect()
+        }
+
+        fn value(&mut self) -> RemoteValue {
+            match self.next() % 7 {
+                0 => {
+                    let r = (self.next() as i64) >> (self.next() % 64);
+                    RemoteValue::Int(self.pick(&[
+                        0,
+                        -1,
+                        999_999_999_999_999,
+                        1_000_000_000_000_000,
+                        -999_999_999_999_999,
+                        -1_000_000_000_000_000,
+                        i64::MAX,
+                        i64::MIN,
+                        9_007_199_254_740_993,
+                        r,
+                    ]))
+                }
+                1 => {
+                    let r = f64::from_bits(self.next());
+                    RemoteValue::Double(self.pick(&[
+                        0.0,
+                        -0.0,
+                        1.5,
+                        f64::NAN,
+                        f64::INFINITY,
+                        9.0e15,
+                        8.999_999_999_999_999e15,
+                        1e300,
+                        123_456.0,
+                        r,
+                    ]))
+                }
+                2 => {
+                    let sign = self.pick(&["", "-", "+", " "]);
+                    let whole = self.digits(30);
+                    let point = self.pick(&["", ".", "."]);
+                    let frac = self.digits(8);
+                    let tail = self.pick(&["", "", "", "e3", " ", "x"]);
+                    RemoteValue::Decimal(format!("{sign}{whole}{point}{frac}{tail}"))
+                }
+                3 => RemoteValue::Text(self.pick(&["", "a", "abcdef", "é"]).to_string()),
+                4 => RemoteValue::Date {
+                    year: self.pick(&[1, 1899, 1900, 2024, 9999, 10_000, -5]),
+                    month: self.pick(&[0, 1, 2, 12, 13]),
+                    day: self.pick(&[0, 1, 28, 29, 30, 31, 32]),
+                },
+                5 => RemoteValue::Logical(self.next().is_multiple_of(2)),
+                _ => RemoteValue::Null,
+            }
+        }
+    }
+
+    #[test]
+    fn the_direct_conversion_loads_what_the_general_path_loads() {
+        let opts = SourceOptions {
+            limits: crate::Limits {
+                max_cell_bytes: 3,
+                ..crate::Limits::default()
+            },
+            ..SourceOptions::default()
+        };
+        let interp = Interp::new(&opts, Vec::new());
+        let types = [
+            None,
+            Some(DataType::Int64),
+            Some(DataType::Double),
+            Some(DataType::Decimal),
+            Some(DataType::String),
+            Some(DataType::Boolean),
+            Some(DataType::DateTime),
+        ];
+        let mut g = Gen(0x9E37_79B9_7F4A_7C15);
+        let mut direct_hits = 0;
+        for _ in 0..200_000 {
+            let v = g.value();
+            let declared = g.pick(&types);
+            let Ok(got) = direct(v.clone(), declared, 3) else {
+                continue;
+            };
+            direct_hits += 1;
+            let general = Value::store(remote::m_value(&interp, "test", v.clone()))
+                .map_err(|_| "fatal")
+                .and_then(|m| super::super::cell(&m, declared, false).map_err(|_| "error"));
+            assert_eq!(
+                format!("{:?}", Ok::<_, &str>(got)),
+                format!("{general:?}"),
+                "{v:?} as {declared:?}"
+            );
+        }
+        assert!(
+            direct_hits > 50_000,
+            "the direct conversion took {direct_hits} values"
+        );
+    }
+}

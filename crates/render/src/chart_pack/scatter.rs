@@ -11,9 +11,9 @@ use std::collections::{HashMap, HashSet};
 use serde_json::{Value, json};
 
 use super::{
-    Out, PAD, cell_label, cell_num, cell_text, compact, dashes, est, fit, highlighted, hl_num, is_fr, legend,
-    legend_extra, line, look_of, opt_bool, opt_enum, opt_num, opt_num_or_none, opt_text, options_of,
-    pct_label, poly, rows_of, text, text_in,
+    Out, PAD, axis_ink, cell_label, cell_num, cell_text, compact, dashes, est, fit, grid_line, highlighted,
+    hl_num, is_fr, legend, legend_extra, line, look_of, opt_bool, opt_color, opt_enum, opt_num,
+    opt_num_or_none, opt_text, options_of, pct_label, plot_back, poly, rows_of, text, text_in,
 };
 use crate::look::{Look, dim, mix, text_w};
 use crate::spec::{
@@ -244,7 +244,10 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         opt_num_or_none(o, "yEnd"),
         5.0,
     );
-    let colors: Vec<String> = (0..groups.len()).map(|i| k.color(i)).collect();
+    // the groups' colours, or the one marker colour set
+    let colors: Vec<String> = (0..groups.len())
+        .map(|i| opt_color(o, "markerColor", &k.color(i)))
+        .collect();
     k.push_card(&mut out.prims, w, h);
     let with_legend = show_legend && !(groups.len() == 1 && groups.first().is_some_and(String::is_empty));
     let mut top = PAD;
@@ -319,9 +322,10 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         y1,
         lang,
     };
+    plot_back(&mut out.prims, o, x0, y0, x1 - x0, y1 - y0);
     for (t, l) in f.yd.ticks.iter().zip(&y_labels) {
         let yy = f.sy(*t);
-        out.prims.push(line(x0, yy, x1, yy, k.grid, 1.0));
+        grid_line(&mut out.prims, o, &k, x0, yy, x1, yy);
         if show_y {
             out.prims.push(dressed(
                 text(x0 - 4.0, yy, l.clone(), ty.set.size, k.text, "end"),
@@ -343,7 +347,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let every = ((widest + 6.0) / room.max(1.0)).ceil().max(1.0) as usize;
     for (i, (t, l)) in f.xd.ticks.iter().zip(&x_labels).enumerate() {
         let xx = f.sx(*t);
-        out.prims.push(line(xx, y0, xx, y1, k.grid, 1.0));
+        grid_line(&mut out.prims, o, &k, xx, y0, xx, y1);
         if i % every == 0 && show_x {
             out.prims.push(dressed(
                 text(
@@ -358,8 +362,9 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             ));
         }
     }
-    out.prims.push(line(x0, y1, x1, y1, k.axis, 1.0));
-    out.prims.push(line(x0, y0, x0, y1, k.axis, 1.0));
+    let axis = axis_ink(o, &k);
+    out.prims.push(line(x0, y1, x1, y1, &axis, 1.0));
+    out.prims.push(line(x0, y0, x0, y1, &axis, 1.0));
     if with_legend && !legend_top {
         legend(
             &mut out.prims,
@@ -425,7 +430,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     // the marks: points (largest behind) or density cells
     let mut radius: Vec<f64> = Vec::new();
     if use_density {
-        density_cells(&mut out, &k, &pts, hex_size, &f);
+        density_cells(&mut out, &k, o, &pts, hex_size, &f);
         radius.resize(pts.len(), 0.0);
     } else {
         let (mut smin, mut smax) = (f64::INFINITY, f64::NEG_INFINITY);
@@ -450,7 +455,10 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         order.sort_by(|a, b| cmp(rad(*b), rad(*a)).then(a.cmp(b)));
         for i in order {
             let Some(q) = pts.get(i) else { continue };
-            let c = k.color(q.g);
+            // a colour from a measure on the point's row, else its group's
+            let c = super::fill_at(input, "markers.color", q.row as i64)
+                .or_else(|| colors.get(q.g).cloned())
+                .unwrap_or_else(|| k.color(q.g));
             let m = Prim::Circle {
                 cx: r2(f.sx(q.x)),
                 cy: r2(f.sy(q.y)),
@@ -459,7 +467,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 opacity: if fill { fill_opacity } else { 0.0 },
                 deco: Deco {
                     stroke: if border {
-                        mix(&c, "#000000", 0.3)
+                        opt_color(o, "markerBorderColor", &mix(&c, "#000000", 0.3))
                     } else {
                         String::new()
                     },
@@ -476,7 +484,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         }
     }
     if strips {
-        strip_marks(&mut out.prims, &k, marginals, &pts, &f);
+        strip_marks(&mut out.prims, &k, o, marginals, &pts, &f);
     }
     // the point labels: the top N by y, or the selected rows
     let mut chosen: Vec<usize> = Vec::new();
@@ -540,7 +548,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     // the trend's R² text keeps clear of the point labels; a label it cannot avoid is left out
     let boxes: Vec<[f64; 4]> = tags.iter().map(|t| t.boxed).collect();
     let r2box = if trend {
-        trend_marks(&mut out.prims, &k, &pts, mx, my, &f, &boxes)
+        trend_marks(&mut out.prims, &k, o, &pts, mx, my, &f, &boxes)
     } else {
         None
     };
@@ -571,11 +579,12 @@ pub(crate) fn meets(a: &[f64; 4], b: &[f64; 4]) -> bool {
 }
 
 fn quadrant_marks(p: &mut Vec<Prim>, k: &Look, o: &Value, pts: &[Pt], qx: f64, qy: f64, f: &Frame) {
+    let ink = opt_color(o, "quadrantColor", k.axis);
     if qx >= f.xd.lo && qx <= f.xd.hi {
-        dashes(p, &[(f.sx(qx), f.y0), (f.sx(qx), f.y1)], k.axis, 1.0, 4.0, 3.0);
+        dashes(p, &[(f.sx(qx), f.y0), (f.sx(qx), f.y1)], &ink, 1.0, 4.0, 3.0);
     }
     if qy >= f.yd.lo && qy <= f.yd.hi {
-        dashes(p, &[(f.x0, f.sy(qy)), (f.x1, f.sy(qy))], k.axis, 1.0, 4.0, 3.0);
+        dashes(p, &[(f.x0, f.sy(qy)), (f.x1, f.sy(qy))], &ink, 1.0, 4.0, 3.0);
     }
     if f.y1 - f.y0 < 40.0 {
         return;
@@ -629,7 +638,7 @@ struct Cell {
     lit: bool,
 }
 
-fn density_cells(out: &mut Out, k: &Look, pts: &[Pt], r: f64, f: &Frame) {
+fn density_cells(out: &mut Out, k: &Look, o: &Value, pts: &[Pt], r: f64, f: &Frame) {
     let dx = r * 3f64.sqrt();
     let dy = r * 1.5;
     let mut ix: HashMap<String, usize> = HashMap::new();
@@ -676,7 +685,7 @@ fn density_cells(out: &mut Out, k: &Look, pts: &[Pt], r: f64, f: &Frame) {
         cell.lit = cell.lit || q.lit;
     }
     let most = cells.iter().map(|c| c.n).max().unwrap_or(1).max(1);
-    let base = k.color(0);
+    let base = opt_color(o, "densityColor", &k.color(0));
     let light = mix(&base, &k.surface, 0.82);
     let dark = mix(&base, "#000000", 0.15);
     let rr = r * 0.95;
@@ -707,8 +716,10 @@ fn density_cells(out: &mut Out, k: &Look, pts: &[Pt], r: f64, f: &Frame) {
     }
 }
 
-fn strip_marks(p: &mut Vec<Prim>, k: &Look, mode: &str, pts: &[Pt], f: &Frame) {
-    let tone = mix(&k.color(0), &k.surface, 0.35);
+fn strip_marks(p: &mut Vec<Prim>, k: &Look, o: &Value, mode: &str, pts: &[Pt], f: &Frame) {
+    let ink = opt_color(o, "marginalColor", &k.color(0));
+    let whisker = axis_ink(o, k);
+    let tone = mix(&ink, &k.surface, 0.35);
     let (x0, x1, y0, y1) = (f.x0, f.x1, f.y0, f.y1);
     if mode == "histogram" {
         let mut cx = [0usize; BINS];
@@ -759,30 +770,31 @@ fn strip_marks(p: &mut Vec<Prim>, k: &Look, mode: &str, pts: &[Pt], f: &Frame) {
     let ys: Vec<f64> = pts.iter().map(|q| q.y).collect();
     let fx = five_of(&xs);
     let fy = five_of(&ys);
-    let ink = k.color(0);
     // along x, over the plot
     let cy = y0 - STRIP / 2.0;
-    p.push(line(f.sx(fx[0]), cy, f.sx(fx[1]), cy, k.axis, 1.0));
-    p.push(line(f.sx(fx[3]), cy, f.sx(fx[4]), cy, k.axis, 1.0));
-    p.push(line(f.sx(fx[0]), cy - 4.0, f.sx(fx[0]), cy + 4.0, k.axis, 1.0));
-    p.push(line(f.sx(fx[4]), cy - 4.0, f.sx(fx[4]), cy + 4.0, k.axis, 1.0));
+    p.push(line(f.sx(fx[0]), cy, f.sx(fx[1]), cy, &whisker, 1.0));
+    p.push(line(f.sx(fx[3]), cy, f.sx(fx[4]), cy, &whisker, 1.0));
+    p.push(line(f.sx(fx[0]), cy - 4.0, f.sx(fx[0]), cy + 4.0, &whisker, 1.0));
+    p.push(line(f.sx(fx[4]), cy - 4.0, f.sx(fx[4]), cy + 4.0, &whisker, 1.0));
     p.push(k.boxed(f.sx(fx[1]), cy - 7.0, f.sx(fx[3]) - f.sx(fx[1]), 14.0, &ink));
     p.push(line(f.sx(fx[2]), cy - 7.0, f.sx(fx[2]), cy + 7.0, &ink, 2.0));
     // along y, beside the plot
     let cx = x1 + STRIP / 2.0;
-    p.push(line(cx, f.sy(fy[0]), cx, f.sy(fy[1]), k.axis, 1.0));
-    p.push(line(cx, f.sy(fy[3]), cx, f.sy(fy[4]), k.axis, 1.0));
-    p.push(line(cx - 4.0, f.sy(fy[0]), cx + 4.0, f.sy(fy[0]), k.axis, 1.0));
-    p.push(line(cx - 4.0, f.sy(fy[4]), cx + 4.0, f.sy(fy[4]), k.axis, 1.0));
+    p.push(line(cx, f.sy(fy[0]), cx, f.sy(fy[1]), &whisker, 1.0));
+    p.push(line(cx, f.sy(fy[3]), cx, f.sy(fy[4]), &whisker, 1.0));
+    p.push(line(cx - 4.0, f.sy(fy[0]), cx + 4.0, f.sy(fy[0]), &whisker, 1.0));
+    p.push(line(cx - 4.0, f.sy(fy[4]), cx + 4.0, f.sy(fy[4]), &whisker, 1.0));
     p.push(k.boxed(cx - 7.0, f.sy(fy[3]), 14.0, f.sy(fy[1]) - f.sy(fy[3]), &ink));
     p.push(line(cx - 7.0, f.sy(fy[2]), cx + 7.0, f.sy(fy[2]), &ink, 2.0));
 }
 
 /// The least-squares line and its R² text, placed clear of the boxes `avoid` where it can;
 /// returns the text's box (`None`: no line).
+#[allow(clippy::too_many_arguments)]
 fn trend_marks(
     p: &mut Vec<Prim>,
     k: &Look,
+    o: &Value,
     pts: &[Pt],
     mx: f64,
     my: f64,
@@ -817,7 +829,8 @@ fn trend_marks(
     let ay = f.sy(ya + dyv * t0);
     let bx = f.sx(xa + (xb - xa) * t1);
     let by = f.sy(ya + dyv * t1);
-    p.push(line(ax, ay, bx, by, k.label, 1.5));
+    let ink = opt_color(o, "trendColor", k.label);
+    p.push(line(ax, ay, bx, by, &ink, 1.5));
     let r2v = if syy > 0.0 { (sxy * sxy) / (sxx * syy) } else { 1.0 };
     let s = format!("R² = {}", local_num(&fmt_fixed(r2v, 2), f.lang));
     let tw = est(&s, k.tick);
@@ -845,6 +858,6 @@ fn trend_marks(
         .map(|q| place(*q))
         .find(|(_, _, b)| !avoid.iter().any(|a| meets(a, b)))
         .unwrap_or_else(|| place((bx - 4.0, by - 8.0)));
-    p.push(text_w(tx, ty, s, k.tick, k.label, "end", 0.0, 600));
+    p.push(text_w(tx, ty, s, k.tick, &ink, "end", 0.0, 600));
     Some(boxed)
 }

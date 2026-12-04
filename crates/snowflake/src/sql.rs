@@ -183,6 +183,11 @@ fn group_list(g: &Grouping) -> String {
             AggFn::Max(c) => format!("MAX({})", ident(c)),
             AggFn::Count(c) => format!("COUNT({})", ident(c)),
             AggFn::Rows => "COUNT(*)".to_string(),
+            // not offered: the connector does not fold products (`Source::folds_products`)
+            AggFn::Products(f, cols) => {
+                let product: Vec<String> = cols.iter().map(|c| ident(c)).collect();
+                format!("{}({})", f.sql(), product.join(" * "))
+            }
         };
         items.push(format!("{e} AS {}", ident(&a.name)));
     }

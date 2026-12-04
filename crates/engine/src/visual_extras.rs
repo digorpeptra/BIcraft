@@ -537,6 +537,8 @@ const AXIS_KEYS: &[&str] = &[
     "title_text",
     "min",
     "max",
+    "min_measure",
+    "max_measure",
     "start_at_zero",
     "scale",
     "gridlines",
@@ -653,7 +655,12 @@ fn axis_props(at: &AxisAt) -> Vec<String> {
     out
 }
 
-fn parse_axis(vt: Option<&str>, axis: &str, spec: &Value) -> Result<(AxisAt, Vec<PropOp>), String> {
+fn parse_axis(
+    vt: Option<&str>,
+    axis: &str,
+    spec: &Value,
+    ctx: &Ctx<'_>,
+) -> Result<(AxisAt, Vec<PropOp>), String> {
     let at = axis_at(vt, axis)?;
     let what = format!("axes.{axis}");
     if spec.is_null() {
@@ -702,6 +709,29 @@ fn parse_axis(vt: Option<&str>, axis: &str, spec: &Value) -> Result<(AxisAt, Vec
                     .then(|| get_num(x, &w, -MAX_VALUE, MAX_VALUE))
                     .transpose()?
                     .map(|n| num_v(n, integer(&name, false)));
+                push(name, v);
+            }
+            "min_measure" | "max_measure" => {
+                let plain = if k == "min_measure" { "min" } else { "max" };
+                if o.get(plain).is_some_and(|z| !z.is_null()) && !null {
+                    return Err(format!("{what}: give `{plain}` or `{k}`, not both"));
+                }
+                if k == "min_measure" && o.get("start_at_zero").is_some_and(|z| !z.is_null()) && !null {
+                    return Err(format!("{what}: give `min_measure` or `start_at_zero`, not both"));
+                }
+                let name = at.name(if k == "min_measure" { "start" } else { "end" });
+                let v = if null {
+                    None
+                } else {
+                    let text = get_text(x, &w)?;
+                    let f = ctx.field(text).map_err(|e| format!("{w}: {e}"))?;
+                    if !matches!(f, FieldRef::Measure { .. }) {
+                        return Err(format!("{w}: `{text}` is not a measure"));
+                    }
+                    let e = crate::visual_props::field_to_json(&f, None)
+                        .ok_or_else(|| format!("{w}: `{text}` cannot be written"))?;
+                    Some(json!({"expr": e}))
+                };
                 push(name, v);
             }
             "start_at_zero" => {
@@ -880,6 +910,12 @@ fn extract_axis(v: &Visual, axis: &str) -> Option<Value> {
     if let Some(n) = get("end").and_then(lit_num) {
         out.insert("max".into(), json!(n));
     }
+    for (base, key) in [("start", "min_measure"), ("end", "max_measure")] {
+        let f = bicraft_report::query::field_ref(get(base).and_then(|p| p.get("expr")));
+        if matches!(f, FieldRef::Measure { .. }) {
+            out.insert(key.into(), json!(field_text(&f)));
+        }
+    }
     if let Some(b) = get("logAxisScale").and_then(lit_bool) {
         out.insert("scale".into(), json!(if b { "log" } else { "linear" }));
     }
@@ -1016,6 +1052,7 @@ const LINE_KEYS: &[&str] = &[
     "measure",
     "series",
     "value",
+    "value_measure",
     "percentile",
     "label",
     "color",
@@ -1132,6 +1169,14 @@ fn parse_line(item: &Value, i: usize, v: &Visual, ctx: &Ctx<'_>) -> Result<Line,
         _ => {}
     }
     check_keys(o, LINE_KEYS, &what)?;
+    if o.get("value_measure").is_some_and(|x| !x.is_null())
+        && !o
+            .get("kind")
+            .and_then(Value::as_str)
+            .is_some_and(|k| k.eq_ignore_ascii_case("constant"))
+    {
+        return Err(format!("{what}: `value_measure` applies to a constant line only"));
+    }
     let kind = o
         .get("kind")
         .and_then(Value::as_str)
@@ -1177,9 +1222,32 @@ fn parse_line(item: &Value, i: usize, v: &Visual, ctx: &Ctx<'_>) -> Result<Line,
             } else {
                 "y1AxisReferenceLine"
             };
-            let n = opt("value")
-                .ok_or_else(|| format!("{what}: a constant line needs a `value`"))
-                .and_then(|x| get_num(x, &w("value"), -MAX_VALUE, MAX_VALUE))?;
+            // a number, or a measure the line follows (`value_measure`)
+            let value = match (opt("value"), opt("value_measure")) {
+                (Some(_), Some(_)) => {
+                    return Err(format!("{what}: give `value` or `value_measure`, not both"));
+                }
+                (None, Some(m)) => {
+                    let text = get_text(m, &w("value_measure"))?;
+                    let f = ctx
+                        .field(text)
+                        .map_err(|e| format!("{}: {e}", w("value_measure")))?;
+                    if !matches!(f, FieldRef::Measure { .. }) {
+                        return Err(format!("{}: {text} is not a measure", w("value_measure")));
+                    }
+                    let e = crate::visual_props::field_to_json(&f, None)
+                        .ok_or_else(|| format!("{}: {text} cannot be written", w("value_measure")))?;
+                    json!({"expr": e})
+                }
+                (x, None) => {
+                    let n = x
+                        .ok_or_else(|| {
+                            format!("{what}: a constant line needs a `value` or a `value_measure`")
+                        })
+                        .and_then(|x| get_num(x, &w("value"), -MAX_VALUE, MAX_VALUE))?;
+                    num_v(n, integer_prop(vt, object, "value", false))
+                }
+            };
             let fallback: Vec<&str> = CARTESIAN
                 .iter()
                 .chain(&["waterfallChart", "scatterChart"])
@@ -1191,12 +1259,7 @@ fn parse_line(item: &Value, i: usize, v: &Visual, ctx: &Ctx<'_>) -> Result<Line,
                     vt.unwrap_or("?")
                 ));
             }
-            (
-                object,
-                None,
-                Some(num_v(n, integer_prop(vt, object, "value", false))),
-                None,
-            )
+            (object, None, Some(value), None)
         }
         "average" | "min" | "max" | "median" | "percentile" => {
             deny(&[
@@ -1672,11 +1735,21 @@ fn decode_line(object: &str, entry: &Value, ctx: &Ctx<'_>) -> Option<Value> {
             if object == "xAxisReferenceLine" {
                 out.insert("axis".into(), json!("x"));
             }
-            let n = lit_num(props.get("value")?)?;
-            if n.abs() > MAX_VALUE {
-                return None;
+            let value = props.get("value")?;
+            match lit_num(value) {
+                Some(n) if n.abs() <= MAX_VALUE => {
+                    out.insert("value".into(), json!(n));
+                }
+                Some(_) => return None,
+                // a value bound to a measure, which the viewer evaluates in the visual's filters
+                None => {
+                    let f = bicraft_report::query::field_ref(value.get("expr"));
+                    if !matches!(f, FieldRef::Measure { .. }) {
+                        return None;
+                    }
+                    out.insert("value_measure".into(), json!(field_text(&f)));
+                }
             }
-            out.insert("value".into(), json!(n));
         }
         "referenceLine" => {
             if sel_keys.iter().any(|k| !matches!(*k, "id" | "metadata")) || !sel_keys.contains(&"id") {
@@ -2093,7 +2166,7 @@ pub(crate) fn parse(
         let axes = as_object(a, "axes")?;
         check_keys(axes, AXES, "axes")?;
         for (k, spec) in axes {
-            let (at, ops) = parse_axis(vt, k, spec)?;
+            let (at, ops) = parse_axis(vt, k, spec, &Ctx::new(v, model))?;
             out.axes.push((at.object, ops));
         }
     }

@@ -279,3 +279,116 @@ fn ribbon_bands_spacing_and_totals() {
     );
     assert!(visual_format(&c, None).get("totals").is_none());
 }
+
+#[test]
+fn table_parts_totals_widths_and_text_size() {
+    let t = theme(json!({"tableEx": {"*": {
+        "columnHeaders": [{"fontColor": {"solid": {"color": "#FFFFFF"}}, "backColor": {"solid": {"color": "#102030"}}}],
+        "values": [{"fontSize": 11}]
+    }}}));
+    let v = visual(
+        "tableEx",
+        json!({
+            "grid": [{"properties": {"textSize": lit("8D")}}],
+            "total": [{"properties": {"totals": lit("false"), "fontColor": color("#AA0000")}}],
+            "values": [{"properties": {"backColorSecondary": color("#EEEEEE")}}],
+            "columnHeaders": [{"properties": {"autoSizeColumnWidth": lit("false"), "defaultColumnWidth": lit("104D")}}]
+        }),
+    );
+    let f = fmt(&v, Some(&t));
+    let tb = &f["table"];
+    // the visual's grid.textSize wins over the theme's values.fontSize
+    assert_eq!(tb["font_size"], json!(8));
+    assert_eq!(tb["header"]["color"], json!("#FFFFFF"));
+    assert_eq!(tb["header"]["background"], json!("#102030"));
+    assert_eq!(tb["total"]["color"], json!("#AA0000"));
+    assert_eq!(tb["values"]["background_secondary"], json!("#EEEEEE"));
+    assert_eq!(tb["totals"], json!(false));
+    assert_eq!(tb["auto_width"], json!(false));
+    assert_eq!(tb["default_width"], json!(104));
+}
+
+#[test]
+fn value_axis_gridline_colour_width_and_style() {
+    let v = visual(
+        "clusteredColumnChart",
+        json!({"valueAxis": [{"properties": {
+            "gridlineColor": color("#FF0000"), "gridlineThickness": lit("2D"), "gridlineStyle": lit("'dotted'")
+        }}]}),
+    );
+    let f = fmt(&v, None);
+    let y = &f["y_axis"];
+    assert_eq!(y["gridline_color"], json!("#FF0000"));
+    assert_eq!(y["gridline_width"], json!(2));
+    assert_eq!(y["gridline_style"], json!("dotted"));
+}
+
+#[test]
+fn scatter_and_funnel_keys() {
+    let v = visual(
+        "scatterChart",
+        json!({"bubbles": [{"properties": {"bubbleSize": lit("40L")}}],
+               "markers": [{"properties": {"transparency": lit("30D")}}],
+               "categoryLabels": [{"properties": {"show": lit("true"), "color": color("#123456")}}]}),
+    );
+    let f = fmt(&v, None);
+    assert_eq!(f["scatter"]["bubble_size"], json!(40));
+    assert_eq!(f["scatter"]["transparency"], json!(30));
+    assert_eq!(f["scatter"]["category_labels"]["show"], json!(true));
+    assert_eq!(f["scatter"]["category_labels"]["color"], json!("#123456"));
+    let v = visual(
+        "funnel",
+        json!({"labels": [{"properties": {"funnelLabelStyle": lit("'Data, percent of previous'")}}],
+               "percentBarLabel": [{"properties": {"show": lit("false")}}]}),
+    );
+    let f = fmt(&v, None);
+    assert_eq!(f["labels"]["label_style"], json!("Data, percent of previous"));
+    assert_eq!(f["funnel"]["percent_bar"], json!(false));
+}
+
+#[test]
+fn line_series_labels_reach_the_format() {
+    let v = visual(
+        "lineChart",
+        json!({"seriesLabels": [{"properties": {"show": lit("true"), "seriesPosition": lit("'Left'"),
+                                                "textSize": lit("11D")}}]}),
+    );
+    let f = fmt(&v, None);
+    assert_eq!(f["end_labels"]["show"], json!(true));
+    assert_eq!(f["end_labels"]["position"], json!("left"));
+    assert_eq!(f["end_labels"]["font_size"], json!(11));
+}
+
+#[test]
+fn card_outline_fill_and_category_labels() {
+    let v = visual(
+        "cardVisual",
+        json!({"outline": [{"properties": {"show": lit("false")}, "selector": {"id": "default"}}],
+               "fillCustom": [{"properties": {"fillColor": color("#123456")}, "selector": {"id": "default"}}]}),
+    );
+    let f = fmt(&v, None);
+    assert_eq!(f["card"]["outline"]["show"], json!(false));
+    assert_eq!(f["card"]["fill"]["color"], json!("#123456"));
+    let v = visual(
+        "card",
+        json!({"categoryLabels": [{"properties": {"show": lit("false"), "fontSize": lit("9D")}}]}),
+    );
+    let f = fmt(&v, None);
+    assert_eq!(f["category_labels"]["show"], json!(false));
+    assert_eq!(f["category_labels"]["font_size"], json!(9));
+}
+
+#[test]
+fn slicer_items_and_header() {
+    let v = visual(
+        "slicer",
+        json!({"items": [{"properties": {"fontColor": color("#111111"), "background": color("#EEEEEE"),
+                                         "textSize": lit("12D")}}],
+               "header": [{"properties": {"fontColor": color("#222222")}}]}),
+    );
+    let f = fmt(&v, None);
+    assert_eq!(f["slicer_items"]["color"], json!("#111111"));
+    assert_eq!(f["slicer_items"]["background"], json!("#EEEEEE"));
+    assert_eq!(f["slicer_items"]["font_size"], json!(12));
+    assert_eq!(f["slicer_header"]["color"], json!("#222222"));
+}

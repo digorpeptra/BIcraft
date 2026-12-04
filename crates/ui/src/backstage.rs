@@ -28,8 +28,11 @@ use crate::prefs::Recent;
 use crate::theme::{self, Tokens};
 use crate::widgets;
 
-/// Width of the side menu.
+/// Narrowest the side menu gets; it widens to its longest label ([`nav_width`]).
 pub const NAV_W: f32 = 160.0;
+/// Where a side-menu label starts, and the room kept after it.
+const LABEL_X: f32 = 44.0;
+const LABEL_PAD: f32 = 18.0;
 const ITEM_H: f32 = 40.0;
 const BACK_H: f32 = 46.0;
 /// The widest a page's content grows.
@@ -52,12 +55,14 @@ pub const IDS: &[&str] = &[
     "file.inspect",
     "file.convert",
     "file.redact",
+    "model.document",
     "report.render",
     "report.export_pdf",
     "report.print",
     "report.settings",
     "file.diff",
     "model.new",
+    "template.new",
     "objects.import",
     "about.licenses",
 ];
@@ -110,7 +115,7 @@ pub enum Nav {
 }
 
 impl Nav {
-    fn label(self, l: Lang) -> &'static str {
+    pub(crate) fn label(self, l: Lang) -> &'static str {
         match self {
             Nav::Page(p) => p.label(l),
             Nav::Save => l.t("Save", "Enregistrer"),
@@ -166,10 +171,11 @@ pub enum Task {
     Data,
     Compare,
     Redact,
+    Document,
 }
 
 impl Task {
-    pub const ALL: [Task; 8] = [
+    pub const ALL: [Task; 9] = [
         Task::SaveAs,
         Task::Convert,
         Task::Pdf,
@@ -178,6 +184,7 @@ impl Task {
         Task::Data,
         Task::Compare,
         Task::Redact,
+        Task::Document,
     ];
 
     /// The id of its output ([`Then::Output`]).
@@ -191,6 +198,7 @@ impl Task {
             Task::Data => "data_setting",
             Task::Compare => "compare",
             Task::Redact => "redact",
+            Task::Document => "document",
         }
     }
 
@@ -204,6 +212,7 @@ impl Task {
             Task::Data => l.t("Export data setting", "Paramètre d'export des données"),
             Task::Compare => l.t("Compare with another file", "Comparer avec un autre fichier"),
             Task::Redact => l.t("Redact a copy for sharing", "Copie anonymisée à partager"),
+            Task::Document => l.t("Document the model", "Documenter le modèle"),
         }
     }
 
@@ -217,6 +226,7 @@ impl Task {
             Task::Data => Icon::Settings,
             Task::Compare => Icon::Copy,
             Task::Redact => Icon::Lock,
+            Task::Document => Icon::List,
         }
     }
 }
@@ -240,6 +250,8 @@ pub struct Backstage {
     pub new_name: Option<String>,
     /// New from a template: the template picked.
     pub template: Option<PathBuf>,
+    /// New › Report templates: the category shown (`None`: all; [`crate::template_gallery`]).
+    pub template_category: Option<&'static str>,
     /// Export to PDF: which pages (`all`, `current` or `range`), the range typed, hidden pages.
     pub pdf_pages: &'static str,
     pub pdf_range: String,
@@ -250,6 +262,12 @@ pub struct Backstage {
     pub pdf_contrast: Option<bool>,
     /// Redact a copy: replace the stored text values too (`file.redact {data}`).
     pub redact_data: bool,
+    /// Document the model: the format (an id of [`DOC_FORMATS`]), where each object is used,
+    /// hidden objects, and the Power Query text (`full`, `redact` or `omit`; `model.document`).
+    pub doc_format: &'static str,
+    pub doc_usage: bool,
+    pub doc_hidden: bool,
+    pub doc_m: &'static str,
 }
 
 impl Backstage {
@@ -264,12 +282,17 @@ impl Backstage {
             target: String::new(),
             new_name: None,
             template: None,
+            template_category: None,
             pdf_pages: "all",
             pdf_range: String::new(),
             pdf_hidden: false,
             pdf_archive: false,
             pdf_contrast: None,
             redact_data: false,
+            doc_format: "html",
+            doc_usage: true,
+            doc_hidden: true,
+            doc_m: "full",
         }
     }
 
@@ -374,14 +397,15 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     }
     let mut out = Outcome::default();
     let all = entries(has_doc);
+    let nav_w = nav_width(ui.ctx(), &all, l);
     egui::Panel::left("bicraft-backstage-nav")
-        .exact_size(NAV_W)
+        .exact_size(nav_w)
         .resizable(false)
         .frame(egui::Frame::NONE.fill(t.chrome))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             if has_doc {
-                let (r, resp) = ui.allocate_exact_size(vec2(NAV_W, BACK_H), Sense::click());
+                let (r, resp) = ui.allocate_exact_size(vec2(nav_w, BACK_H), Sense::click());
                 let label = l.t("Back", "Retour");
                 resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
                 let c = pos2(r.left() + 26.0, r.center().y);
@@ -403,9 +427,9 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             }
             for (i, nav) in all.iter().enumerate() {
                 if i == 2 {
-                    separator(ui, &t);
+                    separator(ui, &t, nav_w);
                 }
-                if nav_item(ui, *nav, &bs, i, &t, l).clicked() {
+                if nav_item(ui, *nav, &bs, i, &t, l, nav_w).clicked() {
                     bs.focus = None;
                     match act(app, &mut bs, *nav) {
                         None => out.close = true,
@@ -469,8 +493,31 @@ pub fn show(app: &mut App, ui: &mut Ui) {
 
 // ---------------------------------------------------------------- side menu
 
-fn nav_item(ui: &mut Ui, nav: Nav, bs: &Backstage, index: usize, t: &Tokens, l: Lang) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(NAV_W, ITEM_H), Sense::click());
+/// The side menu's width: [`NAV_W`], or wider when a label (bold, as when selected) would not fit,
+/// as French's "Options et paramètres" does.
+pub(crate) fn nav_width(ctx: &egui::Context, all: &[Nav], l: Lang) -> f32 {
+    let widest = ctx.fonts_mut(|f| {
+        all.iter()
+            .map(|n| {
+                f.layout_no_wrap(n.label(l).to_string(), theme::bold(13.0), egui::Color32::WHITE)
+                    .size()
+                    .x
+            })
+            .fold(0.0_f32, f32::max)
+    });
+    NAV_W.max((LABEL_X + widest + LABEL_PAD).ceil())
+}
+
+fn nav_item(
+    ui: &mut Ui,
+    nav: Nav,
+    bs: &Backstage,
+    index: usize,
+    t: &Tokens,
+    l: Lang,
+    width: f32,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, ITEM_H), Sense::click());
     let selected = nav == Nav::Page(bs.page);
     let label = nav.label(l);
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, label));
@@ -517,8 +564,8 @@ fn nav_item(ui: &mut Ui, nav: Nav, bs: &Backstage, index: usize, t: &Tokens, l: 
     resp
 }
 
-fn separator(ui: &mut Ui, t: &Tokens) {
-    let (rect, _) = ui.allocate_exact_size(vec2(NAV_W, 13.0), Sense::hover());
+fn separator(ui: &mut Ui, t: &Tokens, width: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 13.0), Sense::hover());
     let y = rect.center().y;
     ui.painter().line_segment(
         [pos2(rect.left() + 20.0, y), pos2(rect.right() - 14.0, y)],
@@ -947,7 +994,7 @@ fn new_tile(ui: &mut Ui, label: &str, template: bool) -> egui::Response {
 // ---------------------------------------------------------------- pages
 
 /// Home: the BIcraft mark, New (a blank PBIP project, or one from a template report), Open and
-/// Connect, and the recent files with a search box. The same page is the start screen.
+/// Connect, the recent files with a search box, then the built-in report templates. The same page is the start screen.
 fn home(app: &mut App, ui: &mut Ui, bs: &mut Backstage, out: &mut Outcome) {
     let l = app.lang;
     let t = Tokens::of(app.prefs.theme);
@@ -1048,6 +1095,9 @@ fn home(app: &mut App, ui: &mut Ui, bs: &mut Backstage, out: &mut Outcome) {
             }
         });
     }
+    // the built-in report templates come last: recovery and the recent files stay in view
+    ui.add_space(18.0);
+    crate::template_gallery::section(app, ui, &mut bs.template_category);
 }
 
 /// Open: Recent, Browse and Servers on the left; the chosen place on the right. The desktop's
@@ -1574,6 +1624,7 @@ fn export(app: &mut App, ui: &mut Ui, bs: &mut Backstage) {
                     }
                 }
                 Task::Redact => redact(app, ui, bs, &path, dirty),
+                Task::Document => document(app, ui, bs, &path),
                 Task::Render => {
                     let names = app.page_names();
                     let page = names.get(app.active_page()).cloned();
@@ -1674,6 +1725,104 @@ fn redact(app: &mut App, ui: &mut Ui, bs: &mut Backstage, path: &str, dirty: boo
     ) {
         let then = exported(app, Task::Redact, &to);
         app.run(actions::file_redact(path, &to, bs.redact_data), then);
+    }
+}
+
+/// The formats of Document the model: (id, extension, English label, French label); `folder`
+/// is Markdown written as a folder (`model.document {split}`), on the desktop only.
+pub const DOC_FORMATS: [(&str, &str, &str, &str); 4] = [
+    (
+        "html",
+        "html",
+        "Web page: one file with contents and search",
+        "Page web : un fichier avec sommaire et recherche",
+    ),
+    ("markdown", "md", "Markdown: one file", "Markdown : un fichier"),
+    (
+        "folder",
+        "md",
+        "Markdown: a folder with a file per table",
+        "Markdown : un dossier avec un fichier par table",
+    ),
+    (
+        "xlsx",
+        "xlsx",
+        "Excel workbook: a sheet per kind of object",
+        "Classeur Excel : une feuille par type d'objet",
+    ),
+];
+
+/// Document the model (`model.document`): a data dictionary of the open model (tables, columns,
+/// measures, relationships, hierarchies, roles, calculation groups, perspectives, translations,
+/// queries) with where each object is used, as a web page, Markdown or an Excel workbook.
+fn document(app: &mut App, ui: &mut Ui, bs: &mut Backstage, path: &str) {
+    let l = app.lang;
+    dim(ui, l.t(
+        "Writes a data dictionary of the open model, unsaved edits included: tables, columns, measures, relationships, hierarchies, roles, calculation groups, perspectives, translations and queries, with where each one is used in the report and the model.",
+        "Écrit un dictionnaire de données du modèle ouvert, modifications non enregistrées comprises : tables, colonnes, mesures, relations, hiérarchies, rôles, groupes de calcul, perspectives, traductions et requêtes, avec l'endroit où chacun est utilisé dans le rapport et le modèle.",
+    ));
+    ui.add_space(8.0);
+    // a folder cannot be downloaded: the browser writes one file
+    let folders = app.shell.download.is_none();
+    if !folders && bs.doc_format == "folder" {
+        bs.doc_format = "markdown";
+    }
+    ui.label(RichText::new(l.t("Format", "Format")).strong());
+    for (id, _, en, fr) in DOC_FORMATS {
+        if id == "folder" && !folders {
+            continue;
+        }
+        if ui.radio_value(&mut bs.doc_format, id, l.t(en, fr)).changed() {
+            bs.target.clear();
+        }
+    }
+    ui.add_space(6.0);
+    ui.checkbox(
+        &mut bs.doc_usage,
+        l.t(
+            "Say where each object is used (visuals, filters, bookmarks, row filters, other DAX)",
+            "Indiquer où chaque objet est utilisé (visuels, filtres, signets, filtres de lignes, autre DAX)",
+        ),
+    );
+    ui.checkbox(
+        &mut bs.doc_hidden,
+        l.t("Include hidden objects", "Inclure les objets masqués"),
+    );
+    ui.add_space(6.0);
+    ui.label(RichText::new(l.t("Power Query text", "Texte Power Query")).strong());
+    ui.radio_value(&mut bs.doc_m, "full", l.t("As it is", "Tel quel"));
+    ui.radio_value(
+        &mut bs.doc_m,
+        "redact",
+        l.t(
+            "Servers, databases, paths and URLs replaced by placeholders",
+            "Serveurs, bases, chemins et URL remplacés par des valeurs de remplacement",
+        ),
+    );
+    ui.radio_value(&mut bs.doc_m, "omit", l.t("Left out", "Omis"));
+    ui.add_space(8.0);
+    let ext = DOC_FORMATS
+        .iter()
+        .find(|f| f.0 == bs.doc_format)
+        .map_or("html", |f| f.1);
+    if let Some(to) = target(app, bs, ui, &default_name(path, ext, " (documentation)"), &[ext]) {
+        let split = bs.doc_format == "folder";
+        // a folder is named after the file picked, without its extension
+        let to = if split {
+            to.strip_suffix(".md").unwrap_or(&to).to_string()
+        } else {
+            to
+        };
+        let format = if split { "markdown" } else { bs.doc_format };
+        let then = if split {
+            Then::Output(Task::Document.id())
+        } else {
+            exported(app, Task::Document, &to)
+        };
+        app.run(
+            actions::model_document(&to, format, split, bs.doc_usage, bs.doc_hidden, bs.doc_m),
+            then,
+        );
     }
 }
 
@@ -1958,6 +2107,21 @@ fn output(app: &App, ui: &mut Ui, task: Task) {
                         ui.label(l.t(
                             "Opened in your PDF application: print it from there.",
                             "Ouvert dans votre application PDF : imprimez-le depuis celle-ci.",
+                        ));
+                    }
+                    // Document the model: what the document holds
+                    if let Some(c) = v.get("counts").filter(|c| c.get("measures").is_some()) {
+                        let n = |k: &str| c.get(k).and_then(Value::as_u64).unwrap_or(0);
+                        ui.label(format!(
+                            "{} {} · {} {} · {} {} · {} {}",
+                            n("tables"),
+                            l.t("tables", "tables"),
+                            n("columns"),
+                            l.t("columns", "colonnes"),
+                            n("measures"),
+                            l.t("measures", "mesures"),
+                            n("relationships"),
+                            l.t("relationships", "relations"),
                         ));
                     }
                     // Redact a copy: what was replaced, and the check of the written bytes
