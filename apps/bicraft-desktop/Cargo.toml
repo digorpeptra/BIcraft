@@ -24,7 +24,7 @@ bicraft-ui.workspace = true
 serde_json.workspace = true
 # The window: egui/eframe with the wgpu backend, the versions DeckCraft uses (MIT OR Apache-2.0).
 # `clipboard`: copy, cut and paste in text fields through egui-winit (a feature of its own since 0.37).
-eframe = { version = "0.37", default-features = false, features = ["default_fonts", "wgpu", "accesskit", "clipboard", "links", "wayland", "x11"] }
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "wgpu", "accesskit", "clipboard", "links", "wayland", "x11"] }
 egui = "0.37"
 # The OS language for the UI (MIT OR Apache-2.0; its platform calls are the crate's own).
 sys-locale = "0.3"
