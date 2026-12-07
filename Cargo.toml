@@ -84,7 +84,7 @@ jiff = { version = "1", default-features = false, features = ["std"] }
 # Test-only SQLite oracle (crates/sqlite and crates/metadata dev-dependencies): real SQLite,
 # compiled from the bundled amalgamation, writes the fixtures and checks the writer's files.
 # Never a normal dependency: BIcraft's own SQLite reader and writer stay pure Rust.
-rusqlite = { version = "0.41", default-features = false, features = ["bundled"] }
+rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
