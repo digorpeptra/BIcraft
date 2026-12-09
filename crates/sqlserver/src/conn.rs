@@ -48,7 +48,17 @@ pub struct Conn {
     stream: StreamOwned<ClientConnection, TcpStream>,
     packet_size: usize,
     max_value: usize,
+    /// How long a read or a write waits, outside a liveness check.
+    command_timeout: Duration,
+    /// The last answer was read to its end without an error and nothing was sent since: the
+    /// connection waits for a batch and may be reused (`bicraft_data::pool`).
+    idle: bool,
+    /// A transaction was begun and not ended (`ENVCHANGE`).
+    in_transaction: bool,
 }
+
+/// The batch that checks an idle connection still answers.
+pub const PING: &str = "SELECT 1";
 
 /// The connection, or where the server sends the client instead (Azure SQL's redirect).
 pub enum Opened {
@@ -214,6 +224,9 @@ pub fn open(t: &Target<'_>) -> Result<Opened, ConnectError> {
         stream,
         packet_size: size,
         max_value: t.max_value,
+        command_timeout: t.command_timeout,
+        idle: true,
+        in_transaction: false,
     })))
 }
 
@@ -229,6 +242,7 @@ impl Conn {
     /// Runs `sql` and reads its first result set: at most `max_rows` rows (more is
     /// [`ConnectErrorKind::Limit`], and the connection must be dropped).
     pub fn query(&mut self, sql: &str, max_rows: usize) -> Result<ResultSet, ConnectError> {
+        self.idle = false;
         packet::write_message(&mut self.stream, SQL_BATCH, &login::batch(sql), self.packet_size)
             .map_err(|e| io_error(&e))?;
         let msg = packet::Message::new(&mut self.stream, &[REPLY], u64::MAX);
@@ -256,12 +270,43 @@ impl Conn {
                 Token::Error(m) if m.class > 10 => {
                     error.get_or_insert(m);
                 }
+                Token::Transaction(open) => self.in_transaction = open,
                 _ => {}
             }
         }
         match error {
             Some(e) => Err(server_error(&e)),
-            None => Ok(out),
+            None => {
+                self.idle = !self.in_transaction;
+                Ok(out)
+            }
         }
+    }
+
+    /// Whether the connection waits for a batch outside a transaction, its last answer read to
+    /// the end without an error.
+    pub fn is_idle(&self) -> bool {
+        self.idle
+    }
+
+    /// Bounds how long a read or a write waits: `bound`, or the command timeout when `None`.
+    pub fn bound_wait(&mut self, bound: Option<Duration>) -> Result<(), ConnectError> {
+        let t = Some(bound.unwrap_or(self.command_timeout));
+        let tcp = &self.stream.sock;
+        tcp.set_read_timeout(t)
+            .and_then(|()| tcp.set_write_timeout(t))
+            .map_err(|e| io_error(&e))
+    }
+
+    /// Checks that an idle connection still answers: [`PING`], whose answer is one row.
+    /// Anything else (a closed connection, an error) is an error, and the connection is not
+    /// used.
+    pub fn ping(&mut self) -> Result<(), ConnectError> {
+        let r = self.query(PING, 1)?;
+        if r.rows.len() != 1 {
+            self.idle = false;
+            return Err(protocol("an unexpected answer to the liveness check"));
+        }
+        Ok(())
     }
 }

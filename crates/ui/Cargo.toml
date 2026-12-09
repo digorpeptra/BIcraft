@@ -9,6 +9,9 @@ rust-version.workspace = true
 
 [dependencies]
 bicraft-render.workspace = true
+# The start screen says where settings live (the desktop's portable mode, bicraft_env::Placement);
+# `BICRAFT_BLESS=1` rewrites the generated command table (registry_tests.rs).
+bicraft-env.workspace = true
 # The Format visual tab's cards are generated from the catalog of visual types and their
 # formatting objects (format_pane.rs), so a card exists only for a type that has the object.
 bicraft-visuals.workspace = true
@@ -26,14 +29,12 @@ serde_json.workspace = true
 # The UI toolkit, the version DeckCraft uses (MIT OR Apache-2.0); `default_fonts` brings the
 # fallback faces (Hack, Ubuntu Light; crates/ui/src/fonts.rs), `monochrome_emoji_fonts` Noto Emoji and
 # the emoji icon font, which egui 0.37 no longer embeds by default.
-egui = { version = "0.37", default-features = false, features = ["default_fonts", "monochrome_emoji_fonts"] }
+egui = { version = "0.38", default-features = false, features = ["default_fonts", "monochrome_emoji_fonts"] }
 # Screenshots of the control channel encoded as PNG (the encoder bicraft-render already uses; BSD-3-Clause).
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "png-format"] }
 
 [dev-dependencies]
-egui_kittest = "0.37"
-# `BICRAFT_BLESS=1` rewrites the generated command table (registry_tests.rs).
-bicraft-env.workspace = true
+egui_kittest = "0.38"
 # The speed tests' memory figures on Linux (speed_ui_tests.rs).
 bicraft-mem.workspace = true
 # Tests build real snapshots with an engine session (never a normal dependency: the crate builds
@@ -52,7 +53,7 @@ bicraft-mysql = { workspace = true, features = ["fake-server"] }
 # The test HTTP server of the Web and OData source tests (get_data_ui_tests.rs).
 bicraft-webdata = { workspace = true, features = ["fake-server"] }
 # Reads the cmaps of the app's fonts (every character of the UI has a glyph).
-skrifa = { version = "0.44", default-features = false, features = ["std"] }
+skrifa = { version = "0.49", default-features = false, features = ["std"] }
 
 [lints]
 workspace = true

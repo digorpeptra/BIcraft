@@ -78,7 +78,8 @@ pub(crate) fn d3_increment(span: f64, m: f64) -> f64 {
 /// BIcraft's fit to 15 value axes captured in Desktop 2.158 (docs/render.md "Cartesian charts"):
 /// the domain is made nice with [`d3_step`] for 3, 5 or 8 intervals by
 /// axis length (a vertical axis under 150 / 300 px, a horizontal one under 300 / 500 px); the
-/// ticks are [`d3_increment`] for 2, 3 or 5 intervals of that domain. The axis' own start and end
+/// ticks are [`d3_increment`] for 3 or 5 intervals of that domain, and [`d3_step`] for 2 (the
+/// short axes, refitted on Desktop 2.160's line axes). The axis' own start and end
 /// (`ax.min` / `ax.max`) replace the domain ends; log axes keep [`crate::charts::value_scale`].
 pub(crate) fn scale(lo: f64, hi: f64, len: f32, vertical: bool, _px: f32, ax: Option<&Axis>) -> Ticks {
     if let Some(a) = ax
@@ -146,7 +147,15 @@ pub(crate) fn scale(lo: f64, hi: f64, len: f32, vertical: bool, _px: f32, ax: Op
     } else {
         5.0
     };
-    let st = d3_increment(b - a, mt).max(sd);
+    // a short axis (two intervals) takes d3's error-threshold step, sparser for some spans: Power
+    // BI Desktop 2.160.1151.0 drew 50 and 100 on line axes from 40, 45, 50 or 55 to 100 (300 x
+    // 170 px), where the increment gives 40 to 100 by 20
+    let st = if mt < 3.0 {
+        d3_step(b - a, mt)
+    } else {
+        d3_increment(b - a, mt)
+    }
+    .max(sd);
     let mut ticks = Vec::new();
     let first = (a / st - 1e-9).ceil() * st;
     for i in 0..=60 {
@@ -178,7 +187,9 @@ pub(crate) fn axis_unit(tk: &Ticks, units: Option<f64>) -> f64 {
         _ if m >= 1e11 => 1e12,
         _ if m >= 1e8 => 1e9,
         _ if m >= 1e5 => 1e6,
-        _ if m >= 1e4 => 1e3,
+        // Power BI Desktop 2.160.1233.0 (2026-12-08): plain up to an axis of 2,000, thousands
+        // from 2,500 on
+        _ if m > 2e3 => 1e3,
         _ => 1.0,
     }
 }
@@ -408,13 +419,10 @@ pub(crate) fn cat_labels(
         .take(400)
         .map(|c| words_wrap(ctx, c, fit_w, px).filter(|l| l.len() <= max_lines))
         .collect();
-    if let Some(mut w) = wrapped {
+    if let Some(w) = wrapped {
+        // each label breaks only where it does not fit: Power BI Desktop 2.160.1233.0 kept "Jul
+        // 25" on one line next to "Aug" over "25" (Desktop 2.158 broke them alike)
         let lines = w.iter().map(Vec::len).max().unwrap_or(1).max(1);
-        // one breaking decision for the whole axis: a label that would fit on fewer lines is
-        // broken at its widest line's middle space too ("Jul 25" over two lines like "Sep 25")
-        for l in &mut w {
-            while l.len() < lines && split_widest(ctx, l, px) {}
-        }
         return CatLabels {
             mode: CatMode::Wrap(w),
             h: flat_h + (lines - 1) as f32 * (lh + 5.0),
@@ -439,38 +447,6 @@ pub(crate) fn cat_labels(
         len,
         px,
     }
-}
-
-/// Breaks the widest line of `lines` that has a space at the space nearest its middle; false
-/// when no line has one.
-fn split_widest(ctx: &Ctx<'_>, lines: &mut Vec<String>, px: f32) -> bool {
-    let Some((i, _)) = lines
-        .iter()
-        .enumerate()
-        .filter(|(_, l)| l.trim().contains(' '))
-        .map(|(i, l)| (i, tw(ctx, l, px)))
-        .max_by(|a, b| a.1.total_cmp(&b.1))
-    else {
-        return false;
-    };
-    let Some(line) = lines.get(i).map(|l| l.trim().to_string()) else {
-        return false;
-    };
-    let mid = line.len() / 2;
-    let Some(at) = line
-        .match_indices(' ')
-        .map(|(k, _)| k)
-        .min_by_key(|k| k.abs_diff(mid))
-    else {
-        return false;
-    };
-    let (a, b) = line.split_at(at);
-    let (a, b) = (a.trim_end().to_string(), b.trim_start().to_string());
-    if a.is_empty() || b.is_empty() {
-        return false;
-    }
-    lines.splice(i..=i, [a, b]);
-    true
 }
 
 /// The flat labels of a time axis' ticks, the widest `widest` px.
@@ -557,12 +533,35 @@ pub(crate) struct LabelStyle {
     pub show: bool,
     pub pos: Option<LabelPos>,
     pub color: Option<Rgb>,
-    /// The colour is the series' own (`series_labels`): drawn as set, inside bars too.
-    pub own_color: bool,
     pub units: Option<f64>,
     pub precision: Option<usize>,
     pub background: Option<(Rgb, f32)>,
     pub px: Option<f32>,
+    /// The labels' font family as set (`font_family`, a CSS family list), else Desktop's default
+    /// label font.
+    pub family: Option<String>,
+}
+
+/// The least height of a stacked segment that gets its inside label, for a label of `px`
+/// pixels: the label's text box. Power BI Desktop 2.160.1151.0 (2026-12-04) labelled a stacked
+/// segment at least about 1.0 times the font size high in its default label font and 1.3 times
+/// in Segoe UI (no label on a 14 px segment with 12 px Segoe UI labels, nor on a 13 px one in the
+/// finance template's Segoe UI bridge chart). A list whose first family is not Segoe UI takes the
+/// default label font's rule (BIcraft's choice: other fonts were not compared).
+pub(crate) fn min_segment(st: &LabelStyle, px: f32) -> f32 {
+    let first = st
+        .family
+        .as_deref()
+        .and_then(|f| f.split(',').next())
+        .map(|f| {
+            f.trim()
+                .trim_matches(|c| c == '\'' || c == '"')
+                .trim()
+                .to_ascii_lowercase()
+        })
+        .unwrap_or_default();
+    let segoe = first.starts_with("segoe") || first.starts_with("wf_segoe");
+    px * if segoe { 1.3 } else { 1.0 }
 }
 
 fn merge_label(st: &mut LabelStyle, l: &Value) {
@@ -590,6 +589,10 @@ fn merge_label(st: &mut LabelStyle, l: &Value) {
     if let Some(p) = fin(get(l, "font_size")) {
         st.px = Some(clampf(p as f32, 6.0, 40.0) * crate::data::PT);
     }
+    let fam = sk(l, "font_family");
+    if !fam.trim().is_empty() {
+        st.family = Some(fam.chars().take(200).collect());
+    }
     if let Some(on) = get(l, "background").as_bool() {
         if on {
             let c = Rgb::from_value(get(l, "background_color"))
@@ -608,11 +611,11 @@ fn base_style(f: &Fmt) -> LabelStyle {
         show: f.labels == Some(true),
         pos: None,
         color: None,
-        own_color: false,
         units: None,
         precision: None,
         background: None,
         px: None,
+        family: None,
     }
 }
 
@@ -632,7 +635,6 @@ pub(crate) fn label_styles(f: &Fmt, ser: &[&Series]) -> Vec<LabelStyle> {
                 let col = get(e, "column").as_u64().map(|c| c as usize);
                 if col.is_some() && col == s.j {
                     merge_label(&mut st, e);
-                    st.own_color |= Rgb::from_value(get(e, "color")).is_some();
                 }
             }
             st
@@ -666,26 +668,12 @@ pub(crate) struct Label {
     pub px: f32,
 }
 
-/// An inside label's colour: a series' own colour as set; the visual's or theme's when it reads
-/// on the bar; else (automatic) whichever of white and ink contrasts more with the bar (Desktop
-/// keeps inside labels legible over a theme's grey).
-pub(crate) fn inside_color(st: &LabelStyle, bar: Rgb) -> Rgb {
-    match st.color {
-        Some(c) if st.own_color => c,
-        Some(c) if (c.lum() - bar.lum()).abs() >= 0.35 => c,
-        _ => {
-            let ink = Rgb(0x25, 0x24, 0x23);
-            let ratio = |a: Rgb, b: Rgb| {
-                let (x, y) = (a.lum().max(b.lum()), a.lum().min(b.lum()));
-                (x + 0.05) / (y + 0.05)
-            };
-            if ratio(bar, ink) >= ratio(bar, Rgb::WHITE) {
-                ink
-            } else {
-                Rgb::WHITE
-            }
-        }
-    }
+/// An inside label's colour: the series' or the visual's colour as set, else white, whatever
+/// the bar's fill. Power BI Desktop 2.160.1233.0 (2026-12-08) drew automatic inside labels of
+/// stacked bars and columns white on 40 fills from #FFFFFF and #FFFF00 to black, and a visual's
+/// `#333333` on black (docs/formats/chart-labels.md).
+pub(crate) fn inside_color(st: &LabelStyle) -> Rgb {
+    st.color.unwrap_or(Rgb::WHITE)
 }
 
 pub(crate) fn draw_labels(cv: &mut Canvas, ctx: &Ctx<'_>, labels: &[Label]) {
@@ -740,14 +728,16 @@ pub(crate) struct LineStyle {
     pub show: bool,
 }
 
-fn merge_line(st: &mut LineStyle, l: &Value, style: &mut String) {
+/// `own_marker`: whether the entry's `show_marker` counts (not for a series' entry when the
+/// visual has one line measure, see [`line_styles`]).
+fn merge_line(st: &mut LineStyle, l: &Value, style: &mut String, own_marker: bool) {
     if let Some(w) = fin(get(l, "width")) {
         st.width = clampf(w as f32, 0.5, 10.0);
     }
     if !sk(l, "style").is_empty() {
         *style = sk(l, "style").to_ascii_lowercase();
     }
-    if let Some(b) = get(l, "show_marker").as_bool() {
+    if let Some(b) = get(l, "show_marker").as_bool().filter(|_| own_marker) {
         st.marker = b.then_some(st.marker.unwrap_or(0.0));
     }
     if let Some(s) = fin(get(l, "marker_size"))
@@ -763,8 +753,16 @@ fn merge_line(st: &mut LineStyle, l: &Value, style: &mut String) {
     }
 }
 
-/// The line style of every series.
-pub(crate) fn line_styles(f: &Fmt, ser: &[&Series]) -> Vec<LineStyle> {
+/// The line style of every series. A series' own `show_marker` counts only when the visual has
+/// more than one line measure (`lines`: the columns of its line series): Power BI Desktop
+/// 2.160.1233.0 (2026-12-08) drew markers by a `metadata` selector on line charts of two
+/// measures and combos of two lines, and ignored it on a visual's only line (a line chart of one
+/// measure, a combo of one line), where only the visual's `showMarker` counts.
+pub(crate) fn line_styles(f: &Fmt, ser: &[&Series], lines: &[Option<usize>]) -> Vec<LineStyle> {
+    let mut cols: Vec<usize> = lines.iter().flatten().copied().collect();
+    cols.sort_unstable();
+    cols.dedup();
+    let series_markers = cols.len() > 1;
     let mut base = LineStyle {
         width: 2.0,
         dash: None,
@@ -773,7 +771,7 @@ pub(crate) fn line_styles(f: &Fmt, ser: &[&Series]) -> Vec<LineStyle> {
         show: true,
     };
     let mut style = String::new();
-    merge_line(&mut base, get(&f.raw, "lines"), &mut style);
+    merge_line(&mut base, get(&f.raw, "lines"), &mut style, true);
     let per = crate::data::arr(get(&f.raw, "series_lines"));
     ser.iter()
         .map(|s| {
@@ -782,7 +780,7 @@ pub(crate) fn line_styles(f: &Fmt, ser: &[&Series]) -> Vec<LineStyle> {
             for e in per.iter().take(60) {
                 let col = get(e, "column").as_u64().map(|c| c as usize);
                 if col.is_some() && col == s.j {
-                    merge_line(&mut st, e, &mut sty);
+                    merge_line(&mut st, e, &mut sty, series_markers);
                 }
             }
             let w = st.width;
@@ -845,6 +843,41 @@ mod tests {
         assert!(t.hi > t.lo && !t.ticks.is_empty());
         let t = scale(5.0, 5.0, 100.0, true, px, None);
         assert!(t.hi > t.lo);
+    }
+
+    #[test]
+    fn a_segment_label_needs_the_text_box_of_the_first_family() {
+        let least = |family: Option<&str>| {
+            let st = LabelStyle {
+                show: true,
+                pos: None,
+                color: None,
+                units: None,
+                precision: None,
+                background: None,
+                px: None,
+                family: family.map(str::to_string),
+            };
+            min_segment(&st, 12.0)
+        };
+        let segoe = least(Some("Segoe UI"));
+        let default = least(None);
+        assert!(segoe > 14.0 && default < 13.0, "{segoe} {default}");
+        for f in [
+            "'Segoe UI', wf_segoe-ui_normal, helvetica",
+            "Segoe UI Semibold",
+            "wf_segoe-ui_light",
+        ] {
+            assert_eq!(least(Some(f)), segoe, "{f}");
+        }
+        for f in [
+            "wf_standard-font, helvetica, arial",
+            "Arial, 'Segoe UI'",
+            "DIN",
+            "",
+        ] {
+            assert_eq!(least(Some(f)), default, "{f}");
+        }
     }
 
     #[test]

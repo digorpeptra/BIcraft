@@ -74,6 +74,7 @@
 //! bicraft-cli setup doctor [--client ID]... [--json]       # handshake + registration check
 //! bicraft-cli licenses                                    # licence and third-party notices
 //! bicraft-cli build-info                                  # version, commit, embedded browser app (JSON)
+//! bicraft-cli folders                                     # where settings, state and cache live (JSON)
 //! bicraft-cli --version | help
 //! ```
 //!
@@ -251,6 +252,7 @@ const USAGE: &str = "usage: bicraft-cli commands [FILTER]
        bicraft-cli setup doctor [--client ID]... [--json]
        bicraft-cli licenses                 (licence and third-party notices, plain text)
        bicraft-cli build-info               (JSON: version, commit, whether the browser app is embedded)
+       bicraft-cli folders                  (JSON: where settings, state and cache live; portable mode)
        bicraft-cli --version | help
 
 Exit codes: 0 success/valid, 1 invalid or a command failed, 2 usage or I/O error.";
@@ -325,6 +327,29 @@ fn build_info() -> String {
     .to_string()
 }
 
+/// `bicraft-cli folders`: where this copy keeps its settings, state and cache: a `data` folder next
+/// to the executable in portable mode (a `portable` file there), else the user's own folders.
+fn folders() -> String {
+    let p = bicraft_env::placement();
+    let (placement, data_root) = match p {
+        bicraft_env::Placement::PerUser => ("per-user", None),
+        bicraft_env::Placement::Portable { root } => ("portable", Some(root)),
+        bicraft_env::Placement::PortableUnwritable { root } => ("portable-unwritable", Some(root)),
+    };
+    let dir = |f| bicraft_env::app_dir(f).map(|d| d.display().to_string());
+    serde_json::json!({
+        "portable": matches!(p, bicraft_env::Placement::Portable { .. }),
+        "placement": placement,
+        "data_root": data_root.map(|r| r.display().to_string()),
+        "note": p.note(),
+        "config": dir(bicraft_env::Folder::Config),
+        "state": dir(bicraft_env::Folder::State),
+        "cache": dir(bicraft_env::Folder::Cache),
+        "recovery": bicraft_engine::RecoveryConfig::default_dir().map(|d| d.display().to_string()),
+    })
+    .to_string()
+}
+
 /// The machine's time zone, read at each evaluation (daylight saving included).
 pub(crate) fn machine_clock() -> bicraft_engine::LocalClock {
     bicraft_engine::LocalClock::Zone(std::sync::Arc::new(
@@ -346,6 +371,10 @@ fn dispatch(args: &[String]) -> u8 {
         }
         Some("build-info") => no_more(rest).map(|()| {
             outln!("{}", build_info());
+            OK
+        }),
+        Some("folders") => no_more(rest).map(|()| {
+            outln!("{}", folders());
             OK
         }),
         Some("licenses") => no_more(rest).map(|()| {

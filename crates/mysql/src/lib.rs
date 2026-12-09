@@ -45,13 +45,47 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bicraft_data::connect::{
-    Arg, Chunks, ConnectError, ConnectErrorKind, Connector, NavEntry, RemoteColumn, RemoteQuery, RemoteRows,
-    RemoteValue, Source,
+    Arg, Chunks, ColumnChunks, ConnectError, ConnectErrorKind, Connector, NavEntry, RemoteColumn,
+    RemoteQuery, RemoteRows, RemoteValue, Source,
 };
 use rustls::ClientConfig;
 
 use crate::conn::{Conn, ResultSet};
 use crate::types::ReadOptions;
+
+/// Idle MySQL connections shared by the connectors of one session (`bicraft_data::pool`):
+/// cloning shares them. A connection goes back when its last answer was read to the end
+/// without an error outside a transaction, never one of a native query, and answers `COM_PING`
+/// before reuse.
+#[derive(Clone, Default, Debug)]
+pub struct Pool(bicraft_data::pool::Pool<Conn>);
+
+impl Pool {
+    /// A pool whose liveness check waits at most `check`
+    /// (`bicraft_data::pool::CHECK_TIMEOUT` by default; tests shorten it).
+    pub fn with_check_timeout(check: Duration) -> Self {
+        Self(bicraft_data::pool::Pool::with_check_timeout(check))
+    }
+
+    /// How many connections wait in the pool.
+    pub fn idle_count(&self) -> usize {
+        self.0.idle_count()
+    }
+}
+
+impl bicraft_data::pool::Pooled for Conn {
+    fn is_idle(&self) -> bool {
+        Conn::is_idle(self)
+    }
+
+    fn ping(&mut self) -> Result<(), ConnectError> {
+        Conn::ping(self)
+    }
+
+    fn bound_wait(&mut self, bound: Option<Duration>) -> Result<(), ConnectError> {
+        Conn::bound_wait(self, bound)
+    }
+}
 
 /// The environment variables the engine's default credential provider and [`Settings::from_env`]
 /// read.
@@ -160,6 +194,7 @@ pub struct MySqlConnector {
     credentials: CredentialProvider,
     settings: Settings,
     tls: Mutex<Option<Arc<ClientConfig>>>,
+    pool: Pool,
 }
 
 impl MySqlConnector {
@@ -168,7 +203,16 @@ impl MySqlConnector {
             credentials,
             settings,
             tls: Mutex::new(None),
+            pool: Pool::default(),
         }
+    }
+
+    /// The connector keeping its idle connections in `pool` (shared with the session's other
+    /// connectors) instead of a pool of its own.
+    #[must_use]
+    pub fn with_pool(mut self, pool: Pool) -> Self {
+        self.pool = pool;
+        self
     }
 
     fn tls(&self) -> Result<Option<Arc<ClientConfig>>, ConnectError> {
@@ -299,6 +343,8 @@ impl Connector for MySqlConnector {
             credentials: Arc::clone(&self.credentials),
             tls: self.tls()?,
             conn: None,
+            pool: self.pool.clone(),
+            key: None,
             listing: None,
             tables: HashMap::new(),
         }))
@@ -326,6 +372,10 @@ struct MySqlSource {
     credentials: CredentialProvider,
     tls: Option<Arc<ClientConfig>>,
     conn: Option<Conn>,
+    /// Where `conn` goes when the source is dropped.
+    pool: Pool,
+    /// `conn`'s key in `pool`; `None`: it does not go back (a native query's).
+    key: Option<u64>,
     listing: Option<Vec<Object>>,
     /// Columns of a table by its quoted name.
     tables: HashMap<String, Vec<RemoteColumn>>,
@@ -358,7 +408,27 @@ impl MySqlSource {
                 max_packet: self.settings.max_packet_bytes,
                 max_value: self.settings.max_value_bytes,
             };
-            self.conn = Some(conn::open(&target)?);
+            // a native query may change the session: its connection is its own
+            let key = self.query.is_none().then(|| {
+                let s = &self.settings;
+                self.pool.0.key(&(
+                    (
+                        target.host,
+                        target.port,
+                        target.database,
+                        target.user,
+                        target.password,
+                    ),
+                    (target.tls.is_some(), s.trust_server_certificate, &s.extra_roots),
+                    (target.command_timeout, target.max_packet, target.max_value),
+                ))
+            });
+            let reused = key.and_then(|k| self.pool.0.take(k));
+            self.conn = Some(match reused {
+                Some(c) => c,
+                None => conn::open(&target)?,
+            });
+            self.key = key;
         }
         self.conn
             .as_mut()
@@ -429,6 +499,17 @@ impl MySqlSource {
         Ok(cols)
     }
 
+    /// The statement that reads `q`'s rows: the native query, or the folded one.
+    fn statement(&mut self, q: &RemoteQuery) -> Result<String, ConnectError> {
+        if q.table.is_empty() {
+            return self
+                .query
+                .clone()
+                .ok_or_else(|| unsupported("a MySQL navigation table has no rows"));
+        }
+        self.select(q)
+    }
+
     /// The statement of a folded query, with the tables it joins.
     fn select(&mut self, q: &RemoteQuery) -> Result<String, ConnectError> {
         let name = self.table(&q.table)?;
@@ -440,6 +521,17 @@ impl MySqlSource {
             joined.push((n, c));
         }
         sql::select(q, &name, &cols, &joined).map_err(|e| ConnectError::new(ConnectErrorKind::DataSource, e))
+    }
+}
+
+impl Drop for MySqlSource {
+    /// The connection goes back to the pool when it waits for a statement.
+    fn drop(&mut self) {
+        if let (Some(conn), Some(key)) = (self.conn.take(), self.key)
+            && !std::thread::panicking()
+        {
+            self.pool.0.put(key, conn);
+        }
     }
 }
 
@@ -501,14 +593,7 @@ impl Source for MySqlSource {
         max_rows: usize,
         chunk: &mut dyn FnMut(RemoteRows) -> Result<(), ConnectError>,
     ) -> Result<(), ConnectError> {
-        let text = if q.table.is_empty() {
-            let Some(native) = self.query.clone() else {
-                return Err(unsupported("a MySQL navigation table has no rows"));
-            };
-            native
-        } else {
-            self.select(q)?
-        };
+        let text = self.statement(q)?;
         let read = self.read;
         let mut chunks = Chunks::new(chunk);
         let r = self
@@ -520,6 +605,24 @@ impl Source for MySqlSource {
             self.conn = None;
         }
         chunks.finish(r?)
+    }
+
+    /// Each value of a row decoded from the packet into its column (G139).
+    fn fetch_columns(
+        &mut self,
+        q: &RemoteQuery,
+        max_rows: usize,
+        out: &mut ColumnChunks<'_>,
+    ) -> Result<(), ConnectError> {
+        let text = self.statement(q)?;
+        let read = self.read;
+        let r = self.connect()?.query_columns(&text, max_rows, read, out);
+        if out.failed() || r.as_ref().is_err_and(|e| e.kind != ConnectErrorKind::DataSource) {
+            // a failure other than a server error, or stopped in the middle of an answer: the
+            // connection is not reused
+            self.conn = None;
+        }
+        out.finish(r?)
     }
 
     fn native(&mut self, q: &RemoteQuery) -> Result<Option<String>, ConnectError> {

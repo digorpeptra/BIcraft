@@ -195,10 +195,11 @@ fn frame(h: &Harness<'_, App>) -> (String, Vec<u8>, Vec<u8>) {
                 }
             }
             egui::epaint::Primitive::Callback(_) => meshes.push_str("callback\n"),
+            egui::epaint::Primitive::Clear(r) => meshes.push_str(&format!("clear {r:?}\n")),
         }
     }
     let atlas = h.ctx.fonts(|f| f.image());
-    let atlas: Vec<u8> = atlas.pixels.iter().flat_map(|c| c.to_array()).collect();
+    let atlas: Vec<u8> = atlas.pixels().iter().flat_map(|c| c.to_array()).collect();
     let page = match &h.state().shown {
         Some((_, Ok(img))) => img.rgba.clone(),
         _ => Vec::new(),

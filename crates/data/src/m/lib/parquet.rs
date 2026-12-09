@@ -15,7 +15,7 @@ use crate::m::value::{Column, Facet, Flow, Kind, MType, Num, Res, Value, err, fa
 pub(crate) static FUNCS: &[Builtin] = &[b("Parquet.Document", 1, 2, parquet_document)];
 
 /// Days from 1899-12-30 (M's day 0) to 1970-01-01 (Parquet's).
-const UNIX_DAY: i64 = 25_569;
+pub(crate) const UNIX_DAY: i64 = 25_569;
 
 pub(crate) fn m_type(t: ColumnType) -> MType {
     let num = |f| MType::facet(Kind::Number, f);
@@ -148,6 +148,27 @@ pub(crate) fn open(interp: &Interp, v: &Value) -> Res<bicraft_parquet::Reader<So
             }
         },
         None => Source::Memory(binary(v)?),
+    };
+    match bicraft_parquet::Reader::open(src, &caps(&interp.limits)) {
+        Ok(r) => Ok(r),
+        Err(e) => pq_err(e),
+    }
+}
+
+/// Opens the file a binary value names, for the fast path (`fastparquet`): a file read range by
+/// range, never a binary already in memory (whose bytes the evaluator reads).
+pub(crate) fn open_file(
+    interp: &Interp,
+    path: &std::path::Path,
+) -> Res<bicraft_parquet::Reader<bicraft_parquet::FileSource>> {
+    let src = match bicraft_parquet::FileSource::open(path) {
+        Ok(f) => f,
+        Err(e) => {
+            return err(
+                "DataSource.Error",
+                format!("Could not read file '{}': {e}.", path.display()),
+            );
+        }
     };
     match bicraft_parquet::Reader::open(src, &caps(&interp.limits)) {
         Ok(r) => Ok(r),

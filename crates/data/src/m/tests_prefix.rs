@@ -229,3 +229,99 @@ fn a_workbook_items_first_rows_are_those_of_the_whole_read() {
         }
     }
 }
+
+/// A CSV file for the sort's streamed read (G140): ties in `Amount`, a `Qty` that does not
+/// convert every 1000 rows, quoted names (with the delimiter now and then, and a line break
+/// inside the quotes every 333 rows).
+fn stream_csv(dir: &TempDir) -> String {
+    let mut text = String::from("Id,Name,Amount,Group,Qty\r\n");
+    for i in 1..=CSV_ROWS {
+        let qty = if i % 1000 == 0 {
+            "oops".to_string()
+        } else {
+            format!("{}", i % 50)
+        };
+        let name = if i % 333 == 0 {
+            format!("\"N\n{i}\"")
+        } else if i % 11 == 0 {
+            format!("\"N, {i}\"")
+        } else {
+            format!("N{i}")
+        };
+        text.push_str(&format!("{i},{name},{},G{},{qty}\r\n", (i * 7) % 500, i % 7));
+    }
+    let path = dir.join("stream.csv");
+    std::fs::write(&path, text).unwrap();
+    path.to_string_lossy().replace('\\', "/")
+}
+
+/// The steps of the editor over [`stream_csv`], sorted by `sort`.
+fn stream_query(path: &str, sort: &str) -> String {
+    format!(
+        "let Source = Csv.Document(File.Contents(\"{path}\"), [Delimiter = \",\", Columns = 5, \
+         Encoding = 65001, QuoteStyle = QuoteStyle.Csv]), Promoted = \
+         Table.PromoteHeaders(Source, [PromoteAllScalars = true]), Typed = \
+         Table.TransformColumnTypes(Promoted, {{{{\"Id\", Int64.Type}}, {{\"Amount\", type \
+         number}}, {{\"Qty\", type number}}}}), Filtered = Table.SelectRows(Typed, each [Id] > 300 \
+         and [Group] <> \"G3\"), Added = Table.AddColumn(Filtered, \"Twice\", each [Qty] * 2, type \
+         number), Renamed = Table.RenameColumns(Added, {{\"Name\", \"Label\"}}), Removed = \
+         Table.RemoveColumns(Renamed, {{\"Group\"}}), Sorted = Table.Sort(Removed, {sort}) in Sorted"
+    )
+}
+
+/// The guard of a sort's first rows over a CSV file (G140): the steps' rows are read region by
+/// region, and they are the whole evaluation's rows, error values included.
+#[test]
+fn the_first_rows_of_a_sort_of_a_csv_file_are_those_of_the_whole_read() {
+    let dir = TempDir::new("prefix-sorted-stream");
+    let path = stream_csv(&dir);
+    let mut opts = options(&dir);
+    // under the file's size: the whole read is refused, the streamed one is not
+    opts.limits.max_bytes = 64 << 10;
+    assert!(std::fs::metadata(&path).unwrap().len() > opts.limits.max_bytes as u64);
+    let open = SourceOptions {
+        limits: Limits::default(),
+        ..opts.clone()
+    };
+    for sort in [
+        "{{\"Amount\", Order.Descending}, \"Id\"}",
+        // ties, kept in their input order
+        "{\"Amount\"}",
+        // the rows the file's start gives
+        "\"Id\"",
+    ] {
+        let q = stream_query(&path, sort);
+        let whole = load_m_with(&format!("Table.Buffer({q})"), &opts);
+        assert!(matches!(whole, Err(Error::LimitExceeded(_))), "{whole:?}");
+        for n in [1, 7, 50, 1000] {
+            let first = load_m_counting_errors(&format!("Table.FirstN({q}, {n})"), &opts);
+            let all = load_m_counting_errors(&format!("Table.FirstN(Table.Buffer({q}), {n})"), &open);
+            match (&first, &all) {
+                (Ok(a), Ok(b)) => assert_eq!(a, b, "{sort} (first {n})"),
+                _ => panic!("first rows {first:?}\nwhole {all:?}\n{q} (first {n})"),
+            }
+        }
+        // a value that does not convert stays an error value: counted, not a blank
+        if sort == "\"Id\"" {
+            // the 1000th row's `Qty` is "oops", and so is the `Twice` added from it
+            let (_, errors) = load_m_counting_errors(&format!("Table.FirstN({q}, 1000)"), &opts).unwrap();
+            assert_eq!(errors, vec![0, 0, 0, 1, 1], "{sort}");
+        }
+    }
+    // the columns named by the file's first record, the quoted line breaks read whole
+    let q = format!(
+        "let Source = Csv.Document(File.Contents(\"{path}\"), [Delimiter = \",\", Encoding = \
+         65001, QuoteStyle = QuoteStyle.Csv]), Promoted = Table.PromoteHeaders(Source, \
+         [PromoteAllScalars = true]), Typed = Table.TransformColumnTypes(Promoted, \
+         {{{{\"Id\", Int64.Type}}, {{\"Qty\", type number}}}}), Sorted = \
+         Table.Sort(Typed, {{\"Id\", Order.Descending}}) in Sorted"
+    );
+    for n in [1, 50, 1000] {
+        let first = load_m_counting_errors(&format!("Table.FirstN({q}, {n})"), &opts);
+        let all = load_m_counting_errors(&format!("Table.FirstN(Table.Buffer({q}), {n})"), &open);
+        match (&first, &all) {
+            (Ok(a), Ok(b)) => assert_eq!(a, b, "no Columns (first {n})"),
+            _ => panic!("first rows {first:?}\nwhole {all:?}\n{q} (first {n})"),
+        }
+    }
+}

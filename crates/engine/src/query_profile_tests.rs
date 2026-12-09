@@ -307,6 +307,32 @@ fn date_and_datetime_histograms_have_calendar_bounds_and_text_has_none() {
 }
 
 #[test]
+fn a_duration_column_profiles_as_a_duration_and_its_range_filters_the_step() {
+    let mut s = session();
+    let m = "let Source = #table(type table [D = duration], {{#duration(0, 6, 0, 0)}, {#duration(1, 12, 0, 0)}, {#duration(3, 0, 0, 0)}, {#duration(4, 0, 0, 0)}}) in Source";
+    let v = run(&mut s, "query.profile", json!({"expression": m, "column": "D"}));
+    assert_eq!(col(&v, "D")["data_type"], "double", "{v}");
+    assert_eq!(col(&v, "D")["date_kind"], "duration", "{v}");
+    assert_eq!(v["column"]["date_kind"], "duration", "{v}");
+    // still a number histogram, in days
+    assert_eq!(v["column"]["histogram"]["kind"], "number", "{v}");
+    let b = bins(&v);
+    assert_contiguous(&b);
+    let (from, to, count) = b[1].clone();
+    // the range the editor writes: the histogram's numbers, read as days on a duration column
+    let step = run(
+        &mut s,
+        "query.apply_step",
+        json!({"expression": m, "step": {"kind": "filter_rows", "column": "D",
+            "op": "greater_or_equal", "value": from, "and": {"op": "less", "value": to}}}),
+    );
+    let text = step["expression"].as_str().unwrap();
+    assert!(text.contains("#duration("), "{text}");
+    let p = run(&mut s, "query.preview", json!({"expression": text}));
+    assert_eq!(p["row_count"].as_u64(), Some(count), "{text}");
+}
+
+#[test]
 fn a_histogram_range_filters_the_step_with_one_filter_rows_step() {
     let mut s = session();
     let m = "let Source = Table.FromColumns({List.Numbers(1, 100), List.Transform(List.Numbers(0, 100), \

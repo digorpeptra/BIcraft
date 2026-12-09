@@ -491,6 +491,31 @@ mod tests {
         assert_eq!(back, pkg);
     }
 
+    /// A part deflated in pieces on several threads reads back whole, the same bytes at any
+    /// thread count, and a part of one piece is deflated as without the option.
+    #[test]
+    fn a_part_deflated_in_pieces_reads_back_whole() {
+        // 3.5 pieces of text that repeats across the piece boundaries
+        let data: Vec<u8> = (0..(7 << 19))
+            .map(|i: u32| b"<row r=\"1\"><c><v>42</v></c></row>"[(i % 33) as usize] ^ (i >> 17) as u8)
+            .collect();
+        let mut pkg = Package::default();
+        pkg.put("xl/worksheets/sheet1.xml", data.clone(), false);
+        pkg.put("small.xml", b"<a/>".to_vec(), false);
+        let opts = WriteOptions {
+            parallel: true,
+            ..WriteOptions::default()
+        };
+        let b = pkg.to_bytes_with(&opts).unwrap();
+        let back = Package::read_bytes(&b).unwrap();
+        assert_eq!(back.get("xl/worksheets/sheet1.xml").unwrap().data, data);
+        assert_eq!(back, pkg);
+        assert_eq!(pkg.to_bytes_with(&opts).unwrap(), b, "byte-stable");
+        let mut small = Package::default();
+        small.put("small.xml", b"<a/>".to_vec(), false);
+        assert_eq!(small.to_bytes_with(&opts).unwrap(), small.to_bytes().unwrap());
+    }
+
     #[test]
     fn lookup_is_case_insensitive_like_opc() {
         let mut pkg = Package::default();
@@ -654,7 +679,12 @@ mod tests {
     #[test]
     fn forced_zip64_round_trips() {
         let pkg = sample();
-        let b = pkg.to_bytes_with(&WriteOptions { force_zip64: true }).unwrap();
+        let b = pkg
+            .to_bytes_with(&WriteOptions {
+                force_zip64: true,
+                ..WriteOptions::default()
+            })
+            .unwrap();
         assert_eq!(Package::read_bytes(&b).unwrap(), pkg);
         let central = central_headers(&b, 4);
         for (i, &c) in central.iter().enumerate() {
@@ -747,7 +777,10 @@ mod tests {
     #[test]
     fn hostile_zip64_records_are_errors() {
         let good = sample()
-            .to_bytes_with(&WriteOptions { force_zip64: true })
+            .to_bytes_with(&WriteOptions {
+                force_zip64: true,
+                ..WriteOptions::default()
+            })
             .unwrap();
         let eocd = good.len() - 22;
         let rec = u64_at(&good, eocd - 20 + 8) as usize;

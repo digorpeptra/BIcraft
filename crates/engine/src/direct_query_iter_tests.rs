@@ -2,7 +2,7 @@
 //! Sales[PRICE])`, `AVERAGEX`, `MINX`, `MAXX`, `COUNTX`) are sent to the fake PostgreSQL and
 //! MySQL servers as aggregates of the product in the `GROUP BY` query, and give the values of
 //! the rows (blanks, negatives, fractions); an iterator whose expression SQL would not compute
-//! as DAX does (a sum of columns) reads the rows.
+//! as DAX does (a division) reads the rows.
 
 use super::*;
 
@@ -256,7 +256,7 @@ impl Dialect {
 
 /// The measures: iterators of products (whole numbers, a whole number by a double, by a
 /// Currency, unqualified columns), of one column, and two the source would not compute as DAX
-/// does (a sum of columns; a Currency by a double, which DAX rounds to 4 decimals at each row).
+/// does (a division; a Currency by a double, which DAX rounds to 4 decimals at each row).
 const MEASURES: &[(&str, &str)] = &[
     ("Revenue", "SUMX(Sales, Sales[QTY] * Sales[PRICE])"),
     ("Weighted", "SUMX('Sales', Sales[QTY] * Sales[ID])"),
@@ -268,7 +268,7 @@ const MEASURES: &[(&str, &str)] = &[
     ("Turnover", "SUMX(Sales, Sales[QTY] * Sales[AMOUNT])"),
     ("Mean amount", "AVERAGEX(Sales, Sales[AMOUNT] * Sales[QTY])"),
     ("Least amount", "MINX(Sales, Sales[AMOUNT] * Sales[QTY])"),
-    ("Added", "SUMX(Sales, Sales[QTY] + Sales[PRICE])"),
+    ("Added", "SUMX(Sales, Sales[QTY] / 2)"),
     ("Mixed", "SUMX(Sales, Sales[AMOUNT] * Sales[PRICE])"),
 ];
 const ON_ROWS: [&str; 2] = ["Added", "Mixed"];
@@ -512,10 +512,10 @@ mod mysql {
         check(&mut s, "mysql", &visuals);
         let queries = srv.seen().queries;
         for want in [
-            "SUM(1e0 * `QTY` * `PRICE`) AS ",
+            "SUM(1e0 * CAST(`QTY` AS SIGNED) * `PRICE`) AS ",
             "CAST(SUM(CAST(`QTY` AS SIGNED) * CAST(`ID` AS SIGNED)) AS SIGNED) AS ",
             "MAX(CAST(`QTY` AS SIGNED) * CAST(`ID` AS SIGNED) * CAST(`QTY` AS SIGNED)) AS ",
-            "COUNT(1e0 * `QTY` * `PRICE`) AS ",
+            "COUNT(1e0 * CAST(`QTY` AS SIGNED) * `PRICE`) AS ",
             "SUM(CAST(`QTY` AS SIGNED) * `AMOUNT`) AS ",
         ] {
             assert!(

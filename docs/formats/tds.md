@@ -9,7 +9,7 @@ always encrypted, with SQL Server authentication. Opt-in like Databricks
 **Sources.** Public specifications only: `[MS-TDS]` *Tabular Data Stream Protocol* (Microsoft
 Open Specifications: packet header, PRELOGIN, TLS inside PRELOGIN, LOGIN7, SQLBatch with
 ALL_HEADERS, the token stream, TYPE_INFO and the data type encodings, collations, PLP, ENVCHANGE
-routing), `[MC-SQLR]` *SQL Server Resolution Protocol* (instance port over UDP 1434), the T-SQL
+routing and transactions), `[MC-SQLR]` *SQL Server Resolution Protocol* (instance port over UDP 1434), the T-SQL
 reference on Microsoft Learn (`sys.objects`, `sys.schemas`, `sys.databases`, `HAS_DBACCESS`,
 `TOP`, `DATEFROMPARTS`, quoted identifiers) and the Power Query M reference (`Sql.Database`,
 `Sql.Databases` and their options). The tests run against a scripted server of our own
@@ -28,6 +28,23 @@ reference on Microsoft Learn (`sys.objects`, `sys.schemas`, `sys.databases`, `HA
 
 Timeouts: connection 15 s (`ConnectionTimeout` option), each statement 10 minutes
 (`CommandTimeout` option, 1 s to 24 h).
+
+**Connections.** BIcraft's own design (2026-12-08, `bicraft_data::pool`, the shape of
+PostgreSQL's in [data-sources.md](data-sources.md)): the connectors of one session share up to 4
+idle connections, each kept for the server text's host, port and instance, the database, the
+authentication (its kind, and the login and password, the domain account, or the access token:
+a connection opened with one token is reused only while the token is the same) and the
+connection settings it was opened with, at most 60 s. A source gives its connection back when
+its last answer was read to the end without an `ERROR` token and outside a transaction
+(`ENVCHANGE` 8 opens one, 9, 10 and 17 end it, `[MS-TDS]` 2.2.7.9); one of a `[Query=…]`
+source never goes back, and one stopped in the middle of an answer or left after a server error
+is dropped. Before reuse, an idle connection must answer the batch `SELECT 1` with one row
+within 5 s (the bound and its reason are in [data-sources.md](data-sources.md) "PostgreSQL"),
+else it is closed and another one logs in. A DirectQuery visual's evaluations (the query's
+columns, a dimension's key check, whether the grouping folds, the grouped query) used to log in
+once each, about ten times; they now log in once. Tested against the scripted server only
+(`sources_sharing_a_pool_sign_in_once`, `sql_server_visual_evaluations_log_in_once`,
+`a_silent_pooled_connection_is_replaced_within_the_check_bound`).
 
 ## Credentials
 

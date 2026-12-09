@@ -24,6 +24,8 @@
 use std::fmt;
 use std::sync::Arc;
 
+pub use crate::m::{ColumnChunk, ColumnChunks, Handed, ValueWriter};
+
 /// A connector family the caller explicitly allowed (`--allow-connector databricks`).
 pub trait Connector: Send + Sync {
     /// The name the caller allows it by (`databricks`).
@@ -80,6 +82,17 @@ pub trait Source {
     ) -> Result<(), ConnectError> {
         chunk(self.fetch(query, max_rows)?)
     }
+    /// [`Source::fetch_chunked`] writing each value into its column as it is decoded (G139):
+    /// [`ColumnChunks`] converts it as the load does and hands full chunks over by column. By
+    /// default, the rows [`Source::fetch_chunked`] hands over.
+    fn fetch_columns(
+        &mut self,
+        query: &RemoteQuery,
+        max_rows: usize,
+        out: &mut ColumnChunks<'_>,
+    ) -> Result<(), ConnectError> {
+        self.fetch_chunked(query, max_rows, &mut |rows| out.rows(rows))
+    }
     /// Whether [`RemoteQuery::sort`] may be set (the evaluator folds `Table.Sort` only then).
     fn folds_sort(&self) -> bool {
         false
@@ -88,7 +101,8 @@ pub trait Source {
     fn folds_group(&self) -> bool {
         false
     }
-    /// Whether a [`Grouping`] may hold [`AggFn::Products`] (only when [`Source::folds_group`]).
+    /// Whether a [`Grouping`] may hold [`AggFn::Row`] (only when [`Source::folds_group`]): first
+    /// products of columns, now any [`RowExpr`].
     fn folds_products(&self) -> bool {
         false
     }
@@ -443,6 +457,33 @@ pub struct RemoteQuery {
     pub joins: Vec<Join>,
 }
 
+impl RemoteQuery {
+    /// The columns the row expressions of [`RemoteQuery::group`] may read: none when it has no
+    /// [`AggFn::Row`]; else the columns of `table`, then each join's added columns under their
+    /// new names, as `source` gives them ([`Source::columns`]).
+    pub fn row_columns(&self, source: &mut dyn Source) -> Result<Vec<RemoteColumn>, ConnectError> {
+        let rows = self
+            .group
+            .as_ref()
+            .is_some_and(|g| g.aggregates.iter().any(|a| matches!(a.function, AggFn::Row(..))));
+        if !rows {
+            return Ok(Vec::new());
+        }
+        let mut out = source.columns(&self.table)?;
+        for j in &self.joins {
+            let cols = source.columns(&j.table)?;
+            for (c, n) in &j.columns {
+                if let Some(col) = cols.iter().find(|x| x.name == *c) {
+                    let mut col = col.clone();
+                    col.name.clone_from(n);
+                    out.push(col);
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
 /// A table of the same connection joined to the rows so far, in **M semantics** a
 /// `Table.NestedJoin(…, JoinKind.LeftOuter)` expanded by `Table.ExpandTableColumn`: each row
 /// is kept once per row of `table` (where its `filter` holds) whose `keys` equal the row's, or
@@ -497,16 +538,334 @@ pub enum AggFn {
     Count(String),
     /// `Table.RowCount(_)`: the rows.
     Rows,
-    /// `F(Table.TransformRows(_, each [c1] * [c2] * …))`, `F` the [`ListFn`]: `F` of each row's
-    /// product of the columns' values, a row with a null among them giving null (set only when
-    /// [`Source::folds_products`]). The columns are whole numbers with either doubles or one
-    /// decimal. Unlike M, which multiplies in double precision, the product of whole numbers is
-    /// the source's exact 64-bit one (a row past it fails the query) and one with a decimal is
-    /// the source's exact decimal; one with a double among its factors is a double.
-    Products(ListFn, Vec<String>),
+    /// `F(Table.TransformRows(_, each e))`, `F` the [`ListFn`]: `F` of each row's value of the
+    /// [`RowExpr`] `e` (set only when [`Source::folds_products`]). `e` is valid
+    /// ([`RowExpr::kind`]): numbers of whole numbers with doubles, or with decimals. Unlike M,
+    /// which computes in double precision, a value of whole numbers is the source's exact 64-bit
+    /// one (a row past it fails the query) and one with a decimal the source's exact decimal; one
+    /// with a double among its parts is a double.
+    Row(ListFn, RowExpr),
 }
 
-/// The list function of an [`AggFn::Products`].
+/// Most nodes of a [`RowExpr`] (its columns, constants and operators, conditions included).
+pub const MAX_ROW_NODES: usize = 32;
+
+/// The value of an [`AggFn::Row`] for one row, in **M semantics** over the row's columns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RowExpr {
+    /// `[c]`.
+    Column(String),
+    /// A whole-number constant.
+    Int(i64),
+    /// A constant that is not a whole number: the bits of its `f64` (never NaN or infinite).
+    Real(u64),
+    /// `-e`: null for null.
+    Neg(Box<RowExpr>),
+    /// `a * b`: null when either is.
+    Mul(Box<RowExpr>, Box<RowExpr>),
+    /// `List.Sum({a, b, …})`: the sum of the values that are not null, null when every one is.
+    Sum(Vec<RowExpr>),
+    /// `a ?? b`: `a`, or `b` when `a` is null.
+    Coalesce(Box<RowExpr>, Box<RowExpr>),
+    /// `if c then e else null`.
+    Where(Box<RowCond>, Box<RowExpr>),
+}
+
+/// A condition of a [`RowExpr::Where`], in M semantics; it is never null.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RowCond {
+    /// `a and b and …`.
+    And(Vec<RowCond>),
+    /// `a op b`, neither side ever null (a constant, a `x ?? constant`, or made of them).
+    Compare(RowExpr, CmpOp, RowExpr),
+    /// `List.Contains({n1, n2, …}, e)` of whole-number constants: false for a null `e`.
+    In(RowExpr, Vec<i64>),
+}
+
+/// The numbers a [`RowExpr`] computes with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowKind {
+    /// Whole numbers only: exact 64-bit integers at the source.
+    Whole,
+    /// Doubles, with whole numbers.
+    Double,
+    /// Exact decimals, with whole numbers.
+    Decimal,
+}
+
+impl RowKind {
+    fn of_type(t: RemoteType) -> Option<RowKind> {
+        match t {
+            RemoteType::Int8 | RemoteType::Int16 | RemoteType::Int32 | RemoteType::Int64 => {
+                Some(RowKind::Whole)
+            }
+            RemoteType::Double => Some(RowKind::Double),
+            RemoteType::Decimal => Some(RowKind::Decimal),
+            _ => None,
+        }
+    }
+
+    /// The kind of a sum of `a` and `b`; `None` for a decimal with a double, which the source
+    /// would not compute as the model does.
+    fn plus(a: RowKind, b: RowKind) -> Option<RowKind> {
+        use RowKind::*;
+        match (a, b) {
+            (Whole, k) | (k, Whole) => Some(k),
+            (Double, Double) => Some(Double),
+            (Decimal, Decimal) => Some(Decimal),
+            _ => None,
+        }
+    }
+
+    /// The kind of a product of `a` and `b`; `None` for a decimal by a double or by a decimal.
+    fn times(a: RowKind, b: RowKind) -> Option<RowKind> {
+        use RowKind::*;
+        match (a, b) {
+            (Whole, k) | (k, Whole) => Some(k),
+            (Double, Double) => Some(Double),
+            _ => None,
+        }
+    }
+}
+
+/// How a connector writes a [`RowExpr`] in SQL ([`RowExpr::sql`]).
+pub struct RowSql<'a> {
+    /// A quoted identifier.
+    pub ident: &'a dyn Fn(&str) -> String,
+    /// A column of type `ty` as a value of an expression of kind `kind` (its cast).
+    pub value: &'a dyn Fn(&str, RemoteType, RowKind) -> String,
+    /// A double constant (never NaN or infinite).
+    pub real: &'a dyn Fn(f64) -> String,
+    /// What starts a product of kind [`RowKind::Double`] (MySQL's `1e0 * `), else empty.
+    pub double_product: &'a str,
+}
+
+impl RowExpr {
+    /// The number of nodes of `self`.
+    pub fn nodes(&self) -> usize {
+        match self {
+            RowExpr::Column(_) | RowExpr::Int(_) | RowExpr::Real(_) => 1,
+            RowExpr::Neg(e) => 1 + e.nodes(),
+            RowExpr::Mul(a, b) | RowExpr::Coalesce(a, b) => 1 + a.nodes() + b.nodes(),
+            RowExpr::Sum(v) => 1 + v.iter().map(RowExpr::nodes).sum::<usize>(),
+            RowExpr::Where(c, e) => 1 + c.nodes() + e.nodes(),
+        }
+    }
+
+    /// The kind of the value, `None` when the expression is not one the source computes as the
+    /// model does: a column that is not a number (`ty` gives the columns' types), a decimal with
+    /// a double (DAX rounds a decimal by a double to 4 places), two decimals multiplied (a double
+    /// in DAX), an invalid condition, or more than [`MAX_ROW_NODES`] nodes.
+    pub fn kind(&self, ty: &dyn Fn(&str) -> Option<RemoteType>) -> Option<RowKind> {
+        if self.nodes() > MAX_ROW_NODES {
+            return None;
+        }
+        self.kind_of(ty)
+    }
+
+    fn kind_of(&self, ty: &dyn Fn(&str) -> Option<RemoteType>) -> Option<RowKind> {
+        match self {
+            RowExpr::Column(c) => RowKind::of_type(ty(c)?),
+            RowExpr::Int(_) => Some(RowKind::Whole),
+            RowExpr::Real(bits) => f64::from_bits(*bits).is_finite().then_some(RowKind::Double),
+            RowExpr::Neg(e) => e.kind_of(ty),
+            RowExpr::Mul(a, b) => RowKind::times(a.kind_of(ty)?, b.kind_of(ty)?),
+            RowExpr::Coalesce(a, b) => RowKind::plus(a.kind_of(ty)?, b.kind_of(ty)?),
+            RowExpr::Sum(v) => {
+                let mut k = RowKind::Whole;
+                for e in v {
+                    k = RowKind::plus(k, e.kind_of(ty)?)?;
+                }
+                (!v.is_empty()).then_some(k)
+            }
+            RowExpr::Where(c, e) => {
+                c.valid(ty)?;
+                e.kind_of(ty)
+            }
+        }
+    }
+
+    /// Whether the value is never null: a constant, or a coalesce or negation of one.
+    fn never_null(&self) -> bool {
+        match self {
+            RowExpr::Int(_) | RowExpr::Real(_) => true,
+            RowExpr::Neg(e) => e.never_null(),
+            RowExpr::Coalesce(a, b) => a.never_null() || b.never_null(),
+            RowExpr::Mul(a, b) => a.never_null() && b.never_null(),
+            RowExpr::Sum(v) => v.iter().any(RowExpr::never_null),
+            RowExpr::Column(_) | RowExpr::Where(..) => false,
+        }
+    }
+
+    /// The SQL of the value, of kind `kind` ([`RowExpr::kind`]), over `columns`: a sum is
+    /// `CASE WHEN every term IS NULL THEN NULL ELSE COALESCE(term, 0) + … END`, a condition
+    /// `CASE WHEN … THEN e END`, a product of doubles starts with `double_product`. Whole
+    /// constants are written as they are and a condition's columns without casts.
+    pub fn sql(&self, kind: RowKind, columns: &[RemoteColumn], w: &RowSql<'_>) -> Result<String, String> {
+        self.write(kind, columns, w, None)
+    }
+
+    /// [`RowExpr::sql`] for a source whose SQL types a whole constant narrower than 64 bits (an
+    /// `int` that overflows at 2^31, or wraps): each whole constant is `int(n)`, and the columns
+    /// of a condition are cast as in the value (`w.value` with the kind of their side), so no
+    /// part is computed in a narrow integer.
+    pub fn sql_typed(
+        &self,
+        kind: RowKind,
+        columns: &[RemoteColumn],
+        w: &RowSql<'_>,
+        int: &dyn Fn(i64) -> String,
+    ) -> Result<String, String> {
+        self.write(kind, columns, w, Some(int))
+    }
+
+    fn write(
+        &self,
+        kind: RowKind,
+        columns: &[RemoteColumn],
+        w: &RowSql<'_>,
+        int: Option<&dyn Fn(i64) -> String>,
+    ) -> Result<String, String> {
+        let col = |c: &str| {
+            columns
+                .iter()
+                .find(|x| x.name == c)
+                .ok_or_else(|| format!("The column '{c}' of the table wasn't found."))
+        };
+        Ok(match self {
+            RowExpr::Column(c) => {
+                let c = col(c)?;
+                (w.value)(&c.name, c.ty, kind)
+            }
+            RowExpr::Int(n) => match int {
+                Some(int) => int(*n),
+                None => format!("({n})"),
+            },
+            RowExpr::Real(bits) => (w.real)(f64::from_bits(*bits)),
+            RowExpr::Neg(e) => format!("(-{})", e.write(kind, columns, w, int)?),
+            RowExpr::Mul(..) => {
+                // a chain `a * b * c` (left-deep, as written) without parentheses
+                let mut factors = Vec::new();
+                let mut e = self;
+                while let RowExpr::Mul(a, b) = e {
+                    factors.push(match &**b {
+                        RowExpr::Mul(..) => format!("({})", b.write(kind, columns, w, int)?),
+                        b => b.write(kind, columns, w, int)?,
+                    });
+                    e = a;
+                }
+                factors.push(e.write(kind, columns, w, int)?);
+                factors.reverse();
+                let start = if kind == RowKind::Double {
+                    w.double_product
+                } else {
+                    ""
+                };
+                format!("{start}{}", factors.join(" * "))
+            }
+            RowExpr::Sum(v) => {
+                let terms: Vec<String> = v
+                    .iter()
+                    .map(|e| e.write(kind, columns, w, int))
+                    .collect::<Result<_, _>>()?;
+                let nulls: Vec<String> = terms.iter().map(|t| format!("{t} IS NULL")).collect();
+                let values: Vec<String> = terms.iter().map(|t| format!("COALESCE({t}, 0)")).collect();
+                format!(
+                    "CASE WHEN {} THEN NULL ELSE {} END",
+                    nulls.join(" AND "),
+                    values.join(" + ")
+                )
+            }
+            RowExpr::Coalesce(a, b) => format!(
+                "COALESCE({}, {})",
+                a.write(kind, columns, w, int)?,
+                b.write(kind, columns, w, int)?
+            ),
+            RowExpr::Where(c, e) => format!(
+                "CASE WHEN {} THEN {} END",
+                c.sql(columns, w, int)?,
+                e.write(kind, columns, w, int)?
+            ),
+        })
+    }
+}
+
+impl RowCond {
+    fn nodes(&self) -> usize {
+        match self {
+            RowCond::And(v) => 1 + v.iter().map(RowCond::nodes).sum::<usize>(),
+            RowCond::Compare(a, _, b) => 1 + a.nodes() + b.nodes(),
+            RowCond::In(e, v) => 1 + e.nodes() + v.len(),
+        }
+    }
+
+    /// `Some` when every comparison is of numbers never null and every list is of whole numbers.
+    fn valid(&self, ty: &dyn Fn(&str) -> Option<RemoteType>) -> Option<()> {
+        match self {
+            RowCond::And(v) => {
+                for c in v {
+                    c.valid(ty)?;
+                }
+                (!v.is_empty()).then_some(())
+            }
+            RowCond::Compare(a, _, b) => {
+                a.kind_of(ty)?;
+                b.kind_of(ty)?;
+                (a.never_null() && b.never_null()).then_some(())
+            }
+            RowCond::In(e, v) => {
+                e.kind_of(ty)?;
+                (!v.is_empty()).then_some(())
+            }
+        }
+    }
+
+    /// The SQL of the condition, each side of a comparison never null: its columns as they are
+    /// (a comparison of numbers needs no cast), or, with `int` ([`RowExpr::sql_typed`]), cast
+    /// as in a value of the side's kind.
+    fn sql(
+        &self,
+        columns: &[RemoteColumn],
+        w: &RowSql<'_>,
+        int: Option<&dyn Fn(i64) -> String>,
+    ) -> Result<String, String> {
+        let raw = |c: &str, _: RemoteType, _: RowKind| (w.ident)(c);
+        let plain = RowSql { value: &raw, ..*w };
+        let cols = if int.is_some() { w } else { &plain };
+        let side = |e: &RowExpr| -> Result<String, String> {
+            let kind = e
+                .kind_of(&|c| columns.iter().find(|x| x.name == c).map(|x| x.ty))
+                .ok_or("a condition of the row is not a number")?;
+            e.write(kind, columns, cols, int)
+        };
+        Ok(match self {
+            RowCond::And(v) => {
+                let parts: Vec<String> = v
+                    .iter()
+                    .map(|c| c.sql(columns, w, int))
+                    .collect::<Result<_, _>>()?;
+                format!("({})", parts.join(" AND "))
+            }
+            RowCond::Compare(a, op, b) => {
+                let op = match op {
+                    CmpOp::Eq => "=",
+                    CmpOp::Ne => "<>",
+                    CmpOp::Lt => "<",
+                    CmpOp::Le => "<=",
+                    CmpOp::Gt => ">",
+                    CmpOp::Ge => ">=",
+                };
+                format!("{} {op} {}", side(a)?, side(b)?)
+            }
+            RowCond::In(e, v) => {
+                let list: Vec<String> = v.iter().map(i64::to_string).collect();
+                format!("{} IN ({})", side(e)?, list.join(", "))
+            }
+        })
+    }
+}
+
+/// The list function of an [`AggFn::Row`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ListFn {
     /// `List.Sum`: null when no product is.

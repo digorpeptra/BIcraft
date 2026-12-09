@@ -180,7 +180,7 @@ impl Interp {
     }
 
     /// The binding `name` visible from `env` when it is not evaluated yet: its frame and index.
-    fn pending(&self, env: &super::Env, name: &str) -> Option<(Rc<super::Frame>, usize)> {
+    pub(super) fn pending(&self, env: &super::Env, name: &str) -> Option<(Rc<super::Frame>, usize)> {
         let mut cur = env.clone();
         let mut found = None;
         while let Some(f) = cur {
@@ -203,7 +203,7 @@ impl Interp {
     }
 
     /// The expression of the pending binding `i` of `frame`.
-    fn pending_expr(frame: &super::Frame, i: usize) -> Option<Rc<Expr>> {
+    pub(super) fn pending_expr(frame: &super::Frame, i: usize) -> Option<Rc<Expr>> {
         match &*frame.slots.get(i)?.try_borrow().ok()? {
             Slot::Pending(e) => Some(Rc::clone(e)),
             _ => None,
@@ -329,6 +329,11 @@ impl Interp {
                 }
                 return Ok((self.call(&f, vals)?, all));
             }
+        }
+        // a CSV file's rows go through the steps before the sort region by region, into the
+        // heap, so a file larger than the byte cap still previews (G140)
+        if let Some((v, all)) = super::stream::first_rows(self, t, env, crit, n)? {
+            return Ok((v, all));
         }
         match self.eval(t, env)? {
             Value::Table(table) => match lib::table::top_rows(self, &table, crit, n)? {

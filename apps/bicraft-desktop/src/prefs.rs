@@ -1,7 +1,8 @@
 //! The desktop's settings file, the native [`PrefsStore`]: recent files and servers (never a
 //! token), the user's privacy levels of data sources, and the zoom ([`bicraft_ui::prefs::Prefs`]). `desktop.json` in the user's settings
-//! folder ([`bicraft_env::app_dir`]: `%APPDATA%\BIcraft` on Windows, `~/Library/Application
-//! Support/BIcraft` on macOS, `$XDG_CONFIG_HOME/bicraft` else `~/.config/bicraft` elsewhere).
+//! folder ([`bicraft_env::app_dir`]: `data/config` next to the executable in portable mode, else
+//! `%APPDATA%\BIcraft` on Windows, `~/Library/Application Support/BIcraft` on macOS,
+//! `$XDG_CONFIG_HOME/bicraft` else `~/.config/bicraft` elsewhere).
 //! A missing or damaged file is an empty one.
 
 use std::path::{Path, PathBuf};

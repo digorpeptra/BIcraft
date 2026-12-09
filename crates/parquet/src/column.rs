@@ -1,6 +1,8 @@
 //! The flat schema's leaves, their types (`docs/formats/parquet.md`, *Types*) and the pages of
 //! their column chunks.
 
+use std::borrow::Cow;
+
 use crate::codec;
 use crate::encoding::{self as enc, Cur, Phys, PhysType};
 use crate::meta::{self, ChunkMeta, FileMeta, Logical, SchemaElement, Unit};
@@ -210,7 +212,7 @@ fn bad(what: &str) -> Error {
 
 const MS_PER_DAY: i64 = 86_400_000;
 
-fn to_millis(v: i64, unit: Unit) -> i64 {
+pub(crate) fn to_millis(v: i64, unit: Unit) -> i64 {
     match unit {
         Unit::Millis => v,
         Unit::Micros => v.div_euclid(1000),
@@ -218,7 +220,7 @@ fn to_millis(v: i64, unit: Unit) -> i64 {
     }
 }
 
-fn time(v: i64, unit: Unit) -> Result<Value> {
+pub(crate) fn time(v: i64, unit: Unit) -> Result<Value> {
     let ms = to_millis(v, unit);
     if !(0..MS_PER_DAY).contains(&ms) {
         return Err(bad("a time of day out of range"));
@@ -227,7 +229,7 @@ fn time(v: i64, unit: Unit) -> Result<Value> {
 }
 
 /// A big-endian two's complement unscaled decimal.
-fn decimal_bytes(b: &[u8], scale: u32) -> Value {
+pub(crate) fn decimal_bytes(b: &[u8], scale: u32) -> Value {
     if b.len() <= 16 {
         let neg = b.first().is_some_and(|x| x & 0x80 != 0);
         let mut v: i128 = if neg { -1 } else { 0 };
@@ -249,7 +251,7 @@ fn decimal_bytes(b: &[u8], scale: u32) -> Value {
     Value::Double(f / 10f64.powi(i32::try_from(scale).unwrap_or(i32::MAX)))
 }
 
-fn uuid(b: &[u8]) -> String {
+pub(crate) fn uuid(b: &[u8]) -> String {
     let mut s = String::with_capacity(36);
     for (i, x) in b.iter().enumerate() {
         if matches!(i, 4 | 6 | 8 | 10) {
@@ -260,7 +262,7 @@ fn uuid(b: &[u8]) -> String {
     s
 }
 
-fn int96(b: &[u8; 12]) -> Result<Value> {
+pub(crate) fn int96(b: &[u8; 12]) -> Result<Value> {
     let (nanos, day) = b.split_at(8);
     let nanos = i64::from_le_bytes(nanos.try_into().map_err(|_| bad("bad INT96"))?);
     let day = i64::from(u32::from_le_bytes(day.try_into().map_err(|_| bad("bad INT96"))?));
@@ -360,63 +362,73 @@ fn values(
     if n == 0 {
         return Ok(Vec::new());
     }
-    let p = match encoding {
-        enc::PLAIN => enc::plain(leaf.phys, cur, n)?,
-        enc::PLAIN_DICTIONARY | enc::RLE_DICTIONARY => {
-            let dict = dict.ok_or_else(|| bad("a dictionary-encoded page without a dictionary page"))?;
-            let w = *cur.take(1)?.first().ok_or_else(|| bad("truncated"))?;
-            let idx = enc::hybrid(cur, u32::from(w), n)?;
-            let mut out = Vec::with_capacity(n);
-            for i in idx {
-                let v = dict
-                    .get(i as usize)
-                    .ok_or_else(|| bad("a dictionary index out of range"))?;
-                if let Value::Text(s) = v {
-                    budget.value(s.len())?;
-                } else if let Value::Bytes(b) = v {
-                    budget.value(b.len())?;
-                }
-                out.push(v.clone());
+    if matches!(encoding, enc::PLAIN_DICTIONARY | enc::RLE_DICTIONARY) {
+        let dict = dict.ok_or_else(|| bad("a dictionary-encoded page without a dictionary page"))?;
+        let w = *cur.take(1)?.first().ok_or_else(|| bad("truncated"))?;
+        let idx = enc::hybrid(cur, u32::from(w), n)?;
+        let mut out = Vec::with_capacity(n);
+        for i in idx {
+            let v = dict
+                .get(i as usize)
+                .ok_or_else(|| bad("a dictionary index out of range"))?;
+            if let Value::Text(s) = v {
+                budget.value(s.len())?;
+            } else if let Value::Bytes(b) = v {
+                budget.value(b.len())?;
             }
-            return Ok(out);
+            out.push(v.clone());
         }
-        enc::RLE if leaf.phys == PhysType::Boolean => {
+        return Ok(out);
+    }
+    convert(page_phys(cur, encoding, leaf.phys, n, budget)?, leaf.conv, budget)
+}
+
+/// `n` values of a page encoded without a dictionary.
+pub(crate) fn page_phys(
+    cur: &mut Cur,
+    encoding: i32,
+    phys: PhysType,
+    n: usize,
+    budget: &mut Budget,
+) -> Result<Phys> {
+    Ok(match encoding {
+        enc::PLAIN => enc::plain(phys, cur, n)?,
+        enc::RLE if phys == PhysType::Boolean => {
             let len = cur.u32_le()? as usize;
             let mut sub = Cur::new(cur.take(len)?);
             Phys::Bool(enc::hybrid(&mut sub, 1, n)?.into_iter().map(|b| b == 1).collect())
         }
-        enc::DELTA_BINARY_PACKED if leaf.phys == PhysType::Int32 || leaf.phys == PhysType::Int64 => {
+        enc::DELTA_BINARY_PACKED if phys == PhysType::Int32 || phys == PhysType::Int64 => {
             let v = enc::delta_binary_packed(cur, n)?;
             if v.len() != n {
                 return Err(bad("a page holds another number of values than it says"));
             }
-            if leaf.phys == PhysType::Int32 {
+            if phys == PhysType::Int32 {
                 Phys::I32(v.into_iter().map(|x| x as i32).collect())
             } else {
                 Phys::I64(v)
             }
         }
-        enc::DELTA_LENGTH_BYTE_ARRAY if leaf.phys == PhysType::ByteArray => {
+        enc::DELTA_LENGTH_BYTE_ARRAY if phys == PhysType::ByteArray => {
             Phys::Bytes(enc::delta_length(cur, n)?)
         }
-        enc::DELTA_BYTE_ARRAY if matches!(leaf.phys, PhysType::ByteArray | PhysType::Fixed(_)) => {
+        enc::DELTA_BYTE_ARRAY if matches!(phys, PhysType::ByteArray | PhysType::Fixed(_)) => {
             let v = enc::delta_byte_array(cur, n, budget)?;
-            if let PhysType::Fixed(l) = leaf.phys
+            if let PhysType::Fixed(l) = phys
                 && v.iter().any(|b| b.len() != l)
             {
                 return Err(bad("a fixed-length value of another length"));
             }
             Phys::Bytes(v)
         }
-        enc::BYTE_STREAM_SPLIT => enc::byte_stream_split(leaf.phys, cur, n)?,
+        enc::BYTE_STREAM_SPLIT => enc::byte_stream_split(phys, cur, n)?,
         other => {
             return Err(unsupported(format!(
                 "{} values of this type are not read",
                 enc::name(other)
             )));
         }
-    };
-    convert(p, leaf.conv, budget)
+    })
 }
 
 /// Appends `vals` to `out`, putting nulls where the definition levels say.
@@ -438,12 +450,14 @@ fn interleave(out: &mut Vec<Value>, levels: Option<&[u32]>, vals: Vec<Value>) ->
     Ok(())
 }
 
-fn levels(cur: &mut Cur, n: usize) -> Result<Vec<u32>> {
+/// The definition levels of a page; `None` when every value is defined (no per-value
+/// interleaving then, the pages' common case).
+fn levels(cur: &mut Cur, n: usize) -> Result<Option<Vec<u32>>> {
     let l = enc::hybrid(cur, 1, n)?;
     if l.iter().any(|x| *x > 1) {
         return Err(bad("a definition level over the maximum"));
     }
-    Ok(l)
+    Ok((!l.iter().all(|x| *x == 1)).then_some(l))
 }
 
 fn size(v: i32, caps: &Caps) -> Result<usize> {
@@ -477,6 +491,65 @@ pub fn chunk_range(chunk: &ChunkMeta) -> Result<(u64, usize)> {
     Ok((start, len))
 }
 
+/// What a column chunk's pages are decoded into: [`Value`]s (the reader's [`read_chunk`]), or
+/// typed buffers ([`read_chunk_typed`]).
+pub(crate) trait Target {
+    type Dict;
+    /// The rows appended so far.
+    fn len(&self) -> usize;
+    /// The dictionary page's values.
+    fn dictionary(&mut self, phys: Phys, leaf: &Leaf, budget: &mut Budget) -> Result<Self::Dict>;
+    /// One data page: `nn` defined values among the rows `levels` describes.
+    fn page(
+        &mut self,
+        cur: &mut Cur,
+        encoding: i32,
+        levels: Option<&[u32]>,
+        nn: usize,
+        dict: Option<&Self::Dict>,
+        budget: &mut Budget,
+    ) -> Result<()>;
+    /// Keeps the first `rows` rows.
+    fn truncate(&mut self, rows: usize);
+}
+
+/// The [`Value`]s of a column chunk: the reader's own API. They are appended after the `first`
+/// values `out` held before.
+struct AsValues<'a> {
+    out: &'a mut Vec<Value>,
+    first: usize,
+    leaf: &'a Leaf,
+}
+
+impl Target for AsValues<'_> {
+    type Dict = Vec<Value>;
+
+    fn len(&self) -> usize {
+        self.out.len().saturating_sub(self.first)
+    }
+
+    fn dictionary(&mut self, phys: Phys, leaf: &Leaf, budget: &mut Budget) -> Result<Vec<Value>> {
+        convert(phys, leaf.conv, budget)
+    }
+
+    fn page(
+        &mut self,
+        cur: &mut Cur,
+        encoding: i32,
+        levels: Option<&[u32]>,
+        nn: usize,
+        dict: Option<&Vec<Value>>,
+        budget: &mut Budget,
+    ) -> Result<()> {
+        let vals = values(cur, encoding, self.leaf, nn, dict.map(Vec::as_slice), budget)?;
+        interleave(self.out, levels, vals)
+    }
+
+    fn truncate(&mut self, rows: usize) {
+        self.out.truncate(self.first.saturating_add(rows));
+    }
+}
+
 /// Reads the first `take` values of one column chunk of `rows` rows (`data`: the chunk's bytes,
 /// [`chunk_range`]; `(rows, take)`), appending them to `out`; the pages after them are not
 /// decoded.
@@ -488,6 +561,44 @@ pub fn read_chunk(
     caps: &Caps,
     budget: &mut Budget,
     out: &mut Vec<Value>,
+) -> Result<()> {
+    read_chunk_into(
+        data,
+        chunk,
+        leaf,
+        (rows, take),
+        caps,
+        budget,
+        &mut AsValues {
+            first: out.len(),
+            out,
+            leaf,
+        },
+    )
+}
+
+/// [`read_chunk`] into typed buffers (G136, [`crate::typed::ColumnValues`]).
+pub fn read_chunk_typed(
+    data: &[u8],
+    chunk: &ChunkMeta,
+    leaf: &Leaf,
+    (rows, take): (usize, usize),
+    caps: &Caps,
+    budget: &mut Budget,
+) -> Result<crate::typed::ColumnValues> {
+    let mut target = crate::typed::AsTyped::new(leaf);
+    read_chunk_into(data, chunk, leaf, (rows, take), caps, budget, &mut target)?;
+    Ok(target.finish())
+}
+
+fn read_chunk_into<T: Target>(
+    data: &[u8],
+    chunk: &ChunkMeta,
+    leaf: &Leaf,
+    (rows, take): (usize, usize),
+    caps: &Caps,
+    budget: &mut Budget,
+    target: &mut T,
 ) -> Result<()> {
     let phys_code = match leaf.phys {
         PhysType::Boolean => 0,
@@ -507,12 +618,11 @@ pub fn read_chunk(
             "the column chunk's value count differs from its row group's rows",
         ));
     }
-    let first = out.len();
-    let stop = first + take.min(rows);
-    let goal = first + rows;
+    let stop = take.min(rows);
+    let goal = rows;
     let mut pos = 0usize;
-    let mut dict: Option<Vec<Value>> = None;
-    while out.len() < stop {
+    let mut dict: Option<T::Dict> = None;
+    while target.len() < stop {
         let rest = data
             .get(pos..)
             .filter(|r| !r.is_empty())
@@ -526,7 +636,7 @@ pub fn read_chunk(
             .get(body_start..body_end)
             .ok_or_else(|| bad("a page past its chunk"))?;
         pos = body_end;
-        let left = goal - out.len();
+        let left = goal.saturating_sub(target.len());
         match h.ty {
             meta::DICTIONARY_PAGE => {
                 if dict.is_some() {
@@ -544,7 +654,7 @@ pub fn read_chunk(
                 let n = usize::try_from(d.num_values).map_err(|_| bad("a negative value count"))?;
                 let bytes = codec::decompress(chunk.codec, body, unc)?;
                 let p = enc::plain(leaf.phys, &mut Cur::new(&bytes), n)?;
-                dict = Some(convert(p, leaf.conv, budget)?);
+                dict = Some(target.dictionary(p, leaf, budget)?);
             }
             meta::DATA_PAGE => {
                 let d = h.data.ok_or_else(|| bad("a data page without its header"))?;
@@ -562,13 +672,12 @@ pub fn read_chunk(
                         )));
                     }
                     let len = cur.u32_le()? as usize;
-                    Some(levels(&mut Cur::new(cur.take(len)?), n)?)
+                    levels(&mut Cur::new(cur.take(len)?), n)?
                 } else {
                     None
                 };
                 let nn = lv.as_ref().map_or(n, |l| l.iter().filter(|x| **x == 1).count());
-                let vals = values(&mut cur, d.encoding, leaf, nn, dict.as_deref(), budget)?;
-                interleave(out, lv.as_deref(), vals)?;
+                target.page(&mut cur, d.encoding, lv.as_deref(), nn, dict.as_ref(), budget)?;
             }
             meta::DATA_PAGE_V2 => {
                 let d = h.v2.ok_or_else(|| bad("a data page without its header"))?;
@@ -584,17 +693,17 @@ pub fn read_chunk(
                     .split_at_checked(def_len)
                     .ok_or_else(|| bad("levels longer than their page"))?;
                 let lv = if leaf.optional {
-                    Some(levels(&mut Cur::new(lv_bytes), n)?)
+                    levels(&mut Cur::new(lv_bytes), n)?
                 } else {
                     None
                 };
                 let vsize = unc
                     .checked_sub(def_len)
                     .ok_or_else(|| bad("levels longer than their page"))?;
-                let bytes = if d.compressed {
+                let bytes: Cow<[u8]> = if d.compressed {
                     codec::decompress(chunk.codec, vals_bytes, vsize)?
                 } else if vals_bytes.len() == vsize {
-                    vals_bytes.to_vec()
+                    Cow::Borrowed(vals_bytes)
                 } else {
                     return Err(bad("an uncompressed page of another size than its header's"));
                 };
@@ -602,20 +711,19 @@ pub fn read_chunk(
                 if usize::try_from(d.num_nulls).ok() != Some(n - nn) {
                     return Err(bad("a page's null count differs from its levels"));
                 }
-                let vals = values(
+                target.page(
                     &mut Cur::new(&bytes),
                     d.encoding,
-                    leaf,
+                    lv.as_deref(),
                     nn,
-                    dict.as_deref(),
+                    dict.as_ref(),
                     budget,
                 )?;
-                interleave(out, lv.as_deref(), vals)?;
             }
             // index pages and page types this reader does not know
             _ => {}
         }
     }
-    out.truncate(stop);
+    target.truncate(stop);
     Ok(())
 }

@@ -5,7 +5,9 @@
 //!
 //! A server's credentials are looked up by its normalized name (`host:port`), then in the
 //! environment variables `BICRAFT_MYSQL_USER` / `BICRAFT_MYSQL_PASSWORD`. They are read
-//! when a connection opens. See docs/formats/data-sources.md, *MySQL*.
+//! when a connection opens. Every connector of the session shares the session's pool of idle
+//! connections (`Session::mysql_pool`), so the evaluations of a visual sign in once. See
+//! docs/formats/data-sources.md, *MySQL*.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -85,10 +87,10 @@ pub(crate) fn connector(s: &Session) -> Result<Arc<MySqlConnector>, String> {
         None => Settings::from_env()?,
     };
     let store = s.mysql_credentials.clone();
-    Ok(Arc::new(MySqlConnector::new(
-        Arc::new(move |server: &str| credential(&store, server)),
-        settings,
-    )))
+    Ok(Arc::new(
+        MySqlConnector::new(Arc::new(move |server: &str| credential(&store, server)), settings)
+            .with_pool(s.mysql_pool.clone()),
+    ))
 }
 
 /// `source.credentials {kind: mysql, server, user, password?, clear?}`.

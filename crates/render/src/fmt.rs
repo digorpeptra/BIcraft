@@ -119,14 +119,17 @@ impl Locale {
     }
 }
 
-/// `x` (≥ 0) with exactly `d` decimals, rounded half away from zero on its decimal value.
+/// `x` (≥ 0) with exactly `d` decimals, rounded half away from zero on its shortest decimal form.
 fn round_digits(x: f64, d: usize) -> String {
-    // format with extra digits first so that 0.125 → "0.125000…" rounds up like Intl does
-    let wide = format!("{:.*}", (d + 3).min(20), x);
+    // the shortest decimal that reads back as `x` ("0.125", "371160.4999999999"), rounded once:
+    // 0.125 rounds up like Intl does, and a sum just under a half stays under it, as Power BI
+    // Desktop 2.160.1151.0 draws it (formatting to a few more digits first rounded it twice)
+    let wide = format!("{x}");
     let (int, frac) = wide.split_once('.').unwrap_or((wide.as_str(), ""));
     let mut digits: Vec<u8> = int
         .bytes()
         .chain(frac.bytes())
+        .chain(std::iter::repeat_n(b'0', (d + 1).saturating_sub(frac.len())))
         .map(|b| b.wrapping_sub(b'0'))
         .collect();
     let keep = int.len() + d;
@@ -707,11 +710,12 @@ pub fn axis_fmt_units(
         Some(x) if x >= 1e6 => 2,
         Some(x) if x >= 1e3 => 1,
         Some(x) if x >= 1.0 => 0,
-        // "auto" on an axis (Desktop 2.158): thousands from 10 000, millions from 100 000…
+        // "auto" on an axis (Desktop 2.158): millions from 100 000…; thousands past 2 000
+        // (Desktop 2.160.1233.0: plain up to an axis of 2 000, "0K" … "2K" from 2 500 on)
         _ if m >= 1e11 => 4,
         _ if m >= 1e8 => 3,
         _ if m >= 1e5 => 2,
-        _ if m >= 1e4 => 1,
+        _ if m > 2e3 => 1,
         _ => 0,
     };
     let d = DIV.get(u).copied().unwrap_or(1.0);
@@ -1086,6 +1090,14 @@ mod tests {
         assert_eq!(en.number(-0.001, 0, 2, true), "0");
         assert_eq!(en.number(999.996, 0, 2, true), "1,000");
         let fr = Locale::new("fr-FR");
+        // a sum just under a half rounds down (Power BI Desktop 2.160.1151.0 drew the retail
+        // template's 371160.4999999999 € under `#,0 €` one unit lower than a rounding of
+        // "371160.500" would); a value whose shortest decimal form is a half rounds up
+        assert_eq!(en.number(371160.4999999999, 0, 0, true), "371,160");
+        assert_eq!(en.number(220429.49999999988, 0, 0, true), "220,429");
+        assert_eq!(en.number(2.5, 0, 0, true), "3");
+        assert_eq!(en.number(2.675, 0, 2, true), "2.68");
+        assert_eq!(en.number(1e20, 0, 1, true), "100,000,000,000,000,000,000");
         // Desktop's visuals group French numbers with U+00A0 (its DOM text)
         assert_eq!(fr.number(1234.5, 2, 2, true), "1\u{a0}234,50");
         // percent sign and display units as Desktop 2.158 draws them for a French model

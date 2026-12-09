@@ -110,7 +110,7 @@ fn base64_round_trips() {
 #[test]
 fn a_frame_becomes_a_png() {
     let mut img = egui::ColorImage::filled([3, 2], egui::Color32::from_rgb(10, 20, 30));
-    if let Some(p) = img.pixels.get_mut(1) {
+    if let Some(p) = img.pixels_mut().get_mut(1) {
         *p = egui::Color32::WHITE;
     }
     let png = png(&img).unwrap();
@@ -122,10 +122,8 @@ fn a_frame_becomes_a_png() {
     let r = shot_result(&img).unwrap();
     assert_eq!(r["width"], 3);
     assert_eq!(unbase64(r["png"].as_str().unwrap()).unwrap(), png);
-    // a damaged frame is an error, never a panic
-    let mut bad = img.clone();
-    bad.pixels.pop();
-    assert!(png_or_err(&bad));
+    // a frame whose pixels do not fill its size cannot be built since egui 0.38 (its pixels are
+    // private), so only the empty frame is left to refuse
     let empty = egui::ColorImage::filled([0, 0], egui::Color32::BLACK);
     assert!(png_or_err(&empty));
 }

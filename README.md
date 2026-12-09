@@ -187,8 +187,9 @@ validated edits, each one undo step:
 
 - **Not a full Analysis Services engine.** BIcraft's DAX evaluator serves previews, calculated
   data and refresh, and a few DAX forms are left (G30). DirectQuery tables are read live only
-  from sources the session allows; only visuals of simple aggregates are grouped at the source,
-  the rest read rows (capped), and none of it has been compared with Desktop (G10).
+  from sources the session allows; visuals of simple aggregates and of iterators over products,
+  sums, `RELATED` columns and simple `FILTER` conditions are grouped at the source, the rest read
+  rows (capped), and none of it has been compared with Desktop (G10, G141).
 - **Data sources: connectors tested against fake and test servers only.** SQL Server (with
   Entra ID and Windows NTLM logins), Web, OData and SharePoint are tested only against local
   test servers and a local sign-in provider, never a real tenant, Azure SQL, SharePoint Online
@@ -375,24 +376,34 @@ ranked; [CHANGELOG.md](CHANGELOG.md) has the changes by release and
 
 ## Downloads
 
-The current release is **v0.4.0** (2026-12-04), with the report templates, value styles and the
-icon gallery (v0.1.0 came out on 2026-11-28, v0.2.0 and v0.3.0, the first with macOS archives, on
-2026-12-02). Its archives are
+The current release is **v0.5.0** (2026-12-09), with faster Parquet and database loads,
+DirectQuery iterators computed by the source, exports of large visuals and a portable mode
+(v0.1.0 came out on 2026-11-28, v0.2.0 and v0.3.0, the first with macOS archives, on 2026-12-02,
+v0.4.0, with the report templates, on 2026-12-04). Its archives are
 on the [releases page](https://github.com/digorpeptra/BIcraft/releases), with `SHA256SUMS`, one
 checksum per archive. Each archive holds both programs: `bicraft`, the desktop app, and
 `bicraft-cli`, the command-line tool and MCP server.
 
 | Platform | Archive | Holds |
 |---|---|---|
-| Windows x64 (Windows 10 or later) | `bicraft-0.4.0-windows-x64.zip` | `bicraft.exe`, `bicraft-cli.exe` and `install.ps1` at the top; the README, `docs/mcp.md`, the visuals, the licences and the notices |
-| Linux x64 (glibc) | `bicraft-0.4.0-linux-x64.tar.gz` | `bin/bicraft`, `bin/bicraft-cli` and `install.sh`; under `share/`, the menu entry, icons, file types (.pbix, .pbit, .pbip) and AppStream metadata of the app, the README, the MCP reference, the licences and the notices (`share/doc/bicraft/`) and the visuals (`share/bicraft/visuals/`) |
-| macOS, Apple silicon or Intel | `bicraft-0.4.0-macos-arm64.tar.gz`, `bicraft-0.4.0-macos-x64.tar.gz` | `bin/bicraft`, `bin/bicraft-cli` and `install.sh`; the README, the MCP reference, the licences and the notices (`share/doc/bicraft/`) and the visuals (`share/bicraft/visuals/`) |
+| Windows x64 (Windows 10 or later) | `bicraft-0.5.0-windows-x64.zip` | `bicraft.exe`, `bicraft-cli.exe` and `install.ps1` at the top; the README, `docs/mcp.md`, the visuals, the licences and the notices |
+| Linux x64 (glibc) | `bicraft-0.5.0-linux-x64.tar.gz` | `bin/bicraft`, `bin/bicraft-cli` and `install.sh`; under `share/`, the menu entry, icons, file types (.pbix, .pbit, .pbip) and AppStream metadata of the app, the README, the MCP reference, the licences and the notices (`share/doc/bicraft/`) and the visuals (`share/bicraft/visuals/`) |
+| macOS, Apple silicon or Intel | `bicraft-0.5.0-macos-arm64.tar.gz`, `bicraft-0.5.0-macos-x64.tar.gz` | `bin/bicraft`, `bin/bicraft-cli` and `install.sh`; the README, the MCP reference, the licences and the notices (`share/doc/bicraft/`) and the visuals (`share/bicraft/visuals/`) |
 
 Both run from the extracted folder. `install.ps1` copies the two programs to
 `%LOCALAPPDATA%\bicraft\bin`; `install.sh` copies `bin/` and `share/` under `~/.local` (or a
 prefix you give), so the app gets its menu entry and file types. Neither changes `PATH`, the
 registry, default applications or client configurations. BIcraft's fourteen Power BI visuals come
 as `.pbiviz` files in each archive.
+
+**Portable mode** (a USB stick, a shared folder): put an empty file named `portable` next to
+`bicraft` and `bicraft-cli` (the Windows `-portable.zip` archive already has it). Both programs
+then keep their settings, recovery journals and cache in a `data` folder beside them (`data/config`,
+`data/state`, `data/cache`) instead of the user's profile, so the copy carries its settings from
+one machine to the next. The start screen says so, and `bicraft-cli folders` prints the folders in
+use. On a read-only medium the programs fall back to the user's folders and say why. Sign-ins
+stay in the user's credential store (Windows) or folder, never on the stick
+([docs/desktop.md](docs/desktop.md#where-settings-live)).
 
 The Linux programs are linked against glibc (dynamically, built on Ubuntu 22.04); the archive's
 README states the oldest glibc they need. The desktop app needs a graphical session (Wayland or

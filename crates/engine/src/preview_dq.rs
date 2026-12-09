@@ -34,13 +34,16 @@
 
 #[path = "preview_dq_agg.rs"]
 mod agg;
+#[path = "preview_dq_codes.rs"]
+mod codes;
 
 use std::collections::{BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::Instant;
 
-use bicraft_data::CellValue;
+use bicraft_data::m::Chunked;
+use bicraft_data::{CellValue, Chunk, Values};
 use bicraft_model::{DataType, SemanticModel, Table};
 use bicraft_report::Visual;
 use serde_json::{Value, json};
@@ -369,8 +372,29 @@ fn run(
     let cap = s.direct_query.max_rows();
     let root = s.data_root.as_deref();
     let started = Instant::now();
-    let d =
-        bicraft_data::m::folding::diagnose(text, &opts).map_err(|e| Run::Miss(miss_of(t, &e, cap, root)))?;
+    // each column's rows coded as they stream
+    let mut coded: Vec<codes::Coder> = Vec::new();
+    let mut received = 0usize;
+    let d = {
+        let mut sink = |chunk: Chunk| -> Result<(), bicraft_data::Error> {
+            received = received.saturating_add(chunk.row_count());
+            let columns = chunk.into_columns();
+            if coded.is_empty() {
+                coded = columns.iter().map(codes::Coder::new).collect();
+            }
+            if columns.len() != coded.len() {
+                return Err(bicraft_data::Error::InvalidTable(
+                    "a chunk's columns are not the answer's".into(),
+                ));
+            }
+            for (c, coder) in columns.into_iter().zip(coded.iter_mut()) {
+                coder.push(c.values)?;
+            }
+            Ok(())
+        };
+        bicraft_data::m::folding::diagnose_chunks(text, &opts, &mut sink)
+            .map_err(|e| Run::Miss(miss_of(t, &e, cap, root)))?
+    };
     let queries: Vec<String> = d
         .requests
         .iter()
@@ -378,7 +402,20 @@ fn run(
         .map(|r| r.text.clone())
         .collect();
     let data = match d.result {
-        Ok(data) => data,
+        Ok(Chunked::Streamed { columns, rows }) if coded.is_empty() && rows == 0 => Chunk::from(columns),
+        Ok(Chunked::Streamed { rows, .. }) if rows == received => coded
+            .into_iter()
+            .map(codes::Coder::finish)
+            .collect::<Result<Vec<_>, _>>()
+            .and_then(Chunk::new)
+            .map_err(|e| Run::Miss(miss_of(t, &e, cap, root)))?,
+        Ok(Chunked::Streamed { .. }) => {
+            return Err(Run::Miss(Miss::Error(format!(
+                "table '{}' (DirectQuery): the rows read do not match the rows streamed",
+                t.name
+            ))));
+        }
+        Ok(Chunked::Whole(data)) => Chunk::from(data),
         Err(e) => {
             let m = miss_of(t, &e, cap, root);
             return Err(match &e {
@@ -392,20 +429,28 @@ fn run(
         }
     };
     let data =
-        bicraft_data::conform(data, shape.fetched).map_err(|e| Run::Miss(miss_of(t, &e, cap, root)))?;
+        bicraft_data::conform_chunk(data, shape.fetched).map_err(|e| Run::Miss(miss_of(t, &e, cap, root)))?;
     let rows = data.row_count();
     let mut columns = HashMap::new();
-    for mut c in data.into_columns() {
+    for c in data.into_columns() {
         let lower = c.name.to_lowercase();
-        if shape.zero_blank.contains(&lower) {
-            for v in &mut c.values {
-                if matches!(v, CellValue::Int(0)) || matches!(v, CellValue::Real(x) if *x == 0.0) {
-                    *v = CellValue::Null;
+        let zero_blank = shape.zero_blank.contains(&lower);
+        // the values as the model stores them (a count's 0 blank where DAX's `COUNT` is)
+        let stored = |mut values: Vec<CellValue>| {
+            if zero_blank {
+                for v in &mut values {
+                    if matches!(v, CellValue::Int(0)) || matches!(v, CellValue::Real(x) if *x == 0.0) {
+                        *v = CellValue::Null;
+                    }
                 }
             }
+            crate::datasrc::stored_values(model, true, &values)
+        };
+        let col = match c.values {
+            Values::Coded(coded) => ColData::from_coded(&coded, stored),
+            other => ColData::from_stored(stored(other.into_cells())),
         }
-        let values = crate::datasrc::stored_values(model, true, &c.values);
-        let col = ColData::from_stored(values).map_err(Run::Miss)?;
+        .map_err(Run::Miss)?;
         columns.insert(lower, Arc::new(col));
     }
     for c in shape.absent {

@@ -88,6 +88,14 @@ const MAX_FOLD: usize = 1 << 14;
 /// A distinct-values key: (column, filters by content, overrides, with the blank row).
 type ValuesKey = (ColId, Vec<u64>, RelKey, bool);
 
+/// A grouped distinct-values key: (column, grouping column, filters by content, overrides).
+type ByGroupKey = (ColId, ColId, Vec<u64>, RelKey);
+
+/// Most bytes of one grouped distinct-values bitmap ([`Engine::values_by_group`]).
+const MAX_BY_GROUP_ENTRY: usize = 64 << 20;
+/// Most bytes of the grouped distinct-values bitmaps kept before they are emptied.
+const MAX_BY_GROUP_BYTES: usize = 256 << 20;
+
 /// An iteration's results key: (rows address, aggregation and column, base filters, overrides).
 type EachKey = (usize, usize, Vec<u64>, RelKey);
 
@@ -344,6 +352,10 @@ pub(in crate::preview) struct Store {
     table_cells: usize,
     /// Distinct codes of a column among visible rows ([`Engine::values_codes_storage`]).
     values: HashMap<ValuesKey, Arc<Vec<u32>>>,
+    /// Distinct codes of a column per code of another column of its table among visible rows
+    /// ([`Engine::values_by_group`]), and their bytes.
+    by_group: HashMap<ByGroupKey, Arc<scan::Distinct>>,
+    by_group_bytes: usize,
     /// Results of iterators over a model table ([`Engine::iterate_table`]): (function and
     /// expressions, base filters, overrides) → value.
     iters: HashMap<(String, Vec<u64>, RelKey), V>,
@@ -391,6 +403,7 @@ impl Store {
         self.bytes
             .saturating_add(self.table_cells.saturating_mul(std::mem::size_of::<V>()))
             .saturating_add(codes.saturating_mul(4))
+            .saturating_add(self.by_group_bytes)
     }
 
     /// The store a new evaluation starts from: the kept one when it is for the same model and
@@ -439,6 +452,8 @@ impl Store {
         self.tables.clear();
         self.table_cells = 0;
         self.values.clear();
+        self.by_group.clear();
+        self.by_group_bytes = 0;
         self.iters.clear();
         self.ranks.clear();
         self.res.set(0);
@@ -636,7 +651,10 @@ impl Engine<'_, '_> {
             return Ok(Some(v));
         }
         self.trace_cache(trace::Cache::Miss);
-        let out = self.values_codes_scan(fc, c, blank_row, t, n)?;
+        let out = match self.values_by_group(fc, c, t, n)? {
+            Some(v) => Some(v),
+            None => self.values_codes_scan(fc, c, blank_row, t, n)?,
+        };
         if let Some(v) = &out {
             let store = self.store_mut()?;
             if store.values.len() > 4096 {
@@ -645,6 +663,37 @@ impl Engine<'_, '_> {
             store.values.insert(key, Arc::new(v.clone()));
         }
         Ok(out)
+    }
+
+    /// Records that the rows visible in `fc` hold exactly `code` in each column of `known`: an
+    /// export's group, one combination some row of one table holds under the visual's filters,
+    /// narrowed to its codes (`preview_eval_first.rs`). The distinct values of those columns in
+    /// `fc` (`VALUES`, the dates of time intelligence) are then read back instead of scanned once
+    /// per group.
+    pub(super) fn seed_values(&mut self, fc: &FCtx, known: &[(ColId, u32)]) -> Result<(), Fail> {
+        if self.store.is_none() {
+            return Ok(());
+        }
+        let mut fps = Vec::with_capacity(fc.filters.len());
+        for f in &fc.filters {
+            fps.push(self.filter_fp(f)?);
+        }
+        fps.sort_unstable();
+        let rels = rel_key(fc);
+        let store = self.store_mut()?;
+        if store.values.len() > 4096 {
+            store.values.clear();
+        }
+        for (c, code) in known {
+            // the table's virtual blank row holds the blank code only, which `fc` filters out
+            // unless `code` is blank, and then it adds nothing
+            for blank_row in [false, true] {
+                store
+                    .values
+                    .insert((*c, fps.clone(), rels.clone(), blank_row), Arc::new(vec![*code]));
+            }
+        }
+        Ok(())
     }
 
     /// [`Engine::values_codes_storage`] when every filter of `fc` is one code of `c` itself (a
@@ -762,6 +811,115 @@ impl Engine<'_, '_> {
         Ok(Some(out))
     }
 
+    /// [`Engine::values_codes_scan`] in an export's groups ([`Engine::group_values`]): when a
+    /// filter of `fc` is one code `x` (not blank) of a column `g` of `t`, the codes of `c` among
+    /// the rows the other filters leave whose `g` is `x`, which neither the virtual blank row
+    /// (whose `g` is blank) nor a filter on another column changes. With `g` = `c` that is `x`
+    /// when those rows hold it ([`Engine::values_codes_cached`] of the other filters, kept);
+    /// else one scan of them grouped by `g` serves every code of `g`, where each group would
+    /// scan the table once. `None`: no such filter, or a grouping too large to keep.
+    fn values_by_group(&mut self, fc: &FCtx, c: ColId, t: TabId, n: usize) -> Result<Option<Vec<u32>>, Fail> {
+        if !self.group_values {
+            return Ok(None);
+        }
+        let found = fc
+            .filters
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(i, f)| match f.kind {
+                FKind::Code(x) if x != 0 && f.table == t && f.cols.len() == 1 => {
+                    f.cols.first().map(|g| (i, *g, x))
+                }
+                _ => None,
+            });
+        let Some((i, g, x)) = found else {
+            return Ok(None);
+        };
+        let mut rest = fc.child();
+        if i >= rest.filters.len() {
+            return Ok(None);
+        }
+        rest.filters.remove(i);
+        if g == c {
+            let Some(held) = self.values_codes_cached(&rest, c, false)? else {
+                return Ok(None);
+            };
+            return Ok(Some(match held.contains(&x) {
+                true => vec![x],
+                false => Vec::new(),
+            }));
+        }
+        let mut fps = Vec::with_capacity(rest.filters.len());
+        for f in &rest.filters {
+            fps.push(self.filter_fp(f)?);
+        }
+        fps.sort_unstable();
+        let key = (c, g, fps, rel_key(&rest));
+        let kept = self.store_mut()?.by_group.get(&key).map(Arc::clone);
+        let seen = match kept {
+            Some(s) => {
+                self.tick(s.words())?;
+                s
+            }
+            None => {
+                let (dg, dc) = (self.col(g)?, self.col(c)?);
+                let (gcard, card) = (dg.values.len(), dc.values.len());
+                let Some(empty) = scan::Distinct::new(gcard, card, MAX_BY_GROUP_ENTRY) else {
+                    return Ok(None);
+                };
+                let parts = vec![scan::KeyPart {
+                    codes: dg.codes.col(),
+                    lut: None,
+                    card: gcard,
+                }];
+                let Some(by) = scan::Key::new(parts) else {
+                    return Ok(None);
+                };
+                let pred = self.pred(&rest, t)?;
+                self.tick(n)?;
+                self.trace_scanned(n);
+                let p = pred.unwrap_or_else(|| PredSet::all(n));
+                let sel = p.selection();
+                let bytes = empty.bits.len().saturating_mul(8);
+                let (threads, _sinks) = self.scan_threads(n, bytes, &move || {
+                    format!("a scan of the {card} values of a column for each of {gcard} values")
+                })?;
+                let Some(seen) = scan::scan(&sel, &by, Some(dc.codes.col()), threads, || empty.clone())
+                else {
+                    return internal();
+                };
+                let seen = Arc::new(seen);
+                let store = self.store_mut()?;
+                if store.by_group_bytes.saturating_add(bytes) > MAX_BY_GROUP_BYTES {
+                    store.by_group.clear();
+                    store.by_group_bytes = 0;
+                }
+                store.by_group.insert(key, Arc::clone(&seen));
+                store.by_group_bytes = store.by_group_bytes.saturating_add(bytes);
+                store.sync_res();
+                seen
+            }
+        };
+        let w = seen.words();
+        let start = (x as usize).saturating_mul(w);
+        let Some(bits) = seen.bits.get(start..start.saturating_add(w)) else {
+            return Ok(Some(Vec::new()));
+        };
+        let mut out = Vec::new();
+        for (k, word) in bits.iter().enumerate() {
+            let mut b = *word;
+            while b != 0 {
+                let i = b.trailing_zeros() as usize;
+                if let Ok(code) = u32::try_from(k.saturating_mul(64).saturating_add(i)) {
+                    out.push(code);
+                }
+                b &= b - 1;
+            }
+        }
+        Ok(Some(out))
+    }
+
     /// The existing combinations of `cols` (columns of `t`) visible in `fc`, in the order of
     /// their first row, then the blank row's: [`Engine::combos_table`] by one parallel scan.
     /// `None`: too many combinations for a dense grouping.
@@ -782,6 +940,26 @@ impl Engine<'_, '_> {
         };
         self.trace_end(matches!(r, Ok(Some(_))), returned);
         r
+    }
+
+    /// Whether the general evaluator lists the combinations of `cols` (columns of `t`) under `fc`
+    /// in the order of their codes rather than of their first rows: [`Engine::combos_scan`]'s
+    /// first two ways, one column no filter reaches whose rows hold no blank (an export breaks
+    /// ties between values as that order does, `preview_eval_first.rs`).
+    pub(super) fn combos_by_code(&mut self, fc: &FCtx, t: TabId, cols: &[ColId]) -> Result<bool, Fail> {
+        let ([c], true) = (cols, self.store.is_some()) else {
+            return Ok(false);
+        };
+        if self.pred(fc, t)?.is_some() {
+            return Ok(false);
+        }
+        let d = self.col(*c)?;
+        if d.codes.known_blank() == Some(false) {
+            return Ok(true);
+        }
+        Ok(self
+            .full_counts(&d)?
+            .is_some_and(|counts| counts.first().copied() == Some(0)))
     }
 
     fn combos_scan(&mut self, fc: &FCtx, t: TabId, cols: &[ColId]) -> Result<Option<Combos>, Fail> {
@@ -1402,7 +1580,7 @@ impl Engine<'_, '_> {
             let Some(i) = keys
                 .iter()
                 .enumerate()
-                .max_by_key(|(_, (_, set, l, _))| (set.len() > 1, l.card))
+                .max_by_key(|(_, (k, set, l, _))| (set.len() > 1, self.slow.contains(k), l.card))
                 .map(|(i, _)| i)
             else {
                 return Ok(None);

@@ -167,6 +167,65 @@ fn dates_filter_as_date_literals_and_previews_say_the_date_kind() {
     );
 }
 
+#[test]
+fn duration_columns_keep_their_m_type_and_filters_write_duration_literals() {
+    let mut s = session();
+    let m = "let Source = #table(type table [D = duration], {{#duration(1, 12, 0, 0)}, {#duration(0, 6, 0, 0)}, {#duration(3, 0, 0, 0)}}) in Source";
+    let p = run(&mut s, "query.preview", json!({"expression": m, "limit": 10}));
+    assert_eq!(p["columns"][0]["data_type"], "double", "{p}");
+    assert_eq!(p["columns"][0]["date_kind"], "duration", "{p}");
+    // the number filter the editor writes on such a column becomes a duration comparison
+    let v = run(
+        &mut s,
+        "query.apply_step",
+        json!({"expression": m, "step": {"kind": "filter_rows", "column": "D", "op": "greater_or_equal", "value": 1.5}}),
+    );
+    let text = v["expression"].as_str().unwrap();
+    assert!(text.contains("[D] >= #duration(1, 12, 0, 0)"), "{text}");
+    let p = run(&mut s, "query.preview", json!({"expression": text, "limit": 10}));
+    assert_eq!(p["row_count"], 2, "{p}");
+    // the step's settings read back as the days the editor typed
+    let st = run(&mut s, "query.steps", json!({"expression": text}));
+    assert_eq!(st["steps"][1]["settings"]["value"], 1.5, "{st}");
+    // the histogram range, still a number range from `query.profile`
+    let v = run(
+        &mut s,
+        "query.apply_step",
+        json!({"expression": m, "step": {"kind": "filter_rows", "column": "D", "op": "greater_or_equal", "value": 0.5, "and": {"op": "less", "value": 3.0}}}),
+    );
+    let text = v["expression"].as_str().unwrap();
+    assert!(text.contains("#duration(0, 12, 0, 0)"), "{text}");
+    assert!(text.contains("#duration(3, 0, 0, 0)"), "{text}");
+    let p = run(&mut s, "query.preview", json!({"expression": text, "limit": 10}));
+    assert_eq!(p["row_count"], 1, "{p}");
+    // the value list of the filter menu compares durations too
+    let v = run(
+        &mut s,
+        "query.apply_step",
+        json!({"expression": m, "step": {"kind": "filter_values", "column": "D", "values": [0.25, 3.0]}}),
+    );
+    let text = v["expression"].as_str().unwrap();
+    assert!(text.contains("[D] = #duration(0, 6, 0, 0)"), "{text}");
+    let p = run(&mut s, "query.preview", json!({"expression": text, "limit": 10}));
+    assert_eq!(p["row_count"], 2, "{p}");
+    // the settings gear rewrites the step from the same days
+    let edited = run(
+        &mut s,
+        "query.edit_step",
+        json!({"expression": text, "step": "Filtered Rows", "settings": {"kind": "filter_values", "column": "D", "values": [1.5], "exclude": false}}),
+    );
+    let edited = edited["expression"].as_str().unwrap();
+    assert!(edited.contains("[D] = #duration(1, 12, 0, 0)"), "{edited}");
+    // an explicit duration value is written as it is given
+    let v = run(
+        &mut s,
+        "query.apply_step",
+        json!({"expression": m, "step": {"kind": "filter_rows", "column": "D", "op": "less", "value": {"duration": 0.5}}}),
+    );
+    let text = v["expression"].as_str().unwrap();
+    assert!(text.contains("[D] < #duration(0, 12, 0, 0)"), "{text}");
+}
+
 /// Each transform that asks values reads back from its step as the settings that wrote it, and
 /// the gear's new settings write the step anew over the step it read.
 #[test]

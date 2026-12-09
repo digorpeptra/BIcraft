@@ -7,7 +7,8 @@
 //! IN`, the `information_schema.tables` listing, `SELECT * … LIMIT 0`, and `SELECT <columns> FROM
 //! <table> [WHERE …] [LIMIT n]` (a `WHERE` clause is answered from [`Warehouse::filtered`], keyed
 //! by the clause text and its parameter values), also grouped (`… GROUP BY <keys>` or `… HAVING
-//! COUNT(*) > 0`, with `SUM`, `MIN`, `MAX` and `COUNT` computed from the rows). Every request is recorded.
+//! COUNT(*) > 0`, with `SUM`, `MIN`, `MAX` and `COUNT` computed from the rows); with
+//! [`Warehouse::answer`], every `SELECT` is answered by it instead. Every request is recorded.
 #![allow(dead_code)]
 
 use std::collections::HashMap;
@@ -84,6 +85,23 @@ pub struct Warehouse {
     pub never_finish: bool,
     /// Report `truncated: true` in manifests.
     pub truncated: bool,
+    /// Answers every `SELECT` (but the `information_schema` listing) in place of the tables.
+    pub answer: Option<SqlAnswer>,
+}
+
+/// A statement's answer: from its text and parameter values, its columns `(name, type_name,
+/// type_text)` and rows, or the message of a SQL error.
+pub type SqlFn =
+    dyn Fn(&str, &[String]) -> Result<(Vec<(String, String, String)>, Vec<Vec<Value>>), String> + Send + Sync;
+
+/// [`Warehouse::answer`].
+#[derive(Clone)]
+pub struct SqlAnswer(pub Arc<SqlFn>);
+
+impl std::fmt::Debug for SqlAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SqlAnswer")
+    }
 }
 
 struct Stmt {
@@ -448,6 +466,14 @@ fn run_sql(
             rows,
             None,
         );
+    }
+    if let Some(SqlAnswer(f)) = &wh.answer
+        && sql.starts_with("SELECT ")
+    {
+        return match f(sql, params) {
+            Ok((c, r)) => (c, r, None),
+            Err(e) => (vec![], vec![], Some(("INVALID_PARAMETER_VALUE".into(), e))),
+        };
     }
     if let Some(rest) = sql.strip_prefix("SELECT ") {
         let (cols, rest) = rest.split_once(" FROM ").unwrap_or(("*", ""));

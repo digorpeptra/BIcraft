@@ -131,6 +131,19 @@ fn a_key_that_matches_no_row_is_said() {
     assert_eq!(c["suggestion"]["kind"], "key_not_found", "{e}");
 }
 
+/// An earlier step's other error (an error value of a type change) is not where a later step's
+/// error starts: the walk back stops at the step that raises the error the query raised.
+#[test]
+fn an_earlier_steps_other_error_is_not_where_the_error_starts() {
+    let m = "let\n    Source = #table({\"Qty\", \"Ref\"}, {{\"x\", \"a\"}}),\n    Typed = Table.TransformColumnTypes(Source, {{\"Qty\", type number}}),\n    Looked = Typed{[Ref = \"z\"]}\nin\n    Looked";
+    let mut s = session(&[("Sales", m)]);
+    let e = explained(&mut s, json!({"name": "Sales"}));
+    let c = &e["context"];
+    assert_eq!(c["step"], "Looked", "{e}");
+    assert!(c.get("row").is_none(), "a step error has no cell: {e}");
+    assert_eq!(c["suggestion"]["kind"], "key_not_found", "{e}");
+}
+
 #[test]
 fn a_missing_record_field_in_a_cell_names_the_row_and_the_closest_column() {
     let m = "let\n    Source = #table({\"Name\", \"Qty\"}, {{\"Bike\", 2}, {\"Car\", 3}}),\n    Added = Table.AddColumn(Source, \"Twice\", each [Qyt] * 2)\nin\n    Added";

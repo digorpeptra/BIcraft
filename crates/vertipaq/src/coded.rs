@@ -118,6 +118,30 @@ impl CodedColumn {
         Ok(())
     }
 
+    /// Appends a text row given by reference: the text is copied only when the column does not
+    /// hold it yet (the same column as pushing `CellValue::Text(t.to_string())`).
+    pub fn push_str(&mut self, t: &str) -> Result<(), crate::Error> {
+        let text = |v: Option<&CellValue>| matches!(v, Some(CellValue::Text(s)) if s == t);
+        if let Some(&code) = self.codes.last()
+            && text(self.values.get(code as usize))
+        {
+            self.codes.push(code);
+            return Ok(());
+        }
+        let h = hash_text(t);
+        let mut at = self.index.heads.get(&h).copied().unwrap_or(NONE);
+        while at != NONE {
+            if text(self.values.get(at as usize)) {
+                self.codes.push(at);
+                return Ok(());
+            }
+            at = self.index.next.get(at as usize).copied().unwrap_or(NONE);
+        }
+        let code = self.insert(h, CellValue::Text(t.to_string()))?;
+        self.codes.push(code);
+        Ok(())
+    }
+
     /// Appends every row of `values`.
     pub fn extend(&mut self, values: impl IntoIterator<Item = CellValue>) -> Result<(), crate::Error> {
         for v in values {
@@ -223,6 +247,49 @@ impl CodedColumn {
         Ok(())
     }
 
+    /// Appends rows given by their codes into `entries` (a dictionary), `None` for a blank row.
+    /// Each entry is looked up once, when a row first uses it, and moved in: an entry no row
+    /// uses is not kept, and equal entries become one code, so the column is the one pushing
+    /// each row's entry makes.
+    pub fn extend_dictionary(
+        &mut self,
+        mut entries: Vec<CellValue>,
+        codes: impl IntoIterator<Item = Option<u32>>,
+    ) -> Result<(), crate::Error> {
+        let mut remap: Vec<u32> = vec![NONE; entries.len()];
+        let codes = codes.into_iter();
+        self.codes.reserve(codes.size_hint().0);
+        for c in codes {
+            let code = match c {
+                None => 0,
+                Some(c) => {
+                    let Some(slot) = remap.get_mut(c as usize) else {
+                        return Err(crate::Error::LimitExceeded("a code out of range".into()));
+                    };
+                    if *slot == NONE {
+                        let v = entries
+                            .get_mut(c as usize)
+                            .map(|v| std::mem::replace(v, CellValue::Null))
+                            .unwrap_or(CellValue::Null);
+                        *slot = match v {
+                            CellValue::Null => 0,
+                            v => {
+                                let h = hash_of(&v);
+                                match self.find(h, &v) {
+                                    Some(code) => code,
+                                    None => self.insert(h, v)?,
+                                }
+                            }
+                        };
+                    }
+                    *slot
+                }
+            };
+            self.codes.push(code);
+        }
+        Ok(())
+    }
+
     /// Rows `start..end`, as a column of their own (its distinct values those of these rows).
     pub fn range(&self, start: usize, end: usize) -> Option<CodedColumn> {
         let codes = self.codes.get(start..end)?;
@@ -322,10 +389,7 @@ fn hash_of(v: &CellValue) -> u64 {
             h.add(2);
             h.add(x.to_bits());
         }
-        CellValue::Text(s) => {
-            h.add(3);
-            h.write(s.as_bytes());
-        }
+        CellValue::Text(s) => return hash_text(s),
         CellValue::Bool(b) => {
             h.add(4);
             h.add(u64::from(*b));
@@ -339,6 +403,14 @@ fn hash_of(v: &CellValue) -> u64 {
             h.add(*n as u64);
         }
     }
+    h.finish()
+}
+
+/// [`hash_of`] of a text value.
+fn hash_text(s: &str) -> u64 {
+    let mut h = Fx(0);
+    h.add(3);
+    h.write(s.as_bytes());
     h.finish()
 }
 
@@ -457,5 +529,42 @@ mod tests {
         );
         assert_eq!(lower.distinct().len(), 4);
         assert_eq!(lower.codes(), &[1, 2, 2, 0, 2, 3]);
+    }
+
+    #[test]
+    fn text_pushed_by_reference_codes_as_text_pushed_by_value() {
+        let rows = [
+            "a",
+            "b",
+            "a",
+            "a",
+            "",
+            "é",
+            "b",
+            "5",
+            "abcdefghijklmnopq",
+            "",
+            "a",
+        ];
+        let mut by_value = CodedColumn::default();
+        let mut mixed = CodedColumn::default();
+        for (i, r) in rows.iter().enumerate() {
+            by_value.push(CellValue::Text((*r).to_string())).unwrap();
+            // every other row by reference, so both ways meet the same distinct values
+            if i % 2 == 0 {
+                mixed.push_str(r).unwrap();
+            } else {
+                mixed.push(CellValue::Text((*r).to_string())).unwrap();
+            }
+            if i == 4 {
+                by_value.push(CellValue::Int(5)).unwrap();
+                mixed.push(CellValue::Int(5)).unwrap();
+                by_value.push(CellValue::Null).unwrap();
+                mixed.push(CellValue::Null).unwrap();
+            }
+        }
+        assert_eq!(mixed.codes(), by_value.codes());
+        assert_eq!(mixed.distinct(), by_value.distinct());
+        assert_eq!(mixed.to_vec(), by_value.to_vec());
     }
 }

@@ -71,9 +71,15 @@ fn written_bytes_are_pinned_and_survive_a_read() {
     let pkg = package();
     let dir = std::env::temp_dir().join(format!("bicraft-opc-golden-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    for (i, opts) in [WriteOptions::default(), WriteOptions { force_zip64: true }]
-        .iter()
-        .enumerate()
+    for (i, opts) in [
+        WriteOptions::default(),
+        WriteOptions {
+            force_zip64: true,
+            ..WriteOptions::default()
+        },
+    ]
+    .iter()
+    .enumerate()
     {
         let bytes = pkg.to_bytes_with(opts).unwrap();
         let got = (crc32fast::hash(&bytes), bytes.len());

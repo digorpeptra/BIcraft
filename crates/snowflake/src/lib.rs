@@ -356,6 +356,15 @@ fn texts(a: &api::Answer, column: &str) -> Vec<String> {
 
 const MAX_LISTING: usize = 1_000_000;
 
+impl SfSource {
+    /// The statement of `q`, with the columns its row expressions read
+    /// ([`RemoteQuery::row_columns`]).
+    fn statement(&mut self, q: &RemoteQuery) -> Result<sql::Statement, ConnectError> {
+        let columns = q.row_columns(self)?;
+        sql::select(q, &columns).map_err(|e| ConnectError::new(ConnectErrorKind::DataSource, e))
+    }
+}
+
 impl Source for SfSource {
     fn lookup(
         &mut self,
@@ -435,17 +444,22 @@ impl Source for SfSource {
         if q.table.len() != 3 {
             return Err(unsupported("a Snowflake table is database.schema.table"));
         }
-        api::typed_rows(self.client.run(&sql::select(q), max_rows)?)
+        let st = self.statement(q)?;
+        api::typed_rows(self.client.run(&st, max_rows)?)
     }
 
     fn native(&mut self, q: &RemoteQuery) -> Result<Option<String>, ConnectError> {
         if q.table.len() != 3 {
             return Ok(None);
         }
-        Ok(Some(sql::native_text(&sql::select(q))))
+        Ok(Some(sql::native_text(&self.statement(q)?)))
     }
 
     fn folds_group(&self) -> bool {
+        true
+    }
+
+    fn folds_products(&self) -> bool {
         true
     }
 

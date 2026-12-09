@@ -533,3 +533,64 @@ fn a_large_table_refreshes_within_the_memory_limit() {
     assert_eq!(st.used, 0, "{st:?}");
     assert_eq!(editor(&path).row_count("Lines").unwrap(), Some(250_000));
 }
+
+/// A PBIX whose table query fails at a known step (the source renames the column the query
+/// selects): the refresh names that step and suggests the closest column, as a PBIP refresh does
+/// (G124).
+#[test]
+fn a_failing_query_in_a_pbix_names_the_step_where_its_error_starts() {
+    let dir = TempDir::new("pbix-refresh-m-error-step");
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let csv = data.join("sales.csv");
+    std::fs::write(&csv, "Qty\n2\n5\n").unwrap();
+    let m = format!(
+        "let Source = Csv.Document(File.Contents(\"{}\"), [Delimiter=\",\", Encoding=65001, QuoteStyle=QuoteStyle.Csv]), \
+         Promoted = Table.PromoteHeaders(Source, [PromoteAllScalars=true]), \
+         Selected = Table.SelectColumns(Promoted, {{\"Qty\"}}) in Selected",
+        escape(&csv)
+    );
+    let path = dir.join("sales.pbix");
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Shop"}));
+    run(
+        &mut s,
+        "table.import",
+        json!({"name": "Sales", "m": m, "data_root": data}),
+    );
+    run(&mut s, "file.save_as", json!({"path": path}));
+    let bytes = std::fs::read(&path).unwrap();
+
+    let mut s = Session::new();
+    run(&mut s, "file.open", json!({"path": path, "data_root": data}));
+    // the source renames the column the query selects
+    std::fs::write(&csv, "Quantity\n2\n5\n").unwrap();
+    let e = s.execute("model.refresh", &json!({})).unwrap_err();
+    assert!(e.contains("nothing was refreshed"), "{e}");
+    assert!(e.contains("table 'Sales'"), "{e}");
+    assert!(e.contains("at step `Selected`"), "{e}");
+    assert!(e.contains("closest column is `Quantity`"), "{e}");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes, "the file is untouched");
+}
+
+/// A PBIX refresh that fails because its queries read files without a `data_root` keeps its
+/// message and hint: it is not an M error the query raised, so no context follows it (G124).
+#[test]
+fn a_pbix_query_without_a_data_root_keeps_its_text_and_hint() {
+    let dir = TempDir::new("pbix-refresh-m-error-file");
+    let (_s, path, _data) = fixture(&dir);
+    // a session that gives the refresh no file root: the queries' files are refused
+    let mut s = Session::new();
+    run(&mut s, "file.open", json!({"path": path}));
+    let e = s.execute("model.refresh", &json!({})).unwrap_err();
+    assert!(e.contains("nothing was refreshed"), "{e}");
+    assert!(
+        e.contains("file access is disabled (no file root was given)"),
+        "{e}"
+    );
+    assert!(
+        e.contains("pass `data_root` (the folder they are in, or a parent) to allow it"),
+        "{e}"
+    );
+    assert!(!e.contains("— at step"), "no context for it: {e}");
+}

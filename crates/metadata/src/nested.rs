@@ -22,6 +22,21 @@ type Obj = Map<String, Value>;
 /// Rows (with their positions) by owner ID, in ID order.
 type ByOwner<'a> = HashMap<i64, Vec<(usize, Row<'a>)>>;
 
+/// A translation whose object the base does not have: the edit adds that object in the same
+/// save, so its ID is known only once the writer has inserted its row.
+pub(crate) struct PendingTranslation {
+    pub culture: i64,
+    /// The `translations.model` collection it is in (`perspectives`, `roles`, …), for the
+    /// refusal of a name nothing creates.
+    pub key: &'static str,
+    pub object_type: i64,
+    pub name: String,
+    pub property: i64,
+    pub value: String,
+    /// The culture's object description for messages, e.g. `model cultures translations`.
+    pub object: String,
+}
+
 /// Depth limit for nested JSON (the spec is at most four levels deep).
 const MAX_DEPTH: usize = 16;
 
@@ -282,6 +297,26 @@ impl<'a> Lookups<'a> {
             if *mid == id {
                 *n = name.to_string();
             }
+        }
+    }
+
+    /// Records a perspective or role the edit being applied adds, so a culture's `translations`
+    /// (written before perspectives and roles are inserted) can name it.
+    pub(crate) fn add_named(&mut self, table: &str, id: i64, name: &str) {
+        let list = match table {
+            "Perspective" => &mut self.perspectives,
+            "Role" => &mut self.roles,
+            _ => return,
+        };
+        list.push((id, name.to_string()));
+    }
+
+    /// The ID of a perspective or role by name, once the edit has inserted every row it adds.
+    pub(crate) fn named_id(&self, key: &str, name: &str) -> Option<i64> {
+        match key {
+            "perspectives" => find_id(&self.perspectives, name),
+            "roles" => find_id(&self.roles, name),
+            _ => None,
         }
     }
 
@@ -720,11 +755,40 @@ impl<'a> WOwner<'a> {
     }
 }
 
+/// Adds one `ObjectTranslation` row.
+pub(crate) fn add_translation(
+    ed: &mut Editor<'_>,
+    culture: i64,
+    object_type: i64,
+    object_id: i64,
+    property: i64,
+    value: &str,
+) -> Result<(), Error> {
+    let id = ed.alloc_id()?;
+    let now = ed.now;
+    ed.add(
+        "ObjectTranslation",
+        vec![
+            ("ID", Cell::User(id.into())),
+            ("CultureID", Cell::User(culture.into())),
+            ("ObjectID", Cell::User(object_id.into())),
+            ("ObjectType", Cell::User(object_type.into())),
+            ("Property", Cell::User(property.into())),
+            ("Value", Cell::User(value.into())),
+            ("ModifiedTime", Cell::Engine(now.into())),
+            ("Altered", Cell::Engine(0.into())),
+        ],
+    );
+    Ok(())
+}
+
 /// Applies differences of nested JSON to the rows.
 pub(crate) struct Writer<'w, 'a> {
     pub ed: &'w mut Editor<'a>,
-    pub look: &'w Lookups<'a>,
+    pub look: &'w mut Lookups<'a>,
     pub unsupported: &'w mut Vec<UnsupportedChange>,
+    /// Translations of objects this edit adds: written by `Differ::run` once they exist.
+    pub pending: &'w mut Vec<PendingTranslation>,
     /// The owner's stored data is written in this edit (a table added by a structural save):
     /// objects whose rows are stored data (calculation groups and items) may be added.
     pub stored_ok: bool,
@@ -1278,6 +1342,11 @@ impl<'w, 'a> Writer<'w, 'a> {
             }
         }
         self.ed.add(kind.table, cells);
+        if kind.table == "Perspective"
+            && let Some(name) = obj.get("name").and_then(Value::as_str)
+        {
+            self.look.add_named(kind.table, id, name);
+        }
         if let Some(ot) = kind.object_type {
             let empty = Obj::new();
             self.tail(ot, id, &empty, obj, kind.annotations, object)?;
@@ -1496,7 +1565,7 @@ impl<'w, 'a> Writer<'w, 'a> {
     fn translations(&mut self, culture: &WOwner<'a>, new: Option<&Value>, object: &str) -> Result<(), Error> {
         let mut desired: BTreeMap<(i64, i64, i64), String> = BTreeMap::new();
         if let Some(v) = new
-            && let Err(e) = self.flatten_translations(v, &mut desired)
+            && let Err(e) = self.flatten_translations(v, culture.id, object, &mut desired)
         {
             self.refuse(object, e);
             return Ok(());
@@ -1530,29 +1599,18 @@ impl<'w, 'a> Writer<'w, 'a> {
             if seen.contains(&(t, o, p)) {
                 continue;
             }
-            let id = self.ed.alloc_id()?;
-            let now = self.ed.now;
-            self.ed.add(
-                "ObjectTranslation",
-                vec![
-                    ("ID", Cell::User(id.into())),
-                    ("CultureID", Cell::User(culture.id.into())),
-                    ("ObjectID", Cell::User(o.into())),
-                    ("ObjectType", Cell::User(t.into())),
-                    ("Property", Cell::User(p.into())),
-                    ("Value", Cell::User(v.into())),
-                    ("ModifiedTime", Cell::Engine(now.into())),
-                    ("Altered", Cell::Engine(0.into())),
-                ],
-            );
+            add_translation(self.ed, culture.id, t, o, p, &v)?;
         }
         Ok(())
     }
 
-    /// The `translations` tree as (ObjectType, ObjectID, Property) → value.
+    /// The `translations` tree as (ObjectType, ObjectID, Property) → value; a name the base
+    /// does not have is queued in `self.pending`, for the object this edit adds.
     fn flatten_translations(
-        &self,
+        &mut self,
         v: &Value,
+        culture: i64,
+        object: &str,
         out: &mut BTreeMap<(i64, i64, i64), String>,
     ) -> Result<(), String> {
         let root = v.as_object().ok_or("translations: not an object")?;
@@ -1566,12 +1624,9 @@ impl<'w, 'a> Writer<'w, 'a> {
         };
         let model = model.as_object().ok_or("translations.model: not an object")?;
         let model_id = self.look.model_id.ok_or("the model has no ID")?;
-        let props = |o: &Obj,
-                     t: i64,
-                     id: i64,
-                     out: &mut BTreeMap<(i64, i64, i64), String>,
-                     children: &[&str]|
-         -> Result<(), String> {
+        /// The properties of one `translations` entry, as (property code, value).
+        fn props(o: &Obj, children: &[&str]) -> Result<Vec<(i64, String)>, String> {
+            let mut out = Vec::new();
             for (k, v) in o {
                 if k == "name" || children.contains(&k.as_str()) {
                     continue;
@@ -1581,10 +1636,10 @@ impl<'w, 'a> Writer<'w, 'a> {
                 let s = v
                     .as_str()
                     .ok_or_else(|| format!("translations: `{k}` is not a string"))?;
-                out.insert((t, id, p), s.to_string());
+                out.push((p, s.to_string()));
             }
-            Ok(())
-        };
+            Ok(out)
+        }
         let items = |o: &Obj, key: &str| -> Result<Vec<Obj>, String> {
             match o.get(key) {
                 None => Ok(Vec::new()),
@@ -1605,27 +1660,27 @@ impl<'w, 'a> Writer<'w, 'a> {
                 .map(str::to_string)
                 .ok_or_else(|| "translations: an entry without a name".to_string())
         };
-        props(
-            model,
-            1,
-            model_id,
-            out,
-            &["tables", "perspectives", "roles", "expressions"],
-        )?;
+        for (p, s) in props(model, &["tables", "perspectives", "roles", "expressions"])? {
+            out.insert((1, model_id, p), s);
+        }
         for t in items(model, "tables")? {
             let name = name_of(&t)?;
             let tid = self
                 .look
                 .table_id(&name)
                 .ok_or_else(|| format!("translations: no table '{name}'"))?;
-            props(&t, 3, tid, out, &["columns", "measures", "hierarchies"])?;
+            for (p, s) in props(&t, &["columns", "measures", "hierarchies"])? {
+                out.insert((3, tid, p), s);
+            }
             for c in items(&t, "columns")? {
                 let n = name_of(&c)?;
                 let id = self
                     .look
                     .column_id(Some(tid), &n)
                     .ok_or_else(|| format!("translations: no column '{name}'[{n}]"))?;
-                props(&c, 4, id, out, &[])?;
+                for (p, s) in props(&c, &[])? {
+                    out.insert((4, id, p), s);
+                }
             }
             for m in items(&t, "measures")? {
                 let n = name_of(&m)?;
@@ -1635,7 +1690,9 @@ impl<'w, 'a> Writer<'w, 'a> {
                     .get(&tid)
                     .and_then(|l| find_id(l, &n))
                     .ok_or_else(|| format!("translations: no measure '{name}'[{n}]"))?;
-                props(&m, 8, id, out, &[])?;
+                for (p, s) in props(&m, &[])? {
+                    out.insert((8, id, p), s);
+                }
             }
             for h in items(&t, "hierarchies")? {
                 let n = name_of(&h)?;
@@ -1643,7 +1700,9 @@ impl<'w, 'a> Writer<'w, 'a> {
                     .look
                     .hierarchy_id(Some(tid), &n)
                     .ok_or_else(|| format!("translations: no hierarchy '{name}'[{n}]"))?;
-                props(&h, 9, hid, out, &["levels"])?;
+                for (p, s) in props(&h, &["levels"])? {
+                    out.insert((9, hid, p), s);
+                }
                 for l in items(&h, "levels")? {
                     let ln = name_of(&l)?;
                     let lid = self
@@ -1652,7 +1711,9 @@ impl<'w, 'a> Writer<'w, 'a> {
                         .get(&hid)
                         .and_then(|list| find_id(list, &ln))
                         .ok_or_else(|| format!("translations: no level '{ln}' in hierarchy '{n}'"))?;
-                    props(&l, 10, lid, out, &[])?;
+                    for (p, s) in props(&l, &[])? {
+                        out.insert((10, lid, p), s);
+                    }
                 }
             }
         }
@@ -1663,8 +1724,27 @@ impl<'w, 'a> Writer<'w, 'a> {
         ] {
             for o in items(model, key)? {
                 let n = name_of(&o)?;
-                let id = find_id(list, &n).ok_or_else(|| format!("translations: no {key} entry '{n}'"))?;
-                props(&o, t, id, out, &[])?;
+                match find_id(list, &n) {
+                    Some(id) => {
+                        for (p, s) in props(&o, &[])? {
+                            out.insert((t, id, p), s);
+                        }
+                    }
+                    // The edit may add it later: the writer knows its row only then.
+                    None => {
+                        for (p, s) in props(&o, &[])? {
+                            self.pending.push(PendingTranslation {
+                                culture,
+                                key,
+                                object_type: t,
+                                name: n.clone(),
+                                property: p,
+                                value: s,
+                                object: object.to_string(),
+                            });
+                        }
+                    }
+                }
             }
         }
         Ok(())

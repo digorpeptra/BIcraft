@@ -145,6 +145,64 @@ pub struct Diagnosis {
     pub requests: Vec<SourceRequest>,
 }
 
+/// A diagnosed evaluation whose rows went to a sink ([`diagnose_chunks`]).
+#[derive(Debug)]
+pub struct ChunkedDiagnosis {
+    pub result: Result<super::Chunked, Error>,
+    pub requests: Vec<SourceRequest>,
+}
+
+/// [`diagnose`] that hands a connector's folded query to `sink` in chunks as the rows stream,
+/// its columns packed where the connector decodes them so ([`crate::Values`]), each chunk before
+/// the next one is read; the caps apply as in [`diagnose`]. Any other query is evaluated whole
+/// ([`super::Chunked::Whole`]). An error after some chunks (a value error found at the end, a
+/// cap) is the result's: the caller drops what its sink kept.
+pub fn diagnose_chunks(
+    expression: &str,
+    opts: &SourceOptions,
+    sink: super::ChunkSink<'_>,
+) -> Result<ChunkedDiagnosis, Error> {
+    checked(expression, opts)?;
+    let opts = opts.clone();
+    std::thread::scope(|scope| {
+        let handle = std::thread::Builder::new()
+            .name("bicraft-m".into())
+            .stack_size(super::EVAL_STACK)
+            .spawn_scoped(scope, move || {
+                let (main, shared) = parsed(expression, &opts)?;
+                let mut interp = Interp::new(&opts, shared);
+                interp.requests = Some(Vec::new());
+                let mut counted = |t: crate::Chunk, _: &[usize]| sink(t);
+                let result = match super::fastremote::evaluate_here(
+                    &main,
+                    &mut interp,
+                    !opts.strict_errors,
+                    &mut counted,
+                ) {
+                    Ok(super::fastremote::Outcome::Streamed(columns, rows)) => {
+                        Ok(super::Chunked::Streamed { columns, rows })
+                    }
+                    Ok(super::fastremote::Outcome::Whole(t)) => {
+                        super::to_table_data(&t, !opts.strict_errors).map(super::Chunked::Whole)
+                    }
+                    Err(e) => Err(e),
+                };
+                Ok(ChunkedDiagnosis {
+                    result,
+                    requests: interp.requests.take().unwrap_or_default(),
+                })
+            });
+        match handle {
+            Ok(h) => h
+                .join()
+                .unwrap_or_else(|_| Err(Error::LimitExceeded("M evaluation aborted".into()))),
+            Err(e) => Err(Error::LimitExceeded(format!(
+                "could not start the M evaluation thread: {e}"
+            ))),
+        }
+    })
+}
+
 /// Evaluates `expression` to table data as [`super::load_m_with`] does, keeping its source
 /// requests.
 pub fn diagnose(expression: &str, opts: &SourceOptions) -> Result<Diagnosis, Error> {

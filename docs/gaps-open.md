@@ -2425,7 +2425,7 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   settings gear reads, DAX and entity partitions reload, `PBI_QueryGroupOrder`. No longer goals:
   Desktop's French step names (BIcraft's own French is used), Cancel confirmation, group drag and
   drop as Desktop does it, the look of the folding indicators, the profile and the dependency view.
-  BIcraft's own improvements are G120–G126.
+  BIcraft's own improvements are not gaps: the open ones are in [own-ideas.md](own-ideas.md).
 - **Done.** Home › Transform data and the Navigator's Transform data open the editor
   (`crates/ui/src/pq_editor.rs`): the queries list, the applied steps from the `let` chain
   (select, rename with references rewired, delete, insert after), a 100-row preview per step
@@ -4127,57 +4127,6 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   target; number formats as for G117.
 - **Effort.** M (small multiples).
 
-### G120. Live M preview (2026-12-02)
-
-- **Status.** Open; BIcraft's own feature, not a Desktop behaviour. Opened when the Power Query
-  gaps were reclassified by the interoperability rule ([gaps.md](gaps.md), "Interoperability
-  first").
-- **Left.** The editor's preview runs when a step is committed. Run `query.preview {step}` on the
-  draft text while the formula bar is edited (debounced, on the top rows, the previous result
-  kept until the new one arrives, a parse error shown under the bar instead of the grid).
-- **Effort.** S.
-
-### G124. Clearer M errors (2026-12-02)
-
-- **Status.** Mostly done 2026-12-03 on `feat/g124-m-errors`; BIcraft's own feature. The M error
-  texts themselves stay as observed, since M code matches on them
-  ([interoperability.md](interoperability.md#power-query-error-messages)).
-- **Done.** Around the error, not in it ([mcp.md](mcp.md) "M error context", engine
-  `m_error_context.rs`): the query is evaluated at each step from the last back to find the step
-  where the error starts; for an error value in a cell, its 0-based row, its column and the value
-  the step read there (cut to 60 characters); the step's M and its span (byte range, line,
-  column); a suggested fix in BIcraft's own words for a type change over a value that is not a
-  number or date, a column renamed or removed upstream (with the closest existing column), a
-  missing file or folder, and a key not found in a record or a table. `query.preview {explain}`
-  answers `errors: [{column, count, context}]` and, for a failing query, `error: {message,
-  context}`; `query.check` gives each `errors` difference a `context`, and with `explain` a
-  failing query is a difference of kind `error`; without `explain`, a failing call's message is
-  followed by the context as text. The Power Query editor asks for it and shows it under the
-  error (the step with a button that shows it, the cell and value, the step's M, the fix; EN and
-  FR; the error line a polite live region). Tests: each suggestion kind and the step and row
-  location (`m_error_context_tests.rs`), the editor in English and French
-  (`pq_editor_ui_tests.rs`).
-- **Left.** `model.refresh` failures (one text for all the tables) carry no context yet: the
-  refresh code was being reworked by G126 at the time. The editor's preview still shows an error
-  value as null, with the count and context above the grid.
-- **Effort.** M.
-
-### G126. Cache between refreshes (2026-12-02)
-
-- **Status.** Mostly fixed 2026-12-03 for `model.refresh`; BIcraft's own engine behaviour, the
-  results unchanged ([formats/data-sources.md](formats/data-sources.md), *Cache between
-  refreshes*). An import table whose M, the queries and parameters it references, the
-  refresh's options and every local file or folder it read (size and modification time, taken
-  before reading) did not change keeps its rows and is listed in `reused`; a query that read a
-  connector or the clock, or a missing source, always runs; `full: true` (CLI `--full`, MCP
-  `refresh_model {full}`, the `full` box of Refresh's form) runs every query. A project keeps
-  the entries in its data snapshot (they last across sessions); a PBIX in the session, and a
-  refresh where every table is reused does not write the file. Measured (indicative): a project over a 1 M-row CSV file (18 MB, four columns), release build of `bicraft-cli run`, this Windows laptop: a full refresh 1.32 to 1.49 s, a refresh with nothing changed 0.10 s (the stamps checked, the snapshot read, not written; 3 and 4 runs).
-- **Left.** The Power Query editor's preview (`query.preview`, the profile) still runs its
-  query each time; database sources have no stamp (no cheap, reliable one is used), so they
-  always run; a PBIX's entries do not outlast the session.
-- **Effort.** S for what is left.
-
 ### G127. Ribbon placement (2026-12-02)
 
 - **Status.** Mostly done 2026-12-02 on `feat/g127-ribbon`; P3 since the "Interoperability first"
@@ -4249,15 +4198,6 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   schema-only behaviour on an untyped column (BIcraft keeps the model's type) not compared.
 - **Effort.** S (a Desktop session).
 
-### G131. Q&A setup and linguistic schema (2026-12-02)
-
-- **Status.** Open; P3 because Desktop 2.160 shows that Q&A retires in February 2027. Synonyms are
-  written (`model.set_properties`, the model culture's Q&A schema).
-- **Left.** The Q&A language (English, Spanish preview) and the linguistic schema's view, import
-  and export as commands; Q&A setup's teach and suggest pages. Answering questions is not a
-  goal.
-- **Effort.** S.
-
 ### G132. File view and app chrome (2026-12-02)
 
 - **Status.** Open; look and workflow only ("Interoperability first"): files and results stay the
@@ -4295,92 +4235,9 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   - The high-contrast setting is not read on macOS (Windows and Linux only).
 - **Effort.** M (most of it needs a Mac or an Apple developer account).
 
-### G136. Parquet load speed (2026-12-02)
-
-- **Status.** Open, partly done 2026-12-03 (G135's work). A 1 M-row refresh from `Ventes.parquet`
-  took 1.73 s against 0.72 s from the same rows as CSV; its load phase 1.24 s against 0.28 s
-  (×4.4), peak 0.43 GB against 0.26 GB (measured 2026-12-02,
-  [benchmarks.md](benchmarks.md#recent-features-2026-12-02)). Since 2026-12-03 a query that is
-  `Parquet.Document` of a file, with or without one `Table.TransformColumnTypes` step, takes a
-  fast path (`crates/data/src/m/fastparquet.rs`, [formats/parquet.md](formats/parquet.md)
-  *Large files*): no M row per record, row group by row group into the refresh's sink. Indicative,
-  one machine shared with another agent: 1 M rows 1.36 s, load 0.85 s, peak 0.25 GB; 10 M rows
-  13.5 s, load 9.8 s, peak 1.28 GB (CSV 7.5 s, 1.27 GB).
-- **Left.** The load is still about ×3 the CSV fast path's: each cell goes through a
-  `bicraft_parquet::Value`, an M value and the load's conversion, on one thread (the CSV path
-  parses on every core). Decoding pages straight into the coded column (integers, dictionary
-  pages as dictionaries) and decoding the columns of a row group in parallel are the next steps.
-- **Effort.** M.
-
-### G139. Database refresh time and memory (2026-12-02)
-
-- **Status.** Open, partly fixed 2026-12-03. A 10 M-row refresh took 28.0 s and 4.71 GB from
-  PostgreSQL, 23.3 s and 3.68 GB from MySQL, against 7.5 s and 1.27 GB from the same rows as CSV
-  (measured, [benchmarks.md](benchmarks.md#recent-features-2026-12-02)). The load phase was
-  25.1 s from PostgreSQL and 20.0 s from MySQL; the encoding (2.7 s) and the write are the same
-  as from CSV.
-- **Done (2026-12-03).** A query whose value is a folded table not read yet streams into the
-  refresh: the connectors hand the rows over in chunks of 65,536 as they arrive
-  (`Source::fetch_chunked`), each value goes straight into its column with the conversions the
-  evaluator and the load make (a plain number, text or date without building an M value; any
-  other through the general path), and each chunk is coded and dropped
-  (`crates/data/src/m/fastremote.rs`). PostgreSQL decodes data rows in place from one reused
-  message buffer. The table loaded is the evaluator's, error values and the first error
-  included (tests `a_folded_query_streams_into_the_load_chunk_by_chunk`,
-  `rows_stream_in_chunks` of both fake servers, seen red first, and
-  `the_direct_conversion_loads_what_the_general_path_loads`). Measured on 2026-12-03, 3 runs,
-  indicative (other agents were building; the CSV refresh took 9.50 s against 7.52 s on
-  2026-12-02): PostgreSQL 21.25 s and 1.27 GB, MySQL 21.61 s and 1.28 GB, CSV 9.50 s and
-  1.29 GB. The peak is now the CSV one; before the change, the same conditions gave 35.78 s and
-  3.67 GB (PostgreSQL) and 30.60 s and 3.66 GB (MySQL).
-- **Left.** The load phase still takes 17.6 s (PostgreSQL) and 17.7 s (MySQL) against 5.6 s from
-  CSV in the same runs: the server sends the rows in about 5.5 s on its own; the rest is decoding
-  each value into a `RemoteValue` (a `String` for every text and decimal) and the row-wise
-  hand-over. Decoding wire values straight into the coded columns, and the binary or
-  compressed transfer of MySQL, would close it. The databases ran on the same machine (WSL2),
-  so their timings include the server's work.
-- **Effort.** M.
-
-### G140. Power Query editor at 10 M rows (2026-12-02)
-
-- **Status.** Open; partly fixed on 2026-12-03. The preview of a query's last step after a
-  `Table.Sort` took 5.08 s from a 1 M-row CSV file, 6.72 s from PostgreSQL at 1 M rows and
-  75.0 s with 5.64 GB at 10 M rows; a full column profile takes 4.63 s (CSV) and 3.18 s
-  (PostgreSQL) at 1 M rows, 33.9 s and 3.36 GB at 10 M (measured,
-  [benchmarks.md](benchmarks.md#recent-features-2026-12-02)). The first and edited steps preview
-  in 0.03–0.12 s.
-- **Fixed on 2026-12-03.** The first rows of a sort keep the best `n` rows while the rows go by
-  (a bounded heap, ties in input order) instead of ordering every row, and a `Table.AddColumn`
-  under the sort whose column the sort does not name runs after it on those rows only
-  (`crates/data/src/m/eval/prefix.rs`, `lib::table::top_rows`). With a connector allowed, the
-  first-rows evaluation now runs too, taking exact row counts only and folding the row limit
-  into a remote table, also with the privacy firewall on (the default; each binding read for its
-  first rows is a firewall step, so the same requests are refused): the editor's last step on PostgreSQL becomes one query with the filter,
-  `ORDER BY "Montant" DESC NULLS LAST` and `LIMIT 1001` (the server runs it in 0.07 s at 1 M
-  rows and 0.37–0.67 s at 10 M, timed with `psql`; the bench case through BIcraft was not rerun,
-  the bench role's credentials were not available to the agent). `editor.csv.last` at 1 M rows:
-  4.66 s (4.41–4.84 s), peak 0.91 GB, against 5.08 s and 1.28 GB (indicative, 5 runs): the
-  rest is the evaluator reading the CSV file, typing and filtering every row in M values.
-  [formats/data-sources.md](formats/data-sources.md) *First rows only* and *Query folding*.
-- **Left.**
-  - The preview of a step after a sort reads every row: from a CSV file over 256 MB it is
-    refused (the file is read whole under the evaluator's byte cap; measured on the 348 MB
-    10 M-row file, 2026-12-03), and at 1 M rows it still takes 4.66 s. The top-N exists; what
-    is missing is streaming the file's rows as M values through the row-wise steps (filter, added
-    and typed columns) into it, region by region. The CSV fast path streams typed cells, not M
-    values (errors loaded as blanks, decimals and numbers as loaded), so its chunks cannot feed
-    the M steps exactly.
-  - The full profile counts column by column as rows come since 2026-12-03 (G135), and a CSV or
-    Parquet query of the fast paths' shape streams (10 M rows from CSV: 4.97 s, 0.47 GB,
-    indicative). Other queries, PostgreSQL's included, are still evaluated whole before counting
-    (3.36 GB at 10 M rows): a connector's `Source::fetch` returns every row at once, so a
-    database query streams only once the connectors fetch in chunks (the refresh needs the same,
-    G139).
-- **Effort.** M.
-
 ### G141. DirectQuery rows read back (2026-12-02)
 
-- **Status.** Open; partly fixed on 2026-12-02 and 2026-12-03. A DirectQuery table visual whose
+- **Status.** Open; partly fixed on 2026-12-02, 2026-12-03 and 2026-12-08. A DirectQuery table visual whose
   measure is not sent to the source (`SUMX`) reads the fact's rows back: 22.2 s and 2.71 GB at
   10 M rows from PostgreSQL (8.0 M rows after the filter), against 1.58 s when the sum is sent as
   a `GROUP BY` (measured, [benchmarks.md](benchmarks.md#recent-features-2026-12-02)).
@@ -4416,77 +4273,142 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     grouped statement with the product 1.43–1.55 s against 2.15–2.41 s for the server to send
     the 8.0 M rows BIcraft then decodes (8.25 s in all) ([benchmarks.md](benchmarks.md) "After
     G141, iterators sent").
+  - 2026-12-08: the iterators' row expressions grew from products of the fact's columns to
+    sums, differences, negations and constants (`BLANK + x = x` kept with `CASE WHEN … IS NULL
+    … ELSE COALESCE(…, 0) + … END`, `BLANK * x` blank as SQL's NULL), `RELATED` columns of a
+    dimension joined many-to-one on the same connection (the grouped query's `LEFT JOIN`; not a
+    group key when only `RELATED` reads it), and `FILTER(fact, …)` of comparisons (a blank
+    compared as 0: `COALESCE(x, 0) op n`), `IN` lists of whole numbers (strict, as DAX) and
+    `&&`, sent as `CASE WHEN … THEN e END` inside the aggregate (`AggFn::Row`, `RowExpr`,
+    `crates/engine/src/preview_dq_row.rs`). Only where SQL computes what DAX does: a Currency
+    with a double, two Currency values multiplied, divisions, constants that are not whole in a
+    condition, text conditions, `||` and `NOT` keep the rows; the rule per operator and type is
+    in [model-objects.md](formats/model-objects.md) "Iterators sent to the source". Tests
+    `postgresql_iterators_of_sums_related_columns_and_filters_are_sent_in_the_group_by`,
+    `mysql_iterators_of_sums_related_columns_and_filters_are_sent_in_the_group_by` (a fake SQL
+    evaluator with SQL's NULL and number rules: the values of the rows by group, in totals and by
+    a column of the joined dimension, seen red with the connectors not folding row expressions)
+    and `postgresql_related_columns_of_another_connection_read_the_rows`; a both-direction,
+    many-to-many or inactive relationship keeps the rows (each step seen red with `relation`
+    accepting it). Run through BIcraft with the bench role on 2026-12-08, 10 M rows, 3 runs,
+    medians, indicative, before and after the change: `dq.pg.sumx` 20.52 s and 20.49 s,
+    `dq.pg.rows` 12.44 s and 12.99 s (8.0 M rows read back); the bench's measures are not among
+    the new shapes, so their statements did not change ([benchmarks.md](benchmarks.md) "After
+    G141, row expressions sent").
+  - 2026-12-08: the 20.2 s of `dq.pg.grouped` and 20.5 s of `dq.pg.sumx` measured that morning
+    were taken beside other agents' builds (on a quiet machine the same build took 1.80 s and
+    2.00 s, the grouped statement tripling on the server under a CPU load alone); the bench
+    now waits for a quiet machine and marks a case run beside a build `BUSY MACHINE`. The
+    connectors of a session share their idle PostgreSQL connections, so a visual's evaluations
+    sign in once instead of about ten times (about 50 ms each on a local server): 3 runs,
+    indicative, `dq.pg.grouped` 1.16 s, `dq.pg.sumx` 1.49 s, `dq.pg.rows` 6.13 s, unchanged
+    (6.12 s before, the fact's rows read back) ([benchmarks.md](benchmarks.md) "DirectQuery on a busy machine"; tests
+    `postgresql_visual_evaluations_sign_in_once`, `sources_sharing_a_pool_sign_in_once`, seen
+    red without the reuse).
+  - 2026-12-08: Snowflake, SQL Server and Databricks fold the same row expressions
+    (`folds_products`), each only where its SQL gives DAX's values: Snowflake in its exact
+    `NUMBER` (a double as `DOUBLE`), SQL Server with every whole column and constant cast to
+    `bigint` (its `int` fails past 2^31; conditions too; `COUNT_BIG`), Databricks to
+    `DECIMAL(38,0)` (Spark's integers wrap without ANSI mode); `money` and `decimal(19,4)` by a
+    whole number stay exact ([model-objects.md](formats/model-objects.md) "What each source
+    computes"; `RowExpr::sql_typed`, `RemoteQuery::row_columns`). Single-precision columns and
+    Snowflake's `NUMBER(38, 0)` multiplied keep the rows. Tests
+    `snowflake_iterators_of_sums_related_columns_and_filters_are_sent_in_the_group_by`,
+    `sql_server_…` and `databricks_…` (the fake SQL evaluator with SQL Server's failing and
+    Spark's wrapping `int`; measures past 2^31 in a product, a sum and a condition), each seen
+    red with the source's `folds_products` false, and SQL Server's and Databricks' again with
+    the constants and conditions written uncast. Not run on a real server.
+  - 2026-12-08: the MySQL and SQL Server connectors of a session share their idle connections
+    as PostgreSQL's do, through one pool type for both (`bicraft_data::pool`), so a visual's
+    evaluations sign in once instead of about ten times. A connection goes back only when its
+    last answer was read to the end without an error outside a transaction (MySQL's
+    `SERVER_STATUS_IN_TRANS`, SQL Server's transaction `ENVCHANGE`s), never one of a native
+    query; it answers `COM_PING` (MySQL) or `SELECT 1` (SQL Server) before reuse; the key holds
+    every credential, so another password, domain account or access token never gets it
+    ([data-sources.md](formats/data-sources.md) "MySQL", [tds.md](formats/tds.md) "Connection").
+    Tests `sources_sharing_a_pool_sign_in_once` in both connectors (shared, native, stopped in
+    the middle of an answer, after a server error, other credentials or token, a connection the
+    server closed) and `mysql_visual_evaluations_sign_in_once`,
+    `sql_server_visual_evaluations_log_in_once`, each seen red with the reuse off and with each
+    guard removed. Against the fake servers only: not measured (the bench has no MySQL
+    DirectQuery case, and no SQL Server is available).
+  - 2026-12-08: a visual answered from the rows codes each column as its rows stream from the
+    source, on the thread that decodes them: each chunk's values go into the column's distinct
+    values and codes (`crates/engine/src/preview_dq_codes.rs`; numbers by their bits, small whole
+    numbers through a table) instead of a table of one value per row that was then converted,
+    copied and hashed row by row; the type conversion runs once per distinct value and the
+    table's column is built from the codes (`ColData::from_coded`, merging the values the model
+    stores as one). Whole numbers of an `Int64` column up to 15 digits are packed as they are
+    read, without the general conversion (`wire.rs`). Coding on a second thread was slower: on
+    this processor, whose cores run at different speeds, the decoding thread slowed down more
+    than the coding saved ([model-objects.md](formats/model-objects.md) "DirectQuery
+    evaluation", *Rows read*). Tests `a_column_from_its_codes_is_the_column_from_its_rows`,
+    `coded_chunks_are_the_appended_ones` and `whole_numbers_load_as_their_conversion_does`, each
+    seen red with its code broken (a value merged with an unequal one, a −0 read as +0, a
+    16-digit number packed). 10 M rows, 3 runs, medians, indicative, quiet machine, before and
+    after the change: `dq.pg.rows` 5.59 s to 4.17 s (3.25–4.79 s), peak 0.87 GB to 0.24 GB;
+    `dq.pg.grouped` and `dq.pg.sumx` unchanged ([benchmarks.md](benchmarks.md) "After G141, rows
+    coded as they stream").
+  - 2026-12-08: PostgreSQL's idle connections are kept by `bicraft_data::pool` too (its own copy
+    is gone). The liveness check before reuse waits at most 5 s for each read and write
+    (`CHECK_TIMEOUT`, on the socket), not the command timeout (10 minutes by default), so a
+    server that stopped answering without closing the connection costs a visual 5 s instead of
+    stalling it; the command timeout is set back after a check that succeeds, and a connection
+    whose check fails or times out is closed for a new one ([data-sources.md](formats/data-sources.md)
+    "PostgreSQL", *Connections*). Tests `a_silent_pooled_connection_is_replaced_within_the_check_bound`
+    in the three connectors (a fake server that never answers the check: the source answers
+    within 10 s; with the bound removed each waited the 30 s command timeout and failed) and
+    `keys_liveness_and_the_cap` (the check runs under the bound and the timeout comes back, seen
+    red without the restore). PostgreSQL also writes a folded condition with `bigint` columns and
+    constants (`RowExpr::sql_typed`, as SQL Server), so an `integer` product past 2^31 in a
+    `FILTER` condition is answered by the grouped query (test
+    `postgresql_integer_columns_past_2_31_are_sent_in_the_group_by`: a fake PostgreSQL over
+    `integer` columns that fail past 2^31, seen red with the condition uncast).
 - **Left.**
-  - Iterators the fold does not take still read the rows: a product with `RELATED` of a joined
-    dimension (`SUMX(Ventes, Ventes[Quantite] * RELATED(Produit[PrixCatalogue]))`), constants,
-    sums and differences (they need `COALESCE` to match DAX's blanks), `FILTER` tables.
-  - Snowflake, Databricks and SQL Server do not fold products yet (their `folds_products` is
-    false: SQL Server's `int` product overflows at 2^31, Databricks' may wrap without ANSI mode).
-  - `dq.pg.sumx` and the new `dq.pg.rows` measure have not been run through BIcraft with the
-    bench role.
-  - Row decoding is the rest of the time (G139).
+  - Iterators the fold does not take still read the rows: `IF` / `SWITCH` bodies, divisions,
+    text conditions (DAX compares text case-insensitively), `||` and `NOT`, a Currency with a
+    double, `RELATED` through two relationships.
+  - The bench has no MySQL or SQL Server DirectQuery case, so their connection reuse
+    (2026-12-08) is not measured.
+  - `dq.pg.rows` (4.17 s, within its 5 s budget since 2026-12-08) still reads the 8.0 M fact
+    rows: about 2.5–2.9 s of it is decoding what the server sends, and its runs vary by 1.5 s.
+  - Snowflake's `NUMBER(38, 0)` (its `INTEGER`) is an exact decimal among BIcraft's source
+    types, so two of them multiplied, or one with a `FLOAT`, keep the rows (a whole-number source
+    type wider than 64 bits would be needed).
+  - The bench has no case for a `RELATED` or `FILTER` iterator (a change in `xtask/src/bench/`).
 - **Effort.** M.
 
-### G142. Export data at scale (2026-12-02)
+### G159. Export data of the general evaluator's measures, remaining shapes (2026-12-08)
 
-- **Status.** Open, mostly fixed 2026-12-03 (two parts). Measured case: `visual.export_data` of a table
-  visual of every `Ventes` column (one row per fact row) took 2.04 s to CSV (30,000 rows written)
-  and 3.08 s to XLSX (150,000) from a 1 M-row table, and was refused at 10 M rows ("more than
-  20000 combinations of grouping values to evaluate") (measured,
-  [benchmarks.md](benchmarks.md#recent-features-2026-12-02)).
-- **Done (2026-12-03).** A visual of columns only (no measure or aggregation, no measure filter,
-  visual calculation, "Show value as" or items with no data) is exported without grouping every
-  row: the row-by-row evaluator ranks each column's values once in the visual's order (its saved
-  sort, else its columns in field order, ties by the next columns) and keeps the first 30,000 or
-  150,000 distinct rows while the rows stream by (`preview::Eval::top_rows`); when a column's
-  order is not strict (two values sort as equal) it groups every row as before. The rows written
-  are those of the full evaluation (tests `a_columns_only_export_writes_the_rows_the_visual_shows`,
-  `an_export_past_the_grouping_caps_writes_the_first_rows_in_the_visual_order`, seen red first:
-  the refusal above). Distinct rows are counted up to 2,000,000; past that `total_rows` is null
-  and the warning says "more than 2000000". Measured on 2026-12-03 (3 runs, indicative: another
-  agent may have been running): 1 M rows CSV 0.28 s, XLSX 1.72 s; 10 M rows CSV 0.92 s, XLSX
-  2.29 s ([benchmarks.md](benchmarks.md#recent-features-2026-12-02), "After G142 and G138").
-- **Done (2026-12-03, second part).** An export with measures or aggregations that the
-  row-by-row evaluator computes (sums, counts, averages and the like of columns, and arithmetic
-  on them), all over one table, past the general evaluator's 20,000 combinations (which it now
-  stops counting at 20,001 instead of listing every one first, `combos_table`):
-  - in an order of its grouping columns only (its saved sort or its columns' order, ties by the
-    other columns), the groups are found in that order while the rows stream by, each with its
-    accumulators, the first ones only (`preview::Eval::first_groups`: a quarter more groups than
-    rows wanted, another pass for the next ones when blank rows were dropped), so neither every
-    group nor every group's row is kept, at any table size; `total_rows` is null when rows are
-    left out (the warning says "more than 30000");
-  - in an order of a value (a measure, an aggregation), every group is aggregated keeping only its
-    key and accumulators (counted at 128 bytes a group instead of 512, so up to 8,000,000 groups
-    instead of 2,000,000, or what a memory limit admits), each group's row is made and only the
-    first 30,000 or 150,000 in the visual's order are kept, sorted and cut each time twice as
-    many are held (`preview::Eval::best_rows`); `total_rows` is counted.
-  The rows written are the full evaluation's, blank rows dropped as the visual drops them (tests
-  `an_export_with_a_measure_past_the_grouping_caps_writes_its_first_rows`, seen red first: the
-  refusal; `an_export_with_values_writes_the_rows_the_visual_shows`, eight visuals against the
-  full row-by-row evaluation). Measured on 2026-12-03 (3 runs, indicative, other agents were
-  building): a table of `Ventes[Date]`, `Ventes[ClientKey]` and `[Total]` (about one group per
-  row) to CSV, 1 M rows 3.98 s to 0.20 s, peak 312 to 228 MB; 10 M rows (beyond 2,000,000 groups)
-  1.08 s; `Ventes[ClientKey]` and `[Total]` sorted by `[Total]`, 1 M rows 0.23 s to 0.14 s, 10 M
-  rows 2.23 s (1,000,000 groups) ([benchmarks.md](benchmarks.md#after-g142-measures-2026-12-03)).
-- **Left.** A measure the row-by-row evaluator cannot compute (`SUMX`, `CALCULATE` with filters,
-  time intelligence…) is still evaluated by the general evaluator only, refused past 20,000
-  combinations; values over several tables still group every combination (up to 2,000,000); a
-  value-sorted export over 8,000,000 groups is refused. Writing 150,000 XLSX rows is most of the
-  XLSX time (the CSV path writes 30,000 in 0.28 s).
+- **Status.** Open; split from G142 when it closed on 2026-12-08
+  ([history/gaps-done.md](history/gaps-done.md#g142-export-data-at-scale-2026-12-02-closed-2026-12-08)).
+  An export past the general evaluator's 20,000 combinations is written for most visuals; these
+  shapes are still refused or slow, each for the reason given.
+- **Left.**
+  - An order that interleaves the columns of several tables (a table's column, another table's,
+    then the first table's again): a combination's place is no longer one number per table, so
+    the first rows cannot be found table by table; refused.
+  - A sort by a value the row-by-row evaluator cannot compute (time intelligence, a `CALCULATE`
+    filter on a grouping column…), or a second sort key that is a value: the first rows by a
+    value need every group's value and there is no exact bound short of evaluating every group,
+    so it stays refused rather than unbounded. A value sort whose grouping columns tie in their
+    order (a sort-by column with repeated keys) is refused too.
+  - An ascending sort by a value with more groups than rows wanted and some blank values
+    evaluates candidates in order to find the blank ones, against the time budget (120 s), so
+    such an export may stop with fewer rows.
+  - A measure blank in most groups (`SAMEPERIODLASTYEAR` alone over a first year of data), and a
+    crossing of several tables whose combinations are mostly blank, evaluate every candidate they
+    drop against the time budget.
+  - A sort by a value beside time intelligence evaluates each group on its own, in the value's
+    order: `TOTALYTD` per customer sorted by the customer's total scans the fact once per
+    distinct year-to-date range, within the 2 GB cache, so at 10 M rows the export stops at its
+    120 s budget with about 5,000 of its 30,000 rows (`export.data.measure_time_sorted`,
+    measured on 2026-12-08, indicative; 9.0 s at 1 M rows). Grouping those scans by range would
+    need the year-to-date ranges of every group before evaluating them.
+  - Values the row-by-row evaluator computes over several tables, in an order of a value, still
+    group every combination (up to 2,000,000); a value-sorted export over 8,000,000 groups is
+    refused.
 - **Effort.** M.
-
-### G143. Duration columns read as numbers (2026-12-03)
-
-- **Status.** Open; found while closing G122.
-- **Left.** An M `duration` column loads as a decimal number of days (as a column of the model
-  holds it), and the loaded table keeps no trace of its M type (only date and time columns keep
-  theirs, `TableData::date_kind`). So `query.preview` and `query.profile` show it as `double`, its
-  histogram is a number histogram in days, and the editor's number filters and a histogram range
-  on it write `[C] >= 1.5`, which M refuses for a duration (a duration compared with a number).
-  Keep the M duration type with the loaded columns (as the date kinds are kept, in every load
-  path), show it in the preview, and write `#duration` literals in filters on such columns.
-- **Effort.** S.
 
 ### G145. Date table generator (2026-12-03)
 
@@ -4739,14 +4661,26 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   `same_named_fields_of_two_tables_get_distinct_native_refs`, `native_refs_already_written_are_kept`
   (report), `visual_add_names_same_named_columns_apart`, `an_icon_never_takes_its_cells_background`
   (engine).
+- **Done (past 500 values, theme colours, renames, 2026-12-07).** (a) A bar or column chart,
+  funnel or treemap whose category has more than 500 values gets a "Field value" data colour
+  (`dataPoint.fill` from the hidden generated measure `<Column> value colour`, the wildcard
+  selector `visual.conditional` writes), and BIcraft's own per-value colours go from it; the
+  charts are those whose data colours take conditional formatting in Microsoft's report theme
+  schema 2.159 (`dataPoint.fillRule`); pies, donuts and legends stay skipped with that reason.
+  (b) A `{theme: n}` colour is written in a chart as a `ThemeDataColor` reference (the form
+  Desktop saves for a swatch), drawn by BIcraft's renderer in the theme's colour, and every
+  `theme.*` command that changes the theme rewrites the generated measures' colours in its undo
+  step; an author's theme-coloured fill is now kept as the author's. (c) Generated measures carry
+  their column's lineage tag and are found by it; `column.rename`, `column.set` and
+  `table.rename` update their annotation, give a measure still named for the old column the new
+  column's name (the report following) and rewrite their DAX in the rename's undo step, so no
+  second measure is made. Tests: `a_chart_past_500_categories_takes_a_colour_measure`,
+  `theme_colours_follow_the_theme`, `a_renamed_column_keeps_its_generated_measures` (each with
+  PBIP and PBIX round trips where something is written; [formats/value-styles.md](formats/value-styles.md)).
 - **Left.** (1) Labels and markers: a per-value data label colour or marker shape needs a selector
   form Desktop has not been seen to write; not attempted without that observation. (2) The colours' files have not been opened in Power
-  BI Desktop; the shapes are those `visual.series` and `visual.conditional` already write.
-  (3) A chart whose category has more than 500 values is
-  skipped rather than given a generated measure with "Field value" data colours. (4) A theme
-  colour is resolved when applied: a theme change is not followed until the styles are applied
-  again. (5) A renamed column keeps its rules, but its generated measures are found by the old
-  name and a new one is made at the next application.
+  BI Desktop; the shapes are those `visual.series` and `visual.conditional` already write (the
+  Field value data colour past 500 values and the `ThemeDataColor` per-value fill included).
 - **Effort.** M (icons and images), S (the rest).
 ### G153. Report templates (2026-12-03)
 
@@ -4806,15 +4740,21 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   `crates/ui/src/tests/translations_ui_tests.rs` (export through the Save dialog, import preview
   then apply, French); the hostile-params sweep, the sandbox path table and the roles
   classification cover both commands.
-- **Left.** (1) The PBIX metadata writer resolves translations of perspectives, roles and shared
-  expressions against the rows of the base file only (`crates/metadata/src/apply.rs`,
-  `Lookups::new(base)`), so a perspective added and translated before the model's next PBIX save
-  is refused (`translations: no perspectives entry`); TMDL, TMSL and later PBIX saves are not
-  affected. This predates G150 (`translation.set` hits it too). (2) A culture column whose
-  language is not among the 59 cultures of BIcraft's locale tables is refused; such a culture
-  can still be added with `culture.add`. (3) No file written by the import has been opened in
-  Power BI Desktop 2.160.1151.0; the stored translations are the shapes `translation.set` already
-  writes.
+- **Done (2026-12-05).** A PBIX save keeps the translation of a perspective or a role it creates
+  itself: the metadata writer queues the translation rows of a named object its base does not
+  have yet and writes them once the save has inserted the object's row
+  (`PendingTranslation`, `Lookups::add_named` in `crates/metadata/src/nested.rs`), because a
+  culture is written before the perspectives and roles of the same edit. A shared expression
+  needs no such row: a PBIX built from scratch writes its expressions before its cultures, and
+  one with a `DataModel` cannot take a new expression at all (`expression.add` refuses it).
+  Tests: `translations_tests.rs` (`pbix_keeps_translations_of_a_perspective_and_a_role_added_after_opening`,
+  `a_first_pbix_save_keeps_every_translation`) and
+  `translations_io_tests.rs` (`imported_translations_survive_tmdl_and_pbix` without its former
+  workaround), seen red first.
+- **Left.** (1) A culture column whose language is not among the 59 cultures of BIcraft's locale
+  tables is refused; such a culture can still be added with `culture.add`. (2) No file written by
+  the import has been opened in Power BI Desktop 2.160.1151.0; the stored translations are the
+  shapes `translation.set` already writes.
 - **Effort.** S (the PBIX lookups).
 ### G147. Icon gallery (2026-12-03)
 
@@ -5049,7 +4989,7 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
 
 ### G156. Desktop interoperability, third pass (2026-12-04)
 
-- **Status.** Open, mostly done 2026-12-04. Differences between Power BI Desktop 2.160.1151.0
+- **Status.** Open, mostly done 2026-12-04 and 2026-12-08. Differences between Power BI Desktop 2.160.1151.0
   (Store, French UI) and BIcraft's drawing, each reproduced on a minimal synthetic report opened
   in Desktop as a black box (Gantts, clustered and stacked bars, scatters, line and combo charts,
   page navigators).
@@ -5065,45 +5005,63 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     plus sign on axis ticks; a combo's hidden secondary axis with its own range keeps the line's
     scale; top-right and top-centre legends are aligned so; a page navigator's button shape
     comes from the `default` state ([formats/pbir.md](formats/pbir.md#chart-specifics-page-types-interactions-mobile-layout)).
+- **Done (2026-12-08).**
+  - A stacked column's segment gets its inside label when it is at least the label's text box
+    high: 1.3 times the font size when the labels' first font family is Segoe UI, 1.0 times
+    otherwise (Desktop's default label font; other fonts take its rule, BIcraft's choice). The
+    renderer reads the labels' `font_family`, which the snapshot already carried
+    ([formats/chart-labels.md](formats/chart-labels.md#a-stacked-segment-needs-its-labels-text-box)).
+  - A short value axis (two tick intervals) takes d3's error-threshold step, so lines from 40,
+    45, 50 or 55 to 100 on a 300 × 170 px chart have ticks 50 and 100 as in Desktop, where
+    BIcraft wrote 40 to 100 by 20 ([formats/pbir.md](formats/pbir.md#chart-specifics-page-types-interactions-mobile-layout)).
+  - From the final check of the templates: a right-aligned legend draws every entry that fits
+    whole (the supply chain ABC split lost its one-letter "C" to a room check,
+    `charts::place_legend`); an inside column label keeps a 7 px margin, not 8, so the people
+    template's two-digit labels fit its 20.2 px stacked columns as in Desktop (the margin is over
+    6.4 px and at most 7.2 px, [formats/chart-labels.md](formats/chart-labels.md#inside-labels-keep-a-margin-to-the-columns-edges));
+    a value is rounded once on its shortest decimal form, so the retail league table's
+    371160.4999999999 € shows 371,160 as in Desktop, not 371,161 (`fmt::round_digits`,
+    [render.md](render.md)).
+- **Done (2026-12-08, Desktop 2.160.1233.0).** Four synthetic reports BIcraft wrote from its own
+  invented data, opened in Desktop 2.160.1233.0 (Store, French UI; the Store updated it from
+  2.160.1151.0) and captured with `tools/render-oracle/capture.ps1`
+  ([formats/chart-labels.md](formats/chart-labels.md#inside-labels-are-white-unless-a-colour-is-set-2026-12-08)
+  and the sections after it):
+  - Inside labels take the colour the visual or series sets, else white on every fill: Desktop
+    drew automatic labels white on 40 fills from black to `#FFFF00` and `#FFFFFF`, and a visual's
+    `#333333` on black; BIcraft's contrast rule picked ink on greens and light greys
+    (`axes::inside_color`).
+  - Analytics lines without `transparency` are drawn at 50 % (constant, average and maximum
+    lines of bar, column and line charts; the light grey target line of the template check);
+    `transparency` 0 is opaque (`LINE_TRANSPARENCY`, `charts::ref_values`).
+  - A series' `lineStyles.showMarker` counts only when the visual has more than one line: the
+    plant pareto's markers (one line, `metadata` selector) are not drawn by Desktop either
+    (`axes::line_styles`).
+  - Category labels break one by one: "Jul 25" stays on one line beside "Aug" over "25", as
+    Desktop 2.160 drew it (Desktop 2.158 broke them alike; `axes::cat_labels`).
+  - Value axes write thousands past 2,000 ("0K" … "2K" on a 2,500 axis), not from 10,000
+    (`fmt::axis_fmt_units`, `axes::axis_unit`); line axes' ticks already matched Desktop's on
+    seven ranges and heights.
+  - The Gantt auto-scales to months from 45 px a month (years at 44.2, months at 46.0) and labels
+    its partial first and last units, cut to the part shown ("ja…", "d…"), when a whole unit is
+    wide enough ([formats/gantt.md](formats/gantt.md#what-desktop-2160-draws-black-box-2026-12-04)).
+  - A constant line crossing a stacked segment's label does not hide it, front or back: the
+    sales forecast's missing "43%" has another cause.
 - **Left.**
-  - Stacked segment labels: Desktop drew a label when the segment is at least the label's text
-    box high (about 1.0 times the font size for its default label font, 1.3 times for Segoe UI:
-    the people template's 14 px segment with 12 px Segoe UI labels had none); BIcraft uses
-    0.85 of a Segoe line for every font, since the snapshot does not carry the labels' font
-    family. No ellipsis was seen on stacked bar segments in the synthetic report (narrow
-    segments were left out), so the plant template's "…" stays unexplained.
   - Smaller: the Gantt's month names follow Desktop's UI language, its year lines, the bare
-    names and left-aligned numbers of its implicit aggregations; Desktop's line-axis ticks are
-    sparser than BIcraft's for some spans; Desktop picks white inside labels on green
-    segments where BIcraft picks black.
-  - The templates' own files took these settings (re-imported 2026-12-04); the final check of the
-    13 templates in Desktop 2.160 (56 pages, EN and FR, phone layouts included) found every
-    template right, with these differences left in BIcraft's drawing: a few currency values one
-    unit higher in the retail league table (rounding), a legend that leaves out its third entry
-    (the supply ABC split), "…" in place of two-digit labels on stacked columns (people),
-    markers drawn on a line whose style asks for them while Desktop draws none (plant), axis
-    tick density on several value axes, category labels Desktop keeps on one line, a negative
-    bar label Desktop puts outside, target lines Desktop draws light grey, and the first
-    month label of a narrow Gantt; the sales forecast template still puts a "43%" label on its
-    100% line.
+    names and left-aligned numbers of its implicit aggregations.
+  - The sales forecast's "43%" (the "Best case" segment of the stacked `barChart` "Path to
+    quota", left out by Desktop 2.160.1151.0): not the constant line (settled 2026-12-08), not the
+    length or the colour. Settle: the template's visual itself in Desktop, one property changed
+    per variant (`categoryAxis.innerPadding` 40, the subtitle bound to a measure, the series'
+    label colours).
+  - A negative bar's label: Desktop keeps it outside the bar's end and gives the value axis room
+    for it, where BIcraft moves it inside its end (R50); Desktop's lower end (the value itself
+    down to about −30, −100 from about −45 when the highest is 100) has no rule yet. Settle: more
+    axes, other highest values and heights
+    ([formats/chart-labels.md](formats/chart-labels.md#negative-bars-keep-their-label-outside-2026-12-08)).
+  - Seen 2026-12-08, not yet compared further: a clustered column chart of ten measures in one
+    category (640 × 350 px) drew its group about 127 px wide in Desktop and about 295 px in
+    BIcraft; a combo's secondary axis from about 20 % to 100 % had ticks 50 % and 100 % in
+    Desktop, 20 % to 100 % by 20 % in BIcraft.
 - **Effort.** S.
-
-### G157. Reference date kept in the file (2026-12-04)
-
-- **Status.** Open, not started. Idea from the maintainers, 2026-12-04; to be scheduled after
-  release 0.4.0.
-- **What is asked.** A report or model parameter that says which date counts as "today": the
-  real date (the default), or a date the author fixes. Measures, relative date filters and
-  slicers, the templates' date shift and the preview would all read it, so a report shows the
-  same period on every machine and can be frozen at a closing date.
-- **What exists.** View › Preview › As-of date (`view.set_as_of`, `report.render --as-of`,
-  `bicraft-cli render --as-of`) fixes the date for the session and the renderer only; it is a view
-  setting, not saved in the file, and Power BI Desktop never sees it. `template.new {as_of}` uses
-  the same date once, when the template is created.
-- **To settle first (black box).** How the parameter is kept so that Desktop reads it too: an M
-  query parameter (a date with *Required* and a suggested value) loaded as a one-row table that
-  measures read instead of `TODAY()`, and what Desktop does with a relative date filter, which
-  always uses the real clock. BIcraft's own option (a session setting saved with the report) must
-  not change the results Desktop gives for the same file.
-- **Then.** A command to set or clear it (with its button and translations), the engine reading
-  it wherever it reads the clock, the templates writing their measures against it, and tests.

@@ -182,6 +182,10 @@ pub struct Shell {
     /// gives the new setting once after a change (`None`: no change). The desktop watches the
     /// same settings as at start (`bicraft_desktop::contrast::watch`); none: not followed.
     pub system_contrast: Option<Box<dyn FnMut() -> Option<bool>>>,
+    /// Where the app keeps its settings, state and cache: the desktop's portable mode (a
+    /// `portable` file next to the executable) is said on the start screen; the browser keeps
+    /// none of its own ([`bicraft_env::Placement::PerUser`]).
+    pub placement: bicraft_env::Placement,
 }
 
 impl Shell {
@@ -210,6 +214,7 @@ impl Shell {
             print: None,
             system_high_contrast: false,
             system_contrast: None,
+            placement: bicraft_env::Placement::PerUser,
         }
     }
 }

@@ -5,11 +5,13 @@
 //!
 //! When a query evaluates to a remote table not read yet (a table of a database the evaluator
 //! folded steps into), its rows are read chunk by chunk as the source sends them
-//! ([`crate::connect::Source::fetch_chunked`]) and each value goes straight into the loaded
+//! ([`crate::connect::Source::fetch_columns`]) and each value goes straight into the loaded
 //! column, with the conversions the evaluator and the load make (the source value as an M value,
 //! then `super::cell` and the coercion of `super::to_table_data`): no M row is built and the
-//! answer is never held whole. With a sink, each chunk goes to the sink and is dropped; without
-//! one, the columns are kept.
+//! answer is never held whole. A connector that decodes its values into columns
+//! ([`crate::connect::ColumnChunks`], `super::wire`) hands over columns already converted and
+//! packed where every value loads straight; the rest takes the same conversions here. With a
+//! sink, each chunk goes to the sink and is dropped; without one, the columns are kept.
 //!
 //! The result is the evaluator's: same names, types and values, error values loaded as blanks
 //! (or, with `strict_errors`, the error the evaluator reports: each column's first one, the
@@ -24,9 +26,10 @@ use super::eval::Interp;
 use super::fastcsv::CountSink;
 use super::remote::{self, Remote};
 use super::value::{Flow, Kind, Table, Value};
-use crate::connect::{RemoteColumn, RemoteValue};
+use super::wire::{Built, ColumnChunk, Pending};
+use crate::connect::{Handed, RemoteColumn, RemoteValue};
 use crate::value::{self as cv, Coercion};
-use crate::{CellValue, ColumnData, DataType, DateKind, Error, TableData};
+use crate::{CellValue, Chunk, ChunkColumn, ColumnData, DataType, DateKind, Error, TableData, Values};
 
 /// What [`evaluate`] did.
 pub(super) enum Outcome {
@@ -42,7 +45,23 @@ pub(super) fn evaluate(
     main: &Expr,
     interp: &mut Interp,
     errors_as_null: bool,
-    mut sink: Option<CountSink<'_>>,
+    sink: Option<CountSink<'_>>,
+) -> Result<Outcome, Error> {
+    let v = match interp.eval(main, &None) {
+        Ok(v) => v,
+        Err(f) => return super::finish_table(Err(f)).map(Outcome::Whole),
+    };
+    value(interp, v, errors_as_null, sink)
+}
+
+/// [`evaluate`] with `sink` taking each chunk on this thread, before the next one is read: on
+/// a machine whose cores differ in speed, a second busy thread can slow the read down more
+/// than the sink's work costs (G141).
+pub(super) fn evaluate_here(
+    main: &Expr,
+    interp: &mut Interp,
+    errors_as_null: bool,
+    sink: CountSink<'_>,
 ) -> Result<Outcome, Error> {
     let v = match interp.eval(main, &None) {
         Ok(v) => v,
@@ -53,9 +72,61 @@ pub(super) fn evaluate(
         return super::finish_table(forced).map(Outcome::Whole);
     };
     drop(v);
+    stream(interp, &r, errors_as_null, Some(sink))
+}
+
+/// [`evaluate`] of a value already evaluated.
+pub(super) fn value(
+    interp: &mut Interp,
+    v: Value,
+    errors_as_null: bool,
+    sink: Option<CountSink<'_>>,
+) -> Result<Outcome, Error> {
+    let Some(r) = remote::streamable(&v) else {
+        let forced = remote::force_value(interp, v);
+        return super::finish_table(forced).map(Outcome::Whole);
+    };
+    drop(v);
+    let Some(sink) = sink else {
+        return stream(interp, &r, errors_as_null, None);
+    };
+    // the sink takes each chunk on a thread of its own while the next one is read; its error
+    // stops the read and is the load's (it comes before anything read after its chunk)
+    std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(Chunk, Vec<usize>)>(1);
+        let worker = std::thread::Builder::new()
+            .name("bicraft-load".into())
+            .spawn_scoped(scope, move || -> Result<(), Error> {
+                for (chunk, errors) in rx {
+                    sink(chunk, &errors)?;
+                }
+                Ok(())
+            })
+            .map_err(|e| Error::LimitExceeded(format!("could not start the load thread: {e}")))?;
+        let mut ahead = move |chunk: Chunk, errors: &[usize]| -> Result<(), Error> {
+            tx.send((chunk, errors.to_vec()))
+                .map_err(|_| Error::LimitExceeded("the load stopped".into()))
+        };
+        let read = stream(interp, &r, errors_as_null, Some(&mut ahead));
+        drop(ahead);
+        match worker.join() {
+            Ok(Ok(())) => read,
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(Error::LimitExceeded("the load thread stopped".into())),
+        }
+    })
+}
+
+/// Streams the rows of the remote table `r` into the columns (see the module).
+fn stream(
+    interp: &mut Interp,
+    r: &Rc<Remote>,
+    errors_as_null: bool,
+    mut sink: Option<CountSink<'_>>,
+) -> Result<Outcome, Error> {
     let mut b = Builder::new(errors_as_null);
-    let read = remote::stream(interp, &r, &mut |interp, columns, rows| {
-        b.chunk(interp, &r, columns, rows, &mut sink).map_err(Flow::Fatal)
+    let read = remote::stream(interp, r, &mut |interp, got| {
+        b.chunk(interp, r, got, &mut sink).map_err(Flow::Fatal)
     });
     if let Err(f) = read {
         return super::finish_table(Err(f)).map(Outcome::Whole);
@@ -76,6 +147,8 @@ struct Builder {
     /// Converted values not coerced yet: the current chunk's, or every row's when a column's
     /// type is inferred.
     cells: Vec<Vec<CellValue>>,
+    /// The current chunk's columns a connector handed over packed (every column typed).
+    packed: Vec<Option<Values>>,
     /// Error values loaded as blanks in `cells`, by column.
     errors: Vec<usize>,
     /// Coerced values kept (no sink).
@@ -99,6 +172,7 @@ impl Builder {
             declared: Vec::new(),
             kinds: Vec::new(),
             cells: Vec::new(),
+            packed: Vec::new(),
             errors: Vec::new(),
             kept: Vec::new(),
             failed: Vec::new(),
@@ -119,12 +193,14 @@ impl Builder {
                 Kind::Time => Some(DateKind::Time),
                 Kind::DateTime => Some(DateKind::DateTime),
                 Kind::DateTimeZone => Some(DateKind::DateTimeZone),
+                Kind::Duration => Some(DateKind::Duration),
                 _ => None,
             });
             self.names.push(c.name.to_string());
         }
         let n = columns.len();
         self.cells = vec![Vec::new(); n];
+        self.packed = (0..n).map(|_| None).collect();
         self.errors = vec![0; n];
         self.kept = vec![Vec::new(); n];
         self.failed = vec![None; n];
@@ -157,13 +233,28 @@ impl Builder {
         &mut self,
         interp: &mut Interp,
         r: &Remote,
-        columns: &[RemoteColumn],
-        rows: Vec<Vec<RemoteValue>>,
+        got: Handed,
         sink: &mut Option<CountSink<'_>>,
     ) -> Result<(), Error> {
         if !self.started {
+            let columns = match &got {
+                Handed::Rows(rows) => rows.columns.as_slice(),
+                Handed::Columns(c) => c.columns(),
+            };
             self.start(columns)?;
         }
+        match got {
+            Handed::Rows(rows) => self.rows_of(interp, r, rows.rows)?,
+            Handed::Columns(c) => self.columns_of(interp, r, c)?,
+        }
+        if self.typed() {
+            self.flush(sink)?;
+        }
+        Ok(())
+    }
+
+    /// Converts rows, value by value.
+    fn rows_of(&mut self, interp: &mut Interp, r: &Remote, rows: Vec<Vec<RemoteValue>>) -> Result<(), Error> {
         for c in &mut self.cells {
             c.reserve(rows.len());
         }
@@ -172,39 +263,87 @@ impl Builder {
             let at = self.rows;
             for (ci, v) in row.into_iter().enumerate() {
                 let declared = self.declared.get(ci).copied().flatten();
-                let v = match direct(v, declared, interp.limits.max_cell_bytes) {
-                    Ok(c) => {
-                        if let Some(col) = self.cells.get_mut(ci) {
-                            col.push(c);
-                        }
-                        continue;
-                    }
-                    Err(v) => v,
-                };
-                let v = remote::value_of(interp, r, v).map_err(|f| match f {
-                    Flow::Fatal(e) => e,
-                    Flow::Err(e) => Error::Evaluation {
-                        reason: e.reason.clone(),
-                        message: e.message.clone(),
-                    },
-                })?;
-                if matches!(v, Value::Error(_))
-                    && let Some(n) = self.errors.get_mut(ci)
-                {
-                    *n = n.saturating_add(1);
-                }
-                match super::cell(&v, declared, self.errors_as_null) {
-                    Ok(c) => {
-                        if let Some(col) = self.cells.get_mut(ci) {
-                            col.push(c);
-                        }
-                    }
-                    Err(message) => self.fail(ci, false, at, message),
+                match direct(v, declared, interp.limits.max_cell_bytes) {
+                    Ok(c) => self.push(ci, c),
+                    Err(v) => self.general(interp, r, ci, at, v)?,
                 }
             }
         }
-        if self.typed() {
-            self.flush(sink)?;
+        Ok(())
+    }
+
+    /// Takes a chunk by column: a packed column as it is, the others' values converted in row
+    /// order.
+    fn columns_of(&mut self, interp: &mut Interp, r: &Remote, c: ColumnChunk) -> Result<(), Error> {
+        let first = self.rows;
+        let typed = self.typed();
+        let mut mixed = Vec::new();
+        for (ci, built) in c.values.into_iter().enumerate() {
+            match built {
+                Built::Packed(values) if typed => {
+                    if let Some(slot) = self.packed.get_mut(ci) {
+                        *slot = Some(values);
+                    }
+                }
+                Built::Packed(values) => {
+                    if let Some(col) = self.cells.get_mut(ci) {
+                        col.extend(values.into_cells());
+                    }
+                }
+                Built::Mixed(values) => mixed.push((ci, values.into_iter())),
+            }
+        }
+        for (ci, _) in &mixed {
+            if let Some(col) = self.cells.get_mut(*ci) {
+                col.reserve(c.rows);
+            }
+        }
+        for i in 0..c.rows {
+            let at = first.saturating_add(i).saturating_add(1);
+            for (ci, values) in &mut mixed {
+                match values.next() {
+                    Some(Pending::Cell(v)) => self.push(*ci, v),
+                    Some(Pending::Raw(v)) => self.general(interp, r, *ci, at, v)?,
+                    None => {}
+                }
+            }
+        }
+        self.rows = first.saturating_add(c.rows);
+        Ok(())
+    }
+
+    fn push(&mut self, ci: usize, c: CellValue) {
+        if let Some(col) = self.cells.get_mut(ci) {
+            col.push(c);
+        }
+    }
+
+    /// A value of column `ci`, row `at`, through the general path: an M value, then the load's
+    /// cell.
+    fn general(
+        &mut self,
+        interp: &mut Interp,
+        r: &Remote,
+        ci: usize,
+        at: usize,
+        v: RemoteValue,
+    ) -> Result<(), Error> {
+        let declared = self.declared.get(ci).copied().flatten();
+        let v = remote::value_of(interp, r, v).map_err(|f| match f {
+            Flow::Fatal(e) => e,
+            Flow::Err(e) => Error::Evaluation {
+                reason: e.reason.clone(),
+                message: e.message.clone(),
+            },
+        })?;
+        if matches!(v, Value::Error(_))
+            && let Some(n) = self.errors.get_mut(ci)
+        {
+            *n = n.saturating_add(1);
+        }
+        match super::cell(&v, declared, self.errors_as_null) {
+            Ok(c) => self.push(ci, c),
+            Err(message) => self.fail(ci, false, at, message),
         }
         Ok(())
     }
@@ -248,6 +387,33 @@ impl Builder {
         out
     }
 
+    /// The chunk handed to the sink: the coerced cells, a packed column as it came.
+    fn chunk_of(
+        &self,
+        columns: Vec<(DataType, Vec<CellValue>)>,
+        mut packed: Vec<Option<Values>>,
+    ) -> Result<Chunk, Error> {
+        if packed.iter().all(Option::is_none) {
+            return Ok(self.table(columns)?.into());
+        }
+        let columns = columns
+            .into_iter()
+            .zip(&self.names)
+            .enumerate()
+            .map(|(ci, ((data_type, values), name))| ChunkColumn {
+                name: name.clone(),
+                data_type,
+                values: packed
+                    .get_mut(ci)
+                    .and_then(Option::take)
+                    .unwrap_or(Values::Cells(values)),
+            })
+            .collect();
+        let mut c = Chunk::new(columns)?;
+        c.set_date_kinds(self.kinds.clone());
+        Ok(c)
+    }
+
     fn table(&self, columns: Vec<(DataType, Vec<CellValue>)>) -> Result<TableData, Error> {
         let columns = columns
             .into_iter()
@@ -269,6 +435,7 @@ impl Builder {
         if pending == 0 {
             return Ok(());
         }
+        let mut packed: Vec<Option<Values>> = self.packed.iter_mut().map(Option::take).collect();
         let coerced = self.coerce();
         self.first = self.rows;
         self.types = Some(coerced.iter().map(|(t, _)| *t).collect());
@@ -278,11 +445,14 @@ impl Builder {
         match sink.as_mut() {
             Some(sink) => {
                 let errors = std::mem::replace(&mut self.errors, vec![0; coerced.len()]);
-                let t = self.table(coerced)?;
+                let t = self.chunk_of(coerced, packed)?;
                 (*sink)(t, &errors)
             }
             None => {
-                for (kept, (_, mut values)) in self.kept.iter_mut().zip(coerced) {
+                for (ci, (kept, (_, mut values))) in self.kept.iter_mut().zip(coerced).enumerate() {
+                    if let Some(p) = packed.get_mut(ci).and_then(Option::take) {
+                        values = p.into_cells();
+                    }
                     if kept.is_empty() {
                         *kept = values;
                     } else {
@@ -330,41 +500,85 @@ impl Builder {
     }
 }
 
+/// A number as the load's cell, the same as the general path's (`super::cell`): a whole number
+/// up to 15 digits in an untyped column (M's `Num::int`), a double otherwise.
+pub(super) fn number(x: f64, declared: Option<DataType>) -> CellValue {
+    match cv::int_from_f64(x) {
+        Some(i) if declared.is_none() && x.abs() < 9.0e15 => CellValue::Int(i),
+        _ => CellValue::Real(x),
+    }
+}
+
+/// Integers up to 15 digits are M doubles (`Num::int`).
+pub(super) const WHOLE: i64 = 999_999_999_999_999;
+
 /// The loaded cell of a source value when the conversion is a plain one, the same cell as the
 /// general path (the value as an M value, then `super::cell`) without building the M value;
 /// the value back otherwise.
-fn direct(v: RemoteValue, declared: Option<DataType>, max_text: usize) -> Result<CellValue, RemoteValue> {
-    // Integers up to 15 digits are M doubles (`Num::int`).
-    const WHOLE: i64 = 999_999_999_999_999;
-    let number = |x: f64| match cv::int_from_f64(x) {
-        Some(i) if declared.is_none() && x.abs() < 9.0e15 => CellValue::Int(i),
-        _ => CellValue::Real(x),
-    };
+pub(super) fn direct(
+    v: RemoteValue,
+    declared: Option<DataType>,
+    max_text: usize,
+) -> Result<CellValue, RemoteValue> {
     Ok(match v {
         RemoteValue::Null => CellValue::Null,
         RemoteValue::Logical(b) => CellValue::Bool(b),
         RemoteValue::Int(i) if (-WHOLE..=WHOLE).contains(&i) && declared != Some(DataType::Decimal) => {
-            number(i as f64)
+            number(i as f64, declared)
         }
-        RemoteValue::Double(x) if declared != Some(DataType::Decimal) => number(x),
+        RemoteValue::Double(x) if declared != Some(DataType::Decimal) => number(x, declared),
         RemoteValue::Text(t) if t.len() <= max_text => CellValue::Text(t),
-        RemoteValue::Decimal(t) => match (declared, plain_decimal(&t)) {
-            (Some(DataType::Double), Some(_)) => match t.parse::<f64>() {
-                Ok(x) => CellValue::Real(x),
-                Err(_) => return Err(RemoteValue::Decimal(t)),
-            },
-            (Some(DataType::Decimal), Some((neg, whole, frac))) => match currency(neg, whole, frac) {
-                Some(i) => CellValue::Decimal(i),
-                None => return Err(RemoteValue::Decimal(t)),
-            },
-            _ => return Err(RemoteValue::Decimal(t)),
+        RemoteValue::Decimal(t) => match decimal_cell(&t, declared) {
+            Some(c) => c,
+            None => return Err(RemoteValue::Decimal(t)),
         },
         RemoteValue::Date { year, month, day } => match remote::day(year, month, day) {
             Ok(n) => CellValue::DateTime(n as f64),
             Err(_) => return Err(RemoteValue::Date { year, month, day }),
         },
+        // the evaluator's `DateTime` (milliseconds), then the load's cell of it
+        RemoteValue::DateTime {
+            year,
+            month,
+            day,
+            millis,
+        } => match remote::day(year, month, day)
+            .ok()
+            .filter(|_| millis < 86_400_000)
+            .and_then(|n| {
+                n.checked_mul(super::eval::MS_PER_DAY)?
+                    .checked_add(i64::from(millis))
+            }) {
+            Some(ms) => {
+                let (d, t) = super::convert::split_ms(ms);
+                CellValue::DateTime(cv::ole_value(d, t))
+            }
+            None => {
+                return Err(RemoteValue::DateTime {
+                    year,
+                    month,
+                    day,
+                    millis,
+                });
+            }
+        },
         other => return Err(other),
     })
+}
+
+/// [`direct`] of a decimal's text: the cell when the conversion is a plain one.
+pub(super) fn decimal_cell(t: &str, declared: Option<DataType>) -> Option<CellValue> {
+    match (declared, plain_decimal(t)) {
+        // a decimal has no negative zero: `-0` is the evaluator's 0
+        (Some(DataType::Double), Some(_)) => t
+            .parse::<f64>()
+            .ok()
+            .map(|x| CellValue::Real(if x == 0.0 { 0.0 } else { x })),
+        (Some(DataType::Decimal), Some((neg, whole, frac))) => {
+            currency(neg, whole, frac).map(CellValue::Decimal)
+        }
+        _ => None,
+    }
 }
 
 /// A decimal's text when it is plain (`-`, at most 27 digits, an optional fraction): its sign,
@@ -428,7 +642,7 @@ mod tests {
         }
 
         fn value(&mut self) -> RemoteValue {
-            match self.next() % 7 {
+            match self.next() % 8 {
                 0 => {
                     let r = (self.next() as i64) >> (self.next() % 64);
                     RemoteValue::Int(self.pick(&[
@@ -461,9 +675,16 @@ mod tests {
                 }
                 2 => {
                     let sign = self.pick(&["", "-", "+", " "]);
-                    let whole = self.digits(30);
+                    // zeros too: a decimal has no negative zero
+                    let whole = match self.next() % 4 {
+                        0 => self.pick(&["0", "00"]).to_string(),
+                        _ => self.digits(30),
+                    };
                     let point = self.pick(&["", ".", "."]);
-                    let frac = self.digits(8);
+                    let frac = match self.next() % 4 {
+                        0 => self.pick(&["0", "000"]).to_string(),
+                        _ => self.digits(8),
+                    };
                     let tail = self.pick(&["", "", "", "e3", " ", "x"]);
                     RemoteValue::Decimal(format!("{sign}{whole}{point}{frac}{tail}"))
                 }
@@ -474,6 +695,12 @@ mod tests {
                     day: self.pick(&[0, 1, 28, 29, 30, 31, 32]),
                 },
                 5 => RemoteValue::Logical(self.next().is_multiple_of(2)),
+                6 => RemoteValue::DateTime {
+                    year: self.pick(&[1, 1899, 1900, 2024, 9999, 10_000, -5]),
+                    month: self.pick(&[0, 1, 2, 12, 13]),
+                    day: self.pick(&[0, 1, 28, 29, 30, 31, 32]),
+                    millis: self.pick(&[0, 1, 43_200_000, 86_399_999, 86_400_000, u32::MAX]),
+                },
                 _ => RemoteValue::Null,
             }
         }

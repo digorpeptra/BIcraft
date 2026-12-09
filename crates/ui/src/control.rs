@@ -1271,15 +1271,15 @@ fn shot_result(image: &egui::ColorImage) -> Result<Value, String> {
         return Err(format!("the screenshot is larger than {MAX_PNG_BYTES} bytes"));
     }
     Ok(json!({
-        "width": image.size[0],
-        "height": image.size[1],
+        "width": image.resolution()[0],
+        "height": image.resolution()[1],
         "png": base64(&png),
     }))
 }
 
 /// A frame as PNG (RGBA).
 pub fn png(image: &egui::ColorImage) -> Result<Vec<u8>, String> {
-    let [w, h] = image.size;
+    let [w, h] = image.resolution();
     let (w32, h32) = (
         u32::try_from(w).map_err(|_| "image too wide")?,
         u32::try_from(h).map_err(|_| "image too tall")?,
@@ -1287,11 +1287,11 @@ pub fn png(image: &egui::ColorImage) -> Result<Vec<u8>, String> {
     let size = tiny_skia::IntSize::from_wh(w32, h32).ok_or("an empty frame")?;
     let n = w
         .checked_mul(h)
-        .filter(|n| *n == image.pixels.len())
+        .filter(|n| *n == image.pixels().len())
         .ok_or("a damaged frame")?;
     let mut data = Vec::with_capacity(n.saturating_mul(4));
     // egui's colours are premultiplied, as tiny-skia's pixmaps
-    for c in &image.pixels {
+    for c in image.pixels() {
         data.extend_from_slice(&c.to_array());
     }
     let pm = tiny_skia::Pixmap::from_vec(data, size).ok_or("a damaged frame")?;

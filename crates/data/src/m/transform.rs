@@ -12,6 +12,7 @@
 //! here: BIcraft writes the English names, or its own French ones, `step_names.rs`).
 
 use super::catalog::identifier;
+use super::eval::MS_PER_DAY;
 
 /// `name` as an M identifier: as written when regular, else `#"…"` with the text escapes
 /// (`""`, `#(#)`, `#(lf)`), which quoted identifiers share with text literals.
@@ -35,9 +36,18 @@ pub enum Literal {
     Date(i32, u32, u32),
     /// `#datetime(year, month, day, hour, minute, second)`.
     DateTime(i32, u32, u32, u32, u32, u32),
+    /// `#duration(days, hours, minutes, seconds)`, in milliseconds (the evaluator's unit).
+    Duration(i64),
 }
 
 impl Literal {
+    /// A number of days (how the model holds a duration) as a duration literal; `None` when the
+    /// value or the milliseconds it rounds to is out of range.
+    pub fn duration(days: f64) -> Option<Self> {
+        let ms = days * MS_PER_DAY as f64;
+        (ms.is_finite() && ms.abs() < 9.0e18).then(|| Literal::Duration(ms.round() as i64))
+    }
+
     /// The value as M source text.
     pub fn m(&self) -> String {
         match self {
@@ -50,8 +60,37 @@ impl Literal {
             Literal::DateTime(y, m, d, h, mi, sec) => {
                 format!("#datetime({y}, {m}, {d}, {h}, {mi}, {sec})")
             }
+            Literal::Duration(ms) => duration_m(*ms),
         }
     }
+}
+
+/// `#duration(…)` of a number of milliseconds.
+fn duration_m(ms: i64) -> String {
+    let neg = ms < 0;
+    let a = ms.unsigned_abs();
+    let days = a / MS_PER_DAY as u64;
+    let rest = a % MS_PER_DAY as u64;
+    let (h, mi, s, f) = (
+        rest / 3_600_000,
+        rest / 60_000 % 60,
+        rest / 1_000 % 60,
+        rest % 1_000,
+    );
+    let part = |v: u64| {
+        if neg && v != 0 {
+            format!("-{v}")
+        } else {
+            v.to_string()
+        }
+    };
+    let seconds = if f == 0 {
+        part(s)
+    } else {
+        let frac = format!("{f:03}");
+        format!("{}.{}", part(s), frac.trim_end_matches('0'))
+    };
+    format!("#duration({}, {}, {}, {seconds})", part(days), part(h), part(mi))
 }
 
 /// A text literal: `"…"` with `"` doubled and control characters escaped (`#(lf)`).

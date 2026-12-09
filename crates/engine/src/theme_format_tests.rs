@@ -39,7 +39,8 @@ fn fmt(v: &Visual, t: Option<&Theme>) -> Map<String, Value> {
 fn labels_from_theme_then_visual() {
     let t = theme(json!({"lineChart": {"*": {"labels": [{
         "labelDisplayUnits": 1000, "labelPrecision": 1, "enableBackground": true,
-        "backgroundColor": {"solid": {"color": "#EEEEEE"}}, "labelDensity": 50
+        "backgroundColor": {"solid": {"color": "#EEEEEE"}}, "labelDensity": 50,
+        "fontFamily": "Segoe UI"
     }]}}}));
     let v = visual(
         "lineChart",
@@ -54,6 +55,8 @@ fn labels_from_theme_then_visual() {
     assert_eq!(l["precision"], json!(1));
     assert_eq!(l["position"], json!("above"));
     assert_eq!(l["density"], json!(50));
+    // the renderer's stacked segment rule depends on the labels' font
+    assert_eq!(l["font_family"], json!("Segoe UI"));
     assert_eq!(l["background"], json!(true));
     assert_eq!(l["background_color"], json!("#EEEEEE"));
     assert_eq!(l["background_transparency"], json!(40));

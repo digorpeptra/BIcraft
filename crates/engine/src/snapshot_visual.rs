@@ -21,8 +21,13 @@ const MAX_COLORS: usize = 500;
 /// Most reference lines carried.
 const MAX_LINES: usize = 50;
 
-/// Adds the fields of `v` to its snapshot object `o`.
-pub(super) fn add(o: &mut Map<String, Value>, v: &Visual, model: Option<&SemanticModel>) {
+/// Adds the fields of `v` to its snapshot object `o`; theme colours resolve under `theme`.
+pub(super) fn add(
+    o: &mut Map<String, Value>,
+    v: &Visual,
+    model: Option<&SemanticModel>,
+    theme: Option<&crate::theme::Theme>,
+) {
     let ty = v.visual_type.as_deref().unwrap_or("");
     if ty.eq_ignore_ascii_case("textbox")
         && let Some(t) = text(v)
@@ -50,7 +55,7 @@ pub(super) fn add(o: &mut Map<String, Value>, v: &Visual, model: Option<&Semanti
         o.insert("slicer".into(), slicer(v));
     }
     let mut extra = Map::new();
-    let colors = series_colors(v);
+    let colors = series_colors(v, theme);
     if !colors.is_empty() {
         extra.insert("series_colors".into(), Value::Array(colors));
     }
@@ -325,6 +330,17 @@ fn lit_color(props: &Map<String, Value>, name: &str) -> Option<String> {
     let t = c.get("expr")?.get("Literal")?.get("Value")?.as_str()?;
     let inner = t.strip_prefix('\'')?.strip_suffix('\'')?;
     inner.starts_with('#').then(|| inner.to_string())
+}
+
+/// A theme data colour (`{solid: {color: {expr: {ThemeDataColor}}}}`) under `theme`.
+fn theme_color(
+    props: &Map<String, Value>,
+    name: &str,
+    theme: Option<&crate::theme::Theme>,
+) -> Option<String> {
+    let v = props.get(name)?;
+    v.get("solid")?.get("color")?.get("expr")?.get("ThemeDataColor")?;
+    crate::theme::color(v, theme).filter(|c| c.starts_with('#'))
 }
 
 fn number(x: f64) -> Value {
@@ -998,8 +1014,9 @@ fn literal_json(text: &str) -> Value {
 }
 
 /// Explicit data colors: `[{column, color}]` for a series (`selector.metadata`) and
-/// `[{field, value, column?, color}]` for one category or legend value (`selector.data`).
-fn series_colors(v: &Visual) -> Vec<Value> {
+/// `[{field, value, column?, color}]` for one category or legend value (`selector.data`). A
+/// theme data colour (`ThemeDataColor`) is drawn in `theme`'s colour.
+fn series_colors(v: &Visual, theme: Option<&crate::theme::Theme>) -> Vec<Value> {
     let refs = query_refs(v);
     let mut out = Vec::new();
     let list = v
@@ -1018,6 +1035,7 @@ fn series_colors(v: &Visual) -> Vec<Value> {
         // `defaultColor` without a selector colours every data point too (Desktop 2.160.1151.0
         // drew a scatter's dots in it)
         let Some(color) = lit_color(props, "fill")
+            .or_else(|| theme_color(props, "fill", theme))
             .or_else(|| sel.is_none().then(|| lit_color(props, "defaultColor")).flatten())
         else {
             continue;

@@ -48,6 +48,8 @@ pub mod transform;
 pub mod transform_more;
 pub mod transform_parse;
 mod value;
+mod wire;
+pub use wire::{ColumnChunk, ColumnChunks, Handed, ValueWriter};
 mod xml;
 
 use std::rc::Rc;
@@ -114,6 +116,29 @@ pub fn load_m_chunked(
     opts: &SourceOptions,
     sink: fastcsv::Sink<'_>,
 ) -> Result<Chunked, Error> {
+    let mut cells = |chunk: crate::Chunk| sink(chunk.into_table()?);
+    chunked(expression, opts, false, &mut cells)
+}
+
+/// Receives the rows of a table in consecutive chunks whose columns may be packed
+/// ([`crate::Values`]).
+pub type ChunkSink<'s> = &'s mut (dyn FnMut(crate::Chunk) -> Result<(), Error> + Send);
+
+/// [`load_m_chunked`] whose chunks may hold packed columns: the Parquet fast path hands a text
+/// column read as a dictionary as its distinct values and codes, and whole numbers, currency,
+/// doubles and dates as one machine number per row, built on its worker threads. Everything
+/// else is [`load_m_chunked`]'s.
+pub fn load_m_chunks(expression: &str, opts: &SourceOptions, sink: ChunkSink<'_>) -> Result<Chunked, Error> {
+    chunked(expression, opts, true, sink)
+}
+
+/// [`load_m_chunks`]; `packed`: whether the Parquet fast path may pack its columns.
+fn chunked(
+    expression: &str,
+    opts: &SourceOptions,
+    packed: bool,
+    sink: ChunkSink<'_>,
+) -> Result<Chunked, Error> {
     opts.limits.check_bytes(expression.len(), "M expression")?;
     for (name, e) in &opts.shared {
         opts.limits
@@ -127,8 +152,8 @@ pub fn load_m_chunked(
             .spawn_scoped(scope, move || {
                 let (main, shared) = parsed(expression, &opts)?;
                 let mut interp = eval::Interp::new(&opts, shared.clone());
-                let mut counted = |t: TableData, _: &[usize]| sink(t);
-                if let Some(r) = try_fast(&main, &mut interp, &opts, Some(&mut counted)) {
+                let mut counted = |t: crate::Chunk, _: &[usize]| sink(t);
+                if let Some(r) = try_fast(&main, &mut interp, &opts, Some(&mut counted), packed) {
                     let (columns, rows) = r?;
                     return Ok(Chunked::Streamed { columns, rows });
                 }
@@ -184,10 +209,11 @@ pub type CountingSink<'s> = &'s mut (dyn FnMut(TableData, &[usize], bool) -> Res
 /// editor's profile of the entire data set.
 ///
 /// A query the fast paths stream (a CSV file, `docs/formats/data-sources.md` *Fast CSV
-/// loading*; a Parquet file, `docs/formats/parquet.md` *Large files*) is read region by region
-/// or row group by row group and never held: the row cap ([`Limits::max_rows`]) does not apply
-/// to it, every other cap and the memory budget do. Any other query is evaluated whole under
-/// every cap, as [`load_m_counting_errors`] does, and given as one chunk.
+/// loading*; a Parquet file, `docs/formats/parquet.md` *Large files*), or a connector's folded
+/// query (`Source::fetch_chunked`, as the refresh reads it), is read chunk by chunk and never
+/// held: the row cap ([`Limits::max_rows`]) does not apply to it, every other cap and the memory
+/// budget do. Any other query is evaluated whole under every cap, as
+/// [`load_m_counting_errors`] does, and given as one chunk.
 pub fn load_m_streamed_counting(
     expression: &str,
     opts: &SourceOptions,
@@ -210,22 +236,37 @@ pub fn load_m_streamed_counting(
                 streamed.limits.max_rows = usize::MAX;
                 let mut interp = eval::Interp::new(&streamed, shared.clone());
                 let mut first = true;
-                let mut chunks = |t: TableData, errors: &[usize]| -> Result<(), Error> {
+                let mut chunks = |t: crate::Chunk, errors: &[usize]| -> Result<(), Error> {
                     let restart = std::mem::take(&mut first);
-                    sink(t, errors, restart)
+                    sink(t.into_table()?, errors, restart)
                 };
-                if let Some(r) = try_fast(&main, &mut interp, &streamed, Some(&mut chunks)) {
+                if let Some(r) = try_fast(&main, &mut interp, &streamed, Some(&mut chunks), false) {
                     return r;
                 }
                 drop(interp);
-                let t = evaluate_parsed(&main, shared, &opts)?;
-                let errors = error_counts(&t);
-                let data = to_table_data(&t, true)?;
-                drop(t);
-                let rows = data.row_count();
-                let columns = without_rows(&data)?;
-                sink(data, &errors, true)?;
-                Ok((columns, rows))
+                // a connector's folded query streams too, as the refresh reads it (G140): its
+                // rows are counted as they arrive, never held
+                let mut interp = eval::Interp::new(&opts, shared.clone());
+                let v = interp.eval(&main, &None).map_err(flow_error)?;
+                if remote::streamable(&v).is_some() {
+                    // nothing is kept: the rows are not capped
+                    interp.limits.max_rows = usize::MAX;
+                }
+                let streamed = fastremote::value(&mut interp, v, true, Some(&mut chunks));
+                match streamed {
+                    Ok(fastremote::Outcome::Streamed(columns, rows)) => Ok((columns, rows)),
+                    Ok(fastremote::Outcome::Whole(t)) => {
+                        let errors = error_counts(&t);
+                        let data = to_table_data(&t, true)?;
+                        drop(t);
+                        let rows = data.row_count();
+                        let columns = without_rows(&data)?;
+                        sink(data, &errors, true)?;
+                        Ok((columns, rows))
+                    }
+                    // the streamed rows' conversions are the evaluator's, so is their error
+                    Err(e) => Err(e),
+                }
             });
         match handle {
             Ok(h) => h
@@ -274,19 +315,35 @@ type FastPath = fn(
     Option<fastcsv::CountSink<'_>>,
 ) -> Option<Result<(TableData, usize), Error>>;
 
-/// The fast paths (CSV, Parquet, Excel, JSON) for `main`, when one has its shape.
+/// The fast paths (CSV, Parquet, Excel, JSON) for `main`, when one has its shape. `packed`:
+/// whether the Parquet one may hand packed columns ([`load_m_chunks`]).
 fn try_fast(
     main: &ast::Expr,
     interp: &mut eval::Interp,
     opts: &SourceOptions,
     mut sink: Option<fastcsv::CountSink<'_>>,
+    packed: bool,
 ) -> Option<Result<(TableData, usize), Error>> {
-    let paths: [FastPath; 4] = [
-        fastcsv::try_load_into,
-        fastparquet::try_load_into,
-        fastexcel::try_load_into,
-        fastjson::try_load_into,
-    ];
+    let csv = fastcsv::try_load_into(
+        main,
+        interp,
+        opts,
+        sink.as_mut().map(|s| &mut **s as fastcsv::CountSink<'_>),
+    );
+    if csv.is_some() {
+        return csv;
+    }
+    let parquet = fastparquet::try_load_into(
+        main,
+        interp,
+        opts,
+        sink.as_mut().map(|s| &mut **s as fastcsv::CountSink<'_>),
+        packed,
+    );
+    if parquet.is_some() {
+        return parquet;
+    }
+    let paths: [FastPath; 2] = [fastexcel::try_load_into, fastjson::try_load_into];
     paths.iter().find_map(|path| {
         let sink = sink.as_mut().map(|s| &mut **s as fastcsv::CountSink<'_>);
         path(main, interp, opts, sink)
@@ -328,18 +385,20 @@ fn parsed(expression: &str, opts: &SourceOptions) -> Result<Parsed, Error> {
     Ok((main, shared))
 }
 
+/// An evaluation's error as [`Error`], as [`finish_table`] says it.
+fn flow_error(f: Flow) -> Error {
+    match f {
+        Flow::Fatal(e) => e,
+        Flow::Err(e) => Error::Evaluation {
+            reason: e.reason.clone(),
+            message: e.message.clone(),
+        },
+    }
+}
+
 /// An evaluation's outcome as a table.
 fn finish_table(r: Result<Value, Flow>) -> Result<Rc<Table>, Error> {
-    let v = match r {
-        Ok(v) => v,
-        Err(Flow::Fatal(e)) => return Err(e),
-        Err(Flow::Err(e)) => {
-            return Err(Error::Evaluation {
-                reason: e.reason.clone(),
-                message: e.message.clone(),
-            });
-        }
-    };
+    let v = r.map_err(flow_error)?;
     match v {
         Value::Table(t) => Ok(t),
         other => Err(Error::UnsupportedSource(format!(
@@ -372,7 +431,7 @@ fn evaluate_with(expression: &str, opts: &SourceOptions, fast: bool) -> Result<T
     let (main, shared) = parsed(expression, opts)?;
     if fast {
         let mut interp = eval::Interp::new(opts, shared.clone());
-        if let Some(r) = try_fast(&main, &mut interp, opts, None) {
+        if let Some(r) = try_fast(&main, &mut interp, opts, None, false) {
             return r.map(|(t, _)| t);
         }
         drop(interp);
@@ -476,6 +535,7 @@ fn to_table_data(t: &Table, errors_as_null: bool) -> Result<TableData, Error> {
             Kind::Time => Some(crate::DateKind::Time),
             Kind::DateTime => Some(crate::DateKind::DateTime),
             Kind::DateTimeZone => Some(crate::DateKind::DateTimeZone),
+            Kind::Duration => Some(crate::DateKind::Duration),
             _ => None,
         })
         .collect();

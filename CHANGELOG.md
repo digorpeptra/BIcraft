@@ -10,6 +10,76 @@ files.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-09
+
+Fifth public release: faster loads from Parquet files and databases, DirectQuery visuals
+computed by the source, exports of large visuals, and a portable mode. Archives for Windows x64
+(installed and portable), Linux x64 and macOS (Apple silicon and Intel, unsigned and not
+notarized) with `SHA256SUMS`. Figures are BIcraft's own, on one laptop, indicative.
+
+### Added
+
+- **Portable mode**: an empty `portable` file next to `bicraft` and `bicraft-cli` keeps their
+  settings, recovery journals and cache in a `data` folder beside them instead of the user's
+  profile (sign-ins excepted); on a read-only medium they fall back to the user's folders and
+  say so. The start screen says when the app runs portable, `bicraft-cli folders` prints the
+  folders in use, and the Windows release adds a `-portable.zip` archive with the marker.
+- **DirectQuery iterators computed by the source**: a `SUMX`, `AVERAGEX`, `MINX`, `MAXX` or
+  `COUNTX` over products, sums, differences, constants and `RELATED` columns of a dimension
+  joined many-to-one (`SUMX(Sales, Sales[Qty] * RELATED(Product[Price]))`), and over
+  `FILTER(fact, …)` of comparisons, `IN` lists and `&&`, goes into the visual's `GROUP BY` on
+  PostgreSQL, MySQL, Snowflake, SQL Server and Databricks, with DAX's blanks kept and each source
+  only where its SQL gives DAX's values (whole numbers widened so a product past 2^31 does not
+  overflow); divisions, `IF` bodies, text conditions and relationships a join cannot follow still
+  read the rows (G141).
+- **Connections kept for a session**: PostgreSQL, MySQL and SQL Server DirectQuery evaluations
+  reuse a session's idle connections (at most four per source and sign-in, 60 s each), so a
+  visual signs in once instead of about ten times; a connection is checked within 5 s before
+  reuse and replaced when the server stopped answering, and one is never shared across
+  credentials, access tokens or an open transaction (G141).
+- **Exports of large visuals**: Export data writes the first rows of a visual whose measures
+  only the general evaluator computes (time intelligence, a `CALCULATE` filter on a grouping
+  column, `IF` in an iterator, text results) past its 20,000 combinations, in the visual's order,
+  when the grouping columns span several tables, when values tie and when it is sorted by a value
+  the row-by-row evaluator computes; iterators, filtered measures, `COUNTROWS(FILTER())`,
+  `IF`/`SWITCH`/`COALESCE` over aggregates and `RELATED` stream past that cap; XLSX parts are
+  compressed on every core (1 M rows: 0.89 s, was 1.72 s). An export that cannot finish within
+  120 s stops with the rows it made and says so; the shapes still refused are listed in G159
+  (G142).
+
+### Changed
+
+- **Parquet loads**: a refresh takes Parquet row groups as packed columns, decoded in parallel:
+  1 M rows load in 0.042–0.044 s and 10 M rows in 0.163–0.174 s (indicative) (G136).
+- **Database refreshes**: PostgreSQL and MySQL answers decode straight into the table's columns:
+  a 10 M-row refresh from PostgreSQL takes 10.99 s instead of 21.29 s, from MySQL 12.76 s instead
+  of 24.31 s (indicative) (G139).
+- **DirectQuery rows read back**: a visual answered from the rows codes each column as its rows
+  stream: 10 M rows from PostgreSQL in 4.17 s instead of 5.59 s, peak memory 0.24 GB instead of
+  0.87 GB (indicative) (G141).
+- **Power Query editor at scale**: a step after a sort over a CSV file larger than the byte cap
+  is previewed by reading the file in regions (a 348 MB, 10 M-row file in 44.9 s, where it was
+  refused), and a database query's profile counts its columns as the rows arrive (G140).
+- **Refresh errors**: a PBIP or PBIX refresh that fails on an M error says where it starts (the
+  step, the error value's row, column and value, the step's M and a suggested fix) (G124).
+- **Charts drawn as Power BI Desktop 2.160 draws them**: inside labels white unless a colour is
+  set, analytics lines half transparent, thousands separators on axes past 2,000, category labels
+  broken only where they do not fit, right-aligned legends showing every entry that fits,
+  stacked segment labels sized from their font (G156).
+- **Value styles** reach bar and column charts, funnels and treemaps past 500 categories, follow
+  the report theme and renamed columns (G152).
+- **Dependencies**: egui and eframe 0.38, rusqlite 0.43 and minor updates.
+- **Q&A**: no new Q&A commands, since Microsoft is retiring Q&A; a model's linguistic schema is
+  still kept and its synonyms stay editable (G131).
+
+### Fixed
+
+- serde_json 1.0.157 fixes three advisories on untrusted JSON, among them a stack overflow
+  (RUSTSEC-2026-0649).
+- Duration columns keep their M type through loads, previews and profiles, and filters on them
+  write `#duration` values (G143).
+- A PBIX save keeps the translations of the perspectives and roles it creates (G150).
+
 ## [0.4.0] - 2026-12-04
 
 Fourth public release: report templates, value styles, the icon gallery and a closer match with
@@ -366,7 +436,8 @@ Archives for Windows x64 and Linux x64 (glibc 2.35 or newer) with `SHA256SUMS`.
 - Many details still to be compared with Power BI Desktop ([docs/gaps.md](docs/gaps.md)).
 - The binaries are not code-signed.
 
-[Unreleased]: https://github.com/digorpeptra/BIcraft/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/digorpeptra/BIcraft/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.5.0
 [0.4.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.4.0
 [0.3.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.3.0
 [0.2.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.2.0

@@ -178,7 +178,7 @@ reach all of them.
 | `validate_dax_query` | `dax.validate_query` | Parse a DAX query (`DEFINE` MEASURE/VAR/TABLE/COLUMN/FUNCTION, `EVALUATE`, `ORDER BY`, `START AT`) and bind it against the open model without changing it; also `bicraft-cli validate-dax-query` |
 | `render_page` | `report.render` | Draw a report page in pure Rust (theme, evaluated data, slicer selections, images, formatting) and return it as an MCP **image** content block (`{type: "image", mimeType: "image/png", data}`; `structuredContent.pages[].image` then says which block); `out` writes PNG files instead. Per-visual `status` (what was drawn): `drawn`, `preview` (made-up values: the visual has no data), `placeholder` (a type that is not drawn), `estimate` (a key influencers visual drawn from BIcraft's own estimate, `key_influencers: "estimate"`), `blank` (no field bound), `skipped`; per-visual `data` (what the evaluated dataset holds, language-independent): `ok`, `no_rows`, `blank_values`, `partial_blank`, `not_bound`, `not_evaluated`, with `rows` / `value_cells` / `blank_cells`; `pages[].visuals_without_data`; `fail_on_empty: true` makes visuals without data an error. See [render.md](render.md) "Data states" |
 | `evaluate_dax_query` | `dax.evaluate` | Run a DAX query over the open file's data and return the rows, like DAX Studio: `{query, max_rows?, timeout_ms?, allow_cache_abf?, detail?}` (see *Running DAX queries* and *Query detail*); also `bicraft-cli dax-query` |
-| `refresh_model` | `model.refresh` | Refresh the open PBIX file's or PBIP project's import tables with BIcraft, external connectors only when allowed (Databricks): `{tables?, schema?, allow_connectors?: ["databricks"], external_links?, data_root?, force?, backup?}`; a PBIX gets the new rows in its `DataModel` (as Desktop's Refresh writes them), a PBIP project in `.pbi/bicraft-data.bin` (see *Refreshing data with BIcraft*); also `bicraft-cli refresh` |
+| `refresh_model` | `model.refresh` | Refresh the open PBIX file's or PBIP project's import tables with BIcraft, external connectors only when allowed (Databricks): `{tables?, schema?, allow_connectors?: ["databricks"], external_links?, data_root?, force?, backup?}`; a PBIX gets the new rows in its `DataModel` (as Desktop's Refresh writes them), a PBIP project in `.pbi/bicraft-data.bin` (see *Refreshing data with BIcraft*); a PBIP table whose query fails with an M error is named with where the error starts (step, cell, fix; *M error context*); also `bicraft-cli refresh` |
 | `run_tests` | `project.test` | Run a project's CI quality gates from its declarative test file (`bicraft.tests.yaml` next to it, or `tests`: a file or the tests inline): DAX assertions over its data by BIcraft's own engine, model rules (validation, BPA, naming, required properties, forbidden functions, expression length), report rules (report.validate by category, visuals per page, alt text, page size, theme, navigation to hidden pages). `{path?, tests?, format?: json|text|junit|sarif, fail_on?: error|warning, base_dir?}`; read-only (`path` opens in a private session). Returns `{passed, exit_code, summary, suites}`, plus `output` (JUnit XML, SARIF 2.1.0, text). See [ci-tests.md](ci-tests.md); also `bicraft-cli test` |
 | `list_sources` | `sources.list` | The data sources of the model's M (files, folders, databases, Databricks, web) with each argument's role, form (literal, parameter, step, computed) and span, plus the parameters and how the sources use them; read-only. See [sources-env.md](sources-env.md); also `bicraft-cli sources` |
 | `rebase_sources` | `sources.rebase` | Move file paths from one root to another (Windows, UNC, POSIX; optionally relative to a text parameter, added when missing) and map servers, databases, Databricks hosts and HTTP paths, URL prefixes. `{from?, to?, param?, servers?, databases?, hosts?, http_paths?, urls?, dry_run?}`; literals only, one edit. Also `bicraft-cli sources rebase` |
@@ -255,7 +255,7 @@ Other editing commands, through `run_command` or `batch`:
 | `report.render` | `{page?, out?, scale?, format?: "png", font_dirs?, system_fonts?, badges?, ui_language?, culture?, format_culture?, as_of?, text_dump?, lcd_text?, high_contrast?, fail_on_empty?, key_influencers?}`: read-only; pages to PNG without Power BI Desktop (every page without `page`; `out` a `.png` for one page, a folder or `name.png` → `name-<n>.png` for several; without `out` the PNGs come back as base64, which the MCP tools turn into image blocks). Fonts: the system's (Segoe UI…), `font_dirs`, `BICRAFT_FONT_DIRS`, then the bundled Selawik. `ui_language` (e.g. `fr-FR`) sets the language of the generated text for this call only (see `view.set_language`); `format_culture` the culture of numbers and dates (default the model's); `culture` only the model translation whose captions name fields (a culture without translations, or the model's own, draws the stored names and adds `warnings`; only a malformed name is refused); `as_of` the date `TODAY()`/`NOW()` return. `text_dump: true` also lists every drawn text run (string, font, px size, weight, colour, box in report pixels; with `out`, a `.json` beside each PNG) for the render oracle's text check. `lcd_text: true` draws upright text with subpixel (ClearType-like) antialiasing, as the app draws its pages on screens under 175 % (default grayscale; [render.md](render.md) "Subpixel text"). `high_contrast: true` draws the pages with the app's high-contrast palette (View › High-contrast colours: black page, white text, bright series colours; [render.md](render.md) "High contrast"); the file does not change. Result: `pages[]` with `visuals[]` = `{name, type, status, note, data, rows?, value_cells?, blank_cells?}` (`status` = what was drawn; `data` = what the evaluated dataset holds: `ok`, `no_rows`, `blank_values`, `partial_blank`, `not_bound`, `not_evaluated`; counts only with a dataset) and `visuals_without_data` (visuals whose `data` is `no_rows`, `blank_values` or `not_evaluated`); `fail_on_empty: true` returns an error naming them instead (see [render.md](render.md) "Data states"). `key_influencers: "estimate"` draws key influencers visuals from BIcraft's own estimate, badged, instead of the placeholder ([key-influencers.md](key-influencers.md)). Also `bicraft-cli render FILE [--page P] [--out F] [--lang TAG] [--culture NAME] [--format-culture NAME] [--as-of DATE] [--text-json] [--lcd-text] [--high-contrast] [--fail-on-empty] [--key-influencers estimate]` (exit 1 when a visual has no data, after writing). See [render.md](render.md) |
 | `report.export_pdf` | `{out, pages?: "all"\|"current"\|"2-4"\|name\|index\|[…], hidden?, title?, scale?, font_dirs?, system_fonts?, ui_language?, format_culture?, as_of?, pdf_ua?, pdf_a?, high_contrast?}`: report pages to one PDF file, as Desktop's Export to PDF: one PDF page per report page at its size (0.75 pt per report pixel), drawn as `report.render` draws it, shapes as vector paths, text as real text with embedded font subsets and a ToUnicode map (selectable, searchable), a bookmark per page and a tagged structure (a section per page and visual in reading order, paragraphs, a figure with the visual's alt text or a chart's title, table visuals as tables of header and data cells); `pdf_ua` (default true) identifies the file as PDF/UA-1 in its XMP metadata, `pdf_a` (default false) as PDF/A-2b with an sRGB output intent; a CFF face (`.otf`) is embedded whole; a face whose licence (`fsType`) forbids embedding is drawn as outlines with invisible searchable text. Every page not hidden by default; `hidden: true` adds hidden ones to `"all"` and ranges; pages named one by one are exported even when hidden. `out` is required and never empty (server mode: a workspace path). Result: `{path, bytes, title, pages: [{index, page, display_name, width_pt, height_pt, visuals, raster_parts}], fonts: [{name, embedded, glyphs}], conformance: {pdf_ua, pdf_a: "2b"\|null}, skipped_hidden, warnings?}`. Writes a file only: no revision, no undo step. Also `bicraft-cli export-pdf FILE [--out F.pdf] [--pages P] [--hidden]`, and the viewer page's Export to PDF ([view-snapshot.md](view-snapshot.md) "Exports"). A matrix is tagged as a table with spanning column headers and row headers per level. See [render.md](render.md) "PDF" `high_contrast: true` draws the pages with the high-contrast palette, as `report.render {high_contrast}` (black page, white text, bright series colours; the file does not change; `bicraft-cli export-pdf --high-contrast`). |
 | `report.print` | `{pages?, hidden?, title?, out?, dry_run?, ui_language?}`: the pages as `report.export_pdf` writes them, to `out` (default `bicraft-print/<title>.pdf` in the temporary folder; required in server mode), then handed to the OS's default application for `.pdf` files to print (`explorer.exe`, `open` or `xdg-open`, no shell); nothing is opened in server mode or with `dry_run: true`. Result: `report.export_pdf`'s and `{opened}`. See [render.md](render.md) "Print" |
-| `visual.export_data` | `{visual, page?, out, format?: "csv"\|"xlsx", kind?: "summarized"\|"underlying"\|"current_layout"}`: a visual's data to a file, as its More options › Export data. Summarized (default): the visual's fields in their order, aggregated as the visual aggregates them, every hierarchy level, under its filters, slicers and cross-filters. Underlying: aggregated columns grouped instead, then flattened as Microsoft Learn describes the underlying export (BIcraft's reading): the other visible columns of each table that holds an aggregated column or a measure of the visual, and the visible measures of each table that holds one of its measures, a row per distinct combination, measures on each row; only when the report allows it. Current layout (XLSX only): the summarized data in the visual's shape, a matrix with column fields as a cross table (a header row per column field, each label merged over its values, then the row fields' and values' names, a row per row key), other visuals as the summarized table; at most 150,000 cells of values, no subtotals. At most 30,000 rows to CSV and 150,000 to XLSX (Power BI's limits; past them the first rows, `truncated: true` and a warning). A visual of columns only (no measure or aggregation, no measure filter, visual calculation or "Show value as") is read for its first rows in its order while the rows stream by, without grouping the others, at any table size; `total_rows` is then null past 2,000,000 distinct rows, which are not counted further. A visual with measures or aggregations of one table's columns that the row-by-row evaluator computes (sums, counts, averages, arithmetic on them), past the 20,000 combinations the general evaluator takes, is read the same way when its order is that of its columns: its groups in that order, aggregated only until the first rows are made, at any table size, `total_rows` null when rows are left out; in an order of a measure, every group is aggregated keeping only its key and accumulators (up to 8,000,000 groups) and the first rows are kept, `total_rows` counted. CSV: UTF-8 with a BOM, CRLF, RFC 4180 quoting, a `'` before text starting with `=`, `+`, `-`, `@`. XLSX: one sheet `Data`, numbers as numbers, dates as dates, and a first row `Applied filters: …` naming the filters, slicers and selection that apply to the visual, in BIcraft's words (none when nothing applies; CSV files have no such row). Refused when the report's `exportDataMode` forbids it. Result: `{path, bytes, format, kind, page, visual, columns, rows, total_rows, limit, truncated, export_data_mode, applied_filters, warnings?}`. The viewer page of `bicraft-cli view` runs it from a visual's More options (⋯) ([view-snapshot.md](view-snapshot.md) "Exports") |
+| `visual.export_data` | `{visual, page?, out, format?: "csv"\|"xlsx", kind?: "summarized"\|"underlying"\|"current_layout"}`: a visual's data to a file, as its More options › Export data. Summarized (default): the visual's fields in their order, aggregated as the visual aggregates them, every hierarchy level, under its filters, slicers and cross-filters. Underlying: aggregated columns grouped instead, then flattened as Microsoft Learn describes the underlying export (BIcraft's reading): the other visible columns of each table that holds an aggregated column or a measure of the visual, and the visible measures of each table that holds one of its measures, a row per distinct combination, measures on each row; only when the report allows it. Current layout (XLSX only): the summarized data in the visual's shape, a matrix with column fields as a cross table (a header row per column field, each label merged over its values, then the row fields' and values' names, a row per row key), other visuals as the summarized table; at most 150,000 cells of values, no subtotals. At most 30,000 rows to CSV and 150,000 to XLSX (Power BI's limits; past them the first rows, `truncated: true` and a warning). A visual of columns only (no measure or aggregation, no measure filter, visual calculation or "Show value as") is read for its first rows in its order while the rows stream by, without grouping the others, at any table size; `total_rows` is then null past 2,000,000 distinct rows, which are not counted further. A visual with measures or aggregations that the row-by-row evaluator computes, all over one table (sums, counts, averages and the like of columns, iterators over the table such as `SUMX(Ventes, Ventes[Quantite] * Ventes[Montant])` or `SUMX(FILTER(Ventes, a predicate on its columns), …)`, `COUNTROWS` of that table or of a `FILTER`ed one, `CALCULATE` with filter arguments on the table's own columns — a constant comparison, an `IN` list, `KEEPFILTERS` — `RELATED` of a many-to-one related table's column in an iterator's expression, `IF`, `SWITCH`, `COALESCE`, `ISBLANK` and comparisons of numbers over a group's aggregated values, and arithmetic on those), past the 20,000 combinations the general evaluator takes, is read the same way when its order is that of its columns: its groups in that order, aggregated only until the first rows are made, at any table size, `total_rows` null when rows are left out; such values over several tables (a fact and its dimension, grouped by columns all of them reach) are read that way too, each table's rows streamed in turn. In an order of a measure, every group of values over one table is aggregated keeping only its key and accumulators (up to 8,000,000 groups) and the first rows are kept, `total_rows` counted. A value that is not blank where its aggregations are (`COALESCE(SUM(…), 0)`) is read this way only when its table holds every grouping column and no relationship ends on it; otherwise the general evaluator answers. Other measures (time intelligence, a `CALCULATE` filter on a grouping column, `IF` inside an iterator, text results…), past the 20,000 combinations, when the order is that of the grouping columns and each table's columns come together in it: each table's groups are found in that order while its rows stream by, a batch at a time, crossed table by table, and only those are evaluated by the general evaluator until the first rows are made (`total_rows` null when rows are left out); values that sort as equal (a sort-by column with repeated keys) keep the order the visual shows. Sorted by a value the row-by-row evaluator computes, then by the grouping columns, that evaluator gives every group's value and only the first groups are evaluated in full, the groups whose value is blank first (ascending) or last (descending). The export stops evaluating at its time budget (120 s) and writes the rows made, `truncated: true` and a warning. Past the 20,000 combinations, such measures in an order that interleaves several tables' columns, or sorted by a value the row-by-row evaluator cannot compute or by a second value, are refused (an order of a value needs every group's value). CSV: UTF-8 with a BOM, CRLF, RFC 4180 quoting, a `'` before text starting with `=`, `+`, `-`, `@`. XLSX: one sheet `Data`, numbers as numbers, dates as dates, and a first row `Applied filters: …` naming the filters, slicers and selection that apply to the visual, in BIcraft's words (none when nothing applies; CSV files have no such row). Refused when the report's `exportDataMode` forbids it. Result: `{path, bytes, format, kind, page, visual, columns, rows, total_rows, limit, truncated, export_data_mode, applied_filters, warnings?}`. The viewer page of `bicraft-cli view` runs it from a visual's More options (⋯) ([view-snapshot.md](view-snapshot.md) "Exports") |
 | `report.custom_visuals` | `{}`: read-only; embedded custom visuals (`CustomVisuals/<guid>/` files with their `report.json` package: name, version, API version, data roles, files, issues), AppSource (`publicCustomVisuals`) and organization visuals, each with the visuals that use it; `bicraft`: BIcraft's own visuals (name, guid, version, `embedded`, `embedded_version`, `current`, roles, `used_by`), which `visual.add` and `visual.set_type` take by name and embed on first use, and whose unused packages a save drops (docs/community-visuals.md "Built in by default") |
 | `visual.import_custom` | `{path \| data}`: imports a `.pbiviz` (at most 32 MB, read as hostile input: capped sizes and entries, ZIP-bomb guard, plain names only) into `CustomVisuals/<guid>/` with its `CustomVisual` resource package; the same guid replaces it; PBIR reports only. Its JavaScript is never run: the visual is drawn as a placeholder with its icon and name (docs/formats/pbiviz.md) |
 | `visual.remove_custom` | `{name, force?}`: removes a custom visual's package, files and AppSource reference; refused while visuals use it unless `force` (they stay as placeholders) |
@@ -440,6 +440,15 @@ way for both; where the rows go differs (*On a PBIX* below):
   ([formats/mysql.md](formats/mysql.md)).
 - Calculated tables and columns are then evaluated by BIcraft's DAX evaluator (PBIP:
   `not_computed` lists the ones it cannot evaluate; PBIX: nothing is written then).
+- **A failing query.** Nothing is refreshed, and the error names every import table that failed,
+  one per table (`nothing was refreshed (every import table must load): table 'X': …`). When a
+  table's M raises an error, its message is followed by where the error starts, as lines of text
+  (*M error context* below): the step, for an error value its row, column and the value read
+  there, the step's M and a suggested fix. A refresh, of a PBIP project or a PBIX, reads 10 000
+  rows of each step within 15 s to find it, so a refresh whose tables all load pays nothing. A
+  failure that is not an M error (a query reading files without a `data_root`, a connector not
+  allowed) keeps its message and hint. The command framework carries no structured error, so the
+  context comes as text there.
 - **Where the rows go (PBIP).** `<Name>.SemanticModel/.pbi/bicraft-data.bin`, BIcraft's own format,
   written only when every import table loads (atomically). `.pbi/cache.abf` is never read,
   written or copied. Add `**/.pbi/bicraft-data.bin` to `.gitignore` (projects BIcraft creates
@@ -695,7 +704,10 @@ is skipped by auto-recovery (`replay: Skip`); readers may run them, except `quer
   `[Function]`), with `scalar: true` in the answer. `sort: {column, descending?}` sorts the whole
   query on that column before the row limit (`Table.FirstN(Table.Sort(query, {{column,
   Order.Descending}}), limit + 1)`, so a source that folds a sort sorts it), named in the
-  answer's `sort`; a column the query does not have is an error. The Data view's header menu
+  answer's `sort`; a column the query does not have is an error. A sort over a CSV file reads
+  the file in regions and keeps the first rows in a bounded heap, so a file larger than the
+  byte cap previews after a sort ([formats/data-sources.md](formats/data-sources.md), *First
+  rows only*). The Data view's header menu
   sends it when the preview holds fewer rows than the query (`truncated`), and sorts the rows it
   holds otherwise.
   `explain: true` (the Power Query editor sends it) adds where an M error starts, see *M error
@@ -711,12 +723,16 @@ is skipped by auto-recovery (`replay: Skip`); readers may run them, except `quer
   there, from the step it reads, a text cut to 60 characters; null when that step has no such
   cell), suggestion: null | {kind, text (BIcraft's own words), …}}`. `step` is where the error
   starts: the query is evaluated at each step from the last back, and the earliest of the
-  steps that end with the error is it. The kinds: `type_change` (`type`, `column`: a type
-  change over a value that is not a number or date), `missing_column` (`column`, `closest`: the
-  existing column of the step it reads nearest by name, a renamed or removed column),
+  steps that end with the same error (the same reason and message) is it: an earlier step that
+  fails with another error, an error value a later step does not read, is not. The kinds:
+  `type_change` (`type`, `column`: a type change over a value that is not a number or date),
+  `missing_column` (`column`, `closest`: the existing column of the step it reads nearest by
+  name, a renamed or removed column),
   `missing_file` (`path`), `key_not_found` (`key`, `closest`: a record field, or a table row
   looked up by key, such as a sheet name). Finding the context takes at most 15 s (or the
-  call's `timeout_ms` when lower), the steps read as many rows as the call.
+  call's `timeout_ms` when lower), the steps read as many rows as the call. `model.refresh`
+  appends it as the same lines of text after a failing import table's message, its steps read
+  10 000 rows within 15 s (see *Refreshing data with BIcraft*).
 - **`visual.records {page, visual, point?, points?, measure?, limit?, sort?}`**: See records of a data point (the visual's
   right-click menu in the app). `point` is what the renderer's hit map gives a click, as
   `view.interact` `select` takes it (`[{c, v}]`); a mark that stands for several points (a
@@ -1650,8 +1666,9 @@ the model, as the editor's steps stay in the editor until Close & Apply.
   `in <step>`). Nested values (a merge's table column) show as `[Table]`, `[Record]`, `[List]`.
   `queries: [{name, expression}]` passes the editor's drafts of the other queries, read in place
   of the model's (a merge or a reference sees them as the editor has them; `query.profile` takes
-  them too). A date/time column says its M type (`date_kind`: `date`, `datetime`…), which the
-  filter menu's value list writes as `#date` or `#datetime` literals.
+  them too). A date/time or duration column says its M type (`date_kind`: `date`, `datetime`,
+  `duration`…); the filter menu's value list writes `#date` or `#datetime` literals, and a
+  duration (loaded as a number of days) is compared with `#duration` literals.
 - **`query.expand_columns {name? | expression?, partition?, step?, column, limit?, queries?}`**
   (read): the columns Expand can offer for a column of nested values, read from the data as the
   editor's Expand menu lists them: the nested tables' column names and the records' field names in
@@ -1671,7 +1688,10 @@ the model, as the editor's steps stay in the editor until Close & Apply.
   after), and `filter_values {column, values, exclude?}` (a column filter menu's value list:
   `each ([C] = a or [C] = b)`, or `each ([C] <> a and …)` with `exclude`). `filter_rows` takes
   a second condition on the same column, `and: {op, value}`, written `each [C] >= a and [C] < b`
-  (a histogram range); such a step has no settings to read back and is edited as M. Rows:
+  (a histogram range); such a step has no settings to read back and is edited as M. On a
+  duration column, the numbers `filter_rows` and `filter_values` take are days and are written
+  as `#duration(...)` literals (`{"duration": days}` is accepted too), so the step evaluates.
+  Rows:
   `remove_top_rows`, `remove_bottom_rows`, `keep_top_rows`, `keep_bottom_rows` `{count}`,
   `keep_range {first?, count}`, `remove_alternate_rows {first?, remove?, keep?}`,
   `remove_blank_rows`, `remove_errors` / `keep_errors {columns?}`, `replace_errors {columns,
@@ -1808,15 +1828,18 @@ the model, as the editor's steps stay in the editor until Close & Apply.
   Column profile. Over the first 1000 rows ("Column profiling based on top 1000 rows"), or the
   whole result with `full: true` ("based on the entire data set"). Each column has `count`,
   `valid`, `errors`, `empty` (null or empty text) and their shares, `distinct`, `unique` (values
-  seen once) and `distribution` (its 30 most frequent values with their counts); `column` names
+  seen once), `distribution` (its 30 most frequent values with their counts) and, when the load
+  kept it, its M type (`date_kind`, as `query.preview` gives it); `column` names
   a column whose `statistics` (count, errors, empty, distinct, unique, min, max; for numbers
   average, sample standard deviation, zero, even, odd; for text empty_string) and 100 most
   frequent `values` come back too. Error values are counted per column by BIcraft's evaluator
   (they load as blanks elsewhere); which statistics Desktop shows for each type was not compared.
-  With `full: true`, a CSV or Parquet query the fast paths read is streamed: its rows are
-  counted chunk by chunk and never held, whatever their number (what is kept is each column's
-  distinct values and their counts); another query is evaluated whole under the evaluator's
-  caps ([data-sources.md](formats/data-sources.md), *Fast CSV loading*).
+  With `full: true`, a CSV or Parquet query the fast paths read, or a connector's folded query
+  (PostgreSQL, MySQL, Databricks, Snowflake, SQL Server), is streamed: its rows are counted
+  chunk by chunk as the source sends them and never held, whatever their number (what is kept
+  is each column's distinct values and their counts); another query is evaluated whole under the
+  evaluator's caps ([data-sources.md](formats/data-sources.md), *Fast CSV loading* and
+  *Connectors*).
   The `column` of a number, date or datetime column also has a `histogram` (BIcraft's own,
   G122): `{kind: number | date | datetime, step, bins: [{from, to, count}], binned, nulls,
   errors}`, over the same rows. Each bin holds the values from `from` up to `to` (excluded); null
@@ -1827,9 +1850,9 @@ the model, as the editor's steps stay in the editor until Close & Apply.
   or 30 minutes and 1 to 12 hours for datetimes, then a day, a week from Monday, 1, 3 or 6
   months, 1, 2, 5, 10… years), each bin starting on its unit's first instant (`step` names it).
   At most 20 bins; the work is bounded by the column's distinct values, which the profile keeps
-  anyway. Times and datetimezones have none (`null`), and a duration, loaded as a number of
-  days, gets a number histogram in days (a range on it writes a number comparison, which M
-  refuses for a duration: G143). A range filters the step with one
+  anyway. Times and datetimezones have none (`null`); a duration, loaded as a number of days,
+  gets a number histogram in days, and a range or filter on it writes `#duration` literals so
+  the step evaluates. A range filters the step with one
   `query.apply_step {kind: filter_rows, column, op: greater_or_equal, value: from, and: {op:
   less, value: to}}` (dates as `{date}` or `{datetime}`); the editor's column profile draws the
   histogram and a click on a bar adds that step.
@@ -2399,7 +2422,8 @@ A rule is `{when, style}`. `when` by the column's type: `{blank: true}`; `{equal
 ignore_case?}`; text `{starts_with | contains: "x", ignore_case?}`; numbers and dates (`YYYY-MM-DD`)
 `{gt | gte?: a, lt | lte?: b}`. `style`: `color` (charts), `background` and `font_color` (table and
 matrix cells; `color` stands for the background when there is none), each `"#RRGGBB"` or
-`{theme: n}`; `icon` (table cells), a Lucide name or `{name, color?}` (its colour defaults to
+`{theme: n}` (a chart refers to the theme's colour; every `theme.*` command that changes the theme
+rewrites the generated measures' colours, in its undo step); `icon` (table cells), a Lucide name or `{name, color?}` (its colour defaults to
 `color`, else the theme's foreground); `image` (tables and matrices), `https://…`,
 `data:image/png;base64,…` or `data:image/svg+xml;utf8,…` (at most 32 KB each, 256 KB per column).
 The first rule that holds wins; `fallback` styles the rest, blanks included.
@@ -2413,7 +2437,8 @@ The first rule that holds wins; `fallback` styles the rest, blanks included.
 
 What each visual gets: per-value `dataPoint.fill` entries on a chart's legend values, and on the
 categories of a one-series bar or column chart, a pie, donut, funnel or treemap (at most 500
-values); a "Field value" background or font colour on a table's column cells, or on a matrix's
+values; past that, a bar or column chart, funnel or treemap takes a "Field value" data colour from
+a hidden generated measure, and a pie, donut or legend is skipped with the reason); a "Field value" background or font colour on a table's column cells, or on a matrix's
 value cells by its row or column values, read from a hidden measure BIcraft generates and keeps in
 step with the rules; an icon before the value in a table's column cells (Icons, Format style Field
 value, from a hidden Image URL measure giving each value's Lucide SVG as a `data:` URL, the form
@@ -2424,7 +2449,9 @@ an image. Other visuals and roles are skipped with the reason.
 format the author set is kept unless `override: true`. With `auto` (the default) the rules are
 applied again when they change, and to a visual that gets the column (`visual.add`, `visual.bind`,
 `visual.move_field`, `visual.set_type`, `visual.bind_hierarchy`; the command's result then has
-`value_styles`), in that command's undo step.
+`value_styles`), in that command's undo step. The generated measures are found by their column's
+lineage tag and follow `column.rename`, `column.set` with a new name and `table.rename` (annotation,
+name, DAX) in that command's undo step, so none is made twice.
 
 ### Visual formatting catalog
 

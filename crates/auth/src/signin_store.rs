@@ -9,7 +9,9 @@
 //!   on macOS, `$XDG_CONFIG_HOME/bicraft/sign-ins` (else `~/.config/bicraft/sign-ins`) on Linux,
 //!   the folder created `0700` and each file written `0600`, so
 //!   only the user (and root) can read it. The file is not encrypted: a key stored beside it
-//!   would protect nothing more than its permissions do.
+//!   would protect nothing more than its permissions do. A portable copy (a `portable` file next to
+//!   the executable, [`bicraft_env::Placement`]) keeps sign-ins here too, never in its `data`
+//!   folder: a removable drive may not keep owner-only permissions, and tokens should not travel.
 //! - [`MemoryStore`] for tests and for callers that keep nothing.
 //!
 //! Records are keyed by a SHA-256 of the data source's kind and normalized name, so no URL or
@@ -295,12 +297,17 @@ pub mod files {
     }
 
     impl FileStore {
-        /// `sign-ins` in the settings folder: `~/Library/Application Support/BIcraft/sign-ins` on
-        /// macOS, `$XDG_CONFIG_HOME/bicraft/sign-ins` (else `$HOME/.config/bicraft/sign-ins`)
-        /// elsewhere.
+        /// `sign-ins` in the user's own settings folder, also in portable mode:
+        /// `~/Library/Application Support/BIcraft/sign-ins` on macOS,
+        /// `$XDG_CONFIG_HOME/bicraft/sign-ins` (else `$HOME/.config/bicraft/sign-ins`) elsewhere.
         pub fn default_dir() -> Self {
+            let user = bicraft_env::app_dir_for(
+                bicraft_env::Os::current(),
+                bicraft_env::Folder::Config,
+                bicraft_env::var_os,
+            );
             Self {
-                dir: bicraft_env::app_dir(bicraft_env::Folder::Config).map(|b| b.join("sign-ins")),
+                dir: user.map(|b| b.join("sign-ins")),
             }
         }
 

@@ -23,12 +23,16 @@ struct FakeTable {
 struct Log {
     calls: Vec<String>,
     queries: Vec<RemoteQuery>,
+    /// The chunks [`FakeSource::fetch_chunked`] handed over.
+    chunks: usize,
 }
 
 struct Fake {
     tables: Vec<FakeTable>,
     log: Arc<Mutex<Log>>,
     fail_with: Option<ConnectErrorKind>,
+    /// Whether the source writes its values into columns (`Source::fetch_columns`).
+    by_column: bool,
 }
 
 impl Connector for Fake {
@@ -48,6 +52,7 @@ impl Connector for Fake {
             tables: self.tables.clone(),
             log: Arc::clone(&self.log),
             fail_with: self.fail_with,
+            by_column: self.by_column,
         }))
     }
 }
@@ -56,6 +61,7 @@ struct FakeSource {
     tables: Vec<FakeTable>,
     log: Arc<Mutex<Log>>,
     fail_with: Option<ConnectErrorKind>,
+    by_column: bool,
 }
 
 impl FakeSource {
@@ -326,12 +332,42 @@ impl Source for FakeSource {
             return chunk(all);
         }
         for rows in all.rows.chunks(2) {
+            self.log.lock().unwrap().chunks += 1;
             chunk(RemoteRows {
                 columns: all.columns.clone(),
                 rows: rows.to_vec(),
             })?;
         }
         Ok(())
+    }
+    /// With `by_column`, each value written as a connector's decoder writes it (a text and a
+    /// decimal by reference), two rows a chunk.
+    fn fetch_columns(
+        &mut self,
+        q: &RemoteQuery,
+        max_rows: usize,
+        out: &mut crate::connect::ColumnChunks<'_>,
+    ) -> Result<(), ConnectError> {
+        if !self.by_column {
+            return self.fetch_chunked(q, max_rows, &mut |rows| out.rows(rows));
+        }
+        let all = self.fetch(q, max_rows)?;
+        out.begin(&all.columns)?;
+        for (i, row) in all.rows.into_iter().enumerate() {
+            for v in row {
+                match v {
+                    RemoteValue::Text(t) => out.text(&t),
+                    RemoteValue::Decimal(t) => out.decimal(&t),
+                    v => out.value(v),
+                }
+            }
+            out.end_row()?;
+            if i % 2 == 1 {
+                self.log.lock().unwrap().chunks += 1;
+                out.hand_over()?;
+            }
+        }
+        out.finish(all.columns)
     }
     fn native(&mut self, q: &RemoteQuery) -> Result<Option<String>, ConnectError> {
         let cols = q.columns.as_ref().map_or("*".to_string(), |c| c.join(", "));
@@ -384,7 +420,7 @@ fn grouped(g: &Grouping, cols: &[RemoteColumn], rows: &[Vec<RemoteValue>]) -> Re
         let ty = match &a.function {
             AggFn::Sum(c) | AggFn::Min(c) | AggFn::Max(c) => cols[at(c)].ty,
             AggFn::Count(_) | AggFn::Rows => RemoteType::Int64,
-            AggFn::Products(..) => panic!("the fake does not fold products"),
+            AggFn::Row(..) => panic!("the fake does not fold row expressions"),
         };
         columns.push(col(&a.name, ty));
     }
@@ -401,7 +437,7 @@ fn grouped(g: &Grouping, cols: &[RemoteColumn], rows: &[Vec<RemoteValue>]) -> Re
             };
             row.push(match &a.function {
                 AggFn::Rows => RemoteValue::Int(members.len() as i64),
-                AggFn::Products(..) => panic!("the fake does not fold products"),
+                AggFn::Row(..) => panic!("the fake does not fold row expressions"),
                 AggFn::Count(c) => RemoteValue::Int(values(c).len() as i64),
                 AggFn::Sum(c) => {
                     let v = values(c);
@@ -559,6 +595,7 @@ fn fake(fail_with: Option<ConnectErrorKind>) -> (SourceOptions, Arc<Mutex<Log>>)
         ],
         log: Arc::clone(&log),
         fail_with,
+        by_column: false,
     }));
     let opts = SourceOptions {
         connectors,
@@ -1379,6 +1416,22 @@ fn a_folded_query_streams_into_the_load_chunk_by_chunk() {
         assert_eq!(got, shape(&whole), "{steps}");
         // without a sink: the same table
         assert_eq!(shape(&load_m_with(&e, &opts).unwrap()), shape(&whole), "{steps}");
+        // the sink takes the chunks on a thread of its own: its error is still the load's and
+        // stops the read
+        if rows > 0 {
+            let mut taken = 0usize;
+            let mut full = |_: TableData| -> Result<(), Error> {
+                taken += 1;
+                Err(Error::LimitExceeded("the sink is full".into()))
+            };
+            let got = load_m_chunked(&e, &opts, &mut full).map(|_| ()).unwrap_err();
+            assert_eq!(
+                got.to_string(),
+                Error::LimitExceeded("the sink is full".into()).to_string(),
+                "{steps}"
+            );
+            assert_eq!(taken, 1, "{steps}");
+        }
     }
     // error values: blanks, or (strict) the error the evaluator reports: the leftmost column's
     // first one, though another column's comes in an earlier chunk
@@ -1397,6 +1450,50 @@ fn a_folded_query_streams_into_the_load_chunk_by_chunk() {
     assert_eq!(load_m_with(&e, &opts).unwrap_err().to_string(), whole.to_string());
 }
 
+/// G140: the full profile of a connector's folded query reads it in chunks
+/// (`Source::fetch_chunked`, as the refresh does) and counts what the whole evaluation counts.
+#[test]
+fn a_connectors_full_profile_streams_in_chunks() {
+    let (opts, log) = fake(None);
+    let q = template("orders", "Result = TableSource");
+    let (whole, whole_errors) = load_m_counting_errors(&q, &opts).unwrap();
+    let before = {
+        let log = log.lock().unwrap();
+        log.chunks
+    };
+    let mut chunks = 0usize;
+    let mut rows = 0usize;
+    let mut errors: Vec<usize> = Vec::new();
+    let mut sink = |t: TableData, e: &[usize], restart: bool| -> Result<(), Error> {
+        if restart || errors.len() != t.columns().len() {
+            chunks = 0;
+            rows = 0;
+            errors = vec![0; t.columns().len()];
+        }
+        chunks += 1;
+        rows += t.row_count();
+        for (a, b) in errors.iter_mut().zip(e) {
+            *a += b;
+        }
+        Ok(())
+    };
+    let (columns, r) = load_m_streamed_counting(&q, &opts, &mut sink).unwrap();
+    assert_eq!(r, whole.row_count());
+    assert_eq!(rows, whole.row_count());
+    assert_eq!(columns, super::without_rows(&whole).unwrap());
+    assert_eq!(errors, whole_errors);
+    // the fake sends two rows a chunk: the profile counted them as they came, one chunk at a
+    // time, instead of holding the whole answer
+    assert_eq!(chunks, 2);
+    assert_eq!(
+        {
+            let log = log.lock().unwrap();
+            log.chunks - before
+        },
+        2
+    );
+}
+
 /// The fake connector over `table` alone.
 fn fake_with(table: FakeTable) -> Connectors {
     let mut connectors = Connectors::new();
@@ -1404,6 +1501,219 @@ fn fake_with(table: FakeTable) -> Connectors {
         tables: vec![table],
         log: Arc::new(Mutex::new(Log::default())),
         fail_with: None,
+        by_column: false,
     }));
     connectors
+}
+
+/// [`fake_with`] whose source writes its values into columns (`Source::fetch_columns`).
+fn fake_by_column(table: FakeTable) -> Connectors {
+    let mut connectors = Connectors::new();
+    connectors.push(Arc::new(Fake {
+        tables: vec![table],
+        log: Arc::new(Mutex::new(Log::default())),
+        fail_with: None,
+        by_column: true,
+    }));
+    connectors
+}
+
+/// A table of random columns: each a type, its values mostly of that type, some blank, some of
+/// another kind or out of range (a small deterministic generator, so a failure repeats).
+fn random_table(seed: u64, typed_only: bool) -> FakeTable {
+    use RemoteValue as R;
+    let mut x = seed;
+    let mut next = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    let types = [
+        RemoteType::Text,
+        RemoteType::Logical,
+        RemoteType::Int32,
+        RemoteType::Int64,
+        RemoteType::Double,
+        RemoteType::Decimal,
+        RemoteType::Date,
+        RemoteType::DateTime,
+        RemoteType::Time,
+        RemoteType::Any,
+    ];
+    let width = 1 + (next() % 6) as usize;
+    let rows = (next() % 12) as usize;
+    let mut columns = Vec::new();
+    for i in 0..width {
+        let mut ty = types[(next() % types.len() as u64) as usize];
+        if typed_only && ty == RemoteType::Any {
+            ty = RemoteType::Int64;
+        }
+        columns.push(col(&format!("c{i}"), ty));
+    }
+    // the last one is longer than the cap the test sets (the query's own texts are shorter)
+    let texts = [
+        "",
+        "a",
+        "abc",
+        "é",
+        "abcdefghij",
+        "a",
+        "abcdefghijklmnopqrstuvwxyz0123",
+    ];
+    let decimals = [
+        "1",
+        "-2.5",
+        "0.0001",
+        "12.34567",
+        "x",
+        "NaN",
+        "123456789012.3456",
+        "1e3",
+        "-0",
+    ];
+    let mut table = Vec::new();
+    for _ in 0..rows {
+        let mut row = Vec::new();
+        for c in &columns {
+            let odd = next() % 10;
+            let v = if odd == 0 {
+                R::Null
+            } else if odd == 1 {
+                // another kind than the column's
+                match next() % 5 {
+                    0 => R::Text("7".into()),
+                    1 => R::Int(next() as i64 >> (next() % 64)),
+                    2 => R::Double(f64::from_bits(next())),
+                    3 => R::Decimal(decimals[(next() % decimals.len() as u64) as usize].into()),
+                    _ => R::Logical(true),
+                }
+            } else {
+                let day = 1 + (next() % 31) as u8;
+                let month = (next() % 14) as u8;
+                match c.ty {
+                    RemoteType::Text | RemoteType::Any => {
+                        R::Text(texts[(next() % texts.len() as u64) as usize].into())
+                    }
+                    RemoteType::Logical => R::Logical(next() % 2 == 0),
+                    RemoteType::Int32 => R::Int(i64::from(next() as i32)),
+                    RemoteType::Int64 => R::Int(match next() % 4 {
+                        0 => i64::MAX,
+                        1 => -999_999_999_999_999,
+                        _ => (next() as i64) >> (next() % 64),
+                    }),
+                    RemoteType::Double => R::Double(match next() % 4 {
+                        0 => f64::NAN,
+                        1 => -0.0,
+                        _ => (next() % 1000) as f64 / 8.0,
+                    }),
+                    RemoteType::Decimal => {
+                        R::Decimal(decimals[(next() % decimals.len() as u64) as usize].into())
+                    }
+                    RemoteType::Date => R::Date {
+                        year: [1899, 2024, 9999, 10_000][(next() % 4) as usize],
+                        month,
+                        day,
+                    },
+                    RemoteType::DateTime => R::DateTime {
+                        year: [1899, 2024, 9999][(next() % 3) as usize],
+                        month,
+                        day,
+                        millis: [0, 1, 86_399_999, 86_400_000][(next() % 4) as usize],
+                    },
+                    _ => R::Time {
+                        millis: (next() % 90_000_000) as u32,
+                    },
+                }
+            };
+            row.push(v);
+        }
+        table.push(row);
+    }
+    FakeTable {
+        name: "random",
+        kind: "Table",
+        columns,
+        rows: table,
+    }
+}
+
+/// G139: values a connector writes into columns (packed where every value loads straight, the
+/// general path for the rest) load the same table as the rows the connector hands over and as
+/// the evaluator's table: names, types, values, blanks, error values, the first error (strict),
+/// row order; chunk by chunk with a sink, and the packed columns go to the sink packed.
+#[test]
+fn values_written_by_column_load_as_rows_do() {
+    let mut packed_chunks = 0;
+    let mut capped = 0;
+    for seed in 1..400u64 {
+        let t = random_table(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), seed % 3 != 0);
+        let e = template("random", "Result = TableSource");
+        for (strict, max_cell) in [(false, 24), (true, 24), (false, 1 << 20)] {
+            let mut by_rows = SourceOptions {
+                connectors: fake_with(t.clone()),
+                strict_errors: strict,
+                ..fake(None).0
+            };
+            by_rows.limits.max_cell_bytes = max_cell;
+            let by_column = SourceOptions {
+                connectors: fake_by_column(t.clone()),
+                ..by_rows.clone()
+            };
+            let show = |r: Result<TableData, Error>| match r {
+                Ok(t) => format!("{:?}", shape(&t)),
+                Err(e) => format!("error {e}"),
+            };
+            let rows = show(load_m_with(&e, &by_rows));
+            let columns = show(load_m_with(&e, &by_column));
+            capped += usize::from(columns.contains("longer than 24 bytes"));
+            assert_eq!(
+                columns, rows,
+                "seed {seed} strict {strict} max {max_cell}: {:?}",
+                t.rows
+            );
+            let whole = show(evaluate_with(&e, &by_rows, false));
+            assert_eq!(
+                columns, whole,
+                "seed {seed} strict {strict} max {max_cell}: {:?}",
+                t.rows
+            );
+            // with a sink: the same rows chunk by chunk
+            let mut got: Vec<crate::Chunk> = Vec::new();
+            let mut sink = |c: crate::Chunk| -> Result<(), Error> {
+                got.push(c);
+                Ok(())
+            };
+            let streamed = load_m_chunks(&e, &by_column, &mut sink);
+            let streamed = match streamed {
+                Ok(Chunked::Streamed { columns, .. }) => {
+                    packed_chunks += got
+                        .iter()
+                        .filter(|c| {
+                            c.columns()
+                                .iter()
+                                .any(|c| !matches!(c.values, crate::Values::Cells(_)))
+                        })
+                        .count();
+                    let mut all = shape(&columns);
+                    for c in got {
+                        for (a, c) in all.iter_mut().zip(shape(&c.into_table().unwrap())) {
+                            assert_eq!((a.1, a.2), (c.1, c.2), "seed {seed}");
+                            a.3.extend(c.3);
+                        }
+                    }
+                    format!("{all:?}")
+                }
+                Ok(Chunked::Whole(t)) => format!("{:?}", shape(&t)),
+                Err(e) => format!("error {e}"),
+            };
+            assert_eq!(
+                streamed, whole,
+                "seed {seed} strict {strict} max {max_cell}: {:?}",
+                t.rows
+            );
+        }
+    }
+    assert!(packed_chunks > 100, "{packed_chunks} chunks held a packed column");
+    assert!(capped > 10, "{capped} loads met a text over the cap");
 }

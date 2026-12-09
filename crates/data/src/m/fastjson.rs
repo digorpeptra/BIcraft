@@ -212,7 +212,7 @@ fn load(
                 Ok(c) => c,
                 Err(e) => return Some(Err(e)),
             };
-            if let Err(e) = sink(t, &errors) {
+            if let Err(e) = sink(t.into(), &errors) {
                 return Some(Err(e));
             }
             Some(Ok((columns, rows)))

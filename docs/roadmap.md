@@ -72,7 +72,7 @@ The rest of the P2 and P3 list in [gaps.md](gaps.md): the Model view (G61), ribb
 G33), BIcraft's visuals in high contrast and their leftovers in Desktop (G105, G109, G110, G119),
 high contrast compared (G73), CJK glyphs (G43), the readers of real exports (G103, G104),
 legal review (G22, not an engineering estimate), the look of 2.160's surfaces (G128, G132) and
-BIcraft's own Power Query ideas (G120, G123, G124, G126), and the remaining Desktop feature holes that change
+BIcraft's own Power Query ideas (G120, G124, G126, now in [own-ideas.md](own-ideas.md)), and the remaining Desktop feature holes that change
 files or results (G46, sized XL). About 250–500 hours (**estimated**, rough: the effort sizes of
 the open P2 gaps not in the plan, P3 items counted at their low end).
 

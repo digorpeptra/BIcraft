@@ -1182,7 +1182,7 @@ fn page_json(
                 let mut ds = json!({"state": st.kind.as_str()});
                 crate::render::put_counts(&mut ds, &st);
                 o.insert("data_state".into(), ds);
-                details::add(o, v, extras.model);
+                details::add(o, v, extras.model, extras.theme.as_ref());
                 // after the details: a button's state images go into its `button` object
                 images::visual_fields(o, p, v, extras.images.as_deref(), extras.theme.as_ref());
                 // a shape map's custom map, decoded (docs/formats/maps.md)
@@ -1203,7 +1203,7 @@ fn page_json(
                         let fv = preview::at_drill_level(&mv).unwrap_or(mv);
                         let mut f = Map::new();
                         f.insert("format".into(), theme::visual_format(&fv, extras.theme.as_ref()));
-                        details::add(&mut f, &fv, extras.model);
+                        details::add(&mut f, &fv, extras.model, extras.theme.as_ref());
                         mo.insert("format".into(), f.remove("format").unwrap_or(Value::Null));
                         mo.insert("title".into(), json!(visual_title(&fv)));
                     }

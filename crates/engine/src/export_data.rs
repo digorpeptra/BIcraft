@@ -34,7 +34,17 @@
 //!   evaluator's combinations: in an order of its columns, its groups are found in that order
 //!   and aggregated only until the first rows are made, at any table size (`total_rows` null
 //!   when rows are left out); in an order of a value, every group is aggregated with its key and
-//!   accumulators only and the first rows kept (G142).
+//!   accumulators only and the first rows kept (G142). Its measures may be iterators over that
+//!   table (`SUMX`, `AVERAGEX`, `COUNTX`, `MINX`, `MAXX`, over the table or
+//!   `FILTER(table, predicate)`), `COUNTROWS` of that table or of a `FILTER`ed one,
+//!   `CALCULATE` with filter arguments on its columns (a constant comparison, an `IN` list,
+//!   `KEEPFILTERS`) and the arithmetic of those; a filter argument on a
+//!   column the visual groups or filters by, or a key of a relationship, keeps the general
+//!   evaluator's answer (G142). Other measures (time intelligence, such a filter argument, `IF`
+//!   in an iterator, text results), past the general evaluator's combinations, when the grouping
+//!   columns are in one table and the order is theirs: the groups are found in that order a batch
+//!   at a time and the general evaluator computes only those, until the first rows are made or
+//!   the export's time budget runs out (the rows made are written, with a warning; G142).
 //! - CSV is UTF-8 with a byte order mark, CRLF lines, RFC 4180 quoting; a text value starting
 //!   with `=`, `+`, `-` or `@` gets a leading `'` so a spreadsheet does not run it as a formula.
 //! - XLSX is a minimal SpreadsheetML workbook (ECMA-376: one sheet, inline strings, dates as
@@ -351,18 +361,26 @@ pub(crate) fn export_data_on(
         "export_data_mode": mode.as_str(),
         "applied_filters": applied,
     });
+    // an export whose measures took longer than its time budget holds the rows made until then
+    let stopped = d.get("stopped_after_s").and_then(Value::as_u64);
     if truncated {
+        let file = match format {
+            Format::Csv => "CSV",
+            Format::Xlsx => "XLSX",
+        };
         let has = match total {
             Some(t) => format!("{t}"),
             None => format!("more than {more_than}"),
         };
-        r["warnings"] = json!([format!(
-            "the visual has {has} rows; the {} file holds the first {limit} (Power BI's limit)",
-            match format {
-                Format::Csv => "CSV",
-                Format::Xlsx => "XLSX",
-            }
-        )]);
+        r["warnings"] = json!([match stopped {
+            Some(secs) => format!(
+                "the visual's values took more than {secs} s to compute; the {file} file holds its first {} rows",
+                rows.len()
+            ),
+            None => format!(
+                "the visual has {has} rows; the {file} file holds the first {limit} (Power BI's limit)"
+            ),
+        }]);
     }
     if d.get("filters_ignored").and_then(Value::as_bool) == Some(true) {
         let why = d
@@ -588,6 +606,20 @@ fn csv(cols: &[Col], rows: &[Value]) -> String {
 
 pub(crate) fn xml_escape(s: &str) -> String {
     let mut o = String::with_capacity(s.len());
+    escape_into(&mut o, s);
+    o
+}
+
+/// [`xml_escape`] of `s` appended to `o`.
+fn escape_into(o: &mut String, s: &str) {
+    // most cells need no escape: copied at once
+    let plain = s
+        .bytes()
+        .all(|b| b >= 0x20 && !matches!(b, b'&' | b'<' | b'>' | b'"' | 0xEF));
+    if plain {
+        o.push_str(s);
+        return;
+    }
     for c in s.chars() {
         match c {
             '&' => o.push_str("&amp;"),
@@ -600,7 +632,6 @@ pub(crate) fn xml_escape(s: &str) -> String {
             c => o.push(c),
         }
     }
-    o
 }
 
 /// The spreadsheet column letters of 0-based column `i` (A, B, …, Z, AA, …).
@@ -660,26 +691,48 @@ pub(crate) fn xlsx(
     merges: &[(usize, usize, usize)],
     truncated: bool,
 ) -> Result<Vec<u8>, String> {
-    let mut sheet = String::from(
+    // about 40 bytes a cell: one allocation for most sheets
+    let mut sheet = String::with_capacity(
+        rows.len()
+            .saturating_mul(cols.len().max(1))
+            .saturating_mul(40)
+            .saturating_add(4096)
+            .min(64 << 20),
+    );
+    sheet.push_str(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>",
     );
-    let inline = |out: &mut String, r: &str, s: &str, style: u8| {
-        let _ = write!(
-            out,
-            "<c r=\"{r}\" t=\"inlineStr\"{}><is><t xml:space=\"preserve\">{}</t></is></c>",
-            if style > 0 {
-                format!(" s=\"{style}\"")
-            } else {
-                String::new()
-            },
-            xml_escape(s)
-        );
+    // each column's letters once, not once a cell
+    let width = head
+        .iter()
+        .map(Vec::len)
+        .max()
+        .unwrap_or(0)
+        .max(cols.len())
+        .max(1);
+    let letters: Vec<String> = (0..width).map(col_letters).collect();
+    let letter = |i: usize| letters.get(i).map_or("A", String::as_str);
+    // `<c r="{letters}{n}"`
+    let open = |out: &mut String, letters: &str, n: usize| {
+        out.push_str("<c r=\"");
+        out.push_str(letters);
+        let _ = write!(out, "{n}\"");
+    };
+    let inline = |out: &mut String, letters: &str, n: usize, s: &str, style: u8| {
+        open(out, letters, n);
+        out.push_str(" t=\"inlineStr\"");
+        if style > 0 {
+            let _ = write!(out, " s=\"{style}\"");
+        }
+        out.push_str("><is><t xml:space=\"preserve\">");
+        escape_into(out, s);
+        out.push_str("</t></is></c>");
     };
     let mut n = 0usize;
     if let Some(t) = note {
         n += 1;
         let _ = write!(sheet, "<row r=\"{n}\">");
-        inline(&mut sheet, &format!("A{n}"), t, 0);
+        inline(&mut sheet, "A", n, t, 0);
         sheet.push_str("</row>");
     }
     let head_top = n;
@@ -688,7 +741,7 @@ pub(crate) fn xlsx(
         let _ = write!(sheet, "<row r=\"{n}\">");
         for (i, t) in line.iter().enumerate() {
             if !t.is_empty() {
-                inline(&mut sheet, &format!("{}{n}", col_letters(i)), t, 3);
+                inline(&mut sheet, letter(i), n, t, 3);
             }
         }
         sheet.push_str("</row>");
@@ -698,26 +751,25 @@ pub(crate) fn xlsx(
         let _ = write!(sheet, "<row r=\"{n}\">");
         let cells = r.as_array().map_or(&[][..], Vec::as_slice);
         for (i, c) in cols.iter().enumerate() {
-            let at = format!("{}{n}", col_letters(i));
+            let at = letter(i);
             match cells.get(i).unwrap_or(&Value::Null) {
                 Value::Null => {}
                 Value::Number(x) => {
-                    let _ = write!(sheet, "<c r=\"{at}\"><v>{x}</v></c>");
+                    open(&mut sheet, at, n);
+                    let _ = write!(sheet, "><v>{x}</v></c>");
                 }
                 Value::Bool(b) => {
-                    let _ = write!(sheet, "<c r=\"{at}\" t=\"b\"><v>{}</v></c>", u8::from(*b));
+                    open(&mut sheet, at, n);
+                    let _ = write!(sheet, " t=\"b\"><v>{}</v></c>", u8::from(*b));
                 }
                 Value::String(s) => match (c.date, serial(s)) {
                     (true, Some((v, time))) => {
-                        let _ = write!(
-                            sheet,
-                            "<c r=\"{at}\" s=\"{}\"><v>{v}</v></c>",
-                            if time { 2 } else { 1 }
-                        );
+                        open(&mut sheet, at, n);
+                        let _ = write!(sheet, " s=\"{}\"><v>{v}</v></c>", if time { 2 } else { 1 });
                     }
-                    _ => inline(&mut sheet, &at, s, 0),
+                    _ => inline(&mut sheet, at, n, s, 0),
                 },
-                other => inline(&mut sheet, &at, &other.to_string(), 0),
+                other => inline(&mut sheet, at, n, &other.to_string(), 0),
             }
         }
         sheet.push_str("</row>");
@@ -727,7 +779,8 @@ pub(crate) fn xlsx(
         let _ = write!(sheet, "<row r=\"{n}\">");
         inline(
             &mut sheet,
-            &format!("A{n}"),
+            "A",
+            n,
             &format!("Only the first {} rows were exported (row limit).", rows.len()),
             0,
         );
@@ -749,13 +802,13 @@ pub(crate) fn xlsx(
         sheet.push_str("</mergeCells>");
     }
     sheet.push_str("</worksheet>");
-    workbook(&[("Data", sheet)])
+    workbook(vec![("Data", sheet)])
 }
 
 /// A workbook of `sheets` (name, worksheet XML) in their order, written through `bicraft-opc`.
 /// Cell styles: 0 general, 1 date, 2 date and time, 3 bold (headers). The names are the
 /// caller's: at most 31 characters, unique, without `[ ] : * ? / \`.
-pub(crate) fn workbook(sheets: &[(&str, String)]) -> Result<Vec<u8>, String> {
+pub(crate) fn workbook(sheets: Vec<(&str, String)>) -> Result<Vec<u8>, String> {
     let mut types = String::from(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>"#,
@@ -816,15 +869,19 @@ pub(crate) fn workbook(sheets: &[(&str, String)]) -> Result<Vec<u8>, String> {
             .to_vec(),
         false,
     );
-    for (i, (_, xml)) in sheets.iter().enumerate() {
+    for (i, (_, xml)) in sheets.into_iter().enumerate() {
         pkg.put(
             &format!("xl/worksheets/sheet{}.xml", i.saturating_add(1)),
-            xml.clone().into_bytes(),
+            xml.into_bytes(),
             false,
         );
     }
-    pkg.to_bytes()
-        .map_err(|e| format!("cannot write the workbook: {e}"))
+    // a big worksheet deflated on several threads
+    pkg.to_bytes_with(&bicraft_opc::WriteOptions {
+        parallel: true,
+        ..bicraft_opc::WriteOptions::default()
+    })
+    .map_err(|e| format!("cannot write the workbook: {e}"))
 }
 
 /// The commands a viewer's export runs ([`Session::export_view`]).

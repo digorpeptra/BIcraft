@@ -9,7 +9,7 @@
 //! as a version byte then its text. Text values follow `DateStyle = ISO` and `bytea_output = hex`,
 //! which the connection sets at startup.
 
-use bicraft_data::connect::{RemoteColumn, RemoteType, RemoteValue};
+use bicraft_data::connect::{RemoteColumn, RemoteType, RemoteValue, ValueWriter};
 use bicraft_locale::calendar::civil_from_days;
 
 /// Object ids of the built-in types BIcraft reads.
@@ -110,11 +110,25 @@ pub fn binary(type_oid: u32) -> bool {
 
 /// The value `bytes` of a column of type `type_oid` in `format` (0 text, 1 binary).
 pub fn decode(type_oid: u32, format: i16, bytes: &[u8]) -> Result<RemoteValue, String> {
+    let mut out: Option<RemoteValue> = None;
+    decode_into(type_oid, format, bytes, &mut out, &mut String::new())?;
+    out.ok_or_else(|| "a value was not decoded".to_string())
+}
+
+/// [`decode`] written to `out`: a text or a decimal as borrowed text, without a
+/// [`RemoteValue`] (`scratch` holds a binary `numeric`'s digits).
+pub fn decode_into(
+    type_oid: u32,
+    format: i16,
+    bytes: &[u8],
+    out: &mut dyn ValueWriter,
+    scratch: &mut String,
+) -> Result<(), String> {
     if format == 1 {
-        decode_binary(type_oid, bytes)
+        decode_binary(type_oid, bytes, out, scratch)
     } else {
         let text = std::str::from_utf8(bytes).map_err(|_| "a text value is not UTF-8".to_string())?;
-        decode_text(type_oid, text)
+        decode_text(type_oid, text, out)
     }
 }
 
@@ -122,8 +136,8 @@ fn short(t: &str) -> String {
     t.chars().take(40).collect()
 }
 
-fn utf8(bytes: &[u8]) -> Result<String, String> {
-    String::from_utf8(bytes.to_vec()).map_err(|_| "a text value is not UTF-8".to_string())
+fn utf8(bytes: &[u8]) -> Result<&str, String> {
+    std::str::from_utf8(bytes).map_err(|_| "a text value is not UTF-8".to_string())
 }
 
 fn fixed<const N: usize>(bytes: &[u8], what: &str) -> Result<[u8; N], String> {
@@ -183,6 +197,28 @@ fn with_zone(v: RemoteValue, offset_minutes: i16) -> RemoteValue {
 
 /// The decimal text of a binary `numeric`.
 pub fn numeric_text(bytes: &[u8]) -> Result<String, String> {
+    let mut out = String::new();
+    numeric_text_into(bytes, &mut out)?;
+    Ok(out)
+}
+
+/// Four decimal digits of a digit group (0..10,000), or only its significant ones.
+fn push_group(out: &mut String, g: i16, padded: bool) {
+    let g = u16::try_from(g).unwrap_or(0).min(9_999);
+    let digits = [g / 1000, g / 100 % 10, g / 10 % 10, g % 10];
+    let skip = if padded {
+        0
+    } else {
+        digits.iter().take(3).take_while(|d| **d == 0).count()
+    };
+    for d in digits.iter().skip(skip) {
+        out.push(char::from(b'0' + (*d as u8)));
+    }
+}
+
+/// [`numeric_text`] written to `out` (cleared first).
+pub fn numeric_text_into(bytes: &[u8], out: &mut String) -> Result<(), String> {
+    out.clear();
     let at = |i: usize| -> Result<i16, String> {
         match bytes.get(i..i + 2) {
             Some([a, b]) => Ok(i16::from_be_bytes([*a, *b])),
@@ -196,53 +232,58 @@ pub fn numeric_text(bytes: &[u8]) -> Result<String, String> {
     let dscale = usize::try_from(at(6)?).map_err(|_| "a binary numeric has a negative scale".to_string())?;
     match sign {
         0x0000 | 0x4000 => {}
-        0xC000 => return Ok("NaN".into()),
-        0xD000 => return Ok("Infinity".into()),
-        0xF000 => return Ok("-Infinity".into()),
+        0xC000 => {
+            out.push_str("NaN");
+            return Ok(());
+        }
+        0xD000 => {
+            out.push_str("Infinity");
+            return Ok(());
+        }
+        0xF000 => {
+            out.push_str("-Infinity");
+            return Ok(());
+        }
         _ => return Err(format!("a binary numeric has the sign 0x{sign:04X}")),
     }
     if bytes.len() != 8 + 2 * ndigits {
         return Err("a binary numeric's length does not match its digits".into());
     }
-    let mut digits = Vec::with_capacity(ndigits);
     for i in 0..ndigits {
         let d = at(8 + 2 * i)?;
         if !(0..10_000).contains(&d) {
             return Err(format!("a binary numeric has the digit group {d}"));
         }
-        digits.push(d);
     }
     let group = |i: i64| -> i16 {
         usize::try_from(i)
             .ok()
-            .and_then(|i| digits.get(i))
-            .copied()
+            .filter(|i| *i < ndigits)
+            .and_then(|i| at(8 + 2 * i).ok())
             .unwrap_or(0)
     };
-    let mut out = String::new();
     if sign == 0x4000 {
         out.push('-');
     }
     if weight < 0 {
         out.push('0');
     } else {
-        out.push_str(&group(0).to_string());
+        push_group(out, group(0), false);
         for i in 1..=weight {
-            out.push_str(&format!("{:04}", group(i)));
+            push_group(out, group(i), true);
         }
     }
     if dscale > 0 {
         out.push('.');
-        let mut frac = String::with_capacity(dscale + 4);
+        let start = out.len();
         let mut i = weight + 1;
-        while frac.len() < dscale {
-            frac.push_str(&format!("{:04}", group(i)));
+        while out.len() - start < dscale {
+            push_group(out, group(i), true);
             i += 1;
         }
-        frac.truncate(dscale);
-        out.push_str(&frac);
+        out.truncate(start + dscale);
     }
-    Ok(out)
+    Ok(())
 }
 
 fn uuid_text(b: &[u8]) -> Result<String, String> {
@@ -258,9 +299,14 @@ fn uuid_text(b: &[u8]) -> Result<String, String> {
     ))
 }
 
-fn decode_binary(type_oid: u32, b: &[u8]) -> Result<RemoteValue, String> {
+fn decode_binary(
+    type_oid: u32,
+    b: &[u8],
+    out: &mut dyn ValueWriter,
+    scratch: &mut String,
+) -> Result<(), String> {
     use oid::*;
-    Ok(match type_oid {
+    let v = match type_oid {
         BOOL => RemoteValue::Logical(fixed::<1>(b, "boolean")?[0] != 0),
         INT2 => RemoteValue::Int(i64::from(i16::from_be_bytes(fixed(b, "smallint")?))),
         INT4 => RemoteValue::Int(i64::from(i32::from_be_bytes(fixed(b, "integer")?))),
@@ -268,7 +314,11 @@ fn decode_binary(type_oid: u32, b: &[u8]) -> Result<RemoteValue, String> {
         OID => RemoteValue::Int(i64::from(u32::from_be_bytes(fixed(b, "oid")?))),
         FLOAT4 => RemoteValue::Double(f64::from(f32::from_be_bytes(fixed(b, "real")?))),
         FLOAT8 => RemoteValue::Double(f64::from_be_bytes(fixed(b, "double precision")?)),
-        NUMERIC => RemoteValue::Decimal(numeric_text(b)?),
+        NUMERIC => {
+            numeric_text_into(b, scratch)?;
+            out.decimal(scratch);
+            return Ok(());
+        }
         DATE => {
             let d = i32::from_be_bytes(fixed(b, "date")?);
             if d == i32::MAX || d == i32::MIN {
@@ -288,15 +338,26 @@ fn decode_binary(type_oid: u32, b: &[u8]) -> Result<RemoteValue, String> {
         }
         TIMESTAMP => date_time(i64::from_be_bytes(fixed(b, "timestamp")?))?,
         TIMESTAMPTZ => with_zone(date_time(i64::from_be_bytes(fixed(b, "timestamptz")?))?, 0),
-        UUID => RemoteValue::Text(uuid_text(b)?),
+        UUID => {
+            out.text(&uuid_text(b)?);
+            return Ok(());
+        }
         BYTEA => RemoteValue::Binary(b.to_vec()),
         JSONB => match b.split_first() {
-            Some((1, text)) => RemoteValue::Text(utf8(text)?),
+            Some((1, text)) => {
+                out.text(utf8(text)?);
+                return Ok(());
+            }
             _ => return Err("a binary jsonb value of an unknown version".into()),
         },
         // text, varchar, character, name, "char", json: the text itself
-        _ => RemoteValue::Text(utf8(b)?),
-    })
+        _ => {
+            out.text(utf8(b)?);
+            return Ok(());
+        }
+    };
+    out.value(v);
+    Ok(())
 }
 
 fn num<T: std::str::FromStr>(t: &str) -> Option<T> {
@@ -409,10 +470,10 @@ fn hex_bytes(t: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-fn decode_text(type_oid: u32, t: &str) -> Result<RemoteValue, String> {
+fn decode_text(type_oid: u32, t: &str, out: &mut dyn ValueWriter) -> Result<(), String> {
     use oid::*;
     let bad = || format!("unexpected value `{}` for the type {type_oid}", short(t));
-    Ok(match type_oid {
+    let v = match type_oid {
         BOOL => match t {
             "t" | "true" => RemoteValue::Logical(true),
             "f" | "false" => RemoteValue::Logical(false),
@@ -430,7 +491,8 @@ fn decode_text(type_oid: u32, t: &str) -> Result<RemoteValue, String> {
             if !ok || t.is_empty() {
                 return Err(bad());
             }
-            RemoteValue::Decimal(t.to_string())
+            out.decimal(t);
+            return Ok(());
         }
         DATE => parse_date(t).ok_or_else(bad)?,
         TIME => RemoteValue::Time {
@@ -439,8 +501,13 @@ fn decode_text(type_oid: u32, t: &str) -> Result<RemoteValue, String> {
         TIMESTAMP => parse_timestamp(t, false).ok_or_else(bad)?,
         TIMESTAMPTZ => parse_timestamp(t, true).ok_or_else(bad)?,
         BYTEA => RemoteValue::Binary(hex_bytes(t).ok_or_else(bad)?),
-        _ => RemoteValue::Text(t.to_string()),
-    })
+        _ => {
+            out.text(t);
+            return Ok(());
+        }
+    };
+    out.value(v);
+    Ok(())
 }
 
 #[cfg(test)]

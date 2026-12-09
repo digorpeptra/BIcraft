@@ -75,6 +75,8 @@ pub enum Token {
     },
     /// `SSPI`: the server's next Windows authentication token (NTLM `CHALLENGE`).
     Sspi(Vec<u8>),
+    /// `ENVCHANGE` of a transaction: begun (`true`), or committed, rolled back or ended.
+    Transaction(bool),
     /// A token without meaning here (another `ENVCHANGE`, `ORDER`, …).
     Skipped,
 }
@@ -258,6 +260,9 @@ fn envchange(body: &[u8]) -> Result<Token, ConnectError> {
             let host = b.us_varchar()?;
             Token::Routing { host, port }
         }
+        // begin, commit, rollback, transaction ended ([MS-TDS] 2.2.7.9)
+        8 => Token::Transaction(true),
+        9 | 10 | 17 => Token::Transaction(false),
         _ => Token::Skipped,
     })
 }

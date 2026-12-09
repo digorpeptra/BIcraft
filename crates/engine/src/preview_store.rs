@@ -590,10 +590,59 @@ impl ColData {
     /// Builds a column from values as the engine stores them (texts already deduplicated per the
     /// model's collation, see `crate::datasrc::stored_values`): distinct texts stay distinct.
     pub fn from_stored(values: Vec<CellValue>) -> Result<Self, Miss> {
-        Self::build(values, |v| match v {
-            CellValue::Text(s) => Some(Key::Text(s.clone())),
-            other => Key::of(other),
-        })
+        Self::build(values, stored_key)
+    }
+
+    /// [`ColData::from_stored`] of the rows of `c` with each value replaced through `stored`
+    /// (given the distinct values in first-occurrence order, it returns as many): the same
+    /// column, built from the distinct values and the codes instead of one value per row
+    /// (G141). `stored` must give each value what a per-row mapping gives the rows holding it
+    /// (it may depend on which values came first, as text canonicalization does).
+    pub fn from_coded(
+        c: &bicraft_vertipaq::CodedColumn,
+        stored: impl FnOnce(Vec<CellValue>) -> Vec<CellValue>,
+    ) -> Result<Self, Miss> {
+        let mapped = stored(c.distinct().to_vec());
+        if mapped.len() != c.distinct().len() {
+            return Err(Miss::Error(
+                "a mapping of distinct values changed their count".into(),
+            ));
+        }
+        let mut out = ColData {
+            codes: Codes::Plain(Vec::new()),
+            values: vec![CellValue::Null],
+            derived: Derived::default(),
+        };
+        // each distinct value's code in `out`, keyed as `from_stored` keys the rows
+        let mut index: HashMap<Key, u32> = HashMap::new();
+        let mut remap: Vec<u32> = Vec::with_capacity(mapped.len());
+        for v in mapped {
+            let Some(key) = stored_key(&v) else {
+                remap.push(0);
+                continue;
+            };
+            let next = u32::try_from(out.values.len())
+                .map_err(|_| Miss::Error("too many distinct values".into()))?;
+            let code = *index.entry(key).or_insert(next);
+            if code == next {
+                out.values.push(v);
+            }
+            remap.push(code);
+        }
+        let same = remap
+            .iter()
+            .enumerate()
+            .all(|(i, code)| usize::try_from(*code).is_ok_and(|c| c == i));
+        let codes = if same {
+            c.codes().to_vec()
+        } else {
+            c.codes()
+                .iter()
+                .map(|code| remap.get(*code as usize).copied().unwrap_or(0))
+                .collect()
+        };
+        out.codes = Codes::Plain(codes);
+        Ok(out)
     }
 
     fn build(values: Vec<CellValue>, key_of: impl Fn(&CellValue) -> Option<Key>) -> Result<Self, Miss> {
@@ -619,6 +668,15 @@ impl ColData {
         }
         out.codes = Codes::Plain(codes);
         Ok(out)
+    }
+}
+
+/// The key of a value as the engine stores it ([`ColData::from_stored`]): distinct texts stay
+/// distinct.
+fn stored_key(v: &CellValue) -> Option<Key> {
+    match v {
+        CellValue::Text(s) => Some(Key::Text(s.clone())),
+        other => Key::of(other),
     }
 }
 
@@ -1877,4 +1935,64 @@ fn stream_plan(pool: &bicraft_mem::Pool) -> (Option<(usize, usize)>, usize) {
         return (Some((1, small)), b);
     }
     (None, bicraft_xpress9::LEAN_BUFFER_BYTES)
+}
+
+#[cfg(test)]
+mod coded_tests {
+    use super::*;
+    use bicraft_vertipaq::system::TextStorage;
+
+    /// G141: a column built from its distinct values and codes is the column built row by row,
+    /// where the stored values merge values the coded column keeps apart (an `Int` and a `Real`
+    /// of the same number, −0 and +0, whole numbers past 2^53 as doubles, texts canonicalized to
+    /// their first spelling) or turn a value blank.
+    #[test]
+    fn a_column_from_its_codes_is_the_column_from_its_rows() {
+        let pool = [
+            CellValue::Null,
+            CellValue::Int(0),
+            CellValue::Int(5),
+            CellValue::Real(5.0),
+            CellValue::Real(0.0),
+            CellValue::Real(-0.0),
+            CellValue::Int(9_007_199_254_740_992),
+            CellValue::Int(9_007_199_254_740_993),
+            CellValue::Decimal(50_000),
+            CellValue::Text("a".into()),
+            CellValue::Text("A".into()),
+            CellValue::Text("a ".into()),
+            CellValue::Text("é".into()),
+            CellValue::Text("É".into()),
+            CellValue::Bool(true),
+        ];
+        let storage = TextStorage::for_culture("en-US", true);
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        for round in 0..300 {
+            let n = 1 + round % 40;
+            let rows: Vec<CellValue> = (0..n)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    pool[(seed % pool.len() as u64) as usize].clone()
+                })
+                .collect();
+            // the stored values: zeros blank (a count's), text canonicalized
+            let stored = |mut values: Vec<CellValue>| {
+                if round % 2 == 0 {
+                    for v in &mut values {
+                        if matches!(v, CellValue::Int(0)) || matches!(v, CellValue::Real(x) if *x == 0.0) {
+                            *v = CellValue::Null;
+                        }
+                    }
+                }
+                storage.canonicalize(&values)
+            };
+            let by_rows = ColData::from_stored(stored(rows.clone())).unwrap();
+            let coded = bicraft_vertipaq::CodedColumn::from_values(rows.clone()).unwrap();
+            let by_codes = ColData::from_coded(&coded, stored).unwrap();
+            assert_eq!(by_codes.values, by_rows.values, "{rows:?}");
+            assert_eq!(by_codes.codes.plain(), by_rows.codes.plain(), "{rows:?}");
+        }
+    }
 }

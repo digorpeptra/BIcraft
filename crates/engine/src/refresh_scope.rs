@@ -119,7 +119,7 @@ fn model_type(kind: &str, type_name: &str) -> Result<(Option<DataType>, Option<D
         "datetimezone" => (Some(DataType::DateTime), Some(DateKind::DateTimeZone)),
         "time" => (Some(DataType::DateTime), Some(DateKind::Time)),
         "logical" => (Some(DataType::Boolean), None),
-        "duration" => (Some(DataType::Double), None),
+        "duration" => (Some(DataType::Double), Some(DateKind::Duration)),
         "binary" => (Some(DataType::Binary), None),
         other => return Err(format!("columns of type `{other}` cannot be loaded")),
     })

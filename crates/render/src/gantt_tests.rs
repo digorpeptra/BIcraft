@@ -222,6 +222,57 @@ fn time_labels_are_centred_in_their_unit() {
     assert!((centre - mid).abs() < 2.0, "{centre} {mid}");
 }
 
+/// Power BI Desktop 2.160.1233.0 (2026-12-08) auto-scaled a Gantt to years at 44.2 px a month
+/// and to months at 46.0 px.
+#[test]
+fn auto_scale_shows_months_from_about_45_px_a_month() {
+    let (mut years, mut months) = (0, 0);
+    for panel in (300..=800).step_by(4) {
+        let l = lay(&visual(json!({"column_panel": {"width": panel}}), json!({})));
+        let (lo, hi) = l.domain.unwrap();
+        let per_month = l.chart_w / ((hi - lo) / 30.44) as f32;
+        if per_month <= 44.2 {
+            assert_eq!(l.units, vec![gantt::Unit::Year], "{per_month} px a month");
+            years += 1;
+        } else if (46.0..100.0).contains(&per_month) {
+            assert_eq!(l.units, vec![gantt::Unit::Month], "{per_month} px a month");
+            months += 1;
+        }
+    }
+    assert!(years > 0 && months > 0, "{years} {months}");
+}
+
+/// The time line's partial first and last units get their label, cut to the part shown, when
+/// the whole unit is wide enough: Power BI Desktop 2.160.1233.0 (2026-12-08) wrote "ja…" in
+/// the 29 px shown of a 46 px January and "d…" in 26 px of a December.
+#[test]
+fn partial_first_and_last_units_are_labelled() {
+    let v = visual(
+        json!({"axis": {"auto_scale": false, "primary_unit": "month", "secondary_unit": "none",
+                        "start": "2025-01-14", "end": "2025-04-18"},
+               "column_panel": {"width": 720}}),
+        json!({}),
+    );
+    let l = lay(&v);
+    let x = |iso: &str| 5.0 + l.x_of(serial(iso));
+    let jan = x("2025-02-01") - x("2025-01-14");
+    let apr = x("2025-04-18") - x("2025-04-01");
+    let full = x("2025-03-01") - x("2025-02-01");
+    assert!(full >= 34.0 && jan < 34.0 && apr < 34.0, "{full} {jan} {apr}");
+    let img = run(&page(v));
+    let at = |a: f32, b: f32| {
+        img.texts
+            .iter()
+            .filter(|r| r.y < l.header_h + 5.0 && r.x >= a - 1.0 && r.x + r.w <= b + 1.0)
+            .map(|r| r.text.clone())
+            .collect::<Vec<_>>()
+    };
+    let first = at(x("2025-01-14"), x("2025-02-01"));
+    assert!(first.iter().any(|t| t.starts_with('J')), "{first:?}");
+    let last = at(x("2025-04-01"), x("2025-04-18"));
+    assert!(last.iter().any(|t| t.starts_with('A') || t == "…"), "{last:?}");
+}
+
 #[test]
 fn units_too_narrow_have_no_label_and_wider_ones_are_cut() {
     // Desktop 2.160.1151.0 left months of 32.6 px blank and labelled those of 34.9 px, cutting

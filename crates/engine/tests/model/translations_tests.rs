@@ -593,6 +593,52 @@ fn projects_and_bim_round_trip_translations() {
     );
 }
 
+/// The first PBIX save of a model built from scratch keeps every translation, including those of
+/// a perspective, a role and a shared expression.
+#[test]
+fn a_first_pbix_save_keeps_every_translation() {
+    let mut s = Session::new();
+    for (id, p) in [
+        ("model.new", json!({"name": "Shop"})),
+        (
+            "table.import",
+            json!({"name": "Sales", "csv": "Amount,Country\n1.5,FR\n2,BE\n"}),
+        ),
+        (
+            "measure.add",
+            json!({"table": "Sales", "name": "Total", "expression": "SUM(Sales[Amount])"}),
+        ),
+        ("perspective.add", json!({"name": "Basic", "tables": ["Sales"]})),
+        ("role.add", json!({"name": "Reader"})),
+        ("expression.add", json!({"name": "Source", "expression": "\"x\""})),
+        ("culture.add", json!({"name": "fr-FR"})),
+    ] {
+        run(&mut s, id, p);
+    }
+    set(&mut s, json!({"table": "Sales"}), "caption", json!("Ventes"));
+    set(
+        &mut s,
+        json!({"perspective": "Basic"}),
+        "caption",
+        json!("Simple"),
+    );
+    set(&mut s, json!({"role": "Reader"}), "caption", json!("Lecteur"));
+    set(
+        &mut s,
+        json!({"expression": "Source"}),
+        "description",
+        json!("Requete"),
+    );
+    let want = run(&mut s, "translation.list", json!({}));
+    let tmp = TempDir::new("engine-translations-first-pbix");
+    let path = tmp.path().join("Shop.pbix");
+    run(&mut s, "file.save_as", json!({"path": path, "format": "pbix"}));
+    let mut back = Session::new();
+    run(&mut back, "file.open", json!({"path": path}));
+    assert_eq!(back.model_error, None);
+    assert_eq!(run(&mut back, "translation.list", json!({})), want);
+}
+
 /// A PBIX (engine-written metadata fixture with a translated fr-FR culture): new, changed and
 /// removed translations and a new culture are written to metadata.sqlitedb and read back.
 #[test]
@@ -637,4 +683,55 @@ fn pbix_writes_translations_into_the_metadata() {
         json!({"name": "Total", "culture": "fr-FR"}),
     );
     assert_eq!(m["translation"]["caption"], Value::Null);
+}
+
+/// A perspective and a role added after the PBIX was opened keep the translations set on them:
+/// the metadata writer resolves each name to the row the same save creates for it.
+#[test]
+fn pbix_keeps_translations_of_a_perspective_and_a_role_added_after_opening() {
+    let tmp = TempDir::new("engine-translations-pbix-added");
+    let path = tmp.path().join("Objects.pbix");
+    let sqlitedb = include_bytes!("../../../metadata/tests/engine/objects.sqlitedb");
+    let pkg = bicraft_pbix::synthetic::pbix(sqlitedb).unwrap();
+    std::fs::write(&path, pkg.to_bytes().unwrap()).unwrap();
+    let mut s = Session::new();
+    run(&mut s, "file.open", json!({"path": path}));
+    let before = run(&mut s, "translation.list", json!({"culture": "fr-FR"}));
+    assert!(before["count"].as_u64().unwrap_or(0) >= 5, "{before}");
+    run(
+        &mut s,
+        "perspective.add",
+        json!({"name": "Basic", "tables": ["Sales"]}),
+    );
+    run(&mut s, "role.add", json!({"name": "Auditors"}));
+    set(
+        &mut s,
+        json!({"perspective": "Basic"}),
+        "caption",
+        json!("Simple"),
+    );
+    set(
+        &mut s,
+        json!({"role": "Auditors"}),
+        "description",
+        json!("Lecture seule"),
+    );
+    let want = run(&mut s, "translation.list", json!({}));
+    run(&mut s, "file.save", json!({"backup": false}));
+    let mut back = Session::new();
+    run(&mut back, "file.open", json!({"path": path}));
+    assert_eq!(back.model_error, None);
+    assert_eq!(run(&mut back, "translation.list", json!({})), want);
+    let list = run(&mut back, "translation.list", json!({"culture": "fr-FR"}));
+    let list = list["translations"].as_array().cloned().unwrap_or_default();
+    assert!(
+        list.contains(&json!({"culture": "fr-FR", "object": {"perspective": "Basic"},
+            "property": "caption", "value": "Simple"})),
+        "{list:?}"
+    );
+    assert!(
+        list.contains(&json!({"culture": "fr-FR", "object": {"role": "Auditors"},
+            "property": "description", "value": "Lecture seule"})),
+        "{list:?}"
+    );
 }

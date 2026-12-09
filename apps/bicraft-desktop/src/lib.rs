@@ -89,6 +89,8 @@ pub fn shell_with(prefs: Option<PathBuf>, recovery: Option<PathBuf>) -> Shell {
     s.local_offset = Some(Box::new(bicraft_locale::calendar::machine_offset_minutes));
     s.prefs = prefs.map(|p| Box::new(prefs::FileStore(p)) as Box<dyn PrefsStore>);
     s.server_token = bicraft_env::var("BICRAFT_SERVER_TOKEN").unwrap_or_default();
+    // the start screen says when settings are kept next to the executable (portable mode)
+    s.placement = bicraft_env::placement().clone();
     // the Paste button: the OS clipboard's text (Ctrl+V reads the window's paste event)
     s.read_clipboard = Some(Box::new(|slot: bicraft_ui::canvas::ClipSlot| {
         let text = arboard::Clipboard::new()

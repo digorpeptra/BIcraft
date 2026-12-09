@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::codes::{self, measure_data_type as mdt, object_type as ot};
 use crate::input::{MetaRow, MetaValue, MetadataTables, Row, column_key};
-use crate::nested::{Lookups, WOwner, Writer, handles};
+use crate::nested::{Lookups, PendingTranslation, WOwner, Writer, add_translation, handles};
 use crate::spec::{self, Child};
 use crate::{Error, UnsupportedChange};
 
@@ -59,6 +59,7 @@ pub(crate) fn apply_fresh(
         ix: &ix,
         ed: Editor::new(base, now)?,
         look: Lookups::new(base),
+        pending: Vec::new(),
         unsupported: Vec::new(),
         fresh,
         stored_ok: false,
@@ -464,6 +465,8 @@ struct Differ<'a> {
     ed: Editor<'a>,
     /// Lookups for the objects kept as JSON in `extra` (see `nested`).
     look: Lookups<'a>,
+    /// Translations whose object this edit adds; written once every new row exists.
+    pending: Vec<PendingTranslation>,
     unsupported: Vec<UnsupportedChange>,
     /// Tables whose stored data this edit wrote ([`apply_fresh`]).
     fresh: &'a [String],
@@ -553,8 +556,9 @@ impl<'a> Differ<'a> {
     fn writer(&mut self) -> Writer<'_, 'a> {
         Writer {
             ed: &mut self.ed,
-            look: &self.look,
+            look: &mut self.look,
             unsupported: &mut self.unsupported,
+            pending: &mut self.pending,
             stored_ok: self.stored_ok,
         }
     }
@@ -701,6 +705,21 @@ impl<'a> Differ<'a> {
         self.relationships(model)?;
         self.expressions(model)?;
         self.roles(model)?;
+        self.write_pending_translations()?;
+        Ok(())
+    }
+
+    /// Writes the translations of objects added by this edit, now that every row exists; a name
+    /// nothing created is refused as before.
+    fn write_pending_translations(&mut self) -> Result<(), Error> {
+        for p in std::mem::take(&mut self.pending) {
+            match self.look.named_id(p.key, &p.name) {
+                Some(id) => {
+                    add_translation(&mut self.ed, p.culture, p.object_type, id, p.property, &p.value)?
+                }
+                None => self.unsupported(p.object, format!("translations: no {} entry '{}'", p.key, p.name)),
+            }
+        }
         Ok(())
     }
 
@@ -1787,6 +1806,7 @@ impl<'a> Differ<'a> {
                 ("ModifiedTime", Cell::Engine(now.into())),
             ],
         );
+        self.look.add_named("Role", id, &r.name);
         self.new_annotations(ot::ROLE, id, &r.annotations, object)?;
         let owner = WOwner {
             table: "Role",

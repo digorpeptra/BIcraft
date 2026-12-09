@@ -53,10 +53,7 @@ fn read(s: &Session, p: &Value, step: &str, limit: usize) -> Result<Read, String
         .enumerate()
         .map(|(i, c)| {
             let ty = match ev.data.date_kind(i) {
-                Some(bicraft_data::DateKind::Date) => "date",
-                Some(bicraft_data::DateKind::Time) => "time",
-                Some(bicraft_data::DateKind::DateTime) => "datetime",
-                Some(bicraft_data::DateKind::DateTimeZone) => "datetimezone",
+                Some(k) => k.name(),
                 None => c.data_type.as_tmsl().unwrap_or("unknown"),
             };
             (c.name.clone(), ty.to_string())

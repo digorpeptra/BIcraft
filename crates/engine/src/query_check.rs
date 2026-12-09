@@ -257,12 +257,7 @@ pub(crate) fn query_check(s: &Session, p: &Value) -> Result<Value, String> {
         .enumerate()
         .map(|(i, c)| {
             let ty = c.data_type.as_tmsl().unwrap_or("unknown").to_string();
-            let kind = ev.data.date_kind(i).map(|k| match k {
-                bicraft_data::DateKind::Date => "date",
-                bicraft_data::DateKind::Time => "time",
-                bicraft_data::DateKind::DateTime => "datetime",
-                bicraft_data::DateKind::DateTimeZone => "datetimezone",
-            });
+            let kind = ev.data.date_kind(i).map(bicraft_data::DateKind::name);
             (c.name.clone(), ty, kind)
         })
         .collect();

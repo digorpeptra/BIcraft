@@ -105,7 +105,7 @@ use serde_json::{Map, Value, json};
 use crate::refs::same_field;
 use crate::{Session, Source};
 use currency::Kind;
-use filters::{Applied, Cond, Item, Operand};
+use filters::{Applied, CmpOp, Cond, Item, Operand, Val};
 use store::{ColData, Key, LiteralTable, Miss, VertipaqStore, literal_key, load_literal, model_table};
 
 /// Most relationship hops between an aggregated table and a grouping column's table.
@@ -1609,6 +1609,7 @@ pub(crate) fn report_data(
                 &rows.to_le_bytes(),
                 &applied.hash.to_le_bytes(),
                 &clock.to_le_bytes(),
+                &[evaluator_key()],
             ]);
             let data_key = || {
                 hash_of(&[
@@ -1618,6 +1619,7 @@ pub(crate) fn report_data(
                     &rows.to_le_bytes(),
                     &applied.hash.to_le_bytes(),
                     &clock.to_le_bytes(),
+                    &[evaluator_key()],
                 ])
             };
             let data = match st.results.get(&key) {
@@ -1961,6 +1963,7 @@ pub(crate) fn report_bound(
                 &visual_hash(&sv).to_le_bytes(),
                 &applied.hash.to_le_bytes(),
                 &clock.to_le_bytes(),
+                &[evaluator_key()],
             ]);
             let id = (page.name.clone(), v.name.clone());
             let data = match st.results.get(&key) {
@@ -2072,6 +2075,7 @@ fn kept_groups(
         &visual_hash(&gv).to_le_bytes(),
         &applied.hash.to_le_bytes(),
         &clock.to_le_bytes(),
+        &[evaluator_key()],
     ]);
     let d = match st.results.get(&key) {
         Some(d) => d.clone(),
@@ -2196,6 +2200,9 @@ enum Total {
     Counted(usize),
     /// The grid holds the first rows of more than this many (counting stopped there).
     Over(usize),
+    /// The grid holds the first rows only: computing them stopped after this long (an export's
+    /// time budget, `general::first::first_rows`).
+    Stopped(Duration),
 }
 
 /// The first rows of a visual of grouping columns, each its values by grouping column, and how
@@ -3106,12 +3113,29 @@ enum Agg {
 }
 
 /// One aggregation over a table (the unit the evaluator groups).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq)]
 struct Leaf {
     agg: Agg,
     /// Model table name as written in the model.
     table: String,
     column: Option<String>,
+    /// The value aggregated instead of `column`'s: an iterator's expression over the same table
+    /// (`SUMX(table, …)`, its `Ir::Leaf(i)` numbering `Row::columns`).
+    row: Option<Row>,
+    /// The rows of `table` it aggregates (`CALCULATE`'s filter arguments, an iterator's
+    /// `FILTER(table, …)`), each one a condition on one of its columns.
+    keep: Vec<Cond>,
+}
+
+/// An iterator's expression over the columns of one table (`SUMX(table, …)`): arithmetic over
+/// them, evaluated with the same [`Ir`] the measures' arithmetic uses.
+#[derive(Debug, Clone, PartialEq)]
+struct Row {
+    expr: Ir,
+    /// The columns it reads, by canonical name: `Ir::Leaf(i)` is `columns[i]`'s value. A column
+    /// of the iterated table has no table; `RELATED`'s names the table a many-to-one
+    /// relationship path leads to.
+    columns: Vec<(Option<String>, String)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3133,17 +3157,59 @@ enum Ir {
     Divide(Box<Ir>, Box<Ir>, Option<Box<Ir>>),
     Min2(Box<Ir>, Box<Ir>),
     Max2(Box<Ir>, Box<Ir>),
+    /// `IF(condition, then, else)` (`SWITCH` too) over a group's values, not per row.
+    If(Box<Pred>, Box<Ir>, Box<Ir>),
+    /// `COALESCE(a, b, …)`: the first value that is not blank.
+    Coalesce(Vec<Ir>),
+}
+
+/// A condition of `IF`/`SWITCH` over a group's values; comparisons are of numbers only (the
+/// compiler checks it), as DAX compares them: a blank is 0.
+#[derive(Debug, Clone, PartialEq)]
+enum Pred {
+    Const(bool),
+    /// `a op b` (`=`, `<`, `<=`, `>`, `>=`).
+    Cmp(CmpOp, Box<Ir>, Box<Ir>),
+    /// `a == b` and `SWITCH`'s match of a value: a blank equals only a blank.
+    Same(Box<Ir>, Box<Ir>),
+    IsBlank(Box<Ir>),
+    /// A number as a condition: neither blank nor 0.
+    Truth(Box<Ir>),
+    Not(Box<Pred>),
+    And(Box<Pred>, Box<Pred>),
+    Or(Box<Pred>, Box<Pred>),
 }
 
 struct Compiler<'m> {
     model: &'m SemanticModel,
     leaves: Vec<Leaf>,
+    /// The rows every leaf made now aggregates (the `CALCULATE` filters being compiled), and the
+    /// table they are on.
+    keep: Vec<Cond>,
+    keep_table: Option<String>,
+    /// The table of the iterator's expression being compiled (`SUMX(table, …)`) and the columns it
+    /// reads: with one, `Ir::Leaf(i)` numbers a row column of that table, not a leaf.
+    row: Option<(String, Row)>,
+    /// Lower-cased (table, column) a `CALCULATE` filter may not name: the visual's grouping
+    /// columns, the outer filters' columns and the relationships' key columns, where a filter
+    /// argument replaces a filter of the context instead of narrowing the aggregated rows.
+    blocked: Vec<(String, String)>,
 }
 
 type Env = HashMap<String, Ir>;
 
 impl Compiler<'_> {
-    fn leaf(&mut self, leaf: Leaf) -> Ir {
+    fn leaf(&mut self, leaf: Leaf) -> Result<Ir, Fail> {
+        if let Some(t) = &self.keep_table
+            && !leaf.table.eq_ignore_ascii_case(t)
+        {
+            return unsupported(format!(
+                "a CALCULATE filter on '{t}' over an aggregation of '{}'",
+                leaf.table
+            ));
+        }
+        let mut leaf = leaf;
+        leaf.keep.extend(self.keep.iter().cloned());
         let i = match self.leaves.iter().position(|l| *l == leaf) {
             Some(i) => i,
             None => {
@@ -3151,7 +3217,20 @@ impl Compiler<'_> {
                 self.leaves.len().saturating_sub(1)
             }
         };
-        Ir::Leaf(i)
+        Ok(Ir::Leaf(i))
+    }
+
+    /// The index of a column of the iterator's expression being compiled, added when first read.
+    fn row_column(&mut self, related: Option<String>, column: String) -> Option<usize> {
+        let (_, row) = self.row.as_mut()?;
+        let column = (related, column);
+        Some(match row.columns.iter().position(|x| *x == column) {
+            Some(i) => i,
+            None => {
+                row.columns.push(column);
+                row.columns.len().saturating_sub(1)
+            }
+        })
     }
 
     /// Canonical (table, column) names of a model column.
@@ -3224,6 +3303,22 @@ impl Compiler<'_> {
                 variation: None,
                 ..
             } => {
+                // inside an iterator's expression, a column of its table is a row value
+                let in_row = self
+                    .row
+                    .as_ref()
+                    .map(|(t, _)| t.clone())
+                    .filter(|t| table.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(t)));
+                if let Some(t) = in_row {
+                    let (_, c) = self.column(&t, name)?;
+                    let Some(i) = self.row_column(None, c) else {
+                        return unsupported("a row column outside an iterator");
+                    };
+                    return Ok(Ir::Leaf(i));
+                }
+                if self.row.is_some() {
+                    return unsupported(format!("a column of another table inside an iterator ([{name}])"));
+                }
                 if let Some((t, _)) = self.find_measure(table.as_deref(), name)
                     && table.as_deref().is_none_or(|x| x.eq_ignore_ascii_case(&t))
                 {
@@ -3277,6 +3372,16 @@ impl Compiler<'_> {
     ) -> Result<Ir, Fail> {
         let upper = name.to_ascii_uppercase();
         let n = args.len();
+        // inside an iterator's expression, only its per-row arithmetic is evaluated
+        if self.row.is_some() {
+            return match upper.as_str() {
+                "BLANK" if n == 0 => Ok(Ir::Blank),
+                "MIN" | "MAX" if n == 2 => self.extreme(&upper, args, home, env, d),
+                "DIVIDE" if n == 2 || n == 3 => self.divide(args, home, env, d),
+                "RELATED" if n == 1 => self.related(args),
+                _ => unsupported(format!("{}() inside an iterator's expression", upper)),
+            };
+        }
         let agg = match upper.as_str() {
             "SUM" => Some(Agg::Sum),
             "AVERAGE" => Some(Agg::Avg),
@@ -3305,59 +3410,557 @@ impl Compiler<'_> {
                 return unsupported(format!("{upper} of something other than a column"));
             };
             let (t, c) = self.column(table.as_deref().unwrap_or(home), col)?;
-            return Ok(self.leaf(Leaf {
+            return self.leaf(Leaf {
                 agg,
                 table: t,
                 column: Some(c),
-            }));
+                row: None,
+                keep: Vec::new(),
+            });
         }
         match upper.as_str() {
             "COUNTROWS" => {
-                let Some(Expr::Name { name: t, .. }) = Self::arg(args, 0).filter(|_| n == 1) else {
-                    return unsupported("COUNTROWS of a table expression");
+                let Some(first) = Self::arg(args, 0).filter(|_| n == 1) else {
+                    return unsupported("COUNTROWS without a table");
+                };
+                // the table's rows, or those a `FILTER(table, …)` keeps
+                let (table, keep) = self.table_arg(first)?;
+                self.leaf(Leaf {
+                    agg: Agg::CountRows,
+                    table,
+                    column: None,
+                    row: None,
+                    keep,
+                })
+            }
+            "MIN" | "MAX" if n == 2 => self.extreme(&upper, args, home, env, d),
+            "DIVIDE" if n == 2 || n == 3 => self.divide(args, home, env, d),
+            "BLANK" if n == 0 => Ok(Ir::Blank),
+            "CALCULATE" => self.calculate(args, home, env, d),
+            "SUMX" | "AVERAGEX" | "COUNTX" | "COUNTAX" | "MINX" | "MAXX" if n == 2 => {
+                self.iterator(&upper, args, home)
+            }
+            "IF" | "IF.EAGER" if n == 2 || n == 3 => {
+                let (Some(c), Some(then)) = (Self::arg(args, 0), Self::arg(args, 1)) else {
+                    return unsupported("IF with a missing argument");
+                };
+                let c = self.cond(c, home, env, d)?;
+                let then = self.expr(then, home, env, d)?;
+                let other = match Self::arg(args, 2) {
+                    Some(x) => self.expr(x, home, env, d)?,
+                    None => Ir::Blank,
+                };
+                Ok(Ir::If(Box::new(c), Box::new(then), Box::new(other)))
+            }
+            "SWITCH" if n >= 3 => self.switch(args, home, env, d),
+            "COALESCE" if n >= 1 => {
+                let mut xs = Vec::with_capacity(n);
+                for a in args {
+                    let Some(a) = a else {
+                        return unsupported("COALESCE with a missing argument");
+                    };
+                    xs.push(self.expr(a, home, env, d)?);
+                }
+                Ok(Ir::Coalesce(xs))
+            }
+            _ => unsupported(format!("{upper}() is not evaluated by the preview")),
+        }
+    }
+
+    /// `SWITCH(value, match, result, …[, else])`, and `SWITCH(TRUE(), condition, result, …)`,
+    /// as nested [`Ir::If`]s.
+    fn switch(&mut self, args: &[Option<Expr>], home: &str, env: &Env, d: usize) -> Result<Ir, Fail> {
+        let Some(first) = Self::arg(args, 0) else {
+            return unsupported("SWITCH without a value");
+        };
+        let on_true = match first {
+            Expr::Bool { value, .. } => *value,
+            Expr::Call { name, args, .. } if name.eq_ignore_ascii_case("TRUE") && args.is_empty() => true,
+            _ => false,
+        };
+        let value = if on_true {
+            None
+        } else {
+            let v = self.expr(first, home, env, d)?;
+            if !self.numeric(&v) {
+                return unsupported("SWITCH on a value that is not a number");
+            }
+            Some(v)
+        };
+        let n = args.len();
+        let mut arms: Vec<(Pred, Ir)> = Vec::new();
+        let mut i = 1usize;
+        while i.saturating_add(1) < n {
+            let (Some(w), Some(r)) = (Self::arg(args, i), Self::arg(args, i.saturating_add(1))) else {
+                return unsupported("SWITCH with a missing argument");
+            };
+            let p = match &value {
+                // a condition's value is TRUE or FALSE: TRUE matches when it holds
+                None => self.cond_only(w, home, env, d)?,
+                Some(v) => {
+                    let w = self.expr(w, home, env, d)?;
+                    if !self.numeric(&w) {
+                        return unsupported("SWITCH on a value that is not a number");
+                    }
+                    Pred::Same(Box::new(v.clone()), Box::new(w))
+                }
+            };
+            arms.push((p, self.expr(r, home, env, d)?));
+            i = i.saturating_add(2);
+        }
+        let mut out = match Self::arg(args, i).filter(|_| i < n) {
+            Some(x) => self.expr(x, home, env, d)?,
+            None => Ir::Blank,
+        };
+        for (p, r) in arms.into_iter().rev() {
+            out = Ir::If(Box::new(p), Box::new(r), Box::new(out));
+        }
+        Ok(out)
+    }
+
+    /// A condition of `IF`: a logical expression, or a number (true unless blank or 0).
+    fn cond(&mut self, e: &Expr, home: &str, env: &Env, d: usize) -> Result<Pred, Fail> {
+        let made = self.leaves.len();
+        match self.cond_only(e, home, env, d) {
+            // the aggregations a refused condition made are not read
+            Err(Fail::Unsupported(_)) => self.leaves.truncate(made),
+            other => return other,
+        }
+        let ir = self.expr(e, home, env, d)?;
+        if !self.numeric(&ir) {
+            return unsupported("a condition that is not a number or a comparison of numbers");
+        }
+        Ok(Pred::Truth(Box::new(ir)))
+    }
+
+    /// A logical expression over a group's values: `TRUE()`, `FALSE()`, `NOT`, `AND`/`&&`,
+    /// `OR`/`||`, `ISBLANK`, and comparisons of numbers.
+    fn cond_only(&mut self, e: &Expr, home: &str, env: &Env, d: usize) -> Result<Pred, Fail> {
+        if d > MAX_DEPTH {
+            return unsupported("a condition nests too deeply");
+        }
+        let d1 = d.saturating_add(1);
+        match e {
+            Expr::Bool { value, .. } => Ok(Pred::Const(*value)),
+            Expr::Call { name, args, .. } => {
+                let upper = name.to_ascii_uppercase();
+                let one = || Self::arg(args, 0).filter(|_| args.len() == 1);
+                let two = || match (Self::arg(args, 0), Self::arg(args, 1)) {
+                    (Some(a), Some(b)) if args.len() == 2 => Some((a, b)),
+                    _ => None,
+                };
+                match upper.as_str() {
+                    "TRUE" | "FALSE" if args.is_empty() => Ok(Pred::Const(upper == "TRUE")),
+                    "NOT" => match one() {
+                        Some(x) => Ok(Pred::Not(Box::new(self.cond(x, home, env, d1)?))),
+                        None => unsupported("NOT without one condition"),
+                    },
+                    "AND" | "OR" => match two() {
+                        Some((a, b)) => {
+                            let (a, b) = (self.cond(a, home, env, d1)?, self.cond(b, home, env, d1)?);
+                            Ok(if upper == "AND" {
+                                Pred::And(Box::new(a), Box::new(b))
+                            } else {
+                                Pred::Or(Box::new(a), Box::new(b))
+                            })
+                        }
+                        None => unsupported(format!("{upper} without two conditions")),
+                    },
+                    "ISBLANK" => match one() {
+                        Some(x) => Ok(Pred::IsBlank(Box::new(self.expr(x, home, env, d1)?))),
+                        None => unsupported("ISBLANK without one value"),
+                    },
+                    _ => unsupported(format!("{upper}() is not a condition bicraft evaluates")),
+                }
+            }
+            Expr::Binary { op, lhs, rhs, .. } => {
+                if op == "&&" || op == "||" {
+                    let (a, b) = (self.cond(lhs, home, env, d1)?, self.cond(rhs, home, env, d1)?);
+                    return Ok(if op == "&&" {
+                        Pred::And(Box::new(a), Box::new(b))
+                    } else {
+                        Pred::Or(Box::new(a), Box::new(b))
+                    });
+                }
+                let cmp = match op.as_str() {
+                    "=" | "<>" => Some(CmpOp::Eq),
+                    "<" => Some(CmpOp::Lt),
+                    "<=" => Some(CmpOp::Le),
+                    ">" => Some(CmpOp::Gt),
+                    ">=" => Some(CmpOp::Ge),
+                    "==" => None,
+                    other => return unsupported(format!("a condition with `{other}`")),
+                };
+                let a = self.expr(lhs, home, env, d1)?;
+                let b = self.expr(rhs, home, env, d1)?;
+                if !self.numeric(&a) || !self.numeric(&b) {
+                    return unsupported("a comparison of values that are not numbers");
+                }
+                let (a, b) = (Box::new(a), Box::new(b));
+                Ok(match cmp {
+                    None => Pred::Same(a, b),
+                    Some(c) if op == "<>" => Pred::Not(Box::new(Pred::Cmp(c, a, b))),
+                    Some(c) => Pred::Cmp(c, a, b),
+                })
+            }
+            _ => unsupported("an expression that is not a condition"),
+        }
+    }
+
+    /// Whether a value is always a number or a blank (not a text, a logical value or a date):
+    /// the minimum or maximum of a column of another type is not.
+    fn numeric(&self, ir: &Ir) -> bool {
+        match ir {
+            Ir::Const(_) | Ir::Blank => true,
+            Ir::Leaf(i) => self.leaves.get(*i).is_some_and(|l| match (&l.column, l.agg) {
+                (Some(c), Agg::Min | Agg::Max | Agg::Median) if l.row.is_none() => matches!(
+                    data_type_name(self.model, &l.table, c).as_str(),
+                    "int64" | "double" | "decimal"
+                ),
+                _ => true,
+            }),
+            Ir::Neg(x) => self.numeric(x),
+            Ir::Bin(_, a, b) | Ir::Min2(a, b) | Ir::Max2(a, b) => self.numeric(a) && self.numeric(b),
+            Ir::Divide(a, b, alt) => {
+                self.numeric(a) && self.numeric(b) && alt.as_ref().is_none_or(|x| self.numeric(x))
+            }
+            Ir::If(_, a, b) => self.numeric(a) && self.numeric(b),
+            Ir::Coalesce(xs) => xs.iter().all(|x| self.numeric(x)),
+        }
+    }
+
+    /// `RELATED(Table[Column])` in an iterator's expression: the column of the row a
+    /// many-to-one relationship path leads to from the iterated table's row.
+    fn related(&mut self, args: &[Option<Expr>]) -> Result<Ir, Fail> {
+        let Some(Expr::Column {
+            table: Some(t),
+            name,
+            variation: None,
+            ..
+        }) = Self::arg(args, 0)
+        else {
+            return unsupported("RELATED of something other than a column");
+        };
+        let (t, c) = self.column(t, name)?;
+        let Some(from) = self.row.as_ref().map(|(x, _)| x.clone()) else {
+            return unsupported("RELATED outside an iterator");
+        };
+        if t.eq_ignore_ascii_case(&from) {
+            return unsupported("RELATED of a column of the iterated table");
+        }
+        if path(&edges(self.model), &from, &t).is_none() {
+            return unsupported(format!(
+                "RELATED of '{t}' without a many-to-one relationship from '{from}'"
+            ));
+        }
+        match self.row_column(Some(t), c) {
+            Some(i) => Ok(Ir::Leaf(i)),
+            None => unsupported("RELATED outside an iterator"),
+        }
+    }
+
+    /// `MIN(a, b)`/`MAX(a, b)` of two numbers.
+    fn extreme(
+        &mut self,
+        upper: &str,
+        args: &[Option<Expr>],
+        home: &str,
+        env: &Env,
+        d: usize,
+    ) -> Result<Ir, Fail> {
+        let (Some(a), Some(b)) = (Self::arg(args, 0), Self::arg(args, 1)) else {
+            return unsupported(format!("{upper} with a missing argument"));
+        };
+        let a = Box::new(self.expr(a, home, env, d)?);
+        let b = Box::new(self.expr(b, home, env, d)?);
+        Ok(if upper == "MIN" {
+            Ir::Min2(a, b)
+        } else {
+            Ir::Max2(a, b)
+        })
+    }
+
+    /// `DIVIDE(a, b[, alternative])`.
+    fn divide(&mut self, args: &[Option<Expr>], home: &str, env: &Env, d: usize) -> Result<Ir, Fail> {
+        let (Some(a), Some(b)) = (Self::arg(args, 0), Self::arg(args, 1)) else {
+            return unsupported("DIVIDE with a missing argument");
+        };
+        let a = Box::new(self.expr(a, home, env, d)?);
+        let b = Box::new(self.expr(b, home, env, d)?);
+        let alt = match Self::arg(args, 2) {
+            Some(x) => Some(Box::new(self.expr(x, home, env, d)?)),
+            None => None,
+        };
+        Ok(Ir::Divide(a, b, alt))
+    }
+
+    /// `CALCULATE(<expression>, <filter>…)`: the aggregations of the expression over the rows of
+    /// their table its filters keep.
+    fn calculate(&mut self, args: &[Option<Expr>], home: &str, env: &Env, d: usize) -> Result<Ir, Fail> {
+        let Some(inner) = Self::arg(args, 0) else {
+            return unsupported("CALCULATE without an expression");
+        };
+        let mut filters: Vec<Cond> = Vec::new();
+        let mut table: Option<String> = None;
+        let mut named: Vec<(String, String)> = Vec::new();
+        for a in args.iter().skip(1).flatten() {
+            let (t, conds) = self.row_filters(a, 0)?;
+            match &table {
+                Some(x) if !x.eq_ignore_ascii_case(&t) => {
+                    return unsupported("CALCULATE filters on columns of several tables");
+                }
+                Some(_) => {}
+                None => table = Some(t),
+            }
+            for cond in conds {
+                // A filter argument replaces the context's filters on its column: keeping the
+                // rows that hold it is the same only where the context filters nothing of that
+                // column (see `blocked`) and no other filter argument names it.
+                for o in cond.operands() {
+                    let Operand::Col { table: t, column } = o else {
+                        return unsupported("a CALCULATE filter without a column");
+                    };
+                    let key = (t.to_lowercase(), column.to_lowercase());
+                    if self.blocked.contains(&key) {
+                        return unsupported(format!(
+                            "a CALCULATE filter on '{t}'[{column}], a column the visual groups or filters by"
+                        ));
+                    }
+                    if named.contains(&key) || self.keep.iter().any(|c| names(c, &key)) {
+                        return unsupported(format!("two filters on '{t}'[{column}]"));
+                    }
+                    named.push(key);
+                }
+                filters.push(cond);
+            }
+        }
+        let outer = (self.keep.clone(), self.keep_table.clone());
+        self.keep.extend(filters);
+        self.keep_table = table.or_else(|| outer.1.clone());
+        let result = self.expr(inner, home, env, d);
+        self.keep = outer.0;
+        self.keep_table = outer.1;
+        result
+    }
+
+    /// `SUMX(<table>, <expression>)` and its siblings: the aggregation of the expression's value
+    /// over the table's rows, or of one of its columns.
+    fn iterator(&mut self, upper: &str, args: &[Option<Expr>], home: &str) -> Result<Ir, Fail> {
+        let agg = match upper {
+            "SUMX" => Agg::Sum,
+            "AVERAGEX" => Agg::Avg,
+            "COUNTX" | "COUNTAX" => Agg::Count,
+            "MINX" => Agg::Min,
+            "MAXX" => Agg::Max,
+            _ => return unsupported(format!("{upper}() is not evaluated by the preview")),
+        };
+        let (Some(first), Some(value)) = (Self::arg(args, 0), Self::arg(args, 1)) else {
+            return unsupported(format!("{upper} with a missing argument"));
+        };
+        let (table, keep) = self.table_arg(first)?;
+        // a column of the table is the aggregation of that column
+        if let Some((t, c)) = self.filter_column(value)
+            && t.eq_ignore_ascii_case(&table)
+        {
+            return self.leaf(Leaf {
+                agg,
+                table,
+                column: Some(c),
+                row: None,
+                keep,
+            });
+        }
+        let row = self.row_expr(value, &table, home)?;
+        self.leaf(Leaf {
+            agg,
+            table,
+            column: None,
+            row: Some(row),
+            keep,
+        })
+    }
+
+    /// An iterator's table argument: its name, and the conditions the rows keep for
+    /// `FILTER(table, …)`.
+    fn table_arg(&mut self, e: &Expr) -> Result<(String, Vec<Cond>), Fail> {
+        match e {
+            Expr::Name { name, .. } => match model_table(self.model, name) {
+                Some(t) => Ok((t.name.clone(), Vec::new())),
+                None => unsupported(format!("unknown table '{name}'")),
+            },
+            Expr::Call { name, args, .. } if name.eq_ignore_ascii_case("FILTER") && args.len() == 2 => {
+                let Some(Expr::Name { name: t, .. }) = Self::arg(args, 0) else {
+                    return unsupported("FILTER of something other than a table");
                 };
                 let Some(table) = model_table(self.model, t) else {
                     return unsupported(format!("unknown table '{t}'"));
                 };
-                let table = table.name.clone();
-                Ok(self.leaf(Leaf {
-                    agg: Agg::CountRows,
-                    table,
-                    column: None,
-                }))
-            }
-            "MIN" | "MAX" if n == 2 => {
-                let (Some(a), Some(b)) = (Self::arg(args, 0), Self::arg(args, 1)) else {
-                    return unsupported(format!("{upper} with a missing argument"));
+                let Some(pred) = Self::arg(args, 1) else {
+                    return unsupported("FILTER without a predicate");
                 };
-                let a = Box::new(self.expr(a, home, env, d)?);
-                let b = Box::new(self.expr(b, home, env, d)?);
-                Ok(if upper == "MIN" {
-                    Ir::Min2(a, b)
-                } else {
-                    Ir::Max2(a, b)
-                })
+                let (ft, keep) = self.row_filters(pred, 0)?;
+                if !ft.eq_ignore_ascii_case(&table.name) {
+                    return unsupported(format!("FILTER of '{t}' with a condition on '{ft}'"));
+                }
+                Ok((table.name.clone(), keep))
             }
-            "DIVIDE" if n == 2 || n == 3 => {
-                let (Some(a), Some(b)) = (Self::arg(args, 0), Self::arg(args, 1)) else {
-                    return unsupported("DIVIDE with a missing argument");
-                };
-                let a = Box::new(self.expr(a, home, env, d)?);
-                let b = Box::new(self.expr(b, home, env, d)?);
-                let alt = match Self::arg(args, 2) {
-                    Some(x) => Some(Box::new(self.expr(x, home, env, d)?)),
-                    None => None,
-                };
-                Ok(Ir::Divide(a, b, alt))
-            }
-            "BLANK" if n == 0 => Ok(Ir::Blank),
-            "CALCULATE" if n == 1 => match Self::arg(args, 0) {
-                Some(x) => self.expr(x, home, env, d),
-                None => unsupported("CALCULATE without an expression"),
-            },
-            _ => unsupported(format!("{upper}() is not evaluated by the preview")),
+            _ => unsupported("a table expression bicraft does not iterate"),
         }
     }
+
+    /// An iterator's expression, compiled over the columns of `table`.
+    fn row_expr(&mut self, e: &Expr, table: &str, home: &str) -> Result<Row, Fail> {
+        let saved = self.row.replace((
+            table.to_string(),
+            Row {
+                expr: Ir::Blank,
+                columns: Vec::new(),
+            },
+        ));
+        let result = self.expr(e, home, &Env::new(), 0);
+        let mut row = self.row.take().map(|(_, r)| r).unwrap_or(Row {
+            expr: Ir::Blank,
+            columns: Vec::new(),
+        });
+        self.row = saved;
+        row.expr = result?;
+        if row.columns.is_empty() {
+            return unsupported("an iterator over an expression without a column");
+        }
+        Ok(row)
+    }
+
+    /// A filter argument (`CALCULATE`'s and `FILTER`'s): the table its conditions are on, and the
+    /// conditions on one column each -- a column compared with a constant (`=`, `<>`, `<`, `<=`,
+    /// `>`, `>=`), an `IN` list of constants, `AND`/`&&` of those, or `KEEPFILTERS(…)` around one.
+    fn row_filters(&mut self, e: &Expr, depth: usize) -> Result<(String, Vec<Cond>), Fail> {
+        if depth > MAX_DEPTH {
+            return unsupported("a filter nests too deeply");
+        }
+        match e {
+            Expr::Call { name, args, .. } if name.eq_ignore_ascii_case("KEEPFILTERS") && args.len() == 1 => {
+                match Self::arg(args, 0) {
+                    Some(x) => self.row_filters(x, depth.saturating_add(1)),
+                    None => unsupported("KEEPFILTERS without a condition"),
+                }
+            }
+            Expr::Call { name, args, .. } if name.eq_ignore_ascii_case("AND") && args.len() == 2 => {
+                let (Some(a), Some(b)) = (Self::arg(args, 0), Self::arg(args, 1)) else {
+                    return unsupported("AND with a missing condition");
+                };
+                self.and_filters(a, b, depth)
+            }
+            Expr::Binary { op, lhs, rhs, .. } if op == "&&" => self.and_filters(lhs, rhs, depth),
+            Expr::Binary { op, lhs, rhs, .. } => {
+                let cmp = match op.as_str() {
+                    "=" => Some(CmpOp::Eq),
+                    "<" => Some(CmpOp::Lt),
+                    "<=" => Some(CmpOp::Le),
+                    ">" => Some(CmpOp::Gt),
+                    ">=" => Some(CmpOp::Ge),
+                    _ => None,
+                };
+                if let Some(op) = cmp {
+                    let (t, cond) = self.filter_cmp(op, lhs, rhs)?;
+                    return Ok((t, vec![cond]));
+                }
+                match op.as_str() {
+                    "<>" => {
+                        let (t, cond) = self.filter_cmp(CmpOp::Eq, lhs, rhs)?;
+                        Ok((t, vec![Cond::Not(Box::new(cond))]))
+                    }
+                    "IN" => {
+                        let Some((table, column)) = self.filter_column(lhs) else {
+                            return unsupported("IN of something other than a column");
+                        };
+                        let Expr::TableCtor { rows, .. } = rhs.as_ref() else {
+                            return unsupported("IN of a list of tuples");
+                        };
+                        let mut values: Vec<Vec<Val>> = Vec::with_capacity(rows.len());
+                        for r in rows {
+                            let Some(v) = filter_value(r) else {
+                                return unsupported("an IN list with a value that is not a constant");
+                            };
+                            values.push(vec![v]);
+                        }
+                        Ok((
+                            table.clone(),
+                            vec![Cond::In {
+                                exprs: vec![Operand::Col { table, column }],
+                                rows: values,
+                            }],
+                        ))
+                    }
+                    other => unsupported(format!("a filter with `{other}`")),
+                }
+            }
+            _ => unsupported("a filter that is not a column compared with a constant"),
+        }
+    }
+
+    /// Two filter conditions on the same table, both kept.
+    fn and_filters(&mut self, a: &Expr, b: &Expr, depth: usize) -> Result<(String, Vec<Cond>), Fail> {
+        let d = depth.saturating_add(1);
+        let (ta, mut conds) = self.row_filters(a, d)?;
+        let (tb, more) = self.row_filters(b, d)?;
+        if !ta.eq_ignore_ascii_case(&tb) {
+            return unsupported("a filter on columns of several tables");
+        }
+        conds.extend(more);
+        Ok((ta, conds))
+    }
+
+    /// `column <op> constant`.
+    fn filter_cmp(&mut self, op: CmpOp, lhs: &Expr, rhs: &Expr) -> Result<(String, Cond), Fail> {
+        let Some((table, column)) = self.filter_column(lhs) else {
+            return unsupported("a filter that does not compare a column with a constant");
+        };
+        let Some(right) = filter_value(rhs) else {
+            return unsupported("a filter compared with something other than a constant");
+        };
+        Ok((
+            table.clone(),
+            Cond::Cmp {
+                op,
+                left: Operand::Col { table, column },
+                right,
+            },
+        ))
+    }
+
+    /// The table and column a filter reads (`Table[Column]`), by canonical name.
+    fn filter_column(&self, e: &Expr) -> Option<(String, String)> {
+        let Expr::Column {
+            table: Some(t),
+            name,
+            variation: None,
+            ..
+        } = e
+        else {
+            return None;
+        };
+        self.column(t, name).ok()
+    }
+}
+
+/// A filter's constant: a number, a text or `TRUE`/`FALSE`.
+fn filter_value(e: &Expr) -> Option<Val> {
+    match e {
+        Expr::Number { text, .. } => text.parse::<f64>().ok().map(Val::Num),
+        Expr::Str { value, .. } => Some(Val::Text(value.clone())),
+        Expr::Bool { value, .. } => Some(Val::Bool(*value)),
+        _ => None,
+    }
+}
+
+/// Whether a condition names (table, column) (`key`, lower-cased).
+fn names(c: &Cond, key: &(String, String)) -> bool {
+    c.operands().into_iter().any(|o| match o {
+        Operand::Col { table, column } => {
+            table.eq_ignore_ascii_case(&key.0) && column.eq_ignore_ascii_case(&key.1)
+        }
+        _ => false,
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3489,6 +4092,52 @@ fn eval_k(ir: &Ir, leaves: &[Out], kinds: &[Kind]) -> (Out, Kind) {
             });
             (out, kind)
         }
+        Ir::If(p, then, other) => {
+            if holds(p, leaves, kinds) {
+                ev(then)
+            } else {
+                ev(other)
+            }
+        }
+        Ir::Coalesce(xs) => xs
+            .iter()
+            .map(ev)
+            .find(|(o, _)| *o != Out::Blank)
+            .unwrap_or((Out::Blank, Kind::Int)),
+    }
+}
+
+/// Whether a condition holds for one row's values (`eval`'s `leaves` and `kinds`).
+fn holds(p: &Pred, leaves: &[Out], kinds: &[Kind]) -> bool {
+    let value = |x: &Ir| eval(x, leaves, kinds);
+    // DAX's comparison of two numbers: a blank is 0
+    let order = |a: &Ir, b: &Ir| {
+        let x = out_num(&value(a)).unwrap_or(0.0);
+        let y = out_num(&value(b)).unwrap_or(0.0);
+        x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal)
+    };
+    match p {
+        Pred::Const(b) => *b,
+        Pred::Cmp(op, a, b) => {
+            let o = order(a, b);
+            match op {
+                CmpOp::Eq => o.is_eq(),
+                CmpOp::Lt => o.is_lt(),
+                CmpOp::Le => o.is_le(),
+                CmpOp::Gt => o.is_gt(),
+                CmpOp::Ge => o.is_ge(),
+            }
+        }
+        Pred::Same(a, b) => match (value(a) == Out::Blank, value(b) == Out::Blank) {
+            (true, true) => true,
+            (false, false) => order(a, b).is_eq(),
+            _ => false,
+        },
+        Pred::IsBlank(a) => value(a) == Out::Blank,
+        Pred::Truth(a) => out_num(&value(a)).is_some_and(|x| x != 0.0),
+        Pred::Not(x) => !holds(x, leaves, kinds),
+        Pred::And(a, b) => holds(a, leaves, kinds) && holds(b, leaves, kinds),
+        Pred::Or(a, b) => holds(a, leaves, kinds) || holds(b, leaves, kinds),
     }
 }
 
@@ -3583,6 +4232,8 @@ enum Acc {
     Count(u64),
     Distinct(HashSet<u32>),
     Extreme(Option<u32>),
+    /// The best value of a computed row value (`MINX`/`MAXX` over an expression, not a code).
+    Best(Option<f64>),
     List(Vec<f64>),
 }
 
@@ -3600,11 +4251,23 @@ impl Acc {
             Agg::Median | Agg::StdDev | Agg::Var | Agg::StdDevP | Agg::VarP => Acc::List(Vec::new()),
         }
     }
+
+    /// [`Acc::new`] for a leaf that aggregates a computed value ([`LeafValue::Expr`]): a
+    /// minimum or maximum keeps the value itself, not a code.
+    fn new_value(agg: Agg) -> Acc {
+        match agg {
+            Agg::Min | Agg::Max => Acc::Best(None),
+            other => Acc::new(other),
+        }
+    }
 }
 
 /// Per-code facts of the aggregated column.
-struct ColView<'c> {
-    col: &'c ColData,
+struct ColView {
+    col: Arc<ColData>,
+    /// The value of each of `col`'s codes when it is not `col`'s own (`RELATED`: the related
+    /// row's value of each key code).
+    cells: Option<Vec<CellValue>>,
     nums: Vec<Option<f64>>,
     /// Currency column: each code's value in 1/10 000 units.
     scaled: Option<Vec<i64>>,
@@ -3612,15 +4275,20 @@ struct ColView<'c> {
     rank: Vec<u32>,
 }
 
-impl<'c> ColView<'c> {
-    fn new(col: &'c ColData, agg: Agg) -> Self {
-        let nums: Vec<Option<f64>> = col.values.iter().map(as_num).collect();
-        let scaled = col
-            .values
+impl ColView {
+    fn new(col: Arc<ColData>, agg: Agg) -> Self {
+        Self::with_values(col, None, agg)
+    }
+
+    /// The view of `col`'s codes, each one's value taken from `cells` when given.
+    fn with_values(col: Arc<ColData>, cells: Option<Vec<CellValue>>, agg: Agg) -> Self {
+        let values: &[CellValue] = cells.as_deref().unwrap_or(&col.values);
+        let nums: Vec<Option<f64>> = values.iter().map(as_num).collect();
+        let scaled = values
             .iter()
             .any(|v| matches!(v, CellValue::Decimal(_)))
             .then(|| {
-                col.values
+                values
                     .iter()
                     .map(|v| match v {
                         CellValue::Decimal(n) => *n,
@@ -3630,13 +4298,13 @@ impl<'c> ColView<'c> {
             });
         let mut rank = Vec::new();
         if matches!(agg, Agg::Min | Agg::Max) {
-            let mut order: Vec<u32> = (0..u32::try_from(col.values.len()).unwrap_or(u32::MAX)).collect();
+            let mut order: Vec<u32> = (0..u32::try_from(values.len()).unwrap_or(u32::MAX)).collect();
             order.sort_by(|a, b| {
-                let va = col.values.get(*a as usize).cloned().map_or(Out::Blank, Out::Cell);
-                let vb = col.values.get(*b as usize).cloned().map_or(Out::Blank, Out::Cell);
+                let va = values.get(*a as usize).cloned().map_or(Out::Blank, Out::Cell);
+                let vb = values.get(*b as usize).cloned().map_or(Out::Blank, Out::Cell);
                 compare(&va, &vb)
             });
-            rank = vec![0u32; col.values.len()];
+            rank = vec![0u32; values.len()];
             for (r, code) in order.iter().enumerate() {
                 if let Some(slot) = rank.get_mut(*code as usize) {
                     *slot = u32::try_from(r).unwrap_or(u32::MAX);
@@ -3645,14 +4313,20 @@ impl<'c> ColView<'c> {
         }
         ColView {
             col,
+            cells,
             nums,
             scaled,
             rank,
         }
     }
+
+    /// The value of each code.
+    fn values(&self) -> &[CellValue] {
+        self.cells.as_deref().unwrap_or(&self.col.values)
+    }
 }
 
-fn add(acc: &mut Acc, agg: Agg, view: Option<&ColView<'_>>, code: u32) {
+fn add(acc: &mut Acc, agg: Agg, view: Option<&ColView>, code: u32) {
     let num = || view.and_then(|v| v.nums.get(code as usize).copied().flatten());
     match acc {
         Acc::Sum { sum, n, exact } => {
@@ -3706,15 +4380,57 @@ fn add(acc: &mut Acc, agg: Agg, view: Option<&ColView<'_>>, code: u32) {
                 xs.push(x);
             }
         }
+        Acc::Best(_) => {}
+    }
+}
+
+/// Adds one row's computed value to an aggregation (`SUMX`, `AVERAGEX`, `COUNTX`, `MINX`,
+/// `MAXX` over an expression): `value` is blank for a row without one, `kind` the expression's
+/// type (a Currency sum is kept exactly, as [`add`] keeps a Currency column's).
+fn add_value(acc: &mut Acc, agg: Agg, value: Option<f64>, kind: Kind) {
+    match acc {
+        Acc::Sum { sum, n, exact } => {
+            let Some(x) = value else {
+                return;
+            };
+            *sum += x;
+            *n = n.saturating_add(1);
+            if kind == Kind::Currency {
+                *exact = exact.saturating_add(i128::from(currency::from_f64(x).unwrap_or(0)));
+            }
+        }
+        Acc::Count(n) => {
+            if value.is_some() {
+                *n = n.saturating_add(1);
+            }
+        }
+        Acc::Best(best) => {
+            let Some(x) = value else {
+                return;
+            };
+            let better = match best {
+                None => true,
+                Some(b) => {
+                    if agg == Agg::Min {
+                        x < *b
+                    } else {
+                        x > *b
+                    }
+                }
+            };
+            if better {
+                *best = Some(x);
+            }
+        }
+        Acc::Distinct(_) | Acc::Extreme(_) | Acc::List(_) => {}
     }
 }
 
 /// The type of an aggregation's result (Currency rules, see [`currency`]).
-fn leaf_kind(agg: Agg, view: Option<&ColView<'_>>) -> Kind {
+fn leaf_kind(agg: Agg, view: Option<&ColView>) -> Kind {
     let currency = view.is_some_and(|v| v.scaled.is_some());
     let whole = view.is_some_and(|v| {
-        v.col
-            .values
+        v.values()
             .iter()
             .all(|x| matches!(x, CellValue::Int(_) | CellValue::Null))
     });
@@ -3727,8 +4443,8 @@ fn leaf_kind(agg: Agg, view: Option<&ColView<'_>>) -> Kind {
     }
 }
 
-fn finish(acc: Acc, agg: Agg, view: Option<&ColView<'_>>) -> Out {
-    let currency = view.is_some_and(|v| v.scaled.is_some());
+fn finish(acc: Acc, agg: Agg, view: Option<&ColView>, kind: Kind) -> Out {
+    let currency = kind == Kind::Currency;
     match acc {
         Acc::Sum { n: 0, .. } => Out::Blank,
         // Currency: exact sum; the average rounded half away from zero to 4 decimals.
@@ -3748,11 +4464,13 @@ fn finish(acc: Acc, agg: Agg, view: Option<&ColView<'_>>) -> Out {
         Acc::Distinct(set) if set.is_empty() => Out::Blank,
         Acc::Distinct(set) => Out::Num(set.len() as f64),
         Acc::Extreme(None) => Out::Blank,
-        Acc::Extreme(Some(code)) => match view.and_then(|v| v.col.values.get(code as usize)) {
+        Acc::Extreme(Some(code)) => match view.and_then(|v| v.values().get(code as usize)) {
             Some(v) if as_num(v).is_some() && !matches!(v, CellValue::DateTime(_)) => num_or_blank(as_num(v)),
             Some(v) => Out::Cell(v.clone()),
             None => Out::Blank,
         },
+        Acc::Best(None) => Out::Blank,
+        Acc::Best(Some(x)) => Out::Num(x),
         Acc::List(mut xs) => {
             if xs.is_empty() {
                 return Out::Blank;
@@ -3796,6 +4514,98 @@ fn finish(acc: Acc, agg: Agg, view: Option<&ColView<'_>>) -> Out {
 // ---------------------------------------------------------------------------------------------
 // grouping
 // ---------------------------------------------------------------------------------------------
+
+/// How a leaf is read a row at a time (an export's streaming passes, [`Eval::first_groups`] and
+/// [`Eval::leaf_accs`]): its columns with their views, the codes its filters keep, and what each
+/// row gives its accumulator.
+struct LeafRead {
+    /// Its columns' views: an iterator's expression columns first.
+    views: Vec<ColView>,
+    /// Per column: the codes its filters keep (`None`: no filter names it).
+    keep: Vec<Option<Vec<bool>>>,
+    /// The kinds of the columns its expression reads.
+    kinds: Vec<Kind>,
+    /// What a row gives the accumulator.
+    value: LeafValue,
+    /// The leaf's result kind.
+    kind: Kind,
+}
+
+/// What a leaf's accumulator takes from one row.
+#[derive(Debug, Clone, PartialEq)]
+enum LeafValue {
+    /// The first column's code.
+    Code,
+    /// One per row (`COUNTROWS`).
+    Rows,
+    /// An iterator's expression over the row's first columns ([`LeafRead::kinds`] of them).
+    Expr(Ir),
+}
+
+impl LeafRead {
+    /// A fresh accumulator for this leaf.
+    fn acc(&self, agg: Agg) -> Acc {
+        match self.value {
+            LeafValue::Expr(_) => Acc::new_value(agg),
+            _ => Acc::new(agg),
+        }
+    }
+
+    /// The leaf's value from its accumulator.
+    fn finish(&self, agg: Agg, acc: Acc) -> Out {
+        finish(acc, agg, self.views.first(), self.kind)
+    }
+}
+
+/// A code's value as a row expression reads it: its number, else its cell, else blank.
+fn value_of_code(view: &ColView, code: u32) -> Out {
+    match view.values().get(code as usize) {
+        None | Some(CellValue::Null) => Out::Blank,
+        Some(v) => as_num(v).map_or_else(|| Out::Cell(v.clone()), Out::Num),
+    }
+}
+
+/// The codes of `read`'s columns for rows `start..start + len`, one vector per column.
+fn fill_codes(read: &LeafRead, out: &mut [Vec<u32>], start: usize, len: usize, buf: &mut Vec<u32>) {
+    for (view, codes) in read.views.iter().zip(out.iter_mut()) {
+        let Some(codes) = codes.get_mut(..len) else {
+            continue;
+        };
+        let src = view.col.codes.col();
+        for (o, c) in codes.iter_mut().zip(src.block(start, len, buf)) {
+            *o = *c;
+        }
+    }
+}
+
+/// Adds one row's value to a leaf's accumulator, unless one of the leaf's filters removes the
+/// row. `codes` are [`fill_codes`]'s for the block, `vals` a scratch of the row's values.
+fn add_row(acc: &mut Acc, agg: Agg, read: &LeafRead, codes: &[Vec<u32>], row: usize, vals: &mut Vec<Out>) {
+    for (at, keep) in read.keep.iter().enumerate() {
+        let Some(keep) = keep else {
+            continue;
+        };
+        let code = codes.get(at).and_then(|c| c.get(row)).copied().unwrap_or(0);
+        if !keep.get(code as usize).copied().unwrap_or(false) {
+            return;
+        }
+    }
+    match &read.value {
+        LeafValue::Rows => add(acc, Agg::CountRows, None, 1),
+        LeafValue::Code => {
+            let code = codes.first().and_then(|c| c.get(row)).copied().unwrap_or(0);
+            add(acc, agg, read.views.first(), code);
+        }
+        LeafValue::Expr(ir) => {
+            vals.clear();
+            for (at, view) in read.views.iter().enumerate().take(read.kinds.len()) {
+                let code = codes.get(at).and_then(|c| c.get(row)).copied().unwrap_or(0);
+                vals.push(value_of_code(view, code));
+            }
+            add_value(acc, agg, out_num(&eval(ir, vals, &read.kinds)), read.kind);
+        }
+    }
+}
 
 /// A grouping column.
 struct Group {
@@ -3946,6 +4756,24 @@ struct Reach {
 }
 
 impl Reach {
+    /// The grouping column's code reached from code `code` of the first hop's key column (blank
+    /// when a hop finds no row).
+    fn code_of(&self, code: u32) -> u32 {
+        let Some(((_, first), rest)) = self.hops.split_first() else {
+            return 0;
+        };
+        let mut row = first.get(code as usize).copied().unwrap_or(u32::MAX);
+        for (from, target) in rest {
+            row = from
+                .codes
+                .get(row as usize)
+                .and_then(|c| target.get(c as usize))
+                .copied()
+                .unwrap_or(u32::MAX);
+        }
+        self.data.codes.get(row as usize).unwrap_or(0)
+    }
+
     /// The grouping column's codes of rows `start..start + out.len()`.
     fn fill(&self, start: usize, out: &mut [u32], buf: &mut Vec<u32>) {
         let len = out.len();
@@ -3998,6 +4826,19 @@ impl Eval<'_, '_> {
             ))));
         };
         let (gtable, gcol, gdata) = (group.table.clone(), group.column.clone(), Arc::clone(&group.data));
+        self.reach_column(table, &gtable, &gcol, gdata, rows)
+    }
+
+    /// How a row of `table` reaches the code of column `gcol` of `gtable` (its data `gdata`):
+    /// the column itself, or through the relationships' hops ([`Eval::reach`]).
+    fn reach_column(
+        &mut self,
+        table: &str,
+        gtable: &str,
+        gcol: &str,
+        gdata: Arc<ColData>,
+        rows: usize,
+    ) -> Result<Reach, Fail> {
         if gtable.eq_ignore_ascii_case(table) {
             if gdata.codes.len() != rows {
                 return Err(Fail::Miss(Miss::Error(format!(
@@ -4009,7 +4850,7 @@ impl Eval<'_, '_> {
                 data: gdata,
             });
         }
-        let Some(hops) = path(&self.edges, table, &gtable) else {
+        let Some(hops) = path(&self.edges, table, gtable) else {
             return unsupported(format!(
                 "no many-to-one relationship path from '{table}' to '{gtable}' (grouping by '{gtable}'[{gcol}])"
             ));
@@ -4175,57 +5016,174 @@ impl Eval<'_, '_> {
     /// rendered PNGs would vary from run to run).
     fn leaf_values(&mut self, leaf: &Leaf) -> Result<(Vec<(u128, Out)>, Kind), Fail> {
         let tg = self.table_groups(&leaf.table)?;
-        let (accs, col) = self.leaf_accs(leaf, &tg)?;
-        let view = col.as_deref().map(|c| ColView::new(c, leaf.agg));
-        let kind = leaf_kind(leaf.agg, view.as_ref());
+        let (accs, read) = self.leaf_accs(leaf, &tg)?;
+        let kind = read.kind;
         let values = accs
             .into_iter()
             .zip(&tg.keys)
-            .map(|(acc, k)| (*k, finish(acc, leaf.agg, view.as_ref())))
+            .map(|(acc, k)| (*k, read.finish(leaf.agg, acc)))
             .collect();
         Ok((values, kind))
     }
 
-    /// The accumulator of `leaf` per group of `tg` (its table's groups), and the column it reads.
-    fn leaf_accs(&mut self, leaf: &Leaf, tg: &TableGroups) -> Result<(Vec<Acc>, Option<Arc<ColData>>), Fail> {
-        let col = match &leaf.column {
-            Some(c) => Some(self.ctx.column(&leaf.table, c)?),
-            None => None,
-        };
-        if let Some(c) = &col
-            && c.rows() != tg.row_group.len()
-        {
-            return Err(Fail::Miss(Miss::Error(format!(
-                "columns of '{}' have different lengths",
-                leaf.table
-            ))));
+    /// The accumulator of `leaf` per group of `tg` (its table's groups), and how it is read.
+    fn leaf_accs(&mut self, leaf: &Leaf, tg: &TableGroups) -> Result<(Vec<Acc>, LeafRead), Fail> {
+        let read = self.leaf_read(leaf)?;
+        for view in &read.views {
+            if view.col.rows() != tg.row_group.len() {
+                return Err(Fail::Miss(Miss::Error(format!(
+                    "columns of '{}' have different lengths",
+                    leaf.table
+                ))));
+            }
         }
-        let view = col.as_deref().map(|c| ColView::new(c, leaf.agg));
-        let mut accs: Vec<Acc> = (0..tg.keys.len()).map(|_| Acc::new(leaf.agg)).collect();
+        let mut accs: Vec<Acc> = (0..tg.keys.len()).map(|_| read.acc(leaf.agg)).collect();
         // a block of codes at a time: a compressed column is not unpacked whole
+        let block = GROUP_BLOCK.min(tg.row_group.len());
         let mut buf = Vec::new();
+        let mut codes: Vec<Vec<u32>> = read.views.iter().map(|_| vec![0u32; block]).collect();
+        let mut vals = Vec::new();
         for (b, groups) in tg.row_group.chunks(GROUP_BLOCK).enumerate() {
-            match &col {
-                Some(c) => {
-                    let codes = c.codes.col();
-                    let codes = codes.block(b.saturating_mul(GROUP_BLOCK), groups.len(), &mut buf);
-                    for (gi, code) in groups.iter().zip(codes) {
-                        if let Some(acc) = accs.get_mut(*gi as usize) {
-                            add(acc, leaf.agg, view.as_ref(), *code);
+            fill_codes(
+                &read,
+                &mut codes,
+                b.saturating_mul(GROUP_BLOCK),
+                groups.len(),
+                &mut buf,
+            );
+            for (i, gi) in groups.iter().enumerate() {
+                if let Some(acc) = accs.get_mut(*gi as usize) {
+                    add_row(acc, leaf.agg, &read, &codes, i, &mut vals);
+                }
+            }
+        }
+        Ok((accs, read))
+    }
+
+    /// The view of `RELATED(target[column])` over the rows of `table`: the codes of `table`'s
+    /// key column, each one's value looked up once through the relationships' hops.
+    fn related_view(&mut self, table: &str, target: &str, column: &str, agg: Agg) -> Result<ColView, Fail> {
+        let data = self.ctx.column(target, column)?;
+        let rows = self.ctx.rows(table)?;
+        let reach = self.reach_column(table, target, column, Arc::clone(&data), rows)?;
+        let Some(((from, _), _)) = reach.hops.split_first() else {
+            return unsupported("RELATED of a column of the iterated table");
+        };
+        let cells: Vec<CellValue> = (0..from.values.len())
+            .map(|code| {
+                let code = u32::try_from(code).unwrap_or(u32::MAX);
+                data.values
+                    .get(reach.code_of(code) as usize)
+                    .cloned()
+                    .unwrap_or(CellValue::Null)
+            })
+            .collect();
+        Ok(ColView::with_values(Arc::clone(from), Some(cells), agg))
+    }
+
+    /// How a leaf is read a row at a time: its columns with their views, the codes its filters
+    /// keep, and what each row gives its accumulator.
+    fn leaf_read(&mut self, leaf: &Leaf) -> Result<LeafRead, Fail> {
+        // the columns the aggregation reads come first, then those its filters name and nothing
+        // else reads (a related table's column: `RELATED` in an iterator's expression)
+        let mut names: Vec<(Option<String>, String)> = Vec::new();
+        let value = match (&leaf.row, &leaf.column) {
+            (Some(row), _) => {
+                names.extend(row.columns.iter().cloned());
+                LeafValue::Expr(row.expr.clone())
+            }
+            (None, Some(c)) => {
+                names.push((None, c.clone()));
+                LeafValue::Code
+            }
+            (None, None) => LeafValue::Rows,
+        };
+        // the columns of an iterator's expression, before its filters' columns join them
+        let expr = match value {
+            LeafValue::Expr(_) => names.len(),
+            _ => 0,
+        };
+        let mut filters: Vec<(Cond, usize)> = Vec::new();
+        for cond in &leaf.keep {
+            let at = match cond.operands().first() {
+                None => return unsupported("a filter without a column"),
+                Some(Operand::Col { column, .. }) => {
+                    match names
+                        .iter()
+                        .position(|(t, n)| t.is_none() && n.eq_ignore_ascii_case(column))
+                    {
+                        Some(i) => i,
+                        None => {
+                            names.push((None, column.clone()));
+                            names.len().saturating_sub(1)
                         }
                     }
                 }
-                None => {
-                    for gi in groups {
-                        if let Some(acc) = accs.get_mut(*gi as usize) {
-                            add(acc, leaf.agg, view.as_ref(), 1);
+                Some(_) => return unsupported("a filter on a measure"),
+            };
+            filters.push((cond.clone(), at));
+        }
+        let mut views = Vec::with_capacity(names.len());
+        for (related, name) in &names {
+            views.push(match related {
+                None => ColView::new(self.ctx.column(&leaf.table, name)?, leaf.agg),
+                Some(t) => self.related_view(&leaf.table, t, name, leaf.agg)?,
+            });
+        }
+        // an iterator's arithmetic is numeric: on a text or logical column DAX reports an error,
+        // where the doubles here would hold a blank
+        if matches!(value, LeafValue::Expr(_))
+            && views.iter().take(expr).any(|v| {
+                v.values()
+                    .iter()
+                    .any(|x| matches!(x, CellValue::Text(_) | CellValue::Bool(_)))
+            })
+        {
+            return unsupported("an iterator over a text or logical column");
+        }
+        // a filter's codes: the ones whose value it keeps
+        let mut keep: Vec<Option<Vec<bool>>> = vec![None; names.len()];
+        for (cond, at) in filters {
+            let Some(view) = views.get(at) else {
+                continue;
+            };
+            let Some(cc) = general::CCond::compile(&cond, &|_o: &Operand| Some(0)) else {
+                return unsupported("a filter bicraft does not compile");
+            };
+            let card = view.values().len().max(1);
+            let mut allowed = Vec::with_capacity(card);
+            for code in 0..card {
+                let code = u32::try_from(code).unwrap_or(u32::MAX);
+                allowed.push(cc.holds(&[general::out_v(&value_of_code(view, code))]));
+            }
+            if let Some(slot) = keep.get_mut(at) {
+                match slot {
+                    None => *slot = Some(allowed),
+                    Some(prev) => {
+                        for (p, a) in prev.iter_mut().zip(allowed) {
+                            *p &= a;
                         }
                     }
                 }
             }
         }
-        drop(view);
-        Ok((accs, col))
+        // the expression's columns' types, then what the aggregation's result is
+        let kinds: Vec<Kind> = views
+            .iter()
+            .take(expr)
+            .map(|v| leaf_kind(Agg::Sum, Some(v)))
+            .collect();
+        let kind = match &value {
+            LeafValue::Expr(ir) => eval_k(ir, &[], &kinds).1,
+            _ => leaf_kind(leaf.agg, views.first()),
+        };
+        Ok(LeafRead {
+            views,
+            keep,
+            kinds,
+            value,
+            kind,
+        })
     }
 
     /// A table every grouping column is reachable from (for column-only visuals).
@@ -4338,72 +5296,34 @@ impl Eval<'_, '_> {
     }
 
     /// Per grouping column of `order` (grouping column, descending): its codes ranked in the
-    /// order [`finish_data`] sorts its values by ([`Ranked`]). `None` when that order is not
-    /// strict (two values sort as equal) or the ranks of every column do not fit a key.
+    /// order [`finish_data`] sorts its values by ([`rank_columns`]).
     fn ranked(&mut self, order: &[(usize, bool)]) -> Option<Vec<Ranked>> {
-        let mut ranked: Vec<Ranked> = Vec::with_capacity(order.len());
-        let mut span: u128 = 1;
+        let mut cols = Vec::with_capacity(order.len());
         for (g, desc) in order {
             let group = self.groups.get(*g)?;
-            let (t, c, data) = (group.table.clone(), group.column.clone(), Arc::clone(&group.data));
-            let card = data.values.len().max(1);
-            let card32 = u32::try_from(card).ok()?;
-            let outs: Vec<Out> = (0..card)
-                .map(|code| match data.values.get(code) {
-                    Some(CellValue::Null) | None => Out::Blank,
-                    Some(v) => Out::Cell(v.clone()),
-                })
-                .collect();
-            let by = sort_by_map(self.ctx, &t, &c);
-            let keys: Vec<(u8, f64, String)> = outs
-                .iter()
-                .map(|o| match &by {
-                    Some(map) => sort_key(
-                        &out_key(o)
-                            .and_then(|k| map.get(&k).cloned())
-                            .unwrap_or_else(|| o.clone()),
-                    ),
-                    None => sort_key(o),
-                })
-                .collect();
-            let blank = (0, 0.0, String::new());
-            let key_of = |code: u32| keys.get(code as usize).unwrap_or(&blank);
-            let mut codes: Vec<u32> = (0..card32).collect();
-            codes.sort_by(|a, b| compare_keys(key_of(*a), key_of(*b)));
-            if codes
-                .windows(2)
-                .any(|w| matches!(w, [a, b] if compare_keys(key_of(*a), key_of(*b)).is_eq()))
-            {
-                return None;
-            }
-            if *desc {
-                codes.reverse();
-            }
-            let mut rank = vec![0u32; card];
-            for (r, code) in codes.iter().enumerate() {
-                if let Some(slot) = rank.get_mut(*code as usize) {
-                    *slot = u32::try_from(r).unwrap_or(u32::MAX);
-                }
-            }
-            span = span.checked_mul(card as u128)?;
-            ranked.push((rank, codes, outs));
+            cols.push((
+                group.table.clone(),
+                group.column.clone(),
+                Arc::clone(&group.data),
+                *desc,
+            ));
         }
-        Some(ranked)
+        rank_columns(self.ctx, &cols)
     }
 
-    /// An export's bounded read of a visual of grouping columns and values whose values all
-    /// aggregate rows of `table` (`leaves`), in an order of its grouping columns only (`spec`, as
-    /// [`Eval::top_rows`] takes it): its groups in that order, each as its values per grouping
-    /// column and its leaves' values, handed to `row` until it returns `false`. The groups are
-    /// found `m` at a time while the rows stream by, each with its accumulators, so neither every
-    /// group nor every group's values are kept: a group among the first `m` keys of the table is
-    /// among the first `m` of the rows read so far, so it is kept from its first row on. Another
-    /// pass reads the next ones (twice as many) when `row` wants more. `Some(true)` when every
-    /// group was handed over, `Some(false)` when `row` stopped first, `None` when the order is not
-    /// strict ([`Eval::ranked`]): the caller then groups every row.
+    /// An export's bounded read of a visual of grouping columns and values (`leaves`, each over
+    /// its own table), in an order of its grouping columns only (`spec`, as [`Eval::top_rows`]
+    /// takes it): its groups in that order, each as its values per grouping column and its
+    /// leaves' values, handed to `row` until it returns `false`. The groups are found `m` at a
+    /// time while each table's rows stream by, each with its accumulators, so neither every group
+    /// nor every group's values are kept: a group among the first `m` keys of a table is among the
+    /// first `m` of the rows read so far, so it is kept from its first row on, and a group among
+    /// the first `m` of every table's groups is among the first `m` of each table that has it.
+    /// Another pass reads the next ones (twice as many) when `row` wants more. `Some(true)` when
+    /// every group was handed over, `Some(false)` when `row` stopped first, `None` when the order
+    /// is not strict ([`Eval::ranked`]): the caller then groups every row.
     fn first_groups(
         &mut self,
-        table: &str,
         spec: &[(usize, bool)],
         leaves: &[Leaf],
         n: usize,
@@ -4416,102 +5336,95 @@ impl Eval<'_, '_> {
         let Some(ranked) = self.ranked(&order) else {
             return Ok(None);
         };
-        let rows = self.ctx.rows(table)?;
-        let mut reaches = Vec::with_capacity(order.len());
-        for (g, _) in &order {
-            reaches.push(self.reach(table, *g, rows)?);
-        }
-        let mut cols: Vec<Option<Arc<ColData>>> = Vec::with_capacity(leaves.len());
-        for leaf in leaves {
-            let col = match &leaf.column {
-                Some(c) => Some(self.ctx.column(&leaf.table, c)?),
-                None => None,
-            };
-            if col.as_ref().is_some_and(|c| c.rows() != rows) {
-                return Err(Fail::Miss(Miss::Error(format!(
-                    "columns of '{}' have different lengths",
-                    leaf.table
-                ))));
+        // the leaves by table, in the order of their first leaf
+        let mut passes: Vec<GroupPass> = Vec::new();
+        for (li, leaf) in leaves.iter().enumerate() {
+            match passes
+                .iter_mut()
+                .find(|p| p.table.eq_ignore_ascii_case(&leaf.table))
+            {
+                Some(p) => p.leaves.push(li),
+                None => {
+                    let rows = self.ctx.rows(&leaf.table)?;
+                    let mut reaches = Vec::with_capacity(order.len());
+                    for (g, _) in &order {
+                        reaches.push(self.reach(&leaf.table, *g, rows)?);
+                    }
+                    let mask = self.masks.get(&leaf.table.to_lowercase()).cloned().flatten();
+                    passes.push(GroupPass {
+                        table: leaf.table.clone(),
+                        rows,
+                        reaches,
+                        mask,
+                        leaves: vec![li],
+                        reads: Vec::new(),
+                    });
+                }
             }
-            cols.push(col);
         }
-        let views: Vec<Option<ColView<'_>>> = cols
-            .iter()
-            .zip(leaves)
-            .map(|(c, l)| c.as_deref().map(|c| ColView::new(c, l.agg)))
+        for p in &mut passes {
+            for li in &p.leaves {
+                let Some(leaf) = leaves.get(*li) else {
+                    continue;
+                };
+                let read = self.leaf_read(leaf)?;
+                if read.views.iter().any(|v| v.col.rows() != p.rows) {
+                    return Err(Fail::Miss(Miss::Error(format!(
+                        "columns of '{}' have different lengths",
+                        p.table
+                    ))));
+                }
+                p.reads.push(read);
+            }
+        }
+        // each leaf's read and its place in its table's pass
+        let mut at: Vec<(usize, usize)> = vec![(0, 0); leaves.len()];
+        for (pi, p) in passes.iter().enumerate() {
+            for (k, li) in p.leaves.iter().enumerate() {
+                if let Some(slot) = at.get_mut(*li) {
+                    *slot = (pi, k);
+                }
+            }
+        }
+        let read_of = |li: usize| at.get(li).and_then(|(pi, k)| passes.get(*pi)?.reads.get(*k));
+        let kinds: Vec<Kind> = (0..leaves.len())
+            .map(|li| read_of(li).map_or(Kind::Real, |r| r.kind))
             .collect();
-        let kinds: Vec<Kind> = leaves
-            .iter()
-            .zip(&views)
-            .map(|(l, v)| leaf_kind(l.agg, v.as_ref()))
-            .collect();
-        let mask = self.masks.get(&table.to_lowercase()).cloned().flatten();
         let width = self.groups.len();
-        let block = GROUP_BLOCK.min(rows);
-        let mut block_keys = vec![0u128; block];
-        let mut codes = vec![0u32; block];
-        let mut leaf_codes: Vec<Vec<u32>> = vec![vec![0u32; block]; leaves.len()];
-        let mut buf = Vec::new();
         let mut after: Option<u128> = None;
         let mut m = first_batch(n);
         loop {
-            // the first `m` keys after `after`, each with its accumulators
-            let mut top: std::collections::BTreeMap<u128, Vec<Acc>> = Default::default();
+            // each table's first `m` keys after `after`, then the first `m` of them all
             let mut more = false;
-            let mut start = 0usize;
-            while start < rows {
-                let len = block.min(rows - start);
-                let (Some(bk), Some(cs)) = (block_keys.get_mut(..len), codes.get_mut(..len)) else {
-                    break;
-                };
-                rank_keys(&reaches, &ranked, start, bk, cs, &mut buf);
-                for (col, lc) in cols.iter().zip(leaf_codes.iter_mut()) {
-                    if let (Some(c), Some(lc)) = (col, lc.get_mut(..len)) {
-                        let src = c.codes.col();
-                        for (o, code) in lc.iter_mut().zip(src.block(start, len, &mut buf)) {
-                            *o = *code;
-                        }
-                    }
-                }
-                for (i, &k) in bk.iter().enumerate() {
-                    if mask
-                        .as_ref()
-                        .is_some_and(|m| !m.get(start + i).copied().unwrap_or(false))
-                        || after.is_some_and(|a| k <= a)
-                    {
-                        continue;
-                    }
-                    if top.len() >= m && top.last_key_value().is_some_and(|(last, _)| k > *last) {
-                        more = true;
-                        continue;
-                    }
-                    if let std::collections::btree_map::Entry::Vacant(e) = top.entry(k) {
-                        e.insert(leaves.iter().map(|l| Acc::new(l.agg)).collect());
-                        if top.len() > m {
-                            top.pop_last();
-                            more = true;
-                        }
-                    }
-                    let Some(accs) = top.get_mut(&k) else {
-                        continue;
-                    };
-                    for (li, (acc, leaf)) in accs.iter_mut().zip(leaves).enumerate() {
-                        let code = match cols.get(li) {
-                            Some(Some(_)) => leaf_codes.get(li).and_then(|c| c.get(i)).copied().unwrap_or(0),
-                            _ => 1,
-                        };
-                        add(acc, leaf.agg, views.get(li).and_then(Option::as_ref), code);
-                    }
-                }
-                start += len;
+            let mut tops = Vec::with_capacity(passes.len());
+            for p in &passes {
+                let (top, rest) = p.first_keys(leaves, &ranked, after, m);
+                more |= rest;
+                tops.push(top);
             }
-            let last = top.last_key_value().map(|(k, _)| *k);
-            for (key, accs) in top {
-                let outs: Vec<Out> = accs
-                    .into_iter()
-                    .zip(leaves)
-                    .zip(&views)
-                    .map(|((acc, l), v)| finish(acc, l.agg, v.as_ref()))
+            let mut keys: std::collections::BTreeSet<u128> =
+                tops.iter().flat_map(|t| t.keys().copied()).collect();
+            while keys.len() > m {
+                keys.pop_last();
+                more = true;
+            }
+            let last = keys.last().copied();
+            for key in keys {
+                let outs: Vec<Out> = (0..leaves.len())
+                    .map(|li| {
+                        let (Some((pi, k)), Some(leaf)) = (at.get(li), leaves.get(li)) else {
+                            return Out::Blank;
+                        };
+                        let acc = tops
+                            .get_mut(*pi)
+                            .and_then(|t| t.get_mut(&key))
+                            .and_then(|accs| accs.get_mut(*k))
+                            .map(|a| std::mem::replace(a, Acc::Count(0)));
+                        match (acc, read_of(li)) {
+                            (Some(acc), Some(read)) => read.finish(leaf.agg, acc),
+                            _ => Out::Blank,
+                        }
+                    })
                     .collect();
                 if !row(&ranked_values(key, &order, &ranked, width), &outs, &kinds) {
                     return Ok(Some(false));
@@ -4546,22 +5459,13 @@ impl Eval<'_, '_> {
         self.compact = false;
         let tg = tg?;
         let mut accs = Vec::with_capacity(leaves.len());
-        let mut cols = Vec::with_capacity(leaves.len());
+        let mut reads = Vec::with_capacity(leaves.len());
         for leaf in leaves {
-            let (a, c) = self.leaf_accs(leaf, &tg)?;
+            let (a, r) = self.leaf_accs(leaf, &tg)?;
             accs.push(a.into_iter());
-            cols.push(c);
+            reads.push(r);
         }
-        let views: Vec<Option<ColView<'_>>> = cols
-            .iter()
-            .zip(leaves)
-            .map(|(c, l)| c.as_deref().map(|c| ColView::new(c, l.agg)))
-            .collect();
-        let kinds: Vec<Kind> = leaves
-            .iter()
-            .zip(&views)
-            .map(|(l, v)| leaf_kind(l.agg, v.as_ref()))
-            .collect();
+        let kinds: Vec<Kind> = reads.iter().map(|r| r.kind).collect();
         let flush = best_flush(n);
         let mut kept: Vec<Vec<Out>> = Vec::new();
         let mut total = 0usize;
@@ -4569,8 +5473,8 @@ impl Eval<'_, '_> {
             let outs: Vec<Out> = accs
                 .iter_mut()
                 .zip(leaves)
-                .zip(&views)
-                .map(|((a, l), v)| a.next().map_or(Out::Blank, |acc| finish(acc, l.agg, v.as_ref())))
+                .zip(&reads)
+                .map(|((a, l), r)| a.next().map_or(Out::Blank, |acc| r.finish(l.agg, acc)))
                 .collect();
             let Some(r) = row(&self.decode(*key), &outs, &kinds) else {
                 continue;
@@ -4585,6 +5489,96 @@ impl Eval<'_, '_> {
         sorter.sort(&mut kept);
         kept.truncate(n);
         Ok((kept, total))
+    }
+}
+
+/// One table's streaming pass of [`Eval::first_groups`]: how its rows reach the grouping
+/// columns, the rows the outer filters leave, and its leaves (indexes) with their reads.
+struct GroupPass {
+    table: String,
+    rows: usize,
+    reaches: Vec<Reach>,
+    mask: Option<Arc<Vec<bool>>>,
+    leaves: Vec<usize>,
+    reads: Vec<LeafRead>,
+}
+
+impl GroupPass {
+    /// The first `m` keys of this table's visible rows after `after` (keys: ranks in the visual's
+    /// order, [`rank_keys`]), each with its leaves' accumulators, and whether keys were left out.
+    fn first_keys(
+        &self,
+        leaves: &[Leaf],
+        ranked: &[Ranked],
+        after: Option<u128>,
+        m: usize,
+    ) -> (std::collections::BTreeMap<u128, Vec<Acc>>, bool) {
+        let block = GROUP_BLOCK.min(self.rows);
+        let mut block_keys = vec![0u128; block];
+        let mut codes = vec![0u32; block];
+        let mut leaf_codes: Vec<Vec<Vec<u32>>> = self
+            .reads
+            .iter()
+            .map(|r| r.views.iter().map(|_| vec![0u32; block]).collect())
+            .collect();
+        let mut buf = Vec::new();
+        let mut vals = Vec::new();
+        let mut top: std::collections::BTreeMap<u128, Vec<Acc>> = Default::default();
+        let mut more = false;
+        let mut start = 0usize;
+        while start < self.rows {
+            let len = block.min(self.rows - start);
+            let (Some(bk), Some(cs)) = (block_keys.get_mut(..len), codes.get_mut(..len)) else {
+                break;
+            };
+            rank_keys(&self.reaches, ranked, start, bk, cs, &mut buf);
+            for (read, lc) in self.reads.iter().zip(leaf_codes.iter_mut()) {
+                fill_codes(read, lc, start, len, &mut buf);
+            }
+            for (i, &k) in bk.iter().enumerate() {
+                if self
+                    .mask
+                    .as_ref()
+                    .is_some_and(|m| !m.get(start + i).copied().unwrap_or(false))
+                    || after.is_some_and(|a| k <= a)
+                {
+                    continue;
+                }
+                if top.len() >= m && top.last_key_value().is_some_and(|(last, _)| k > *last) {
+                    more = true;
+                    continue;
+                }
+                if let std::collections::btree_map::Entry::Vacant(e) = top.entry(k) {
+                    e.insert(
+                        self.reads
+                            .iter()
+                            .zip(&self.leaves)
+                            .map(|(r, li)| r.acc(leaves.get(*li).map_or(Agg::CountRows, |l| l.agg)))
+                            .collect(),
+                    );
+                    if top.len() > m {
+                        top.pop_last();
+                        more = true;
+                    }
+                }
+                let Some(accs) = top.get_mut(&k) else {
+                    continue;
+                };
+                for (((acc, read), li), codes) in accs
+                    .iter_mut()
+                    .zip(&self.reads)
+                    .zip(&self.leaves)
+                    .zip(&leaf_codes)
+                {
+                    let Some(leaf) = leaves.get(*li) else {
+                        continue;
+                    };
+                    add_row(acc, leaf.agg, read, codes, i, &mut vals);
+                }
+            }
+            start += len;
+        }
+        (top, more)
     }
 }
 
@@ -4631,6 +5625,78 @@ fn each_once(spec: &[(usize, bool)]) -> Vec<(usize, bool)> {
         }
     }
     order
+}
+
+/// Per column of `cols` (table, column, its data, descending): its codes ranked in the order
+/// [`finish_data`] sorts its values by ([`Ranked`]). `None` when that order is not strict (two
+/// values sort as equal) or the ranks of every column do not fit a key.
+fn rank_columns(ctx: &mut Ctx<'_>, cols: &[(String, String, Arc<ColData>, bool)]) -> Option<Vec<Ranked>> {
+    let (ranked, strict) = rank_classes(ctx, cols)?;
+    strict.then_some(ranked)
+}
+
+/// [`rank_columns`] when values may tie: the codes of values that sort as equal share a rank
+/// (the code of a rank is then one of them), and whether no two values of a column tie. `None`
+/// when the ranks of every column do not fit a key.
+fn rank_classes(
+    ctx: &mut Ctx<'_>,
+    cols: &[(String, String, Arc<ColData>, bool)],
+) -> Option<(Vec<Ranked>, bool)> {
+    let mut ranked: Vec<Ranked> = Vec::with_capacity(cols.len());
+    let mut strict = true;
+    let mut span: u128 = 1;
+    for (t, c, data, desc) in cols {
+        let card = data.values.len().max(1);
+        let card32 = u32::try_from(card).ok()?;
+        let outs: Vec<Out> = (0..card)
+            .map(|code| match data.values.get(code) {
+                Some(CellValue::Null) | None => Out::Blank,
+                Some(v) => Out::Cell(v.clone()),
+            })
+            .collect();
+        let by = sort_by_map(ctx, t, c);
+        let keys: Vec<(u8, f64, String)> = outs
+            .iter()
+            .map(|o| match &by {
+                Some(map) => sort_key(
+                    &out_key(o)
+                        .and_then(|k| map.get(&k).cloned())
+                        .unwrap_or_else(|| o.clone()),
+                ),
+                None => sort_key(o),
+            })
+            .collect();
+        let blank = (0, 0.0, String::new());
+        let key_of = |code: u32| keys.get(code as usize).unwrap_or(&blank);
+        let mut codes: Vec<u32> = (0..card32).collect();
+        codes.sort_by(|a, b| compare_keys(key_of(*a), key_of(*b)));
+        // values that sort as equal share a rank
+        let mut rank = vec![0u32; card];
+        let mut r = 0u32;
+        let mut prev: Option<u32> = None;
+        for code in &codes {
+            if let Some(p) = prev {
+                if compare_keys(key_of(p), key_of(*code)).is_eq() {
+                    strict = false;
+                } else {
+                    r = r.saturating_add(1);
+                }
+            }
+            prev = Some(*code);
+            if let Some(slot) = rank.get_mut(*code as usize) {
+                *slot = r;
+            }
+        }
+        if *desc {
+            codes.reverse();
+            for x in &mut rank {
+                *x = r.saturating_sub(*x);
+            }
+        }
+        span = span.checked_mul(card as u128)?;
+        ranked.push((rank, codes, outs));
+    }
+    Some((ranked, strict))
 }
 
 /// The keys of rows `start..start + keys.len()` (`codes` as long, a scratch): each row's ranks
@@ -4938,6 +6004,28 @@ pub(crate) fn set_row_by_row_first(on: bool) {
     ROW_BY_ROW_FIRST.with(|c| c.set(on));
 }
 
+/// Lowers the general evaluator's combinations cap to `cap` and an export's time budget for
+/// evaluating its groups to `deadline` on this thread (tests of the paths past them); `None`
+/// restores each.
+#[cfg(test)]
+pub(crate) fn set_export_caps(cap: Option<usize>, deadline: Option<Duration>) {
+    general::set_candidates_cap(cap);
+    general::first::set_deadline(deadline);
+}
+
+/// The evaluator order in the viewer's result keys: a result computed one way is not read back
+/// for the other, so a test comparing the two in one session compares them, not the cache.
+#[cfg(test)]
+fn evaluator_key() -> u8 {
+    u8::from(ROW_BY_ROW_FIRST.with(std::cell::Cell::get))
+}
+
+/// Outside tests nothing picks the order: it follows from the visual, the model and the limits.
+#[cfg(not(test))]
+fn evaluator_key() -> u8 {
+    0
+}
+
 /// A visual's values grouped by its columns: through the storage engine first (the general
 /// evaluator, `SUMMARIZECOLUMNS` over the visual's fields and filters, whose aggregations are
 /// grouped scans over the columns' codes, as `dax.evaluate` answers), else the row-by-row
@@ -4998,7 +6086,25 @@ fn grid(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>) -> Result<Grid, Fail> {
         Err(Fail::Unsupported(r)) if r == crate::CANCELLED => return unsupported(r),
         Err(e) => e,
     };
-    match (storage, row_by_row(ctx, v, q)) {
+    let by_row = row_by_row(ctx, v, q);
+    // an export past the general evaluator's combinations or work (every group evaluated) that
+    // the row-by-row evaluator cannot compute (its measures, its cap): the general evaluator's
+    // values for its first rows only
+    let past_cap = matches!(&storage, Fail::Unsupported(r)
+        if r.ends_with(general::CANDIDATES_CAP) || r == general::WORK_CAP);
+    let by_row_refused = match &by_row {
+        Err(Fail::Unsupported(_)) => true,
+        Err(Fail::Miss(Miss::Error(m))) => m.ends_with(ROW_CAP) || m.ends_with(GROUP_CAP),
+        _ => false,
+    };
+    if ctx.limits.top_rows
+        && past_cap
+        && by_row_refused
+        && let Some(g) = general::first::first_rows(ctx, v, q)?
+    {
+        return Ok(g);
+    }
+    match (storage, by_row) {
         (_, Ok(g)) => Ok(g),
         // what the row-by-row evaluator says of the data, as before it came second
         (Fail::Miss(_), Err(Fail::Miss(m))) => Err(Fail::Miss(m)),
@@ -5040,10 +6146,51 @@ fn evaluate(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>) -> Result<Grid, Fail> 
     {
         return unsupported("calculation groups (general evaluator)");
     }
+    // The columns a `CALCULATE` filter argument may not name: a filter argument there replaces
+    // the context's filters on its column instead of narrowing the rows kept, so the row-by-row
+    // evaluator would not give the visual's values. They are the visual's grouping columns, the
+    // columns the outer filters name, and the relationships' key columns (a group's filter
+    // reaches those through its relationship).
+    let mut blocked_names: Vec<(&str, &str)> = Vec::new();
+    for b in &v.fields {
+        if let FieldRef::Column { table, column } = &b.field {
+            blocked_names.push((table, column));
+        }
+    }
+    for item in q.filters {
+        match item {
+            Item::Cond(c) => {
+                for o in c.operands() {
+                    if let Operand::Col { table, column } = o {
+                        blocked_names.push((table, column));
+                    }
+                }
+            }
+            Item::TopN(t) => blocked_names.push((&t.table, &t.column)),
+        }
+    }
+    for r in &model.relationships {
+        if r.is_active {
+            blocked_names.push((&r.from_table, &r.from_column));
+            blocked_names.push((&r.to_table, &r.to_column));
+        }
+    }
     let mut compiler = Compiler {
         model,
         leaves: Vec::new(),
+        keep: Vec::new(),
+        keep_table: None,
+        row: None,
+        blocked: Vec::new(),
     };
+    for (t, c) in blocked_names {
+        if let Ok((t, c)) = compiler.column(t, c) {
+            let key = (t.to_lowercase(), c.to_lowercase());
+            if !compiler.blocked.contains(&key) {
+                compiler.blocked.push(key);
+            }
+        }
+    }
     let mut fields: Vec<Field> = Vec::new();
     let mut columns_json: Vec<Value> = Vec::new();
     let mut group_refs: Vec<(String, String)> = Vec::new();
@@ -5096,7 +6243,9 @@ fn evaluate(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>) -> Result<Grid, Fail> 
                     agg,
                     table: t,
                     column: Some(c.clone()),
-                });
+                    row: None,
+                    keep: Vec::new(),
+                })?;
                 let label = format!("{} of {c}", agg_label(function));
                 (Field::Value(ir), "aggregation", label, dt)
             }
@@ -5129,6 +6278,39 @@ fn evaluate(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>) -> Result<Grid, Fail> 
         });
     }
     let leaves = compiler.leaves;
+    // A value that is not blank where every aggregation is (`COALESCE(SUM(…), 0)`,
+    // `IF(ISBLANK(…), 0, …)`, `SUM(…) + 1`) shows a row for every group, whether its rows give
+    // the aggregations a value or not. The groups are then the combinations of the grouping
+    // columns among the aggregated table's rows, as the general evaluator lists them, when that
+    // table holds every grouping column and has no blank row (no relationship ends on it);
+    // otherwise the general evaluator answers.
+    let no_rows = vec![Out::Blank; leaves.len()];
+    let every_group = match leaves.first() {
+        Some(first)
+            if !group_refs.is_empty()
+                && fields
+                    .iter()
+                    .take(shown)
+                    .any(|f| matches!(f, Field::Value(ir) if eval(ir, &no_rows, &[]) != Out::Blank)) =>
+        {
+            let t = &first.table;
+            let one_table = leaves.iter().all(|l| l.table.eq_ignore_ascii_case(t))
+                && group_refs.iter().all(|(gt, _)| gt.eq_ignore_ascii_case(t));
+            let one = |c: Option<&str>| c.is_some_and(|c| c.eq_ignore_ascii_case("one"));
+            let blank_row = model.relationships.iter().any(|r| {
+                r.is_active
+                    && (r.to_table.eq_ignore_ascii_case(t)
+                        || (r.from_table.eq_ignore_ascii_case(t) && one(r.from_cardinality.as_deref())))
+            });
+            if !one_table || blank_row {
+                return unsupported(
+                    "a value that is not blank where its aggregations are, over a table other than                      the grouping columns' own",
+                );
+            }
+            Some(t.clone())
+        }
+        _ => None,
+    };
     let edges = edges(model);
     let mut ev = Eval {
         ctx,
@@ -5194,20 +6376,24 @@ fn evaluate(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>) -> Result<Grid, Fail> 
         }
     }
     let has_values = fields.iter().take(shown).any(|f| matches!(f, Field::Value(_)));
-    // an export of values that aggregate one table: its first rows, not every group's row
+    // an export of values: its first rows, not every group's row (in any order when the values
+    // aggregate one table, in an order of grouping columns when they aggregate several)
     if ev.ctx.limits.top_rows
         && fields.len() == shown
         && !ev.groups.is_empty()
         && let Some(first) = leaves.first()
-        && leaves.iter().all(|l| l.table.eq_ignore_ascii_case(&first.table))
     {
-        let table = first.table.clone();
+        let one_table = leaves
+            .iter()
+            .all(|l| l.table.eq_ignore_ascii_case(&first.table))
+            .then(|| first.table.clone());
         let n = ev.ctx.limits.rows_per_visual;
         let is_group: Vec<bool> = fields.iter().map(|f| matches!(f, Field::Group(_))).collect();
         // a group's row as the full evaluation below makes it: none for a group no leaf has a
-        // value for, nor for a row whose values are all blank
+        // value for (unless a value is not blank there, `every_group`), nor for a row whose
+        // values are all blank
         let make_row = |vals: &[Out], outs: &[Out], kinds: &[Kind]| -> Option<Vec<Out>> {
-            if outs.iter().all(|o| *o == Out::Blank) {
+            if every_group.is_none() && outs.iter().all(|o| *o == Out::Blank) {
                 return None;
             }
             let mut any_value = false;
@@ -5238,7 +6424,7 @@ fn evaluate(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>) -> Result<Grid, Fail> 
                 kept.extend(make_row(vals, outs, kinds));
                 kept.len() <= n
             };
-            if let Some(every) = ev.first_groups(&table, &spec, &leaves, n, &mut take)? {
+            if let Some(every) = ev.first_groups(&spec, &leaves, n, &mut take)? {
                 return Ok(Grid {
                     columns: columns_json,
                     is_group,
@@ -5250,16 +6436,18 @@ fn evaluate(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>) -> Result<Grid, Fail> 
             }
         }
         // in any other order: every group's values, only the first `n` rows kept
-        let sorter = Sorter::new(ev.ctx, v, &is_group, &group_names);
-        let (rows, total) = ev.best_rows(&table, &leaves, n, &sorter, &make_row)?;
-        return Ok(Grid {
-            columns: columns_json,
-            is_group,
-            groups: group_names,
-            rows,
-            ignored,
-            total: Total::Counted(total),
-        });
+        if let Some(table) = one_table {
+            let sorter = Sorter::new(ev.ctx, v, &is_group, &group_names);
+            let (rows, total) = ev.best_rows(&table, &leaves, n, &sorter, &make_row)?;
+            return Ok(Grid {
+                columns: columns_json,
+                is_group,
+                groups: group_names,
+                rows,
+                ignored,
+                total: Total::Counted(total),
+            });
+        }
     }
 
     // group key → leaf values
@@ -5273,8 +6461,8 @@ fn evaluate(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>) -> Result<Grid, Fail> 
     };
     if ev.groups.is_empty() {
         push_key(&mut rows, 0);
-    } else if let Some(base) = &base {
-        let tg = ev.table_groups(base)?;
+    } else if let Some(t) = base.as_ref().or(every_group.as_ref()) {
+        let tg = ev.table_groups(t)?;
         for k in &tg.keys {
             push_key(&mut rows, *k);
         }
@@ -5494,7 +6682,7 @@ fn finish_data(
     let total = match grid.total {
         Total::All => Some(grid.rows.len()),
         Total::Counted(n) => Some(n.max(grid.rows.len())),
-        Total::Over(_) => None,
+        Total::Over(_) | Total::Stopped(_) => None,
     };
     let truncated = total.is_none_or(|t| t > cap);
     let nth = |f: &FieldRef, k: usize| {
@@ -5541,6 +6729,10 @@ fn finish_data(
     o.insert("total_rows".into(), json!(total));
     if let Total::Over(n) = grid.total {
         o.insert("total_rows_over".into(), json!(n));
+    }
+    // an export stopped at its time budget: the rows made until then
+    if let Total::Stopped(d) = grid.total {
+        o.insert("stopped_after_s".into(), json!(d.as_secs()));
     }
     if !styles.is_empty() {
         o.insert("cell_styles".into(), Value::Array(styles));

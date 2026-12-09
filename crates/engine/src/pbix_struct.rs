@@ -29,7 +29,7 @@
 use std::path::Path;
 
 use bicraft_data::csv::{CsvOptions, read_csv};
-use bicraft_data::{Culture, DataType, TableData};
+use bicraft_data::{Chunk, Culture, DataType, TableData, Values};
 use bicraft_model::{Column, Partition, SemanticModel, Table};
 use bicraft_opc::Package;
 use bicraft_pbix::structural::{
@@ -856,7 +856,7 @@ fn literal_data(
                  or table.import",
                 crate::datasrc::describe(&e, root)
             ),
-            LoadError::Source(e) => crate::datasrc::describe(&e, root),
+            LoadError::Source(e) => crate::m_error_context::load_failure(&e, expr, &opts, root),
             LoadError::Rows(e) => e,
         })?;
         return Ok(Some((rows, stored_cols(m, true, cols)?, Vec::new())));
@@ -910,18 +910,13 @@ fn load_m_coded(
     opts: &bicraft_data::SourceOptions,
 ) -> Result<(usize, Cols), LoadError> {
     let name = t.name.clone();
-    let chunk_of = |m: &mut SemanticModel, data: TableData, all: &mut Cols, rows: &mut usize| {
-        let result = data
-            .into_columns()
-            .into_iter()
-            .map(|c| (c.name, Some(c.data_type), c.values))
-            .collect();
-        let (n, cols) = calculated_table_at(m, &name, result, &[], *rows)?;
+    let chunk_of = |m: &mut SemanticModel, data: Chunk, all: &mut Cols, rows: &mut usize| {
+        let (n, cols) = chunk_at(m, &name, data, *rows)?;
         let total = rows.saturating_add(n);
         if total > MAX_ROWS {
             return Err(format!("more than {MAX_ROWS} rows"));
         }
-        append_cols(all, coded(cols)?)?;
+        append_values(all, cols)?;
         *rows = total;
         Ok::<(), String>(())
     };
@@ -929,13 +924,13 @@ fn load_m_coded(
     let mut rows = 0usize;
     let mut failed: Option<String> = None;
     let outcome = {
-        let mut sink = |data: TableData| -> Result<(), bicraft_data::Error> {
+        let mut sink = |data: Chunk| -> Result<(), bicraft_data::Error> {
             chunk_of(m, data, &mut all, &mut rows).map_err(|e| {
                 failed = Some(e);
                 bicraft_data::Error::LimitExceeded("the rows could not be stored".into())
             })
         };
-        bicraft_data::m::load_m_chunked(expr, opts, &mut sink)
+        bicraft_data::m::load_m_chunks(expr, opts, &mut sink)
     };
     if let Some(e) = failed {
         return Err(LoadError::Rows(e));
@@ -944,14 +939,14 @@ fn load_m_coded(
         bicraft_data::m::Chunked::Streamed { columns, .. } => {
             if all.is_empty() {
                 // no rows: the columns from the empty table
-                chunk_of(m, columns, &mut all, &mut rows).map_err(LoadError::Rows)?;
+                chunk_of(m, columns.into(), &mut all, &mut rows).map_err(LoadError::Rows)?;
             }
         }
         bicraft_data::m::Chunked::Whole(data) => {
             // evaluated whole: whatever chunks came first are void
             all.clear();
             rows = 0;
-            chunk_of(m, data, &mut all, &mut rows).map_err(LoadError::Rows)?;
+            chunk_of(m, data.into(), &mut all, &mut rows).map_err(LoadError::Rows)?;
         }
     }
     for (_, c) in &mut all {
@@ -959,6 +954,99 @@ fn load_m_coded(
     }
     Ok((rows, all))
 }
+
+/// [`calculated_table_at`] of a chunk of an `m` partition's rows onto `name`'s declared data
+/// columns (`bicraft_data::conform_chunk`): the same values, types and errors, a packed column
+/// kept packed and a coded one converted by its distinct values.
+fn chunk_at(
+    m: &mut SemanticModel,
+    name: &str,
+    chunk: Chunk,
+    first_row: usize,
+) -> Result<(usize, Vec<(String, Values)>), String> {
+    if chunk.row_count() > MAX_ROWS {
+        return Err(format!("more than {MAX_ROWS} rows"));
+    }
+    let t = find_table(m, name).ok_or_else(|| format!("table '{name}' is not in the model"))?;
+    let data_cols: Vec<Column> = t
+        .columns
+        .iter()
+        .filter(|c| c.expression.is_none() && !is_row_number(c))
+        .cloned()
+        .collect();
+    if data_cols.is_empty() {
+        // columns declared from the data: as a calculated table's
+        let result = chunk
+            .into_table()
+            .map_err(|e| e.to_string())?
+            .into_columns()
+            .into_iter()
+            .map(|c| (c.name, Some(c.data_type), c.values))
+            .collect();
+        let (n, cols) = calculated_table_at(m, name, result, &[], first_row)?;
+        return Ok((n, cols.into_iter().map(|(n, v)| (n, Values::Cells(v))).collect()));
+    }
+    // A chunk's cells fit its column types, so `normalize` leaves them as they are.
+    let conformed = bicraft_data::conform_chunk(chunk, &data_cols).map_err(|e| match e {
+        bicraft_data::Error::Value { row, column, message } => bicraft_data::Error::Value {
+            row: row.saturating_add(first_row),
+            column,
+            message,
+        }
+        .to_string(),
+        e => e.to_string(),
+    })?;
+    let rows = conformed.row_count();
+    let cols = conformed
+        .into_columns()
+        .into_iter()
+        .map(|c| (c.name, c.values))
+        .collect();
+    Ok((rows, cols))
+}
+
+/// Appends `more` (the next rows of the same columns) to `all` (empty: the columns of `more`),
+/// each column on a thread of its own when the rows are many.
+fn append_values(all: &mut Cols, more: Vec<(String, Values)>) -> Result<(), String> {
+    if all.is_empty() {
+        *all = more
+            .iter()
+            .map(|(n, _)| (n.clone(), CodedColumn::default()))
+            .collect();
+    }
+    let rows = more.first().map_or(0, |(_, v)| v.len());
+    let mut by_column: Vec<Option<Values>> = all.iter().map(|_| None).collect();
+    for (name, values) in more {
+        let slot = all
+            .iter()
+            .position(|(n, _)| *n == name)
+            .and_then(|i| by_column.get_mut(i))
+            .ok_or_else(|| format!("column `{name}` not in the first rows"))?;
+        *slot = Some(values);
+    }
+    let pairs = all
+        .iter_mut()
+        .zip(by_column)
+        .filter_map(|((_, column), values)| values.map(|v| (column, v)));
+    if rows < PARALLEL_APPEND {
+        for (column, values) in pairs {
+            values.append_to(column).map_err(|e| e.to_string())?;
+        }
+        return Ok(());
+    }
+    std::thread::scope(|s| {
+        let handles: Vec<_> = pairs
+            .map(|(column, values)| s.spawn(move || values.append_to(column).map_err(|e| e.to_string())))
+            .collect();
+        handles.into_iter().try_for_each(|h| {
+            h.join()
+                .unwrap_or_else(|_| Err("a column could not be stored".into()))
+        })
+    })
+}
+
+/// The rows of a chunk from which its columns are appended each on a thread of its own.
+const PARALLEL_APPEND: usize = 1 << 16;
 
 /// [`literal_data`] of a table of several partitions: each `m` partition's query runs on its
 /// own; the rows are concatenated in partition order.
@@ -1002,7 +1090,7 @@ fn partitioned_data(
             LoadError::Source(other) => format!(
                 "partition `{}`: {}",
                 p.name,
-                crate::datasrc::describe(&other, root)
+                crate::m_error_context::load_failure(&other, expr, &opts, root)
             ),
             LoadError::Rows(e) => format!("partition `{}`: {e}", p.name),
         })?;
@@ -1334,8 +1422,8 @@ fn import_source(
             let loaded = if connectors.is_empty() {
                 // The rows are only counted (the save loads them again): a CSV file on the fast
                 // path is read region by region and never held whole.
-                let mut ignore = |_: TableData| -> Result<(), bicraft_data::Error> { Ok(()) };
-                bicraft_data::m::load_m_chunked(&m, &opts, &mut ignore).map(|r| match r {
+                let mut ignore = |_: Chunk| -> Result<(), bicraft_data::Error> { Ok(()) };
+                bicraft_data::m::load_m_chunks(&m, &opts, &mut ignore).map(|r| match r {
                     bicraft_data::m::Chunked::Streamed { columns, rows } => (columns, rows),
                     bicraft_data::m::Chunked::Whole(data) => {
                         let rows = data.row_count();

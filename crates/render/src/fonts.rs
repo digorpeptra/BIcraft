@@ -245,13 +245,13 @@ impl LoadedFace {
     /// applies them. Glyph ids with their advance and offsets, in ems, and cluster (byte offset in
     /// `text`); `None` when the face's layout tables cannot be read.
     fn shape(&self, text: &str) -> Option<Vec<(u16, f32, f32, f32, usize)>> {
-        let face = self.face()?;
-        let data = harfrust::ShaperData::new(&face);
-        let shaper = data.shaper(&face).build();
-        let mut buf = harfrust::UnicodeBuffer::new();
-        buf.push_str(text);
-        buf.guess_segment_properties();
-        let out = shaper.shape(buf, harfrust::ShapeOptions::new());
+        let blob: Arc<dyn AsRef<[u8]> + Send + Sync> = self.data.clone();
+        let font = harfrust::Font::new(harfrust::font::Blob::from(blob), self.index)?;
+        let shaper = harfrust::ShaperFont::new(&font);
+        let mut out = harfrust::Buffer::new();
+        out.push_str(text);
+        out.guess_segment_properties();
+        harfrust::shape(&shaper, &mut out, harfrust::ShapeOptions::new()).ok()?;
         let k = 1.0 / self.upem;
         Some(
             out.glyph_infos()

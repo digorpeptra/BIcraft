@@ -1080,6 +1080,19 @@ item against `ROADMAP.md` before you start on it.
   [formats/pbir.md](../formats/pbir.md) "Show value as".
 - **Effort.** S.
 
+### G131. Q&A setup and linguistic schema (2026-12-02, closed 2026-12-05)
+
+- **Status.** Closed 2026-12-05, not pursued by the maintainers' decision: Q&A is retired from
+  Desktop and the Service (Microsoft's announcement, December 2025), so new Q&A commands would
+  serve a feature on its way out. Before that it was P3 because Desktop 2.160 shows that Q&A retires in February 2027. Synonyms are
+  written (`model.set_properties`, the model culture's Q&A schema).
+- **Left.** The Q&A language (English, Spanish preview) and the linguistic schema's view, import
+  and export as commands; Q&A setup's teach and suggest pages. Answering questions is not a
+  goal.
+- **Effort.** S.
+- **Kept.** A culture's linguistic schema is still read and written unchanged with the model
+  (TMDL, TMSL and PBIX), and synonyms stay editable.
+
 ### G134. Fuzz coverage of the M evaluator and two connectors (2026-12-02, closed 2026-12-02)
 
 - **Status.** Closed 2026-12-02. Opened while writing [threat-model.md](../threat-model.md). Hardening, no known
@@ -1473,3 +1486,498 @@ item against `ROADMAP.md` before you start on it.
 - **Left, not part of this gap.** The search reads DAX as text: a match inside a string or a
   comment is replaced too (the preview shows it). An expression that was already invalid and is
   changed is refused like a new error (pass `force` or untick it).
+
+### G143. Duration columns read as numbers (2026-12-03, closed 2026-12-05)
+
+- **Status.** Closed 2026-12-05; found while closing G122.
+- **Left.** An M `duration` column loads as a decimal number of days (as a column of the model
+  holds it), and the loaded table kept no trace of its M type (only date and time columns kept
+  theirs, `TableData::date_kind`). So `query.preview` and `query.profile` showed it as `double`,
+  its histogram was a number histogram in days, and the editor's number filters and a histogram
+  range on it wrote `[C] >= 1.5`, which M refuses for a duration (a duration compared with a
+  number). Keep the M duration type with the loaded columns (as the date kinds are kept, in every
+  load path), show it in the preview, and write `#duration` literals in filters on such columns.
+- **Effort.** S.
+- **Done (2026-12-05).** `DateKind` has a `Duration` variant, kept by `TableData::date_kind` in
+  every load path that kept the date kinds (typed `#table`, `Table.TransformColumnTypes`, typed
+  `Table.AddColumn` and `Table.RenameColumns` through `coltypes`, the evaluator's table, the CSV,
+  Excel, Parquet, JSON and connector fast paths, and `Table.Schema` in a schema refresh). The
+  stored values are unchanged: a duration is still a `double` number of days. `query.preview`
+  and `query.profile` give the column `date_kind: "duration"` (the profile's columns and its
+  `column` profile, not only the preview), while its `data_type` stays `double` and its
+  histogram stays the number histogram in days. `query.apply_step` reads the column types at
+  the step it inserts after (the same static type declarations) and writes numbers on a
+  duration column as `#duration(...)` literals in `filter_rows` (both conditions) and
+  `filter_values`, so the editor's number filter, filter-menu value list and histogram range
+  evaluate; `{"duration": days}` is accepted as an explicit value, and the settings gear reads
+  the literal back as its days. Number columns are unchanged. Tests (seen red first: no
+  `date_kind`, and the filter step wrote `[D] >= 1.5`, which fails to evaluate):
+  `crates/data/src/m/tests_check.rs` (duration declarations),
+  `crates/data/src/m/tests.rs` (durations load as days and keep the type),
+  `crates/data/src/m/tests_transform_more.rs` (durations in filters write `#duration`, negative
+  and out of range), `crates/engine/src/query_transforms_tests.rs` (preview, number filter,
+  histogram range, value list, settings read back, explicit value) and
+  `crates/engine/src/query_profile_tests.rs` (profile shows the duration and a histogram range
+  filters the step).
+
+### G140. Power Query editor at 10 M rows (2026-12-02, closed 2026-12-06)
+
+- **Status.** Closed 2026-12-06. The preview of a query's last step after a `Table.Sort` took
+  5.08 s from a 1 M-row CSV file, 6.72 s from PostgreSQL at 1 M rows and 75.0 s with 5.64 GB at
+  10 M rows; a full column profile takes 4.63 s (CSV) and 3.18 s (PostgreSQL) at 1 M rows,
+  33.9 s and 3.36 GB at 10 M (measured, [benchmarks.md](../benchmarks.md#recent-features-2026-12-02)).
+  The first and edited steps preview in 0.03–0.12 s.
+- **Fixed on 2026-12-03.** The first rows of a sort keep the best `n` rows while the rows go by
+  (a bounded heap, ties in input order) instead of ordering every row, and a `Table.AddColumn`
+  under the sort whose column the sort does not name runs after it on those rows only
+  (`crates/data/src/m/eval/prefix.rs`, `lib::table::top_rows`). With a connector allowed, the
+  first-rows evaluation now runs too, taking exact row counts only and folding the row limit
+  into a remote table, also with the privacy firewall on (the default; each binding read for its
+  first rows is a firewall step, so the same requests are refused): the editor's last step on PostgreSQL becomes one query with the filter,
+  `ORDER BY "Montant" DESC NULLS LAST` and `LIMIT 1001` (the server runs it in 0.07 s at 1 M
+  rows and 0.37–0.67 s at 10 M, timed with `psql`; the bench case through BIcraft was not rerun,
+  the bench role's credentials were not available to the agent). `editor.csv.last` at 1 M rows:
+  4.66 s (4.41–4.84 s), peak 0.91 GB, against 5.08 s and 1.28 GB (indicative, 5 runs): the
+  rest is the evaluator reading the CSV file, typing and filtering every row in M values.
+  [formats/data-sources.md](../formats/data-sources.md) *First rows only* and *Query folding*.
+- **Done (2026-12-06).**
+  - **A sort over a CSV file** reads the file in regions of 8 MiB and runs each region's rows
+    through the row-wise steps under the sort (filter, added, typed, renamed and removed
+    columns) into the same bounded heap (`crates/data/src/m/eval/stream.rs`,
+    `lib::table::TopRows`): the region is parsed by `Csv.Document` itself, so its values are the
+    whole evaluation's M values (error values stay error values, not the fast CSV path's typed
+    cells), it starts at a record boundary of the file's dialect (`QuoteStyle` included, so a
+    quoted line break is not cut), and the file's first record is put before each region's rows
+    when the first step promotes the headers, so the columns keep the file's names. A CSV file
+    larger than `max_bytes` now previews after a sort, and the memory is the heap's and one
+    region's (a UTF-16 file, or a file whose rows do not decode a region at a time, keeps the
+    whole read). Any other step under the sort keeps the whole read, capped as before. Tests, both
+    seen red first (refused at the byte cap with streaming turned off):
+    `the_first_rows_of_a_sort_of_a_csv_file_are_those_of_the_whole_read`
+    (`crates/data/src/m/tests_prefix.rs`: a filter, an added column, a type change with a
+    conversion error, ascending, descending and tied sorts, the columns named by the file's
+    first record, a quoted line break inside a field — each compared with the whole evaluation,
+    error values included) and `a_sorted_step_of_a_csv_file_over_the_byte_cap_previews`
+    (`crates/data/src/m/tests_large.rs`).
+  - **A database query's full profile** streams through `Source::fetch_chunked`, as the refresh
+    reads it (`load_m_streamed_counting`, `fastremote::value`): the rows are counted column by
+    column as the source sends them and never held, where a folded query used to build its whole
+    table first (3.36 GB at 10 M rows). Test `a_connectors_full_profile_streams_in_chunks`
+    (`crates/data/src/m/tests_connect.rs`, seen red first: the sink got the whole evaluation as
+    one chunk) requires the fake connector's two chunks, and the same rows, columns and error
+    counts as the whole evaluation.
+  - Measured 2026-12-06, indicative (5 runs at 1 M rows, 3 at 10 M), with other agents' builds
+    on the machine:
+    `editor.csv.last` at 1 M rows 4.36 s (4.17–4.60 s), peak 177 MB, against 4.66 s and 0.91 GB
+    on 2026-12-03; the 348 MB, 10 M-row file, refused before, 44.9 s (41.9–45.6 s), peak 173 MB
+    ([benchmarks.md](../benchmarks.md#after-g140-a-sort-over-a-csv-file-2026-12-06)). The
+    database profile was not rerun through BIcraft (the bench role's credentials were not
+    available); the connector test above covers its streaming.
+- **Effort.** M.
+
+### G136. Parquet load speed (2026-12-02, closed 2026-12-07)
+
+- **Status.** Closed 2026-12-07: a Parquet load is faster than DuckDB's on 1 M and 10 M rows.
+  Done in steps on 2026-12-03 (G135's work), twice on 2026-12-06 (the parallel decode, then the
+  typed columns below) and twice on 2026-12-07 (text on several threads, then packed chunks). A
+  1 M-row refresh from `Ventes.parquet` took 1.73 s against 0.72 s from the same rows as CSV;
+  its load phase 1.24 s against 0.28 s (×4.4), peak 0.43 GB against 0.26 GB (measured
+  2026-12-02, [benchmarks.md](../benchmarks.md#recent-features-2026-12-02)). Since 2026-12-03 a
+  query that is `Parquet.Document` of a file, with or without one `Table.TransformColumnTypes`
+  step, takes a fast path (`crates/data/src/m/fastparquet.rs`,
+  [formats/parquet.md](../formats/parquet.md) *Large files*): no M row per record, row group by row
+  group into the refresh's sink. Indicative, one machine shared with another agent: 1 M rows
+  1.36 s, load 0.85 s, peak 0.25 GB; 10 M rows 13.5 s, load 9.8 s, peak 1.28 GB (CSV 7.5 s,
+  1.27 GB).
+- **Done (2026-12-06, parallel decode).** The reader decodes a row group's columns each on a thread of its own,
+  the next row group is read and decoded on a thread of its own while the current one is
+  converted, and the fast path converts the columns on their own threads; the columns decoded at the same time charge one shared text budget. Plain integers,
+  doubles, texts, dates and currencies (a `DECIMAL` of at most 4 decimals) load straight into
+  the cell, without an M value; an uncompressed page is no longer copied, a page whose
+  definition levels are all defined skips the per-value interleaving, and bit-packed groups of
+  8 values are unpacked from one read. Tests
+  `a_parallel_parquet_load_keeps_the_rows_in_order` (each row group's chunk at its place across
+  three groups, nulls and every converted type, the fast path's table equal to `Table.Buffer`'s)
+  and the extended `a_parquet_file_with_a_type_step_streams_with_the_evaluator_values`, both
+  seen red first against a swapped row group and a wrong decimal. Measured with
+  `cargo run --release -p bicraft-data --example parquet_load_bench -- [ROWS] [DIR]`, 3 runs,
+  medians, indicative (this machine while other agents built): 1 M rows load 0.178 s
+  (0.159–0.184 s) against 0.747 s before the change, CSV 0.192 s; 10 M rows load 0.912 s
+  (0.881–0.917 s) against 1.688 s, CSV 1.862 s; the reader alone 0.124 s and 1.111 s. The fast
+  path is now faster than the CSV one on these rows.
+- **Done (2026-12-06, typed columns).** `bicraft_parquet::Reader::read_group_typed` decodes a
+  column chunk straight into typed buffers (`ColumnValues`: integers, doubles, dates, times,
+  timestamps, decimals and bytes, with a validity mask), so no `bicraft_parquet::Value` is built
+  per cell; text is `TextValues`, a dictionary decoded once and one `u32` code per row when the
+  chunk has a dictionary page, or the rows' bytes in one buffer with the start of each for plain
+  pages. The fast path converts those buffers straight into the loaded cells. Two row groups are
+  decoded, converted and built into a chunk at once when a group's columns leave cores free
+  (`fastparquet::group_threads`, one reader per worker, a window of one group per worker plus
+  the one handed over); the chunks go to the sink in the file's order, and at most three row
+  groups are held (two being decoded and converted and the one handed over; two without a
+  sink, which keeps the rows). The typed path charges the same text budget as the `Value` decode: a dictionary's
+  entries once plus one text per row for a dictionary-encoded page, and each value once for a
+  plain page. Tests: the typed twin
+  `every_encoding_codec_and_page_version_decodes_to_the_same_typed_columns` (every physical
+  type, encoding, codec, page version and null pattern: the typed values equal the `Value`
+  decode's, dictionary text as a dictionary and plain text as offsets and bytes),
+  `a_wide_decimal_decodes_to_the_same_typed_values_in_every_page`,
+  `plain_text_and_a_wide_decimal_load_as_the_evaluator_makes_them`, and typed assertions in
+  `caps_are_enforced` and `columns_decoded_in_parallel_share_one_text_total`; each seen red
+  first (a changed integer, an uncharged page's text, a wide decimal's row across pages, a date
+  off by a day, and chunks taken in the order the threads finish). Measured with
+  `cargo run --release -p bicraft-data --example parquet_load_bench -- [ROWS] [DIR]`, 3 runs,
+  medians, indicative, same machine: 1 M rows load 0.121 s (0.120–0.137 s across four
+  rounds; the typed reader alone 0.031 s), 10 M rows load 0.582 s (0.574–0.631 s; the typed
+  reader alone 0.31 s, the `Value` reader 1.03 s), against 0.165 s and 0.908 s before this
+  stage. A review on 2026-12-07 fixed three faults of this stage, each with a test seen red first:
+  a row group that failed (or needed the evaluator) while the other worker waited for room left
+  that worker waiting and the load hung (`a_failing_row_group_stops_a_parallel_parquet_load`);
+  a `DELTA_BYTE_ARRAY` text page was built without a budget, so a page of long repeated
+  prefixes could build far more text than the cap before it was refused, and plain pages'
+  charge was untested (`a_text_column_charges_the_typed_decode_as_the_value_decode`); a
+  dictionary-encoded page without values was refused where the `Value` decode reads blanks
+  (`an_all_blank_dictionary_page_without_values_decodes_to_blanks`).
+- **Done (2026-12-07, text on several threads).** A text column loaded straight (declared text,
+  no type step) of at least 65 536 rows is made row range by row range on several threads
+  (`fastparquet::parallel_text`), and with a sink each worker builds the chunk the sink takes
+  (`fastload::table`, its type checks included) instead of the main thread. Tried and dropped
+  because they lost: four row groups at once instead of two (10 M rows 0.55–0.59 s against
+  0.52–0.55 s: more threads making text slow the main thread's frees), and the text split on 2
+  or 10 threads instead of 5. Tests: `a_parallel_parquet_load_keeps_the_rows_in_order` now also
+  checks each chunk's date kinds (seen red when the worker built the chunk without them); the
+  parallel text path is the one the existing tests take (in tests from 64 rows), seen red with a
+  row range shifted by one. Measured with the bench above, medians of 3 runs, indicative, same
+  machine: 1 M rows load 0.091–0.106 s across five rounds (0.119 s before this step), 10 M rows
+  0.52–0.55 s (0.586 s before).
+- **Done (2026-12-07, packed chunks).** The chunk a refresh takes may hold packed columns
+  (`bicraft_data::Chunk`, `Values`; `bicraft_data::m::load_m_chunks`, which the refresh calls):
+  the Parquet fast path's workers hand a text column read as a dictionary as its distinct values
+  and one code per row (`CodedColumn::extend_dictionary` looks each dictionary entry up once,
+  when a row first uses it, and moves it in), and whole numbers, doubles, dates and a currency's
+  exact ten-thousandths as one machine number per row with a blank flag (moved without a copy
+  when no row is blank); a column with a row the typed path does not load straight stays one
+  cell per row. The refresh maps a chunk onto the model's columns with
+  `bicraft_data::conform_chunk` (`conform`'s lookup and conversions; a coded column converted by
+  its distinct values, an error named at the first row holding a failing value) and appends
+  each column to its coded column on a thread of its own (`pbix_struct::chunk_at`,
+  `append_values`). With the thread that takes the chunks almost idle, a packed load takes up to
+  five row groups at once (`fastparquet::group_threads`: 0.214 s with two, 0.166 s with five,
+  0.163 s with six at 10 M rows). Every other path is unchanged: CSV, Excel, JSON and database
+  chunks arrive as cells, and `load_m_chunked`, the column profile and the editor take one cell
+  per row. Tests: `packed_parquet_chunks_hold_the_rows_of_the_cell_chunks` (each packed form,
+  blanks, date kinds, chunk by chunk equal to the cell chunks and end to end to `Table.Buffer`'s
+  table; seen red with a date off by a day and with blank rows given their dictionary code) and
+  `packed_chunks_map_onto_the_columns_as_their_cells` (packed chunks against the cell mapping
+  over two chunks, conversions to other types, one source read by several columns, a missing
+  source, the same error at the same table row; seen red with the row offset dropped and with a
+  currency column kept as is under a double column); the caps tests pass unchanged (the reader
+  charges the text budget before anything is packed). Measured with
+  `cargo run --release -p bicraft-data --example parquet_load_bench -- [ROWS] [DIR]` (`parquet
+  load` is now the refresh's packed load; `parquet load (cells)` the one-cell-per-row load),
+  medians of 3 runs, two rounds, indicative, this machine: 1 M rows 0.042–0.044 s (cells
+  0.092–0.096 s), 10 M rows 0.163–0.174 s (cells 0.53–0.56 s). DuckDB 1.4.1 on the same files
+  the same afternoon (`CREATE TABLE t AS SELECT * FROM read_parquet(…)`, its CLI's timer, six
+  runs): 0.087–0.097 s and 0.166–0.207 s. BIcraft's load is faster than DuckDB's on both files.
+  A full refresh (`bicraft-cli refresh` of a PBIX whose one table reads the 10 M file, the six
+  columns declared, three runs of each binary interleaved): 9.84–10.55 s against 13.01–13.99 s
+  before this stage, its load phase 1.58–1.72 s against 4.82–5.02 s; peak working set 3.79 GB
+  both (reached while encoding, which now takes most of the refresh).
+- **Before this stage (2026-12-07).** DuckDB 1.4.1 (`CREATE TABLE t AS SELECT * FROM
+  read_parquet(…)`, its CLI's timer, 20
+  threads, five runs, the same files on the same machine, 2026-12-07, indicative): 0.097–0.119 s
+  on the 1 M file, 0.155–0.215 s on the 10 M one. BIcraft is about level at 1 M and ×2.9 slower
+  at 10 M. Where the 10 M load goes (timers in a scratch build): the main thread spends about
+  0.44 s of 0.6 s in the sink, which drops each chunk, and almost all of that is freeing the
+  text cells, one `String` per row (14–46 ms per million rows, the slow end while the workers
+  allocate the next group's); the workers' decode (about 35 ms per group) and conversion are
+  off that path. With the text cells removed (a scratch build that codes the dictionary instead,
+  not a correct load) the 10 M load still takes 0.27–0.33 s: the chunks hold 32 bytes per cell
+  (`CellValue`), 1.9 GB written for 10 M rows of six columns. Beating DuckDB at 10 M therefore
+  needs chunks whose columns are not one `CellValue` per row: a text column as its distinct
+  values and codes (`bicraft_vertipaq::coded::CodedColumn`, which the refresh builds anyway),
+  numbers as typed arrays, through the chunked load's API (`m::load_m_chunked`) and the
+  refresh's mapping of a chunk onto the model's columns (`pbix_struct::calculated_table_at`,
+  `bicraft_data::conform`, both per value today; a coded column can be mapped by its distinct
+  values with `CodedColumn::map_distinct`). Changing `CellValue::Text` itself touches 74 files.
+  Polars was not installed, so not measured.
+- **Effort.** M.
+
+### G139. Database refresh time and memory (2026-12-02, closed 2026-12-07)
+
+- **Status.** Closed 2026-12-07: the load phase is within 1.5× of the time the server takes to
+  send the rows, from both databases. Partly fixed 2026-12-03. A 10 M-row refresh took 28.0 s and 4.71 GB from
+  PostgreSQL, 23.3 s and 3.68 GB from MySQL, against 7.5 s and 1.27 GB from the same rows as CSV
+  (measured, [benchmarks.md](../benchmarks.md#recent-features-2026-12-02)). The load phase was
+  25.1 s from PostgreSQL and 20.0 s from MySQL; the encoding (2.7 s) and the write are the same
+  as from CSV.
+- **Done (2026-12-03).** A query whose value is a folded table not read yet streams into the
+  refresh: the connectors hand the rows over in chunks of 65,536 as they arrive
+  (`Source::fetch_chunked`), each value goes straight into its column with the conversions the
+  evaluator and the load make (a plain number, text or date without building an M value; any
+  other through the general path), and each chunk is coded and dropped
+  (`crates/data/src/m/fastremote.rs`). PostgreSQL decodes data rows in place from one reused
+  message buffer. The table loaded is the evaluator's, error values and the first error
+  included (tests `a_folded_query_streams_into_the_load_chunk_by_chunk`,
+  `rows_stream_in_chunks` of both fake servers, seen red first, and
+  `the_direct_conversion_loads_what_the_general_path_loads`). Measured on 2026-12-03, 3 runs,
+  indicative (other agents were building; the CSV refresh took 9.50 s against 7.52 s on
+  2026-12-02): PostgreSQL 21.25 s and 1.27 GB, MySQL 21.61 s and 1.28 GB, CSV 9.50 s and
+  1.29 GB. The peak is now the CSV one; before the change, the same conditions gave 35.78 s and
+  3.67 GB (PostgreSQL) and 30.60 s and 3.66 GB (MySQL).
+- **Left on 2026-12-03.** The load phase still takes 17.6 s (PostgreSQL) and 17.7 s (MySQL) against 5.6 s from
+  CSV in the same runs: the server sends the rows in about 5.5 s on its own; the rest is decoding
+  each value into a `RemoteValue` (a `String` for every text and decimal) and the row-wise
+  hand-over. Decoding wire values straight into the coded columns, and the binary or
+  compressed transfer of MySQL, would close it. The databases ran on the same machine (WSL2),
+  so their timings include the server's work.
+- **Done (2026-12-07).** Streamed rows reach the refresh as packed columns: the PostgreSQL
+  (text and binary formats) and MySQL (text protocol) connectors decode each value from the
+  message buffer into its column (`Source::fetch_columns`, `connect::ColumnChunks`,
+  `crates/data/src/m/wire.rs`), a text or decimal as the bytes it arrived in, without a
+  `RemoteValue`. A column of a declared type whose values all load as they are goes to the
+  refresh packed (whole numbers, doubles, exact decimals and dates as typed arrays with their
+  blanks; texts and logicals as distinct values and codes, a text looked up by its bytes,
+  `CodedColumn::push_str`); a value that needs the general conversion turns its column into
+  cells for that chunk. The refresh appends a chunk on a thread of its own while the next one
+  is read. The table loaded is the evaluator's (tests `values_written_by_column_load_as_rows_do`,
+  400 random tables against the rows path and the evaluator, a text over the cap included, seen
+  red with the cap loosened; `rows_decoded_into_columns_load_as_the_general_path` of both fake
+  servers, with hostile answers giving the same errors as the rows path, seen red with the
+  connectors handing rows over; `text_pushed_by_reference_codes_as_text_pushed_by_value`, seen
+  red with a different hash; `a_folded_query_streams_into_the_load_chunk_by_chunk` now checks a
+  sink error still stops the read, seen red with the worker's error dropped). A decimal `-0`
+  read as a double now loads as 0, as the evaluator does (seen red in
+  `the_direct_conversion_loads_what_the_general_path_loads`). Measured on 2026-12-07, 10 M rows,
+  3 runs, indicative (another agent's tests were running): PostgreSQL 10.99 s (10.69–11.16 s),
+  load 6.05 s, peak 1.27 GB, against 21.29 s (21.29–21.82 s), load 16.4 s before; MySQL
+  12.76 s (12.51–12.86 s), load 7.95 s, peak 1.27 GB, against 24.31 s (24.29–25.22 s), load
+  19.7 s before ([benchmarks.md](../benchmarks.md#after-g139-2026-12-07)).
+- **Effort.** M.
+
+### G142. Export data at scale (2026-12-02, closed 2026-12-08)
+
+- **Status.** Closed 2026-12-08: an export past the general evaluator's 20,000 combinations is
+  written instead of refused when the visual is grouped by one or several tables' columns in
+  their order, or sorted by a value the row-by-row evaluator computes; the shapes still refused or slow
+  moved to [G159](../gaps-open.md#g159-export-data-of-the-general-evaluators-measures-remaining-shapes-2026-12-08).
+  Fixed in parts on 2026-12-03 (two), 2026-12-07 (a third) and 2026-12-08 (a
+  fourth, a fifth and a sixth). Measured case: `visual.export_data` of a table
+  visual of every `Ventes` column (one row per fact row) took 2.04 s to CSV (30,000 rows written)
+  and 3.08 s to XLSX (150,000) from a 1 M-row table, and was refused at 10 M rows ("more than
+  20000 combinations of grouping values to evaluate") (measured,
+  [benchmarks.md](../benchmarks.md#recent-features-2026-12-02)).
+- **Done (2026-12-03).** A visual of columns only (no measure or aggregation, no measure filter,
+  visual calculation, "Show value as" or items with no data) is exported without grouping every
+  row: the row-by-row evaluator ranks each column's values once in the visual's order (its saved
+  sort, else its columns in field order, ties by the next columns) and keeps the first 30,000 or
+  150,000 distinct rows while the rows stream by (`preview::Eval::top_rows`); when a column's
+  order is not strict (two values sort as equal) it groups every row as before. The rows written
+  are those of the full evaluation (tests `a_columns_only_export_writes_the_rows_the_visual_shows`,
+  `an_export_past_the_grouping_caps_writes_the_first_rows_in_the_visual_order`, seen red first:
+  the refusal above). Distinct rows are counted up to 2,000,000; past that `total_rows` is null
+  and the warning says "more than 2000000". Measured on 2026-12-03 (3 runs, indicative: another
+  agent may have been running): 1 M rows CSV 0.28 s, XLSX 1.72 s; 10 M rows CSV 0.92 s, XLSX
+  2.29 s ([benchmarks.md](../benchmarks.md#recent-features-2026-12-02), "After G142 and G138").
+- **Done (2026-12-03, second part).** An export with measures or aggregations that the
+  row-by-row evaluator computes (sums, counts, averages and the like of columns, and arithmetic
+  on them), all over one table, past the general evaluator's 20,000 combinations (which it now
+  stops counting at 20,001 instead of listing every one first, `combos_table`):
+  - in an order of its grouping columns only (its saved sort or its columns' order, ties by the
+    other columns), the groups are found in that order while the rows stream by, each with its
+    accumulators, the first ones only (`preview::Eval::first_groups`: a quarter more groups than
+    rows wanted, another pass for the next ones when blank rows were dropped), so neither every
+    group nor every group's row is kept, at any table size; `total_rows` is null when rows are
+    left out (the warning says "more than 30000");
+  - in an order of a value (a measure, an aggregation), every group is aggregated keeping only its
+    key and accumulators (counted at 128 bytes a group instead of 512, so up to 8,000,000 groups
+    instead of 2,000,000, or what a memory limit admits), each group's row is made and only the
+    first 30,000 or 150,000 in the visual's order are kept, sorted and cut each time twice as
+    many are held (`preview::Eval::best_rows`); `total_rows` is counted.
+  The rows written are the full evaluation's, blank rows dropped as the visual drops them (tests
+  `an_export_with_a_measure_past_the_grouping_caps_writes_its_first_rows`, seen red first: the
+  refusal; `an_export_with_values_writes_the_rows_the_visual_shows`, eight visuals against the
+  full row-by-row evaluation). Measured on 2026-12-03 (3 runs, indicative, other agents were
+  building): a table of `Ventes[Date]`, `Ventes[ClientKey]` and `[Total]` (about one group per
+  row) to CSV, 1 M rows 3.98 s to 0.20 s, peak 312 to 228 MB; 10 M rows (beyond 2,000,000 groups)
+  1.08 s; `Ventes[ClientKey]` and `[Total]` sorted by `[Total]`, 1 M rows 0.23 s to 0.14 s, 10 M
+  rows 2.23 s (1,000,000 groups) ([benchmarks.md](../benchmarks.md#after-g142-measures-2026-12-03)).
+- **Done (2026-12-07, third part).** A measure the row-by-row evaluator refused is read the same
+  way, past the general evaluator's 20,000 combinations, when it is built from:
+  - an iterator over the aggregated table or one of its columns (`SUMX`, `AVERAGEX`,
+    `COUNTX`/`COUNTAX`, `MINX`, `MAXX`, over the table or `FILTER(table, predicate)` with a
+    constant comparison, an `IN` list or an `AND` of them), its expression computed per row from
+    the table's columns (arithmetic, `DIVIDE`, `BLANK`, `MIN`/`MAX` of two);
+  - `CALCULATE(<aggregate>, <filter arguments on that table's columns>)`: a constant comparison,
+    `<>`, an `IN` list, `KEEPFILTERS`, several arguments AND-ed;
+  - `COUNTROWS(<that table>)` and `COUNTROWS(FILTER(<that table>, predicate))`, counting the
+    rows the group's filter context leaves (added 2026-12-07; a report of a blank per group
+    during G142 came from that task's own uncommitted compiler, not from the general
+    evaluator);
+  - `DIVIDE` and the arithmetic of those.
+
+  `Compiler` (in `preview`) keeps the filter arguments a leaf aggregates under (`Leaf::keep`,
+  `Cond` trees), compiles an iterator's expression into the same `Ir` the measures' arithmetic
+  uses over the table's columns (`Row`), and the scan paths (`Eval::first_groups`,
+  `Eval::leaf_accs`, through `LeafRead`) give the accumulators a per-row value instead of a
+  column's code (`add_value`): a Currency expression is summed in 1/10 000 units exactly, as a
+  Currency column is. A filter argument on a column the visual groups or filters by, or on a
+  relationship's key, is not the same as keeping the rows that hold it (a filter argument
+  replaces that column's filters instead of narrowing them), so such a measure keeps the general
+  evaluator's answer, as do a measure that refers to itself, an iterator over another table, an
+  iterator over a text or logical column, and every other function (`IF`, `SWITCH`, time
+  intelligence, `RELATED`…). The export's rows are the full row-by-row evaluation's and, any
+  order, the general evaluator's (tests
+  `an_export_with_an_iterator_or_a_filtered_measure_writes_the_rows_the_visual_shows` (ten
+  visuals: blanks, ties, a filter that removes every group's rows, sorts by a column and by a
+  value), `an_export_with_a_currency_iterator_writes_the_visuals_values_exactly`,
+  `an_export_with_an_iterator_over_the_grouping_cap_writes_the_rows_the_visual_shows` and
+  `an_export_with_an_iterator_past_the_grouping_caps_writes_its_first_rows`, the last two seen
+  red first: "more than 20000 combinations of grouping values to evaluate";
+  `an_iterator_bicraft_does_not_stream_keeps_the_old_path` pins the shapes that keep the old
+  path). The general evaluator's own answers were checked against `dax.evaluate` on a grouped
+  visual for `COUNTROWS(FILTER(…))`, `SUMX(FILTER(…))`, `COUNTROWS(VALUES(…))`,
+  `COUNTROWS(ALL(…))` and `CALCULATE(COUNTROWS(…), FILTER(…))`, with groups that keep none,
+  some and all of their rows (`a_grouped_visual_counts_the_rows_its_filter_keeps`, which also
+  compares the export and the row-by-row evaluator with both); `COUNTROWS(FILTER(…))` past the
+  20,000 combinations streams too (`an_export_with_counted_rows_streams_past_the_grouping_cap`,
+  seen red first: the same refusal). Measured on 2026-12-07 (3 runs, indicative, no other build
+  running): a table of
+  `Ventes[Date]`, `Ventes[ClientKey]`, `[Total SUMX]` (`SUMX(Ventes, Ventes[Quantite] *
+  Ventes[Montant])`) and `[Total grosses]` (`CALCULATE(SUM(Ventes[Montant]),
+  Ventes[Quantite] >= 2)`, about one group per fact row) to CSV, 1 M rows 0.27 s and XLSX 1.57 s,
+  10 M rows CSV 0.71 s and XLSX 2.70 s, peak 1.66 GB, the model's columns; both sizes were
+  refused before (1 M: the 20,000 combinations; 10 M: "the measures need more work than the
+  preview allows") ([benchmarks.md](../benchmarks.md#after-g142-iterators-2026-12-07)).
+- **Done (2026-12-08, fourth part).** Past the general evaluator's 20,000 combinations, an export
+  also streams:
+  - `IF`, `SWITCH` (on a number, or `SWITCH(TRUE(), …)`), `COALESCE`, `ISBLANK`, comparisons of
+    numbers, `AND`/`&&`, `OR`/`||` and `NOT` over a group's aggregated values (`IF([Total] > 0,
+    [Total] / [Qte])`), compiled into the measures' `Ir` (`Ir::If`, `Ir::Coalesce`, `Pred`) and
+    evaluated once per group from its accumulators. A comparison of a text, a logical value or a
+    date (the minimum or maximum of such a column) and a text result keep the general evaluator.
+    A value that is not blank where its aggregations are (`COALESCE(SUM(…), 0)`, `SUM(…) + 1`)
+    shows a row for every group of the aggregated table, as the general evaluator lists them;
+    the row-by-row evaluator does so only when that table holds every grouping column and no
+    relationship ends on it (so it has no blank row), and leaves the others to the general
+    evaluator (before, it dropped the groups whose rows gave no aggregation a value);
+  - `RELATED(Table[Column])` in an iterator's expression over the fact (`SUMX(Ventes,
+    Ventes[Quantite] * RELATED(Produit[PrixCatalogue]))`) through active many-to-one
+    relationships: each code of the fact's key column is looked up once in the related table
+    (`Eval::related_view`, `Reach::code_of`) and the row streams its key's value;
+  - values over several tables (a fact's measures and its dimension's, grouped by columns every
+    one of those tables reaches), in an order of the grouping columns: each table's rows stream
+    by in turn, its first groups kept with their accumulators, and the first groups of them all
+    are handed over (`Eval::first_groups`, `GroupPass`), instead of grouping every combination.
+  The rows written are the general evaluator's and the full row-by-row evaluation's (tests
+  `an_export_with_conditions_over_aggregates_writes_the_rows_the_visual_shows`,
+  `an_export_with_related_values_writes_the_rows_the_visual_shows` and
+  `an_export_with_values_over_several_tables_writes_the_rows_the_visual_shows`: blanks, groups of
+  a blank value, ties in a sort by a value, a visual filter; seen red with the every-group rule
+  or the related lookup broken), and the shapes past the caps are exported instead of refused
+  (`an_export_with_conditions_or_related_values_past_the_grouping_caps_writes_its_first_rows`,
+  `an_export_with_values_over_several_tables_past_the_grouping_caps_writes_its_first_rows`, seen
+  red first: "more than 20000 combinations of grouping values to evaluate");
+  `a_value_bicraft_cannot_group_exactly_keeps_the_general_evaluators_answer` pins a
+  `COALESCE(SUM(…), 0)` grouped by a dimension (the category no sale reaches shows 0, seen red
+  without the rule) and the refusals of a text result and a comparison of texts. Measured on 2026-12-08 (3 runs, indicative,
+  another agent's gate started during the runs): a table of `Ventes[Date]`, `Ventes[ClientKey]`,
+  `[Prix moyen si]` (`IF([Total] > 100, [Total] / [Qte])`) and `[Total catalogue]` (`SUMX(Ventes,
+  Ventes[Quantite] * RELATED(Produit[PrixCatalogue]))`) to CSV, 1 M rows 0.18 s (229 MB), 10 M
+  rows 0.88 s (1.66 GB), refused at both sizes before
+  ([benchmarks.md](../benchmarks.md#after-g142-conditions-2026-12-08)).
+- **Done (2026-12-08, fifth part).** A measure only the general evaluator computes (time
+  intelligence, a `CALCULATE` filter argument on a grouping column, `IF` inside an iterator, a
+  text result, an iterator over another table…) is exported past its 20,000 combinations, or past
+  its work and time cap (which the first export of a session can reach while it loads the
+  columns), when the visual's grouping columns are all in one table and its order is theirs (its
+  saved sort or its columns' order, ties by the other columns, each column's values in a strict
+  order): the table's distinct combinations are found in that order while its rows stream by, a
+  batch at a time (a quarter more than the rows wanted, then twice as many again when rows were
+  dropped as blank), plus its blank row when the general evaluator lists it, and each is
+  evaluated as the general evaluator evaluates a candidate (`preview::general::first::first_rows`,
+  `candidate_row`), until the 30,000 or 150,000 rows are made. Two exact cache rules make a group
+  cheap after the first: the grouping columns' distinct values in a group's context are its own
+  codes (a row holds them), recorded instead of scanned (`Engine::seed_values`; `DATESYTD` and
+  `SAMEPERIODLASTYEAR` read them), and a grouped aggregation too large for one scan keeps the
+  order's leading columns' filters in its base (`Engine::slow`), so one cached scan serves every
+  group of a date. Bounded: each group has the preview's work cap and the export stops at its time
+  budget (120 s) with the rows made, `truncated: true` and the warning "the visual's values took
+  more than 120 s to compute; the CSV file holds its first N rows" (`Total::Stopped`). The rows
+  are the full general evaluation's (test
+  `an_export_the_general_evaluator_computes_writes_the_rows_the_visual_shows`, five visuals over a
+  date table, a fact and a dimension with a blank row: `TOTALYTD`, `SAMEPERIODLASTYEAR` with its
+  blank rows dropped, a filter argument replacing a grouping column's filter with ties broken by
+  the next column, `IF` inside `SUMX`, a text measure, totals off, a visual filter, a slicer on
+  the dimension; seen red with the combinations cap lowered and the new path off), past the cap
+  (`an_iterator_bicraft_does_not_stream_takes_the_general_evaluators_values`,
+  `a_value_bicraft_cannot_group_exactly_takes_the_general_evaluators_answer`, which pinned the
+  refusals before; seen red: "more than 20000 combinations of grouping values to evaluate"), and
+  the time budget holds (`an_export_stops_evaluating_its_groups_at_its_time_budget`, seen red
+  with both stops removed: "the measures need more work than the preview allows"). Measured on
+  2026-12-08 (3 runs, indicative): `export.data.measure_time`, a table of `Ventes[Date]`,
+  `Ventes[ClientKey]`, `[Total YTD]` (`TOTALYTD([Total], Ventes[Date])`) and `[Total an passe]`
+  (`CALCULATE([Total], SAMEPERIODLASTYEAR(Ventes[Date]))`) to CSV, about one group per fact row,
+  1 M rows 1.81 s (311 MB), 10 M rows 1.93 s (1.66 GB, the model's columns), 30,000 rows written;
+  before the two cache rules the 1 M-row case took 30.9 s; refused at both sizes before ([benchmarks.md](../benchmarks.md#after-g142-general-evaluator-2026-12-08)).
+- **Done (2026-12-08, sixth part).** Past the general evaluator's 20,000 combinations, a measure
+  only it computes is also exported:
+  - when the grouping columns span several tables whose columns come together in the visual's
+    order (its saved sort or its columns' order): each table's combinations are found in its
+    order a batch at a time and crossed in the visual's order, and each crossing is evaluated as
+    a candidate until the rows are made (`preview::general::first::Walk`);
+  - when a grouping column's values tie in its order (a sort-by column with repeated keys, texts
+    that differ in case): equal values share a rank (`preview::rank_classes`) and the tied
+    combinations keep the general evaluator's order, the one the visual's stable sort keeps:
+    each table's combinations in the order of their first row, or of their codes where it lists
+    them so (`Engine::combos_by_code`), crossed table by table in the order of the visual's
+    fields;
+  - when it is sorted by a value the row-by-row evaluator computes, then by the grouping
+    columns: that evaluator's rows of the grouping columns and the value alone give every group
+    whose value is not blank, in the visual's order, and only the first ones are evaluated in
+    full (`preview::general::first::valued`); the groups whose value is blank sort first
+    (ascending) or last (descending) and are found by the walk above, skipping the groups that
+    have a value. `total_rows` is counted when every group's row is known (descending with
+    fewer valued groups than rows wanted, or ascending when the candidates are exactly the
+    valued groups), else null.
+
+  A column's distinct values in a group's context (the dates `TOTALYTD` reads for a customer)
+  come from one scan of the table grouped by the group's column, kept for the next groups,
+  instead of a scan per group; a grouping column's own values in a crossing are the group's
+  value when the other filters' rows hold it (`Engine::values_by_group`, export only: a bitmap of
+  at most 64 MB, 256 MB kept). The XLSX file is written faster with the same meaning: its sheet text is built in one buffer
+  sized up front, plain text copied without the escape loop (`export_data::escape_into`), and
+  its parts deflated in 1 MiB pieces on every core (`bicraft_opc::WriteOptions::parallel`: each
+  piece ends with a sync flush, the last one finishes the stream, so the bytes are one deflate
+  stream and the same on any number of threads). The rows are the full general evaluation's
+  (tests `an_export_over_several_tables_the_general_evaluator_computes_writes_the_rows_the_visual_shows`,
+  four visuals over a date table, a fact and a dimension;
+  `an_export_sorted_by_a_value_the_general_evaluator_computes_writes_the_rows_the_visual_shows`,
+  seven visuals sorted by a value either way, blank values, one and two tables;
+  `an_export_whose_order_ties_values_writes_the_rows_the_visual_shows`, four visuals over a
+  sort-by column with repeated keys and a related table; each compares the export, with the
+  combinations cap lowered to 1, with the viewer's rows and count; seen red first with the
+  refusal "more than 1 combinations of grouping values to evaluate", and the ties test seen red
+  again with every place set to 0), past the cap
+  (`an_export_sorted_by_a_value_past_the_grouping_caps_writes_its_first_rows`, 60,000 groups
+  either way; seen red first: "more than 20000 combinations of grouping values to evaluate"),
+  and the pieces read back whole and give the same bytes on any run
+  (`a_part_deflated_in_pieces_reads_back_whole` in `bicraft-opc`, seen red with every piece
+  finished: "Invalid checksum"), and the grouped distinct values give the visual's rows
+  (`an_export_reading_other_columns_values_in_its_groups_writes_the_rows_the_visual_shows`, a
+  70,000-row table, each export cold; seen red with the wrong group's bitmap read and with a
+  crossing's value always held). Measured on 2026-12-08 (3 runs, indicative): XLSX of every `Ventes` column
+  (150,000 rows written) 1 M rows 0.89 s (1.72 s on 2026-12-03), 10 M rows 2.04 s (2.29 s); the
+  iterator visual to XLSX 1 M rows 1.31 s (1.57 s on 2026-12-07), 10 M rows 3.06 s (2.70 s;
+  another agent's gate started during these runs); `export.data.measure_time_crossed`
+  (`Ventes[Date]`, `Produit[Produit]`, `[Total YTD]`, refused before) 1 M rows 7.44 s, 10 M rows
+  14.83 s (27.0 s and 65.6 s before the grouped distinct values);
+  `export.data.measure_time_sorted` (`Ventes[ClientKey]`, `[Total]`, `[Total YTD]` sorted by
+  `[Total]` descending, refused before) 1 M rows 9.03 s (21.2 s before the grouped distinct
+  values), peak 1.91 GB (the cache's 2 GB cap), 10 M rows stopped at its 120 s budget with 5,067
+  rows ([benchmarks.md](../benchmarks.md#after-g142-crossings-and-value-sorts-2026-12-08)).
+- **Left.** Moved to G159 (an order interleaving tables' columns, a sort by a value the
+  row-by-row evaluator cannot compute, measures blank in most groups against the time budget,
+  values over several tables sorted by a value past 2,000,000 combinations, a value sort beside
+  time intelligence at 10 M rows).
+- **Effort.** M.

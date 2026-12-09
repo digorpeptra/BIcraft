@@ -233,6 +233,44 @@ fn path(d: &Value) -> &str {
         .unwrap_or_default()
 }
 
+/// Table `Orders` of `query` in DirectQuery (whole-number columns `ID`, `GRP`, `QTY`, measure
+/// `Total` the sum of `QTY`) and a table visual of `Orders[GRP]` and `[Total]`: its name.
+fn grouped_visual(s: &mut Session, query: &str) -> String {
+    run(
+        s,
+        "table.add",
+        json!({"name": "Orders", "partition": {"source_type": "m", "expression": query}}),
+    );
+    for c in ["ID", "GRP", "QTY"] {
+        run(
+            s,
+            "column.add",
+            json!({"table": "Orders", "name": c, "data_type": "int64", "source_column": c}),
+        );
+    }
+    run(
+        s,
+        "measure.add",
+        json!({"table": "Orders", "name": "Total", "expression": "SUM(Orders[QTY])"}),
+    );
+    run(
+        s,
+        "table.set_storage_mode",
+        json!({"table": "Orders", "mode": "directQuery"}),
+    );
+    run(s, "report.new", json!({}));
+    run(s, "page.add", json!({"display_name": "Main"}));
+    run(
+        s,
+        "visual.add",
+        json!({"page": "Main", "visual_type": "tableEx", "x": 0, "y": 0, "width": 300, "height": 300,
+               "fields": [{"role": "Values", "field": "Orders[GRP]"}, {"role": "Values", "field": "[Total]"}]}),
+    )["visual"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
 /// Each visual's answer, then the same with the rows read instead (`rows_only`): equal values.
 fn compare_paths(s: &mut Session, connector: &str, visuals: &[String]) -> Vec<Value> {
     let grouped: Vec<Value> = visuals.iter().map(|v| data(s, v)).collect();
@@ -671,6 +709,53 @@ mod sqlserver {
         // the password never reaches an answer or a statement
         assert!(batches.iter().all(|q| !q.contains(PASSWORD)));
     }
+
+    /// A grouped visual runs several evaluations against the source (the query's columns,
+    /// whether the grouping folds, the grouped query): they share one connection of the
+    /// session, so it logs in once, and the next read of the visual reuses it after a
+    /// `SELECT 1`.
+    #[test]
+    fn sql_server_visual_evaluations_log_in_once() {
+        let srv = fake::start(Script::new(USER, PASSWORD, Arc::new(answer))).unwrap();
+        let query = format!(
+            "let\n    Source = Sql.Database(\"{}\", \"Sales\"),\n    \
+             dbo_Orders = Source{{[Schema=\"dbo\",Item=\"Orders\"]}}[Data]\nin\n    dbo_Orders",
+            srv.server()
+        );
+        let mut s = Session::new();
+        run(&mut s, "model.new", json!({"name": "Agg"}));
+        s.sql_settings = Some(crate::SqlSettings {
+            extra_roots: tls::pem_certificates(fake::CA_PEM).unwrap(),
+            ..crate::SqlSettings::default()
+        });
+        run(
+            &mut s,
+            "source.credentials",
+            json!({"server": srv.server(), "user": USER, "password": PASSWORD}),
+        );
+        let visual = grouped_visual(&mut s, &query);
+        run(
+            &mut s,
+            "view.set_direct_query",
+            json!({"allow_connectors": ["sqlserver"]}),
+        );
+        let d = data(&s, &visual);
+        assert_eq!(path(&d), "aggregate", "{d}");
+        let seen = srv.seen();
+        assert!(seen.batches.len() > 1, "{:?}", seen.batches);
+        assert_eq!(seen.logins.len(), 1, "{:?}", seen.batches);
+        // read again from the source (a new epoch): the idle connection, checked first
+        run(
+            &mut s,
+            "view.set_direct_query",
+            json!({"allow_connectors": ["sqlserver"]}),
+        );
+        let again = data(&s, &visual);
+        assert_eq!(again["rows"], d["rows"]);
+        let seen = srv.seen();
+        assert!(seen.pings > 0);
+        assert_eq!(seen.logins.len(), 1);
+    }
 }
 
 mod postgres {
@@ -907,6 +992,86 @@ mod postgres {
             "{queries:?}"
         );
         assert!(queries.iter().all(|q| !q.contains(PASSWORD)));
+    }
+
+    /// A grouped visual runs several evaluations against the source (the query's columns,
+    /// whether the grouping folds, the grouped query): they share one connection of the
+    /// session, so it signs in once, and the next visual's refresh reuses it after checking it
+    /// still answers (each new connection took about 50 ms of TCP, TLS and sign-in on a local
+    /// PostgreSQL 18, 2026-12-08).
+    #[test]
+    fn postgresql_visual_evaluations_sign_in_once() {
+        let srv = fake::start(Script::new(USER, PASSWORD, Arc::new(answer))).unwrap();
+        let query = format!(
+            "let\n    Source = PostgreSQL.Database(\"{}\", \"shop\"),\n    \
+             public_orders = Source{{[Schema=\"public\",Item=\"orders\"]}}[Data]\nin\n    public_orders",
+            srv.server()
+        );
+        let mut s = Session::new();
+        run(&mut s, "model.new", json!({"name": "Agg"}));
+        s.pg_settings = Some(crate::PgSettings {
+            extra_roots: tls::pem_certificates(fake::CA_PEM).unwrap(),
+            ..crate::PgSettings::default()
+        });
+        run(
+            &mut s,
+            "source.credentials",
+            json!({"kind": "postgresql", "server": srv.server(), "user": USER, "password": PASSWORD}),
+        );
+        run(
+            &mut s,
+            "table.add",
+            json!({"name": "Orders", "partition": {"source_type": "m", "expression": query}}),
+        );
+        for c in COLS {
+            run(
+                &mut s,
+                "column.add",
+                json!({"table": "Orders", "name": c, "data_type": "int64", "source_column": c}),
+            );
+        }
+        run(
+            &mut s,
+            "measure.add",
+            json!({"table": "Orders", "name": "Total", "expression": "SUM(Orders[QTY])"}),
+        );
+        run(
+            &mut s,
+            "table.set_storage_mode",
+            json!({"table": "Orders", "mode": "directQuery"}),
+        );
+        run(&mut s, "report.new", json!({}));
+        run(&mut s, "page.add", json!({"display_name": "Main"}));
+        let visual = run(
+            &mut s,
+            "visual.add",
+            json!({"page": "Main", "visual_type": "tableEx", "x": 0, "y": 0, "width": 300, "height": 300,
+                   "fields": [{"role": "Values", "field": "Orders[GRP]"}, {"role": "Values", "field": "[Total]"}]}),
+        )["visual"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        run(
+            &mut s,
+            "view.set_direct_query",
+            json!({"allow_connectors": ["postgresql"]}),
+        );
+        let d = data(&s, &visual);
+        assert_eq!(path(&d), "aggregate", "{d}");
+        let seen = srv.seen();
+        assert!(seen.prepared.len() > 1, "{:?}", seen.prepared);
+        assert_eq!(seen.logins.len(), 1, "{:?}", seen.prepared);
+        // read again from the source (a new epoch): the idle connection, checked first
+        run(
+            &mut s,
+            "view.set_direct_query",
+            json!({"allow_connectors": ["postgresql"]}),
+        );
+        let again = data(&s, &visual);
+        assert_eq!(again["rows"], d["rows"]);
+        let seen = srv.seen();
+        assert!(seen.empty_queries > 0);
+        assert_eq!(seen.logins.len(), 1);
     }
 
     /// G141: a visual whose measure is not sent as a grouping reads the table's rows with only
@@ -1253,6 +1418,53 @@ mod mysql {
             "{queries:?}"
         );
         assert!(queries.iter().all(|q| !q.contains(PASSWORD)));
+    }
+
+    /// A grouped visual runs several evaluations against the source (the query's columns,
+    /// whether the grouping folds, the grouped query): they share one connection of the
+    /// session, so it signs in once, and the next read of the visual reuses it after a
+    /// `COM_PING`.
+    #[test]
+    fn mysql_visual_evaluations_sign_in_once() {
+        let srv = fake::start(Script::new(USER, PASSWORD, Arc::new(answer))).unwrap();
+        let query = format!(
+            "let\n    Source = MySQL.Database(\"{}\", \"shop\"),\n    \
+             shop_orders = Source{{[Schema=\"shop\",Item=\"orders\"]}}[Data]\nin\n    shop_orders",
+            srv.server()
+        );
+        let mut s = Session::new();
+        run(&mut s, "model.new", json!({"name": "Agg"}));
+        s.mysql_settings = Some(crate::MySqlSettings {
+            extra_roots: tls::pem_certificates(fake::CA_PEM).unwrap(),
+            ..crate::MySqlSettings::default()
+        });
+        run(
+            &mut s,
+            "source.credentials",
+            json!({"kind": "mysql", "server": srv.server(), "user": USER, "password": PASSWORD}),
+        );
+        let visual = grouped_visual(&mut s, &query);
+        run(
+            &mut s,
+            "view.set_direct_query",
+            json!({"allow_connectors": ["mysql"]}),
+        );
+        let d = data(&s, &visual);
+        assert_eq!(path(&d), "aggregate", "{d}");
+        let seen = srv.seen();
+        assert!(seen.queries.len() > 1, "{:?}", seen.queries);
+        assert_eq!(seen.logins.len(), 1, "{:?}", seen.queries);
+        // read again from the source (a new epoch): the idle connection, checked first
+        run(
+            &mut s,
+            "view.set_direct_query",
+            json!({"allow_connectors": ["mysql"]}),
+        );
+        let again = data(&s, &visual);
+        assert_eq!(again["rows"], d["rows"]);
+        let seen = srv.seen();
+        assert!(seen.pings > 0);
+        assert_eq!(seen.logins.len(), 1);
     }
 }
 
@@ -1898,3 +2110,6 @@ fn a_dimension_with_duplicate_keys_gives_the_values_of_the_rows() {
 
 #[path = "direct_query_iter_tests.rs"]
 mod iter_tests;
+
+#[path = "direct_query_fold_tests.rs"]
+mod fold_tests;

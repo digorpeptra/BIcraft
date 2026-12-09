@@ -674,6 +674,38 @@ fn a_positive_line_axis_is_not_widened_to_zero() {
     }
 }
 
+#[test]
+fn line_axis_ticks_are_as_sparse_as_desktop() {
+    // Power BI Desktop 2.160.1151.0 (2026-12-04), line charts 300 x 170 px of six months: lines
+    // from 30, 40, 45, 50 and 55 to 100 had ticks 50 and 100 (BIcraft wrote 40 to 100 by 20 for
+    // spans of 45 to 60), 60 to 168 had 100 and 200, 125 to 285 had 100 to 300
+    let cases: [(f64, f64, &[&str]); 7] = [
+        (30.0, 100.0, &["50", "100"]),
+        (40.0, 100.0, &["50", "100"]),
+        (45.0, 100.0, &["50", "100"]),
+        (50.0, 100.0, &["50", "100"]),
+        (55.0, 100.0, &["50", "100"]),
+        (60.0, 168.0, &["100", "200"]),
+        (125.0, 285.0, &["100", "200", "300"]),
+    ];
+    for (lo, hi, want) in cases {
+        let rows: Vec<Value> = [lo, 0.7 * hi, hi, 0.5 * (lo + hi), 0.85 * hi, 0.75 * hi]
+            .iter()
+            .enumerate()
+            .map(|(i, y)| json!([format!("m{i}"), y]))
+            .collect();
+        let v = json!([{"name": "l", "type": "lineChart", "x": 0, "y": 0, "width": 300, "height": 170,
+            "data": data(json!([{"name": "Month", "role": "Category", "kind": "column", "data_type": "string"},
+                                {"name": "Use", "role": "Y", "kind": "measure"}]), Value::Array(rows))}]);
+        let ticks: Vec<String> = texts(&snap(v))
+            .into_iter()
+            .map(|r| r.text)
+            .filter(|t| t.parse::<f64>().is_ok())
+            .collect();
+        assert_eq!(ticks, want, "{lo} to {hi}");
+    }
+}
+
 fn combo(line: &[f64]) -> Value {
     let rows: Vec<Value> = ["a", "b", "c", "d"]
         .iter()
@@ -2623,32 +2655,42 @@ fn multi_row_and_categorized_new_cards_select_and_fade() {
     }
 }
 
-/// R23: a series' own label colour is drawn inside its bars as set; automatic labels take the
-/// colour (white or ink) that contrasts more with the bar.
+/// R23: a label colour the report sets is drawn inside the bars as set, the series' own or the
+/// visual's, even where it does not read; automatic inside labels are white on every fill, light
+/// ones too, as Power BI Desktop 2.160.1233.0 drew stacked bars and columns (2026-12-08).
 #[test]
-fn inside_labels_keep_the_series_colour_and_contrast_when_automatic() {
+fn inside_labels_take_the_colour_set_else_white() {
     let cols = json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
                       {"name": "Total", "role": "Y", "kind": "measure"},
                       {"name": "Cost", "role": "Y", "kind": "measure"}]);
     // (stacks under 1 000: plain-number labels)
     let rows = json!([["a", 323, 411], ["b", 407, 353]]);
-    let v = json!([{"name": "s", "type": "stackedBarChart", "x": 0, "y": 0, "width": 600, "height": 330,
-        "data": data(cols, rows),
-        "format": {"labels": {"show": true, "position": "insideCenter"},
-                   "series_colors": [{"column": 1, "color": "#B08A2E"}, {"column": 2, "color": "#A3A092"}],
-                   "series_labels": [{"column": 2, "color": "#252423"}]}}]);
-    let t = texts(&snap(v));
     let ink = crate::canvas::Rgb(0x25, 0x24, 0x23);
-    let all = |s: &str| {
-        t.iter()
-            .filter(|r| r.text == s)
-            .map(|r| r.color)
-            .collect::<Vec<_>>()
-    };
-    // automatic on #B08A2E (ink 5.9:1, white 3.2:1): ink
-    assert_eq!(all("323"), vec![ink]);
-    // the series' own ink on #A3A092
-    assert_eq!(all("411"), vec![ink]);
+    let grey = crate::canvas::Rgb(0x33, 0x33, 0x33);
+    for ty in ["stackedBarChart", "columnChart"] {
+        let v = |labels: Value, fill: &str| {
+            json!([{"name": "s", "type": ty, "x": 0, "y": 0, "width": 600, "height": 330,
+                "data": data(cols.clone(), rows.clone()),
+                "format": {"labels": labels,
+                           "series_colors": [{"column": 1, "color": fill}, {"column": 2, "color": "#000000"}],
+                           "series_labels": [{"column": 2, "color": "#252423"}]}}])
+        };
+        let colors = |labels: Value, fill: &str, s: &str| {
+            texts(&snap(v(labels, fill)))
+                .iter()
+                .filter(|r| r.text == s)
+                .map(|r| r.color)
+                .collect::<Vec<_>>()
+        };
+        let auto = json!({"show": true, "position": "insideCenter"});
+        // automatic on #FFFF00: white
+        assert_eq!(colors(auto.clone(), "#FFFF00", "323"), vec![Rgb::WHITE], "{ty}");
+        // the series' own ink on #000000
+        assert_eq!(colors(auto, "#FFFF00", "411"), vec![ink], "{ty}");
+        // the visual's #333333 on #000000
+        let set = json!({"show": true, "position": "insideCenter", "color": "#333333"});
+        assert_eq!(colors(set, "#000000", "323"), vec![grey], "{ty}");
+    }
 }
 
 /// R4: the value axis' gridline colour and width the report sets are drawn.
@@ -2899,10 +2941,11 @@ fn navigator_labels_follow_their_alignment() {
     assert!(left < 20.0, "{left}");
 }
 
-/// R26: an axis breaks all its category labels the same way: when one label goes over two
-/// lines, a shorter one that would fit on one ("Jul 25") is broken too.
+/// An axis breaks only the category labels that do not fit their category: when one label goes
+/// over two lines, a shorter one that fits ("Jul 25") stays on one line, as Power BI Desktop
+/// 2.160.1233.0 drew it (2026-12-08; Desktop 2.158 broke them alike).
 #[test]
-fn category_labels_break_alike() {
+fn category_labels_break_only_where_they_do_not_fit() {
     let v = |w: u32| {
         json!([{"name": "c", "type": "clusteredColumnChart", "x": 0, "y": 0, "width": w, "height": 300,
             "data": data(json!([{"name": "Month", "role": "Category", "kind": "column", "data_type": "string"},
@@ -2911,12 +2954,12 @@ fn category_labels_break_alike() {
             "format": {}}])
     };
     let mut wrapped = 0;
-    for w in (160..=600).step_by(20) {
+    for w in (200..=600).step_by(20) {
         let t = texts(&snap(v(w)));
         if t.iter().any(|r| r.text == "Septembers") {
             wrapped += 1;
-            assert!(!t.iter().any(|r| r.text == "Jul 25"), "width {w}: {t:?}");
-            assert!(t.iter().any(|r| r.text == "Jul"), "width {w}");
+            assert!(t.iter().any(|r| r.text == "Jul 25"), "width {w}: {t:?}");
+            assert!(!t.iter().any(|r| r.text == "Jul"), "width {w}");
         }
     }
     assert!(wrapped > 0, "no width wraps the labels");
@@ -3097,6 +3140,133 @@ fn data_label_backgrounds_are_drawn() {
     assert!(missing.is_empty(), "no label background drawn on {missing:?}");
 }
 
+/// An automatic value axis writes thousands once it goes past 2,000: Power BI Desktop
+/// 2.160.1233.0 (2026-12-08) wrote line axes reaching 1,000 and 2,000 in plain numbers and those
+/// reaching 2,500, 3,000 and 4,000 as "0K" … "4K", whatever the measure's format string.
+#[test]
+fn value_axes_write_thousands_past_two_thousand() {
+    let ticks = |top: f64| {
+        let v = json!([{"name": "c", "type": "lineChart", "x": 0, "y": 0, "width": 400, "height": 330,
+            "data": data(json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
+                                {"name": "Total", "role": "Y", "kind": "measure", "format_string": "#,0"}]),
+                         json!([["a", top * 0.3], ["b", top * 0.55], ["c", top], ["d", top * 0.1]]))}]);
+        texts(&snap(v))
+            .into_iter()
+            .map(|r| r.text)
+            .filter(|t| t.chars().next().is_some_and(|c| c.is_ascii_digit()))
+            .collect::<Vec<_>>()
+    };
+    for top in [1200.0, 2000.0] {
+        let t = ticks(top);
+        assert!(t.iter().any(|x| x == "1,000"), "{top}: {t:?}");
+        assert!(!t.iter().any(|x| x.ends_with('K')), "{top}: {t:?}");
+    }
+    for top in [2500.0, 3000.0, 3600.0] {
+        let t = ticks(top);
+        assert!(
+            t.iter().any(|x| x == "1K") && t.iter().any(|x| x == "2K"),
+            "{top}: {t:?}"
+        );
+        assert!(!t.iter().any(|x| x == "1,000"), "{top}: {t:?}");
+    }
+}
+
+/// A series' own `lineStyles.showMarker` counts only when the visual has more than one line
+/// measure: Power BI Desktop 2.160.1233.0 (2026-12-08) ignored it (true or false) on a line chart
+/// of one measure and a combo of one line, where the visual's setting alone counts, and drew it
+/// on a line chart of two measures and a combo of two lines.
+#[test]
+fn a_series_markers_count_only_beside_another_line() {
+    // (type, the red line's column, second line?)
+    for (t, line, two) in [
+        ("lineChart", 1, false),
+        ("lineClusteredColumnComboChart", 2, false),
+        ("lineChart", 1, true),
+        ("lineClusteredColumnComboChart", 2, true),
+    ] {
+        let red = |fmt: Value| {
+            let mut f = json!({"series_colors": [{"column": line, "color": "#FF0000"}]});
+            if let (Some(o), Some(x)) = (f.as_object_mut(), fmt.as_object()) {
+                o.extend(x.clone());
+            }
+            let role = if line == 1 { "Y" } else { "Y2" };
+            let mut cols =
+                vec![json!({"name": "Region", "role": "Category", "kind": "column", "data_type": "string"})];
+            let mut rows = vec![
+                json!(["North"]),
+                json!(["South"]),
+                json!(["East"]),
+                json!(["West"]),
+            ];
+            let mut add = |name: &str, role: &str, vals: [f64; 4]| {
+                cols.push(json!({"name": name, "role": role, "kind": "measure"}));
+                for (r, v) in rows.iter_mut().zip(vals) {
+                    if let Some(a) = r.as_array_mut() {
+                        a.push(json!(v));
+                    }
+                }
+            };
+            if line == 2 {
+                add("Total", "Y", [120.0, 80.0, 45.5, 10.0]);
+            }
+            add("Share", role, [0.4, 0.7, 0.9, 1.0]);
+            if two {
+                add("Other", role, [0.1, 0.2, 0.3, 0.5]);
+            }
+            let v = json!([{"name": "c", "type": t, "x": 0, "y": 0, "width": 360, "height": 240,
+                "data": data(Value::Array(cols), Value::Array(rows)), "format": f}]);
+            count_color(&render(&snap(v)), Rgb(0xff, 0, 0))
+        };
+        let plain = red(json!({}));
+        let visual = red(json!({"lines": {"show_marker": true}}));
+        assert!(visual > plain + 20, "{t} {two}: no markers ({plain} {visual})");
+        let series = red(json!({"series_lines": [{"column": line, "show_marker": true}]}));
+        let both = red(json!({"lines": {"show_marker": true},
+                              "series_lines": [{"column": line, "show_marker": false}]}));
+        if two {
+            assert_eq!(series, visual, "{t}: a series' showMarker beside another line");
+            assert_eq!(both, plain, "{t}: a series' false beside another line");
+        } else {
+            assert_eq!(
+                series, plain,
+                "{t}: a series' showMarker on the only line drew markers"
+            );
+            assert_eq!(
+                both, visual,
+                "{t}: a series' false on the only line hid the visual's markers"
+            );
+        }
+    }
+}
+
+/// Analytics lines are drawn at their `transparency`, 50 % when none is set: Power BI Desktop
+/// 2.160.1233.0 (2026-12-08) drew constant, average and maximum lines of bar, column and line
+/// charts half see-through (#1D3CF0 as #8D9DF7 on white) and opaque with transparency 0.
+#[test]
+fn analytics_lines_are_half_transparent_by_default() {
+    for t in ["clusteredColumnChart", "clusteredBarChart", "lineChart"] {
+        for kind in ["constant", "average"] {
+            let count = |transparency: Option<f64>, c: Rgb| {
+                let mut line = json!({"kind": kind, "axis": "y", "value": 40, "color": "#FF0000",
+                                      "width": 4, "style": "solid"});
+                if let Some(x) = transparency {
+                    line["transparency"] = json!(x);
+                }
+                let v = json!([{"name": "c", "type": t, "x": 0, "y": 0, "width": 360, "height": 240,
+                    "data": cat_val(), "format": {"reference_lines": [line]}}]);
+                count_color(&render(&snap(v)), c)
+            };
+            let (red, pink) = (Rgb(0xff, 0, 0), Rgb(0xff, 0x80, 0x80));
+            assert!(count(None, pink) > 50, "{t} {kind}: no half-transparent line");
+            assert_eq!(count(None, red), 0, "{t} {kind}: an opaque line by default");
+            assert!(
+                count(Some(0.0), red) > 50,
+                "{t} {kind}: transparency 0 not opaque"
+            );
+        }
+    }
+}
+
 /// R53: a constant line placed behind the data (`position` back) is drawn under the bars, so
 /// fewer of its pixels show than when it is in front.
 #[test]
@@ -3110,7 +3280,8 @@ fn constant_lines_behind_the_data_are_drawn_under_the_bars() {
             let v = json!([{"name": "c", "type": t, "x": 0, "y": 0, "width": 360, "height": 240,
                 "data": cat_val(),
                 "format": {"reference_lines": [{"kind": "constant", "axis": "y", "value": 40, "color": "#FF0000",
-                                                "width": 4, "style": "solid", "position": position}]}}]);
+                                                "width": 4, "style": "solid", "position": position,
+                                                "transparency": 0}]}}]);
             let img = render(&snap(v));
             let pm = tiny_skia::Pixmap::decode_png(&img.png).unwrap();
             pm.pixels()
@@ -3146,7 +3317,8 @@ fn data_labels_are_drawn_above_constant_lines() {
     ] {
         let chart = |line: Option<f64>| {
             let lines = line.map_or(json!([]), |v| {
-            json!([{"kind": "constant", "axis": "y", "value": v, "color": "#FF0000", "width": 3, "style": "dashed"}])
+            json!([{"kind": "constant", "axis": "y", "value": v, "color": "#FF0000", "width": 3, "style": "dashed",
+                    "transparency": 0}])
         });
             let v = json!([{"name": "c", "type": t, "x": 0, "y": 0, "width": 320, "height": 240,
             "data": data(json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
@@ -3397,6 +3569,52 @@ fn stacked_labels_asked_outside_are_drawn_in_their_segment() {
     assert_eq!(ys("outsideEnd"), centre);
 }
 
+/// Power BI Desktop 2.160.1151.0 (2026-12-04): a stacked segment gets its label when it is at
+/// least the label's text box high, about 1.0 times the font size in the default label font and
+/// 1.3 times in Segoe UI (a 14 px segment with 12 px Segoe UI labels had none).
+#[test]
+fn stacked_segment_labels_need_the_text_box_of_their_font() {
+    let mut seen = [false; 4];
+    for h in (150..=330).step_by(4) {
+        for family in [
+            None,
+            Some("'Segoe UI', wf_segoe-ui_normal, helvetica, arial, sans-serif"),
+        ] {
+            let mut labels = json!({"show": true, "font_size": 9});
+            if let Some(f) = family {
+                labels["font_family"] = json!(f);
+            }
+            let v = json!([{"name": "s", "type": "columnChart", "x": 0, "y": 0, "width": 300, "height": h,
+                "data": data(json!([{"name": "Team", "role": "Category", "kind": "column", "data_type": "string"},
+                                    {"name": "Stay", "role": "Y", "kind": "measure"},
+                                    {"name": "Left", "role": "Y", "kind": "measure"}]),
+                             json!([["a", 93, 7]])),
+                "format": {"labels": labels, "legend": {"show": false}}}]);
+            let s = snap(v);
+            // the small segment's height, from the hit map
+            let seg = render_hits(&s)
+                .hits
+                .iter()
+                .filter_map(|x| match x.shape {
+                    hits::HitShape::Rect { w, h, .. } if w > 20.0 && h < 40.0 => Some(h),
+                    _ => None,
+                })
+                .fold(f32::MAX, f32::min);
+            let shown = texts(&s).iter().any(|r| r.text == "7");
+            let least = if family.is_some() { 1.3 * 12.0 } else { 12.0 };
+            let k = usize::from(family.is_some()) * 2;
+            if seg < least - 0.5 {
+                assert!(!shown, "{family:?}: {seg} px segment labelled");
+                seen[k] = true;
+            } else if seg > least + 0.5 && seg < 40.0 {
+                assert!(shown, "{family:?}: {seg} px segment unlabelled");
+                seen[k + 1] = true;
+            }
+        }
+    }
+    assert!(seen.iter().all(|s| *s), "{seen:?}");
+}
+
 /// Power BI Desktop 2.160.1151.0 (2026-12-04): inside-end labels of clustered columns 33 px wide
 /// ("88,5%", 8 pt, 29 px of text) were cut to "88,…"; the same chart 900 px wide (43 px columns)
 /// drew them whole, and so did labels of 21 px in the 33 px columns. A label has the column's
@@ -3503,4 +3721,51 @@ fn a_short_bicraft_visual_shows_only_the_lower_part_desktop_shows() {
     let twelve = red_rows(12.0);
     assert!(!twelve.is_empty() && twelve.iter().all(|y| *y >= 5), "{twelve:?}");
     assert_eq!(red_rows(24.0).first(), Some(&0));
+}
+
+/// A legend row aligned right ends a few pixels before the visual's edge; its last entry is drawn
+/// whenever it fits, however short its label (the supply chain template's `TopRight` legend of
+/// "A", "B", "C" lost its "C"; Power BI Desktop 2.160.1151.0 drew all three).
+#[test]
+fn a_right_aligned_legend_draws_every_entry_that_fits() {
+    let v = json!([{"name": "abc", "type": "barChart", "x": 0, "y": 0, "width": 372, "height": 144,
+        "data": data(json!([{"name": "Metric", "role": "Category", "kind": "column", "data_type": "string"},
+                            {"name": "Class", "role": "Series", "kind": "column", "data_type": "string"},
+                            {"name": "Share", "role": "Y", "kind": "measure", "format_string": "0%"}]),
+                     json!([["SKUs", "A", 0.19], ["SKUs", "B", 0.28], ["SKUs", "C", 0.53],
+                            ["Value", "A", 0.8], ["Value", "B", 0.15], ["Value", "C", 0.05]])),
+        "format": {"legend": {"show": true, "position": "TopRight", "title": false},
+                   "y_axis": {"show": false}}}]);
+    let t: Vec<String> = texts(&snap(v)).into_iter().map(|r| r.text).collect();
+    for k in ["A", "B", "C"] {
+        assert!(t.iter().any(|x| x == k), "{k} missing from {t:?}");
+    }
+}
+
+/// Inside labels of columns keep a margin of more than 6.4 px to the column's edges (the plant
+/// template's cut labels) but of at most 7.2 px: Power BI Desktop 2.160.1151.0 drew the people
+/// template's two-digit labels (12.9 px at 9 pt) whole in its 20.2 px stacked columns.
+#[test]
+fn two_digit_labels_fit_a_column_seven_pixels_wider() {
+    let rows: Vec<Value> = (0..12)
+        .map(|i| json!([format!("m{i:02}"), 10 + i % 3, 10 + i % 2]))
+        .collect();
+    // 386 px: the template's 376 px visual plus the 5 px padding on each side the default
+    // theme keeps and the template's theme sets to 0, so the columns are 20.2 px wide
+    let v = json!([{"name": "flow", "type": "columnChart", "x": 0, "y": 0, "width": 386, "height": 256,
+        "data": data(json!([{"name": "Month", "role": "Category", "kind": "column", "data_type": "string"},
+                            {"name": "Joiners", "role": "Y", "kind": "measure", "format_string": "0"},
+                            {"name": "Leavers", "role": "Y", "kind": "measure", "format_string": "0"}]),
+                     Value::Array(rows)),
+        "format": {"labels": {"show": true, "font_size": 9}, "legend": {"show": false},
+                   "y_axis": {"show": false}, "x_axis": {"inner_padding": 30}}}]);
+    let t: Vec<String> = texts(&snap(v)).into_iter().map(|r| r.text).collect();
+    assert!(!t.iter().any(|x| x.contains('…')), "{t:?}");
+    assert!(
+        t.iter()
+            .filter(|x| x.len() == 2 && x.parse::<i32>().is_ok())
+            .count()
+            >= 20,
+        "{t:?}"
+    );
 }

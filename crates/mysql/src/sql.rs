@@ -7,7 +7,7 @@
 //! first ascending and last descending, M's order, so sorts need no null clause.
 
 use bicraft_data::connect::{
-    AggFn, CmpOp, Grouping, ListFn, Literal, Pred, RemoteColumn, RemoteQuery, RemoteType,
+    AggFn, CmpOp, Grouping, ListFn, Literal, Pred, RemoteColumn, RemoteQuery, RemoteType, RowKind, RowSql,
 };
 
 /// `` `name` ``.
@@ -186,9 +186,10 @@ pub fn select(
 
 /// `SELECT keys, aggregates FROM table [WHERE …] GROUP BY keys`: sums of whole numbers are cast
 /// to `SIGNED` (MySQL sums integers as `DECIMAL`); without keys, `HAVING COUNT(*) > 0` (no row
-/// for no rows, as M). A product with a double among its factors starts from the double `1e0`,
-/// so every step is a double; otherwise its whole numbers are cast to `SIGNED` (an `UNSIGNED`
-/// factor would make the product unsigned, failing on a negative) and its decimal is exact.
+/// for no rows, as M). In a row expression, a product with a double among its parts starts from
+/// the double `1e0`, so every step is a double; whole numbers are cast to `SIGNED` (an
+/// `UNSIGNED` factor would make the product unsigned, failing on a negative) and decimals stay
+/// exact ([`bicraft_data::connect::RowExpr::sql`]).
 fn grouped(q: &RemoteQuery, g: &Grouping, table: &str, columns: &[RemoteColumn]) -> Result<String, String> {
     let mut items: Vec<String> = Vec::new();
     for k in &g.keys {
@@ -211,29 +212,25 @@ fn grouped(q: &RemoteQuery, g: &Grouping, table: &str, columns: &[RemoteColumn])
             AggFn::Max(c) => format!("MAX({})", ident(&find(columns, c)?.name)),
             AggFn::Count(c) => format!("COUNT({})", ident(&find(columns, c)?.name)),
             AggFn::Rows => "COUNT(*)".to_string(),
-            AggFn::Products(f, cols) => {
-                let cols: Vec<&RemoteColumn> =
-                    cols.iter().map(|c| find(columns, c)).collect::<Result<_, _>>()?;
-                let whole = cols.iter().all(|c| {
-                    matches!(
-                        c.ty,
-                        RemoteType::Int8 | RemoteType::Int16 | RemoteType::Int32 | RemoteType::Int64
-                    )
-                });
-                let product: Vec<String> = if cols.iter().any(|c| c.ty == RemoteType::Double) {
-                    std::iter::once("1e0".to_string())
-                        .chain(cols.iter().map(|c| ident(&c.name)))
-                        .collect()
-                } else {
-                    cols.iter()
-                        .map(|c| match c.ty {
-                            RemoteType::Decimal => ident(&c.name),
-                            _ => format!("CAST({} AS SIGNED)", ident(&c.name)),
-                        })
-                        .collect()
+            AggFn::Row(f, e) => {
+                let kind = e
+                    .kind(&|c| columns.iter().find(|x| x.name == c).map(|x| x.ty))
+                    .ok_or("a row expression the source would not compute as the model does")?;
+                // whole numbers as `SIGNED` (an `UNSIGNED` one would make a product or a
+                // negation unsigned, failing on a negative); a product of doubles starts from `1e0`
+                let value = |c: &str, ty: RemoteType, _: RowKind| match ty {
+                    RemoteType::Decimal | RemoteType::Double => ident(c),
+                    _ => format!("CAST({} AS SIGNED)", ident(c)),
                 };
-                let e = format!("{}({})", f.sql(), product.join(" * "));
-                if whole && *f == ListFn::Sum {
+                let real = |x: f64| format!("{x}e0");
+                let w = RowSql {
+                    ident: &ident,
+                    value: &value,
+                    real: &real,
+                    double_product: "1e0 * ",
+                };
+                let e = format!("{}({})", f.sql(), e.sql(kind, columns, &w)?);
+                if kind == RowKind::Whole && *f == ListFn::Sum {
                     format!("CAST({e} AS SIGNED)")
                 } else {
                     e

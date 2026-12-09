@@ -31,9 +31,10 @@ pub struct Bx {
 }
 
 /// The room an inside label of a column leaves to the column's edges, both sides together:
-/// Desktop 2.160.1151.0 cut labels of 29 px in 33 px columns and kept 21 px ones whole, so the
-/// margin is between 6.4 and 11 px (docs/formats/chart-labels.md).
-const INSIDE_MARGIN: f32 = 8.0;
+/// Desktop 2.160.1151.0 cut labels of 29 px in 33 px columns and of 21 px in 27 px ones, so the
+/// margin is over 6.4 px, and drew 13 px labels whole in 20.2 px stacked columns, so it is at
+/// most 7.2 px (docs/formats/chart-labels.md).
+const INSIDE_MARGIN: f32 = 7.0;
 /// The least thickness of a clustered bar that gets an inside label: Power BI Desktop
 /// 2.160.1151.0 left out the inside labels of bars 9 to 12 px thick and drew those of 12.7 px
 /// or more, at label sizes from 6 to 12 pt (docs/formats/chart-labels.md).
@@ -446,7 +447,9 @@ pub fn place_legend(
         let label = crate::data::clip(name, 40);
         let need = 12.0 + tw(ctx, &label, px) + 4.5;
         let room = b.w - cx - px * 1.1;
-        if room < px * 1.5 {
+        // an entry that fits whole is drawn, however short its label (a right-aligned row ends
+        // 4.5 px before the edge, which left a one-letter last entry less than this room)
+        if cx + need > b.w && room < px * 1.5 {
             break;
         }
         cv.circle(cx + 5.5, cy, 5.0, Some((*color, 1.0)), None);
@@ -508,10 +511,16 @@ struct RefLine {
     color: Rgb,
     width: f32,
     dash: Dash,
+    /// Opacity: `transparency` as set, else [`LINE_TRANSPARENCY`].
+    alpha: f32,
     label: bool,
     /// Drawn behind the data (`position` back), else over it.
     behind: bool,
 }
+
+/// An analytics line's transparency when its entry sets none (%): Power BI Desktop
+/// 2.160.1233.0 (2026-12-08) drew constant, average and maximum lines half see-through.
+const LINE_TRANSPARENCY: f64 = 50.0;
 
 fn dash_of(style: &str) -> Dash {
     match style.to_lowercase().as_str() {
@@ -568,6 +577,7 @@ fn ref_values(f: &Fmt, ser: &[Series]) -> Vec<RefLine> {
             color: Rgb::from_value(crate::data::get(l, "color")).unwrap_or(Rgb(0x60, 0x5e, 0x5c)),
             width: clampf(nk(l, "width", 1.5) as f32, 0.5, 10.0),
             dash: dash_of(sk(l, "style")),
+            alpha: 1.0 - (nk(l, "transparency", LINE_TRANSPARENCY).clamp(0.0, 100.0) / 100.0) as f32,
             label: crate::data::get(l, "data_label") == &Value::Bool(true),
             behind: sk(l, "position").eq_ignore_ascii_case("back"),
         });
@@ -591,9 +601,9 @@ fn draw_ref_lines(
     for l in lines.iter().filter(|l| l.behind == behind) {
         let p = at(l.x);
         if horiz {
-            cv.line(p, a0, p, a1, l.color, l.width, l.dash);
+            cv.line_a(p, a0, p, a1, l.color, l.alpha, l.width, l.dash, false);
         } else {
-            cv.line(a0, p, a1, p, l.color, l.width, l.dash);
+            cv.line_a(a0, p, a1, p, l.color, l.alpha, l.width, l.dash, false);
         }
         if l.label {
             let t = fmt(l.x);
@@ -1130,7 +1140,6 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
         // size the visual or the theme sets (docs/formats/chart-labels.md)
         for st in &mut styles {
             st.color = Some(Rgb::WHITE);
-            st.own_color = true;
             st.px = Some(PCT_LABEL_PX);
         }
     }
@@ -1281,7 +1290,7 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
         let unit = axes::label_unit(&tk, f.y.units);
         let y0 = y(tk.base);
         let lh = line_h(lpx);
-        let mut push = |j: usize, i: usize, x: f32, w: f32, ya: f32, yb: f32, c: Rgb| {
+        let mut push = |j: usize, i: usize, x: f32, w: f32, ya: f32, yb: f32| {
             let Some(st) = styles.get(j).filter(|s| s.show) else {
                 return;
             };
@@ -1297,7 +1306,12 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
                 pos = LabelPos::InsideEnd;
             }
             let inside = pos != LabelPos::OutsideEnd;
-            if inside && hgt < lh * 0.85 {
+            let least = if o.stacked {
+                axes::min_segment(st, lp)
+            } else {
+                lh * 0.85
+            };
+            if inside && hgt < least {
                 return;
             }
             let t = if inside {
@@ -1322,7 +1336,7 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
             let color = if let Some(c) = own {
                 c
             } else if inside && st.background.is_none() {
-                axes::inside_color(st, c)
+                axes::inside_color(st)
             } else {
                 st.color.unwrap_or(ctx.muted)
             };
@@ -1377,7 +1391,7 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
                         c,
                         part,
                     );
-                    push(j, i, x0, gw, ya, yb, c);
+                    push(j, i, x0, gw, ya, yb);
                 }
             } else {
                 let bw = gw / m as f32;
@@ -1402,7 +1416,7 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
                         c,
                         part,
                     );
-                    push(j, i, xj, bw, y0, yv, c);
+                    push(j, i, xj, bw, y0, yv);
                 }
             }
         }
@@ -1611,7 +1625,7 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
         draw_ref_lines(cv, ctx, &lines, &x, true, t0, bb, &tf, true);
         let unit = axes::label_unit(&tk, f.y.units);
         let x0 = x(tk.base);
-        let mut push = |j: usize, i: usize, y: f32, h: f32, xa: f32, xb: f32, c: Rgb| {
+        let mut push = |j: usize, i: usize, y: f32, h: f32, xa: f32, xb: f32| {
             let Some(st) = styles.get(j).filter(|s| s.show) else {
                 return;
             };
@@ -1658,7 +1672,7 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
             let color = if let Some(c) = own {
                 c
             } else if inside && st.background.is_none() {
-                axes::inside_color(st, c)
+                axes::inside_color(st)
             } else {
                 st.color.unwrap_or(ctx.muted)
             };
@@ -1713,7 +1727,7 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
                         c,
                         part,
                     );
-                    push(j, i, y0, gh, xa, xb, c);
+                    push(j, i, y0, gh, xa, xb);
                 }
             } else {
                 let bh = gh / m as f32;
@@ -1738,7 +1752,7 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
                         c,
                         part,
                     );
-                    push(j, i, yj, bh, x0, xv, c);
+                    push(j, i, yj, bh, x0, xv);
                 }
             }
         }
@@ -2109,13 +2123,17 @@ pub fn line_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, 
     };
     let all: Vec<&Series> = cd.series.iter().collect();
     let styles = axes::label_styles(f, &all);
-    let lstyles = axes::line_styles(f, &all);
     let col_idx: Vec<usize> = (0..cd.series.len())
         .filter(|i| is_col.get(*i).copied().unwrap_or(false))
         .collect();
     let line_idx: Vec<usize> = (0..cd.series.len())
         .filter(|i| !is_col.get(*i).copied().unwrap_or(false))
         .collect();
+    let line_cols: Vec<Option<usize>> = line_idx
+        .iter()
+        .map(|j| cd.series.get(*j).and_then(|s| s.j))
+        .collect();
+    let lstyles = axes::line_styles(f, &all, &line_cols);
     let col_out = col_idx.iter().any(|j| {
         styles
             .get(*j)
@@ -2340,7 +2358,12 @@ pub fn line_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, 
                         LabelPos::OutsideEnd
                     });
                     let inside = pos != LabelPos::OutsideEnd;
-                    if inside && base_y - top_y < lh * 0.85 {
+                    let least = if o.stacked {
+                        axes::min_segment(st, lpx)
+                    } else {
+                        lh * 0.85
+                    };
+                    if inside && base_y - top_y < least {
                         continue;
                     }
                     let t = if inside {
@@ -2361,7 +2384,7 @@ pub fn line_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, 
                         color: if let Some(c) = se.lpts.get(i).copied().flatten() {
                             c
                         } else if inside {
-                            axes::inside_color(st, se.ptc(i))
+                            axes::inside_color(st)
                         } else {
                             st.color.unwrap_or(ctx.muted)
                         },
@@ -3229,6 +3252,8 @@ fn scatter_lines(f: &Fmt, pts: &[(f64, f64, Option<f64>, Value)], xi: usize) -> 
                 color: Rgb::from_value(crate::data::get(l, "color")).unwrap_or(Rgb(0x60, 0x5e, 0x5c)),
                 width: clampf(nk(l, "width", 1.5) as f32, 0.5, 10.0),
                 dash: dash_of(sk(l, "style")),
+                // a scatter's lines were not compared with Desktop: opaque, as before
+                alpha: 1.0,
                 label: crate::data::get(l, "data_label") == &Value::Bool(true),
                 behind: sk(l, "position").eq_ignore_ascii_case("back"),
             },

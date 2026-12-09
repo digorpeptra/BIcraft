@@ -272,6 +272,39 @@ fn caps_are_enforced() {
         ..Caps::default()
     };
     assert!(matches!(read(&amp, &caps), Err(Error::Limit(_))));
+    // the typed decode charges the dictionary's entries and one text per row, as the `Value`
+    // decode does
+    assert!(matches!(typed_read(&amp, &caps), Err(Error::Limit(_))));
+}
+
+#[test]
+fn columns_decoded_in_parallel_share_one_text_total() {
+    // one row group big enough to decode its columns on several threads: each text column
+    // alone fits the total, the two together do not
+    let rows = 40_000;
+    let text = "y".repeat(30);
+    let f = File::new()
+        .group_rows(rows)
+        .column(C::int64("n", (0..rows as i64).map(Some).collect()))
+        .column(C::text("a", vec![Some(text.as_str()); rows]).encoding(E::Dictionary))
+        .column(C::text("b", vec![Some(text.as_str()); rows]).encoding(E::Dictionary))
+        .to_bytes();
+    let caps = |total| Caps {
+        max_value_total: total,
+        ..Caps::default()
+    };
+    let one = rows * text.len();
+    if let Err(e) = read(&f, &caps(2 * one + one / 4)) {
+        panic!("{e}");
+    }
+    assert!(matches!(read(&f, &caps(one + one / 2)), Err(Error::Limit(_))));
+    if let Err(e) = typed_read(&f, &caps(2 * one + one / 4)) {
+        panic!("{e}");
+    }
+    assert!(matches!(
+        typed_read(&f, &caps(one + one / 2)),
+        Err(Error::Limit(_))
+    ));
 }
 
 #[test]
@@ -329,4 +362,203 @@ fn first_rows_read_only_the_groups_they_need() {
     let mut r = crate::Reader::open(crate::FileSource::open(&path).unwrap(), &caps).unwrap();
     assert_eq!(r.read_rows(Some(2050)).unwrap(), doc);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Every row group of `f` decoded into typed buffers (`read`'s typed twin).
+fn typed_read(f: &[u8], caps: &Caps) -> crate::Result<Vec<Vec<crate::ColumnValues>>> {
+    let mut r = crate::Reader::open(f, caps)?;
+    let groups = r.groups().to_vec();
+    let mut budget = crate::Budget::new(caps.max_value_bytes, caps.max_value_total);
+    let mut typed = Vec::new();
+    for (i, &n) in groups.iter().enumerate() {
+        typed.push(r.read_group_typed(i, n, &mut budget)?);
+    }
+    Ok(typed)
+}
+
+/// A file's row groups: their values as `Value`s, and as typed buffers.
+type Both = (Vec<Vec<Vec<V>>>, Vec<Vec<crate::ColumnValues>>);
+
+/// Every row group read both ways: the values as `Value`s and as typed buffers.
+fn read_both(f: &[u8], caps: &Caps) -> crate::Result<Both> {
+    let mut r = crate::Reader::open(f, caps)?;
+    let groups = r.groups().to_vec();
+    let mut budget = crate::Budget::new(caps.max_value_bytes, caps.max_value_total);
+    let mut values = Vec::new();
+    let mut typed = Vec::new();
+    for (i, &n) in groups.iter().enumerate() {
+        values.push(r.read_group(i, n, &mut budget)?);
+        typed.push(r.read_group_typed(i, n, &mut budget)?);
+    }
+    Ok((values, typed))
+}
+
+/// The typed decode is the `Value` decode for every physical type, encoding, codec, page
+/// version and null pattern: same values, same rows, and text as a dictionary with codes (a
+/// dictionary-encoded column) or as offsets and bytes (a plain one).
+#[test]
+fn every_encoding_codec_and_page_version_decodes_to_the_same_typed_columns() {
+    for e in [
+        E::Plain,
+        E::Dictionary,
+        E::Delta,
+        E::DeltaByteArray,
+        E::ByteStreamSplit,
+        E::Rle,
+    ] {
+        for codec in [
+            Codec::Uncompressed,
+            Codec::Snappy,
+            Codec::Gzip,
+            Codec::Zstd,
+            Codec::Lz4Raw,
+            Codec::Lz4Hadoop,
+        ] {
+            for v2 in [false, true] {
+                let f = file(e, codec, v2);
+                let (values, typed) = read_both(&f, &Caps::default())
+                    .unwrap_or_else(|err| panic!("{e:?} {codec:?} v2={v2}: {err}"));
+                for (gi, (groups, typed_groups)) in values.iter().zip(&typed).enumerate() {
+                    assert_eq!(groups.len(), typed_groups.len());
+                    for (k, (want, got)) in groups.iter().zip(typed_groups).enumerate() {
+                        assert_eq!(
+                            got.rows(),
+                            want.len(),
+                            "{e:?} {codec:?} v2={v2} group {gi} column {k}: rows"
+                        );
+                        assert_eq!(
+                            got.to_values(),
+                            *want,
+                            "{e:?} {codec:?} v2={v2} group {gi} column {k} ({}): values",
+                            columns()[k].name
+                        );
+                    }
+                    // the text column: a dictionary and codes when the file has a dictionary
+                    // page, offsets and bytes when its pages are plain
+                    match typed_groups.get(5) {
+                        Some(crate::ColumnValues::Text(crate::TextValues::Dictionary { codes, .. })) => {
+                            assert_eq!(e, E::Dictionary, "{e:?} {codec:?} v2={v2}: dictionary");
+                            assert_eq!(codes.len(), groups.get(5).map_or(0, Vec::len));
+                        }
+                        Some(crate::ColumnValues::Text(crate::TextValues::Plain { offsets, .. })) => {
+                            assert_ne!(e, E::Dictionary, "{e:?} {codec:?} v2={v2}: plain");
+                            assert_eq!(offsets.len(), groups.get(5).map_or(0, Vec::len) + 1);
+                        }
+                        other => panic!("{e:?} {codec:?} v2={v2}: text is {other:?}"),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A decimal wider than 128 bits is a double, given by its row: the typed decode places it at
+/// the same row but the second page's, and its unscaled buffer stays aligned.
+#[test]
+fn a_wide_decimal_decodes_to_the_same_typed_values_in_every_page() {
+    let values: Vec<Option<Vec<u8>>> = (0..40u8)
+        .map(|i| {
+            let mut b = vec![0xFFu8; 20];
+            b[19] = i;
+            Some(b)
+        })
+        .collect();
+    let f = File::new()
+        .group_rows(16)
+        .page_rows(8)
+        .column(C::fixed("wide", 20, values).converted_decimal(2, 38))
+        .to_bytes();
+    let (values, typed) = read_both(&f, &Caps::default()).unwrap();
+    for (group, (want, got)) in values.iter().zip(&typed).enumerate() {
+        assert_eq!(got.len(), 1);
+        let got = got.first().unwrap().to_values();
+        assert_eq!(got, want[0], "group {group}");
+        // every row is a real double once the column is read whole
+        assert!(got.iter().all(|v| matches!(v, V::Double(_))), "group {group}");
+    }
+}
+
+/// A text column is charged by the typed decode as by the `Value` decode. `DELTA_BYTE_ARRAY`:
+/// each value while the page is built (so a page whose values repeat a long prefix cannot build
+/// more text than the budget allows) and again as the column keeps it. Under a total between
+/// one and two times the column's text, both decodes refuse the file. A plain page's text is
+/// charged once: one byte under it, both refuse the file.
+#[test]
+fn a_text_column_charges_the_typed_decode_as_the_value_decode() {
+    let long = "p".repeat(200);
+    let text: Vec<String> = (0..N).map(|i| format!("{long}{i}")).collect();
+    let total: usize = text.iter().map(String::len).sum();
+    let f = File::new()
+        .group_rows(N)
+        .page_rows(N)
+        .column(C::text("s", text.iter().map(|s| Some(s.as_str())).collect()).encoding(E::DeltaByteArray))
+        .to_bytes();
+    let caps = |max_value_total| Caps {
+        max_value_total,
+        ..Caps::default()
+    };
+    assert!(read(&f, &caps(2 * total + 64)).is_ok());
+    assert!(typed_read(&f, &caps(2 * total + 64)).is_ok());
+    let half = total + total / 2;
+    assert!(matches!(read(&f, &caps(half)), Err(Error::Limit(_))));
+    assert!(matches!(typed_read(&f, &caps(half)), Err(Error::Limit(_))));
+    // plain pages, with and without blanks, are charged once
+    for blanks in [false, true] {
+        let f = File::new()
+            .group_rows(N)
+            .page_rows(N / 3)
+            .column(C::text(
+                "s",
+                text.iter()
+                    .enumerate()
+                    .map(|(i, s)| (!blanks || i % 5 != 0).then_some(s.as_str()))
+                    .collect(),
+            ))
+            .to_bytes();
+        let kept: usize = text
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !blanks || i % 5 != 0)
+            .map(|(_, s)| s.len())
+            .sum();
+        assert!(read(&f, &caps(kept)).is_ok());
+        assert!(typed_read(&f, &caps(kept)).is_ok(), "blanks {blanks}");
+        assert!(matches!(read(&f, &caps(kept - 1)), Err(Error::Limit(_))));
+        assert!(
+            matches!(typed_read(&f, &caps(kept - 1)), Err(Error::Limit(_))),
+            "blanks {blanks}"
+        );
+    }
+}
+
+/// A dictionary-encoded page whose rows are all blank holds no values, and may hold no bit
+/// width either, nor follow a dictionary page: the `Value` decode reads nothing from it, and
+/// the typed decode gives the same blanks.
+#[test]
+fn an_all_blank_dictionary_page_without_values_decodes_to_blanks() {
+    use crate::column::{Conv, Leaf, Target};
+    for (phys, conv, ty) in [
+        (crate::PhysType::ByteArray, Conv::Text, T::Text),
+        (crate::PhysType::Int64, Conv::Int, T::Int64),
+    ] {
+        let leaf = Leaf {
+            name: "c".into(),
+            phys,
+            optional: true,
+            ty,
+            conv,
+        };
+        let mut t = crate::typed::AsTyped::new(&leaf);
+        let mut budget = crate::Budget::new(1 << 20, 1 << 20);
+        let page = t.page(
+            &mut crate::encoding::Cur::new(&[]),
+            crate::encoding::RLE_DICTIONARY,
+            Some(&[0, 0, 0]),
+            0,
+            None,
+            &mut budget,
+        );
+        assert!(page.is_ok(), "{conv:?}: {page:?}");
+        assert_eq!(t.finish().to_values(), vec![V::Null; 3], "{conv:?}");
+    }
 }

@@ -422,9 +422,9 @@ pub fn layout(v: &Value, ds: &Dataset, w: f32, h: f32) -> Layout {
     layout_in(v, ds, w, h, View::default())
 }
 
-/// The width a month needs for auto-scale to show months (Desktop 2.160 showed years at 39 px a
-/// month; where between 39 px and this it switches was not measured).
-const MONTH_MIN_PX: f64 = 40.0;
+/// The width a month needs for auto-scale to show months (Desktop 2.160.1233.0 showed years at
+/// 44.2 px a month and months at 46.0 px).
+const MONTH_MIN_PX: f64 = 45.0;
 
 /// The auto-scaled unit for `span` days on `width` pixels.
 fn auto_unit(span: f64, width: f32) -> Unit {
@@ -1087,11 +1087,17 @@ pub fn gantt_body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_>
                 let end = lay.x_of(u.next(*t).min(hi));
                 let (x0, x1) = (x.min(end), x.max(end));
                 // a unit narrower than MIN_LABEL_UNIT has no label; a wider one shows its label
-                // centred, cut with an ellipsis to the unit less a margin (Desktop 2.160)
-                if x1 - x0 < MIN_LABEL_UNIT {
+                // centred in the part shown, cut with an ellipsis to that part less a margin
+                // (Desktop 2.160): the partial first and last units are judged on their whole
+                // width ("ja…" in 29 px of a 46 px January, Desktop 2.160.1233.0)
+                let whole = (lay.x_of(u.next(*t)) - lay.x_of(*t)).abs();
+                if whole < MIN_LABEL_UNIT {
                     continue;
                 }
                 let s = ctx.fonts.fit(&tick_font, s, (x1 - x0 - LABEL_MARGIN).max(0.0));
+                if s.is_empty() {
+                    continue;
+                }
                 let tx = (x0 + x1) / 2.0;
                 cv.text(
                     ctx.fonts,

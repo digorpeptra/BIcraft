@@ -8,7 +8,9 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 
-use bicraft_data::connect::{ConnectError, ConnectErrorKind, RemoteColumn, RemoteValue};
+use bicraft_data::connect::{
+    ColumnChunks, ConnectError, ConnectErrorKind, RemoteColumn, RemoteValue, ValueWriter,
+};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
 
@@ -45,6 +47,16 @@ impl Read for Inner {
     }
 }
 
+impl Inner {
+    /// The socket under the connection.
+    fn tcp(&self) -> &TcpStream {
+        match self {
+            Inner::Plain(s) => s,
+            Inner::Tls(s) => &s.sock,
+        }
+    }
+}
+
 impl Write for Inner {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
@@ -67,6 +79,14 @@ pub struct Conn {
     seq: u8,
     max_packet: usize,
     max_value: usize,
+    /// How long a read or a write waits, outside a liveness check.
+    command_timeout: Duration,
+    /// The last row's packet; its allocation is reused.
+    buf: Vec<u8>,
+    /// The last answer was read to its end without an error, outside a transaction, and
+    /// nothing was sent since: the connection waits for a statement and may be reused
+    /// (`bicraft_data::pool`).
+    idle: bool,
 }
 
 /// The first result set of a statement.
@@ -80,6 +100,28 @@ pub struct ResultSet {
 /// An error it returns stops the read; the connection is then in the middle of an answer and
 /// must not be reused.
 pub type RowSink<'a> = &'a mut dyn FnMut(&[RemoteColumn], Vec<RemoteValue>) -> Result<(), ConnectError>;
+
+/// Where the rows of an answer go.
+enum Rows<'s, 'c> {
+    /// One value per column, the row handed to a sink.
+    Each(RowSink<'s>),
+    /// Each value written into its column.
+    Columns(&'s mut ColumnChunks<'c>),
+}
+
+impl Rows<'_, '_> {
+    /// Hands a decoded row over.
+    fn hand_over(
+        &mut self,
+        columns: &[RemoteColumn],
+        row: Option<Vec<RemoteValue>>,
+    ) -> Result<(), ConnectError> {
+        match self {
+            Rows::Each(sink) => sink(columns, row.unwrap_or_default()),
+            Rows::Columns(out) => out.end_row(),
+        }
+    }
+}
 
 fn network(message: impl Into<String>) -> ConnectError {
     ConnectError::new(ConnectErrorKind::Network, message.into())
@@ -201,6 +243,9 @@ pub fn open(t: &Target<'_>) -> Result<Conn, ConnectError> {
         seq,
         max_packet: t.max_packet,
         max_value: t.max_value,
+        command_timeout: t.command_timeout,
+        buf: Vec::new(),
+        idle: false,
     };
     let plugin = if hs.plugin.is_empty() {
         auth::NATIVE.to_string()
@@ -214,6 +259,7 @@ pub fn open(t: &Target<'_>) -> Result<Conn, ConnectError> {
         caps, t.user, &first, t.database, &plugin,
     )?)?;
     c.authenticate(t.password, plugin, encrypted)?;
+    c.idle = true;
     timeouts
         .set_read_timeout(Some(t.command_timeout))
         .and_then(|()| timeouts.set_write_timeout(Some(t.command_timeout)))
@@ -234,6 +280,7 @@ impl Drop for Conn {
 
 impl Conn {
     fn send(&mut self, payload: &[u8]) -> Result<(), ConnectError> {
+        self.idle = false;
         let bytes = proto::frame(payload, &mut self.seq);
         let w = self.io.get_mut();
         w.write_all(&bytes)
@@ -298,32 +345,6 @@ impl Conn {
         Err(protocol("the sign-in did not finish"))
     }
 
-    fn decode_row(
-        &self,
-        columns: &[Column],
-        kinds: &[Kind],
-        p: &[u8],
-    ) -> Result<Vec<RemoteValue>, ConnectError> {
-        let values = proto::parse_row(p, columns.len())?;
-        values
-            .into_iter()
-            .zip(columns.iter().zip(kinds))
-            .map(|(v, (c, k))| match v {
-                None => Ok(RemoteValue::Null),
-                Some(b) if b.len() > self.max_value => Err(ConnectError::new(
-                    ConnectErrorKind::Limit,
-                    format!("MySQL: a value of column `{}` is larger than the cap", c.name),
-                )),
-                Some(b) => types::decode(*k, b).map_err(|e| {
-                    ConnectError::new(
-                        ConnectErrorKind::DataSource,
-                        format!("MySQL: {e} (column `{}`)", c.name),
-                    )
-                }),
-            })
-            .collect()
-    }
-
     /// Runs `sql` (one statement or several): the first result set, at most `max_rows` rows (more
     /// is [`ConnectErrorKind::Limit`]; the connection is then not reused). A statement without
     /// a result set is skipped; an error ends the answer.
@@ -336,6 +357,35 @@ impl Conn {
         Ok(ResultSet { columns, rows })
     }
 
+    /// Whether the connection waits for a statement outside a transaction, its last answer
+    /// read to the end without an error.
+    pub fn is_idle(&self) -> bool {
+        self.idle
+    }
+
+    /// Bounds how long a read or a write waits: `bound`, or the command timeout when `None`.
+    pub fn bound_wait(&mut self, bound: Option<Duration>) -> Result<(), ConnectError> {
+        let t = Some(bound.unwrap_or(self.command_timeout));
+        let tcp = self.io.get_ref().tcp();
+        tcp.set_read_timeout(t)
+            .and_then(|()| tcp.set_write_timeout(t))
+            .map_err(|e| io_error(&e))
+    }
+
+    /// Checks that an idle connection still answers: `COM_PING`, whose answer is an `OK_Packet`
+    /// outside a transaction. Anything else (a closed connection, the rest of an earlier answer)
+    /// is an error, and the connection is not used.
+    pub fn ping(&mut self) -> Result<(), ConnectError> {
+        self.seq = 0;
+        self.send(&[proto::COM_PING])?;
+        let p = self.read()?;
+        if p.first() != Some(&0x00) {
+            return Err(protocol("an unexpected answer to COM_PING"));
+        }
+        self.idle = proto::status(&p) & proto::IN_TRANS == 0;
+        Ok(())
+    }
+
     /// [`Conn::query`] handing each row of the first result set to `sink` as it arrives: its
     /// columns.
     pub fn query_each(
@@ -345,6 +395,28 @@ impl Conn {
         o: ReadOptions,
         sink: RowSink<'_>,
     ) -> Result<Vec<RemoteColumn>, ConnectError> {
+        self.query_rows(sql, max_rows, o, Rows::Each(sink))
+    }
+
+    /// [`Conn::query`] writing each value of the first result set into its column as it
+    /// arrives (G139): its columns.
+    pub fn query_columns(
+        &mut self,
+        sql: &str,
+        max_rows: usize,
+        o: ReadOptions,
+        out: &mut ColumnChunks<'_>,
+    ) -> Result<Vec<RemoteColumn>, ConnectError> {
+        self.query_rows(sql, max_rows, o, Rows::Columns(out))
+    }
+
+    fn query_rows(
+        &mut self,
+        sql: &str,
+        max_rows: usize,
+        o: ReadOptions,
+        mut rows: Rows<'_, '_>,
+    ) -> Result<Vec<RemoteColumn>, ConnectError> {
         self.seq = 0;
         self.send(&proto::query(sql))?;
         let mut out: Option<Vec<RemoteColumn>> = None;
@@ -352,8 +424,13 @@ impl Conn {
         // each result: an OK, an error, or a result set; SERVER_MORE_RESULTS_EXISTS chains them
         for _ in 0..100_000 {
             let p = self.read()?;
+            // the status flags of the result's last packet (none after an error)
+            let mut status = 0;
             let more = match p.first() {
-                Some(0x00) => proto::status(&p) & proto::MORE_RESULTS != 0,
+                Some(0x00) => {
+                    status = proto::status(&p);
+                    status & proto::MORE_RESULTS != 0
+                }
                 Some(0xFF) => {
                     error.get_or_insert(server_error(&proto::parse_err(&p)?));
                     false
@@ -370,19 +447,19 @@ impl Conn {
                         .filter(|n| (1..=4096).contains(n))
                         .ok_or_else(|| protocol("a result set with an invalid column count"))?;
                     let keep = out.is_none() && error.is_none();
-                    let r = self.result_set(count, max_rows, keep, o, &mut *sink)?;
+                    let (r, s) = self.result_set(count, max_rows, keep, o, &mut rows)?;
+                    status = s;
                     match r {
-                        (Ok(set), more) => {
+                        Ok(set) => {
                             if keep {
                                 out = Some(set);
                             }
-                            more
                         }
-                        (Err(e), more) => {
+                        Err(e) => {
                             error.get_or_insert(e);
-                            more
                         }
                     }
+                    status & proto::MORE_RESULTS != 0
                 }
                 None => return Err(protocol("an empty packet")),
             };
@@ -390,28 +467,30 @@ impl Conn {
                 if let Some(e) = error {
                     return Err(e);
                 }
-                return out.ok_or_else(|| {
+                let columns = out.ok_or_else(|| {
                     ConnectError::new(
                         ConnectErrorKind::DataSource,
                         "MySQL: the statement returned no rows",
                     )
-                });
+                })?;
+                self.idle = status & proto::IN_TRANS == 0;
+                return Ok(columns);
             }
         }
         Err(protocol("the server sent too many results"))
     }
 
     /// One result set after its column count: the column definitions, an EOF, the rows, the
-    /// closing EOF (or an error). Returns the set (or the error that ended it) and whether more
-    /// results follow.
+    /// closing EOF (or an error). Returns the set (or the error that ended it) and the status
+    /// flags of the closing EOF (0 after an error).
     fn result_set(
         &mut self,
         count: usize,
         max_rows: usize,
         keep: bool,
         o: ReadOptions,
-        sink: RowSink<'_>,
-    ) -> Result<(Result<Vec<RemoteColumn>, ConnectError>, bool), ConnectError> {
+        rows: &mut Rows<'_, '_>,
+    ) -> Result<(Result<Vec<RemoteColumn>, ConnectError>, u16), ConnectError> {
         let mut columns = Vec::with_capacity(count);
         for _ in 0..count {
             columns.push(proto::parse_column(&self.read()?)?);
@@ -422,38 +501,101 @@ impl Conn {
         }
         let kinds: Vec<Kind> = columns.iter().map(|c| types::kind(c, o)).collect();
         let set: Vec<RemoteColumn> = columns.iter().map(|c| types::column(c, o)).collect();
+        if keep && let Rows::Columns(out) = rows {
+            out.begin(&set)?;
+        }
         let mut kept = 0usize;
         let mut error: Option<ConnectError> = None;
-        loop {
-            let p = self.read()?;
+        let mut p = std::mem::take(&mut self.buf);
+        let read = loop {
+            if let Err(e) = proto::read_packet_into(&mut self.io, &mut self.seq, self.max_packet, &mut p) {
+                break Err(e);
+            }
             if proto::is_eof(&p) {
-                let more = proto::status(&p) & proto::MORE_RESULTS != 0;
-                return Ok((error.map_or(Ok(set), Err), more));
+                break Ok((error.map_or(Ok(set), Err), proto::status(&p)));
             }
             if p.first() == Some(&0xFF) {
-                let e = server_error(&proto::parse_err(&p)?);
-                return Ok((Err(error.unwrap_or(e)), false));
+                break proto::parse_err(&p).map(|e| (Err(error.unwrap_or(server_error(&e))), 0));
             }
             if !keep || error.is_some() {
-                proto::parse_row(&p, count)?;
+                if let Err(e) = proto::parse_row(&p, count) {
+                    break Err(e);
+                }
                 continue;
             }
             if kept >= max_rows {
-                return Err(ConnectError::new(
+                break Err(ConnectError::new(
                     ConnectErrorKind::Limit,
                     format!("MySQL: the query returned more than {max_rows} rows"),
                 ));
             }
-            match self.decode_row(&columns, &kinds, &p) {
+            let decoded = match decode_row(self.max_value, &columns, &kinds, &p, rows) {
+                Ok(d) => d,
+                Err(e) => break Err(e),
+            };
+            match decoded {
                 Ok(r) => {
                     kept += 1;
-                    sink(&set, r)?;
+                    if let Err(e) = rows.hand_over(&set, r) {
+                        break Err(e);
+                    }
                 }
                 Err(e) if e.kind == ConnectErrorKind::DataSource => error = Some(e),
-                Err(e) => return Err(e),
+                Err(e) => break Err(e),
             }
+        };
+        // a large packet's allocation is not kept
+        if p.capacity() <= 1 << 20 {
+            self.buf = p;
+        }
+        read
+    }
+}
+
+/// A row's values decoded for `rows`, each in order (the first value over the cap or that does
+/// not decode is the row's error), after the whole row is read: the packet's framing error,
+/// else the row's own error or its values when `rows` keeps them.
+fn decode_row(
+    max_value: usize,
+    columns: &[Column],
+    kinds: &[Kind],
+    p: &[u8],
+    rows: &mut Rows<'_, '_>,
+) -> Result<Result<Option<Vec<RemoteValue>>, ConnectError>, ConnectError> {
+    let values = proto::parse_row(p, columns.len())?;
+    let mut kept = Vec::new();
+    let out: &mut dyn ValueWriter = match rows {
+        Rows::Each(_) => {
+            kept.reserve(columns.len());
+            &mut kept
+        }
+        Rows::Columns(out) => &mut **out,
+    };
+    for (v, (c, k)) in values.into_iter().zip(columns.iter().zip(kinds)) {
+        let decoded = match v {
+            None => {
+                out.value(RemoteValue::Null);
+                Ok(())
+            }
+            Some(b) if b.len() > max_value => Err(ConnectError::new(
+                ConnectErrorKind::Limit,
+                format!("MySQL: a value of column `{}` is larger than the cap", c.name),
+            )),
+            Some(b) => types::decode_into(*k, b, out).map_err(|e| {
+                ConnectError::new(
+                    ConnectErrorKind::DataSource,
+                    format!("MySQL: {e} (column `{}`)", c.name),
+                )
+            }),
+        };
+        if let Err(e) = decoded {
+            return Ok(Err(e));
         }
     }
+    Ok(Ok(match rows {
+        Rows::Each(_) => Some(kept),
+        Rows::Columns(_) => None,
+    }))
 }
 
 fn refused_method(plugin: &str, encrypted: bool) -> ConnectError {

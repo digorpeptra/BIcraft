@@ -482,8 +482,38 @@ or dark, ribbon collapsed, the tab shown, the palette's recent commands, the pan
 collapsed and their widths) are
 kept in `%APPDATA%\BIcraft\desktop.json` (Windows), `~/Library/Application
 Support/BIcraft/desktop.json` (macOS) or `$XDG_CONFIG_HOME/bicraft/desktop.json` (else
-`~/.config/bicraft/desktop.json`). A missing or damaged file is an empty one. Tokens are
-never written there.
+`~/.config/bicraft/desktop.json`), or `data/config/desktop.json` beside the program in portable
+mode (below). A missing or damaged file is an empty one. Tokens are never written there.
+
+### Where settings live
+
+`bicraft` and `bicraft-cli` keep three folders (`bicraft_env::app_dir`): settings (`desktop.json`,
+the control channel's token files), state (the recovery journals) and cache (the aggregation
+cache).
+
+| | Settings | State | Cache |
+|---|---|---|---|
+| Windows | `%APPDATA%\BIcraft` | `%LOCALAPPDATA%\bicraft` | `%LOCALAPPDATA%\bicraft` |
+| macOS | `~/Library/Application Support/BIcraft` | the same | `~/Library/Caches/BIcraft` |
+| Linux | `$XDG_CONFIG_HOME/bicraft` (`~/.config/bicraft`) | `$XDG_STATE_HOME/bicraft` (`~/.local/state/bicraft`) | `$XDG_CACHE_HOME/bicraft` (`~/.cache/bicraft`) |
+| Portable | `data/config` | `data/state` | `data/cache` |
+
+**Portable mode.** A file named `portable` (any content, empty is fine) in the folder of the
+running program turns it on: the three folders go under `data` in that folder, on every system.
+The Windows release has a `-portable.zip` archive with that file. The start screen (File > Home)
+says "Portable mode: settings, state and cache are kept in …", and `bicraft-cli folders` prints
+the folders in use as JSON (`portable`, `placement`, `data_root`, `note`, `config`, `state`,
+`cache`, `recovery`). When `data` cannot be created or written (a read-only medium), the
+programs use the folders of the table above, write one line on stderr and show "Portable mode
+is off: … cannot be written" on the start screen. The marker is read once per process.
+
+The order, for each folder: an explicit variable first (`BICRAFT_RECOVERY_DIR` for the
+journals, `BICRAFT_AGG_CACHE` for the aggregation cache), then the portable `data` folder, then
+the user's folder. Sign-ins are the exception: they stay in the Windows Credential Manager, or
+the user's own `sign-ins` folder elsewhere, also in portable mode, because a removable drive may
+not keep owner-only permissions and tokens should not travel. `--register` (Start menu entry
+and Open with) still writes to the user's profile and registry; a portable copy simply does not
+use it. Temporary files go to the system's temporary folder.
 
 ## Keyboard navigation and screen readers (2026-11-20)
 

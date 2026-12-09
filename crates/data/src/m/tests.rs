@@ -40,6 +40,19 @@ fn demo_project_ventes() {
 }
 
 #[test]
+fn durations_load_as_days_and_keep_their_type() {
+    let e = "let Source = #table(type table [D = duration], {{#duration(1, 12, 0, 0)}, {#duration(0, 6, 0, 0)}}) in Source";
+    let t = load(e).unwrap();
+    assert_eq!(t.columns()[0].data_type, DataType::Double);
+    assert_eq!(t.date_kind(0), Some(crate::DateKind::Duration));
+    assert_eq!(vals(&t, 0), vec![Real(1.5), Real(0.25)]);
+    let e = "let Source = #table({\"D\"}, {{#duration(3, 0, 0, 0)}}), Typed = Table.TransformColumnTypes(Source, {{\"D\", type duration}}) in Typed";
+    let t = load(e).unwrap();
+    assert_eq!(t.date_kind(0), Some(crate::DateKind::Duration));
+    assert_eq!(vals(&t, 0), vec![Real(3.0)]);
+}
+
+#[test]
 fn name_list_header_infers_types() {
     let t = load("#table({\"A\", \"B\", \"C\", \"D\"}, {{1, 1, \"x\", null}, {2, 2.5, 3, true}})").unwrap();
     let types: Vec<_> = t.columns().iter().map(|c| c.data_type).collect();

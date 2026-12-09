@@ -4,12 +4,13 @@
 //! when `BICRAFT_SQLSERVER_TEST_SERVER` is set.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use bicraft_data::connect::Connectors;
+use bicraft_data::connect::{Arg, ConnectErrorKind, Connector, Connectors, RemoteQuery};
 use bicraft_data::m::load_m_with;
 use bicraft_data::{CellValue, DataType, Error, SourceOptions, TableData};
 use bicraft_sqlserver::fake::{self, FakeServer, Script, tok};
-use bicraft_sqlserver::{Credential, Password, Settings, SqlServerConnector, sql, tls};
+use bicraft_sqlserver::{Credential, Password, Pool, Settings, SqlServerConnector, sql, tls};
 
 const USER: &str = "reader";
 const PASSWORD: &str = "s3cret!";
@@ -424,6 +425,158 @@ fn with(c: Credential) -> Arc<SqlServerConnector> {
 }
 
 const ANSWER_QUERY: &str = "[Query=\"SELECT 42 AS n, N'é' AS t\"]";
+
+/// The sources of connectors sharing a pool hand their idle connection to the next source of
+/// the same server, database and login: one login for several queries, a `SELECT 1` before
+/// each reuse. A native query logs in on its own; a connection stopped in the middle of an
+/// answer or left after a server error is not reused; another password or another access
+/// token never gets it; and a pooled connection the server closed is replaced by a new one.
+#[test]
+fn sources_sharing_a_pool_sign_in_once() {
+    let srv = fake::start(Script {
+        token: Some(Arc::new(|t: &str| t.starts_with("eyJ.good"))),
+        ..Script::new(USER, PASSWORD, Arc::new(answer))
+    })
+    .unwrap();
+    let pool = Pool::default();
+    let with_pool = |c: Credential| {
+        SqlServerConnector::new(
+            Arc::new(move |_| Ok(c.clone())),
+            Settings {
+                extra_roots: tls::pem_certificates(fake::CA_PEM).unwrap(),
+                ..Settings::default()
+            },
+        )
+        .with_pool(pool.clone())
+    };
+    let login = |password: &str| Credential::Sql {
+        user: USER.into(),
+        password: Password::new(password),
+    };
+    let token = |t: &str| Credential::AccessToken(Password::new(t));
+    let open = |c: &SqlServerConnector, server: &FakeServer, query: Option<&str>| {
+        let mut args = vec![Arg::Text(server.server()), Arg::Text("Sales".into())];
+        if let Some(q) = query {
+            args.push(Arg::Record(vec![("Query".into(), Arg::Text(q.into()))]));
+        }
+        c.open("Sql.Database", &args).unwrap()
+    };
+    let q = RemoteQuery {
+        table: vec!["dbo.Orders".into()],
+        ..RemoteQuery::default()
+    };
+    // a connector per evaluation, as the engine makes them, all on the session's pool
+    for _ in 0..3 {
+        let c = with_pool(login(PASSWORD));
+        assert_eq!(open(&c, &srv, None).fetch(&q, 10).unwrap().rows.len(), 3);
+    }
+    assert_eq!(srv.seen().logins.len(), 1);
+    assert_eq!(srv.seen().pings, 2);
+    assert_eq!(pool.idle_count(), 1);
+
+    let c = with_pool(login(PASSWORD));
+    let native = open(&c, &srv, Some("SELECT 42 AS n, N'é' AS t"))
+        .fetch(&RemoteQuery::default(), 10)
+        .unwrap();
+    assert_eq!(native.rows.len(), 1);
+    assert_eq!(srv.seen().logins.len(), 2);
+    assert_eq!(pool.idle_count(), 1);
+
+    // the row cap stops the read in the middle of the answer: that connection is dropped
+    let e = open(&c, &srv, None).fetch(&q, 1).unwrap_err();
+    assert_eq!(e.kind, ConnectErrorKind::Limit);
+    assert_eq!(pool.idle_count(), 0);
+    open(&c, &srv, None).fetch(&q, 10).unwrap();
+    assert_eq!(srv.seen().logins.len(), 3);
+    assert_eq!(pool.idle_count(), 1);
+
+    // a server error (the view's columns are not there): that connection does not go back
+    let view = RemoteQuery {
+        table: vec!["dbo.Recent".into()],
+        ..RemoteQuery::default()
+    };
+    let e = open(&c, &srv, None).fetch(&view, 10).unwrap_err();
+    assert_eq!(e.kind, ConnectErrorKind::DataSource);
+    assert_eq!(pool.idle_count(), 0);
+    assert_eq!(srv.seen().logins.len(), 3);
+
+    // another password logs in itself (and is refused); the idle connection stays
+    open(&c, &srv, None).fetch(&q, 10).unwrap();
+    assert_eq!(pool.idle_count(), 1);
+    let wrong = with_pool(login("not-the-password"));
+    let e = open(&wrong, &srv, None).fetch(&q, 10).unwrap_err();
+    assert_eq!(e.kind, ConnectErrorKind::Credentials);
+    assert_eq!(srv.seen().logins.len(), 5);
+    assert_eq!(pool.idle_count(), 1);
+
+    // a token's connection is reused while the token is the same, never by another token
+    for _ in 0..2 {
+        let c = with_pool(token("eyJ.good-1"));
+        open(&c, &srv, None).fetch(&q, 10).unwrap();
+    }
+    assert_eq!(srv.seen().logins.len(), 6);
+    let c = with_pool(token("eyJ.good-2"));
+    open(&c, &srv, None).fetch(&q, 10).unwrap();
+    assert_eq!(srv.seen().logins.len(), 7);
+    assert_eq!(
+        srv.seen().auth,
+        ["sql", "sql", "sql", "sql", "refused", "token", "token"]
+    );
+    assert_eq!(pool.idle_count(), 3);
+
+    // a server that closes a connection after the three batches of a query (the listing, the
+    // columns, the rows): the pooled one fails its check (unanswered) and a new connection
+    // answers
+    let closing = fake::start(Script {
+        close_after: Some(3),
+        ..Script::new(USER, PASSWORD, Arc::new(answer))
+    })
+    .unwrap();
+    let c = with_pool(login(PASSWORD));
+    for _ in 0..2 {
+        assert_eq!(open(&c, &closing, None).fetch(&q, 10).unwrap().rows.len(), 3);
+    }
+    assert_eq!(closing.seen().logins.len(), 2);
+}
+
+/// A pooled connection whose server stopped answering without closing it (its liveness check
+/// never answered) is dropped after the pool's short check bound, not the connection's command
+/// timeout, and a new connection answers.
+#[test]
+fn a_silent_pooled_connection_is_replaced_within_the_check_bound() {
+    let srv = fake::start(Script {
+        silent_checks: true,
+        ..Script::new(USER, PASSWORD, Arc::new(answer))
+    })
+    .unwrap();
+    let c = SqlServerConnector::new(
+        Arc::new(|_| {
+            Ok(Credential::Sql {
+                user: USER.into(),
+                password: Password::new(PASSWORD),
+            })
+        }),
+        Settings {
+            extra_roots: tls::pem_certificates(fake::CA_PEM).unwrap(),
+            command_timeout: Duration::from_secs(30),
+            ..Settings::default()
+        },
+    )
+    .with_pool(Pool::with_check_timeout(Duration::from_millis(200)));
+    let args = [Arg::Text(srv.server()), Arg::Text("Sales".into())];
+    let q = RemoteQuery {
+        table: vec!["dbo.Orders".into()],
+        ..RemoteQuery::default()
+    };
+    let fetch = || c.open("Sql.Database", &args).unwrap().fetch(&q, 10).unwrap();
+    assert_eq!(fetch().rows.len(), 3);
+    let started = Instant::now();
+    assert_eq!(fetch().rows.len(), 3);
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(10), "{took:?}");
+    assert_eq!(srv.seen().pings, 1);
+    assert_eq!(srv.seen().logins.len(), 2);
+}
 
 #[test]
 fn entra_access_token_login_through_fedauth() {

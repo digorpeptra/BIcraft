@@ -276,7 +276,7 @@ fn load(
             && d >= b.base.saturating_add(CHUNK_ROWS)
             && b.cols.iter().all(|c| c.conv.declared.is_some())
         {
-            let sent = b.take(d).and_then(|(t, errors)| sink(t, &errors));
+            let sent = b.take(d).and_then(|(t, errors)| sink(t.into(), &errors));
             if let Err(e) = sent {
                 return Some(Err(e));
             }
@@ -330,7 +330,7 @@ fn load(
                 Ok(c) => c,
                 Err(e) => return Some(Err(e)),
             };
-            if let Err(e) = sink(t, &errors) {
+            if let Err(e) = sink(t.into(), &errors) {
                 return Some(Err(e));
             }
             Some(Ok((columns, rows)))

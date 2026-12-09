@@ -286,7 +286,7 @@ pub fn apply(ctx: &egui::Context, t: &Tokens) {
     v.extreme_bg_color = t.field_bg;
     v.text_edit_bg_color = Some(t.field_bg);
     v.faint_bg_color = t.hover;
-    v.code_bg_color = t.hover;
+    v.code.bg_color = t.hover;
     v.window_stroke = Stroke::new(1.0, t.card_border);
     v.window_corner_radius = CornerRadius::same(10);
     v.menu_corner_radius = CornerRadius::same(8);

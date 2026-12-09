@@ -9,7 +9,8 @@
 //! [`Account::filtered`], keyed by the clause text and its bind values), also grouped
 //! (`… GROUP BY <keys>` or `… HAVING COUNT(*) > 0`, with `SUM`, `MIN`, `MAX` and `COUNT`
 //! computed from the rows), with `LEFT JOIN (SELECT …) AS … ON …` joined from the fake's own
-//! answers to the joined selects. Every request is recorded.
+//! answers to the joined selects; with [`Account::answer`], every `SELECT` is answered by it
+//! instead. Every request is recorded.
 #![allow(dead_code)]
 
 use std::collections::HashMap;
@@ -86,6 +87,22 @@ pub struct Account {
     pub filtered: HashMap<String, Vec<usize>>,
     /// Statements that never finish (always HTTP 202).
     pub never_finish: bool,
+    /// Answers every `SELECT` (but the `INFORMATION_SCHEMA` listing) in place of the tables.
+    pub answer: Option<SqlAnswer>,
+}
+
+/// A statement's answer: from its text and bind values, its columns and rows, or the message of
+/// a SQL error.
+pub type SqlFn = dyn Fn(&str, &[String]) -> Result<(Vec<Col>, Vec<Vec<Value>>), String> + Send + Sync;
+
+/// [`Account::answer`].
+#[derive(Clone)]
+pub struct SqlAnswer(pub Arc<SqlFn>);
+
+impl std::fmt::Debug for SqlAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SqlAnswer")
+    }
 }
 
 struct Stmt {
@@ -430,6 +447,14 @@ fn run_sql(acct: &Account, sql: &str, binds: &[String]) -> (Cols, Vec<Vec<Value>
             rows.into_iter().map(|(n, k)| vec![json!(n), json!(k)]).collect(),
             None,
         );
+    }
+    if let Some(SqlAnswer(f)) = &acct.answer
+        && sql.starts_with("SELECT ")
+    {
+        return match f(sql, binds) {
+            Ok((c, r)) => (c, r, None),
+            Err(e) => (vec![], vec![], Some(("001003".into(), e))),
+        };
     }
     if let Some(rest) = sql.strip_prefix("SELECT ") {
         let (cols, rest) = rest.split_once(" FROM ").unwrap_or(("*", ""));

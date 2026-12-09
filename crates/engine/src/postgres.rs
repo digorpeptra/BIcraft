@@ -5,7 +5,9 @@
 //!
 //! A server's credentials are looked up by its normalized name (`host:port`), then in the
 //! environment variables `BICRAFT_POSTGRESQL_USER` / `BICRAFT_POSTGRESQL_PASSWORD`. They are read
-//! when a connection opens. See docs/formats/data-sources.md, *PostgreSQL*.
+//! when a connection opens. Every connector of the session shares the session's pool of idle
+//! connections (`Session::pg_pool`), so the evaluations of a visual sign in once. See
+//! docs/formats/data-sources.md, *PostgreSQL*.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -85,10 +87,10 @@ pub(crate) fn connector(s: &Session) -> Result<Arc<PostgresConnector>, String> {
         None => Settings::from_env()?,
     };
     let store = s.pg_credentials.clone();
-    Ok(Arc::new(PostgresConnector::new(
-        Arc::new(move |server: &str| credential(&store, server)),
-        settings,
-    )))
+    Ok(Arc::new(
+        PostgresConnector::new(Arc::new(move |server: &str| credential(&store, server)), settings)
+            .with_pool(s.pg_pool.clone()),
+    ))
 }
 
 /// `source.credentials {kind: postgresql, server, user, password?, clear?}`.

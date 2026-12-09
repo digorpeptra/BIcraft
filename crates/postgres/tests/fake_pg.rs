@@ -4,13 +4,16 @@
 //! `real_server_opt_in` runs against one only when `BICRAFT_POSTGRESQL_TEST_SERVER` is set.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use bicraft_data::connect::{Arg, ConnectErrorKind, Connector, RemoteQuery, RemoteValue};
+use bicraft_data::connect::{
+    Arg, ColumnChunks, ConnectErrorKind, Connector, Handed, RemoteQuery, RemoteValue,
+};
 use bicraft_data::m::load_m_with;
 use bicraft_data::{CellValue, DataType, Error, SourceOptions, TableData};
 use bicraft_postgres::fake::{self, FakeServer, Method, Reply, Script};
 use bicraft_postgres::types::oid;
-use bicraft_postgres::{Credential, Password, PostgresConnector, Settings, sql, tls};
+use bicraft_postgres::{Credential, Password, Pool, PostgresConnector, Settings, sql, tls};
 
 const USER: &str = "reader";
 const PASSWORD: &str = "s3cret!";
@@ -451,6 +454,114 @@ fn row_caps_and_hostile_answers_are_errors() {
     assert!(e.message.contains("unexpected message"), "{}", e.message);
 }
 
+/// The sources of connectors sharing a pool hand their idle connection to the next source of
+/// the same server, database and credentials: one sign-in for several queries, an empty query
+/// before each reuse. A native query signs in on its own, a connection stopped in the middle of
+/// an answer is not reused, and other credentials never get it.
+#[test]
+fn sources_sharing_a_pool_sign_in_once() {
+    let srv = start(Method::Scram, true);
+    let pool = Pool::default();
+    let with_pool = |password: &str| {
+        let p = password.to_string();
+        PostgresConnector::new(
+            Arc::new(move |_| {
+                Ok(Credential {
+                    user: USER.into(),
+                    password: Password::new(&p),
+                })
+            }),
+            trusted(),
+        )
+        .with_pool(pool.clone())
+    };
+    let open = |c: &PostgresConnector, query: Option<&str>| {
+        let mut args = vec![Arg::Text(srv.server()), Arg::Text("sales".into())];
+        if let Some(q) = query {
+            args.push(Arg::Record(vec![("Query".into(), Arg::Text(q.into()))]));
+        }
+        c.open("PostgreSQL.Database", &args).unwrap()
+    };
+    let q = RemoteQuery {
+        table: vec!["public.orders".into()],
+        ..RemoteQuery::default()
+    };
+    // a connector per evaluation, as the engine makes them, all on the session's pool
+    for _ in 0..3 {
+        let c = with_pool(PASSWORD);
+        assert_eq!(open(&c, None).fetch(&q, 10).unwrap().rows.len(), 2);
+    }
+    assert_eq!(srv.seen().logins.len(), 1);
+    assert_eq!(srv.seen().empty_queries, 2);
+    assert_eq!(pool.idle_count(), 1);
+
+    let c = with_pool(PASSWORD);
+    let native = open(&c, Some("SELECT 42 AS n, 'é' AS t, now() AS ts"))
+        .fetch(&RemoteQuery::default(), 10)
+        .unwrap();
+    assert_eq!(native.rows.len(), 1);
+    assert_eq!(srv.seen().logins.len(), 2);
+    assert_eq!(pool.idle_count(), 1);
+
+    // the row cap stops the read in the middle of the answer: that connection is dropped
+    let e = open(&c, None).fetch(&q, 1).unwrap_err();
+    assert_eq!(e.kind, ConnectErrorKind::Limit);
+    assert_eq!(pool.idle_count(), 0);
+    open(&c, None).fetch(&q, 10).unwrap();
+    assert_eq!(srv.seen().logins.len(), 3);
+    assert_eq!(pool.idle_count(), 1);
+
+    // another password signs in itself (and is refused), the idle connection stays
+    let wrong = with_pool("not-the-password");
+    let e = open(&wrong, None).fetch(&q, 10).unwrap_err();
+    assert_eq!(e.kind, ConnectErrorKind::Credentials);
+    assert_eq!(srv.seen().logins.len(), 4);
+    assert_eq!(pool.idle_count(), 1);
+}
+
+/// A pooled connection whose server stopped answering without closing it (its liveness check
+/// never answered) is dropped after the pool's short check bound, not the connection's command
+/// timeout, and a new connection answers.
+#[test]
+fn a_silent_pooled_connection_is_replaced_within_the_check_bound() {
+    let srv = fake::start(Script {
+        silent_checks: true,
+        ..Script::new(USER, PASSWORD, Arc::new(answer))
+    })
+    .unwrap();
+    let c = PostgresConnector::new(
+        Arc::new(|_| {
+            Ok(Credential {
+                user: USER.into(),
+                password: Password::new(PASSWORD),
+            })
+        }),
+        Settings {
+            command_timeout: Duration::from_secs(30),
+            ..trusted()
+        },
+    )
+    .with_pool(Pool::with_check_timeout(Duration::from_millis(200)));
+    let args = [Arg::Text(srv.server()), Arg::Text("sales".into())];
+    let q = RemoteQuery {
+        table: vec!["public.orders".into()],
+        ..RemoteQuery::default()
+    };
+    let fetch = || {
+        c.open("PostgreSQL.Database", &args)
+            .unwrap()
+            .fetch(&q, 10)
+            .unwrap()
+    };
+    assert_eq!(fetch().rows.len(), 2);
+    let started = Instant::now();
+    assert_eq!(fetch().rows.len(), 2);
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(10), "{took:?}");
+    assert_eq!(srv.seen().empty_queries, 1);
+    assert_eq!(srv.seen().logins.len(), 2);
+}
+
 /// G139: rows are handed over in chunks as they arrive, the same rows `fetch` returns; a chunk
 /// the receiver refuses stops the read, and the next query opens a new connection.
 #[test]
@@ -510,6 +621,169 @@ fn rows_stream_in_chunks() {
     assert_eq!(refused.unwrap_err().message, "no");
     assert_eq!(s.fetch(&RemoteQuery::default(), N).unwrap().rows.len(), N);
     assert_eq!(srv.seen().logins.len(), before + 2);
+}
+
+/// The columns and rows of the fake table `public.g139`: every type the connector reads straight
+/// and a few it does not, blanks, repeated and new text, decimals within and past currency.
+fn g139() -> Reply {
+    const N: usize = bicraft_data::connect::CHUNK_ROWS + 7;
+    let columns = vec![
+        ("id".to_string(), oid::INT4),
+        ("big".into(), oid::INT8),
+        ("qty".into(), oid::INT2),
+        ("amount".into(), oid::NUMERIC),
+        ("city".into(), oid::TEXT),
+        ("code".into(), oid::VARCHAR),
+        ("day".into(), oid::DATE),
+        ("at".into(), oid::TIMESTAMP),
+        ("ratio".into(), oid::FLOAT8),
+        ("flag".into(), oid::BOOL),
+        ("tag".into(), oid::UUID),
+        ("stamp".into(), oid::TIMESTAMPTZ),
+        ("doc".into(), oid::JSONB),
+    ];
+    let amounts = [
+        "12.50",
+        "-3.25",
+        "0.0001",
+        "123456.78901",
+        "0",
+        "99999999999999.9999",
+        "-0.5",
+    ];
+    let cities = ["Paris", "Lyon", "", "Zürich", "Paris"];
+    let days = [
+        "2026-01-05",
+        "1899-12-30",
+        "2024-02-29",
+        "9999-12-31",
+        "0001-01-01",
+    ];
+    let rows = (0..N)
+        .map(|i| {
+            let blank = |n: usize, v: String| (i % n != 0).then_some(v);
+            vec![
+                Some(i.to_string()),
+                blank(17, (i as i64 * 1_000_003 - 5_000_000_000_000).to_string()),
+                Some((i % 300).to_string()),
+                blank(13, amounts[i % amounts.len()].to_string()),
+                blank(11, cities[i % cities.len()].to_string()),
+                Some(format!("c{}", i % 97)),
+                blank(7, days[i % days.len()].to_string()),
+                blank(5, format!("2026-12-02 13:45:{:02}.{:03}", i % 60, i % 1000)),
+                Some(format!("{}", i as f64 / 8.0)),
+                Some(if i % 3 == 0 { "t" } else { "f" }.to_string()),
+                blank(19, "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11".to_string()),
+                blank(23, "2026-12-02 13:45:30.25+00".to_string()),
+                blank(2, format!("{{\"n\": {}}}", i % 5)),
+            ]
+        })
+        .collect();
+    Reply::Rows { columns, rows }
+}
+
+/// G139: a folded query (values in binary) and a native one (in text) decoded straight into
+/// the columns load the table the evaluator loads (`Table.Buffer`): every type, blanks, row
+/// order, across chunks; the typed columns arrive packed, and a hostile answer is the same error
+/// as when the rows are handed over.
+#[test]
+fn rows_decoded_into_columns_load_as_the_general_path() {
+    let srv = fake::start(Script {
+        method: Method::Scram,
+        tls: true,
+        ..Script::new(
+            USER,
+            PASSWORD,
+            Arc::new(|q: &str| {
+                if q == sql::OBJECTS {
+                    Reply::rows(
+                        &[
+                            ("nspname", oid::NAME),
+                            ("relname", oid::NAME),
+                            ("relkind", oid::TEXT),
+                        ],
+                        &[&[Some("public"), Some("g139"), Some("r")]],
+                    )
+                } else if q.contains("\"public\".\"g139\"") || q == "SELECT g139" {
+                    g139()
+                } else if q == "SELECT bad" {
+                    Reply::rows(&[("n", oid::INT4)], &[&[Some("1")], &[Some("x")]])
+                } else {
+                    answer(q)
+                }
+            }),
+        )
+    })
+    .unwrap();
+    let opts = options(&connector(USER, PASSWORD));
+    let show = |t: &TableData| {
+        t.columns()
+            .iter()
+            .enumerate()
+            .map(|(i, c)| format!("{} {:?} {:?} {:?}", c.name, c.data_type, t.date_kind(i), c.values))
+            .collect::<Vec<_>>()
+    };
+    for source in [
+        format!(
+            "PostgreSQL.Database(\"{}\", \"sales\"){{[Schema=\"public\",Item=\"g139\"]}}[Data]",
+            srv.server()
+        ),
+        format!(
+            "PostgreSQL.Database(\"{}\", \"sales\", [Query=\"SELECT g139\"])",
+            srv.server()
+        ),
+    ] {
+        let direct = load_m_with(&format!("let t = {source} in t"), &opts).unwrap();
+        let general = load_m_with(&format!("let t = {source} in Table.Buffer(t)"), &opts).unwrap();
+        assert_eq!(direct.row_count(), bicraft_data::connect::CHUNK_ROWS + 7);
+        assert_eq!(show(&direct), show(&general), "{source}");
+    }
+    // the folded query's values arrive by column, packed where they load straight
+    let mut s = source(&srv, None);
+    let q = RemoteQuery {
+        table: vec!["public.g139".into()],
+        ..RemoteQuery::default()
+    };
+    let mut sizes = Vec::new();
+    let mut packed = Vec::new();
+    let mut take = |h: Handed| {
+        if let Handed::Columns(c) = h {
+            sizes.push(c.row_count());
+            packed = (0..c.columns().len()).map(|i| c.is_packed(i)).collect();
+        }
+        Ok(())
+    };
+    let mut out = ColumnChunks::new(1 << 20, &mut take);
+    s.fetch_columns(&q, 1 << 20, &mut out).unwrap();
+    assert_eq!(sizes, [bicraft_data::connect::CHUNK_ROWS, 7]);
+    // all but the timestamp with a zone (the general path)
+    assert_eq!(
+        packed,
+        [
+            true, true, true, true, true, true, true, true, true, true, true, false, true
+        ]
+    );
+    // hostile answers: the same error as when the rows are handed over
+    for (query, cap) in [
+        ("SELECT huge", 10),
+        ("SELECT garbage", 10),
+        ("SELECT bad", 10),
+        ("SELECT g139", 5),
+    ] {
+        let rows = source(&srv, Some(query))
+            .fetch_chunked(&RemoteQuery::default(), cap, &mut |_| Ok(()))
+            .unwrap_err();
+        let mut ignore = |_: Handed| Ok(());
+        let mut out = ColumnChunks::new(1 << 20, &mut ignore);
+        let columns = source(&srv, Some(query))
+            .fetch_columns(&RemoteQuery::default(), cap, &mut out)
+            .unwrap_err();
+        assert_eq!(
+            (columns.kind, &columns.message),
+            (rows.kind, &rows.message),
+            "{query}"
+        );
+    }
 }
 
 /// A value with a zone as the UTC instant it stands for (text answers use the session's time

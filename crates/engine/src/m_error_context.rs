@@ -48,6 +48,16 @@ impl Outcome {
     fn failed(&self) -> bool {
         matches!(self, Outcome::Cell { .. } | Outcome::Step { .. })
     }
+
+    /// The M reason and message of a failure: an error keeps both as it flows into later steps.
+    fn error(&self) -> Option<(&str, &str)> {
+        match self {
+            Outcome::Cell { reason, message, .. } | Outcome::Step { reason, message } => {
+                Some((reason, message))
+            }
+            Outcome::Ok(_) | Outcome::Other => None,
+        }
+    }
 }
 
 /// The M reason and message of an error value loaded into a cell (`Reason: message`).
@@ -332,12 +342,19 @@ pub(crate) fn explain(
             None => Outcome::Other,
         }
     };
-    // from the last step back while each fails: the earliest of them is where the error starts
+    // from the last step back while each fails with the same error: the earliest of them is
+    // where it starts (an earlier step's other error, say an error value a later step drops, is
+    // not)
     let mut failed: Option<(usize, Outcome)> = None;
     let mut i = last;
     loop {
         let o = probe(i, rows, focus);
         if !o.failed() {
+            break;
+        }
+        if let Some((_, later)) = &failed
+            && later.error() != o.error()
+        {
             break;
         }
         failed = Some((i, o));
@@ -413,6 +430,25 @@ pub(crate) fn explain(
         suggestion(&reason, &message, column, value.as_ref(), &columns).unwrap_or(Value::Null),
     );
     Some(Value::Object(ctx))
+}
+
+/// The failure text of a partition whose load `e` failed: its message
+/// ([`crate::datasrc::describe`], with `root` as the files it may read), then, when the `m`
+/// query `expr` run with `opts` raised an M error, where it starts (G124). Only a failing table
+/// pays for finding it.
+pub(crate) fn load_failure(
+    e: &bicraft_data::Error,
+    expr: &str,
+    opts: &bicraft_data::SourceOptions,
+    root: Option<&std::path::Path>,
+) -> String {
+    let mut text = crate::datasrc::describe(e, root);
+    if is_m_error(e)
+        && let Some(c) = crate::query_preview::explain_load(expr, opts)
+    {
+        text.push_str(&as_text(&c));
+    }
+    text
 }
 
 /// The context as lines of text after an error message (the CLI and an agent read it there).

@@ -139,6 +139,12 @@ pub struct Script {
     pub tls: bool,
     /// Offer the other hash method in the handshake, then switch to `method`.
     pub switch: bool,
+    /// Close a connection after answering this many statements on it, as a server whose
+    /// `wait_timeout` ended an idle connection.
+    pub close_after: Option<usize>,
+    /// Never answer a liveness check: the connection stays open and silent, as a server that
+    /// stopped answering without closing it.
+    pub silent_checks: bool,
     pub answer: Answer,
 }
 
@@ -150,6 +156,8 @@ impl Script {
             method: Method::CachingFast,
             tls: true,
             switch: false,
+            close_after: None,
+            silent_checks: false,
             answer,
         }
     }
@@ -166,6 +174,8 @@ pub struct Seen {
     pub auth: Vec<String>,
     /// The passwords received in clear text.
     pub cleartext: Vec<String>,
+    /// `COM_PING`s (a client checking that its idle connection still answers).
+    pub pings: usize,
 }
 
 /// A running fake server; it stops with the test process.
@@ -552,14 +562,29 @@ fn serve(mut tcp: TcpStream, script: &Script, tls: Arc<ServerConfig>, seen: &Mut
     }
     note(seen, |s| s.auth.push(format!("ok {:?}", script.method)));
     send(&mut *io, &mut out, &ok(2))?;
+    let mut answered = 0usize;
     loop {
+        if script.close_after.is_some_and(|n| answered >= n) {
+            // the server ends the idle connection: the client sees it closed
+            return Ok(());
+        }
         let (_, p) = read_packet(&mut *io)?;
         let mut out = Out::new(1);
         match p.first() {
             Some(&crate::proto::COM_QUIT) | None => return Ok(()),
+            Some(&crate::proto::COM_PING) => {
+                note(seen, |s| s.pings += 1);
+                if script.silent_checks {
+                    // as a server that stopped answering: read what the client sends, until it closes
+                    let _ = io::copy(&mut *io, &mut io::sink());
+                    return Ok(());
+                }
+                out.packet(&ok(2));
+            }
             Some(&crate::proto::COM_QUERY) => {
                 let sql = String::from_utf8_lossy(&p[1..]).into_owned();
                 note(seen, |s| s.queries.push(sql.clone()));
+                answered += 1;
                 let r = (script.answer)(&sql);
                 reply(&mut out, &r, false);
                 if matches!(r, Reply::Raw(_)) {

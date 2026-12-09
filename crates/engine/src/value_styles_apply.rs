@@ -87,8 +87,9 @@ const CATEGORY_CHARTS: &[(&str, &str)] = &[
 /// How a visual takes a column's styles.
 #[derive(Debug, Clone)]
 enum Way {
-    /// Per-value `dataPoint.fill` entries.
-    Selectors,
+    /// Per-value `dataPoint.fill` entries; past [`MAX_VALUES`] values, a "Field value" data
+    /// colour from a generated measure when the chart takes one (`Ok`), else why not.
+    Selectors(Result<(), String>),
     /// Conditional formats of these bound fields' cells.
     Cells(Vec<FieldRef>),
 }
@@ -170,7 +171,9 @@ fn way(v: &Visual, role: &str) -> Result<Way, String> {
         return Err(format!("the column is in the matrix's {role} role"));
     }
     if is("Series") && LEGEND_CHARTS.contains(&vt) {
-        return Ok(Way::Selectors);
+        return Ok(Way::Selectors(Err(
+            "a chart's legend values take no field-value data colour".into(),
+        )));
     }
     if is("Category") && BAR_CHARTS.contains(&vt) {
         if count_role(v, "Series") > 0 {
@@ -184,10 +187,10 @@ fn way(v: &Visual, role: &str) -> Result<Way, String> {
                     .into(),
             );
         }
-        return Ok(Way::Selectors);
+        return Ok(Way::Selectors(field_value_colours(vt)));
     }
     if CATEGORY_CHARTS.iter().any(|(t, r)| *t == vt && is(r)) {
-        return Ok(Way::Selectors);
+        return Ok(Way::Selectors(field_value_colours(vt)));
     }
     if vt.is_empty() {
         return Err("a visual group has no colours".into());
@@ -195,6 +198,19 @@ fn way(v: &Visual, role: &str) -> Result<Way, String> {
     Err(format!(
         "a {vt} takes no per-value colour from a column in its {role} role"
     ))
+}
+
+/// Whether a chart of type `vt` takes a "Field value" data colour: Microsoft's report theme
+/// schema gives its data colours conditional formatting (`dataPoint.fillRule`), as it does for
+/// bar and column charts, funnels and treemaps, and not for pies and donuts.
+fn field_value_colours(vt: &str) -> Result<(), String> {
+    if bicraft_visuals::property(vt, "dataPoint", "fillRule").is_some() {
+        Ok(())
+    } else {
+        Err(format!(
+            "a {vt}'s data colours take no field-value format (no conditional data colours in the report theme schema)"
+        ))
+    }
 }
 
 /// Whether the cells of `f` in `v` take the column's icons: Desktop 2.160 drew a "Field value"
@@ -321,27 +337,116 @@ fn resolve(c: &Color, r: Option<&Report>) -> Option<String> {
     }
 }
 
-fn same_color(a: &str, b: &str) -> bool {
-    a.eq_ignore_ascii_case(b)
+/// Whether two style colours are written the same way: the same `#RRGGBB` (ignoring case), or
+/// the same theme colour.
+fn same_color(a: &Color, b: &Color) -> bool {
+    match (a, b) {
+        (Color::Hex(x), Color::Hex(y)) => x.eq_ignore_ascii_case(y),
+        (Color::Theme(x), Color::Theme(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// Whether `a` and `b` show the same colour under report `r`'s theme: a theme colour BIcraft
+/// wrote as its `#RRGGBB` value, before it wrote the reference, is still its own.
+fn same_shown(a: &Color, b: &Color, r: Option<&Report>) -> bool {
+    same_color(a, b)
+        || matches!((resolve(a, r), resolve(b, r)), (Some(x), Some(y)) if x.eq_ignore_ascii_case(&y))
+}
+
+/// A style colour as a `dataPoint.fill` value: a `'#RRGGBB'` literal, or a theme data colour
+/// (`ThemeDataColor` with no shade, as Desktop saves a colour picked from the theme's swatches),
+/// which the chart follows when the theme changes.
+fn fill_value(c: &Color) -> Value {
+    match c {
+        Color::Hex(h) => crate::visual_series::color_value(h),
+        Color::Theme(n) => json!({"solid": {"color": {"expr": {"ThemeDataColor":
+            {"ColorId": n.saturating_add(1), "Percent": 0}}}}}),
+    }
+}
+
+/// The style colour of a `dataPoint.fill` value written in one of [`fill_value`]'s forms.
+fn fill_color(v: &Value) -> Option<Color> {
+    if let Some(t) = color_text(v) {
+        return Some(Color::Hex(t.to_ascii_uppercase()));
+    }
+    let tdc = v.get("solid")?.get("color")?.get("expr")?.get("ThemeDataColor")?;
+    if tdc
+        .get("Percent")
+        .and_then(Value::as_f64)
+        .is_some_and(|p| p.abs() > 0.0)
+    {
+        return None;
+    }
+    let id = tdc.get("ColorId")?.as_u64()?;
+    Some(Color::Theme(id.checked_sub(1)?))
+}
+
+/// A `series` item of `visual.series` setting (or, with `None`, removing) the data colour of the
+/// value `target`.
+fn fill_item(target: Value, c: Option<&Color>) -> Value {
+    match c {
+        None => json!({"target": target, "color": null}),
+        Some(Color::Hex(h)) => json!({"target": target, "color": h}),
+        Some(t) => json!({"target": target,
+            "objects": [{"object": "dataPoint", "property": "fill", "value": fill_value(t)}]}),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
 // Generated measures
 // ---------------------------------------------------------------------------------------------
 
-/// The generated measure of `table[column]`'s `attr`: (table index, measure index).
+/// The `GENERATED` annotation of a measure, read.
+fn generated_doc(x: &Measure) -> Option<Value> {
+    let a = x.annotations.iter().find(|a| a.name == GENERATED)?;
+    serde_json::from_str(&a.value).ok()
+}
+
+/// The lineage tag of `table[column]`, which a rename keeps.
+fn column_tag<'a>(m: &'a SemanticModel, table: &str, column: &str) -> Option<&'a str> {
+    m.table(table)?
+        .columns
+        .iter()
+        .find(|c| c.name.eq_ignore_ascii_case(column))?
+        .lineage_tag
+        .as_deref()
+}
+
+/// The `GENERATED` annotation the measure of `table[column]`'s `attr` carries.
+fn generated_annotation(m: &SemanticModel, table: &str, column: &str, attr: Attr) -> String {
+    let mut doc = json!({"table": table, "column": column, "attribute": attr.name()});
+    if let (Some(tag), Some(o)) = (column_tag(m, table, column), doc.as_object_mut()) {
+        o.insert("lineage_tag".into(), json!(tag));
+    }
+    doc.to_string()
+}
+
+/// The generated measure of `table[column]`'s `attr`: (table index, measure index). It is
+/// found by the column's lineage tag, so a renamed column keeps its measures, else by the names
+/// its annotation holds (measures written before the tag, a column without one).
 fn find_generated(m: &SemanticModel, table: &str, column: &str, attr: Attr) -> Option<(usize, usize)> {
-    m.tables.iter().enumerate().find_map(|(ti, t)| {
-        t.measures.iter().enumerate().find_map(|(mi, x)| {
-            let a = x.annotations.iter().find(|a| a.name == GENERATED)?;
-            let doc: Value = serde_json::from_str(&a.value).ok()?;
-            let s = |k: &str| doc.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
-            (s("table").eq_ignore_ascii_case(table)
-                && s("column").eq_ignore_ascii_case(column)
-                && s("attribute") == attr.name())
-            .then_some((ti, mi))
+    let tag = column_tag(m, table, column);
+    let find = |by_tag: bool| {
+        m.tables.iter().enumerate().find_map(|(ti, t)| {
+            t.measures.iter().enumerate().find_map(|(mi, x)| {
+                let doc = generated_doc(x)?;
+                let s = |k: &str| doc.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+                if s("attribute") != attr.name() {
+                    return None;
+                }
+                let hit = if by_tag {
+                    doc.get("lineage_tag")
+                        .and_then(Value::as_str)
+                        .is_some_and(|x| Some(x) == tag)
+                } else {
+                    s("table").eq_ignore_ascii_case(table) && s("column").eq_ignore_ascii_case(column)
+                };
+                hit.then_some((ti, mi))
+            })
         })
-    })
+    };
+    tag.and_then(|_| find(true)).or_else(|| find(false))
 }
 
 /// Whether `name` is a generated measure of `table[column]`.
@@ -353,15 +458,34 @@ fn is_generated_of(m: &SemanticModel, name: &str, table: &str, column: &str) -> 
     })
 }
 
-fn measure_name(m: &SemanticModel, column: &str, attr: Attr) -> String {
+/// The name BIcraft gives the generated measure of `column`'s `attr` (before a number is added
+/// when it is taken).
+fn base_name(column: &str, attr: Attr) -> String {
     let clean: String = column.chars().filter(|c| !matches!(c, '[' | ']')).collect();
     let what = match attr {
-        Attr::Background | Attr::Color => "value background",
+        Attr::Background => "value background",
+        Attr::Color => "value colour",
         Attr::Font => "value font colour",
         Attr::Icon => "value icon",
         Attr::Image => "value image",
     };
-    let base = format!("{} {what}", clean.trim());
+    format!("{} {what}", clean.trim())
+}
+
+/// Whether `name` is a name [`measure_name`] gives `column`'s `attr` measure.
+fn is_base_name(name: &str, column: &str, attr: Attr) -> bool {
+    let base = base_name(column, attr);
+    name.eq_ignore_ascii_case(&base)
+        || name
+            .get(..base.len())
+            .filter(|h| h.eq_ignore_ascii_case(&base))
+            .and_then(|_| name.get(base.len()..))
+            .and_then(|rest| rest.strip_prefix(' '))
+            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn measure_name(m: &SemanticModel, column: &str, attr: Attr) -> String {
+    let base = base_name(column, attr);
     let taken = |n: &str| {
         m.measure(n).is_some()
             || m.tables
@@ -429,8 +553,20 @@ fn update_model(
         let dax = vs::measure_dax(&st.table, &st.column, &st.styles.set, attr, &|c| {
             resolve(c, report)
         });
+        let annotation = generated_annotation(m, &st.table, &st.column, attr);
         match found {
             Some((ti, mi)) => {
+                // found by the lineage tag after a rename BIcraft did not see: the annotation
+                // names the column again
+                if let Some(a) = m
+                    .tables
+                    .get_mut(ti)
+                    .and_then(|t| t.measures.get_mut(mi))
+                    .and_then(|x| x.annotations.iter_mut().find(|a| a.name == GENERATED))
+                    && a.value != annotation
+                {
+                    a.value.clone_from(&annotation);
+                }
                 if let Some(t) = m.tables.get_mut(ti)
                     && let Some(x) = t.measures.get_mut(mi)
                     && x.expression != dax
@@ -465,8 +601,7 @@ fn update_model(
                     is_hidden: true,
                     annotations: vec![Annotation {
                         name: GENERATED.into(),
-                        value: json!({"table": st.table, "column": st.column, "attribute": attr.name()})
-                            .to_string(),
+                        value: annotation,
                     }],
                     // an icon is an image URL: Desktop draws the measure's text as an image
                     extra: if matches!(attr, Attr::Icon | Attr::Image) {
@@ -513,7 +648,7 @@ fn update_model(
 /// checked) when it changed anything; returns what it did to the generated measures.
 fn edit_model(
     s: &mut Session,
-    update: impl Fn(&mut SemanticModel, &mut Vec<MeasureNote>, &mut Vec<(String, String, String)>),
+    update: impl FnOnce(&mut SemanticModel, &mut Vec<MeasureNote>, &mut Vec<(String, String, String)>),
 ) -> Result<Vec<MeasureNote>, String> {
     let current = crate::commands::model(s)?;
     let mut next = current.clone();
@@ -592,8 +727,17 @@ fn with(mut o: Map<String, Value>, more: Value) -> Value {
     Value::Object(o)
 }
 
-/// The per-value fill colours visual `v` holds for `field`: (value literal, colour).
-fn value_fills(v: &Visual, field: &FieldRef, model: Option<&SemanticModel>) -> Vec<(Lit, String)> {
+/// A per-value fill colour a visual holds.
+struct Fill {
+    lit: Lit,
+    /// `None`: a fill that is no plain or theme colour (a rule, a measure), the author's.
+    color: Option<Color>,
+    /// The value as a `series` target.
+    target: Value,
+}
+
+/// The per-value fill colours visual `v` holds for `field`.
+fn value_fills(v: &Visual, field: &FieldRef, model: Option<&SemanticModel>) -> Vec<Fill> {
     let ctx = Ctx::new(v, model);
     let mut out = Vec::new();
     let list = v
@@ -602,21 +746,35 @@ fn value_fills(v: &Visual, field: &FieldRef, model: Option<&SemanticModel>) -> V
         .and_then(|o| o.get("dataPoint"))
         .and_then(Value::as_array);
     for e in list.into_iter().flatten() {
-        let (Some(sel), Some(fill)) = (
-            e.get("selector"),
-            e.get("properties")
-                .and_then(|p| p.get("fill"))
-                .and_then(color_text),
-        ) else {
+        let (Some(sel), Some(fill)) = (e.get("selector"), e.get("properties").and_then(|p| p.get("fill")))
+        else {
             continue;
         };
-        if let Some(SeriesTarget::Value { field: f, lit }) = decode_selector(sel, &ctx)
-            && same_field(&f, field)
+        if let Some(t @ SeriesTarget::Value { .. }) = decode_selector(sel, &ctx)
+            && let SeriesTarget::Value { field: f, lit } = &t
+            && same_field(f, field)
         {
-            out.push((lit, fill));
+            out.push(Fill {
+                lit: lit.clone(),
+                color: fill_color(fill),
+                target: t.to_json(),
+            });
         }
     }
     out
+}
+
+/// A chart's conditional data colour (`data_color`) for all its data points, when it has one.
+fn chart_colour_cf(v: &Visual) -> Option<Value> {
+    let props = crate::visual_props::extract_props(v);
+    props
+        .get("conditional")?
+        .as_array()?
+        .iter()
+        .find(|c| {
+            c.get("target").and_then(Value::as_str) == Some("data_color") && c.get("occurrence").is_none()
+        })
+        .cloned()
 }
 
 /// The conditional-format items of `v` for `series` and `target` (`background`, `font_color`).
@@ -707,7 +865,7 @@ pub(crate) fn apply(s: &mut Session, scope: &Scope) -> Result<Value, String> {
     // the values of the columns written per value
     let mut values: HashMap<usize, Result<Vec<Value>, String>> = HashMap::new();
     for t in &tasks {
-        if matches!(t.way, Ok(Way::Selectors)) && !values.contains_key(&t.col) {
+        if matches!(t.way, Ok(Way::Selectors(_))) && !values.contains_key(&t.col) {
             let c = columns.get(t.col).ok_or("internal: column index out of range")?;
             let got = match crate::preview::distinct_values(s, &c.table, &c.column, MAX_ROWS) {
                 Ok(Some(v)) => Ok(v),
@@ -717,14 +875,26 @@ pub(crate) fn apply(s: &mut Session, scope: &Scope) -> Result<Value, String> {
             values.insert(t.col, got);
         }
     }
-    // the generated measures the tables and matrices need, and the rule sets now applied
+    // the generated measures the tables and matrices need, and the charts past the per-value
+    // cap that take a Field value data colour; and the rule sets now applied
     let mut need: HashMap<usize, Vec<Attr>> = HashMap::new();
     for t in &tasks {
-        if matches!(t.way, Ok(Way::Cells(_))) {
-            let c = columns.get(t.col).ok_or("internal: column index out of range")?;
-            let n = need.entry(t.col).or_default();
-            for a in vs::MEASURE_ATTRS {
-                if vs::uses(&c.styles.set, a) && !n.contains(&a) {
+        let c = columns.get(t.col).ok_or("internal: column index out of range")?;
+        let wanted: &[Attr] = match &t.way {
+            Ok(Way::Cells(_)) => &[Attr::Background, Attr::Font, Attr::Icon, Attr::Image],
+            Ok(Way::Selectors(Ok(())))
+                if values
+                    .get(&t.col)
+                    .is_some_and(|v| v.as_ref().is_ok_and(|v| v.len() > MAX_VALUES)) =>
+            {
+                &[Attr::Color]
+            }
+            _ => &[],
+        };
+        for &a in wanted {
+            if vs::uses(&c.styles.set, a) {
+                let n = need.entry(t.col).or_default();
+                if !n.contains(&a) {
                     n.push(a);
                 }
             }
@@ -771,7 +941,7 @@ pub(crate) fn apply(s: &mut Session, scope: &Scope) -> Result<Value, String> {
                     json!({"attribute": "color", "reason": reason}),
                 ),
             ),
-            Ok(Way::Selectors) => {
+            Ok(Way::Selectors(by_measure)) => {
                 let vals = match values.get(&t.col) {
                     Some(Ok(v)) => v,
                     Some(Err(e)) => {
@@ -798,65 +968,179 @@ pub(crate) fn apply(s: &mut Session, scope: &Scope) -> Result<Value, String> {
                     );
                     continue;
                 }
-                if vals.len() > MAX_VALUES {
-                    Out::push(
-                        &mut out.skipped,
-                        with(
-                            base(&page_name, v, &col_text),
-                            json!({"attribute": "color", "reason": format!(
-                                "the column has {} values; per-value colours are written for at most {MAX_VALUES}",
-                                vals.len()
-                            )}),
-                        ),
-                    );
-                    continue;
-                }
                 let field = c.field();
                 let kind = value_kind(model, &field);
                 let fills = value_fills(v, &field, model);
+                // a value's colour under a rule set; a theme colour the theme lacks gives none
+                let colour_of = |set: &RuleSet, sc: Option<&Scalar>| {
+                    vs::style_for(set, sc)
+                        .and_then(|(_, st)| Attr::Color.pick(st))
+                        .filter(|col| resolve(col, resolver).is_some())
+                };
+                // a colour one of the rule sets applied before gave the value is BIcraft's own
+                let owned = |sc: Option<&Scalar>, e: &Color| {
+                    c.styles
+                        .applied
+                        .iter()
+                        .any(|a| colour_of(a, sc).is_some_and(|x| same_shown(&x, e, resolver)))
+                };
+                let chart_cf = chart_colour_cf(v);
+                let ours_cf = chart_cf
+                    .as_ref()
+                    .and_then(field_value_measure)
+                    .is_some_and(|n| model.is_some_and(|m| is_generated_of(m, &n, &c.table, &c.column)));
+                if vals.len() > MAX_VALUES {
+                    let mut b = base(&page_name, v, &col_text);
+                    b.insert("attribute".into(), json!("color"));
+                    if let Err(why) = by_measure {
+                        Out::push(
+                            &mut out.skipped,
+                            with(
+                                b,
+                                json!({"reason": format!(
+                                    "the column has {} values; per-value colours are written for at most {MAX_VALUES}, and {why}",
+                                    vals.len()
+                                )}),
+                            ),
+                        );
+                        continue;
+                    }
+                    // past the cap: a Field value data colour from the generated measure, and
+                    // the per-value colours BIcraft wrote before go
+                    let made = model
+                        .and_then(|m| {
+                            let (ti, mi) = find_generated(m, &c.table, &c.column, Attr::Color)?;
+                            m.tables.get(ti)?.measures.get(mi)
+                        })
+                        .map(|x| x.name.clone());
+                    let stale: Vec<Value> = fills
+                        .iter()
+                        .filter(|f| {
+                            let sc = vs::value_scalar(&f.lit.to_json(), c.kind);
+                            f.color.as_ref().is_some_and(|e| owned(sc.as_ref(), e))
+                        })
+                        .map(|f| fill_item(f.target.clone(), None))
+                        .collect();
+                    let mut edits = Map::new();
+                    if !stale.is_empty() {
+                        edits.insert("series".into(), Value::Array(stale));
+                    }
+                    let wanted = vs::uses(&c.styles.set, Attr::Color);
+                    let mut report = None;
+                    match (wanted, &made) {
+                        (true, Some(g)) => {
+                            let same = chart_cf
+                                .as_ref()
+                                .and_then(field_value_measure)
+                                .is_some_and(|n| n.eq_ignore_ascii_case(g));
+                            if same || chart_cf.is_none() || ours_cf || scope.replace {
+                                if !same {
+                                    let field = format!("[{}]", g.replace(']', "]]"));
+                                    edits.insert(
+                                        "conditional".into(),
+                                        json!([{"target": "data_color", "rule": {"field_value": {"field": field}}}]),
+                                    );
+                                }
+                                report = Some(g.clone());
+                            } else {
+                                Out::push(
+                                    &mut out.skipped,
+                                    with(
+                                        b.clone(),
+                                        json!({"reason": "the author's conditional data colour is kept (override: true replaces it)"}),
+                                    ),
+                                );
+                            }
+                        }
+                        (true, None) => Out::push(
+                            &mut out.skipped,
+                            with(
+                                b.clone(),
+                                json!({"reason": "internal: the generated measure is missing"}),
+                            ),
+                        ),
+                        (false, _) if ours_cf => {
+                            edits.insert(
+                                "conditional".into(),
+                                json!([{"target": "data_color", "rule": null}]),
+                            );
+                        }
+                        (false, _) => {}
+                    }
+                    let changes = if edits.is_empty() {
+                        Ok(Vec::new())
+                    } else {
+                        crate::visual_props::apply_props(v, &Value::Object(edits), model)
+                    };
+                    match changes {
+                        Ok(ch) => {
+                            out.changed |= !ch.is_empty();
+                            let done = match report {
+                                Some(g) => {
+                                    json!({"how": "Field value data colour from a generated measure (dataPoint.fill)",
+                                                  "values": vals.len(), "measure": g, "changed": !ch.is_empty()})
+                                }
+                                None if !ch.is_empty() => {
+                                    json!({"how": "removed (no rule sets a colour now)", "changed": true})
+                                }
+                                None => continue,
+                            };
+                            Out::push(&mut out.applied, with(b, done));
+                        }
+                        Err(e) => Out::push(&mut out.skipped, with(b, json!({"reason": e}))),
+                    }
+                    continue;
+                }
                 let mut items = Vec::new();
                 let mut kept = Vec::new();
                 for val in vals {
                     let sc = vs::value_scalar(val, c.kind);
-                    let colour_of = |set: &RuleSet| {
-                        vs::style_for(set, sc.as_ref())
-                            .and_then(|(_, st)| Attr::Color.pick(st))
-                            .and_then(|col| resolve(&col, resolver))
-                    };
-                    let target = colour_of(&c.styles.set);
+                    let target = colour_of(&c.styles.set, sc.as_ref());
                     let Some(lit) = lit_of(val, kind) else {
                         continue;
                     };
-                    let existing = fills.iter().find(|(l, _)| l.same(&lit)).map(|(_, f)| f.clone());
-                    let write = match (&existing, &target) {
+                    let existing = fills.iter().find(|f| f.lit.same(&lit));
+                    let write = match (existing, &target) {
                         (None, None) => false,
                         (None, Some(_)) => true,
-                        (Some(e), Some(tg)) if same_color(e, tg) => false,
-                        (Some(e), _) => {
-                            let owned = c
-                                .styles
-                                .applied
-                                .iter()
-                                .any(|a| colour_of(a).is_some_and(|x| same_color(&x, e)));
-                            if owned || scope.replace {
+                        (Some(Fill { color: Some(e), .. }), Some(tg)) if same_color(e, tg) => false,
+                        (Some(f), _) => {
+                            let mine = f.color.as_ref().is_some_and(|e| owned(sc.as_ref(), e));
+                            if mine || scope.replace {
                                 true
                             } else {
                                 if target.is_some() {
-                                    kept.push(json!({"value": val, "color": e}));
+                                    kept.push(
+                                        json!({"value": val, "color": f.color.as_ref().map(vs::color_json)}),
+                                    );
                                 }
                                 false
                             }
                         }
                     };
                     if write {
-                        items.push(json!({"target": {"field": col_text, "value": val}, "color": target}));
+                        items.push(fill_item(
+                            json!({"field": col_text, "value": val}),
+                            target.as_ref(),
+                        ));
                     }
                 }
                 let n = items.len();
-                let changes = if items.is_empty() {
+                let mut edits = Map::new();
+                if !items.is_empty() {
+                    edits.insert("series".into(), Value::Array(items));
+                }
+                // under the cap again: the Field value data colour BIcraft wrote goes
+                if ours_cf {
+                    edits.insert(
+                        "conditional".into(),
+                        json!([{"target": "data_color", "rule": null}]),
+                    );
+                }
+                let changes = if edits.is_empty() {
                     Ok(Vec::new())
                 } else {
-                    crate::visual_props::apply_props(v, &json!({"series": items}), model)
+                    crate::visual_props::apply_props(v, &Value::Object(edits), model)
                 };
                 match changes {
                     Ok(ch) => {
@@ -1134,6 +1418,7 @@ pub(crate) fn column_set_value_styles(s: &mut Session, p: &Value) -> Result<Valu
                         Some("font_color") => "font_color",
                         Some("icon") => "icon",
                         Some("image") => "image",
+                        Some("color") => "color",
                         _ => "background",
                     },
                     action: match x.get("action").and_then(Value::as_str) {
@@ -1333,12 +1618,7 @@ pub(crate) fn column_value_styles(s: &Session, p: &Value) -> Result<Value, Strin
 /// After a command that bound fields to a visual (`visual.add`, `visual.bind`…): the styles of
 /// the columns it shows that apply automatically. Part of the command's undo step; `None` when
 /// there was nothing to do. Never fails the command.
-pub(crate) fn after_bind(
-    s: &mut Session,
-    id: &str,
-    params: &Value,
-    result: &Map<String, Value>,
-) -> Option<Value> {
+fn after_bind(s: &mut Session, id: &str, params: &Value, result: &Map<String, Value>) -> Option<Value> {
     const BINDS: &[&str] = &[
         "visual.add",
         "visual.bind",
@@ -1387,4 +1667,166 @@ pub(crate) fn after_bind(
             .and_then(Value::as_array)
             .is_some_and(|a| !a.is_empty());
     any.then_some(out)
+}
+
+/// After a command, in its undo step (never failing it): a visual that got a styled column takes
+/// its styles ([`after_bind`]); a renamed column's or table's generated measures follow
+/// ([`after_rename`]); a theme change rewrites the generated measures' colours
+/// ([`after_theme`]). `None` when there was nothing to do.
+pub(crate) fn after_command(
+    s: &mut Session,
+    id: &str,
+    params: &Value,
+    result: &Map<String, Value>,
+) -> Option<Value> {
+    match id {
+        "column.rename" | "column.set" | "table.rename" => after_rename(s, id, result),
+        _ if id.starts_with("theme.") && crate::is_mutating(id) => after_theme(s),
+        _ => after_bind(s, id, params, result),
+    }
+}
+
+/// What [`edit_model`] did, as the commands report it.
+fn notes_json(notes: &[MeasureNote]) -> Vec<Value> {
+    notes
+        .iter()
+        .map(
+            |n| json!({"table": n.table, "measure": n.measure, "attribute": n.attribute, "action": n.action}),
+        )
+        .collect()
+}
+
+/// After a theme command: the generated measures give their theme colours under the new theme
+/// (a chart's per-value colours refer to the theme's colours and follow by themselves).
+fn after_theme(s: &mut Session) -> Option<Value> {
+    let columns = styled_columns(s.model.as_ref()?);
+    if columns.is_empty() {
+        return None;
+    }
+    let report = s.report.clone();
+    let notes = edit_model(s, |m, notes, checks| {
+        for c in &columns {
+            update_model(m, c, &[], Mode::Follow, report.as_ref(), notes, checks);
+        }
+    })
+    .ok()?;
+    (!notes.is_empty()).then(|| json!({"measures": notes_json(&notes)}))
+}
+
+/// After `column.rename`, `column.set` with a new name or `table.rename`: the generated measures
+/// of the renamed column (or of the renamed table's columns) follow it. Their annotation names
+/// the new column; a measure that still has the name BIcraft gave it for the old column takes
+/// the one for the new column (`measure.rename`, the report's references following); their DAX
+/// is rewritten. A later application finds them, so none is made twice.
+fn after_rename(s: &mut Session, id: &str, result: &Map<String, Value>) -> Option<Value> {
+    let text = |k: &str| result.get(k).and_then(Value::as_str).map(str::to_string);
+    // (old table, old column or None for every column, new table, new column)
+    let (old_table, old_column, new_table, new_column) = if id == "table.rename" {
+        (text("renamed")?, None, text("to")?, None)
+    } else {
+        let table = text("table")?;
+        (table.clone(), Some(text("renamed")?), table, text("column"))
+    };
+    let m = s.model.as_ref()?;
+    let tag = new_column
+        .as_deref()
+        .and_then(|c| column_tag(m, &new_table, c))
+        .map(str::to_string);
+    // (table index, measure index, attribute, the column it now styles)
+    let mut moved: Vec<(usize, usize, Attr, String)> = Vec::new();
+    for (ti, t) in m.tables.iter().enumerate() {
+        for (mi, x) in t.measures.iter().enumerate() {
+            let Some(doc) = generated_doc(x) else {
+                continue;
+            };
+            let get = |k: &str| doc.get(k).and_then(Value::as_str).unwrap_or_default();
+            let Some(attr) = vs::MEASURE_ATTRS
+                .into_iter()
+                .find(|a| a.name() == get("attribute"))
+            else {
+                continue;
+            };
+            let named = get("table").eq_ignore_ascii_case(&old_table)
+                && old_column
+                    .as_deref()
+                    .is_none_or(|c| get("column").eq_ignore_ascii_case(c));
+            let tagged = tag.is_some() && doc.get("lineage_tag").and_then(Value::as_str) == tag.as_deref();
+            if named || tagged {
+                let column = new_column.clone().unwrap_or_else(|| get("column").to_string());
+                moved.push((ti, mi, attr, column));
+            }
+        }
+    }
+    if moved.is_empty() {
+        return None;
+    }
+    // the annotations first, then the names (a rename goes through `measure.rename`)
+    let mut renames: Vec<(String, String, String)> = Vec::new();
+    let notes = edit_model(s, |m, notes, _| {
+        for (ti, mi, attr, column) in &moved {
+            let annotation = generated_annotation(m, &new_table, column, *attr);
+            let wanted = |x: &Measure| {
+                old_column
+                    .as_deref()
+                    .is_some_and(|old| is_base_name(&x.name, old, *attr))
+                    .then(|| measure_name(m, column, *attr))
+            };
+            let Some(x) = m.tables.get(*ti).and_then(|t| t.measures.get(*mi)) else {
+                continue;
+            };
+            let new_name = wanted(x);
+            let Some(t) = m.tables.get_mut(*ti) else {
+                continue;
+            };
+            let table_name = t.name.clone();
+            let Some(x) = t.measures.get_mut(*mi) else {
+                continue;
+            };
+            if let Some(a) = x.annotations.iter_mut().find(|a| a.name == GENERATED)
+                && a.value != annotation
+            {
+                a.value = annotation;
+                notes.push(MeasureNote {
+                    table: table_name.clone(),
+                    measure: x.name.clone(),
+                    attribute: attr.name(),
+                    action: "updated",
+                });
+            }
+            if let Some(n) = new_name
+                && !n.eq_ignore_ascii_case(&x.name)
+            {
+                renames.push((table_name, x.name.clone(), n));
+            }
+        }
+    })
+    .ok()?;
+    let mut out = notes_json(&notes);
+    for (table, old, new) in renames {
+        let p = json!({"name": old, "new_name": new, "table": table, "update_report": true});
+        if crate::edit::measure_rename(s, &p).is_ok() {
+            out.push(json!({"table": table, "measure": new, "renamed_from": old, "action": "renamed"}));
+        }
+    }
+    // the DAX follows the column (also when the rename did not rewrite DAX)
+    if let Some(columns) = s.model.as_ref().map(styled_columns) {
+        let report = s.report.clone();
+        let followed = columns
+            .into_iter()
+            .filter(|c| {
+                c.table.eq_ignore_ascii_case(&new_table)
+                    && new_column
+                        .as_deref()
+                        .is_none_or(|n| c.column.eq_ignore_ascii_case(n))
+            })
+            .collect::<Vec<_>>();
+        if let Ok(more) = edit_model(s, |m, notes, checks| {
+            for c in &followed {
+                update_model(m, c, &[], Mode::Follow, report.as_ref(), notes, checks);
+            }
+        }) {
+            out.extend(notes_json(&more));
+        }
+    }
+    Some(json!({"measures": out}))
 }
