@@ -152,12 +152,7 @@ pub(crate) fn query_preview(s: &Session, p: &Value) -> Result<Value, String> {
             let mut v = json!({"name": c.name, "data_type": c.data_type.as_tmsl().unwrap_or("unknown")});
             // the M type of a date/time column (#date or #datetime literals in filters)
             if let Some(k) = ev.data.date_kind(i) {
-                v["date_kind"] = json!(match k {
-                    bicraft_data::DateKind::Date => "date",
-                    bicraft_data::DateKind::Time => "time",
-                    bicraft_data::DateKind::DateTime => "datetime",
-                    bicraft_data::DateKind::DateTimeZone => "datetimezone",
-                });
+                v["date_kind"] = json!(k.name());
             }
             v
         })
@@ -490,15 +485,28 @@ impl Prepared<'_> {
     }
 
     fn explain_within(&self, rows: usize, focus: Option<&str>, budget: u64) -> Option<Value> {
-        let load = |m: &str, millis: u64| {
-            let mut o = self.opts(m);
-            o.limits.max_millis = millis;
-            // an error value in a cell fails the load, which says where it is
-            o.strict_errors = true;
-            bicraft_data::m::load_m_with(m, &o)
-        };
+        let load =
+            |m: &str, millis: u64| bicraft_data::m::load_m_with(m, &probe_options(&self.opts(m), millis));
         crate::m_error_context::explain(&self.text, rows, focus, &load, budget)
     }
+}
+
+/// The evaluator's options for one step's probe of an M error's context: the load's own
+/// (`opts`) within `millis`, with an error value in a cell failing the load, which says where
+/// it is.
+fn probe_options(opts: &bicraft_data::SourceOptions, millis: u64) -> bicraft_data::SourceOptions {
+    let mut o = opts.clone();
+    o.limits.max_millis = millis;
+    o.strict_errors = true;
+    o
+}
+
+/// The context of the M error a partition's load raised (`model.refresh`, G124), as the editor's
+/// preview finds it: each step read [`EXPLAIN_ROWS`] rows within [`MAX_EXPLAIN_MS`], loaded with
+/// the options the refresh used.
+pub(crate) fn explain_load(text: &str, opts: &bicraft_data::SourceOptions) -> Option<Value> {
+    let load = |m: &str, millis: u64| bicraft_data::m::load_m_with(m, &probe_options(opts, millis));
+    crate::m_error_context::explain(text, EXPLAIN_ROWS, None, &load, MAX_EXPLAIN_MS)
 }
 
 /// The context of the error values of each of `columns` of the query of `p` (as [`evaluate`]

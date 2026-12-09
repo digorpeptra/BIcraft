@@ -996,3 +996,153 @@ fn calendarauto_over_an_import_table_matches_desktop() {
         assert_eq!(values.last(), Some(&CellValue::DateTime(last)), "{expr}");
     }
 }
+
+/// G136: a chunk of an `m` partition's rows with packed columns (a coded text, whole numbers,
+/// currency, doubles and dates as numbers, blanks among them) maps onto the declared columns as
+/// its cells do through [`calculated_table_at`]: the same coded columns (rows and distinct
+/// values in order) across two chunks, conversions to another type, a source column read by
+/// several model columns, and the same error naming the same row of the table.
+#[test]
+fn packed_chunks_map_onto_the_columns_as_their_cells() {
+    use bicraft_data::{ChunkColumn, Values};
+    let text = |s: &str| CellValue::Text(s.into());
+    let chunk = |first: i64, codes: &[&str]| {
+        let names = [text("b"), text("a"), CellValue::Null, text("a"), text("c")];
+        let column = |name: &str, data_type, values| ChunkColumn {
+            name: name.into(),
+            data_type,
+            values,
+        };
+        let blank = vec![false, true, false, false, true];
+        Chunk::new(vec![
+            column(
+                "Name",
+                DataType::String,
+                Values::Coded(CodedColumn::from_values(names.to_vec()).unwrap()),
+            ),
+            column(
+                "Codes",
+                DataType::String,
+                Values::Coded(CodedColumn::from_values(codes.iter().map(|c| text(c)).collect()).unwrap()),
+            ),
+            column(
+                "Id",
+                DataType::Int64,
+                Values::Int {
+                    values: (first..first + 5).collect(),
+                    blank: blank.clone(),
+                },
+            ),
+            column(
+                "Amount",
+                DataType::Decimal,
+                Values::Decimal {
+                    values: vec![12_500, -1, 0, 12_500, 7],
+                    blank: Vec::new(),
+                },
+            ),
+            column(
+                "Ratio",
+                DataType::Double,
+                Values::Real {
+                    values: vec![0.5, -0.0, 0.0, 2.0, 0.5],
+                    blank: Vec::new(),
+                },
+            ),
+            column(
+                "Day",
+                DataType::DateTime,
+                Values::DateTime {
+                    values: vec![45_000.0, 45_001.0, 0.0, 45_000.0, 1.0],
+                    blank,
+                },
+            ),
+        ])
+        .unwrap()
+    };
+    let col = |name: &str, source: &str, data_type| Column {
+        name: name.into(),
+        data_type,
+        source_column: Some(source.into()),
+        ..Default::default()
+    };
+    let model = |columns| {
+        let mut m = SemanticModel::default();
+        m.tables.push(Table {
+            name: "T".into(),
+            columns,
+            ..Default::default()
+        });
+        m
+    };
+    let columns = vec![
+        col("Name", "Name", DataType::String),
+        col("Code", "Codes", DataType::Int64),
+        col("Id", "Id", DataType::Int64),
+        col("Id as number", "id", DataType::Double),
+        col("Id as text", "Id", DataType::String),
+        col("Amount", "Amount", DataType::Decimal),
+        col("Amount as number", "Amount", DataType::Double),
+        col("Ratio", "Ratio", DataType::Unknown),
+        col("Day", "Day", DataType::DateTime),
+        col("Day as text", "Day", DataType::String),
+    ];
+    // through the cells, as before
+    let by_cells = |m: &mut SemanticModel, chunks: &[Chunk]| -> Result<Cols, String> {
+        let mut all: Cols = Vec::new();
+        let mut rows = 0;
+        for c in chunks {
+            let result = c
+                .clone()
+                .into_table()
+                .unwrap()
+                .into_columns()
+                .into_iter()
+                .map(|c| (c.name, Some(c.data_type), c.values))
+                .collect();
+            let (n, cols) = calculated_table_at(m, "T", result, &[], rows)?;
+            append_cols(&mut all, coded(cols)?)?;
+            rows += n;
+        }
+        Ok(all)
+    };
+    let by_chunks = |m: &mut SemanticModel, chunks: &[Chunk]| -> Result<Cols, String> {
+        let mut all: Cols = Vec::new();
+        let mut rows = 0;
+        for c in chunks {
+            let (n, cols) = chunk_at(m, "T", c.clone(), rows)?;
+            append_values(&mut all, cols)?;
+            rows += n;
+        }
+        Ok(all)
+    };
+    let chunks = [
+        chunk(1, &["1", "2", "2", "", "3"]),
+        chunk(6, &["3", "4", "1", "1", "5"]),
+    ];
+    let mut m = model(columns.clone());
+    let expected = by_cells(&mut m, &chunks).unwrap();
+    let got = by_chunks(&mut m, &chunks).unwrap();
+    assert_eq!(got.len(), expected.len());
+    for ((name, a), (n, b)) in got.iter().zip(&expected) {
+        assert_eq!(name, n);
+        assert_eq!(a.len(), 10, "{name}");
+        assert_eq!(a, b, "{name}");
+        assert_eq!(a.distinct(), b.distinct(), "{name}");
+    }
+    // a text that is not a number, in the second chunk: the same error, at the table's row
+    let bad = [
+        chunk(1, &["1", "2", "2", "", "3"]),
+        chunk(6, &["3", "4", "x", "x", "5"]),
+    ];
+    let expected = by_cells(&mut m, &bad).unwrap_err();
+    let got = by_chunks(&mut m, &bad).unwrap_err();
+    assert_eq!(got, expected);
+    assert!(got.contains("row 8"), "{got}");
+    // a source column the chunk does not have
+    let mut m = model(vec![col("Gone", "Nope", DataType::Int64)]);
+    assert_eq!(
+        by_chunks(&mut m, &chunks).unwrap_err(),
+        by_cells(&mut m, &chunks).unwrap_err()
+    );
+}

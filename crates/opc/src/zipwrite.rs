@@ -49,7 +49,16 @@ pub struct WriteOptions {
     /// when the values fit in 32 bits (for tests and reader checks; Desktop writes Zip64 only
     /// when needed).
     pub force_zip64: bool,
+    /// Deflates a part of more than 1 MiB in pieces of that size on several threads
+    /// (the way pigz does): each piece compressed on its own and ended byte-aligned, the last one
+    /// finished, so their concatenation is one deflate stream any reader inflates. The archive is
+    /// the same whatever the number of threads, a little larger than one stream's (no match
+    /// crosses a piece); off by default, so packages keep their bytes.
+    pub parallel: bool,
 }
+
+/// The piece size of [`WriteOptions::parallel`].
+const PIECE: usize = 1 << 20;
 
 /// One entry as written, kept for the central directory.
 struct Entry {
@@ -124,6 +133,73 @@ fn deflate(data: &[u8]) -> Result<Vec<u8>> {
     Ok(enc.finish()?)
 }
 
+/// The pieces one worker of [`deflate_pieces`] deflated: (index, bytes).
+type Pieces = Vec<(usize, Vec<u8>)>;
+
+/// One piece of [`deflate_pieces`]: deflated on its own, ended by a sync flush (byte-aligned,
+/// no final block) unless it is the last one, which is finished.
+fn deflate_piece(piece: &[u8], last: bool) -> Result<Vec<u8>> {
+    let mut enc = DeflateEncoder::new(Vec::with_capacity(piece.len() / 2 + 64), Compression::default());
+    enc.write_all(piece)?;
+    if last {
+        return Ok(enc.finish()?);
+    }
+    enc.flush()?;
+    // the flushed stream; the encoder's final block goes to the emptied buffer it drops
+    Ok(std::mem::take(enc.get_mut()))
+}
+
+/// [`WriteOptions::parallel`]: `data` deflated in pieces of [`PIECE`] bytes on up to as many
+/// threads as the machine runs, concatenated in order. A worker's panic is an error.
+fn deflate_pieces(data: &[u8]) -> Result<Vec<u8>> {
+    let pieces: Vec<&[u8]> = data.chunks(PIECE).collect();
+    if pieces.len() < 2 {
+        return deflate(data);
+    }
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(pieces.len());
+    let last = pieces.len().saturating_sub(1);
+    let pieces = &pieces;
+    // worker `t` deflates pieces t, t + threads, …
+    let done: Vec<Result<Pieces>> = std::thread::scope(|s| {
+        let workers: Vec<_> = (0..threads)
+            .map(|t| {
+                s.spawn(move || {
+                    let mut out = Vec::new();
+                    for (i, piece) in pieces.iter().enumerate().skip(t).step_by(threads) {
+                        out.push((i, deflate_piece(piece, i == last)?));
+                    }
+                    Ok(out)
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|w| {
+                w.join()
+                    .unwrap_or_else(|_| Err(Error::Io(std::io::Error::other("a deflate worker panicked"))))
+            })
+            .collect()
+    });
+    let mut parts: Vec<Option<Vec<u8>>> = vec![None; pieces.len()];
+    for worker in done {
+        for (i, bytes) in worker? {
+            if let Some(slot) = parts.get_mut(i) {
+                *slot = Some(bytes);
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(parts.iter().flatten().map(Vec::len).sum());
+    for p in parts {
+        let Some(p) = p else {
+            return Err(Error::Io(std::io::Error::other("a deflated piece is missing")));
+        };
+        out.extend_from_slice(&p);
+    }
+    Ok(out)
+}
+
 /// The data of one entry: bytes in memory, or the compressed bytes of a deferred part.
 enum Body<'a> {
     Bytes(&'a [u8]),
@@ -190,7 +266,11 @@ pub(crate) fn write_parts<W: Write>(parts: &[Part], writer: W, opts: &WriteOptio
                 let (method, body): (u16, &[u8]) = if part.stored {
                     (METHOD_STORED, &part.data)
                 } else {
-                    deflated = deflate(&part.data)?;
+                    deflated = if opts.parallel {
+                        deflate_pieces(&part.data)?
+                    } else {
+                        deflate(&part.data)?
+                    };
                     (METHOD_DEFLATED, &deflated)
                 };
                 (

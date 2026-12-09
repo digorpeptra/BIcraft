@@ -50,6 +50,12 @@ pub struct Script {
     pub token: Option<TokenCheck>,
     /// Accept Windows (SSPI) logins.
     pub windows: Option<WindowsLogin>,
+    /// Close a connection after answering this many batches on it (liveness checks apart), as
+    /// a server or a network device ending an idle connection.
+    pub close_after: Option<usize>,
+    /// Never answer a liveness check: the connection stays open and silent, as a server that
+    /// stopped answering without closing it.
+    pub silent_checks: bool,
     /// The `PRELOGIN` encryption answer (`ENCRYPT_ON` by default).
     pub encryption: u8,
     pub answer: Answer,
@@ -62,6 +68,8 @@ impl Script {
             password: password.into(),
             token: None,
             windows: None,
+            close_after: None,
+            silent_checks: false,
             encryption: ENCRYPT_ON,
             answer,
         }
@@ -79,6 +87,8 @@ pub struct Seen {
     pub auth: Vec<String>,
     /// The `FEDAUTHREQUIRED` echo bit of each token login.
     pub fedauth_echo: Vec<bool>,
+    /// Liveness checks (`SELECT 1` batches) of a client about to reuse its idle connection.
+    pub pings: usize,
 }
 
 /// A running fake server; it stops with the test process.
@@ -390,16 +400,37 @@ fn serve(mut tcp: TcpStream, script: &Script, tls: Arc<ServerConfig>, seen: &Mut
     t.extend_from_slice(&tok::loginack());
     t.extend_from_slice(&tok::done(0));
     packet::write_message(&mut s, REPLY, &t, 4096)?;
+    let mut answered = 0usize;
     loop {
+        if script.close_after.is_some_and(|n| answered >= n) {
+            // the server ends the idle connection: the client sees it closed
+            return Ok(());
+        }
         let batch = read_message(&mut s, &[SQL_BATCH])?;
         let headers = batch
             .get(..4)
             .and_then(|h| <[u8; 4]>::try_from(h).ok())
             .map_or(0, |h| u32::from_le_bytes(h) as usize);
         let sql = utf16(batch.get(headers..).unwrap_or_default());
+        if sql == crate::conn::PING {
+            if let Ok(mut g) = seen.lock() {
+                g.pings += 1;
+            }
+            if script.silent_checks {
+                // as a server that stopped answering: read what the client sends, until it closes
+                let _ = io::copy(&mut s, &mut io::sink());
+                return Ok(());
+            }
+            let mut t = tok::columns(&[("", &[0x38])]);
+            t.extend_from_slice(&tok::row(&[&1i32.to_le_bytes()]));
+            t.extend_from_slice(&tok::done(1));
+            packet::write_message(&mut s, REPLY, &t, 4096)?;
+            continue;
+        }
         if let Ok(mut g) = seen.lock() {
             g.batches.push(sql.clone());
         }
+        answered += 1;
         let reply = match (script.answer)(&sql) {
             Some(mut t) => {
                 t.extend_from_slice(&tok::done(0));

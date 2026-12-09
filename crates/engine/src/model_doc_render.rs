@@ -1174,7 +1174,7 @@ pub(crate) fn xlsx(d: &Doc) -> Result<Vec<u8>, String> {
             ]
         })
         .collect();
-    workbook(&[
+    workbook(vec![
         ("Model", sheet(&["Property", "Value"], &model)),
         (
             "Tables",

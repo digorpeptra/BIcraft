@@ -1030,41 +1030,115 @@ pub(crate) fn top_rows(interp: &mut Interp, t: &Table, v: &Value, n: usize) -> R
         let (order, _) = sorted_rows(interp, t, v)?;
         return Ok(Some(Value::table(sub_table(t, &order))));
     }
-    let crit = criteria(t, v)?;
-    let desc: Rc<[bool]> = crit.iter().map(|(_, d)| *d).collect();
-    let names = t.names();
-    let mut heap: std::collections::BinaryHeap<Ranked> = std::collections::BinaryHeap::new();
-    let log = 64 - (n as u64).leading_zeros() as u64;
-    for (i, r) in t.rows.iter().enumerate() {
-        interp.tick((crit.len() as u64).saturating_add(log))?;
-        let mut key = Vec::with_capacity(crit.len());
-        for (c, _) in &crit {
-            key.push(match c {
-                Key::Col(i) => r.get(*i).cloned().unwrap_or(Value::Null).check()?,
-                Key::Fn(f) => interp.call(
-                    f,
-                    vec![Value::Record(Rc::new(Record {
-                        names: names.clone(),
-                        view_error: false,
-                        values: r.clone(),
-                    }))],
-                )?,
-            });
+    let Some(mut heap) = TopRows::new(t, v, n, false)? else {
+        return Ok(None);
+    };
+    heap.push(interp, &t.rows)?;
+    Ok(Some(Value::table(heap.finish(t))))
+}
+
+/// The best `n` rows of a table by the criteria of `Table.Sort(t, v)`, found while the rows go
+/// by ([`top_rows`], and a CSV file read region by region: `eval::stream`): the keys of every
+/// row are read (raising what the sort raises) and only the best `n` rows are kept, ties in
+/// their input order as the stable sort keeps them.
+pub(crate) struct TopRows {
+    crit: Vec<(Key, bool)>,
+    /// The criteria's orders, descending or not.
+    desc: Rc<[bool]>,
+    /// The table's column names, for a key function's record.
+    names: Rc<Vec<Rc<str>>>,
+    n: usize,
+    /// The rows offered so far.
+    seen: usize,
+    heap: std::collections::BinaryHeap<Ranked>,
+    /// Keep the rows themselves (they are not all in memory), not only their keys.
+    keep: bool,
+}
+
+impl TopRows {
+    /// The criteria `v` of `Table.Sort(t, v)`; `None` when it is a comparer (the caller sorts).
+    pub(crate) fn new(t: &Table, v: &Value, n: usize, keep: bool) -> Res<Option<Self>> {
+        if row_comparer(v).is_some() {
+            return Ok(None);
         }
-        let row = Ranked {
-            key,
-            index: i,
-            desc: Rc::clone(&desc),
-        };
-        if heap.len() < n {
-            heap.push(row);
-        } else if heap.peek().is_some_and(|worst| row < *worst) {
-            heap.pop();
-            heap.push(row);
+        let crit = criteria(t, v)?;
+        let desc: Rc<[bool]> = crit.iter().map(|(_, d)| *d).collect();
+        Ok(Some(Self {
+            crit,
+            desc,
+            names: t.names(),
+            n,
+            seen: 0,
+            heap: std::collections::BinaryHeap::new(),
+            keep,
+        }))
+    }
+
+    /// Offers the next rows of the table (after the rows already offered).
+    pub(crate) fn push(&mut self, interp: &mut Interp, rows: &[Vec<Value>]) -> Res<()> {
+        let log = 64 - (self.n as u64).leading_zeros() as u64;
+        let names = Rc::clone(&self.names);
+        for r in rows {
+            interp.tick((self.crit.len() as u64).saturating_add(log))?;
+            let mut key = Vec::with_capacity(self.crit.len());
+            for (c, _) in &self.crit {
+                key.push(match c {
+                    Key::Col(i) => r.get(*i).cloned().unwrap_or(Value::Null).check()?,
+                    Key::Fn(f) => interp.call(
+                        f,
+                        vec![Value::Record(Rc::new(Record {
+                            names: names.clone(),
+                            view_error: false,
+                            values: r.clone(),
+                        }))],
+                    )?,
+                });
+            }
+            let index = self.seen;
+            self.seen = self.seen.saturating_add(1);
+            let mut row = Ranked {
+                key,
+                index,
+                desc: Rc::clone(&self.desc),
+                values: None,
+            };
+            // the row is copied only when it is kept
+            if self.heap.len() < self.n {
+                row.values = self.keep.then(|| r.clone());
+                self.heap.push(row);
+            } else if self.heap.peek().is_some_and(|worst| row.cmp(worst).is_lt()) {
+                row.values = self.keep.then(|| r.clone());
+                self.heap.pop();
+                self.heap.push(row);
+            }
+        }
+        Ok(())
+    }
+
+    /// How many rows were offered.
+    pub(crate) fn seen(&self) -> usize {
+        self.seen
+    }
+
+    /// The table `t`'s best rows, in order (the rows themselves when they were kept).
+    pub(crate) fn finish(self, t: &Table) -> Table {
+        let rows: Vec<Vec<Value>> = self
+            .heap
+            .into_sorted_vec()
+            .into_iter()
+            .filter_map(|r| match r.values {
+                Some(v) => Some(v),
+                None => t.rows.get(r.index).cloned(),
+            })
+            .collect();
+        Table {
+            columns: t.columns.clone(),
+            rows,
+            keys: t.keys.clone(),
+            partition: t.partition.clone(),
+            cube: None,
         }
     }
-    let order: Vec<usize> = heap.into_sorted_vec().into_iter().map(|r| r.index).collect();
-    Ok(Some(Value::table(sub_table(t, &order))))
 }
 
 /// A row by its sort keys, then its position (the order of a stable sort).
@@ -1072,6 +1146,8 @@ struct Ranked {
     key: Vec<Value>,
     index: usize,
     desc: Rc<[bool]>,
+    /// The row's values, when they are not all in memory (a streamed table).
+    values: Option<Vec<Value>>,
 }
 
 impl Ord for Ranked {

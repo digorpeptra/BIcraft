@@ -23,7 +23,8 @@
 //!   `{name, each F}` where `F` is `List.Sum([c])`, `List.Min([c])`, `List.Max([c])` (numbers;
 //!   dates too for the last two), `List.NonNullCount([c])` or `Table.RowCount(_)`, the library
 //!   functions themselves; with [`Source::folds_products`], also one of the four list functions
-//!   of `Table.TransformRows(_, each [a] * [b] * …)` ([`crate::connect::AggFn::Products`]).
+//!   of `Table.TransformRows(_, each e)`, `e` made of fields, numbers, `-`, `*`, `??`,
+//!   `List.Sum({…})` and `if … then … else null` ([`crate::connect::AggFn::Row`]).
 //!   Nothing folds after it. The aggregates' types are the source's (the
 //!   local evaluator gives them none). A sum of fractional numbers is the source's, whose last
 //!   digits may differ from the evaluator's own order of additions.
@@ -46,7 +47,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use super::ast::{BinOp, Expr, Handler, ListItem, TypeExpr};
+use super::ast::{BinOp, Expr, Handler, ListItem, TypeExpr, UnOp};
 use super::decimal::Dec;
 use super::eval::{Env, Interp, MS_PER_DAY, whole};
 use super::firewall::Target;
@@ -56,8 +57,9 @@ use super::value::{
 };
 use crate::Error;
 use crate::connect::{
-    AggFn, Aggregate, Arg, CmpOp, ConnectError, ConnectErrorKind, Grouping, Join, JoinKey, ListFn, Literal,
-    NavEntry, Pred, RemoteColumn, RemoteQuery, RemoteRows, RemoteType, RemoteValue, SortKey, Source,
+    AggFn, Aggregate, Arg, CmpOp, ColumnChunks, ConnectError, ConnectErrorKind, Grouping, Handed, Join,
+    JoinKey, ListFn, Literal, MAX_ROW_NODES, NavEntry, Pred, RemoteColumn, RemoteQuery, RemoteRows,
+    RemoteType, RemoteValue, RowCond, RowExpr, SortKey, Source,
 };
 
 /// Largest whole number a folded comparison uses (exact in a double).
@@ -680,9 +682,12 @@ pub(crate) fn describe(r: &Remote) -> Probe {
 /// Runs a remote table's query and converts the rows.
 fn fetch(interp: &mut Interp, r: &Remote, plan: &Plan) -> Res<Table> {
     let mut rows: Vec<Vec<Value>> = Vec::new();
-    let columns = fetch_chunks(interp, r, plan, &mut |interp, _, chunk| {
-        rows.reserve(chunk.len());
-        for row in chunk {
+    let columns = fetch_chunks(interp, r, plan, false, &mut |interp, got| {
+        let Handed::Rows(chunk) = got else {
+            return fatal(Error::Connector("the source handed columns over unasked".into()));
+        };
+        rows.reserve(chunk.rows.len());
+        for row in chunk.rows {
             let mut out = Vec::with_capacity(row.len());
             for v in row {
                 out.push(Value::store(m_value(interp, r.connector, v))?);
@@ -700,9 +705,8 @@ fn fetch(interp: &mut Interp, r: &Remote, plan: &Plan) -> Res<Table> {
     })
 }
 
-/// Receives the rows of [`stream`] chunk by chunk, with the columns.
-pub(crate) type ChunkSink<'a> =
-    &'a mut dyn FnMut(&mut Interp, &[RemoteColumn], Vec<Vec<RemoteValue>>) -> Res<()>;
+/// Receives the rows of [`stream`] chunk by chunk: rows, or rows by column (G139).
+pub(crate) type ChunkSink<'a> = &'a mut dyn FnMut(&mut Interp, Handed) -> Res<()>;
 
 /// A remote table whose rows [`stream`] can read: a folded query not read yet (no nested join
 /// waiting for its expansion).
@@ -718,8 +722,9 @@ pub(crate) fn streamable(v: &Value) -> Option<Rc<Remote>> {
 }
 
 /// The rows of a [`streamable`] table handed to `chunk` as they arrive (each row checked to have
-/// the table's width), without converting them to M values or keeping them: the table's
-/// columns. The request is checked and logged as [`force`] does, and the caps apply.
+/// the table's width), without converting them to M values or keeping them; a connector that
+/// writes its values into columns ([`crate::connect::Source::fetch_columns`]) hands them over
+/// by column: the table's columns. The request is checked and logged as [`force`] does, and the caps apply.
 pub(crate) fn stream(interp: &mut Interp, r: &Remote, chunk: ChunkSink<'_>) -> Res<Vec<Column>> {
     let Node::Table(plan) = &r.node else {
         return fatal(Error::Connector(
@@ -733,7 +738,7 @@ pub(crate) fn stream(interp: &mut Interp, r: &Remote, chunk: ChunkSink<'_>) -> R
         ));
     }
     r.request(interp, 0)?;
-    fetch_chunks(interp, r, plan, chunk)
+    fetch_chunks(interp, r, plan, true, chunk)
 }
 
 /// Converts one value of a remote row as the evaluator does (`M` value of a source value).
@@ -742,8 +747,16 @@ pub(crate) fn value_of(interp: &Interp, r: &Remote, v: RemoteValue) -> Res<Value
 }
 
 /// Runs a remote table's query, handing the rows to `chunk` as the source sends them (each row
-/// of the columns' width); the columns. The rows are never held whole here.
-fn fetch_chunks(interp: &mut Interp, r: &Remote, plan: &Plan, chunk: ChunkSink<'_>) -> Res<Vec<Column>> {
+/// of the columns' width), `by_column`: as the source writes them into columns
+/// ([`crate::connect::Source::fetch_columns`]); the columns. The rows are never held whole
+/// here.
+fn fetch_chunks(
+    interp: &mut Interp,
+    r: &Remote,
+    plan: &Plan,
+    by_column: bool,
+    chunk: ChunkSink<'_>,
+) -> Res<Vec<Column>> {
     let q = query_of(r, plan);
     let started = interp.requests.is_some().then(std::time::Instant::now);
     let grouped: Option<Vec<String>> = plan.group.as_ref().map(|g| {
@@ -768,26 +781,29 @@ fn fetch_chunks(interp: &mut Interp, r: &Remote, plan: &Plan, chunk: ChunkSink<'
     });
     let want = grouped.as_ref().or(joined.as_ref()).or(plan.columns.as_ref());
     let max_rows = interp.limits.max_rows;
+    let max_text = interp.limits.max_cell_bytes;
     let mut columns: Option<Vec<RemoteColumn>> = None;
     let mut total = 0usize;
     // what stopped the read from this side (the source then sees a refused chunk)
     let mut stopped: Option<Flow> = None;
-    let read = r
-        .source
-        .borrow_mut()
-        .fetch_chunked(&q, max_rows, &mut |got: RemoteRows| {
-            let step = (|| -> Res<()> {
+    let mut handed = |got: Handed| {
+        let step = (|| -> Res<()> {
+            let got_columns = match &got {
+                Handed::Rows(rows) => rows.columns.as_slice(),
+                Handed::Columns(c) => c.columns(),
+            };
+            {
                 if columns.is_none() {
                     if let Some(want) = want {
-                        if grouped.is_some() && got.columns.len() != want.len() {
+                        if grouped.is_some() && got_columns.len() != want.len() {
                             return fatal(Error::Connector(format!(
                                 "the source returned {} columns for a grouping of {}",
-                                got.columns.len(),
+                                got_columns.len(),
                                 want.len()
                             )));
                         }
                         for (i, w) in want.iter().enumerate() {
-                            if got.columns.get(i).is_none_or(|c| c.name != *w) {
+                            if got_columns.get(i).is_none_or(|c| c.name != *w) {
                                 return err(
                                     "Expression.Error",
                                     format!("The column '{w}' of the table wasn't found."),
@@ -795,34 +811,54 @@ fn fetch_chunks(interp: &mut Interp, r: &Remote, plan: &Plan, chunk: ChunkSink<'
                             }
                         }
                     }
-                    if let Err(e) = interp.limits.check_columns(got.columns.len()) {
+                    if let Err(e) = interp.limits.check_columns(got_columns.len()) {
                         return fatal(e);
                     }
-                    columns = Some(got.columns.clone());
-                } else if columns.as_ref() != Some(&got.columns) {
+                    columns = Some(got_columns.to_vec());
+                } else if columns.as_deref() != Some(got_columns) {
                     return fatal(Error::Connector(
                         "the source returned chunks of different columns".into(),
                     ));
                 }
-                let width = got.columns.len();
-                total = total.saturating_add(got.rows.len());
-                interp.check_rows(total)?;
-                for row in &got.rows {
-                    interp.tick(1)?;
-                    if row.len() != width {
-                        return fatal(Error::Connector(format!(
-                            "the source returned a row of {} values for {width} columns",
-                            row.len()
-                        )));
+            }
+            let width = got_columns.len();
+            match &got {
+                Handed::Rows(rows) => {
+                    total = total.saturating_add(rows.rows.len());
+                    interp.check_rows(total)?;
+                    for row in &rows.rows {
+                        interp.tick(1)?;
+                        if row.len() != width {
+                            return fatal(Error::Connector(format!(
+                                "the source returned a row of {} values for {width} columns",
+                                row.len()
+                            )));
+                        }
                     }
                 }
-                chunk(interp, &got.columns, got.rows)
-            })();
-            step.map_err(|f| {
-                stopped = Some(f);
-                ConnectError::new(ConnectErrorKind::Limit, "the read was stopped")
-            })
-        });
+                // each column of the chunk's rows, a row each (`ColumnChunks` ends a row only
+                // at the columns' width)
+                Handed::Columns(c) => {
+                    total = total.saturating_add(c.row_count());
+                    interp.check_rows(total)?;
+                    interp.tick(u64::try_from(c.row_count()).unwrap_or(u64::MAX))?;
+                }
+            }
+            chunk(interp, got)
+        })();
+        step.map_err(|f| {
+            stopped = Some(f);
+            ConnectError::new(ConnectErrorKind::Limit, "the read was stopped")
+        })
+    };
+    let read = if by_column {
+        let mut out = ColumnChunks::new(max_text, &mut handed);
+        r.source.borrow_mut().fetch_columns(&q, max_rows, &mut out)
+    } else {
+        r.source
+            .borrow_mut()
+            .fetch_chunked(&q, max_rows, &mut |rows| handed(Handed::Rows(rows)))
+    };
     if stopped.is_none() {
         read.map_err(flow)?;
     }
@@ -1294,32 +1330,138 @@ fn fold_group(interp: &mut Interp, r: &Remote, plan: &Plan, args: &[Value]) -> R
     }))
 }
 
-/// Most columns a folded product multiplies.
-const MAX_FACTORS: usize = 8;
+/// The value `e` (the body of `each …`, row parameter `param`) stands for, when every part of it
+/// is a [`RowExpr`]: fields, number constants, `-`, `*`, `??`, `List.Sum({…})` and
+/// `if … then … else null` (the library functions themselves).
+fn row_of(
+    interp: &mut Interp,
+    e: &Expr,
+    param: &str,
+    env: &Env,
+    columns: &[RemoteColumn],
+) -> Option<RowExpr> {
+    if let Some(c) = field_of(e, param) {
+        return columns
+            .iter()
+            .any(|x| x.name == c)
+            .then(|| RowExpr::Column(c.to_string()));
+    }
+    Some(match e {
+        Expr::Const(Value::Number(n)) => {
+            let x = n.f();
+            match whole(x) {
+                Some(i) => RowExpr::Int(i),
+                None if x.is_finite() => RowExpr::Real(x.to_bits()),
+                None => return None,
+            }
+        }
+        Expr::Unary(UnOp::Neg, x) => RowExpr::Neg(Box::new(row_of(interp, x, param, env, columns)?)),
+        Expr::Binary(BinOp::Mul, a, b) => RowExpr::Mul(
+            Box::new(row_of(interp, a, param, env, columns)?),
+            Box::new(row_of(interp, b, param, env, columns)?),
+        ),
+        Expr::Binary(BinOp::Coalesce, a, b) => RowExpr::Coalesce(
+            Box::new(row_of(interp, a, param, env, columns)?),
+            Box::new(row_of(interp, b, param, env, columns)?),
+        ),
+        Expr::If(c, t, f) if matches!(&**f, Expr::Const(Value::Null)) => RowExpr::Where(
+            Box::new(cond_of(interp, c, param, env, columns)?),
+            Box::new(row_of(interp, t, param, env, columns)?),
+        ),
+        Expr::Call(callee, args) if builtin(interp, callee, param, env) == Some("List.Sum") => {
+            let [Expr::List(items)] = args.as_slice() else {
+                return None;
+            };
+            let mut terms = Vec::with_capacity(items.len());
+            for i in items {
+                let ListItem::One(x) = i else {
+                    return None;
+                };
+                terms.push(row_of(interp, x, param, env, columns)?);
+                if terms.len() > MAX_ROW_NODES {
+                    return None;
+                }
+            }
+            RowExpr::Sum(terms)
+        }
+        _ => return None,
+    })
+}
 
-/// The columns of `body`, a product `[c1] * [c2] * …` of fields of `param` (in order).
-fn product_of<'e>(body: &'e Expr, param: &str, out: &mut Vec<&'e str>) -> Option<()> {
-    match body {
-        Expr::Binary(BinOp::Mul, a, b) => {
-            product_of(a, param, out)?;
-            product_of(b, param, out)
+/// The condition `e` stands for: `and`, comparisons and `List.Contains({whole numbers}, x)`
+/// ([`RowCond`]).
+fn cond_of(
+    interp: &mut Interp,
+    e: &Expr,
+    param: &str,
+    env: &Env,
+    columns: &[RemoteColumn],
+) -> Option<RowCond> {
+    match e {
+        Expr::Binary(BinOp::And, a, b) => {
+            let mut parts = Vec::new();
+            for x in [a, b] {
+                match cond_of(interp, x, param, env, columns)? {
+                    RowCond::And(v) => parts.extend(v),
+                    c => parts.push(c),
+                }
+            }
+            Some(RowCond::And(parts))
         }
-        e => {
-            out.push(field_of(e, param)?);
-            (out.len() <= MAX_FACTORS).then_some(())
+        Expr::Binary(op, a, b) => Some(RowCond::Compare(
+            row_of(interp, a, param, env, columns)?,
+            cmp_op(*op)?,
+            row_of(interp, b, param, env, columns)?,
+        )),
+        Expr::Call(callee, args) if builtin(interp, callee, param, env) == Some("List.Contains") => {
+            let [list, x] = args.as_slice() else {
+                return None;
+            };
+            if mentions(list, param) {
+                return None;
+            }
+            let Ok(Value::List(items)) = interp.eval(list, env) else {
+                return None;
+            };
+            if items.is_empty() || items.len() > MAX_IN_VALUES {
+                return None;
+            }
+            let mut values = Vec::with_capacity(items.len());
+            for v in items.iter() {
+                let Ok(Value::Number(n)) = v.clone().check() else {
+                    return None;
+                };
+                values.push(whole(n.f())?);
+            }
+            Some(RowCond::In(row_of(interp, x, param, env, columns)?, values))
         }
+        _ => None,
     }
 }
 
-/// `Table.TransformRows(_, each [c1] * [c2] * …)` over the group `param`, its columns whole
-/// numbers with doubles or with one decimal (an [`AggFn::Products`]).
-fn products_of(
+/// The name of the library function `callee` evaluates to, when it does not depend on the row.
+fn builtin(interp: &mut Interp, callee: &Expr, param: &str, env: &Env) -> Option<&'static str> {
+    if mentions(callee, param) {
+        return None;
+    }
+    let Ok(Value::Function(g)) = interp.eval(callee, env) else {
+        return None;
+    };
+    match &*g {
+        Func::Builtin(b) => Some(b.name),
+        _ => None,
+    }
+}
+
+/// `Table.TransformRows(_, each e)` over the group `param`, `e` a valid [`RowExpr`] (an
+/// [`AggFn::Row`]).
+fn rows_of(
     interp: &mut Interp,
     arg: &Expr,
     param: &str,
     env: &Env,
     columns: &[RemoteColumn],
-) -> Option<Vec<String>> {
+) -> Option<RowExpr> {
     let Expr::Call(callee, args) = arg else {
         return None;
     };
@@ -1329,35 +1471,19 @@ fn products_of(
     let [row] = params.as_slice() else {
         return None;
     };
-    if **table != *param || mentions(callee, param) || row.ty.is_some() {
+    if **table != *param
+        || row.ty.is_some()
+        || builtin(interp, callee, param, env) != Some("Table.TransformRows")
+    {
         return None;
     }
-    let Ok(Value::Function(g)) = interp.eval(callee, env) else {
-        return None;
-    };
-    if !matches!(&*g, Func::Builtin(b) if b.name == "Table.TransformRows") {
-        return None;
-    }
-    let mut names = Vec::new();
-    product_of(body, &row.name, &mut names)?;
-    let (mut doubles, mut decimals) = (0, 0);
-    for n in &names {
-        match columns.iter().find(|c| c.name == *n)?.ty {
-            RemoteType::Int8 | RemoteType::Int16 | RemoteType::Int32 | RemoteType::Int64 => {}
-            RemoteType::Double => doubles += 1,
-            RemoteType::Decimal => decimals += 1,
-            _ => return None,
-        }
-    }
-    // one decimal among whole numbers (an exact product), or doubles and whole numbers
-    if decimals > 1 || (decimals == 1 && doubles > 0) {
-        return None;
-    }
-    Some(names.into_iter().map(str::to_string).collect())
+    let e = row_of(interp, body, &row.name, env, columns)?;
+    e.kind(&|c| columns.iter().find(|x| x.name == c).map(|x| x.ty))?;
+    Some(e)
 }
 
 /// The aggregate the `each …` function `f` stands for, when the source computes it as M does
-/// (with `products`, also a list function of the rows' products of columns).
+/// (with `products`, also a list function of the rows' values of a [`RowExpr`]).
 fn aggregate_of(interp: &mut Interp, f: &Func, columns: &[RemoteColumn], products: bool) -> Option<AggFn> {
     let Func::Closure { params, body, env } = f else {
         return None;
@@ -1392,8 +1518,7 @@ fn aggregate_of(interp: &mut Interp, f: &Func, columns: &[RemoteColumn], product
             "List.NonNullCount" => ListFn::Count,
             _ => return None,
         };
-        let cols = products_of(interp, arg, &param.name, env, columns)?;
-        return Some(AggFn::Products(list, cols));
+        return Some(AggFn::Row(list, rows_of(interp, arg, &param.name, env, columns)?));
     }
     let column = field_of(arg, &param.name)?;
     let c = columns.iter().find(|c| c.name == column)?;

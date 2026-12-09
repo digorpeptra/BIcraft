@@ -5,7 +5,7 @@ exclude = ["fuzz"]
 default-members = ["crates/*", "apps/*"]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.95"
@@ -20,52 +20,52 @@ exclude = ["/tests/", "/testdata/"]
 [workspace.dependencies]
 # internal: the version lets the published crates name each other on crates.io; it moves
 # with the workspace version above.
-bicraft-env = { version = "0.4.0", path = "crates/env" }
-bicraft-http = { version = "0.4.0", path = "crates/http" }
-bicraft-auth = { version = "0.4.0", path = "crates/auth" }
-bicraft-mem = { version = "0.4.0", path = "crates/mem" }
-bicraft-opc = { version = "0.4.0", path = "crates/opc" }
-bicraft-locale = { version = "0.4.0", path = "crates/locale" }
-bicraft-lucide = { version = "0.4.0", path = "crates/lucide" }
-bicraft-templates = { version = "0.4.0", path = "crates/templates" }
-bicraft-xpress9 = { version = "0.4.0", path = "crates/xpress9" }
-bicraft-xpress8 = { version = "0.4.0", path = "crates/xpress8" }
-bicraft-parquet = { version = "0.4.0", path = "crates/parquet" }
-bicraft-tsbuild = { version = "0.4.0", path = "crates/tsbuild" }
-bicraft-sqlite = { version = "0.4.0", path = "crates/sqlite" }
-bicraft-abf = { version = "0.4.0", path = "crates/abf" }
-bicraft-vertipaq = { version = "0.4.0", path = "crates/vertipaq" }
-bicraft-scan = { version = "0.4.0", path = "crates/scan" }
-bicraft-versions = { version = "0.4.0", path = "crates/versions" }
-bicraft-mlang = { version = "0.4.0", path = "crates/mlang" }
-bicraft-model = { version = "0.4.0", path = "crates/model" }
-bicraft-report = { version = "0.4.0", path = "crates/report" }
-bicraft-visuals = { version = "0.4.0", path = "crates/visuals" }
-bicraft-dax = { version = "0.4.0", path = "crates/dax" }
-bicraft-diff = { version = "0.4.0", path = "crates/diff" }
-bicraft-data = { version = "0.4.0", path = "crates/data" }
-bicraft-databricks = { version = "0.4.0", path = "crates/databricks" }
-bicraft-snowflake = { version = "0.4.0", path = "crates/snowflake" }
-bicraft-postgres = { version = "0.4.0", path = "crates/postgres" }
-bicraft-mysql = { version = "0.4.0", path = "crates/mysql" }
-bicraft-sqlserver = { version = "0.4.0", path = "crates/sqlserver" }
-bicraft-webdata = { version = "0.4.0", path = "crates/webdata" }
-bicraft-tmsl = { version = "0.4.0", path = "crates/tmsl" }
-bicraft-tmdl = { version = "0.4.0", path = "crates/tmdl" }
-bicraft-metadata = { version = "0.4.0", path = "crates/metadata" }
-bicraft-powerpivot = { version = "0.4.0", path = "crates/powerpivot" }
-bicraft-pbir = { version = "0.4.0", path = "crates/pbir" }
-bicraft-layout = { version = "0.4.0", path = "crates/layout-bb" }
-bicraft-pbix = { version = "0.4.0", path = "crates/pbix" }
-bicraft-pbip = { version = "0.4.0", path = "crates/pbip" }
-bicraft-pbixwriter = { version = "0.4.0", path = "crates/pbixwriter" }
-bicraft-bpa = { version = "0.4.0", path = "crates/bpa" }
-bicraft-engine = { version = "0.4.0", path = "crates/engine" }
-bicraft-mcp = { version = "0.4.0", path = "crates/mcp" }
-bicraft-view = { version = "0.4.0", path = "crates/view" }
-bicraft-render = { version = "0.4.0", path = "crates/render" }
+bicraft-env = { version = "0.5.0", path = "crates/env" }
+bicraft-http = { version = "0.5.0", path = "crates/http" }
+bicraft-auth = { version = "0.5.0", path = "crates/auth" }
+bicraft-mem = { version = "0.5.0", path = "crates/mem" }
+bicraft-opc = { version = "0.5.0", path = "crates/opc" }
+bicraft-locale = { version = "0.5.0", path = "crates/locale" }
+bicraft-lucide = { version = "0.5.0", path = "crates/lucide" }
+bicraft-templates = { version = "0.5.0", path = "crates/templates" }
+bicraft-xpress9 = { version = "0.5.0", path = "crates/xpress9" }
+bicraft-xpress8 = { version = "0.5.0", path = "crates/xpress8" }
+bicraft-parquet = { version = "0.5.0", path = "crates/parquet" }
+bicraft-tsbuild = { version = "0.5.0", path = "crates/tsbuild" }
+bicraft-sqlite = { version = "0.5.0", path = "crates/sqlite" }
+bicraft-abf = { version = "0.5.0", path = "crates/abf" }
+bicraft-vertipaq = { version = "0.5.0", path = "crates/vertipaq" }
+bicraft-scan = { version = "0.5.0", path = "crates/scan" }
+bicraft-versions = { version = "0.5.0", path = "crates/versions" }
+bicraft-mlang = { version = "0.5.0", path = "crates/mlang" }
+bicraft-model = { version = "0.5.0", path = "crates/model" }
+bicraft-report = { version = "0.5.0", path = "crates/report" }
+bicraft-visuals = { version = "0.5.0", path = "crates/visuals" }
+bicraft-dax = { version = "0.5.0", path = "crates/dax" }
+bicraft-diff = { version = "0.5.0", path = "crates/diff" }
+bicraft-data = { version = "0.5.0", path = "crates/data" }
+bicraft-databricks = { version = "0.5.0", path = "crates/databricks" }
+bicraft-snowflake = { version = "0.5.0", path = "crates/snowflake" }
+bicraft-postgres = { version = "0.5.0", path = "crates/postgres" }
+bicraft-mysql = { version = "0.5.0", path = "crates/mysql" }
+bicraft-sqlserver = { version = "0.5.0", path = "crates/sqlserver" }
+bicraft-webdata = { version = "0.5.0", path = "crates/webdata" }
+bicraft-tmsl = { version = "0.5.0", path = "crates/tmsl" }
+bicraft-tmdl = { version = "0.5.0", path = "crates/tmdl" }
+bicraft-metadata = { version = "0.5.0", path = "crates/metadata" }
+bicraft-powerpivot = { version = "0.5.0", path = "crates/powerpivot" }
+bicraft-pbir = { version = "0.5.0", path = "crates/pbir" }
+bicraft-layout = { version = "0.5.0", path = "crates/layout-bb" }
+bicraft-pbix = { version = "0.5.0", path = "crates/pbix" }
+bicraft-pbip = { version = "0.5.0", path = "crates/pbip" }
+bicraft-pbixwriter = { version = "0.5.0", path = "crates/pbixwriter" }
+bicraft-bpa = { version = "0.5.0", path = "crates/bpa" }
+bicraft-engine = { version = "0.5.0", path = "crates/engine" }
+bicraft-mcp = { version = "0.5.0", path = "crates/mcp" }
+bicraft-view = { version = "0.5.0", path = "crates/view" }
+bicraft-render = { version = "0.5.0", path = "crates/render" }
 bicraft-ui = { path = "crates/ui" }
-bicraft-controller = { version = "0.4.0", path = "crates/controller" }
+bicraft-controller = { version = "0.5.0", path = "crates/controller" }
 
 # external
 serde = { version = "1", features = ["derive"] }
@@ -84,7 +84,7 @@ jiff = { version = "1", default-features = false, features = ["std"] }
 # Test-only SQLite oracle (crates/sqlite and crates/metadata dev-dependencies): real SQLite,
 # compiled from the bundled amalgamation, writes the fixtures and checks the writer's files.
 # Never a normal dependency: BIcraft's own SQLite reader and writer stay pure Rust.
-rusqlite = { version = "0.41", default-features = false, features = ["bundled"] }
+rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

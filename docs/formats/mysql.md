@@ -11,7 +11,7 @@ Protocol* pages on dev.mysql.com (*MySQL Packets*, *Basic Data Types* (fixed and
 integers and strings), *Connection Phase* (`Protocol::HandshakeV10`, `Protocol::SSLRequest`,
 `Protocol::HandshakeResponse41`, `Protocol::AuthSwitchRequest`, `Protocol::AuthMoreData`),
 *Authentication Methods* (`mysql_native_password`, `caching_sha2_password` and its *Caching_sha2
-authentication exchanges*), *Capabilities Flags*, *OK_Packet*, *ERR_Packet*, *EOF_Packet*,
+authentication exchanges*), *Capabilities Flags*, *OK_Packet* (its status flags), *ERR_Packet*, *EOF_Packet*, `COM_PING`,
 *Text Protocol* (`COM_QUERY`, *Text Resultset*, `Protocol::ColumnDefinition41`, *Text Resultset
 Row*), `enum_field_types` and the column definition flags); the MySQL Reference Manual's *Data
 Types* chapter (the text form of each type), `INFORMATION_SCHEMA.TABLES`, identifier quoting,
@@ -71,6 +71,7 @@ which is not installed on the test machine).
 | Collation | `utf8mb4_general_ci` (id 45): results come in UTF-8 |
 | Sign-in | the method the handshake names, then any `AuthSwitchRequest`: `mysql_native_password` (`SHA1(password) XOR SHA1(nonce + SHA1(SHA1(password)))`), `caching_sha2_password` (fast path `SHA256(password) XOR SHA256(SHA256(SHA256(password)) + nonce)`; after `0x01 0x04`, the full path, the password itself, sent only inside TLS), `sha256_password` and `mysql_clear_password` (the password, inside TLS only). Without TLS, the full path is refused with an explanation (the RSA exchange that protects it on plain connections is not implemented); other methods (Kerberos, LDAP SASL, PAM, …) are refused |
 | Queries | `COM_QUERY` (text protocol); the answer is read to its end: `OK_Packet`s, result sets (column count, `ColumnDefinition41`s, EOF, text rows, EOF) chained by `SERVER_MORE_RESULTS_EXISTS`, or an `ERR_Packet` |
+| Reuse | `COM_PING` before a connection of the session's pool is used again ([data-sources.md](data-sources.md) "MySQL", *Connections*) |
 | End | `COM_QUIT` when the connection is dropped |
 
 A server error is the M error `MySQL: <code> (<SQLSTATE>): <message>` (a `DataSource.Error`,
@@ -79,6 +80,8 @@ catchable with `try`); SQLSTATE class `28` or error 1045 is a credentials error.
 The rows of the first result set are handed over as they arrive, in chunks of 65,536
 (`Source::fetch_chunked`, see [data-sources.md](data-sources.md) "Interface"), so a refresh never
 holds the whole answer; a chunk the receiver refuses ends the read and the connection is dropped.
+For a refresh each value is decoded from the packet into its column (`Source::fetch_columns`),
+one reused packet buffer for the whole answer.
 
 **Hostile answers.** A payload (its 16 MiB packets joined) is at most 512 MiB and a value
 256 MiB; every length and every sequence id is checked before it is used, and buffers grow only
@@ -151,13 +154,15 @@ clears the user and password.
 ## Tested
 
 Unit tests (framing and split packets, length-encoded integers, error packets, both scrambles
-checked the way a server checks them, the type kinds and every value form, the SQL), 9 tests
+checked the way a server checks them, the type kinds and every value form, the SQL), 10 tests
 against the fake server (Desktop's navigation step loaded with every type, the values and M
 types at the source, one folded `SELECT` for the common steps, the listing, `ReturnSingleDatabase`
 and a multi-statement `[Query=…]`, every sign-in method with and without TLS and with
 authentication switches both ways, refused sign-ins and connections, server errors as M errors,
-row caps and hostile answers), the fuzz smoke test, 4 engine tests (credentials, Navigator,
-preview, load, refresh, folding indicators, native query, privacy, refusals, DirectQuery groups) and one Get data UI
+row caps and hostile answers, since 2026-12-08 `sources_sharing_a_pool_sign_in_once`), the fuzz
+smoke test, 5 engine tests (credentials, Navigator,
+preview, load, refresh, folding indicators, native query, privacy, refusals, DirectQuery groups,
+`mysql_visual_evaluations_sign_in_once`) and one Get data UI
 test. Seen failing first: asking for `LOCAL_FILES`, or sending the full-path password without
 TLS, turns the fake-server tests red.
 

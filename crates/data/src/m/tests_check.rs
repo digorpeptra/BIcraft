@@ -116,16 +116,33 @@ fn date_kinds_come_from_typed_tables_type_changes_and_added_columns() {
     use crate::DateKind::*;
     let k = |n: &str, d| (n.to_string(), d);
     assert_eq!(
-        kinds("#table(type table [d = date, t = nullable time, n = number, x = DateTime.Type], {})"),
-        [k("d", Date), k("t", Time), k("x", DateTime)]
+        kinds(
+            "#table(type table [d = date, t = nullable time, n = number, x = DateTime.Type, u = duration, v = Duration.Type], {})"
+        ),
+        [
+            k("d", Date),
+            k("t", Time),
+            k("x", DateTime),
+            k("u", Duration),
+            k("v", Duration)
+        ]
     );
     let src = "let\n    Source = Sql.Database(\"s\", \"db\"),\n    T = Source{[Schema = \"dbo\", Item = \"F\"]}[Data],\n    \
-               #\"Changed Type\" = Table.TransformColumnTypes(T, {{\"When\", type date}, {\"At\", type datetimezone}, {\"N\", Int64.Type}}),\n    \
+               #\"Changed Type\" = Table.TransformColumnTypes(T, {{\"When\", type date}, {\"At\", type datetimezone}, {\"N\", Int64.Type}, {\"Wait\", type duration}}),\n    \
                Added = Table.AddColumn(#\"Changed Type\", \"Hour\", each Time.From([At]), type time),\n    \
-               Untyped = Table.AddColumn(Added, \"Copy\", each [When]),\n    \
+               Waited = Table.AddColumn(Added, \"Waited\", each [Wait] * 2, type duration),\n    \
+               Untyped = Table.AddColumn(Waited, \"Copy\", each [When]),\n    \
                Renamed = Table.RenameColumns(Untyped, {{\"When\", \"Day\"}}),\n    \
                Back = Table.TransformColumnTypes(Renamed, {\"At\", type text})\nin\n    Back";
-    assert_eq!(kinds(src), [k("Hour", Time), k("Day", Date)]);
+    assert_eq!(
+        kinds(src),
+        [
+            k("Wait", Duration),
+            k("Hour", Time),
+            k("Waited", Duration),
+            k("Day", Date)
+        ]
+    );
     // Nested calls run inside out: the outer type change wins.
     assert_eq!(
         kinds("Table.TransformColumnTypes(#table(type table [d = date], {}), {{\"d\", type datetime}})"),

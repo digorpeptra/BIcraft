@@ -8,7 +8,7 @@
 //! and `NULLS LAST` descending, M's order (PostgreSQL's default puts nulls last ascending).
 
 use bicraft_data::connect::{
-    AggFn, CmpOp, Grouping, ListFn, Literal, Pred, RemoteColumn, RemoteQuery, RemoteType,
+    AggFn, CmpOp, Grouping, ListFn, Literal, Pred, RemoteColumn, RemoteQuery, RemoteType, RowKind, RowSql,
 };
 
 /// `"name"`.
@@ -197,18 +197,13 @@ pub fn select(
     Ok(sql)
 }
 
-fn whole(t: RemoteType) -> bool {
-    matches!(
-        t,
-        RemoteType::Int8 | RemoteType::Int16 | RemoteType::Int32 | RemoteType::Int64
-    )
-}
-
 /// `SELECT keys, aggregates FROM table [WHERE …] GROUP BY keys`: sums of whole numbers are cast
 /// to `bigint` (PostgreSQL sums `bigint` as `numeric`), counts are `bigint`; without keys,
-/// `HAVING COUNT(*) > 0` (no row for no rows, as M). A product with a double among its factors
-/// casts every factor to `double precision`; otherwise its whole numbers are cast to `bigint` (an
-/// `integer` product overflows at 2^31) and its decimal is exact `numeric`.
+/// `HAVING COUNT(*) > 0` (no row for no rows, as M). A row expression with a double among its
+/// parts casts every column to `double precision` (a constant that is not whole too); otherwise
+/// its whole numbers are cast to `bigint` (an `integer` product overflows at 2^31), the columns
+/// and constants of its conditions too, and its decimals stay exact `numeric`
+/// ([`bicraft_data::connect::RowExpr::sql_typed`]).
 fn grouped(q: &RemoteQuery, g: &Grouping, table: &str, columns: &[RemoteColumn]) -> Result<String, String> {
     let mut items: Vec<String> = Vec::new();
     for k in &g.keys {
@@ -231,21 +226,25 @@ fn grouped(q: &RemoteQuery, g: &Grouping, table: &str, columns: &[RemoteColumn])
             AggFn::Max(c) => format!("MAX({})", ident(&find(columns, c)?.name)),
             AggFn::Count(c) => format!("COUNT({})", ident(&find(columns, c)?.name)),
             AggFn::Rows => "COUNT(*)".to_string(),
-            AggFn::Products(f, cols) => {
-                let cols: Vec<&RemoteColumn> =
-                    cols.iter().map(|c| find(columns, c)).collect::<Result<_, _>>()?;
-                let whole = cols.iter().all(|c| whole(c.ty));
-                let double = cols.iter().any(|c| c.ty == RemoteType::Double);
-                let product: Vec<String> = cols
-                    .iter()
-                    .map(|c| match c.ty {
-                        _ if double => format!("CAST({} AS double precision)", ident(&c.name)),
-                        RemoteType::Decimal => ident(&c.name),
-                        _ => format!("CAST({} AS bigint)", ident(&c.name)),
-                    })
-                    .collect();
-                let e = format!("{}({})", f.sql(), product.join(" * "));
-                if whole && *f == ListFn::Sum {
+            AggFn::Row(f, e) => {
+                let kind = e
+                    .kind(&|c| columns.iter().find(|x| x.name == c).map(|x| x.ty))
+                    .ok_or("a row expression the source would not compute as the model does")?;
+                let value = |c: &str, ty: RemoteType, kind: RowKind| match (kind, ty) {
+                    (RowKind::Double, _) => format!("CAST({} AS double precision)", ident(c)),
+                    (_, RemoteType::Decimal) => ident(c),
+                    _ => format!("CAST({} AS bigint)", ident(c)),
+                };
+                let real = |x: f64| format!("CAST({x} AS double precision)");
+                let int = |n: i64| format!("CAST({n} AS bigint)");
+                let w = RowSql {
+                    ident: &ident,
+                    value: &value,
+                    real: &real,
+                    double_product: "",
+                };
+                let e = format!("{}({})", f.sql(), e.sql_typed(kind, columns, &w, &int)?);
+                if kind == RowKind::Whole && *f == ListFn::Sum {
                     format!("CAST({e} AS bigint)")
                 } else {
                     e

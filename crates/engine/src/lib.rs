@@ -331,18 +331,27 @@ pub struct Session {
     /// How the SQL Server connector connects; `None` (the default): [`SqlSettings::from_env`]
     /// (`BICRAFT_SQLSERVER_CA_FILE`, `BICRAFT_SQLSERVER_TRUST_SERVER_CERTIFICATE`).
     pub sql_settings: Option<SqlSettings>,
+    /// Idle SQL Server connections the session's connectors hand to each other
+    /// (`bicraft_data::pool`), so the evaluations of one visual log in once.
+    pub(crate) sql_pool: bicraft_sqlserver::Pool,
     /// Credentials of PostgreSQL sources for this session (`source.credentials {kind:
     /// postgresql}`, `postgres.rs`): in memory only, never saved, journaled or returned.
     pub pg_credentials: PgCredentials,
     /// How the PostgreSQL connector connects; `None` (the default): [`PgSettings::from_env`]
     /// (`BICRAFT_POSTGRESQL_CA_FILE`, `_TRUST_SERVER_CERTIFICATE`, `_ENCRYPT`).
     pub pg_settings: Option<PgSettings>,
+    /// Idle PostgreSQL connections the session's connectors hand to each other (`pool.rs` of
+    /// `bicraft-postgres`), so the evaluations of one visual sign in once.
+    pub(crate) pg_pool: bicraft_postgres::Pool,
     /// Credentials of MySQL sources for this session (`source.credentials {kind: mysql}`,
     /// `mysql.rs`): in memory only, never saved, journaled or returned.
     pub mysql_credentials: MySqlCredentials,
     /// How the MySQL connector connects; `None` (the default): [`MySqlSettings::from_env`]
     /// (`BICRAFT_MYSQL_CA_FILE`, `_TRUST_SERVER_CERTIFICATE`, `_ENCRYPT`).
     pub mysql_settings: Option<MySqlSettings>,
+    /// Idle MySQL connections the session's connectors hand to each other
+    /// (`bicraft_data::pool`), so the evaluations of one visual sign in once.
+    pub(crate) mysql_pool: bicraft_mysql::Pool,
     /// Which DirectQuery tables' sources the session queries live (`view.set_direct_query`,
     /// `direct_query.rs`): in memory only, never saved or journaled.
     pub(crate) direct_query: direct_query::Settings,
@@ -728,12 +737,13 @@ impl Session {
                 },
             },
         };
-        // a visual that gets a column with value styles takes them (G152), in the command's undo
-        // step; a failure there never fails the command
+        // a visual that gets a column with value styles takes them, a renamed column's generated
+        // measures follow it, a theme change reaches them (G152), in the command's undo step; a
+        // failure there never fails the command
         if !probe
             && let Ok(Value::Object(out)) = &mut result
             && let Ok(Some(styles)) = catch_unwind(AssertUnwindSafe(|| {
-                value_styles_apply::after_bind(self, id, params, out)
+                value_styles_apply::after_command(self, id, params, out)
             }))
         {
             out.insert("value_styles".into(), styles);

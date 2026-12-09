@@ -750,6 +750,70 @@ fn build_info_reports_the_browser_app() {
     );
 }
 
+/// A copy of `bicraft-cli` in `dir` (a hard link when the file system allows), as on a USB stick.
+fn cli_copy_in(dir: &std::path::Path) -> std::path::PathBuf {
+    let src = std::path::Path::new(env!("CARGO_BIN_EXE_bicraft-cli"));
+    let dst = dir.join(src.file_name().unwrap());
+    if std::fs::hard_link(src, &dst).is_err() {
+        std::fs::copy(src, &dst).unwrap();
+    }
+    dst
+}
+
+/// Portable mode: a `portable` file next to the executable puts every folder in `data` there; a
+/// `data` that cannot be a folder falls back to the user's folders and says so; no marker, no
+/// portable folder.
+#[test]
+fn folders_follow_a_portable_marker_next_to_the_executable() {
+    let dir = temp_dir("portable");
+    let exe = cli_copy_in(&dir);
+    let folders = || {
+        let out = Command::new(&exe)
+            .arg("folders")
+            .env_remove("BICRAFT_RECOVERY_DIR")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        (
+            serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let under = |v: &Value, k: &str, root: &std::path::Path| {
+        v[k].as_str()
+            .is_some_and(|p| std::path::Path::new(p).starts_with(root))
+    };
+    let data = dir.join("data");
+    let (v, _) = folders();
+    assert_eq!(v["portable"], false);
+    assert!(!under(&v, "config", &dir), "{v}");
+    assert!(
+        !data.exists(),
+        "no marker: nothing written next to the executable"
+    );
+
+    std::fs::write(dir.join("portable"), "").unwrap();
+    let (v, _) = folders();
+    assert_eq!(v["portable"], true, "{v}");
+    for k in ["config", "state", "cache", "recovery"] {
+        assert!(under(&v, k, &data), "{k}: {v}");
+    }
+    assert!(data.is_dir());
+
+    // a read-only medium: `data` cannot be created as a folder
+    std::fs::remove_dir_all(&data).unwrap();
+    std::fs::write(&data, "").unwrap();
+    let (v, stderr) = folders();
+    assert_eq!(v["portable"], false, "{v}");
+    assert_eq!(v["placement"], "portable-unwritable");
+    assert!(v["note"].as_str().is_some_and(|n| n.contains("cannot")), "{v}");
+    assert!(
+        stderr.contains("portable mode is off"),
+        "said once on stderr: {stderr}"
+    );
+    assert!(!under(&v, "config", &dir), "{v}");
+}
+
 #[test]
 fn redact_writes_a_copy_without_the_secrets() {
     let dir = temp_dir("redact");

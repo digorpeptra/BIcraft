@@ -4,7 +4,9 @@
 //! parameter marker (`:p0`) sent in the request's `parameters`, never spliced into the text, so
 //! no value can change the statement.
 
-use bicraft_data::connect::{AggFn, CmpOp, Grouping, Join, Literal, Pred, RemoteQuery};
+use bicraft_data::connect::{
+    AggFn, CmpOp, Grouping, Join, Literal, Pred, RemoteColumn, RemoteQuery, RemoteType, RowKind, RowSql,
+};
 use serde_json::{Value, json};
 
 /// A statement and its parameters (`{name, value, type}` as the API takes them).
@@ -83,11 +85,12 @@ fn predicate(st: &mut Statement, p: &Pred) -> String {
     }
 }
 
-/// `SELECT … FROM catalog.schema.table [WHERE …] [LIMIT n]`.
-pub fn select(q: &RemoteQuery) -> Statement {
+/// `SELECT … FROM catalog.schema.table [WHERE …] [LIMIT n]`; `columns` are those a grouping's
+/// row expressions may read ([`RemoteQuery::row_columns`]).
+pub fn select(q: &RemoteQuery, columns: &[RemoteColumn]) -> Result<Statement, String> {
     let mut st = Statement::plain("");
     let cols = match (&q.group, &q.columns) {
-        (Some(g), _) => group_list(g),
+        (Some(g), _) => group_list(g, columns)?,
         (None, None) => "*".to_string(),
         (None, Some(c)) if c.is_empty() => "*".to_string(),
         (None, Some(c)) => c.iter().map(|n| ident(n)).collect::<Vec<_>>().join(", "),
@@ -127,7 +130,7 @@ pub fn select(q: &RemoteQuery) -> Statement {
         sql.push_str(&format!(" LIMIT {n}"));
     }
     st.sql = sql;
-    st
+    Ok(st)
 }
 
 /// ` LEFT JOIN (SELECT key AS alias, …, column AS name, … FROM table WHERE …) AS j ON left =
@@ -162,8 +165,12 @@ fn join(st: &mut Statement, i: usize, j: &Join) -> String {
     )
 }
 
-/// The select list of a grouping: the keys, then each aggregate under its name.
-fn group_list(g: &Grouping) -> String {
+/// The select list of a grouping: the keys, then each aggregate under its name. A row
+/// expression ([`AggFn::Row`]) over `columns` never computes in Spark's integers, which wrap
+/// past their width without ANSI mode: whole columns and constants are cast to
+/// `DECIMAL(38,0)` (exact, its sums too), or every column to `DOUBLE` when a double is among its
+/// parts; a decimal column stays an exact `DECIMAL`.
+fn group_list(g: &Grouping, columns: &[RemoteColumn]) -> Result<String, String> {
     let mut items: Vec<String> = g.keys.iter().map(|k| ident(k)).collect();
     for a in &g.aggregates {
         let e = match &a.function {
@@ -172,19 +179,33 @@ fn group_list(g: &Grouping) -> String {
             AggFn::Max(c) => format!("MAX({})", ident(c)),
             AggFn::Count(c) => format!("COUNT({})", ident(c)),
             AggFn::Rows => "COUNT(*)".to_string(),
-            // not offered: the connector does not fold products (`Source::folds_products`)
-            AggFn::Products(f, cols) => {
-                let product: Vec<String> = cols.iter().map(|c| ident(c)).collect();
-                format!("{}({})", f.sql(), product.join(" * "))
+            AggFn::Row(f, e) => {
+                let kind = e
+                    .kind(&|c| columns.iter().find(|x| x.name == c).map(|x| x.ty))
+                    .ok_or("a row expression the source would not compute as the model does")?;
+                let value = |c: &str, ty: RemoteType, kind: RowKind| match (kind, ty) {
+                    (RowKind::Double, _) => format!("CAST({} AS DOUBLE)", ident(c)),
+                    (_, RemoteType::Decimal) => ident(c),
+                    _ => format!("CAST({} AS DECIMAL(38,0))", ident(c)),
+                };
+                let real = |x: f64| format!("CAST({x:e} AS DOUBLE)");
+                let int = |n: i64| format!("CAST({n} AS DECIMAL(38,0))");
+                let w = RowSql {
+                    ident: &ident,
+                    value: &value,
+                    real: &real,
+                    double_product: "",
+                };
+                format!("{}({})", f.sql(), e.sql_typed(kind, columns, &w, &int)?)
             }
         };
         items.push(format!("{e} AS {}", ident(&a.name)));
     }
-    if items.is_empty() {
+    Ok(if items.is_empty() {
         "COUNT(*)".to_string()
     } else {
         items.join(", ")
-    }
+    })
 }
 
 /// `GROUP BY` the keys; without keys, no row for no rows (as M's `Table.Group`).
@@ -246,6 +267,11 @@ pub(crate) fn show_tables(catalog: &str, schema: &str) -> Statement {
 mod tests {
     use super::*;
 
+    /// [`select`] of a query without row expressions.
+    pub(super) fn sel(q: &RemoteQuery) -> Statement {
+        select(q, &[]).unwrap()
+    }
+
     const Q: &str = "q`ty";
 
     fn grouping(keys: &[&str]) -> Grouping {
@@ -271,13 +297,13 @@ mod tests {
         let mut g = q(Some(&["region", Q]), vec![], None);
         g.group = Some(grouping(&["region"]));
         assert_eq!(
-            select(&g).sql,
+            sel(&g).sql,
             "SELECT `region`, SUM(`q``ty`) AS `s`, MIN(`q``ty`) AS `lo`, MAX(`q``ty`) AS `hi`, COUNT(`q``ty`) AS `n`, \
              COUNT(*) AS `r` FROM `main`.`comptes`.`v``x` GROUP BY `region`"
         );
         g.group = Some(grouping(&[]));
         assert!(
-            select(&g)
+            sel(&g)
                 .sql
                 .ends_with("FROM `main`.`comptes`.`v``x` HAVING COUNT(*) > 0")
         );
@@ -295,10 +321,10 @@ mod tests {
 
     #[test]
     fn select_statements() {
-        let s = select(&q(None, vec![], None));
+        let s = sel(&q(None, vec![], None));
         assert_eq!(s.sql, "SELECT * FROM `main`.`comptes`.`v``x`");
         assert!(s.parameters.is_empty());
-        let s = select(&q(
+        let s = sel(&q(
             Some(&["id", "date"]),
             vec![
                 Pred::Compare {
@@ -337,7 +363,7 @@ mod tests {
 
     #[test]
     fn native_text_lists_the_parameters_after_the_sql() {
-        let s = select(&q(
+        let s = sel(&q(
             Some(&["id"]),
             vec![Pred::Compare {
                 column: "id".into(),
@@ -350,7 +376,7 @@ mod tests {
             native_text(&s),
             "SELECT `id` FROM `main`.`comptes`.`v``x` WHERE `id` > :p0 LIMIT 3\n-- :p0 = 5 (BIGINT)"
         );
-        let s = select(&q(
+        let s = sel(&q(
             None,
             vec![Pred::Compare {
                 column: "t".into(),
@@ -384,6 +410,7 @@ mod tests {
 
 #[cfg(test)]
 mod join_tests {
+    use super::tests::sel;
     use super::*;
     use bicraft_data::connect::{Aggregate, JoinKey};
 
@@ -423,7 +450,7 @@ mod join_tests {
             }],
             ..Default::default()
         };
-        let st = select(&q);
+        let st = sel(&q);
         assert_eq!(
             st.sql,
             "SELECT `region`, SUM(`amt`) AS `s` FROM `main`.`sales`.`orders` LEFT JOIN \

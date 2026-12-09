@@ -4,13 +4,16 @@
 //! `real_server_opt_in` runs against one only when `BICRAFT_MYSQL_TEST_SERVER` is set.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use bicraft_data::connect::{Arg, ConnectErrorKind, Connector, RemoteQuery, RemoteValue};
+use bicraft_data::connect::{
+    Arg, ColumnChunks, ConnectErrorKind, Connector, Handed, RemoteQuery, RemoteValue,
+};
 use bicraft_data::m::load_m_with;
 use bicraft_data::{CellValue, DataType, Error, SourceOptions, TableData};
 use bicraft_mysql::fake::{self, Col, FakeServer, Method, Reply, Script};
 use bicraft_mysql::types::field;
-use bicraft_mysql::{Credential, MySqlConnector, Password, Settings, sql, tls};
+use bicraft_mysql::{Credential, MySqlConnector, Password, Pool, Settings, sql, tls};
 
 const USER: &str = "reader";
 const PASSWORD: &str = "s3cret!";
@@ -583,6 +586,135 @@ fn row_caps_and_hostile_answers_are_errors() {
     }
 }
 
+/// The sources of connectors sharing a pool hand their idle connection to the next source of
+/// the same server, database and credentials: one sign-in for several queries, a `COM_PING`
+/// before each reuse. A native statement signs in on its own; a connection stopped in the
+/// middle of an answer or left after a server error is not reused; other credentials never get
+/// it; and a pooled connection the server closed is replaced by a new one.
+#[test]
+fn sources_sharing_a_pool_sign_in_once() {
+    let srv = start(Method::CachingFast, true);
+    let pool = Pool::default();
+    let with_pool = |password: &str| {
+        let p = password.to_string();
+        MySqlConnector::new(
+            Arc::new(move |_| {
+                Ok(Credential {
+                    user: USER.into(),
+                    password: Password::new(&p),
+                })
+            }),
+            trusted(),
+        )
+        .with_pool(pool.clone())
+    };
+    let open = |c: &MySqlConnector, server: &FakeServer, query: Option<&str>| {
+        let mut args = vec![Arg::Text(server.server()), Arg::Text("shop".into())];
+        if let Some(q) = query {
+            args.push(Arg::Record(vec![("Query".into(), Arg::Text(q.into()))]));
+        }
+        c.open("MySQL.Database", &args).unwrap()
+    };
+    let q = RemoteQuery {
+        table: vec!["shop.orders".into()],
+        ..RemoteQuery::default()
+    };
+    // a connector per evaluation, as the engine makes them, all on the session's pool
+    for _ in 0..3 {
+        let c = with_pool(PASSWORD);
+        assert_eq!(open(&c, &srv, None).fetch(&q, 10).unwrap().rows.len(), 2);
+    }
+    assert_eq!(srv.seen().logins.len(), 1);
+    assert_eq!(srv.seen().pings, 2);
+    assert_eq!(pool.idle_count(), 1);
+
+    let c = with_pool(PASSWORD);
+    let native = open(&c, &srv, Some(NATIVE))
+        .fetch(&RemoteQuery::default(), 10)
+        .unwrap();
+    assert_eq!(native.rows.len(), 1);
+    assert_eq!(srv.seen().logins.len(), 2);
+    assert_eq!(pool.idle_count(), 1);
+
+    // the row cap stops the read in the middle of the answer: that connection is dropped
+    let e = open(&c, &srv, None).fetch(&q, 1).unwrap_err();
+    assert_eq!(e.kind, ConnectErrorKind::Limit);
+    assert_eq!(pool.idle_count(), 0);
+    open(&c, &srv, None).fetch(&q, 10).unwrap();
+    assert_eq!(srv.seen().logins.len(), 3);
+    assert_eq!(pool.idle_count(), 1);
+
+    // a server error (the view's columns are not there): that connection does not go back
+    let view = RemoteQuery {
+        table: vec!["shop.recent".into()],
+        ..RemoteQuery::default()
+    };
+    let e = open(&c, &srv, None).fetch(&view, 10).unwrap_err();
+    assert_eq!(e.kind, ConnectErrorKind::DataSource);
+    assert_eq!(pool.idle_count(), 0);
+    assert_eq!(srv.seen().logins.len(), 3);
+
+    // another password signs in itself (and is refused); the idle connection stays
+    open(&c, &srv, None).fetch(&q, 10).unwrap();
+    assert_eq!(pool.idle_count(), 1);
+    let wrong = with_pool("not-the-password");
+    let e = open(&wrong, &srv, None).fetch(&q, 10).unwrap_err();
+    assert_eq!(e.kind, ConnectErrorKind::Credentials);
+    assert_eq!(srv.seen().logins.len(), 5);
+    assert_eq!(pool.idle_count(), 1);
+
+    // a server that closes a connection after the three statements of a query (the listing,
+    // the columns, the rows): the pooled one fails its ping (unanswered) and a new connection
+    // answers
+    let closing = fake::start(Script {
+        close_after: Some(3),
+        ..Script::new(USER, PASSWORD, Arc::new(answer))
+    })
+    .unwrap();
+    for _ in 0..2 {
+        assert_eq!(open(&c, &closing, None).fetch(&q, 10).unwrap().rows.len(), 2);
+    }
+    assert_eq!(closing.seen().logins.len(), 2);
+}
+
+/// A pooled connection whose server stopped answering without closing it (its liveness check
+/// never answered) is dropped after the pool's short check bound, not the connection's command
+/// timeout, and a new connection answers.
+#[test]
+fn a_silent_pooled_connection_is_replaced_within_the_check_bound() {
+    let srv = fake::start(Script {
+        silent_checks: true,
+        ..Script::new(USER, PASSWORD, Arc::new(answer))
+    })
+    .unwrap();
+    let c = MySqlConnector::new(
+        Arc::new(|_| {
+            Ok(Credential {
+                user: USER.into(),
+                password: Password::new(PASSWORD),
+            })
+        }),
+        Settings {
+            command_timeout: Duration::from_secs(30),
+            ..trusted()
+        },
+    )
+    .with_pool(Pool::with_check_timeout(Duration::from_millis(200)));
+    let args = [Arg::Text(srv.server()), Arg::Text("shop".into())];
+    let q = RemoteQuery {
+        table: vec!["shop.orders".into()],
+        ..RemoteQuery::default()
+    };
+    let fetch = || c.open("MySQL.Database", &args).unwrap().fetch(&q, 10).unwrap();
+    assert_eq!(fetch().rows.len(), 2);
+    let started = Instant::now();
+    assert_eq!(fetch().rows.len(), 2);
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(10), "{took:?}");
+    assert_eq!(srv.seen().pings, 1);
+    assert_eq!(srv.seen().logins.len(), 2);
+}
+
 /// G139: rows are handed over in chunks as they arrive, the same rows `fetch` returns; a chunk
 /// the receiver refuses stops the read, and the next query opens a new connection.
 #[test]
@@ -629,6 +761,147 @@ fn rows_stream_in_chunks() {
     assert_eq!(refused.unwrap_err().message, "no");
     assert_eq!(s.fetch(&RemoteQuery::default(), N).unwrap().rows.len(), N);
     assert_eq!(srv.seen().logins.len(), before + 2);
+}
+
+/// The columns and rows of the fake table `shop.g139`: every type the connector reads straight
+/// and a few it does not, blanks, repeated and new text, decimals within and past currency.
+fn g139() -> Reply {
+    const N: usize = bicraft_data::connect::CHUNK_ROWS + 7;
+    let columns = vec![
+        Col::new("id", field::LONG),
+        Col::new("big", field::LONGLONG),
+        Col::new("qty", field::SHORT).unsigned(),
+        Col::new("amount", field::NEWDECIMAL),
+        Col::new("city", field::VAR_STRING),
+        Col::new("day", field::DATE),
+        Col::new("at", field::DATETIME),
+        Col::new("ratio", field::DOUBLE),
+        Col::new("flag", field::TINY).length(1),
+        Col::new("ubig", field::LONGLONG).unsigned(),
+        Col::new("t", field::TIME),
+    ];
+    let amounts = [
+        "12.50",
+        "-3.25",
+        "0.0001",
+        "123456.78901",
+        "0",
+        "99999999999999.9999",
+        "-0.5",
+    ];
+    let cities = ["Paris", "Lyon", "", "Zürich", "Paris"];
+    let days = [
+        "2026-01-05",
+        "1899-12-30",
+        "2024-02-29",
+        "9999-12-31",
+        "0000-00-00",
+    ];
+    let rows = (0..N)
+        .map(|i| {
+            let blank = |n: usize, v: String| (i % n != 0).then(|| v.into_bytes());
+            vec![
+                Some(i.to_string().into_bytes()),
+                blank(17, (i as i64 * 1_000_003 - 5_000_000_000_000).to_string()),
+                Some((i % 300).to_string().into_bytes()),
+                blank(13, amounts[i % amounts.len()].to_string()),
+                blank(11, cities[i % cities.len()].to_string()),
+                blank(7, days[i % days.len()].to_string()),
+                blank(5, format!("2026-12-02 13:45:{:02}.{:03}", i % 60, i % 1000)),
+                Some(format!("{}", i as f64 / 8.0).into_bytes()),
+                Some(if i % 3 == 0 { "1" } else { "0" }.as_bytes().to_vec()),
+                blank(19, "18446744073709551615".to_string()),
+                blank(23, "13:45:30".to_string()),
+            ]
+        })
+        .collect();
+    Reply::Rows { columns, rows }
+}
+
+/// G139: values decoded straight into the columns load the table the evaluator loads
+/// (`Table.Buffer`): every type, blanks, row order, across chunks; the typed columns arrive
+/// packed, and a hostile answer (invalid UTF-8, a number that does not parse, a row of more
+/// values than columns, a broken packet) is the same error as when the rows are handed over.
+#[test]
+fn rows_decoded_into_columns_load_as_the_general_path() {
+    let srv = fake::start(Script {
+        method: Method::CachingFast,
+        tls: true,
+        ..Script::new(
+            USER,
+            PASSWORD,
+            Arc::new(|q: &str| match q {
+                "SELECT g139" => g139(),
+                "SELECT utf8" => Reply::Rows {
+                    columns: vec![Col::new("t", field::VAR_STRING)],
+                    rows: vec![vec![Some(b"ok".to_vec())], vec![Some(vec![0xC3, 0x28])]],
+                },
+                "SELECT nan" => Reply::rows(&[Col::new("n", field::LONG)], &[&[Some("1")], &[Some("1.5")]]),
+                _ => answer(q),
+            }),
+        )
+    })
+    .unwrap();
+    let opts = options(&connector(USER, PASSWORD));
+    let show = |t: &TableData| {
+        t.columns()
+            .iter()
+            .enumerate()
+            .map(|(i, c)| format!("{} {:?} {:?} {:?}", c.name, c.data_type, t.date_kind(i), c.values))
+            .collect::<Vec<_>>()
+    };
+    let source_m = format!(
+        "MySQL.Database(\"{}\", \"shop\", [Query=\"SELECT g139\"])",
+        srv.server()
+    );
+    let direct = load_m_with(&format!("let t = {source_m} in t"), &opts).unwrap();
+    let general = load_m_with(&format!("let t = {source_m} in Table.Buffer(t)"), &opts).unwrap();
+    assert_eq!(direct.row_count(), bicraft_data::connect::CHUNK_ROWS + 7);
+    assert_eq!(show(&direct), show(&general));
+    // the values arrive by column, packed where they load straight
+    let mut sizes = Vec::new();
+    let mut packed = Vec::new();
+    let mut take = |h: Handed| {
+        if let Handed::Columns(c) = h {
+            sizes.push(c.row_count());
+            packed = (0..c.columns().len()).map(|i| c.is_packed(i)).collect();
+        }
+        Ok(())
+    };
+    let mut out = ColumnChunks::new(1 << 20, &mut take);
+    source(&srv, Some("SELECT g139"))
+        .fetch_columns(&RemoteQuery::default(), 1 << 20, &mut out)
+        .unwrap();
+    assert_eq!(sizes, [bicraft_data::connect::CHUNK_ROWS, 7]);
+    // all but the TIME (the general path)
+    assert_eq!(
+        packed,
+        [true, true, true, true, true, true, true, true, true, true, false]
+    );
+    // hostile answers: the same error as when the rows are handed over
+    for (query, cap) in [
+        ("SELECT huge", 10),
+        ("SELECT order", 10),
+        ("SELECT wide", 10),
+        ("SELECT extra", 10),
+        ("SELECT utf8", 10),
+        ("SELECT nan", 10),
+        ("SELECT g139", 5),
+    ] {
+        let rows = source(&srv, Some(query))
+            .fetch_chunked(&RemoteQuery::default(), cap, &mut |_| Ok(()))
+            .unwrap_err();
+        let mut ignore = |_: Handed| Ok(());
+        let mut out = ColumnChunks::new(1 << 20, &mut ignore);
+        let columns = source(&srv, Some(query))
+            .fetch_columns(&RemoteQuery::default(), cap, &mut out)
+            .unwrap_err();
+        assert_eq!(
+            (columns.kind, &columns.message),
+            (rows.kind, &rows.message),
+            "{query}"
+        );
+    }
 }
 
 /// Against a real MySQL, only when `BICRAFT_MYSQL_TEST_SERVER` (host or host:port) and

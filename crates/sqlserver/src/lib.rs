@@ -59,6 +59,40 @@ use rustls::ClientConfig;
 use crate::conn::{Conn, Opened, ResultSet};
 use crate::token::Column;
 
+/// Idle SQL Server connections shared by the connectors of one session (`bicraft_data::pool`):
+/// cloning shares them. A connection goes back when its last answer was read to the end
+/// without an error outside a transaction, never one of a native query, and answers
+/// `SELECT 1` before reuse.
+#[derive(Clone, Default, Debug)]
+pub struct Pool(bicraft_data::pool::Pool<Conn>);
+
+impl Pool {
+    /// A pool whose liveness check waits at most `check`
+    /// (`bicraft_data::pool::CHECK_TIMEOUT` by default; tests shorten it).
+    pub fn with_check_timeout(check: Duration) -> Self {
+        Self(bicraft_data::pool::Pool::with_check_timeout(check))
+    }
+
+    /// How many connections wait in the pool.
+    pub fn idle_count(&self) -> usize {
+        self.0.idle_count()
+    }
+}
+
+impl bicraft_data::pool::Pooled for Conn {
+    fn is_idle(&self) -> bool {
+        Conn::is_idle(self)
+    }
+
+    fn ping(&mut self) -> Result<(), ConnectError> {
+        Conn::ping(self)
+    }
+
+    fn bound_wait(&mut self, bound: Option<Duration>) -> Result<(), ConnectError> {
+        Conn::bound_wait(self, bound)
+    }
+}
+
 /// The environment variables the engine's default credential provider and [`Settings::from_env`]
 /// read.
 pub const USER_ENV: &str = "BICRAFT_SQLSERVER_USER";
@@ -159,6 +193,7 @@ pub struct SqlServerConnector {
     credentials: CredentialProvider,
     settings: Settings,
     tls: Mutex<Option<Arc<ClientConfig>>>,
+    pool: Pool,
 }
 
 impl SqlServerConnector {
@@ -167,7 +202,16 @@ impl SqlServerConnector {
             credentials,
             settings,
             tls: Mutex::new(None),
+            pool: Pool::default(),
         }
+    }
+
+    /// The connector keeping its idle connections in `pool` (shared with the session's other
+    /// connectors) instead of a pool of its own.
+    #[must_use]
+    pub fn with_pool(mut self, pool: Pool) -> Self {
+        self.pool = pool;
+        self
     }
 
     fn tls(&self) -> Result<Arc<ClientConfig>, ConnectError> {
@@ -284,6 +328,8 @@ impl Connector for SqlServerConnector {
             credentials: Arc::clone(&self.credentials),
             tls: self.tls()?,
             conn: None,
+            pool: self.pool.clone(),
+            key: None,
             listings: HashMap::new(),
             tables: HashMap::new(),
         }))
@@ -311,6 +357,10 @@ struct SqlSource {
     credentials: CredentialProvider,
     tls: Arc<ClientConfig>,
     conn: Option<Conn>,
+    /// Where `conn` goes when the source is dropped.
+    pool: Pool,
+    /// `conn`'s key in `pool`; `None`: it does not go back (a native query's).
+    key: Option<u64>,
     /// Objects of a database (`None`: the login's), listed once.
     listings: HashMap<Option<String>, Vec<Object>>,
     /// Columns of a table by its quoted name.
@@ -353,75 +403,113 @@ impl SqlSource {
         if self.conn.is_none() {
             let credential = (self.credentials)(&self.server_text)
                 .map_err(|e| ConnectError::new(ConnectErrorKind::Credentials, e))?;
-            let windows = |spn_host: &str, port: u16| -> Result<sspi::Context, ConnectError> {
-                let spn = sspi::spn(spn_host, port);
-                match &credential {
-                    Credential::WindowsAccount {
-                        domain,
-                        user,
-                        password,
-                    } => Ok(sspi::Context::account(
-                        &spn,
-                        domain.as_deref(),
-                        user,
-                        password.text(),
-                    )),
-                    _ => sspi::Context::current_user(&spn),
-                }
-            };
-            let port = match (self.server.port, &self.server.instance) {
-                (Some(p), _) => p,
-                (None, Some(i)) => server::instance_port(&self.server.host, i, self.settings.browser_timeout)
-                    .map_err(|e| ConnectError::new(ConnectErrorKind::Network, e))?,
-                (None, None) => server::DEFAULT_PORT,
-            };
-            let database = self.database.clone().unwrap_or_default();
-            let mut host = self.server.host.clone();
-            let mut port = port;
-            let mut opened = None;
-            for _ in 0..2 {
-                let target = conn::Target {
-                    host: &host,
-                    port,
-                    auth: match &credential {
-                        Credential::Sql { user, password } => conn::Auth::Sql {
-                            user,
-                            password: password.text(),
-                        },
-                        Credential::AccessToken(token) => conn::Auth::Token(token.text()),
-                        Credential::Windows | Credential::WindowsAccount { .. } => {
-                            conn::Auth::Windows(&windows)
-                        }
-                    },
-                    database: &database,
-                    tls: Arc::clone(&self.tls),
-                    connect_timeout: self.settings.connect_timeout,
-                    command_timeout: self.settings.command_timeout,
-                    max_value: self.settings.max_value_bytes,
-                };
-                match conn::open(&target)? {
-                    Opened::Conn(c) => {
-                        opened = Some(*c);
-                        break;
-                    }
-                    Opened::Routed { host: h, port: p } => {
-                        host = server::parse(&h)
-                            .map_err(|e| ConnectError::new(ConnectErrorKind::Network, e))?
-                            .host;
-                        port = p;
-                    }
-                }
-            }
-            self.conn = Some(opened.ok_or_else(|| {
-                ConnectError::new(
-                    ConnectErrorKind::Network,
-                    "SQL Server: the server redirected the login twice",
-                )
-            })?);
+            // a native query may change the session: its connection is its own
+            let key = self.query.is_none().then(|| self.key(&credential));
+            let reused = key.and_then(|k| self.pool.0.take(k));
+            self.conn = Some(match reused {
+                Some(c) => c,
+                None => self.open(&credential)?,
+            });
+            self.key = key;
         }
         self.conn
             .as_mut()
             .ok_or_else(|| ConnectError::new(ConnectErrorKind::Network, "SQL Server: no connection"))
+    }
+
+    /// The key of this source's connections in the pool: the server and database, how it logs
+    /// in (the kind, the login, the password or the token: another token never gets the
+    /// connection) and every setting that stays with the connection.
+    fn key(&self, credential: &Credential) -> u64 {
+        let auth = match credential {
+            Credential::Sql { user, password } => ("sql", None, user.as_str(), password.text()),
+            Credential::Windows => ("windows", None, "", ""),
+            Credential::WindowsAccount {
+                domain,
+                user,
+                password,
+            } => (
+                "windows account",
+                domain.as_deref(),
+                user.as_str(),
+                password.text(),
+            ),
+            Credential::AccessToken(token) => ("token", None, "", token.text()),
+        };
+        let (server, s) = (&self.server, &self.settings);
+        self.pool.0.key(&(
+            (&server.host, server.port, &server.instance, &self.database),
+            auth,
+            (s.trust_server_certificate, &s.extra_roots),
+            (s.command_timeout, s.max_value_bytes),
+        ))
+    }
+
+    /// Opens a new connection, following one redirect.
+    fn open(&self, credential: &Credential) -> Result<Conn, ConnectError> {
+        let windows = |spn_host: &str, port: u16| -> Result<sspi::Context, ConnectError> {
+            let spn = sspi::spn(spn_host, port);
+            match credential {
+                Credential::WindowsAccount {
+                    domain,
+                    user,
+                    password,
+                } => Ok(sspi::Context::account(
+                    &spn,
+                    domain.as_deref(),
+                    user,
+                    password.text(),
+                )),
+                _ => sspi::Context::current_user(&spn),
+            }
+        };
+        let port = match (self.server.port, &self.server.instance) {
+            (Some(p), _) => p,
+            (None, Some(i)) => server::instance_port(&self.server.host, i, self.settings.browser_timeout)
+                .map_err(|e| ConnectError::new(ConnectErrorKind::Network, e))?,
+            (None, None) => server::DEFAULT_PORT,
+        };
+        let database = self.database.clone().unwrap_or_default();
+        let mut host = self.server.host.clone();
+        let mut port = port;
+        let mut opened = None;
+        for _ in 0..2 {
+            let target = conn::Target {
+                host: &host,
+                port,
+                auth: match credential {
+                    Credential::Sql { user, password } => conn::Auth::Sql {
+                        user,
+                        password: password.text(),
+                    },
+                    Credential::AccessToken(token) => conn::Auth::Token(token.text()),
+                    Credential::Windows | Credential::WindowsAccount { .. } => conn::Auth::Windows(&windows),
+                },
+                database: &database,
+                tls: Arc::clone(&self.tls),
+                connect_timeout: self.settings.connect_timeout,
+                command_timeout: self.settings.command_timeout,
+                max_value: self.settings.max_value_bytes,
+            };
+            match conn::open(&target)? {
+                Opened::Conn(c) => {
+                    opened = Some(*c);
+                    break;
+                }
+                Opened::Routed { host: h, port: p } => {
+                    host = server::parse(&h)
+                        .map_err(|e| ConnectError::new(ConnectErrorKind::Network, e))?
+                        .host;
+                    port = p;
+                }
+            }
+        }
+        opened.ok_or_else(|| {
+            ConnectError::new(
+                ConnectErrorKind::Network,
+                "SQL Server: the server redirected the login twice",
+            )
+        })
     }
 
     /// Runs `sql`; a failure other than a server error drops the connection.
@@ -514,6 +602,17 @@ impl SqlSource {
         let r = self.run(&sql::columns(name), 0)?;
         self.tables.insert(name.to_string(), r.columns.clone());
         Ok(r.columns)
+    }
+}
+
+impl Drop for SqlSource {
+    /// The connection goes back to the pool when it waits for a batch.
+    fn drop(&mut self) {
+        if let (Some(conn), Some(key)) = (self.conn.take(), self.key)
+            && !std::thread::panicking()
+        {
+            self.pool.0.put(key, conn);
+        }
     }
 }
 
@@ -619,6 +718,10 @@ impl Source for SqlSource {
     }
 
     fn folds_group(&self) -> bool {
+        true
+    }
+
+    fn folds_products(&self) -> bool {
         true
     }
 

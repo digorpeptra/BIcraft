@@ -32,14 +32,17 @@ pub mod cap {
 
 /// `SERVER_MORE_RESULTS_EXISTS` of the status flags.
 pub const MORE_RESULTS: u16 = 0x0008;
+/// `SERVER_STATUS_IN_TRANS` of the status flags: a transaction is open.
+pub const IN_TRANS: u16 = 0x0001;
 /// The largest payload of one packet; a longer payload continues in the next packet.
 pub const MAX_CHUNK: usize = 0xFF_FFFF;
 /// The collation BIcraft asks for: `utf8mb4_general_ci` (id 45), known to MySQL 5.5.3 and later
 /// and to MariaDB; results then come in utf8mb4.
 pub const UTF8MB4: u8 = 45;
-/// `COM_QUIT` and `COM_QUERY`.
+/// `COM_QUIT`, `COM_QUERY` and `COM_PING`.
 pub const COM_QUIT: u8 = 0x01;
 pub const COM_QUERY: u8 = 0x03;
+pub const COM_PING: u8 = 0x0E;
 
 /// A protocol error (a malformed or truncated packet): the connection is not reused.
 pub fn protocol(message: impl Into<String>) -> ConnectError {
@@ -69,6 +72,18 @@ fn unsupported(message: impl Into<String>) -> ConnectError {
 /// the sequence id `*seq` and advancing it.
 pub fn read_packet<R: Read>(r: &mut R, seq: &mut u8, cap: usize) -> Result<Vec<u8>, ConnectError> {
     let mut out = Vec::new();
+    read_packet_into(r, seq, cap, &mut out)?;
+    Ok(out)
+}
+
+/// [`read_packet`] into `out` (cleared first), so a reader reuses one allocation.
+pub fn read_packet_into<R: Read>(
+    r: &mut R,
+    seq: &mut u8,
+    cap: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), ConnectError> {
+    out.clear();
     // a payload of n chunks of 2^24 − 1 bytes; the cap bounds n
     loop {
         let mut head = [0u8; 4];
@@ -88,16 +103,12 @@ pub fn read_packet<R: Read>(r: &mut R, seq: &mut u8, cap: usize) -> Result<Vec<u
             ));
         }
         let want = u64::try_from(len).map_err(|_| protocol("a packet length out of range"))?;
-        let got = r
-            .by_ref()
-            .take(want)
-            .read_to_end(&mut out)
-            .map_err(|e| io_error(&e))?;
+        let got = r.by_ref().take(want).read_to_end(out).map_err(|e| io_error(&e))?;
         if got != len {
             return Err(protocol("the server's answer ended early"));
         }
         if len < MAX_CHUNK {
-            return Ok(out);
+            return Ok(());
         }
     }
 }

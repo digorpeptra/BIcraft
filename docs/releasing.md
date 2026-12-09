@@ -74,6 +74,11 @@ Each archive holds one folder, `bicraft-<version>-<os>-<arch>/` (`windows-x64`, 
 | `visuals/` | BIcraft's Power BI visuals (below) |
 | `LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE`, `THIRD_PARTY_NOTICES.md`, `licenses/`, `THIRD_PARTY_CRATES.md` | the licences and notices (below) |
 
+**Windows, portable** (`bicraft-<version>-windows-x64-portable.zip`, built by `release.yml`
+only): the same files plus an empty `portable` next to the programs, so they keep their
+settings, journals and cache in a `data` folder beside them ([desktop.md](desktop.md#where-settings-live)).
+It is listed in `SHA256SUMS` with the other archives.
+
 **Linux** (`bicraft-<version>-linux-x64.tar.gz`), laid out as an installation prefix:
 
 | File | |
@@ -175,7 +180,8 @@ and a local release build, package and smoke-test the same archives:
 
 Each job installs the stable toolchain with the target and `wasm32-unknown-unknown`, then the
 wasm-bindgen CLI of Cargo.lock's version, which `dist` finds through `BICRAFT_WEBUI_TOOLS`, and
-checks that the archive carries the tag's version. The release job collects the four archives,
+checks that the archive carries the tag's version; the Windows job also writes the portable
+archive. The release job collects the five archives,
 writes `SHA256SUMS` and creates a **draft** release for the tag; a maintainer publishes it.
 
 ## crates.io

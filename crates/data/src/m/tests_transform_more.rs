@@ -347,6 +347,35 @@ fn dates_in_filters() {
     assert_eq!(load_m(&out, &lim()).unwrap().row_count(), 1);
 }
 
+#[test]
+fn durations_in_filters_write_duration_literals() {
+    let q = "let Source = #table(type table [D = duration], {{#duration(1, 12, 0, 0)}, {#duration(0, 6, 0, 0)}, {#duration(3, 0, 0, 0)}}) in Source";
+    let f = Transform::FilterRows {
+        column: "D".into(),
+        op: FilterOp::GreaterOrEqual,
+        value: Literal::duration(1.5).unwrap(),
+        and: Some((FilterOp::Less, Literal::duration(3.0).unwrap())),
+    };
+    let m = f.m("Source").unwrap();
+    assert_eq!(
+        m,
+        "Table.SelectRows(Source, each [D] >= #duration(1, 12, 0, 0) and [D] < #duration(3, 0, 0, 0))"
+    );
+    let out = insert_step(q, None, "Filtered Rows", &m, &lim()).unwrap();
+    assert_eq!(load_m(&out, &lim()).unwrap().row_count(), 1);
+    // a negative duration takes the sign on each part
+    let f = Transform::FilterValues {
+        column: "D".into(),
+        values: vec![Literal::duration(-0.5).unwrap()],
+        exclude: false,
+    };
+    assert_eq!(
+        f.m("Source").unwrap(),
+        "Table.SelectRows(Source, each ([D] = #duration(0, -12, 0, 0)))"
+    );
+    assert!(Literal::duration(f64::NAN).is_none());
+}
+
 fn add_filter(v: Literal) -> String {
     let f = Transform::FilterValues {
         column: "Day".into(),

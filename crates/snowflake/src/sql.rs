@@ -5,7 +5,9 @@
 //! `bindings` with their type, `TEXT` or `FIXED`), never spliced into the text; a date is a text
 //! binding read by `TO_DATE(?, 'YYYY-MM-DD')`; a logical is `TRUE` or `FALSE`.
 
-use bicraft_data::connect::{AggFn, CmpOp, Grouping, Join, Literal, Pred, RemoteQuery};
+use bicraft_data::connect::{
+    AggFn, CmpOp, Grouping, Join, Literal, Pred, RemoteColumn, RemoteQuery, RemoteType, RowKind, RowSql,
+};
 use serde_json::{Map, Value, json};
 
 /// A statement and its bind variables (`(type, value)`, numbered from 1 in order).
@@ -94,11 +96,12 @@ fn predicate(st: &mut Statement, p: &Pred) -> String {
     }
 }
 
-/// `SELECT … FROM "database"."schema"."table" [WHERE …] [LIMIT n]`.
-pub fn select(q: &RemoteQuery) -> Statement {
+/// `SELECT … FROM "database"."schema"."table" [WHERE …] [LIMIT n]`; `columns` are those a
+/// grouping's row expressions may read ([`RemoteQuery::row_columns`]).
+pub fn select(q: &RemoteQuery, columns: &[RemoteColumn]) -> Result<Statement, String> {
     let mut st = Statement::plain("");
     let cols = match (&q.group, &q.columns) {
-        (Some(g), _) => group_list(g),
+        (Some(g), _) => group_list(g, columns)?,
         (None, None) => "*".to_string(),
         (None, Some(c)) if c.is_empty() => "*".to_string(),
         (None, Some(c)) => c.iter().map(|n| ident(n)).collect::<Vec<_>>().join(", "),
@@ -138,7 +141,7 @@ pub fn select(q: &RemoteQuery) -> Statement {
         sql.push_str(&format!(" LIMIT {n}"));
     }
     st.sql = sql;
-    st
+    Ok(st)
 }
 
 /// ` LEFT JOIN (SELECT key AS alias, …, column AS name, … FROM table WHERE …) AS j ON left =
@@ -173,8 +176,12 @@ fn join(st: &mut Statement, i: usize, j: &Join) -> String {
     )
 }
 
-/// The select list of a grouping: the keys, then each aggregate under its name.
-fn group_list(g: &Grouping) -> String {
+/// The select list of a grouping: the keys, then each aggregate under its name. A row
+/// expression ([`AggFn::Row`]) over `columns` computes in Snowflake's exact `NUMBER` (whole
+/// numbers and decimals, no overflow below 38 digits), or in `DOUBLE` when a double is among its
+/// parts: then every column and constant is cast to `DOUBLE` (a constant such as `2.5` is a
+/// `NUMBER(2, 1)` in Snowflake).
+fn group_list(g: &Grouping, columns: &[RemoteColumn]) -> Result<String, String> {
     let mut items: Vec<String> = g.keys.iter().map(|k| ident(k)).collect();
     for a in &g.aggregates {
         let e = match &a.function {
@@ -183,19 +190,31 @@ fn group_list(g: &Grouping) -> String {
             AggFn::Max(c) => format!("MAX({})", ident(c)),
             AggFn::Count(c) => format!("COUNT({})", ident(c)),
             AggFn::Rows => "COUNT(*)".to_string(),
-            // not offered: the connector does not fold products (`Source::folds_products`)
-            AggFn::Products(f, cols) => {
-                let product: Vec<String> = cols.iter().map(|c| ident(c)).collect();
-                format!("{}({})", f.sql(), product.join(" * "))
+            AggFn::Row(f, e) => {
+                let kind = e
+                    .kind(&|c| columns.iter().find(|x| x.name == c).map(|x| x.ty))
+                    .ok_or("a row expression the source would not compute as the model does")?;
+                let value = |c: &str, _: RemoteType, kind: RowKind| match kind {
+                    RowKind::Double => format!("CAST({} AS DOUBLE)", ident(c)),
+                    _ => ident(c),
+                };
+                let real = |x: f64| format!("CAST({x:e} AS DOUBLE)");
+                let w = RowSql {
+                    ident: &ident,
+                    value: &value,
+                    real: &real,
+                    double_product: "",
+                };
+                format!("{}({})", f.sql(), e.sql(kind, columns, &w)?)
             }
         };
         items.push(format!("{e} AS {}", ident(&a.name)));
     }
-    if items.is_empty() {
+    Ok(if items.is_empty() {
         "COUNT(*)".to_string()
     } else {
         items.join(", ")
-    }
+    })
 }
 
 /// `GROUP BY` the keys; without keys, no row for no rows (as M's `Table.Group`).
@@ -250,6 +269,11 @@ pub(crate) fn tables(database: &str, schema: &str) -> Statement {
 mod tests {
     use super::*;
 
+    /// [`select`] of a query without row expressions.
+    pub(super) fn sel(q: &RemoteQuery) -> Statement {
+        select(q, &[]).unwrap()
+    }
+
     const Q: &str = "q\"ty";
 
     fn grouping(keys: &[&str]) -> Grouping {
@@ -280,14 +304,14 @@ mod tests {
             value: Literal::Int(3),
         }];
         assert_eq!(
-            select(&g).sql,
+            sel(&g).sql,
             "SELECT \"REGION\", SUM(\"q\"\"ty\") AS \"s\", MIN(\"q\"\"ty\") AS \"lo\", MAX(\"q\"\"ty\") AS \"hi\", \
              COUNT(\"q\"\"ty\") AS \"n\", COUNT(*) AS \"r\" FROM \"SALES\".\"PUBLIC\".\"v\"\"x\" WHERE \"q\"\"ty\" >= ? \
              GROUP BY \"REGION\""
         );
         g.group = Some(grouping(&[]));
         assert!(
-            select(&g)
+            sel(&g)
                 .sql
                 .ends_with(" WHERE \"q\"\"ty\" >= ? HAVING COUNT(*) > 0")
         );
@@ -305,10 +329,10 @@ mod tests {
 
     #[test]
     fn select_statements() {
-        let s = select(&q(None, vec![], None));
+        let s = sel(&q(None, vec![], None));
         assert_eq!(s.sql, "SELECT * FROM \"SALES\".\"PUBLIC\".\"v\"\"x\"");
         assert!(s.bindings.is_empty());
-        let s = select(&q(
+        let s = sel(&q(
             Some(&["ID", "D"]),
             vec![
                 Pred::Compare {
@@ -384,6 +408,7 @@ mod tests {
 
 #[cfg(test)]
 mod join_tests {
+    use super::tests::sel;
     use super::*;
     use bicraft_data::connect::{Aggregate, JoinKey};
 
@@ -429,7 +454,7 @@ mod join_tests {
 
     #[test]
     fn in_lists_and_joins_bind_every_value() {
-        let st = select(&query());
+        let st = sel(&query());
         assert_eq!(
             st.sql,
             "SELECT \"REGION\", SUM(\"AMT\") AS \"s\" FROM \"SALES\".\"PUBLIC\".\"ORDERS\" LEFT JOIN \
@@ -441,7 +466,7 @@ mod join_tests {
         let values: Vec<&str> = st.bindings.iter().map(|(_, v)| v.as_str()).collect();
         assert_eq!(values, ["0", "O'Brien \"q\"", "x' OR 1=1 --", "é😀"]);
         assert!(!st.sql.contains("OR 1=1"));
-        let rows = select(&RemoteQuery {
+        let rows = sel(&RemoteQuery {
             group: None,
             ..query()
         });

@@ -1,5 +1,6 @@
 //! `model.refresh` over a fake Databricks warehouse (`testsupport/fake_databricks.rs`): the
-//! snapshot it writes, the DAX evaluator reading it, staleness, partial refreshes, refusals.
+//! snapshot it writes, the DAX evaluator reading it, staleness, partial refreshes, refusals, and
+//! the M error context a failing table's text carries (G124).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -463,4 +464,124 @@ fn a_preview_sends_its_row_limit_with_the_privacy_firewall_on() {
         .collect();
     assert!(!rows.is_empty(), "{statements:?}");
     assert!(rows.iter().all(|q| q.contains("LIMIT 2")), "{statements:?}");
+}
+
+/// A project with one import table whose M is `m`, its model declaring `columns` as text, no rows
+/// loaded: `model.refresh` runs the query.
+fn project_with_query(dir: &TempDir, columns: &[&str], m: &str) -> Session {
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Shop"}));
+    run(
+        &mut s,
+        "table.add",
+        json!({"name": "Sales", "partition": {"source_type": "m", "expression": m}}),
+    );
+    for c in columns {
+        run(
+            &mut s,
+            "column.add",
+            json!({"table": "Sales", "name": c, "data_type": "string"}),
+        );
+    }
+    run(&mut s, "project.new", json!({"dir": dir.path(), "name": "Shop"}));
+    s
+}
+
+/// A query that fails at a step (a column renamed upstream, then named in its old name): the
+/// refresh fails as a whole, and its text says where the error starts and which column to use
+/// (G124).
+#[test]
+fn a_failing_query_names_the_step_where_its_error_starts() {
+    let dir = TempDir::new("engine-refresh-m-error-step");
+    let m = "let\n    Source = #table({\"Qty\"}, {{1}}),\n    \
+             Renamed = Table.RenameColumns(Source, {{\"Qty\", \"Quantity\"}}),\n    \
+             Selected = Table.SelectColumns(Renamed, {\"Qty\"})\nin\n    Selected";
+    let mut s = project_with_query(&dir, &["Qty"], m);
+    let e = s.execute("model.refresh", &json!({})).unwrap_err();
+    assert!(e.contains("nothing was refreshed"), "{e}");
+    assert!(e.contains("table 'Sales'"), "{e}");
+    assert!(e.contains("at step `Selected`"), "{e}");
+    assert!(e.contains("Table.SelectColumns"), "{e}");
+    assert!(e.contains("closest column is `Quantity`"), "{e}");
+    assert!(!snapshot_file(&s).exists(), "{e}");
+}
+
+/// The error value of a type change over text, read by a later step, is where the error starts:
+/// the refresh's text names that step, its 0-based row, its column and the value the step read
+/// (G124).
+#[test]
+fn a_failing_query_names_the_row_column_and_value_of_its_error_value() {
+    let dir = TempDir::new("engine-refresh-m-error-cell");
+    let m = "let\n    Source = #table({\"Qty\", \"Ref\"}, {{\"2\", \"a\"}, {\"x\", \"b\"}}),\n    \
+             Typed = Table.TransformColumnTypes(Source, {{\"Qty\", type number}}),\n    \
+             Kept = Table.SelectRows(Typed, each [Qty] > 1)\nin\n    Kept";
+    let mut s = project_with_query(&dir, &["Qty", "Ref"], m);
+    let e = s.execute("model.refresh", &json!({})).unwrap_err();
+    assert!(
+        e.contains("at step `Typed`, row 1 (0-based), column `Qty`, value \"x\""),
+        "{e}"
+    );
+    assert!(
+        e.contains(
+            "suggestion: The step changes a column's type (`Qty`), but the value \"x\" is not a Number"
+        ),
+        "{e}"
+    );
+    assert!(!snapshot_file(&s).exists(), "{e}");
+}
+
+/// A key that matches no row fails at the lookup's step, though an earlier step holds an error
+/// value: the refresh names the lookup, not the error value it did not read (G124).
+#[test]
+fn a_failing_lookup_is_named_and_not_an_earlier_error_value() {
+    let dir = TempDir::new("engine-refresh-m-error-key");
+    let m = "let\n    Source = #table({\"Qty\", \"Ref\"}, {{\"x\", \"a\"}}),\n    \
+             Typed = Table.TransformColumnTypes(Source, {{\"Qty\", type number}}),\n    \
+             Looked = Typed{[Ref = \"z\"]}\nin\n    Looked";
+    let mut s = project_with_query(&dir, &["Qty", "Ref"], m);
+    let e = s.execute("model.refresh", &json!({})).unwrap_err();
+    assert!(e.contains("The key didn't match any rows"), "{e}");
+    assert!(e.contains("at step `Looked`"), "{e}");
+    assert!(!e.contains("at step `Typed`"), "{e}");
+}
+
+/// A query that reads a file with no `data_root` keeps its text and its hint: it is not an M
+/// error the query raised, so no context follows it (G124).
+#[test]
+fn a_query_without_a_data_root_keeps_its_text_and_hint() {
+    let dir = TempDir::new("engine-refresh-m-error-file");
+    let m = "let\n    Source = Csv.Document(File.Contents(\"gone.csv\")),\n    \
+             Promoted = Table.PromoteHeaders(Source)\nin\n    Promoted";
+    let mut s = project_with_query(&dir, &["Qty"], m);
+    let e = s.execute("model.refresh", &json!({})).unwrap_err();
+    assert!(e.contains("table 'Sales'"), "{e}");
+    assert!(
+        e.contains("file access is disabled (no file root was given)"),
+        "{e}"
+    );
+    assert!(
+        e.contains("pass `data_root` (the folder they are in, or a parent) to allow it"),
+        "{e}"
+    );
+    assert!(!e.contains("— at step"), "no context for it: {e}");
+}
+
+/// A file that does not exist under `data_root` is the query's own DataSource.Error: the refresh
+/// says where it starts and suggests checking the path (G124).
+#[test]
+fn a_missing_file_under_the_data_root_names_its_step() {
+    let dir = TempDir::new("engine-refresh-m-error-gone");
+    let m = "let\n    Source = Csv.Document(File.Contents(\"gone.csv\")),\n    \
+             Promoted = Table.PromoteHeaders(Source)\nin\n    Promoted";
+    let mut s = project_with_query(&dir, &["Qty"], m);
+    let e = s
+        .execute("model.refresh", &json!({"data_root": dir.path()}))
+        .unwrap_err();
+    assert!(e.contains("Could not find") && e.contains("gone.csv"), "{e}");
+    assert!(e.contains("at step `Source`"), "{e}");
+    assert!(
+        e.contains("suggestion: The file or folder") && e.contains("cannot be read"),
+        "{e}"
+    );
+    assert!(!snapshot_file(&s).exists(), "{e}");
 }

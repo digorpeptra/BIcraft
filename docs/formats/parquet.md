@@ -106,12 +106,33 @@ Since 2026-12-03 (G135, G136) a Parquet file is never read whole into memory:
   sources.md, *First rows only*) only the first row groups are read, and in the last one the
   pages after the rows wanted are not decoded.
 - **Fast path** (`crates/data/src/m/fastparquet.rs`). A query that is `Parquet.Document` of a
-  file not read yet (the Navigator's query, through `let` steps or nested) is loaded without an
-  M row per record: each row group's columns are converted straight into the loaded columns,
-  with the same conversions as `Parquet.Document` and the load. A refresh hands each row group
-  to its sink and drops it; the full column profile (`query.profile {full: true}`) counts each
-  row group as it comes. Anything else (a step after the source, a value the evaluator would
-  raise on, strict errors) runs through the evaluator as before.
+  file not read yet (the Navigator's query, through `let` steps or nested), with or without one
+  `Table.TransformColumnTypes` step, is loaded without an M row per record. Each column chunk is
+  decoded straight into typed buffers (`bicraft_parquet::Reader::read_group_typed`): integers,
+  doubles, dates, decimals, bytes and the like, with a validity mask; text is a dictionary
+  decoded once and one code per row when the chunk has a dictionary page, or the rows' bytes in
+  one buffer with the start of each. The columns are decoded, and then converted, each on a
+  thread of its own, a text column loaded straight (declared text, no type step) row range by
+  row range on several threads; when a group's columns leave cores free, two row groups (up to
+  five for a refresh's packed chunks, below) are decoded, converted and built into the chunk the
+  sink takes at once, each from its own handle on the file, and at most one row group per worker
+  and the one handed over are held (two without a sink, which keeps the rows). The conversions are
+  `Parquet.Document`'s and the load's; a plain integer, double, text, date or currency skips the
+  M value. The values come back in the file's order whatever order the threads finish in. A
+  refresh hands each row group to its sink and drops it; the full column profile
+  (`query.profile {full: true}`) counts each row group as it comes. Anything else (a step after
+  the source, a value the evaluator would raise on, strict errors, a type step with facets)
+  runs through the evaluator as before.
+- **Packed chunks** (G136, `bicraft_data::m::load_m_chunks`, what a refresh calls). The chunk a
+  worker hands the refresh holds a column packed when every row of the row group loads straight:
+  a text column read as a dictionary as its distinct values and one code per row
+  (`bicraft_vertipaq::CodedColumn`, built from the dictionary with each entry looked up once),
+  and whole numbers, doubles, dates and a currency's exact ten-thousandths as one machine number
+  per row with a blank flag; any other column is one cell per row as before. The refresh maps a
+  chunk onto the model's columns with `bicraft_data::conform_chunk` (`conform`'s rules, a coded
+  column converted by its distinct values and an error named at the first row holding the value)
+  and appends each column to its coded column on a thread of its own. `load_m_chunked` and the
+  profile take one cell per row, as before.
 
 ## Refused
 
@@ -122,8 +143,11 @@ Since 2026-12-03 (G135, G136) a Parquet file is never read whole into memory:
 
 ## Not yet
 
-- No column pruning under `Table.SelectColumns`, no type step on the fast path (a query with a
-  step after `Parquet.Document` is evaluated with an M row per record, under the caps).
+- The fast path decodes every column: no column pruning (`Table.SelectColumns` is a step after
+  the source, so such a query is evaluated with an M row per record, under the caps).
+- Plain-encoded text reaches a refresh one cell per row (only a dictionary-encoded column is
+  handed over as its distinct values and codes), and so does every column of a load that is not
+  a refresh (`load_m_chunked`, the column profile, the editor).
 - Folders: no combine of a folder's `.parquet` files in Get data (`Table.Combine` over
   `Parquet.Document(_)` written by hand runs).
 - `Parquet.Metadata` stays named and type-checked only.
@@ -134,6 +158,10 @@ Since 2026-12-03 (G135, G136) a Parquet file is never read whole into memory:
 
 `crates/parquet/src/write.rs` is BIcraft's own small writer of the same subset, used only to
 make test files: every type, encoding, codec and page version read back to the same document
-(`crates/parquet/src/tests.rs`), the hostile-input sweep (`crates/parquet/tests/fuzz_smoke.rs`)
+(`crates/parquet/src/tests.rs`) and to the same typed buffers as the `Value` decode
+(`every_encoding_codec_and_page_version_decodes_to_the_same_typed_columns`), the hostile-input
+sweep (`crates/parquet/tests/fuzz_smoke.rs`)
 and the `parquet_read` fuzz target ([fuzzing.md](../fuzzing.md)); the M side in
-`crates/data/src/m/tests_parquet.rs`. No third-party Parquet file is in the repository.
+`crates/data/src/m/tests_parquet.rs`, the fast path's values against the evaluator's and its row
+order across row groups in `crates/data/src/m/tests_large.rs`. No third-party Parquet file is in
+the repository.

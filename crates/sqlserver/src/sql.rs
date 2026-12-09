@@ -6,7 +6,9 @@
 //! `'` doubled. Character columns of a code page (`char`, `varchar`, `text`) are read as
 //! `CAST(… AS nvarchar(…))`, so their text arrives in Unicode whatever the collation.
 
-use bicraft_data::connect::{AggFn, CmpOp, Grouping, Literal, Pred, RemoteQuery, RemoteType};
+use bicraft_data::connect::{
+    AggFn, CmpOp, Grouping, ListFn, Literal, Pred, RemoteColumn, RemoteQuery, RemoteType, RowKind, RowSql,
+};
 
 use crate::token::Column;
 
@@ -204,6 +206,9 @@ fn where_clause(filter: &[Pred]) -> String {
 /// `SELECT keys, aggregates FROM table [WHERE …] GROUP BY keys`: sums of `tinyint`, `smallint`
 /// and `int` columns are taken as `bigint` (an `int` sum overflows at 2^31, M's does not),
 /// counts with `COUNT_BIG`; without keys, `HAVING COUNT_BIG(*) > 0` (no row for no rows, as M).
+/// A row expression never computes in `int` (whose product or sum overflows at 2^31): whole
+/// columns and constants are cast to `bigint`, or every column to `float` when a double is among
+/// its parts; `decimal` and `money` columns stay exact.
 fn grouped(q: &RemoteQuery, g: &Grouping, table: &str, columns: &[Column]) -> Result<String, String> {
     let col = |n: &str| {
         columns
@@ -234,8 +239,41 @@ fn grouped(q: &RemoteQuery, g: &Grouping, table: &str, columns: &[Column]) -> Re
             AggFn::Max(c) => format!("MAX({})", ident(&col(c)?.name)),
             AggFn::Count(c) => format!("COUNT_BIG({})", ident(&col(c)?.name)),
             AggFn::Rows => "COUNT_BIG(*)".to_string(),
-            // not offered: the connector does not fold products (`Source::folds_products`)
-            AggFn::Products(..) => return Err("a product is not sent to SQL Server".into()),
+            AggFn::Row(f, e) => {
+                let remote: Vec<RemoteColumn> = columns
+                    .iter()
+                    .filter_map(|c| {
+                        let (ty, comparable) = c.ty.remote().ok()?;
+                        Some(RemoteColumn {
+                            name: c.name.clone(),
+                            ty,
+                            comparable,
+                            padded_text: false,
+                        })
+                    })
+                    .collect();
+                let kind = e
+                    .kind(&|c| remote.iter().find(|x| x.name == c).map(|x| x.ty))
+                    .ok_or("a row expression the source would not compute as the model does")?;
+                let value = |c: &str, ty: RemoteType, kind: RowKind| match (kind, ty) {
+                    (RowKind::Double, _) => format!("CAST({} AS float)", ident(c)),
+                    (_, RemoteType::Decimal) => ident(c),
+                    _ => format!("CAST({} AS bigint)", ident(c)),
+                };
+                let real = |x: f64| format!("CAST({x:e} AS float)");
+                let int = |n: i64| format!("CAST({n} AS bigint)");
+                let w = RowSql {
+                    ident: &ident,
+                    value: &value,
+                    real: &real,
+                    double_product: "",
+                };
+                let f = match f {
+                    ListFn::Count => "COUNT_BIG",
+                    f => f.sql(),
+                };
+                format!("{f}({})", e.sql_typed(kind, &remote, &w, &int)?)
+            }
         };
         items.push(format!("{e} AS {}", ident(&a.name)));
     }

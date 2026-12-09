@@ -188,12 +188,73 @@ pub fn hybrid(cur: &mut Cur, w: u32, n: usize) -> Result<Vec<u32>> {
             if take == 0 {
                 return Err(bad("an RLE run is truncated"));
             }
-            for i in 0..take {
-                out.push(bits(data, i * w as usize, w) as u32);
+            if w == 0 {
+                out.extend(std::iter::repeat_n(0u32, take));
+            } else if w <= 16 {
+                // A bit-packed group holds 8 values in its `w` little-endian bytes (the
+                // specification's layout, LSB first): read the group once and shift each value
+                // out, rather than a `bits` call per value.
+                let width = w as usize;
+                let mask = (1u128 << w) - 1;
+                let mut i = 0;
+                while i + 8 <= take {
+                    let at = i / 8 * width;
+                    let Some(group) = data.get(at..at.saturating_add(width)) else {
+                        break;
+                    };
+                    let mut v: u128 = 0;
+                    for (k, b) in group.iter().enumerate() {
+                        v |= u128::from(*b) << (8 * k);
+                    }
+                    for j in 0..8 {
+                        out.push(((v >> (j * width)) & mask) as u32);
+                    }
+                    i += 8;
+                }
+                for k in i..take {
+                    out.push(bits(data, k * width, w) as u32);
+                }
+            } else {
+                for i in 0..take {
+                    out.push(bits(data, i * w as usize, w) as u32);
+                }
             }
         }
     }
     Ok(out)
+}
+
+/// `n` values of `PLAIN` byte arrays or fixed-length byte arrays appended to `bytes`, the end
+/// of each to `offsets` (which starts with the current end), without a buffer per value; each
+/// value is checked against the budget's length and they are charged together.
+pub fn plain_flat(
+    t: PhysType,
+    cur: &mut Cur,
+    n: usize,
+    offsets: &mut Vec<u32>,
+    bytes: &mut Vec<u8>,
+    budget: &mut Budget,
+) -> Result<()> {
+    let mut total = 0usize;
+    for i in 0..n {
+        let len = match t {
+            PhysType::ByteArray => cur.u32_le()? as usize,
+            PhysType::Fixed(len) => len,
+            _ => return Err(bad("values of another physical type")),
+        };
+        budget.check_value(len)?;
+        let value = cur.take(len)?;
+        // `offsets` ends with the end of the previous value (0 at first)
+        if i > 0 {
+            offsets.push(u32::try_from(bytes.len()).map_err(|_| bad("a column's text is over 4 GiB"))?);
+        }
+        total = total.saturating_add(len);
+        bytes.extend_from_slice(value);
+    }
+    if n > 0 {
+        offsets.push(u32::try_from(bytes.len()).map_err(|_| bad("a column's text is over 4 GiB"))?);
+    }
+    budget.charge(total)
 }
 
 /// `n` values of `PLAIN` data.

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use bicraft_engine::Session;
 use egui::{Event, Modifiers, PointerButton, Pos2};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::{Value, json};
 
 use super::{fixed, frame, harness, loaded, shell_app, shop_snapshot};
@@ -259,6 +259,46 @@ fn export_runs_the_commands_and_shows_their_output() {
     assert_eq!(last_ids(&h).last(), Some(&"file.convert"));
     assert!(dir.join("Shop.pbit").exists());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The start screen says when the app runs portable, and why portable mode is off; nothing in
+/// the usual case.
+#[test]
+fn the_start_screen_says_where_settings_live() {
+    let root = PathBuf::from("stick").join("data");
+    for (placement, lang, word) in [
+        (
+            bicraft_env::Placement::Portable { root: root.clone() },
+            "en-US",
+            "Portable mode:",
+        ),
+        (
+            bicraft_env::Placement::Portable { root: root.clone() },
+            "fr-FR",
+            "Mode portable :",
+        ),
+        (
+            bicraft_env::Placement::PortableUnwritable { root: root.clone() },
+            "en-US",
+            "Portable mode is off",
+        ),
+        (bicraft_env::Placement::PerUser, "en-US", ""),
+    ] {
+        let mut shell = fixed(Caps::DESKTOP, None);
+        shell.placement = placement.clone();
+        let mut h = harness(App::new(lang, shell), (1280.0, 900.0));
+        steps(&mut h, 4);
+        let shown = h.query_by_label_contains(&root.display().to_string()).map(|n| {
+            let a = n.accesskit_node();
+            a.label().or_else(|| a.value())
+        });
+        if word.is_empty() {
+            assert!(shown.is_none(), "{shown:?}");
+        } else {
+            let label = shown.flatten().unwrap_or_default();
+            assert!(label.starts_with(word), "{placement:?} {lang}: {label}");
+        }
+    }
 }
 
 /// Recent: search by name or folder, remove one, pin one; 1,000 entries never panic.

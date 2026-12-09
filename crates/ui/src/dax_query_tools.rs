@@ -270,6 +270,7 @@ pub fn lift(job: &mut egui::text::LayoutJob, ranges: &[Range<usize>], line_heigh
             }
             job.sections.push(LayoutSection {
                 leading_space: if k == 0 { sec.leading_space } else { 0.0 },
+                wrap_indent: sec.wrap_indent,
                 byte_range: ByteIndex(s)..ByteIndex(e),
                 format,
             });

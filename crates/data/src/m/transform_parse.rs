@@ -10,6 +10,7 @@
 use serde_json::{Value as Json, json};
 
 use super::ast::{BinOp, Expr, ListItem, UnOp};
+use super::eval::MS_PER_DAY;
 use super::parser::parse;
 use super::value::Value;
 use crate::Limits;
@@ -165,16 +166,32 @@ fn literal(e: &Expr) -> Option<Json> {
         Expr::Const(Value::Logical(b)) => Some(json!(b)),
         Expr::Const(Value::Text(t)) => Some(json!(t.to_string())),
         Expr::Const(Value::Number(_)) | Expr::Unary(UnOp::Neg, _) => number(e).map(|n| json!(n)),
-        Expr::Call(f, args) => {
-            let n: Vec<u64> = args.iter().map(count).collect::<Option<_>>()?;
-            match (ident(f)?, n.as_slice()) {
-                ("#date", [y, m, d]) => Some(json!({"date": format!("{y:04}-{m:02}-{d:02}")})),
-                ("#datetime", [y, m, d, h, mi, s]) => Some(json!({
-                    "datetime": format!("{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{s:02}")
-                })),
-                _ => None,
+        Expr::Call(f, args) => match ident(f)? {
+            "#date" | "#datetime" => {
+                let n: Vec<u64> = args.iter().map(count).collect::<Option<_>>()?;
+                match n.as_slice() {
+                    [y, m, d] if ident(f) == Some("#date") => {
+                        Some(json!({"date": format!("{y:04}-{m:02}-{d:02}")}))
+                    }
+                    [y, m, d, h, mi, s] if ident(f) == Some("#datetime") => Some(json!({
+                        "datetime": format!("{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{s:02}")
+                    })),
+                    _ => None,
+                }
             }
-        }
+            "#duration" => {
+                let n: Vec<f64> = args.iter().map(number).collect::<Option<_>>()?;
+                let [d, h, mi, s] = n.as_slice() else {
+                    return None;
+                };
+                let ms = d * MS_PER_DAY as f64 + h * 3_600_000.0 + mi * 60_000.0 + s * 1_000.0;
+                if !ms.is_finite() || ms.abs() >= 9.0e18 {
+                    return None;
+                }
+                Some(json!(ms.round() as i64 as f64 / MS_PER_DAY as f64))
+            }
+            _ => None,
+        },
         _ => None,
     }
 }

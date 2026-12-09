@@ -92,6 +92,12 @@ formats follow the visuals, not DAX `FORMAT`: a `Long Date` column is the long d
 Date` measure the short date and the long time even at midnight ("01/12/2025 00:00:00"); a
 decimal column without a format string (and its Sum, Average…) shows two decimals ("3 081,30").
 Implicit measures (other than the counts) keep their column's format string.
+A value is rounded once, half away from zero, on the shortest decimal that reads back as the
+double (`fmt::round_digits`): a sum of cents that lands just under a half
+(371160.4999999999 under `#,0 €`) shows 371,160, as Power BI Desktop 2.160.1151.0 drew it in
+the retail template's league table, and 0.125 shows 0.13. Before 2026-12-08 the renderer first
+wrote three more decimals ("371160.500") and rounded that, one unit too high. DAX `FORMAT`
+keeps its own rule (15 significant digits, `bicraft-locale`).
 A `General Date` dateTime *column* keeps the time at midnight too: Desktop 2.159.1231.0 (French,
 2026-11-24) wrote `05/01/2026 00:00:00` in a table, a slicer and a BIcraft Sankey's nodes,
 as BIcraft writes it. In that run a slicer on that column with no mode written was drawn as the
@@ -907,8 +913,9 @@ number formats), funnel 0.958 (its label style is not read yet).
 - **Container.** The report's padding (`visualContainerObjects.padding`, theme included; new in
   the snapshot), title at the padding, an empty subtitle showing the automatic title on charts,
   8 px under the header.
-- **Axes.** Solid gridlines; "auto" display units on axes from 10 000 (K) and 100 000 (M, so
-  300 000 is 0.3M) with uniform decimals; the axis' `labelDisplayUnits` (new in the snapshot);
+- **Axes.** Solid gridlines; "auto" display units on axes past 2 000 (K, Desktop 2.160.1233.0:
+  [formats/chart-labels.md](formats/chart-labels.md#value-axes-write-thousands-past-2000-2026-12-08))
+  and from 100 000 (M, so 300 000 is 0.3M) with uniform decimals; the axis' `labelDisplayUnits` (new in the snapshot);
   line axes start at zero when the data are mostly positive; a continuous date axis labels
   round dates ("Jan 2025", "Jan 5"), never turned ("Continuous date axes" below); scatter axes hug the data and show axis
   titles. Value domains, ticks and category layout: "Cartesian charts" below.
@@ -918,10 +925,12 @@ number formats), funnel 0.958 (its label style is not read yet).
     THIRD_PARTY_NOTICES.md), chosen because they matched the measured ticks best: the domain is
     d3 v3's nice range of the data with 3, 5 or 8 intervals (a
     vertical axis under 150 / 300 px, a horizontal one under 300 / 500 px); the ticks are
-    d3-array's tick increment for 2, 3 or 5 intervals of that domain, so the axis may end between ticks
+    d3-array's tick increment for 3 or 5 intervals of that domain, and d3 v3's step for 2 (the
+    short axes: Desktop 2.160 drew 50 and 100 on a line axis over 40–100, where the increment
+    gives 40 to 100 by 20), so the axis may end between ticks
     (224.7K on 272 px: domain 0–250K, ticks every 100K; 1,230 on 202 px: 0–1,400, ticks every
-    500). Column and line axes alike; a line axis does not include zero unless the data are
-    mostly positive.
+    500). Column and line axes alike; a line axis is the data range made nice, not widened to
+    zero (Desktop 2.160, [formats/pbir.md](formats/pbir.md#chart-specifics-page-types-interactions-mobile-layout)).
   - *Categories.* d3 v3's `rangeBands` (ported; chosen because it matched the measured bars
     best) with the category axis' `innerPadding` (20 % by default) and
     an outer padding of 0.4 categories each side; a bar is 0.966 of its slot. Categories never
@@ -964,13 +973,15 @@ number formats), funnel 0.958 (its label style is not read yet).
     inside base, inside centre (outside end in a stacked chart reads as its centre, as in Desktop
     2.160: [formats/chart-labels.md](formats/chart-labels.md)). Auto display units use the value axis' unit with 2 decimals
     ("0.07M"; 100 % charts: two-decimal percentages), else the label's units and precision.
-    Inside labels are white or black unless the report's colour reads on the bar; they are cut
+    Inside labels take the colour the visual or series sets, else white, whatever the fill (Desktop
+    2.160.1233.0); they are cut
     to the column's width (left out on horizontal bars); stacked segments lower than a label are
     skipped; an outside label of a bar thinner than the text uses the gap to the next bar; outside labels take the axis' top (label height + 8 px) or right (label width + 19
     px) away from the domain; `background` draws a rounded box 8 px wider each side at the
     background colour and transparency.
   - *Lines.* `lines` then `series_lines` per series: width (2 px by default), dashed or dotted,
-    markers (circles, `marker_size`), marker colour; line labels 9 px above the points.
+    markers (circles, `marker_size`; a series' own `show_marker` only beside another line, as
+    Desktop 2.160.1233.0), marker colour; line labels 9 px above the points.
 - **Cards and indicators.** Card callout 27 pt; auto display units use the format string's
   decimals ("910K"); the classic card's callout display units and decimals
   (`labels.labelDisplayUnits`, `labelPrecision`: auto, none, thousands to trillions) scale and round

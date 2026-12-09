@@ -67,10 +67,11 @@ pub(crate) fn query_profile(s: &Session, p: &Value) -> Result<Value, String> {
         .zip(accs)
         .enumerate()
         .map(|(i, ((name, ty), a))| {
+            let date_kind = head.kinds.get(i).copied().flatten();
             let kind = (wanted == Some(i))
-                .then(|| histogram_kind(*ty, head.kinds.get(i).copied().flatten()))
+                .then(|| histogram_kind(*ty, date_kind))
                 .flatten();
-            a.finish(name.clone(), *ty, kind)
+            a.finish(name.clone(), *ty, date_kind, kind)
         })
         .collect();
     let columns: Vec<Value> = profiled.iter().map(Profiled::summary).collect();
@@ -104,7 +105,7 @@ struct Head {
     name: String,
     step: Option<String>,
     columns: Vec<(String, DataType)>,
-    /// Each column's M date type, when the load kept it.
+    /// Each column's M date/time or duration type, when the load kept it.
     kinds: Vec<Option<DateKind>>,
     rows: usize,
     truncated: bool,
@@ -116,8 +117,8 @@ fn kinds_of(d: &TableData) -> Vec<Option<DateKind>> {
     (0..d.columns().len()).map(|i| d.date_kind(i)).collect()
 }
 
-/// The histogram a column of type `ty` (M date type `kind`) gets: numbers, dates and datetimes
-/// (times and datetimezones have none).
+/// The histogram a column of type `ty` (M date/time or duration type `kind`) gets: numbers,
+/// dates and datetimes (times and datetimezones have none; a duration is a number of days).
 fn histogram_kind(ty: DataType, kind: Option<DateKind>) -> Option<hist::Kind> {
     match ty {
         DataType::Int64 => Some(hist::Kind::Number { whole: true }),
@@ -125,7 +126,7 @@ fn histogram_kind(ty: DataType, kind: Option<DateKind>) -> Option<hist::Kind> {
         DataType::DateTime => match kind {
             Some(DateKind::Date) => Some(hist::Kind::Date),
             None | Some(DateKind::DateTime) => Some(hist::Kind::DateTime),
-            Some(DateKind::Time | DateKind::DateTimeZone) => None,
+            Some(DateKind::Time | DateKind::DateTimeZone | DateKind::Duration) => None,
         },
         _ => None,
     }
@@ -380,7 +381,13 @@ impl Acc {
         hist::histogram(kind, &values, nulls, self.errors)
     }
 
-    fn finish(self, name: String, data_type: DataType, hist: Option<hist::Kind>) -> Profiled {
+    fn finish(
+        self,
+        name: String,
+        data_type: DataType,
+        date_kind: Option<DateKind>,
+        hist: Option<hist::Kind>,
+    ) -> Profiled {
         let histogram = hist.and_then(|k| self.histogram(k));
         let distinct = self.seen.len();
         let unique = self.seen.values().filter(|e| e.0 == 1).count();
@@ -423,6 +430,7 @@ impl Acc {
         Profiled {
             name,
             data_type,
+            date_kind,
             count: self.count,
             errors: self.errors,
             empty: self.empty,
@@ -442,6 +450,8 @@ impl Acc {
 struct Profiled {
     name: String,
     data_type: DataType,
+    /// The M type the load kept for the column (`date`, `datetime`, `duration`…).
+    date_kind: Option<DateKind>,
     count: usize,
     errors: usize,
     empty: usize,
@@ -487,7 +497,7 @@ impl Profiled {
     }
 
     fn summary(&self) -> Value {
-        json!({
+        let mut v = json!({
             "name": self.name,
             "data_type": self.type_name(),
             "count": self.count,
@@ -500,7 +510,11 @@ impl Profiled {
             "distinct": self.distinct,
             "unique": self.unique,
             "distribution": self.values_json(DISTRIBUTION),
-        })
+        });
+        if let Some(k) = self.date_kind {
+            v["date_kind"] = json!(k.name());
+        }
+        v
     }
 
     /// The column profile: statistics and value distribution.
@@ -537,14 +551,18 @@ impl Profiled {
                 stats["empty_string"] = json!(self.empty_string);
             }
         }
-        json!({
+        let mut v = json!({
             "name": self.name,
             "data_type": self.type_name(),
             "statistics": stats,
             "values": self.values_json(PROFILE_VALUES),
             "values_listed": self.values.len().min(PROFILE_VALUES),
             "histogram": self.histogram.clone().unwrap_or(Value::Null),
-        })
+        });
+        if let Some(k) = self.date_kind {
+            v["date_kind"] = json!(k.name());
+        }
+        v
     }
 }
 

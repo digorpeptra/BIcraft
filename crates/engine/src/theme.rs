@@ -427,7 +427,7 @@ fn literal(text: &str) -> Option<Prop> {
 }
 
 /// Resolves a color value: a literal, a theme data color, or a theme style string.
-fn color(v: &Value, theme: Option<&Theme>) -> Option<String> {
+pub(crate) fn color(v: &Value, theme: Option<&Theme>) -> Option<String> {
     let c = v.get("solid").and_then(|s| s.get("color")).unwrap_or(v);
     if let Some(s) = c.as_str() {
         return Some(s.to_string());

@@ -9,7 +9,9 @@
 # (`bin/bicraft`, `bin/bicraft-cli`, install.sh; built on GitHub's macOS runners, the only place
 # they are built: Apple's SDK is licensed for Apple hardware; not signed nor notarized, the
 # README says how to pass Gatekeeper), each with the README, the MCP reference, BIcraft's Power BI
-# visuals, the licences and the notices. SHA256SUMS lists every archive.
+# visuals, the licences and the notices. bicraft-<version>-windows-x64-portable.zip is the Windows
+# archive plus an empty `portable` file next to the programs (portable mode, docs/desktop.md).
+# SHA256SUMS lists every archive.
 name: Release
 
 on:
@@ -88,6 +90,31 @@ jobs:
             exit 1
           fi
 
+      # The portable Windows archive: the same files plus an empty `portable` next to the
+      # programs, so they keep their settings in a `data` folder beside them (docs/desktop.md,
+      # "Where settings live"). The normal archive is left as it is.
+      - name: Portable archive
+        if: matrix.only == 'windows'
+        shell: pwsh
+        run: |
+          $dist = Join-Path $env:RUNNER_TEMP 'dist'
+          $zips = @(Get-ChildItem -LiteralPath $dist -Filter 'bicraft-*-windows-x64.zip')
+          if ($zips.Count -ne 1) {
+            Write-Output "::error::expected one Windows archive, found $($zips.Count)"
+            exit 1
+          }
+          $top = $zips[0].BaseName
+          $portable = Join-Path $dist "$top-portable.zip"
+          Copy-Item -LiteralPath $zips[0].FullName -Destination $portable
+          Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::Open($portable, 'Update')
+          try {
+            [void]$zip.CreateEntry("$top/portable")
+          } finally {
+            $zip.Dispose()
+          }
+          Get-ChildItem -LiteralPath $dist
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.target }}
@@ -114,7 +141,7 @@ jobs:
           sha256sum *.zip *.tar.gz | sort -k2 > SHA256SUMS
           cat SHA256SUMS
 
-      - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: ${{ env.TAG }}
           name: BIcraft ${{ env.TAG }}

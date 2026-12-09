@@ -30,12 +30,14 @@
     clippy::unreachable
 )]
 
+mod chunk;
 pub mod connect;
 pub mod csv;
 mod csvscan;
 pub mod dax;
 pub mod html;
 pub mod m;
+pub mod pool;
 pub mod privacy;
 pub mod stamp;
 pub mod store;
@@ -43,6 +45,7 @@ mod value;
 
 pub use bicraft_model::DataType;
 pub use bicraft_vertipaq::CellValue;
+pub use chunk::{Chunk, ChunkColumn, Values, conform_chunk};
 pub use value::{Culture, DateOrder};
 
 use bicraft_model::{Column, Partition};
@@ -247,7 +250,8 @@ pub struct ColumnData {
 pub struct TableData {
     columns: Vec<ColumnData>,
     rows: usize,
-    /// The M type each `DateTime` column was declared with (M loads only; empty otherwise).
+    /// The M type each `DateTime` column was declared with, and each `Double` column loaded as
+    /// a duration (M loads only; empty otherwise).
     /// Not part of equality: it describes the source, not the data.
     date_kinds: Vec<Option<DateKind>>,
 }
@@ -258,15 +262,30 @@ impl PartialEq for TableData {
     }
 }
 
-/// The M type a `DateTime` column was declared with (`type date`, `time`, `datetime`,
-/// `datetimezone`): Power BI Desktop keeps it as the column's `UnderlyingDateTimeDataType`
-/// annotation and picks the default format string from it.
+/// The M type a column was declared with (`type date`, `time`, `datetime`, `datetimezone`,
+/// `duration`): Power BI Desktop keeps the date/time ones as the column's
+/// `UnderlyingDateTimeDataType` annotation and picks the default format string from it; a
+/// duration loads as a decimal number of days and keeps its M type here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DateKind {
     Date,
     Time,
     DateTime,
     DateTimeZone,
+    Duration,
+}
+
+impl DateKind {
+    /// The name `query.preview` gives this M type.
+    pub fn name(self) -> &'static str {
+        match self {
+            DateKind::Date => "date",
+            DateKind::Time => "time",
+            DateKind::DateTime => "datetime",
+            DateKind::DateTimeZone => "datetimezone",
+            DateKind::Duration => "duration",
+        }
+    }
 }
 
 impl TableData {
@@ -310,7 +329,7 @@ impl TableData {
         })
     }
 
-    /// The M type column `i` was declared with, for `DateTime` columns of an M load.
+    /// The M type column `i` was declared with, for `DateTime` columns and durations of an M load.
     pub fn date_kind(&self, i: usize) -> Option<DateKind> {
         self.date_kinds.get(i).copied().flatten()
     }
@@ -362,6 +381,24 @@ fn source_name(c: &Column) -> &str {
     }
 }
 
+/// The source column model column `col` reads among `names` (exact match first, then
+/// case-insensitive), and whether another of `columns` reads it too (then it is cloned).
+fn source_of(col: &Column, columns: &[Column], names: &[&str]) -> Option<(usize, bool)> {
+    let wanted = source_name(col);
+    let idx = names.iter().position(|n| *n == wanted).or_else(|| {
+        names
+            .iter()
+            .position(|n| n.to_lowercase() == wanted.to_lowercase())
+    })?;
+    // Two model columns may read the same source column: clone in that case.
+    let shared = columns
+        .iter()
+        .filter(|c| c.expression.is_none() && source_name(c).to_lowercase() == wanted.to_lowercase())
+        .count()
+        > 1;
+    Some((idx, shared))
+}
+
 /// Maps loaded data onto a table's declared columns.
 ///
 /// Every model column without a DAX `expression` (data columns and
@@ -379,24 +416,13 @@ pub fn conform(data: TableData, columns: &[Column]) -> Result<TableData, Error> 
     };
     let mut out = Vec::new();
     for col in columns.iter().filter(|c| c.expression.is_none()) {
-        let wanted = source_name(col);
-        let idx = source.iter().position(|c| c.name == wanted).or_else(|| {
-            source
-                .iter()
-                .position(|c| c.name.to_lowercase() == wanted.to_lowercase())
-        });
-        let Some(idx) = idx else {
+        let names: Vec<&str> = source.iter().map(|c| c.name.as_str()).collect();
+        let Some((idx, shared)) = source_of(col, columns, &names) else {
             return Err(Error::MissingColumn {
                 column: col.name.clone(),
-                source_column: wanted.to_string(),
+                source_column: source_name(col).to_string(),
             });
         };
-        // Two model columns may read the same source column: clone in that case.
-        let shared = columns
-            .iter()
-            .filter(|c| c.expression.is_none() && source_name(c).to_lowercase() == wanted.to_lowercase())
-            .count()
-            > 1;
         let src = match source.get_mut(idx) {
             Some(s) if shared => s.clone(),
             Some(s) => std::mem::replace(

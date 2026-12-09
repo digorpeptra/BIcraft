@@ -14,10 +14,10 @@
 //! The text edits are `bicraft_data::m::steps`'s: the user's text of the steps left alone is kept
 //! byte for byte. The transforms' M is `bicraft_data::m::transform`'s.
 
-use bicraft_data::Limits;
 use bicraft_data::m::step_names::{self, StepLanguage};
 use bicraft_data::m::steps::{self, Steps};
 use bicraft_data::m::transform::{Aggregate, ColumnType, FilterOp, JoinKind, Literal, Transform};
+use bicraft_data::{DateKind, Limits};
 use serde_json::{Value, json};
 
 use crate::Session;
@@ -425,6 +425,49 @@ pub(crate) fn transform(v: &Value) -> Result<Transform, String> {
     })
 }
 
+/// The comparisons of filter steps on a duration column write `#duration` literals: the model
+/// holds a duration as a number of days, and M refuses a duration compared with a number.
+fn duration_literals(t: &mut Transform, kinds: &[(String, DateKind)]) {
+    let is_duration = |column: &str| {
+        kinds
+            .iter()
+            .any(|(n, k)| *k == DateKind::Duration && n.eq_ignore_ascii_case(column))
+    };
+    let to_duration = |v: &mut Literal| {
+        if let Literal::Number(days) = v
+            && let Some(d) = Literal::duration(*days)
+        {
+            *v = d;
+        }
+    };
+    match t {
+        Transform::FilterRows {
+            column, value, and, ..
+        } if is_duration(column) => {
+            to_duration(value);
+            if let Some((_, v)) = and {
+                to_duration(v);
+            }
+        }
+        Transform::FilterValues { column, values, .. } if is_duration(column) => {
+            for v in values {
+                to_duration(v);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Reads the column types at `at` from its M and writes filter literals on a duration column as
+/// `#duration` (the step the editor inserts reads the step before it).
+fn duration_literals_at(t: &mut Transform, at: &str) {
+    if !matches!(t, Transform::FilterRows { .. } | Transform::FilterValues { .. }) {
+        return;
+    }
+    let a = bicraft_data::m::analyze(at, &limits());
+    duration_literals(t, &a.date_kinds);
+}
+
 /// `query.apply_step`: one transform added after a step.
 pub(crate) fn query_apply_step(s: &Session, p: &Value) -> Result<Value, String> {
     allow(
@@ -441,7 +484,7 @@ pub(crate) fn query_apply_step(s: &Session, p: &Value) -> Result<Value, String> 
     )?;
     let lang = opt_str(p, "ui_language")?.map_or_else(Default::default, StepLanguage::from_tag);
     let (_, name, text) = query_text(s, p)?;
-    let t = transform(p.get("step").ok_or("`step` ({kind, …}) is required")?)?;
+    let mut t = transform(p.get("step").ok_or("`step` ({kind, …}) is required")?)?;
     let st = steps::steps(&text, &limits())?;
     let after = match opt_str(p, "after")? {
         Some(a) => st
@@ -450,6 +493,8 @@ pub(crate) fn query_apply_step(s: &Session, p: &Value) -> Result<Value, String> 
             .ok_or("internal: step index out of range")?,
         None => st.last().ok_or("the query has no steps")?,
     };
+    let at = steps::at_step(&text, &after.name, &limits())?;
+    duration_literals_at(&mut t, &at);
     let step_name = match opt_str(p, "step_name")? {
         Some(n) => {
             steps::check_name(n)?;
@@ -512,7 +557,7 @@ pub(crate) fn query_edit_step(s: &Session, p: &Value) -> Result<Value, String> {
 /// The M of step `step` written from `settings` (`{kind, …}` as `query.apply_step`'s `step`),
 /// reading the step it read: the one its settings name, else the step before it.
 fn from_settings(text: &str, step: &str, settings: &Value) -> Result<String, String> {
-    let t = transform(settings)?;
+    let mut t = transform(settings)?;
     let st = steps::steps(text, &limits())?;
     let i = st
         .find(step)
@@ -530,6 +575,8 @@ fn from_settings(text: &str, step: &str, settings: &Value) -> Result<String, Str
             .name
             .clone(),
     };
+    let at = steps::at_step(text, &input, &limits())?;
+    duration_literals_at(&mut t, &at);
     t.m(&input)
 }
 

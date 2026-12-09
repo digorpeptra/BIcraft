@@ -5,7 +5,9 @@
 //! viewer) then reads.
 //!
 //! - M partitions run in bicraft's Power Query evaluator with the allowed connectors and the
-//!   refresh's start time as the UTC clock; files only under `data_root`.
+//!   refresh's start time as the UTC clock; files only under `data_root`. A table whose query
+//!   fails with an M error is listed with the context of where it starts (G124,
+//!   `m_error_context`), after the query's own message.
 //! - Calculated tables and calculated columns are evaluated by bicraft's DAX evaluator over the
 //!   refreshed tables, in passes (they may depend on each other); one bicraft cannot evaluate is
 //!   listed in `not_computed` and stays unavailable.
@@ -707,7 +709,15 @@ fn refresh_tables(s: &mut Session, p: &Value, schema: bool) -> Result<Value, Str
                     }
                 }
                 Err(e) => {
-                    error = Some(crate::datasrc::describe(&e, root.as_deref()));
+                    // an M error says where it starts (the step, the cell, the value it read):
+                    // only a failing table pays for finding it (G124)
+                    let text = crate::m_error_context::load_failure(
+                        &e,
+                        part.expression.as_deref().unwrap_or_default(),
+                        opts,
+                        root.as_deref(),
+                    );
+                    error = Some(text);
                     break;
                 }
             }

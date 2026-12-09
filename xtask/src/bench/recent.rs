@@ -10,10 +10,18 @@
 //!   `mysql.sql`, the same for MySQL (`cd DIR && mysql --local-infile=1 -D DB < mysql.sql`).
 //! - `run --data DIR [--pg HOST:PORT/DB] [--mysql HOST:PORT/DB] [--runs 5] [--filter TEXT]
 //!   [--json PATH]`: each case in a fresh process (`one`), so its peak memory is its own: one
-//!   untimed warm-up, then `--runs` timed runs, median, minimum and maximum. The PostgreSQL cases
+//!   untimed warm-up, then `--runs` timed runs, median, minimum and maximum; a case fails when a
+//!   timed run is far faster than its warm-up, so did not redo its work (`check_runs` in
+//!   bench.rs), or a refresh loaded no rows. `navigate.excel`, whose process keeps what it
+//!   learnt of the sheet, runs each time in a process of its own. The PostgreSQL cases
 //!   run with `--pg` only, the MySQL ones with `--mysql` only; credentials come from
 //!   `BICRAFT_POSTGRESQL_USER` / `_PASSWORD` and `BICRAFT_MYSQL_USER` / `_PASSWORD`, the
 //!   certificate check from `…_CA_FILE` or `…_TRUST_SERVER_CERTIFICATE`, as for the engine.
+//!   Each case first waits up to `--quiet-wait` minutes (30) for a quiet machine: no compiler,
+//!   linker or test runner running and the CPU under 15 % over 10 s (`bench::wait_quiet`); a case
+//!   that started on a busy machine, or saw a build start, says `BUSY MACHINE` in its note and
+//!   `busy` in its JSON (a DirectQuery case took 20 s beside other agents' builds on
+//!   2026-12-08, 2 s on a quiet machine).
 //!
 //! Every case drives the engine through `Session::execute`, as the CLI, the MCP server and the
 //! app do; only the command (or, for DirectQuery, the snapshot that evaluates the visual) is
@@ -35,9 +43,12 @@ usage: cargo xtask bench recent <step>   (docs/benchmarks.md, Recent features)
                                   from DIR), mysql.sql (load with mysql --local-infile=1 from DIR)
   extra --out DIR                 Ventes.parquet and mysql.sql from an existing DIR/Ventes.csv
   run --data DIR [--pg HOST:PORT/DB] [--mysql HOST:PORT/DB] [--app BIN_DIR] [--runs 5]
-      [--filter TEXT] [--json PATH] [--list]                    every case in a fresh process: warm-up, then medians; --app:
+      [--filter TEXT] [--json PATH] [--quiet-wait MINUTES] [--list]
+                                  every case in a fresh process: warm-up, then medians; --app:
                                   the folder of the release bicraft and bicraft-cli (startup
-                                  cases; startup.pbix opens DIR/bench.pbix)";
+                                  cases; startup.pbix opens DIR/bench.pbix); each case waits up
+                                  to --quiet-wait minutes (30) for a quiet machine, and one run
+                                  beside other builds is marked BUSY MACHINE";
 
 /// The fact's columns and their M types (the engine bench's `Ventes`).
 const VENTES: &[(&str, &str)] = &[
@@ -95,10 +106,21 @@ const CASES: &[(&str, Need)] = &[
     ("export.data.xlsx", Need::Files),
     ("export.data.measure", Need::Files),
     ("export.data.measure_sorted", Need::Files),
+    ("export.data.measure_iterator", Need::Files),
+    ("export.data.measure_iterator_xlsx", Need::Files),
+    ("export.data.measure_conditions", Need::Files),
+    ("export.data.measure_time", Need::Files),
+    ("export.data.measure_time_crossed", Need::Files),
+    ("export.data.measure_time_sorted", Need::Files),
     ("interact.slicer", Need::Files),
     ("startup.empty", Need::App),
     ("startup.pbix", Need::AppPbix),
 ];
+
+/// The cases whose work the process keeps for the next run, which a fresh session does not
+/// clear: each run is the first one of a process of its own ([`cold_case`]). `navigate.excel`:
+/// the sheet's used range, kept per part's content for the whole process (G138).
+const COLD: &[&str] = &["navigate.excel"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Need {
@@ -447,6 +469,11 @@ fn run(args: &[String]) -> Result<(), String> {
     let app = opt(args, "--app");
     let runs = opt(args, "--runs").unwrap_or("5");
     let filter = opt(args, "--filter").map(str::to_ascii_lowercase);
+    let quiet_wait: u64 = opt(args, "--quiet-wait")
+        .unwrap_or("30")
+        .parse()
+        .map_err(|e| format!("--quiet-wait: {e}"))?;
+    let quiet_wait = std::time::Duration::from_secs(quiet_wait.saturating_mul(60));
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut results = Vec::new();
     for (name, need) in CASES {
@@ -467,26 +494,47 @@ fn run(args: &[String]) -> Result<(), String> {
             eprintln!("{name}: skipped ({why})");
             continue;
         }
-        let mut c = Command::new(&exe);
-        c.args(["bench", "recent", "one", "--case", name, "--runs", runs]);
-        c.arg("--data").arg(&data);
-        if let Some(pg) = pg {
-            c.args(["--pg", pg]);
-        }
-        if let Some(mysql) = mysql {
-            c.args(["--mysql", mysql]);
-        }
-        if let Some(app) = app {
-            c.args(["--app", app]);
-        }
-        let out = c.output().map_err(|e| e.to_string())?;
-        let text = String::from_utf8_lossy(&out.stdout);
-        let v = match text.lines().last().map(serde_json::from_str::<Value>) {
-            Some(Ok(v)) => v,
-            _ => {
-                json!({"case": name, "error": format!("{} {}", text.trim(), String::from_utf8_lossy(&out.stderr).trim())})
+        let one = |runs: &str| -> Result<Value, String> {
+            let mut c = Command::new(&exe);
+            c.args(["bench", "recent", "one", "--case", name, "--runs", runs]);
+            c.arg("--data").arg(&data);
+            if let Some(pg) = pg {
+                c.args(["--pg", pg]);
             }
+            if let Some(mysql) = mysql {
+                c.args(["--mysql", mysql]);
+            }
+            if let Some(app) = app {
+                c.args(["--app", app]);
+            }
+            let out = c.output().map_err(|e| e.to_string())?;
+            let text = String::from_utf8_lossy(&out.stdout);
+            Ok(match text.lines().last().map(serde_json::from_str::<Value>) {
+                Some(Ok(v)) => v,
+                _ => {
+                    json!({"case": name, "error": format!("{} {}", text.trim(), String::from_utf8_lossy(&out.stderr).trim())})
+                }
+            })
         };
+        let quiet = crate::bench::wait_quiet(quiet_wait);
+        let mut v = if COLD.contains(name) {
+            cold_case(name, runs, one)?
+        } else {
+            one(runs)?
+        };
+        // a figure taken beside other builds is flagged, never passed for a quiet one
+        let after = crate::bench::builds_running();
+        let busy = match (&quiet, after.is_empty()) {
+            (Err(why), _) => Some(why.clone()),
+            (Ok(_), false) => Some(format!("builds started during the case: {}", after.join(", "))),
+            (Ok(_), true) => None,
+        };
+        v["machine"] = json!(quiet.as_ref().unwrap_or_else(|e| e));
+        if let Some(why) = busy {
+            let note = v["note"].as_str().unwrap_or_default().to_string();
+            v["note"] = json!(format!("BUSY MACHINE ({why}); {note}"));
+            v["busy"] = json!(why);
+        }
         eprintln!("{v}");
         results.push(v);
     }
@@ -515,6 +563,49 @@ fn run(args: &[String]) -> Result<(), String> {
         std::fs::write(path, text).map_err(|e| format!("{path}: {e}"))?;
     }
     Ok(())
+}
+
+/// A [`COLD`] case: `runs` + 1 processes that each time its first run only (`one --runs 0`),
+/// the first process standing for the warm-up; the peak is the largest of the processes'.
+fn cold_case(
+    name: &str,
+    runs: &str,
+    mut one: impl FnMut(&str) -> Result<Value, String>,
+) -> Result<Value, String> {
+    let n: usize = runs.parse().map_err(|e| format!("--runs: {e}"))?;
+    let (mut warm, mut secs, mut peak, mut note) = (None, Vec::new(), None::<f64>, Value::Null);
+    for i in 0..=n.max(1) {
+        let v = one("0")?;
+        let Some(t) = v["warmup_s"].as_f64() else {
+            return Ok(v);
+        };
+        eprintln!("  process {i}: {}", crate::bench::fmt_secs(t));
+        if i == 0 {
+            warm = Some(t);
+        } else {
+            secs.push(t);
+        }
+        if let Some(p) = v["peak_mb"].as_f64() {
+            peak = Some(peak.map_or(p, |q| q.max(p)));
+        }
+        note = v["note"].clone();
+    }
+    let warm = warm.unwrap_or_default();
+    if let Err(e) = crate::bench::check_runs(warm, &secs) {
+        return Ok(json!({"case": name, "error": e}));
+    }
+    secs.sort_by(f64::total_cmp);
+    Ok(json!({
+        "case": name,
+        "runs": secs.len(),
+        "warmup_s": warm,
+        "median_s": secs.get(secs.len() / 2),
+        "min_s": secs.first(),
+        "max_s": secs.last(),
+        "samples_s": secs,
+        "peak_mb": peak,
+        "note": format!("a process per run; {}", note.as_str().unwrap_or("")),
+    }))
 }
 
 /// One case in this process: a warm-up, then the timed runs; prints one JSON line.
@@ -594,10 +685,14 @@ impl Ctx {
     }
 }
 
-/// One warm-up, then `runs` runs of `f`, which returns the seconds it timed and a note.
+/// One warm-up, then `runs` runs of `f`, which returns the seconds it timed and a note; with
+/// `runs` 0, the warm-up alone (a [`COLD`] case's process).
 fn timed(runs: usize, mut f: impl FnMut(usize) -> Result<(f64, String), String>) -> Result<Value, String> {
-    let (warm, _) = f(0)?;
+    let (warm, warm_note) = f(0)?;
     eprintln!("  warm-up {}", crate::bench::fmt_secs(warm));
+    if runs == 0 {
+        return Ok(json!({"runs": 0, "warmup_s": warm, "note": warm_note}));
+    }
     let mut secs = Vec::with_capacity(runs);
     let mut note = String::new();
     for i in 1..=runs.max(1) {
@@ -606,6 +701,7 @@ fn timed(runs: usize, mut f: impl FnMut(usize) -> Result<(f64, String), String>)
         secs.push(t);
         note = n;
     }
+    crate::bench::check_runs(warm, &secs)?;
     secs.sort_by(f64::total_cmp);
     Ok(json!({
         "runs": secs.len(),
@@ -751,6 +847,26 @@ fn star_model(s: &mut Session, ctx: &Ctx, source: &str, magasin: bool) -> Result
         ),
         // sent as `SUM(Quantite * Montant)` in the `GROUP BY` (G141)
         ("Total SUMX", "SUMX(Ventes, Ventes[Quantite] * Ventes[Montant])"),
+        // a filter argument on the fact's own column, which the row-by-row evaluator keeps the
+        // rows of (G142)
+        (
+            "Total grosses",
+            "CALCULATE(SUM(Ventes[Montant]), Ventes[Quantite] >= 2)",
+        ),
+        // a condition on a group's aggregated values, and `RELATED` in an iterator over the
+        // fact, which the row-by-row evaluator streams too (G142)
+        ("Prix moyen si", "IF([Total] > 100, [Total] / [Qte])"),
+        (
+            "Total catalogue",
+            "SUMX(Ventes, Ventes[Quantite] * RELATED(Produit[PrixCatalogue]))",
+        ),
+        // time intelligence over the fact's date column: the general evaluator's values for an
+        // export's first rows (G142)
+        ("Total YTD", "TOTALYTD([Total], Ventes[Date])"),
+        (
+            "Total an passe",
+            "CALCULATE([Total], SAMEPERIODLASTYEAR(Ventes[Date]))",
+        ),
     ] {
         exec(
             s,
@@ -819,6 +935,12 @@ fn run_case(ctx: &Ctx, case: &str, runs: usize) -> Result<Value, String> {
         ["export", "pdf"] => export_pdf(ctx, runs),
         ["export", "data", "measure"] => export_measure(ctx, false, runs),
         ["export", "data", "measure_sorted"] => export_measure(ctx, true, runs),
+        ["export", "data", "measure_iterator"] => export_iterator(ctx, "csv", ITERATORS, runs),
+        ["export", "data", "measure_iterator_xlsx"] => export_iterator(ctx, "xlsx", ITERATORS, runs),
+        ["export", "data", "measure_conditions"] => export_iterator(ctx, "csv", CONDITIONS, runs),
+        ["export", "data", "measure_time"] => export_iterator(ctx, "csv", TIME, runs),
+        ["export", "data", "measure_time_crossed"] => export_general(ctx, false, runs),
+        ["export", "data", "measure_time_sorted"] => export_general(ctx, true, runs),
         ["export", "data", format] => export_data(ctx, format, runs),
         ["interact", "slicer"] => interact_slicer(ctx, runs),
         ["startup", what] => startup(ctx, what, runs),
@@ -853,7 +975,8 @@ fn navigate(ctx: &Ctx, src: &str, runs: usize) -> Result<Value, String> {
     })
 }
 
-/// `model.refresh {tables: [Ventes]}` of a PBIX whose `Ventes` reads `src`.
+/// `model.refresh {tables: [Ventes], full: true}` of a PBIX whose `Ventes` reads `src`: without
+/// `full`, every run after the warm-up would reuse its rows, the source being unchanged (G126).
 fn refresh(ctx: &Ctx, src: &str, runs: usize) -> Result<Value, String> {
     let mut s = Session::new();
     star_model(&mut s, ctx, src, false)?;
@@ -869,8 +992,10 @@ fn refresh(ctx: &Ctx, src: &str, runs: usize) -> Result<Value, String> {
         let (t, r) = time_exec(
             &mut s,
             "model.refresh",
-            json!({"tables": ["Ventes"], "allow_connectors": connectors(src), "data_root": ctx.root()}),
+            json!({"tables": ["Ventes"], "full": true, "allow_connectors": connectors(src),
+                   "data_root": ctx.root()}),
         )?;
+        crate::bench::refreshed_rows(&r, "Ventes")?;
         let rows: Vec<String> = r["tables"]
             .as_array()
             .map(|ts| {
@@ -1220,6 +1345,92 @@ fn export_measure(ctx: &Ctx, sorted: bool, runs: usize) -> Result<Value, String>
         )?;
     }
     let out = ctx.work.join("export.measure.csv");
+    timed(runs, |_| {
+        exec(&mut s, "dax.clear_cache", json!({}))?;
+        let (t, r) = time_exec(
+            &mut s,
+            "visual.export_data",
+            json!({"visual": visual, "page": page, "out": out}),
+        )?;
+        Ok((
+            t,
+            format!(
+                "{} of {} rows written (limit {}), {} bytes",
+                r["rows"], r["total_rows"], r["limit"], r["bytes"]
+            ),
+        ))
+    })
+}
+
+/// An iterator and a `CALCULATE` with a filter argument over the fact (`export_iterator`).
+const ITERATORS: [&str; 2] = ["[Total SUMX]", "[Total grosses]"];
+/// An `IF` over a group's aggregated values and `RELATED` in an iterator (`export_iterator`).
+const CONDITIONS: [&str; 2] = ["[Prix moyen si]", "[Total catalogue]"];
+/// Time intelligence over the fact's date column, which only the general evaluator computes
+/// (`export_iterator`, G142).
+const TIME: [&str; 2] = ["[Total YTD]", "[Total an passe]"];
+
+/// `visual.export_data` to `format` of a table visual of two `measures` over the fact, cold:
+/// `Ventes[Date]`, `Ventes[ClientKey]` and the measures in its own order (about one group per
+/// fact row, G142).
+fn export_iterator(ctx: &Ctx, format: &str, measures: [&str; 2], runs: usize) -> Result<Value, String> {
+    let mut s = Session::new();
+    star_model(&mut s, ctx, "csv", false)?;
+    exec(&mut s, "report.new", json!({}))?;
+    let page = first_page(&s)?;
+    let fields = json!([
+        {"role": "Values", "field": "Ventes[Date]"},
+        {"role": "Values", "field": "Ventes[ClientKey]"},
+        {"role": "Values", "field": measures[0]},
+        {"role": "Values", "field": measures[1]},
+    ]);
+    let visual = add_visual(&mut s, &page, "tableEx", [10, 10, 1200, 700], fields)?;
+    let out = ctx.work.join(format!("export.iterator.{format}"));
+    timed(runs, |_| {
+        exec(&mut s, "dax.clear_cache", json!({}))?;
+        let (t, r) = time_exec(
+            &mut s,
+            "visual.export_data",
+            json!({"visual": visual, "page": page, "out": out, "format": format}),
+        )?;
+        Ok((
+            t,
+            format!(
+                "{} of {} rows written (limit {}), {} bytes",
+                r["rows"], r["total_rows"], r["limit"], r["bytes"]
+            ),
+        ))
+    })
+}
+
+/// `visual.export_data` to CSV of a table visual with a measure only the general evaluator
+/// computes, cold (G142): `crossed`, `Ventes[Date]`, `Produit[Produit]` and `[Total YTD]` in its
+/// own order (each date crossed with each product: the fact's and the dimension's grouping
+/// columns); else `sorted`, `Ventes[ClientKey]`, `[Total]` and `[Total YTD]` sorted by
+/// `[Total]`, largest first.
+fn export_general(ctx: &Ctx, sorted: bool, runs: usize) -> Result<Value, String> {
+    let mut s = Session::new();
+    star_model(&mut s, ctx, "csv", false)?;
+    exec(&mut s, "report.new", json!({}))?;
+    let page = first_page(&s)?;
+    let fields: Vec<&str> = if sorted {
+        vec!["Ventes[ClientKey]", "[Total]", "[Total YTD]"]
+    } else {
+        vec!["Ventes[Date]", "Produit[Produit]", "[Total YTD]"]
+    };
+    let fields: Vec<Value> = fields
+        .into_iter()
+        .map(|f| json!({"role": "Values", "field": f}))
+        .collect();
+    let visual = add_visual(&mut s, &page, "tableEx", [10, 10, 1200, 700], json!(fields))?;
+    if sorted {
+        exec(
+            &mut s,
+            "visual.set_sort",
+            json!({"page": page, "visual": visual, "field": "[Total]", "direction": "desc"}),
+        )?;
+    }
+    let out = ctx.work.join("export.general.csv");
     timed(runs, |_| {
         exec(&mut s, "dax.clear_cache", json!({}))?;
         let (t, r) = time_exec(

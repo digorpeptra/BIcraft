@@ -85,11 +85,11 @@ fn parse_date(s: &str, time: bool) -> Option<(i32, u32, u32, u32, u32, u32)> {
     Some((y, m, d, h, mi, sec))
 }
 
-/// A `{"date": …}` or `{"datetime": …}` literal.
+/// A `{"date": …}`, `{"datetime": …}` or `{"duration": days}` literal.
 pub(crate) fn date_literal(v: &Value, key: &str) -> Result<Literal, String> {
     let bad = || {
         format!(
-            "`{key}` must be text, a number, true/false, null, {{\"date\": \"YYYY-MM-DD\"}} or {{\"datetime\": \"YYYY-MM-DDTHH:MM:SS\"}}"
+            "`{key}` must be text, a number, true/false, null, {{\"date\": \"YYYY-MM-DD\"}}, {{\"datetime\": \"YYYY-MM-DDTHH:MM:SS\"}} or {{\"duration\": days}}"
         )
     };
     let obj = v.as_object().filter(|o| o.len() == 1).ok_or_else(bad)?;
@@ -100,6 +100,10 @@ pub(crate) fn date_literal(v: &Value, key: &str) -> Result<Literal, String> {
     if let Some(d) = obj.get("datetime") {
         let (y, m, d, h, mi, s) = d.as_str().and_then(|s| parse_date(s, true)).ok_or_else(bad)?;
         return Ok(Literal::DateTime(y, m, d, h, mi, s));
+    }
+    if let Some(d) = obj.get("duration") {
+        let days = d.as_f64().filter(|x| x.is_finite()).ok_or_else(bad)?;
+        return Literal::duration(days).ok_or_else(bad);
     }
     Err(bad())
 }

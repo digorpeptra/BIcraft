@@ -4,7 +4,9 @@
 //!
 //! A server's credentials are looked up by its normalized name (host, port, instance), then in
 //! the environment variables `BICRAFT_SQLSERVER_USER` / `BICRAFT_SQLSERVER_PASSWORD`. They are
-//! read when a connection opens. See docs/formats/tds.md and docs/mcp.md, "Get data".
+//! read when a connection opens. Every connector of the session shares the session's pool of
+//! idle connections (`Session::sql_pool`), so the evaluations of a visual log in once. See
+//! docs/formats/tds.md and docs/mcp.md, "Get data".
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -106,10 +108,13 @@ pub(crate) fn connector(s: &Session) -> Result<Arc<SqlServerConnector>, String> 
     };
     let store = s.sql_credentials.clone();
     let sign_ins = s.sign_ins.clone();
-    Ok(Arc::new(SqlServerConnector::new(
-        Arc::new(move |server: &str| credential(&store, &sign_ins, server)),
-        settings,
-    )))
+    Ok(Arc::new(
+        SqlServerConnector::new(
+            Arc::new(move |server: &str| credential(&store, &sign_ins, server)),
+            settings,
+        )
+        .with_pool(s.sql_pool.clone()),
+    ))
 }
 
 /// `source.credentials`: the credentials of a SQL Server for this session.

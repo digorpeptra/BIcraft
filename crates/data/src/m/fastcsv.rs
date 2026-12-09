@@ -99,7 +99,7 @@ pub type Sink<'s> = &'s mut (dyn FnMut(TableData) -> Result<(), Error> + Send);
 
 /// A [`Sink`] also given, with each chunk, the error values each of its columns held (loaded
 /// as blanks).
-pub type CountSink<'s> = &'s mut (dyn FnMut(TableData, &[usize]) -> Result<(), Error> + Send);
+pub type CountSink<'s> = &'s mut (dyn FnMut(crate::Chunk, &[usize]) -> Result<(), Error> + Send);
 
 /// [`try_load`], handing the rows to `sink` region by region when there is one: the table
 /// returned then has the columns and no rows, with the row count beside it. A sink that saw
@@ -759,7 +759,7 @@ impl Loader<'_, '_> {
             self.sunk = self.sunk.saturating_add(1);
             let errors = std::mem::replace(&mut self.errors, vec![0; width]);
             if let Some(sink) = self.sink.as_mut() {
-                sink(chunk, &errors).map_err(Outcome::Fail)?;
+                sink(chunk.into(), &errors).map_err(Outcome::Fail)?;
             }
         }
         let held: usize = self
@@ -846,6 +846,7 @@ impl Loader<'_, '_> {
                 Kind::Time => Some(DateKind::Time),
                 Kind::DateTime => Some(DateKind::DateTime),
                 Kind::DateTimeZone => Some(DateKind::DateTimeZone),
+                Kind::Duration => Some(DateKind::Duration),
                 _ => None,
             })
             .collect();

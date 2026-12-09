@@ -58,6 +58,38 @@ const MAX_MEASURE_DEPTH: usize = 24;
 const MAX_EXPR_DEPTH: usize = 160;
 /// Most candidate rows (group combinations) evaluated for one visual.
 const MAX_CANDIDATES: usize = 20_000;
+/// How a refusal for more candidates than [`MAX_CANDIDATES`] ends (`combos`): an export may then
+/// read its first rows instead ([`first::first_rows`]).
+pub(super) const CANDIDATES_CAP: &str = "combinations of grouping values to evaluate";
+
+/// The refusal of an evaluation past its work or time cap ([`Engine::tick`]): an export may then
+/// read its first rows instead ([`first::first_rows`]).
+pub(super) const WORK_CAP: &str = "the measures need more work than the preview allows";
+
+#[cfg(test)]
+thread_local! {
+    /// Tests lower the candidates cap, so small visuals take the paths past it.
+    static CANDIDATES: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+/// Caps the candidates of the visuals evaluated on this thread at `cap` instead of
+/// [`MAX_CANDIDATES`] (tests).
+#[cfg(test)]
+pub(super) fn set_candidates_cap(cap: Option<usize>) {
+    CANDIDATES.with(|c| c.set(cap));
+}
+
+/// The candidates cap of a visual ([`MAX_CANDIDATES`], lower in some tests).
+fn max_candidates() -> usize {
+    #[cfg(test)]
+    {
+        CANDIDATES.with(Cell::get).unwrap_or(MAX_CANDIDATES)
+    }
+    #[cfg(not(test))]
+    {
+        MAX_CANDIDATES
+    }
+}
 /// Most row visits for one visual.
 const MAX_WORK: u64 = 400_000_000;
 /// Longest time spent on one visual.
@@ -864,6 +896,18 @@ struct Engine<'c, 'a> {
     /// `SUMMARIZECOLUMNS` lists its combinations for measures, and while `CALCULATE`'s filter
     /// arguments are evaluated (Desktop 2.160 groups and filters the unmatched facts there).
     show_hidden_blank: bool,
+    /// Columns whose filters change slowest between the evaluations of this engine (an export's
+    /// leading grouping columns, `preview_eval_first.rs`): a grouped aggregation that must move a
+    /// filter back to its base moves theirs first, so its cached scan serves the next groups too.
+    slow: Vec<ColId>,
+    /// An export evaluates groups of one table's columns one after another (`preview_eval_first.rs`):
+    /// the distinct values of a column in a group's context are read from one scan grouped by
+    /// the group's column ([`Engine::values_by_group`]).
+    group_values: bool,
+    /// The codes of grouping columns an export asks for, each column once (`preview_eval_first.rs`):
+    /// a grouped scan or grouped distinct values by such a column keep those codes' groups only
+    /// ([`storage::Wanted`]).
+    wanted: Vec<storage::Wanted>,
 }
 
 impl Drop for Engine<'_, '_> {
@@ -1054,7 +1098,7 @@ impl<'c, 'a> Engine<'c, 'a> {
             start: Instant::now(),
             max_time: MAX_TIME,
             max_work: MAX_WORK,
-            max_candidates: MAX_CANDIDATES,
+            max_candidates: max_candidates(),
             col_types: HashMap::new(),
             shadow: false,
             // calculation items hold parsed expressions, not shared across threads: per query
@@ -1069,6 +1113,9 @@ impl<'c, 'a> Engine<'c, 'a> {
             mem: mem::QueryMem::default(),
             in_model_measure: 0,
             show_hidden_blank: false,
+            slow: Vec::new(),
+            group_values: false,
+            wanted: Vec::new(),
         }
         .with_store()
     }
@@ -1254,7 +1301,7 @@ impl<'c, 'a> Engine<'c, 'a> {
     fn tick(&mut self, n: usize) -> Result<(), Fail> {
         self.work = self.work.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
         if self.work > self.max_work || self.start.elapsed() > self.max_time {
-            return unsupported("the measures need more work than the preview allows");
+            return unsupported(WORK_CAP);
         }
         if self.ctx.s.is_cancelled() {
             return unsupported(crate::CANCELLED);
@@ -4900,10 +4947,7 @@ impl Engine<'_, '_> {
             };
             let total = candidates.len().saturating_mul(tuples.len());
             if total > self.max_candidates {
-                return unsupported(format!(
-                    "more than {} combinations of grouping values to evaluate",
-                    self.max_candidates
-                ));
+                return unsupported(format!("more than {} {CANDIDATES_CAP}", self.max_candidates));
             }
             // one table holding every grouping column, in order: its tuples are the candidates
             if by_table.len() == 1 && gis.iter().enumerate().all(|(i, g)| i == *g) {
@@ -5340,11 +5384,99 @@ enum Field {
     Agg(Agg, ColId),
 }
 
+/// A visual's fields as the general evaluator reads them ([`visual_fields`]): each field (its
+/// grouping columns in [`Engine::group_cols`]), the visible fields' `data.columns`, and the
+/// model (table, column) of each grouping field.
+type Fields = (Vec<Field>, Vec<Value>, Vec<Option<(String, String)>>);
+
 /// Evaluates a visual like `SUMMARIZECOLUMNS(group columns, outer filters, values…)`, plus the
 /// query's hidden fields.
 pub(super) fn evaluate(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>) -> Result<Grid, Fail> {
-    let model = ctx.model;
     let mut eng = Engine::new(ctx);
+    let (fields, columns_json, group_names) = visual_fields(&mut eng, v, q)?;
+    let shown = v.fields.len();
+    let mut ignored = Vec::new();
+    let base = eng.outer_ctx(q.filters, &mut ignored)?;
+
+    // candidate rows: existing combinations per table among the rows the outer filters leave,
+    // crossed between tables
+    let groups = eng.group_cols.clone();
+    let candidates = eng.combos(&base, &groups, false)?;
+
+    let mut table: Vec<Vec<Out>> = Vec::new();
+    for cand in candidates.iter() {
+        table.extend(candidate_row(
+            &mut eng, &fields, shown, &base, &groups, cand, false,
+        )?);
+    }
+    let is_group: Vec<bool> = fields.iter().map(|f| matches!(f, Field::Group(_))).collect();
+    Ok(Grid {
+        columns: columns_json,
+        is_group,
+        groups: group_names,
+        rows: table,
+        ignored,
+        total: super::Total::All,
+    })
+}
+
+/// The row of candidate `cand` (a code per grouping column of `groups`): each of
+/// `fields` evaluated in the outer context `base` narrowed to the candidate's codes; `None` when
+/// every visible value is blank (the visual drops that row). `held`: some row of the grouping
+/// columns' one table holds the candidate under `base` (an export's group,
+/// `preview_eval_first.rs`), so their distinct values in its context are its codes.
+fn candidate_row(
+    eng: &mut Engine<'_, '_>,
+    fields: &[Field],
+    shown: usize,
+    base: &FCtx,
+    groups: &[ColId],
+    cand: &[u32],
+    held: bool,
+) -> Result<Option<Vec<Out>>, Fail> {
+    let has_values = fields.iter().take(shown).any(|f| !matches!(f, Field::Group(_)));
+    let env = Env::new();
+    let mut fc = base.child();
+    for (c, code) in groups.iter().zip(cand) {
+        fc.filters.push(eng.codes_filter(*c, &[*code])?);
+    }
+    if held {
+        let known: Vec<(ColId, u32)> = groups.iter().copied().zip(cand.iter().copied()).collect();
+        eng.seed_values(&fc, &known)?;
+    }
+    let scope = Scope {
+        fc: &fc,
+        rc: &[],
+        env: &env,
+        depth: 0,
+        mdepth: 0,
+    };
+    let mut row = Vec::with_capacity(fields.len());
+    let mut any_value = false;
+    for (i, f) in fields.iter().enumerate() {
+        let cell = match f {
+            Field::Group(gi) => {
+                let c = groups.get(*gi).copied().unwrap_or(0);
+                let code = cand.get(*gi).copied().unwrap_or(0);
+                eng.value_of_code(c, code)?.out()
+            }
+            Field::Measure(def) => eng.eval_measure(def, &scope)?.out(),
+            Field::Agg(agg, c) => eng.aggregate(*agg, *c, &fc)?.out(),
+        };
+        if i < shown && !matches!(f, Field::Group(_)) {
+            any_value |= cell != Out::Blank;
+        }
+        row.push(cell);
+    }
+    if has_values && !any_value && !groups.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(row))
+}
+
+/// The fields of visual `v` and the query's hidden ones, read for the general evaluator.
+fn visual_fields(eng: &mut Engine<'_, '_>, v: &Visual, q: &Query<'_>) -> Result<Fields, Fail> {
+    let model = eng.model;
     let mut fields: Vec<Field> = Vec::new();
     let mut columns_json = Vec::new();
     let mut group_names: Vec<Option<(String, String)>> = Vec::new();
@@ -5436,61 +5568,7 @@ pub(super) fn evaluate(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>) -> Result<G
         group_names.push(group_name);
         fields.push(field);
     }
-
-    let mut ignored = Vec::new();
-    let base = eng.outer_ctx(q.filters, &mut ignored)?;
-
-    // candidate rows: existing combinations per table among the rows the outer filters leave,
-    // crossed between tables
-    let groups = eng.group_cols.clone();
-    let candidates = eng.combos(&base, &groups, false)?;
-
-    let has_values = fields.iter().take(shown).any(|f| !matches!(f, Field::Group(_)));
-    let env = Env::new();
-    let mut table: Vec<Vec<Out>> = Vec::new();
-    for cand in candidates.iter() {
-        let mut fc = base.child();
-        for (c, code) in groups.iter().zip(cand) {
-            fc.filters.push(eng.codes_filter(*c, &[*code])?);
-        }
-        let scope = Scope {
-            fc: &fc,
-            rc: &[],
-            env: &env,
-            depth: 0,
-            mdepth: 0,
-        };
-        let mut row = Vec::with_capacity(fields.len());
-        let mut any_value = false;
-        for (i, f) in fields.iter().enumerate() {
-            let cell = match f {
-                Field::Group(gi) => {
-                    let c = groups.get(*gi).copied().unwrap_or(0);
-                    let code = cand.get(*gi).copied().unwrap_or(0);
-                    eng.value_of_code(c, code)?.out()
-                }
-                Field::Measure(def) => eng.eval_measure(def, &scope)?.out(),
-                Field::Agg(agg, c) => eng.aggregate(*agg, *c, &fc)?.out(),
-            };
-            if i < shown && !matches!(f, Field::Group(_)) {
-                any_value |= cell != Out::Blank;
-            }
-            row.push(cell);
-        }
-        if has_values && !any_value && !groups.is_empty() {
-            continue;
-        }
-        table.push(row);
-    }
-    let is_group: Vec<bool> = fields.iter().map(|f| matches!(f, Field::Group(_))).collect();
-    Ok(Grid {
-        columns: columns_json,
-        is_group,
-        groups: group_names,
-        rows: table,
-        ignored,
-        total: super::Total::All,
-    })
+    Ok((fields, columns_json, group_names))
 }
 
 /// The grand-total row of a table visual: each visible value field evaluated in the visual's
@@ -5545,6 +5623,9 @@ pub(super) fn values_in(ctx: &mut Ctx<'_>, fields: &[FieldRef], filters: &[Item]
     }
     Ok(out)
 }
+
+#[path = "preview_eval_first.rs"]
+pub(super) mod first;
 
 #[path = "preview_eval_struct.rs"]
 pub(crate) mod structural;

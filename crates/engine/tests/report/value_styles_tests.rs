@@ -861,3 +861,265 @@ fn icon_measures_are_drawn_in_table_cells() {
         "the measure's images: {more} (icons alone {icons})"
     );
 }
+
+/// Saves `s` as a PBIP project and as a PBIX, and returns a session opened from each.
+fn reopened(s: &mut Session, dir: &TempDir) -> Vec<(String, Session)> {
+    run(s, "project.new", json!({"dir": dir.path(), "name": "Styles"}));
+    let pbix = dir.join("Styles.pbix");
+    run(s, "file.save_as", json!({"path": pbix}));
+    [dir.join("Styles.pbip"), pbix]
+        .into_iter()
+        .map(|path| {
+            let mut t = Session::new();
+            run(&mut t, "file.open", json!({"path": path}));
+            (path.display().to_string(), t)
+        })
+        .collect()
+}
+
+/// The generated measures of the model: (name, attribute, the column its annotation names).
+fn generated(s: &Session) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    for t in &s.model.as_ref().unwrap().tables {
+        for m in &t.measures {
+            if let Some(a) = m.annotations.iter().find(|a| a.name == "BIcraft_ValueStylesOf") {
+                let doc: Value = serde_json::from_str(&a.value).unwrap();
+                out.push((
+                    m.name.clone(),
+                    doc["attribute"].as_str().unwrap_or_default().to_string(),
+                    doc["column"].as_str().unwrap_or_default().to_string(),
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// A chart whose category has more than 500 values takes its colours from a hidden generated
+/// measure as a "Field value" data colour, where its type takes one (a column chart); a pie,
+/// whose data colours take no field-value format, is skipped with the reason.
+#[test]
+fn a_chart_past_500_categories_takes_a_colour_measure() {
+    let mut s = session();
+    run(
+        &mut s,
+        "table.import",
+        json!({"name": "Codes", "m": "let Source = #table(type table [Code = text, Amount = Int64.Type], \
+                List.Transform({1..600}, each {\"C\" & Text.From(_), _})) in Source"}),
+    );
+    run(
+        &mut s,
+        "measure.add",
+        json!({"table": "Codes", "name": "Code total", "expression": "SUM(Codes[Amount])"}),
+    );
+    let fields =
+        json!([{"role": "Category", "field": "Codes[Code]"}, {"role": "Y", "field": "[Code total]"}]);
+    let chart = add(&mut s, "clusteredColumnChart", fields.clone());
+    let pie = add(&mut s, "pieChart", fields);
+    let out = run(
+        &mut s,
+        "column.set_value_styles",
+        json!({"table": "Codes", "column": "Code", "styles": {
+            "rules": [{"when": {"starts_with": "C1"}, "style": {"color": "#AA0000"}}],
+            "fallback": {"color": "#0000AA"}}}),
+    );
+    let colour = out["measures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["attribute"] == "color")
+        .and_then(|m| m["measure"].as_str())
+        .unwrap_or_else(|| panic!("no colour measure: {out}"))
+        .to_string();
+    let has_cf = |s: &mut Session| {
+        props(s, &chart)["conditional"].as_array().is_some_and(|l| {
+            l.iter().any(|c| {
+                c["target"] == "data_color" && c["rule"]["field_value"]["field"] == format!("[{colour}]")
+            })
+        })
+    };
+    assert!(has_cf(&mut s), "{}", props(&mut s, &chart));
+    assert!(
+        value_colors(&mut s, &chart).is_empty(),
+        "no per-value colours past the cap"
+    );
+    assert_eq!(
+        run(&mut s, "measure.get", json!({"name": colour}))["hidden"],
+        true
+    );
+    let q = run(
+        &mut s,
+        "dax.evaluate",
+        json!({"query": format!("EVALUATE ROW(\"a\", CALCULATE([{colour}], Codes[Code] = \"C17\"), \
+                                 \"b\", CALCULATE([{colour}], Codes[Code] = \"C250\"))")}),
+    );
+    let rows = q["results"][0]["rows"].to_string();
+    assert!(rows.contains("#AA0000") && rows.contains("#0000AA"), "{q}");
+    // the pie keeps its colours: skipped with the reason
+    let skipped = out["skipped"].as_array().unwrap();
+    assert!(
+        skipped.iter().any(|x| x["visual"] == pie.as_str()
+            && x["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("500") && r.contains("field-value"))),
+        "{out}"
+    );
+    assert!(value_colors(&mut s, &pie).is_empty());
+    // applying again changes nothing and makes no second measure
+    let again = run(&mut s, "model.apply_value_styles", json!({}));
+    assert_eq!(again["changed"], false, "{again}");
+    assert_eq!(generated(&s).iter().filter(|g| g.1 == "color").count(), 1);
+    // what was written survives PBIP and PBIX
+    let dir = TempDir::new("value-styles-cap");
+    for (path, mut t) in reopened(&mut s, &dir) {
+        assert!(has_cf(&mut t), "{path}");
+        assert_eq!(
+            generated(&t).iter().filter(|g| g.1 == "color").count(),
+            1,
+            "{path}"
+        );
+    }
+}
+
+/// The `dataPoint.fill` of `value` in a visual's objects.
+fn fill_of(s: &Session, visual: &str, value: &str) -> Value {
+    let v = s.report.as_ref().unwrap().pages[0]
+        .visuals
+        .iter()
+        .find(|v| v.name == visual)
+        .unwrap();
+    v.visual_extra["objects"]["dataPoint"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|e| e["selector"].to_string().contains(&format!("'{value}'")))
+        .map(|e| e["properties"]["fill"].clone())
+        .unwrap_or(Value::Null)
+}
+
+/// A theme colour in a style follows the theme: a chart refers to the theme's colour, and a theme
+/// change rewrites the generated measures, in the theme command's undo step.
+#[test]
+fn theme_colours_follow_the_theme() {
+    let mut s = session();
+    let chart = add(
+        &mut s,
+        "clusteredColumnChart",
+        json!([{"role": "Category", "field": "Sales[Region]"}, {"role": "Y", "field": "[Total]"}]),
+    );
+    let p = page(&s);
+    run(
+        &mut s,
+        "visual.add",
+        json!({"page": p, "visual_type": "tableEx", "x": 500, "y": 0, "width": 300, "height": 300,
+               "fields": [{"role": "Values", "field": "Sales[Region]"}]}),
+    );
+    let out = set(
+        &mut s,
+        "Region",
+        json!({"rules": [{"when": {"equals": "South"}, "style": {"color": {"theme": 3}}}]}),
+    );
+    let bg = out["measures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["attribute"] == "background")
+        .and_then(|m| m["measure"].as_str())
+        .unwrap_or_else(|| panic!("{out}"))
+        .to_string();
+    // the chart refers to the theme's third data colour (swatch 4), not to its value
+    let fill = fill_of(&s, &chart, "South");
+    assert_eq!(
+        fill["solid"]["color"]["expr"]["ThemeDataColor"]["ColorId"], 4,
+        "{fill}"
+    );
+    let dax = |s: &mut Session| run(s, "measure.get", json!({"name": bg}))["expression"].to_string();
+    // the chart's colours as the renderer gets them
+    let drawn = |s: &Session| {
+        let snap = s.snapshot();
+        snap["report"]["pages"][0]["visuals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["name"] == chart.as_str())
+            .map(|v| v["format"]["series_colors"].to_string())
+            .unwrap_or_default()
+    };
+    let before = dax(&mut s);
+    assert!(!before.contains("#108080"));
+    // a new theme: the measure gives the new colour, and BIcraft draws the chart's bar in it
+    let theme = run(
+        &mut s,
+        "theme.set_colors",
+        json!({"data_colors": ["#111111", "#222222", "#108080", "#444444"]}),
+    );
+    assert!(dax(&mut s).contains("#108080"), "{theme}");
+    assert_eq!(fill_of(&s, &chart, "South"), fill, "the chart's reference stays");
+    assert!(drawn(&s).contains("#108080"), "{}", drawn(&s));
+    // one undo takes the theme and the measure's colours back together
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(dax(&mut s), before);
+    run(&mut s, "edit.redo", json!({}));
+    // the reference survives PBIP and PBIX
+    let dir = TempDir::new("value-styles-theme");
+    for (path, t) in reopened(&mut s, &dir) {
+        assert_eq!(fill_of(&t, &chart, "South"), fill, "{path}");
+    }
+}
+
+/// A renamed column's generated measures follow it, renamed with it, and are never made twice;
+/// a rename BIcraft did not see (the lineage tag kept, as another tool keeps it) finds them too.
+#[test]
+fn a_renamed_column_keeps_its_generated_measures() {
+    let mut s = session();
+    let table = add(
+        &mut s,
+        "tableEx",
+        json!([{"role": "Values", "field": "Sales[Region]"}, {"role": "Values", "field": "[Total]"}]),
+    );
+    set(&mut s, "Region", region_styles());
+    let count = |s: &Session, attr: &str| generated(s).iter().filter(|g| g.1 == attr).count();
+    assert_eq!(count(&s, "background"), 1);
+    run(
+        &mut s,
+        "column.rename",
+        json!({"table": "Sales", "name": "Region", "new_name": "Area", "update_report": true}),
+    );
+    let names: Vec<String> = generated(&s).into_iter().map(|g| g.0).collect();
+    assert!(names.iter().any(|n| n == "Area value background"), "{names:?}");
+    assert!(!names.iter().any(|n| n.starts_with("Region ")), "{names:?}");
+    assert!(generated(&s).iter().all(|g| g.2 == "Area"), "{:?}", generated(&s));
+    // the table's format reads the renamed measure
+    let cf = props(&mut s, &table)["conditional"].to_string();
+    assert!(cf.contains("[Area value background]"), "{cf}");
+    // applying again makes none twice
+    let again = run(&mut s, "model.apply_value_styles", json!({}));
+    assert!(!again["measures"].to_string().contains("created"), "{again}");
+    assert_eq!(count(&s, "background"), 1);
+    // a rename BIcraft did not see: the column keeps its lineage tag
+    {
+        let m = s.model.as_mut().unwrap();
+        let c = m.tables[0].columns.iter_mut().find(|c| c.name == "Area").unwrap();
+        assert!(c.lineage_tag.is_some());
+        c.name = "Zone".into();
+    }
+    let p = page(&s);
+    let out = run(
+        &mut s,
+        "visual.add",
+        json!({"page": p, "visual_type": "tableEx", "x": 500, "y": 0, "width": 300, "height": 300,
+               "fields": [{"role": "Values", "field": "Sales[Zone]"}]}),
+    );
+    assert!(
+        out["value_styles"]["applied"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()),
+        "{out}"
+    );
+    assert!(
+        !out["value_styles"]["measures"].to_string().contains("created"),
+        "{out}"
+    );
+    assert_eq!(count(&s, "background"), 1);
+    assert!(generated(&s).iter().all(|g| g.2 == "Zone"), "{:?}", generated(&s));
+}

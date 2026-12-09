@@ -17,6 +17,7 @@ use super::value::{
 use crate::Error;
 
 mod prefix;
+mod stream;
 
 pub(crate) const MS_PER_DAY: i64 = 86_400_000;
 

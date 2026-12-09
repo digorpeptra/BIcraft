@@ -162,3 +162,39 @@ fn the_navigator_lists_a_parquet_file_without_a_type_step() {
     let d = super::load_m_with(&items[0].m, &opts).unwrap();
     assert_eq!(d.row_count(), 3);
 }
+
+/// A text column whose pages are plain (no dictionary page) loads text row by row from the
+/// column's bytes, and a decimal wider than 128 bits falls back to the evaluator's double: the
+/// fast path's table is `Table.Buffer`'s.
+#[test]
+fn plain_text_and_a_wide_decimal_load_as_the_evaluator_makes_them() {
+    let rows = 300;
+    let text: Vec<Option<String>> = (0..rows)
+        .map(|i| (i % 5 != 0).then(|| format!("value {i}")))
+        .collect();
+    let text: Vec<Option<&str>> = text.iter().map(Option::as_deref).collect();
+    // 20 big-endian bytes: more than 128 bits, so the value is a double at scale 2
+    let wide: Vec<Option<Vec<u8>>> = (0..rows)
+        .map(|i| {
+            let mut b = vec![0xFFu8; 20];
+            b[19] = i as u8;
+            Some(b)
+        })
+        .collect();
+    let bytes = File::new()
+        .group_rows(64)
+        .page_rows(32)
+        .column(C::text("T", text))
+        .column(C::fixed("D", 20, wide).converted_decimal(2, 38))
+        .to_bytes();
+    let (_dir, opts, p) = setup(&bytes);
+    let doc = format!("Parquet.Document(File.Contents(\"{p}\"))");
+    let fast = super::load_m_with(&doc, &opts).unwrap();
+    let general = super::load_m_with(&format!("Table.Buffer({doc})"), &opts).unwrap();
+    assert_eq!(fast, general);
+    assert_eq!(fast.row_count(), rows);
+    assert_eq!(texts(&fast, "T")[4], "value 4");
+    assert_eq!(fast.column("T").unwrap().values[0], CellValue::Null);
+    // the wide decimal is a double, as the evaluator loads it
+    assert!(matches!(fast.column("D").unwrap().values[0], CellValue::Real(_)));
+}

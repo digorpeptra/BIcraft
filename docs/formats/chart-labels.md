@@ -3,8 +3,11 @@
 Sources: black-box captures of Power BI Desktop 2.160.1151.0 (Store edition, French UI) on
 2026-12-04 (`tools/render-oracle/capture.ps1`), of reports copied from BIcraft's own templates,
 whose data is invented, with one visual drawn in several variants per page; what was read is the
-drawn page and the text nodes of the report canvas (font size, fill, box). The general label
-rules BIcraft draws are in [render.md](../render.md) ("Data labels").
+drawn page and the text nodes of the report canvas (font size, fill, box). The sections dated
+2026-12-08 come from Power BI Desktop 2.160.1233.0 (Store edition, French UI, updated by the Store
+since the earlier sessions) opening synthetic reports BIcraft wrote from its own invented data
+(four reports of two to six pages, one rule per visual). The general label rules BIcraft draws are
+in [render.md](../render.md) ("Data labels").
 
 ## Stacked charts have no position outside the segments
 
@@ -27,6 +30,20 @@ To label every step of such a chart, give the total series a label colour that r
 (white on black) and keep the segments at least a line of text high, or use the waterfall chart
 type; `OutsideEnd` cannot be asked of a stacked chart.
 
+## A stacked segment needs its label's text box
+
+A third session the same day (Desktop 2.160.1151.0, synthetic stacked columns, and the final
+check of the templates) drew a stacked segment's label when the segment was at least the
+label's text box high: about 1.0 times the font size in Desktop's default label font and 1.3
+times in Segoe UI. The people template's 14 px segment with 12 px Segoe UI labels had none, as
+the finance bridge chart's 13 px one above (Segoe UI labels too). BIcraft applies this per font
+to stacked columns (`axes::min_segment` in `crates/render/src/axes.rs`): 1.3 times the size
+when the first family of the labels' `fontFamily` is Segoe UI (`Segoe UI…`, `wf_segoe-ui_…`),
+1.0 times for every other font and when none is set. Fonts other than these two were not
+compared; giving them the default font's rule is BIcraft's choice. Before, BIcraft used 0.85 of
+a Segoe UI line (1.12 times the size) for every font. Clustered columns keep that rule, and
+horizontal stacked bars their own (the label must fit the segment's length).
+
 ## Inside labels keep a margin to the column's edges
 
 The plant template's clustered column chart (676 × 210 px, three measures by four lines, labels
@@ -42,9 +59,12 @@ The plant template's clustered column chart (676 × 210 px, three measures by fo
 | 560 px wide, 6 pt | 27 px | "88,5%", 21 px | "88,…" |
 | 350 px wide | 17 px | "88,5%" | "…" |
 
-So a label inside a column gets the column's width less a margin of between 6.4 and 11 px (both
-sides together), and is cut with an ellipsis when longer. BIcraft keeps 8 px (`INSIDE_MARGIN` in
-`crates/render/src/charts.rs`; before, 2 px, so it drew the labels whole). For the labels to fit,
+So a label inside a column gets the column's width less a margin of more than 6.4 px (both
+sides together), and is cut with an ellipsis when longer. The final check of the templates the
+same day bounds it from above: the people template's stacked columns, 20.2 px wide, drew their
+two-digit labels (12.9 px at 9 pt Segoe UI) whole, so the margin is at most 7.2 px. BIcraft
+keeps 7 px (`INSIDE_MARGIN` in `crates/render/src/charts.rs`; 2 px at first, so it drew the
+plant labels whole, then 8 px until 2026-12-08, so it cut the people labels to "…"). For the labels to fit,
 the template needs columns about 8 px wider than the label: a wider visual, fewer decimals
 (`labels.labelPrecision` 0), or a smaller `labels.fontSize`; the font size alone did not help in
 these columns.
@@ -97,3 +117,102 @@ French builds differ because the template generator chose a different visual typ
 not because of what BIcraft writes: the per-series selectors are the measures' `queryRef`
 (`Shift.OEE share`), the same in both languages. For dark labels in both languages, the template
 needs the stacked `barChart` form the French build uses (value axis `start` 0, `end` 1).
+
+## Inside labels are white unless a colour is set (2026-12-08)
+
+Four stacked column charts and a stacked bar chart, ten series each with their own fill and data
+labels on, no label colour set: Desktop 2.160.1233.0 drew every inside label white (text node
+fill `rgb(255, 255, 255)`), on dark fills and on light ones alike, where the white cannot be
+read:
+
+| Fills | Labels drawn |
+|---|---|
+| greens `#00B050`, `#2E7D32`, `#66BB6A`, `#A5D6A7`, `#1B5E20`, `#4CAF50`, `#8BC34A`, `#009E73`, `#3BB273`, `#7FBA00` | white |
+| greys `#808080` to `#B5B5B5`, `#595959` | white |
+| the default theme's colours (`#118DFF`, `#12239E`, `#E66C37`, `#6B007B`, `#E044A7`, `#744EC2`, `#D9B300`, `#D64550`, `#197278`, `#1AAB40`) and `#FF0000`, `#0000FF`, `#FFA500`, `#008080`, `#800080`, `#2196F3`, `#F44336`, `#009688`, `#607D8B`, `#795548` | white |
+| `#E3E3E3`, `#F2F2F2`, `#FFFF00`, `#FFFFFF`, `#D0D0D0`, `#C8E6C9`, `#FFE082`, `#CCCCCC`, `#EEEEEE`, `#FFF59D` | white (unreadable) |
+| ten dark fills (`#000000`, `#1B5E20`, `#12239E` …) with `labels.color` `#333333` for the whole visual | `#333333` (unreadable on the darkest) |
+
+So Desktop applies no contrast rule: an inside label takes the colour the visual or its series
+sets, else white. BIcraft did pick white or ink by contrast with the fill (black on the default
+teal, on greens and on light greys); it now draws the same as Desktop (`axes::inside_color`). For
+a template, set the labels' colour wherever a fill is light: white is what Desktop draws
+otherwise.
+
+## A constant line does not hide the labels it crosses (2026-12-08)
+
+The sales forecast template's "43%" (the "Best case" segment of a stacked `barChart` that a 2 px
+constant line at 100% crosses, left out by Desktop 2.160.1151.0 on 2026-12-04) was looked for on a
+synthetic stacked `barChart` of two measures over five categories (600 × 320 px), a constant line
+at 0.715 crossing the centre of one segment's label, the start of another segment, a third's
+label and nothing in two categories, with `position` `'front'` and `'back'`, with the default
+colours and with the template's (`#595959` segments labelled white, `#B5B5B5` labelled
+`#0A0A0A`). Desktop 2.160.1233.0 drew every label, crossed or not, front or back; in front the
+line runs over the bars and across the labels' glyphs (BIcraft draws labels over lines, R51),
+behind it is hidden by the bars. The constant line is not what left the template's label out;
+what did is not settled.
+
+## Negative bars keep their label outside (2026-12-08)
+
+Clustered bar and column charts of one measure with values from −80 to 100, labels on and off
+(400 × 165 and 400 × 220 px). Desktop 2.160.1233.0 put a negative bar's label outside its end
+(left of a bar, under a column), never inside, and gave the value axis room for it:
+
+| Lowest value (highest 100) | Bars, labels off | Bars, labels on | Columns, labels on |
+|---|---|---|---|
+| −10, −20, −30 | the axis starts at the value, no tick under 0 | room for the label left of the bar | room for the label under the column |
+| −45 | −100 (ticks −100, −50) | | room for the label, no tick under 0 |
+| −50, −60, −80 | −100 (ticks −100, −50) | −100 | −100 |
+
+BIcraft makes the axis nice from the data and moves a negative bar's label inside its end when it
+would cross the plot's edge (R50). The rule that gives Desktop's lower end (the value itself, or
+−100 from about −45 down, where a nice step of 50 would give −50) is not settled, so BIcraft keeps
+its own until more axes are compared.
+
+## Category labels break one by one (2026-12-08)
+
+Column charts of six month names ("Aug 25" … "Sep 25", 10.7 px Segoe UI) from 200 to 400 px
+wide: at 260 px (35 px categories) Desktop 2.160.1233.0 broke "Aug 25", "Dec 25", "Nov 25", "Oct
+25" and "Sep 25" over two lines and kept "Jul 25" (27.6 px) on one; at 200 px (26 px categories)
+it broke all six. So each label breaks only when it does not fit its category; Desktop 2.158 broke
+every label of the axis alike. BIcraft now breaks each label on its own (`axes::cat_labels`).
+
+## Analytics lines are half transparent by default (2026-12-08)
+
+A constant line of `lineColor` `#1D3CF0` without `transparency` was drawn `#8D9DF7` on white and
+`#2A419C` over `#374649` bars: the colour at 50 % opacity. Average and maximum lines of a column
+chart and a line chart's constant line were drawn the same; `transparency` 0 drew `#1D3CF0`
+opaque; a `#A6AEB6` dashed target line came out very light grey. This is the light grey target
+line of the template check of 2026-12-04. BIcraft draws a bar, column, line or combo chart's
+analytics lines at their `transparency`, 50 % when none is set (`LINE_TRANSPARENCY` in
+`crates/render/src/charts.rs`); a scatter chart's lines were not compared and stay opaque. For a
+line that must stand out, set `transparency` 0.
+
+## Line markers per series need a second line (2026-12-08)
+
+`lineStyles.showMarker` in line and combo charts (`lineClusteredColumnComboChart`), Desktop
+2.160.1233.0:
+
+| Entries | Line chart, one measure | Combo, one line | Line chart, two measures | Combo, two lines |
+|---|---|---|---|---|
+| `showMarker` true, no selector | markers | markers | | |
+| `showMarker` true with a `metadata` selector equal to the line's `queryRef` | none | none | markers on that line | markers on that line |
+| `showMarker` true without selector, false with that selector | markers | markers | markers on the other line only | markers on the other line only |
+| `showMarkerByDefault` true, no selector | none | none | | |
+| `showMarkerByDefault` false, `showMarker` true with the selector | none | none | | |
+| `markerShape` `'square'` and `markerSize` 8 with the selector | none | | | |
+
+So a series' `showMarker` counts only when the visual has more than one line; on a visual's only
+line, only the whole visual's entry does. The plant template's pareto (one line, the setting under
+its `metadata` selector) has no markers for that reason; `markers` has no `show` property on a
+combo chart in the visual catalogue. BIcraft draws the same (`axes::line_styles`).
+
+## Value axes write thousands past 2,000 (2026-12-08)
+
+Line charts with highest values 1,200, 1,600, 2,000, 2,500, 3,000, 3,600 and 4,100, the measure
+formatted `#,0`, `0` or with no format string: Desktop 2.160.1233.0 wrote the axes reaching 1,000
+and 2,000 in plain numbers ("1 000", "2 000") and the others in thousands ("0K", "1K", "2K" …
+"4K"), whatever the format string. Its ticks were BIcraft's. BIcraft wrote thousands only from an
+axis of 10,000 (fitted on Desktop 2.158); it now writes them past 2,000 (`fmt::axis_fmt_units`,
+`axes::axis_unit`). Where between 2,000 and 2,500 the switch lies was not measured.
+

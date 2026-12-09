@@ -313,6 +313,176 @@ pub fn fmt_secs(s: f64) -> String {
     }
 }
 
+/// A warm-up shorter than this may be mostly one-time setup, so [`check_runs`] lets it be much
+/// slower than the timed runs.
+const SKIP_CHECK_MIN_WARMUP_S: f64 = 0.25;
+/// A timed run this many times faster than a warm-up of at least [`SKIP_CHECK_MIN_WARMUP_S`] did
+/// not repeat the warm-up's work.
+const SKIP_CHECK_RATIO: f64 = 10.0;
+
+/// Refuses a case whose timed runs did not redo the warm-up's work (a result the warm-up left
+/// cached, a refresh that reused the warm-up's rows): a timed run more than
+/// [`SKIP_CHECK_RATIO`] times faster than a warm-up of at least [`SKIP_CHECK_MIN_WARMUP_S`].
+pub fn check_runs(warmup_s: f64, samples_s: &[f64]) -> Result<(), String> {
+    if warmup_s < SKIP_CHECK_MIN_WARMUP_S {
+        return Ok(());
+    }
+    match samples_s.iter().find(|&&t| t * SKIP_CHECK_RATIO < warmup_s) {
+        Some(&t) => Err(format!(
+            "a timed run took {} after a warm-up of {}: it skipped the warm-up's work, so the \
+             figures would measure nothing",
+            fmt_secs(t),
+            fmt_secs(warmup_s)
+        )),
+        None => Ok(()),
+    }
+}
+
+/// The rows `model.refresh` loaded into `table`, from its result `r`; an error when the refresh
+/// loaded nothing: the file was not written, or the table's rows were reused from an earlier
+/// refresh or are missing from the result.
+pub fn refreshed_rows(r: &Value, table: &str) -> Result<u64, String> {
+    if r["written"] == false {
+        return Err(format!("model.refresh wrote nothing: {r}"));
+    }
+    if r["reused"]
+        .as_array()
+        .is_some_and(|ts| ts.iter().any(|t| t == table))
+    {
+        return Err(format!("model.refresh reused the earlier rows of {table}: {r}"));
+    }
+    r["tables"]
+        .as_array()
+        .and_then(|ts| ts.iter().find(|t| t["table"] == table))
+        .and_then(|t| t["rows"].as_u64())
+        .filter(|&n| n > 0)
+        .ok_or_else(|| format!("model.refresh loaded no rows into {table}: {r}"))
+}
+
+/// Processes that mean a build or a test run shares the machine (`cargo` itself is left out: it
+/// may be the parent of the bench).
+const BUSY_PROCESSES: &[&str] = &[
+    "rustc",
+    "link",
+    "lld-link",
+    "rust-lld",
+    "clippy-driver",
+    "cargo-nextest",
+];
+/// The whole machine's CPU load, in percent, under which a case may start (docs/benchmarks.md,
+/// *Recent features*, the method).
+const QUIET_CPU_PERCENT: f64 = 15.0;
+
+/// Whether a case may be timed, from the running processes' names and the machine's CPU load
+/// in percent (`None`: not measured): `Ok` with what was seen, `Err` with why the machine is
+/// busy. A case timed while other builds ran is not comparable: on 2026-12-08, a DirectQuery
+/// case took 20 s with other agents' builds and tests on the machine, 2 s on a quiet one.
+pub fn quiet_verdict(running: &[String], cpu_percent: Option<f64>) -> Result<String, String> {
+    let builds: Vec<&str> = BUSY_PROCESSES
+        .iter()
+        .copied()
+        .filter(|b| running.iter().any(|r| r.eq_ignore_ascii_case(b)))
+        .collect();
+    if !builds.is_empty() {
+        return Err(format!("builds running: {}", builds.join(", ")));
+    }
+    match cpu_percent {
+        Some(c) if c >= QUIET_CPU_PERCENT => Err(format!("cpu {c:.0} %")),
+        Some(c) => Ok(format!("quiet: cpu {c:.0} %")),
+        None => Ok("quiet: no build running, cpu load not measured".into()),
+    }
+}
+
+/// The names of the running processes (without `.exe`), lower case.
+pub fn running_processes() -> Vec<String> {
+    if cfg!(windows) {
+        command_line(
+            "powershell.exe",
+            &[
+                "-NoProfile",
+                "-Command",
+                "Get-Process | ForEach-Object { $_.ProcessName }",
+            ],
+        )
+        .map(|s| s.lines().map(|l| l.trim().to_ascii_lowercase()).collect())
+        .unwrap_or_default()
+    } else {
+        std::fs::read_dir("/proc")
+            .map(|d| {
+                d.flatten()
+                    .filter_map(|e| std::fs::read_to_string(e.path().join("comm")).ok())
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// The builds running now ([`BUSY_PROCESSES`]).
+pub fn builds_running() -> Vec<String> {
+    let running = running_processes();
+    BUSY_PROCESSES
+        .iter()
+        .filter(|b| running.iter().any(|r| r == *b))
+        .map(|b| (*b).to_string())
+        .collect()
+}
+
+/// The whole machine's CPU load over about 10 s, in percent.
+fn cpu_load() -> Option<f64> {
+    if cfg!(windows) {
+        // the performance class, not a counter path: counter names are translated
+        let script = "$l = @(); for ($i = 0; $i -lt 5; $i++) { $l += (Get-CimInstance \
+                      Win32_PerfFormattedData_PerfOS_Processor -Filter \"Name='_Total'\").PercentProcessorTime; \
+                      Start-Sleep -Seconds 2 }; ($l | Measure-Object -Average).Average";
+        command_line("powershell.exe", &["-NoProfile", "-Command", script])?
+            .replace(',', ".")
+            .parse()
+            .ok()
+    } else {
+        let sample = || -> Option<(u64, u64)> {
+            let stat = std::fs::read_to_string("/proc/stat").ok()?;
+            let cpu: Vec<u64> = stat
+                .lines()
+                .next()?
+                .split_whitespace()
+                .skip(1)
+                .filter_map(|v| v.parse().ok())
+                .collect();
+            // idle and iowait
+            let idle = cpu.get(3)?.saturating_add(cpu.get(4).copied().unwrap_or(0));
+            Some((cpu.iter().sum(), idle))
+        };
+        let (t0, i0) = sample()?;
+        std::thread::sleep(Duration::from_secs(10));
+        let (t1, i1) = sample()?;
+        let total = t1.checked_sub(t0).filter(|t| *t > 0)?;
+        let busy = total.saturating_sub(i1.saturating_sub(i0));
+        Some(100.0 * busy as f64 / total as f64)
+    }
+}
+
+/// Waits up to `max_wait` for a quiet machine ([`quiet_verdict`]): `Ok` with what was seen, else
+/// `Err` with why it is still busy.
+pub fn wait_quiet(max_wait: Duration) -> Result<String, String> {
+    let start = Instant::now();
+    loop {
+        let builds = builds_running();
+        let verdict = if builds.is_empty() {
+            quiet_verdict(&[], cpu_load())
+        } else {
+            quiet_verdict(&builds, None)
+        };
+        match verdict {
+            Err(why) if start.elapsed() < max_wait => {
+                eprintln!("  waiting for a quiet machine ({why})");
+                std::thread::sleep(Duration::from_secs(20));
+            }
+            v => return v,
+        }
+    }
+}
+
 fn fmt_rate(per_sec: f64) -> String {
     if per_sec >= 1e6 {
         format!("{:.1} M", per_sec / 1e6)
@@ -695,6 +865,48 @@ mod tests {
         f.group("G");
         f.case("ok", 1, || Ok(Work::default()));
         assert!(f.rows.is_empty());
+    }
+
+    #[test]
+    fn timed_runs_that_skip_the_warm_ups_work_fail_the_case() {
+        // the CSV refresh before the fix: the warm-up loaded the rows, the runs reused them
+        assert!(check_runs(8.6, &[0.05, 0.05, 0.06]).is_err());
+        // one run that skipped is enough
+        assert!(check_runs(1.0, &[0.9, 0.05, 1.1]).is_err());
+        // the same work each time, a warmer cache allowed
+        assert!(check_runs(8.6, &[7.9, 8.1, 4.0]).is_ok());
+        // a short warm-up may be mostly one-time setup
+        assert!(check_runs(0.02, &[0.001]).is_ok());
+    }
+
+    #[test]
+    fn a_refresh_that_loaded_nothing_fails_the_case() {
+        // a PBIX refresh after the first: every table reused, the file left as it was
+        let pbix_reused = json!({"format": "pbix", "tables": [], "reused": ["Ventes"], "written": false});
+        assert!(refreshed_rows(&pbix_reused, "Ventes").is_err());
+        // a project's refresh lists the reused table with its rows
+        let project_reused = json!({"tables": [{"table": "Ventes", "rows": 200000, "reused": true}],
+                                    "reused": ["Ventes"], "written": true});
+        assert!(refreshed_rows(&project_reused, "Ventes").is_err());
+        let empty = json!({"tables": [{"table": "Ventes", "rows": 0}], "reused": [], "written": true});
+        assert!(refreshed_rows(&empty, "Ventes").is_err());
+        let other = json!({"tables": [{"table": "Produit", "rows": 1000}], "reused": [], "written": true});
+        assert!(refreshed_rows(&other, "Ventes").is_err());
+        let loaded = json!({"format": "pbix", "tables": [{"table": "Ventes", "rows": 200000}],
+                            "reused": [], "written": true});
+        assert_eq!(refreshed_rows(&loaded, "Ventes"), Ok(200000));
+    }
+
+    #[test]
+    fn a_busy_machine_is_not_quiet() {
+        let names = |n: &[&str]| n.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        // another agent's build, whatever the load seen
+        assert!(quiet_verdict(&names(&["explorer", "rustc", "cargo"]), Some(2.0)).is_err());
+        assert!(quiet_verdict(&names(&["Cargo-Nextest"]), None).is_err());
+        // its tests, no compiler left: the load
+        assert!(quiet_verdict(&names(&["bicraft_engine-1a2b", "cargo"]), Some(85.0)).is_err());
+        // the bench's own parent `cargo run`, a quiet machine
+        assert!(quiet_verdict(&names(&["cargo", "xtask"]), Some(3.0)).is_ok());
     }
 
     #[test]

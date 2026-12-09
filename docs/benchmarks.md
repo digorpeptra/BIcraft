@@ -693,7 +693,11 @@ cargo run --release -p xtask --features bench -- bench recent run --data DIR \
   the median, with the fastest and slowest run. Only the command is timed, not its setup. Peak
   is the process's peak working set. Each case started only when no build ran and the
   machine's CPU load stayed under 15 % for 10 s (measured on 2026-12-02 in the evening, no other
-  agent working).
+  agent working). Since 2026-12-08 a refresh case refreshes with `full: true`, and a case fails
+  when its timed runs skip the warm-up's work (*After G139 (2026-12-07)*). Since 2026-12-08 the
+  bench itself waits for that quiet machine before each case (`--quiet-wait`, 30 minutes at
+  most) and marks a case that ran beside a build `BUSY MACHINE` (*DirectQuery on a busy
+  machine (2026-12-08)*).
 - **Machine.** The laptop of [Machine](#machine) (20 threads), Windows 11, release build
   (rustc 1.99.0). The databases run in WSL2 (Ubuntu) on the same machine and are reached over
   loopback with TLS; their timings include the server's work.
@@ -789,6 +793,24 @@ rows statement the visual sent before, `SELECT "ProduitKey", "Quantite", "Montan
 (`SUMX(Ventes, IF(Ventes[Quantite] >= 0, Ventes[Montant]))`); neither has been run through
 BIcraft yet.
 
+**After G141, row expressions sent (2026-12-08).** An iterator over a sum, difference,
+negation or constant of the fact's columns, a `RELATED` column of a many-to-one dimension of the
+same connection, or `FILTER(fact, …)` of comparisons, `IN` lists and `&&` is now sent in the
+`GROUP BY` to PostgreSQL and MySQL (the condition as `CASE WHEN … THEN … END` inside the
+aggregate). The bench's measures are not among the new shapes, so their statements did not
+change: the run checks that nothing slowed down. Through BIcraft with the bench role on
+`bench_10m` (10 M rows), 3 runs, medians, indicative, on the commit before the change and after:
+
+| Case | Before | After | Peak (after) |
+|---|---:|---:|---:|
+| `dq.pg.grouped` | 20.18 s (20.16–20.33 s) | 20.17 s (20.07–20.21 s) | 35 MB |
+| `dq.pg.sumx` | 20.52 s (20.52–20.62 s) | 20.49 s (20.41–20.56 s) | 48 MB |
+| `dq.pg.rows` | 12.44 s (12.36–12.48 s) | 12.99 s (12.81–13.06 s) | 812 MB |
+
+The grouped visuals take about 20 s here against 1.58 s on 2026-12-02: their statement reported
+5.4–5.7 s and the rest is not explained yet (G141, Left); the rows case reads its dimension's
+1,000 rows in 2.1 s.
+
 ### Budgets
 
 The targets BIcraft sets itself for these cases: a person waits at the screen, so a common
@@ -803,15 +825,15 @@ step stays within a second or two at 1 M rows and within seconds at 10 M. Status
 | Refresh 1 M rows from a file | 2 s | CSV 0.72 s, Parquet 1.73 s, JSON 5.13 s, Excel 6.99 s (2026-12-03, indicative: JSON 0.98 s, Excel 1.32 s) | met (since G137) | |
 | Refresh from Parquet, against CSV at the same size | no slower | ×2.4 slower (its load ×4.4) | over | G136 |
 | Refresh 10 M rows from Parquet (288 MB) | runs | refused | refused | G135 |
-| Refresh 10 M rows from a database | 15 s, 2 GB | PostgreSQL 28.0 s 4.71 GB, MySQL 23.3 s 3.68 GB (2026-12-03, indicative: 21.3 s and 21.6 s, 1.28 GB) | over | G139 |
+| Refresh 10 M rows from a database | 15 s, 2 GB | PostgreSQL 28.0 s 4.71 GB, MySQL 23.3 s 3.68 GB (2026-12-07, indicative: 11.0 s and 12.8 s, 1.27 GB) | met (since G139) | |
 | Editor step preview (first or edited step) | 0.5 s | 0.03–0.12 s | met | |
-| Editor last-step preview after a sort, 1 M rows | 1 s | CSV 5.08 s, PostgreSQL 6.72 s | over | G140 |
-| Editor last-step preview after a sort, 10 M rows | 5 s | PostgreSQL 75.0 s, 5.64 GB | over | G140 |
-| Full column profile, 1 M / 10 M rows | 2 s / 15 s | 3.18–4.63 s / 33.9 s | over | G140 |
-| DirectQuery visual grouped at the source, 10 M rows | 2 s | 1.58 s | met (since the fix) | |
-| DirectQuery visual with its rows read back, 10 M rows | 5 s | 22.2 s, 2.71 GB (2026-12-03, indicative: 8.25 s, 0.80 GB; a `SUMX` of a product is grouped at the source since 2026-12-03) | over | G141 |
-| Export data (30,000 rows) of a 1 M-row table | 1 s | CSV 2.04 s, XLSX 3.08 s (2026-12-03, indicative: CSV 0.28 s, XLSX 1.72 s; with a measure 0.20 s) | over | G142 |
-| Export data of a 10 M-row table | runs | refused (2026-12-03, indicative: CSV 0.92 s; with a measure 1.08 s) | refused | G142 |
+| Editor last-step preview after a sort, 1 M rows | 1 s | CSV 5.08 s, PostgreSQL 6.72 s (2026-12-06, indicative: CSV 4.36 s, 177 MB) | over | G140 |
+| Editor last-step preview after a sort, 10 M rows | 5 s | PostgreSQL 75.0 s, 5.64 GB (2026-12-06, indicative: CSV 44.9 s, 173 MB) | over | G140 |
+| Full column profile, 1 M / 10 M rows | 2 s / 15 s | 3.18–4.63 s / 33.9 s (a database query streams since 2026-12-06) | over | G140 |
+| DirectQuery visual grouped at the source, 10 M rows | 2 s | 1.58 s (2026-12-08, indicative: 1.16 s, connections reused) | met (since the fix) | |
+| DirectQuery visual with its rows read back, 10 M rows | 5 s | 22.2 s, 2.71 GB (2026-12-03, indicative: 8.25 s, 0.80 GB; 2026-12-08: 12.99 s, 0.81 GB, then 4.17 s, 0.24 GB with the rows coded as they stream; a `SUMX` of a product is grouped at the source since 2026-12-03, of sums, `RELATED` columns and `FILTER` conditions since 2026-12-08) | met (since 2026-12-08) | G141 |
+| Export data (30,000 rows) of a 1 M-row table | 1 s | CSV 2.04 s, XLSX 3.08 s (2026-12-03, indicative: CSV 0.28 s, XLSX 1.72 s; with a measure 0.20 s; an iterator and a filtered `CALCULATE` 0.27 s, XLSX 1.57 s on 2026-12-07; an `IF` over aggregates and `RELATED` in an iterator 0.18 s on 2026-12-08) | over | G142 |
+| Export data of a 10 M-row table | runs | refused (2026-12-03, indicative: CSV 0.92 s; with a measure 1.08 s; an iterator and a filtered `CALCULATE` 0.71 s, XLSX 2.70 s on 2026-12-07; an `IF` over aggregates and `RELATED` in an iterator 0.88 s on 2026-12-08) | refused | G142 |
 | PDF export, 10 pages | 2 s | 0.85 s (1 M), 0.94 s (10 M) | met | |
 | Slicer change, a page of 7 visuals | 100 ms | 9.5 ms (1 M), 19.4 ms (10 M) | met | |
 | BIcraft's app (`bicraft`), first frame / a 1 M-row file drawn | 1.5 s / 2 s | 1.44 s / 1.75 s | met | |
@@ -835,6 +857,27 @@ The Navigator and the editor's first steps read only the start of the file; the 
 counts the rows as the fast CSV path streams them (none held); a Parquet refresh takes the new
 Parquet fast path, row group by row group (G136 stays open: its load is still about ×3 the
 CSV one's). `refresh.csv` in the same session: 0.77 s at 1 M rows (load 0.31 s).
+
+### After G140: a sort over a CSV file (2026-12-06)
+
+Indicative only: 5 runs at 1 M rows and 3 at 10 M on 2026-12-06, with other agents' builds on
+the machine throughout (rustc processes, loads of 17–65%; an AMD Ryzen AI 9 365, 10 cores,
+31.1 GB, Windows 11), not the quiet runs of the table above, whose medians stay as they were.
+The editor's query (`editor_query`: the six `Ventes` columns typed, a filter, an added column
+and a sort) now reads the CSV file in regions for its first 1,001 rows after the sort, instead
+of reading the whole file into M values ([formats/data-sources.md](formats/data-sources.md),
+*First rows only*):
+
+| Case | Rows | Median (min–max) | Peak | Before |
+|---|---:|---:|---:|---:|
+| `editor.csv.last` | 1 M | 4.36 s (4.17–4.60 s) | 177 MB | 4.66 s, 0.91 GB (2026-12-03); 5.08 s, 1.28 GB before G140 |
+| `editor.csv.last` | 10 M (348 MB) | 44.87 s (41.92–45.60 s) | 173 MB | refused (the file was over the 256 MB cap) |
+
+The time is the M work itself (parsing, typing, filtering and adding the column for every row,
+then the sort keys); what changed is that nothing but the first rows and one region is held, and
+that the 10 M-row file runs at all. `editor.csv.first` 4.8 ms and `editor.csv.middle` 45.2 ms in
+the same session. A database query's full profile was not rerun through BIcraft (the bench
+role's credentials were not available); `profile.csv` is unchanged by this change.
 
 ### After G140 (2026-12-03)
 
@@ -880,7 +923,9 @@ streams*). `refresh.csv` and `refresh.json` in the same session (5 runs): 0.81 s
 The bench times `navigate.excel` after a warm-up in the same process, which keeps the sheet's used
 range: its median is the second case; the first is the warm-up of fresh processes, the
 Navigator's first look at a file. Its listing and its second type-detection read inflate only the
-start of the sheet; its first type-detection read scans the sheet once.
+start of the sheet; its first type-detection read scans the sheet once. Since 2026-12-08 the
+bench runs each `navigate.excel` run in a fresh process, so it times the first case
+(*After G139 (2026-12-07)*).
 
 ### After G142 measures (2026-12-03)
 
@@ -904,6 +949,223 @@ them all before it refuses; sorted by the measure, every group is still aggregat
 with the groups, the 10 M-row difference is within this session's spread), but only its key and
 accumulators are kept, so the cap went from 2,000,000 to 8,000,000 groups. The 10 M-row peak is
 the model's columns.
+
+### After G142 iterators (2026-12-07)
+
+Indicative only: 3 runs each on 2026-12-07, no other build running on the machine. A new case
+exports a table visual whose measures the row-by-row evaluator now streams:
+`export.data.measure_iterator` is `Ventes[Date]`, `Ventes[ClientKey]`, `[Total SUMX]`
+(`SUMX(Ventes, Ventes[Quantite] * Ventes[Montant])`) and `[Total grosses]`
+(`CALCULATE(SUM(Ventes[Montant]), Ventes[Quantite] >= 2)`, about one group per fact row) to CSV,
+`export.data.measure_iterator_xlsx` the same to XLSX; both were refused at both sizes before.
+
+| Case | 1 M rows: before | after (min–max) | 10 M rows: before | after (min–max) |
+|---|---:|---:|---:|---:|
+| `export.data.measure_iterator` (CSV) | refused (more than 20,000 combinations) | 0.27 s (0.26–0.29 s), 229 MB | refused (the measures need more work than the preview allows) | 0.71 s (0.70–0.71 s), 1.66 GB |
+| `export.data.measure_iterator_xlsx` | refused | 1.57 s (1.46–1.64 s), 230 MB | refused | 2.70 s (2.66–2.76 s), 1.66 GB |
+
+The files hold the 30,000 (CSV) and 150,000 (XLSX) rows and say `total_rows` null: about one
+group per fact row, rows left out. The 10 M-row peak is the model's columns; the time is the
+fact's Currency sums (`Montant`, a `DECIMAL(18, 2)`), the iterator's product and the filtered sum,
+read in the same pass.
+
+### After G142 conditions (2026-12-08)
+
+Indicative only: 3 runs each on 2026-12-08; another agent's gate (`cargo xtask ci`) started
+during the runs, at least the 10 M-row ones. A new case exports a table visual whose measures the
+row-by-row evaluator now streams: `export.data.measure_conditions` is `Ventes[Date]`,
+`Ventes[ClientKey]`, `[Prix moyen si]` (`IF([Total] > 100, [Total] / [Qte])`, a condition on a
+group's aggregated values) and `[Total catalogue]` (`SUMX(Ventes, Ventes[Quantite] *
+RELATED(Produit[PrixCatalogue]))`, each product key looked up once) to CSV, about one group per
+fact row. Both measures were refused past the general evaluator's 20,000 combinations before
+(not measured again: the tests
+`an_export_with_conditions_or_related_values_past_the_grouping_caps_writes_its_first_rows` show
+that refusal without the change).
+
+| Case | 1 M rows (min–max) | 10 M rows (min–max) |
+|---|---:|---:|
+| `export.data.measure_conditions` (CSV) | 0.18 s (0.18–0.27 s), 229 MB | 0.88 s (0.87–0.96 s), 1.66 GB |
+
+The files hold 30,000 rows and say `total_rows` null (rows left out). The 10 M-row peak is the
+model's columns, as for `export.data.measure_iterator`.
+
+### After G142 general evaluator (2026-12-08)
+
+Indicative only: 3 runs each on 2026-12-08, no other build or bench running during the runs. A new
+case exports a table visual whose measures only the general evaluator computes:
+`export.data.measure_time` is `Ventes[Date]`, `Ventes[ClientKey]`, `[Total YTD]`
+(`TOTALYTD([Total], Ventes[Date])`) and `[Total an passe]` (`CALCULATE([Total],
+SAMEPERIODLASTYEAR(Ventes[Date]))`) to CSV, about one group per fact row. Both sizes were refused
+before ("more than 20000 combinations of grouping values to evaluate"; at 10 M rows the first
+export of a session ran out of the general evaluator's time while loading the columns). The
+groups are now found in the visual's order while the rows stream by and only the first ones are
+evaluated (G142).
+
+| Case | 1 M rows (min–max) | 10 M rows (min–max) |
+|---|---:|---:|
+| `export.data.measure_time` (CSV) | 1.81 s (1.67–1.82 s), 311 MB | 1.93 s (1.83–2.04 s), 1.66 GB |
+
+The files hold 30,000 rows and say `total_rows` null (rows left out). The 10 M-row warm-up, which
+loads the columns, took 10.8 s. Before the two cache rules of the change (a group's own grouping
+values recorded instead of scanned, the leading order column kept in a grouped scan's base), the
+1 M-row case took 30.9 s (peak 1.37 GB): about one scan of the table per group.
+
+### After G142 crossings and value sorts (2026-12-08)
+
+Indicative only: 3 runs each on 2026-12-08. The 1 M-row runs and the 10 M-row runs of the two new
+cases ran with no other build or bench; another agent's gate started during the 10 M-row
+`export.data.measure_iterator_xlsx` runs. Two new cases export a table visual whose measure only
+the general evaluator computes, both refused before:
+`export.data.measure_time_crossed` is `Ventes[Date]`, `Produit[Produit]` and `[Total YTD]`
+(grouping columns of two tables, crossed), `export.data.measure_time_sorted` is
+`Ventes[ClientKey]`, `[Total]` and `[Total YTD]` sorted by `[Total]` descending (a value the
+row-by-row evaluator computes), both to CSV. The XLSX cases time the faster XLSX writer (sheet
+text built in one buffer, parts deflated in pieces on every core); their "before" is the last
+measurement, on the date given.
+
+| Case | 1 M rows (min–max) | before | 10 M rows (min–max) | before |
+|---|---:|---:|---:|---:|
+| `export.data.xlsx` | 0.89 s (0.74–0.91 s), 244 MB | 1.72 s (2026-12-03) | 2.04 s (1.94–2.13 s), 1.66 GB | 2.29 s (2026-12-03) |
+| `export.data.measure_iterator_xlsx` | 1.31 s (1.16–1.34 s), 244 MB | 1.57 s (2026-12-07) | 3.06 s (2.98–3.12 s), 1.66 GB, another gate running | 2.70 s (2026-12-07) |
+| `export.data.measure_time_crossed` (CSV) | 7.44 s (7.32–7.56 s), 230 MB | refused | 14.83 s (14.36–15.02 s), 1.66 GB | refused |
+| `export.data.measure_time_sorted` (CSV) | 9.03 s (8.96–9.49 s), 1.91 GB | refused | stopped at 120 s with 5,067 rows (122.1 s), 2.70 GB | refused |
+
+The files hold the first 30,000 (CSV) and 150,000 (XLSX) rows in the visual's order and say
+`total_rows` null (rows left out); deflated in pieces, an XLSX file grows a little (150,000 rows
+of 4 columns: 3.787 to 3.792 MB). Each
+group of the two new cases is evaluated by the general evaluator; before the grouped distinct
+values (a column's values in a group's context read from one scan grouped by the group's column),
+the crossed case took 26.98 s at 1 M rows and 65.63 s at 10 M, and the sorted case 21.24 s at 1 M
+and 4,695 rows in its 120 s at 10 M. The sorted case evaluates `TOTALYTD` per customer in the
+order of the customers' totals, one cached scan per distinct year-to-date range: its peak is the
+aggregation cache's 2 GB cap, and at 10 M rows the scans the cache cannot keep stop it at the
+export's budget (G159).
+
+### After G159 (2026-12-09)
+
+Indicative only: 3 runs each on 2026-12-09 in the night, each case started on a quiet machine
+(the bench's own check) with no other build or bench running; before and after measured in the
+same session, the "before" with a build of `main` at `5f15eb84`. Both cases export a table
+visual whose measure only the general evaluator computes, to CSV (G142):
+`export.data.measure_time_sorted` is `Ventes[ClientKey]`, `[Total]` and `[Total YTD]` sorted by
+`[Total]` descending, `export.data.measure_time_crossed` is `Ventes[Date]`, `Produit[Produit]`
+and `[Total YTD]`.
+
+| Case | 1 M rows (min–max) | before | 10 M rows (min–max) | before |
+|---|---:|---:|---:|---:|
+| `export.data.measure_time_sorted` | 5.07 s (4.91–5.13 s), 697 MB | 7.61 s, 1,933 MB | 10.28 s (10.13–10.32 s), 1,664 MB | stopped at 120 s with 5,279 rows (122.03 s), 2,696 MB |
+| `export.data.measure_time_crossed` | 8.29 s (8.16–8.57 s), 244 MB | 8.08 s, 244 MB | 17.01 s (16.90–17.10 s), 1,664 MB | 16.36 s, 1,664 MB |
+
+The sorted case now writes its 30,000 rows at 10 M rows (at 1 M rows both builds write the same
+706,460 bytes). Its groups are known before they are evaluated, so the storage engine's grouped
+scans by customer keep those 30,000 customers' groups instead of 1,000,000: each customer's dates
+come from one grouped scan instead of a scan of the fact per customer (1,000,000 customers by
+1,826 dates was past the 64 MB cap of that scan), and each year-to-date range's scan holds 30,000
+groups and stays in the cache, where 1,000,000 groups emptied it every 85 ranges. The 10 M-row
+peak is the model's columns. The crossed case's path did not change; its two builds are within
+the spread of these runs (14.83 s at 10 M rows on 2026-12-08).
+
+### After G139 (2026-12-07)
+
+Indicative only: 3 runs each at 10 M rows, before and after the change in the same session,
+another agent's tests running at the same time. PostgreSQL and MySQL decode each value from the message buffer into its column, the
+columns reach the refresh packed, and each chunk is appended on a thread of its own while the
+next one is read. The server sends the rows in about 5.5 s on its own (same machine, WSL2).
+
+| Case | Before | After | Peak after | Load phase before → after |
+|---|---:|---:|---:|---:|
+| `refresh.pg` | 21.29 s (21.29–21.82 s) | 10.99 s (10.69–11.16 s) | 1.27 GB | 16.4 s → 6.05 s |
+| `refresh.mysql` | 24.31 s (24.29–25.22 s) | 12.76 s (12.51–12.86 s) | 1.27 GB | 19.7 s → 7.95 s |
+| `refresh.csv` (reference) | 8.92 s (one warm-up run) | 8.48 s (8.12–8.61 s), on 2026-12-08 | 1.28 GB | → 3.63 s |
+
+The CSV case's timed runs took 0.05 s with both builds and reported no load or encoding phase,
+so on 2026-12-07 one warm-up run of each build was given instead (8.92 s before, 8.59 s after).
+The CSV figure after the change is now a median of 3 runs of the fixed bench (next paragraph), measured
+again on 2026-12-08 on the same build, other agents' builds on the machine: load 3.63 s,
+encoding 4.17 s. The build before the change carried a few profiling timers (its PostgreSQL
+time matches the 21.25 s of 2026-12-03). The encoding (4.3–4.5 s) did not change.
+
+**The file refreshes measured nothing from 2026-12-03 to 2026-12-08.** Since G126 (merged on
+2026-12-03 at 09:19), `model.refresh` keeps a table whose query and local files did not change
+since the session's last refresh. The bench's warm-up refreshed `Ventes`, so each timed run of
+`refresh.csv`, `refresh.parquet`, `refresh.excel` and `refresh.json` reused its rows, wrote
+nothing and took a few milliseconds. The database cases always ran: a query that reads a
+connector is never reused. The only figures in this document taken with that bench are the CSV
+row of this section, which used the warm-up for that reason. Every other file-refresh figure
+above was measured before G126 was merged (the table of 2026-12-02 and the sections of
+2026-12-03 down to *After G137 and G138: streams*), or with `bicraft-cli refresh` and the Parquet
+load bench (G136), which this did not affect. The bench now refreshes with `full: true`. A
+case fails when a timed run is more than ten times faster than a warm-up of at least 0.25 s,
+or when a refresh loads no rows (`check_runs`, `refreshed_rows` in `xtask/src/bench.rs`).
+`navigate.excel`, whose process keeps the sheet's used range (G138), now runs each time in a
+process of its own, so its median is the Navigator's first look at the file, as its budget row
+gives it.
+
+### DirectQuery on a busy machine (2026-12-08)
+
+A run of the bench on 2026-12-08 at 10 M rows (3 runs) gave `dq.pg.grouped` 20.2 s and
+`dq.pg.sumx` 20.5 s, against 1.58 s for the grouped visual on 2026-12-02. The grouped statement
+took 5.4–5.7 s on the server, and `dq.pg.rows` took 2.1 s to read the 1,000 rows of `Produit`.
+Those runs shared the machine with other agents' builds and tests. They measured the machine,
+not BIcraft, and no figure of this document comes from them.
+
+- **Not a regression.** The same build on a quiet machine (no build, CPU under 15 %), one run:
+  `dq.pg.grouped` 1.96 s, `dq.pg.sumx` 2.13 s, the `Produit` read of `dq.pg.rows` 63 ms. The grouped
+  statement alone took 1.47–1.51 s in `psql` (1.84 s under `EXPLAIN ANALYZE`, a parallel plan
+  with 2 workers). The code that sends a visual's statements (the query's columns, the
+  dimension's key check, the folding check) predates 2026-12-02, so there was nothing to bisect.
+- **A busy machine reproduced.** With 20 busy loops on the 20 threads, one run of
+  `dq.pg.grouped` took 5.22 s and its statement 4.4 s on the server: the WSL server shares the
+  CPU like any process, and its own time tripled, as on 2026-12-08. A CPU load alone did not
+  reproduce the rest of the 20 s; the builds of that run also used memory and disk.
+- **BIcraft's own share.** Each evaluation of a visual opened a connection of its own: about
+  ten per refresh of the visual (TCP, TLS, SCRAM sign-in), about 55 ms each on the local server
+  (a `psql` connection to it takes 44–49 ms), about 0.5 s of a refresh. The connectors of a
+  session now share their idle connections
+  ([data-sources.md](formats/data-sources.md#postgresql), *Connections*): the whole
+  `dq.pg.grouped` process (warm-up and 3 runs) opened 2 connections. Each reuse sends one empty
+  query (about 0.01 ms on the server).
+- **The bench.** It now waits for a quiet machine before each case and marks a case that ran
+  beside a build `BUSY MACHINE` (method above).
+
+Indicative: 3 runs each on a quiet machine (no build, CPU 11–14 % before each case), before and
+after the change on the same day. The grouped statement's own time varies by a few tenths of
+a second between runs, so part of each difference is the server's.
+
+| Case | Before | After | Peak after |
+|---|---:|---:|---:|
+| `dq.pg.grouped` | 1.80 s (1.75–1.86 s) | 1.16 s (1.12–1.26 s) | 0.03 GB |
+| `dq.pg.sumx` | 2.00 s (1.96–2.09 s) | 1.49 s (1.46–1.51 s) | 0.03 GB |
+| `dq.pg.rows` | 6.12 s (6.06–6.21 s) | 6.13 s (6.11–6.28 s) | 0.86 GB |
+
+`dq.pg.rows` did not move: its time is the 8.0 M fact rows it reads back (G141). Its 1,000-row
+`Produit` read went from 131 ms to 8 ms.
+
+### After G141, rows coded as they stream (2026-12-08)
+
+`dq.pg.rows` reads 8.0 M rows of 3 columns back from PostgreSQL (its measure, a `SUMX` over an
+`IF`, is not sent). Timers placed for the profile (removed since) split a run of 5.6–7.0 s
+into about 3 s to read and decode the rows, 2–3 s to turn them into the table's columns (a
+table of one value per row, converted, copied, then hashed row by row) and 0.5 s to evaluate
+the visual. Each column is now coded as its rows stream, on the thread that decodes them
+([model-objects.md](formats/model-objects.md) "DirectQuery evaluation", *Rows read*): building
+the columns went from 2–3 s to about 0.1 s, and the coding adds 0.5–1 s to the read. Coding on a
+second thread was slower (4.6–5.1 s): on this processor, whose cores run at different speeds,
+the decoding thread slowed down by about half while the other one was busy.
+
+Indicative: 3 runs each, 10 M rows, a quiet machine (CPU 6–13 % before each case), before and
+after the change on the same day; the build before carried the profile's timers, which only
+print.
+
+| Case | Before | After | Peak before | Peak after |
+|---|---:|---:|---:|---:|
+| `dq.pg.rows` | 5.59 s (5.42–6.05 s) | 4.17 s (3.25–4.79 s) | 0.87 GB | 0.24 GB |
+| `dq.pg.grouped` | 1.23 s (1.15–1.25 s) | 1.16 s (1.13–1.20 s) | 0.03 GB | 0.03 GB |
+| `dq.pg.sumx` | 1.47 s (1.44–1.52 s) | 1.46 s (1.45–1.49 s) | 0.03 GB | 0.03 GB |
+
+The fact's read itself, as the visual's note gives it, went from 5.01 s to 2.77 s. What is left
+of `dq.pg.rows` is mostly decoding the rows the server sends (about 2.5–2.9 s); its runs vary by
+about 1.5 s.
 
 ## The DAX engine bench
 

@@ -18,7 +18,11 @@
 //! - a measure that is `SUM`, `MIN`, `MAX`, `COUNT`, `COUNTA`, `AVERAGE` of a column, or
 //!   `COUNTROWS` of the table, reads a hidden column of the groups' aggregate instead (`COUNTROWS`
 //!   and the counts are summed, `AVERAGE` is the summed sum over the summed count; a count of 0
-//!   is blank, as DAX's `COUNT` of no value), `DISTINCTCOUNT` counts the key's values.
+//!   is blank, as DAX's `COUNT` of no value), `DISTINCTCOUNT` counts the key's values;
+//! - a measure `SUMX`, `AVERAGEX`, `MINX`, `MAXX` or `COUNTX` of the table, or of a `FILTER` of
+//!   it, over a row expression (`preview_dq_row.rs`: columns, `RELATED` columns, constants, `+`,
+//!   `-`, `*`, the filter's comparisons) reads a hidden column of the groups' aggregate of the
+//!   rows' values, which the source computes (`List.Sum(Table.TransformRows(_, each …))`).
 //!
 //! A column of another table (a dimension) is read through a join: the dimension must be a
 //! DirectQuery or Dual table of the same connection, on the one side of an active,
@@ -27,7 +31,9 @@
 //! rows whose key is not null, and its key and the columns the visual reads become group keys.
 //! The copy of the model then holds, for the dimension, one row per key the groups name, and
 //! for the fact the groups with its relationship column holding the dimension's key (blank when
-//! no dimension row matched, so those rows go to the blank member, as with the rows).
+//! no dimension row matched, so those rows go to the blank member, as with the rows). A
+//! dimension only an iterator's `RELATED` reads is joined the same way for its values, but is not
+//! a group key: the copy holds no row of it.
 //!
 //! The visual runs on a state of its own over a copy of the model whose tables have those
 //! columns (`State::dq_model`), so nothing of the session sees the groups as the tables' rows.
@@ -52,6 +58,9 @@ use super::{
 };
 use crate::Session;
 
+#[path = "preview_dq_row.rs"]
+mod row;
+
 /// What the source computes for one column of the groups.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Func {
@@ -72,52 +81,32 @@ struct Agg {
     alias: String,
     func: Func,
     source: Option<String>,
-    /// With two or more source columns: `func` of the rows' products of these (`source` is
-    /// `None`).
-    product: Vec<String>,
+    /// `func` of the rows' values of this M row expression (`source` is `None`).
+    row: Option<String>,
     data_type: DataType,
 }
 
 /// A DAX measure this module can answer from the groups: `FUNC(table[column])`,
-/// `COUNTROWS(table)`, or an iterator over a product of the table's columns,
-/// `SUMX(table, table[a] * table[b] …)` (`MINX`, `MAXX`, `COUNTX`, `AVERAGEX`), read as `SUM`
-/// (`MIN`, …) of `column` times `more`.
-#[derive(Debug, PartialEq, Eq)]
+/// `COUNTROWS(table)`, or an iterator `SUMX(table, e)` (`MINX`, `MAXX`, `COUNTX`, `AVERAGEX`,
+/// over `table` or `FILTER(table, c)`), read as `SUM` (`MIN`, …) of `column` when `e` is one of
+/// the table's columns and there is no filter, else of the row expression `row`.
+#[derive(Debug, PartialEq)]
 struct Simple {
     func: String,
     table: String,
     column: Option<String>,
-    /// An iterator's other factors.
-    more: Vec<String>,
+    /// An iterator's row expression and its `FILTER` condition.
+    row: Option<Box<(bicraft_dax::ast::Expr, Option<bicraft_dax::ast::Expr>)>>,
     /// An iterator names a column without its table (`[a]`): no measure may have that name.
     bare: bool,
 }
 
-/// Most columns an iterator's product multiplies.
-const MAX_FACTORS: usize = 8;
-
-/// `SUMX(table, table[a] * table[b] * …)` (also `MINX`, `MAXX`, `COUNTX`, `AVERAGEX`; columns of
-/// the iterated table, qualified or not), read as the matching aggregate of the product.
+/// `SUMX(table, e)` or `SUMX(FILTER(table, c), e)` (also `MINX`, `MAXX`, `COUNTX`,
+/// `AVERAGEX`), read as the matching aggregate of `e`: of a column of the table (qualified or
+/// not) when `e` is one and there is no filter, else of the row expression (bound by
+/// `row::bind`).
 fn iterator(expr: &str) -> Option<Simple> {
     use bicraft_dax::ast::Expr;
-    fn factors(e: &Expr, table: &str, out: &mut Vec<(String, bool)>) -> Option<()> {
-        match e {
-            Expr::Binary { op, lhs, rhs, .. } if op == "*" => {
-                factors(lhs, table, out)?;
-                factors(rhs, table, out)
-            }
-            Expr::Column {
-                table: t,
-                name,
-                variation: None,
-                ..
-            } if t.as_deref().is_none_or(|t| t.eq_ignore_ascii_case(table)) => {
-                out.push((name.clone(), t.is_none()));
-                (out.len() <= MAX_FACTORS).then_some(())
-            }
-            _ => None,
-        }
-    }
     let (Some(Expr::Call { name, args, .. }), diags) = bicraft_dax::parse_expression(expr) else {
         return None;
     };
@@ -132,20 +121,40 @@ fn iterator(expr: &str) -> Option<Simple> {
         "AVERAGEX" => "AVERAGE",
         _ => return None,
     };
-    let [Some(Expr::Name { name: table, .. }), Some(body)] = args.as_slice() else {
+    let [Some(over), Some(body)] = args.as_slice() else {
         return None;
     };
-    let mut cols = Vec::new();
-    factors(body, table, &mut cols)?;
-    let bare = cols.iter().any(|(_, b)| *b);
-    let mut names = cols.into_iter().map(|(n, _)| n);
-    let column = names.next();
+    let (table, filter) = match over {
+        Expr::Name { name, .. } => (name, None),
+        Expr::Call { name, args, .. } if name.eq_ignore_ascii_case("FILTER") => match args.as_slice() {
+            [Some(Expr::Name { name, .. }), Some(c)] => (name, Some(c.clone())),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if filter.is_none()
+        && let Expr::Column {
+            table: t,
+            name,
+            variation: None,
+            ..
+        } = body
+        && t.as_deref().is_none_or(|t| t.eq_ignore_ascii_case(table))
+    {
+        return Some(Simple {
+            func: func.to_string(),
+            table: table.clone(),
+            column: Some(name.clone()),
+            row: None,
+            bare: t.is_none(),
+        });
+    }
     Some(Simple {
         func: func.to_string(),
         table: table.clone(),
-        column,
-        more: names.collect(),
-        bare,
+        column: None,
+        row: Some(Box::new((body.clone(), filter))),
+        bare: false,
     })
 }
 
@@ -199,7 +208,7 @@ fn simple(expr: &str) -> Option<Simple> {
         func,
         table,
         column,
-        more: Vec::new(),
+        row: None,
         bare: false,
     })
 }
@@ -219,8 +228,13 @@ struct Dim<'m> {
     /// The fact's column of the relationship (many side) and the dimension's key (one side).
     fk: &'m Column,
     key: &'m Column,
+    /// Whether the visual reads the dimension: its key and `cols` are group keys, and the copy
+    /// holds its rows. Otherwise only iterators' `RELATED` read it (`vals`).
+    keyed: bool,
     /// The dimension's other data columns the visual reads.
     cols: Vec<&'m Column>,
+    /// The dimension's columns iterators read with `RELATED`, joined but not group keys.
+    vals: Vec<&'m Column>,
 }
 
 impl<'m> Dim<'m> {
@@ -238,6 +252,11 @@ fn dim_key(j: usize) -> String {
 
 fn dim_col(j: usize, k: usize) -> String {
     format!("bicraft_dq_d{j}_{k}")
+}
+
+/// The joined column of dimension `j`'s `k`-th `RELATED` column.
+fn dim_val(j: usize, k: usize) -> String {
+    format!("bicraft_dq_d{j}_v{k}")
 }
 
 /// An implicit aggregation of the visual answered by a hidden measure of the copy.
@@ -260,6 +279,8 @@ struct Grouped<'m> {
     added: Vec<(String, String)>,
     swaps: Vec<Swap>,
     dims: Vec<Dim<'m>>,
+    /// Source columns of the fact the row expressions read.
+    reads: Vec<String>,
 }
 
 impl<'m> Grouped<'m> {
@@ -275,7 +296,7 @@ impl<'m> Grouped<'m> {
         if let Some(a) = self
             .aggs
             .iter()
-            .find(|a| a.func == func && a.source == source && a.product.is_empty() && a.target == a.alias)
+            .find(|a| a.func == func && a.source == source && a.row.is_none() && a.target == a.alias)
         {
             return a.target.clone();
         }
@@ -289,37 +310,34 @@ impl<'m> Grouped<'m> {
             alias: alias.clone(),
             func,
             source,
-            product: Vec::new(),
+            row: None,
             data_type,
         });
         alias
     }
 
-    /// The hidden aggregate column of `func` over the rows' products of `cols` (two or more
-    /// whole numbers with doubles or with one Currency), added once: a whole number when every
-    /// factor is one (and for a count), a Currency with a Currency factor, else a double.
-    fn hidden_product(&mut self, func: Func, cols: &[&Column]) -> String {
-        let product: Vec<String> = cols
+    /// The hidden aggregate column of `func` over the rows' values of the row expression `m` of
+    /// kind `kind`, added once: a whole number for a count.
+    fn hidden_row(&mut self, func: Func, m: &str, kind: row::Kind) -> String {
+        if let Some(a) = self
+            .aggs
             .iter()
-            .map(|c| c.source_column.clone().unwrap_or_else(|| c.name.clone()))
-            .collect();
-        if let Some(a) = self.aggs.iter().find(|a| a.func == func && a.product == product) {
+            .find(|a| a.func == func && a.row.as_deref() == Some(m))
+        {
             return a.target.clone();
         }
         let alias = format!("bicraft_dq_{}", self.aggs.len());
-        let data_type = if func == Func::Count || cols.iter().all(|c| c.data_type == DataType::Int64) {
+        let data_type = if func == Func::Count {
             DataType::Int64
-        } else if cols.iter().any(|c| c.data_type == DataType::Decimal) {
-            DataType::Decimal
         } else {
-            DataType::Double
+            kind.data_type()
         };
         self.aggs.push(Agg {
             target: alias.clone(),
             alias: alias.clone(),
             func,
             source: None,
-            product,
+            row: Some(m.to_string()),
             data_type,
         });
         alias
@@ -336,7 +354,7 @@ impl<'m> Grouped<'m> {
             alias,
             func,
             source: Some(c.source_column.clone().unwrap_or_else(|| c.name.clone())),
-            product: Vec::new(),
+            row: None,
             data_type: c.data_type,
         });
         Some(())
@@ -405,6 +423,34 @@ fn relation<'m>(
     found
 }
 
+/// Dimension `d` of fact `t`, when it can be joined at the source: a DirectQuery table, or a
+/// Dual one (read from the source with the fact), on the one side of [`relation`]. `keyed`: the
+/// visual reads it.
+fn joinable<'m>(
+    s: &Session,
+    model: &'m SemanticModel,
+    t: &'m Table,
+    d: &'m Table,
+    keyed: bool,
+) -> Option<Dim<'m>> {
+    let mode = crate::storage_mode::table_mode(model, d);
+    if !(mode == "directQuery" || mode == "dual")
+        || crate::direct_query::runnable(s, d).is_err()
+        || computed_over(model, d)
+    {
+        return None;
+    }
+    let (fk, key) = relation(model, t, d)?;
+    Some(Dim {
+        table: d,
+        fk,
+        key,
+        keyed,
+        cols: Vec::new(),
+        vals: Vec::new(),
+    })
+}
+
 /// The grouping `v` needs, when it can be answered from groups of one DirectQuery table and the
 /// dimensions it reaches.
 fn grouped<'m>(
@@ -458,7 +504,7 @@ fn grouped<'m>(
                     .flat_map(|t| t.measures.iter())
                     .any(|x| x.name.eq_ignore_ascii_case(c))
             };
-            if s.bare && s.column.iter().chain(&s.more).any(|c| named(c)) {
+            if s.bare && s.column.iter().any(|c| named(c)) {
                 return None;
             }
             measures.push((m.name.as_str(), s));
@@ -530,23 +576,10 @@ fn grouped<'m>(
         added: Vec::new(),
         swaps: Vec::new(),
         dims: Vec::new(),
+        reads: Vec::new(),
     };
     for d in read.iter().copied().filter(|x| !std::ptr::eq(*x, t)) {
-        // a DirectQuery table, or a Dual one (read from the source with the fact)
-        let mode = crate::storage_mode::table_mode(model, d);
-        if !(mode == "directQuery" || mode == "dual")
-            || crate::direct_query::runnable(s, d).is_err()
-            || computed_over(model, d)
-        {
-            return None;
-        }
-        let (fk, key) = relation(model, t, d)?;
-        g.dims.push(Dim {
-            table: d,
-            fk,
-            key,
-            cols: Vec::new(),
-        });
+        g.dims.push(joinable(s, model, t, d, true)?);
     }
     // a column of the fact is a key; one of a dimension a column of its join
     let column = |g: &mut Grouped<'m>, table: &str, name: &str| -> Option<()> {
@@ -613,27 +646,36 @@ fn grouped<'m>(
             Some(c) => Some(data_column(t, c)?),
             None => None,
         };
-        if !m.more.is_empty() {
-            // an iterator's product: of whole numbers with doubles, or with one Currency (an
-            // exact Currency product); a Currency by a double is rounded to 4 decimals at each
-            // row, two Currency values multiply as doubles, neither as the source does
-            let mut cols: Vec<&Column> = Vec::with_capacity(m.more.len() + 1);
-            for c in m.column.iter().chain(&m.more) {
-                let c = data_column(t, c)?;
-                if !matches!(
-                    c.data_type,
-                    DataType::Int64 | DataType::Double | DataType::Decimal
-                ) {
-                    return None;
+        if let Some(it) = &m.row {
+            let (value, filter) = &**it;
+            // a `RELATED` column: a joined column of its dimension, which may only be joined
+            let mut related = |d: &'m Table, c: &'m Column| -> Option<String> {
+                let j = match g.dims.iter().position(|x| std::ptr::eq(x.table, d)) {
+                    Some(j) => j,
+                    None => {
+                        g.dims.push(joinable(s, model, t, d, false)?);
+                        g.dims.len() - 1
+                    }
+                };
+                let dim = g.dims.get_mut(j)?;
+                // a column the join already reads (each is joined once)
+                if dim.keyed && std::ptr::eq(c, dim.key) {
+                    return Some(dim_key(j));
                 }
-                cols.push(c);
-            }
-            let count = |ty: DataType| cols.iter().filter(|c| c.data_type == ty).count();
-            if count(DataType::Decimal) > 1 || (count(DataType::Decimal) == 1 && count(DataType::Double) > 0)
-            {
-                return None;
-            }
-            let mut of = |func: Func| dax_ref(&t.name, &g.hidden_product(func, &cols));
+                if let Some(k) = dim.cols.iter().position(|x| std::ptr::eq(*x, c)) {
+                    return Some(dim_col(j, k));
+                }
+                let k = match dim.vals.iter().position(|x| std::ptr::eq(*x, c)) {
+                    Some(k) => k,
+                    None => {
+                        dim.vals.push(c);
+                        dim.vals.len() - 1
+                    }
+                };
+                Some(dim_val(j, k))
+            };
+            let b = row::bind(model, t, value, filter.as_ref(), &mut related)?;
+            let mut of = |func: Func| dax_ref(&t.name, &g.hidden_row(func, &b.m, b.kind));
             let expr = match m.func.as_str() {
                 "SUM" => format!("SUM({})", of(Func::Sum)),
                 "MIN" => format!("MIN({})", of(Func::Min)),
@@ -646,6 +688,10 @@ fn grouped<'m>(
                 }
                 _ => return None,
             };
+            for c in b.reads {
+                g.reads
+                    .push(c.source_column.clone().unwrap_or_else(|| c.name.clone()));
+            }
             g.measures.push(((*name).to_string(), expr));
             continue;
         }
@@ -684,16 +730,17 @@ fn grouped<'m>(
                 .flat_map(|x| x.measures.iter())
                 .any(|m| m.name.eq_ignore_ascii_case(n))
     };
-    let dim_names =
-        g.dims.iter().enumerate().flat_map(|(j, d)| {
-            std::iter::once(dim_key(j)).chain((0..d.cols.len()).map(move |k| dim_col(j, k)))
-        });
+    let dim_names = g.dims.iter().enumerate().flat_map(|(j, d)| {
+        std::iter::once(dim_key(j))
+            .chain((0..d.cols.len()).map(move |k| dim_col(j, k)))
+            .chain((0..d.vals.len()).map(move |k| dim_val(j, k)))
+    });
     if g.aggs.iter().any(|a| {
         g.keys.iter().any(|k| k.name.eq_ignore_ascii_case(&a.target)) || (a.target == a.alias && taken(&a.alias))
     }) || g.added.iter().any(|(n, _)| taken(n))
         || dim_names.into_iter().any(|n| taken(&n))
         // the relationship's column holds the dimension's key: not a key of its own too
-        || g.dims.iter().any(|d| g.keys.iter().any(|k| std::ptr::eq(*k, d.fk)))
+        || g.dims.iter().any(|d| d.keyed && g.keys.iter().any(|k| std::ptr::eq(*k, d.fk)))
         || (g.keys.is_empty() && g.aggs.is_empty() && g.dims.is_empty())
     {
         return None;
@@ -741,11 +788,18 @@ fn joined_query(
         if let Some((_, c)) = pushed.iter().find(|(x, _)| std::ptr::eq(*x, d.table)) {
             dconds.extend(c.iter().map(|p| p.m.clone()));
         }
-        let mut cols = vec![key.clone()];
-        let mut names = vec![dim_key(j)];
+        let (mut cols, mut names) = if d.keyed {
+            (vec![key.clone()], vec![dim_key(j)])
+        } else {
+            (Vec::new(), Vec::new())
+        };
         for (k, c) in d.cols.iter().enumerate() {
             cols.push(source(c));
             names.push(dim_col(j, k));
+        }
+        for (k, c) in d.vals.iter().enumerate() {
+            cols.push(source(c));
+            names.push(dim_val(j, k));
         }
         out.push_str(&format!(
             "    bicraft_dq_dim{j}_source =\n{dexpr}\n,\n    \
@@ -829,13 +883,18 @@ fn unique_key(s: &Session, model: &SemanticModel, d: &Dim<'_>) -> bool {
 }
 
 /// The rows of dimension `d` (the `j`-th) the groups name: one per distinct key, from the
-/// fact's relationship column and the dimension's group columns; the other columns blank.
+/// fact's relationship column and the dimension's group columns; the other columns blank. None
+/// for a dimension the visual does not read (only `RELATED` does).
 fn dim_rows(d: &Dim<'_>, j: usize, groups: &LiteralTable) -> Option<LiteralTable> {
-    let fk = groups.columns.get(&d.fk.name.to_lowercase())?;
+    let fk = match d.keyed {
+        true => Some(&**groups.columns.get(&d.fk.name.to_lowercase())?),
+        false => None,
+    };
     let mut seen: HashSet<u32> = HashSet::new();
     let mut rows: Vec<usize> = Vec::new();
-    for r in 0..groups.rows {
-        let code = fk.codes.get(r)?;
+    let n = if fk.is_some() { groups.rows } else { 0 };
+    for r in 0..n {
+        let code = fk?.codes.get(r)?;
         // code 0 is blank: no dimension row
         if code != 0 && seen.insert(code) {
             rows.push(r);
@@ -851,7 +910,7 @@ fn dim_rows(d: &Dim<'_>, j: usize, groups: &LiteralTable) -> Option<LiteralTable
     let mut columns = std::collections::HashMap::new();
     for dc in d.table.columns.iter().filter(|c| c.expression.is_none()) {
         let from: Option<&ColData> = if std::ptr::eq(dc, d.key) {
-            Some(fk)
+            fk
         } else {
             match d.cols.iter().position(|x| std::ptr::eq(*x, dc)) {
                 Some(k) => Some(groups.columns.get(&dim_col(j, k).to_lowercase())?),
@@ -898,7 +957,7 @@ pub(super) fn compute(
         if g.keys.iter().any(|k| std::ptr::eq(*k, c)) {
             continue;
         }
-        if let Some(j) = g.dims.iter().position(|d| std::ptr::eq(d.fk, c)) {
+        if let Some(j) = g.dims.iter().position(|d| d.keyed && std::ptr::eq(d.fk, c)) {
             fetched.push(Column {
                 source_column: Some(dim_key(j)),
                 ..c.clone()
@@ -977,14 +1036,14 @@ pub(super) fn compute(
         .map(|c| source(c))
         .chain(g.dims.iter().map(|d| source(d.fk)))
         .chain(g.aggs.iter().filter_map(|a| a.source.clone()))
-        .chain(g.aggs.iter().flat_map(|a| a.product.iter().cloned()))
+        .chain(g.reads.iter().cloned())
     {
         if !read.contains(&name) {
             read.push(name);
         }
     }
     let mut keys: Vec<String> = g.keys.iter().map(|c| m_text(&source(c))).collect();
-    for (j, d) in g.dims.iter().enumerate() {
+    for (j, d) in g.dims.iter().enumerate().filter(|(_, d)| d.keyed) {
         keys.push(m_text(&dim_key(j)));
         keys.extend((0..d.cols.len()).map(|k| m_text(&dim_col(j, k))));
     }
@@ -992,15 +1051,14 @@ pub(super) fn compute(
         .aggs
         .iter()
         .map(|a| {
-            // a product: the list of the rows' products (`Table.TransformRows`)
-            let field = if a.product.is_empty() {
-                a.source
+            // a row expression: the list of the rows' values (`Table.TransformRows`)
+            let field = match &a.row {
+                Some(m) => format!("Table.TransformRows(_, each {m})"),
+                None => a
+                    .source
                     .as_deref()
                     .map(|c| format!("[#{}]", m_text(c)))
-                    .unwrap_or_default()
-            } else {
-                let factors: Vec<String> = a.product.iter().map(|c| format!("[#{}]", m_text(c))).collect();
-                format!("Table.TransformRows(_, each {})", factors.join(" * "))
+                    .unwrap_or_default(),
             };
             let f = match a.func {
                 Func::Sum => format!("List.Sum({field})"),
@@ -1117,7 +1175,7 @@ mod tests {
             func: f.into(),
             table: t.into(),
             column: c.map(str::to_string),
-            more: Vec::new(),
+            row: None,
             bare: false,
         };
         assert_eq!(
@@ -1142,35 +1200,36 @@ mod tests {
     }
 
     #[test]
-    fn iterators_over_a_product_of_the_table_columns_are_read_and_others_are_not() {
-        let it = |f: &str, t: &str, cols: &[&str], bare: bool| Simple {
+    fn iterators_are_read_as_a_column_or_a_row_expression() {
+        let it = |f: &str, t: &str, c: &str, bare: bool| Simple {
             func: f.into(),
             table: t.into(),
-            column: cols.first().map(|c| c.to_string()),
-            more: cols.iter().skip(1).map(|c| c.to_string()).collect(),
+            column: Some(c.into()),
+            row: None,
             bare,
         };
         assert_eq!(
-            iterator("SUMX(Sales, Sales[Qty] * Sales[Price])"),
-            Some(it("SUM", "Sales", &["Qty", "Price"], false))
-        );
-        assert_eq!(
-            iterator("averagex('My T', [a] * 'my t'[b] * [c])"),
-            Some(it("AVERAGE", "My T", &["a", "b", "c"], true))
-        );
-        assert_eq!(
             iterator("MINX(Sales, Sales[Qty])"),
-            Some(it("MIN", "Sales", &["Qty"], false))
+            Some(it("MIN", "Sales", "Qty", false))
+        );
+        assert_eq!(
+            iterator("countx('My T', [a])"),
+            Some(it("COUNT", "My T", "a", true))
+        );
+        let row = |e: &str| iterator(e).and_then(|s| s.row.map(|r| (s.func, s.table, r.1.is_some())));
+        assert_eq!(
+            row("SUMX(Sales, Sales[Qty] * Sales[Price])"),
+            Some(("SUM".into(), "Sales".into(), false))
+        );
+        assert_eq!(
+            row("AVERAGEX(FILTER(Sales, Sales[Qty] > 1), Sales[Qty])"),
+            Some(("AVERAGE".into(), "Sales".into(), true))
         );
         for e in [
-            "SUMX(Sales, Sales[Qty] + Sales[Price])",
-            "SUMX(Sales, Sales[Qty] * 2)",
-            "SUMX(Sales, Other[Qty] * Sales[Price])",
-            "SUMX(Sales, RELATED(Product[Price]) * Sales[Qty])",
-            "SUMX(FILTER(Sales, Sales[Qty] > 1), Sales[Qty] * Sales[Price])",
             "PRODUCTX(Sales, Sales[Qty] * Sales[Price])",
             "SUMX(Sales, Sales[Qty] * Sales[Price]) + 1",
-            "SUMX(Sales, -Sales[Qty] * Sales[Price])",
+            "SUMX(FILTER(ALL(Sales), Sales[Qty] > 1), Sales[Qty])",
+            "SUMX(VALUES(Sales[Qty]), Sales[Qty])",
             "SUMX(Sales, Sales[Qty] * Sales[Price]",
         ] {
             assert_eq!(iterator(e), None, "{e}");

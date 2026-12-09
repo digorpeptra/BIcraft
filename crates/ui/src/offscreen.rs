@@ -70,8 +70,8 @@ impl Raster {
             self.textures.insert(
                 id,
                 Texture {
-                    size: img.size,
-                    pixels: img.pixels.clone(),
+                    size: img.resolution(),
+                    pixels: img.pixels().to_vec(),
                     linear,
                 },
             );
@@ -81,7 +81,7 @@ impl Raster {
             return;
         };
         t.linear = linear;
-        let [w, h] = img.size;
+        let [w, h] = img.resolution();
         let [tw, th] = t.size;
         for y in 0..h {
             for x in 0..w {
@@ -94,7 +94,7 @@ impl Raster {
                 let src = y.checked_mul(w).and_then(|i| i.checked_add(x));
                 let dst = ty.checked_mul(tw).and_then(|i| i.checked_add(tx));
                 if let (Some(c), Some(p)) = (
-                    src.and_then(|i| img.pixels.get(i)),
+                    src.and_then(|i| img.pixels().get(i)),
                     dst.and_then(|i| t.pixels.get_mut(i)),
                 ) {
                     *p = *c;
@@ -437,7 +437,7 @@ mod tests {
         let img = r
             .paint(&[mesh_prim(m.clone())], 1.0, [10, 10], Color32::WHITE)
             .unwrap();
-        let px = |x: usize, y: usize| img.pixels[y * 10 + x];
+        let px = |x: usize, y: usize| img.pixels()[y * 10 + x];
         assert_eq!(px(0, 0), Color32::WHITE);
         let inside: Vec<Color32> = (2..8)
             .flat_map(|x| (2..8).map(move |y| (x, y)))
@@ -452,8 +452,8 @@ mod tests {
             primitive: Primitive::Mesh(m),
         };
         let img = r.paint(&[clipped], 1.0, [10, 10], Color32::WHITE).unwrap();
-        assert_eq!(img.pixels[3 * 10 + 4], inside[0]);
-        assert_eq!(img.pixels[3 * 10 + 6], Color32::WHITE);
+        assert_eq!(img.pixels()[3 * 10 + 4], inside[0]);
+        assert_eq!(img.pixels()[3 * 10 + 6], Color32::WHITE);
     }
 
     #[test]
@@ -476,7 +476,7 @@ mod tests {
         let img = r
             .paint(&[mesh_prim(m.clone())], 1.0, [4, 4], Color32::BLACK)
             .unwrap();
-        assert!(img.pixels.iter().all(|c| *c == Color32::RED));
+        assert!(img.pixels().iter().all(|c| *c == Color32::RED));
         // the top-left texel turned green: the top-left quarter of the rectangle follows
         let mut delta = TexturesDelta::default();
         let green = ColorImage::new([1, 1], vec![Color32::GREEN]);
@@ -486,8 +486,8 @@ mod tests {
         );
         r.apply(&mut delta);
         let img = r.paint(&[mesh_prim(m)], 1.0, [4, 4], Color32::BLACK).unwrap();
-        assert_eq!(img.pixels[0], Color32::GREEN);
-        assert_eq!(img.pixels[3], Color32::RED);
+        assert_eq!(img.pixels()[0], Color32::GREEN);
+        assert_eq!(img.pixels()[3], Color32::RED);
     }
 
     #[test]

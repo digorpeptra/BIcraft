@@ -993,6 +993,28 @@ fn new_tile(ui: &mut Ui, label: &str, template: bool) -> egui::Response {
 
 // ---------------------------------------------------------------- pages
 
+/// The start screen's line on where settings live, when it is not the user's own folders: the
+/// portable mode, or why it is off.
+pub(crate) fn placement_line(p: &bicraft_env::Placement, l: Lang) -> Option<String> {
+    match p {
+        bicraft_env::Placement::PerUser => None,
+        bicraft_env::Placement::Portable { root } => Some(
+            l.t(
+                "Portable mode: settings, state and cache are kept in {}.",
+                "Mode portable : paramètres, état et cache sont conservés dans {}.",
+            )
+            .replace("{}", &root.display().to_string()),
+        ),
+        bicraft_env::Placement::PortableUnwritable { root } => Some(
+            l.t(
+                "Portable mode is off: {} cannot be written, so settings are kept in this user's folders.",
+                "Mode portable désactivé : {} n'est pas accessible en écriture, les paramètres sont donc conservés dans les dossiers de cet utilisateur.",
+            )
+            .replace("{}", &root.display().to_string()),
+        ),
+    }
+}
+
 /// Home: the BIcraft mark, New (a blank PBIP project, or one from a template report), Open and
 /// Connect, the recent files with a search box, then the built-in report templates. The same page is the start screen.
 fn home(app: &mut App, ui: &mut Ui, bs: &mut Backstage, out: &mut Outcome) {
@@ -1013,6 +1035,9 @@ fn home(app: &mut App, ui: &mut Ui, bs: &mut Backstage, out: &mut Outcome) {
             "Les fichiers Power BI, lus et vérifiés en Rust pur.",
         ),
     );
+    if let Some(line) = placement_line(&app.shell.placement, l) {
+        dim(ui, &line);
+    }
     ui.add_space(18.0);
     heading(ui, l.t("New", "Nouveau"));
     ui.horizontal_wrapped(|ui| {

@@ -5,6 +5,7 @@
 //! `ruzstd`. Every decoder writes at most the size the page header announces, which the caller
 //! has already capped.
 
+use std::borrow::Cow;
 use std::io::Read;
 
 use crate::{Error, Result};
@@ -38,10 +39,19 @@ pub fn name(codec: i32) -> String {
     }
 }
 
-/// Decompresses one page to exactly `size` bytes.
-pub fn decompress(codec: i32, input: &[u8], size: usize) -> Result<Vec<u8>> {
+/// Decompresses one page to exactly `size` bytes; an uncompressed page is the input itself,
+/// not a copy of it.
+pub fn decompress<'a>(codec: i32, input: &'a [u8], size: usize) -> Result<Cow<'a, [u8]>> {
+    if codec == UNCOMPRESSED {
+        if input.len() != size {
+            return Err(bad(
+                &name(codec),
+                "the decompressed size differs from the page header's",
+            ));
+        }
+        return Ok(Cow::Borrowed(input));
+    }
     let out = match codec {
-        UNCOMPRESSED => input.to_vec(),
         SNAPPY => snappy(input, size)?,
         GZIP => {
             let mut out = Vec::new();
@@ -77,7 +87,7 @@ pub fn decompress(codec: i32, input: &[u8], size: usize) -> Result<Vec<u8>> {
             "the decompressed size differs from the page header's",
         ));
     }
-    Ok(out)
+    Ok(Cow::Owned(out))
 }
 
 fn varint32(input: &[u8], pos: &mut usize) -> Option<u64> {
@@ -278,8 +288,8 @@ mod tests {
         let mut framed = 9u32.to_be_bytes().to_vec();
         framed.extend((block.len() as u32).to_be_bytes());
         framed.extend(block);
-        assert_eq!(decompress(LZ4_HADOOP, &framed, 9).unwrap(), b"ababababz");
-        assert_eq!(decompress(LZ4_HADOOP, &block, 9).unwrap(), b"ababababz");
+        assert_eq!(decompress(LZ4_HADOOP, &framed, 9).unwrap().as_ref(), b"ababababz");
+        assert_eq!(decompress(LZ4_HADOOP, &block, 9).unwrap().as_ref(), b"ababababz");
         assert!(lz4_block(&block, 4).is_err());
         assert!(lz4_block(&[0x0f, 0xff], 64).is_err());
         assert!(lz4_block(&[0x10, b'a', 5, 0], 64).is_err());
@@ -292,14 +302,14 @@ mod tests {
         let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         gz.write_all(&text).unwrap();
         let gz = gz.finish().unwrap();
-        assert_eq!(decompress(GZIP, &gz, text.len()).unwrap(), text);
+        assert_eq!(decompress(GZIP, &gz, text.len()).unwrap().as_ref(), text);
         assert!(decompress(GZIP, &gz, text.len() - 1).is_err());
         // a ZSTD frame holding one raw block: magic, descriptor (single segment, 1-byte size),
         // size, block header (last, raw, size 5)
         let mut z = vec![0x28, 0xb5, 0x2f, 0xfd, 0x20, 5];
         z.extend([(5 << 3) | 1, 0, 0]);
         z.extend(b"hello");
-        assert_eq!(decompress(ZSTD, &z, 5).unwrap(), b"hello");
+        assert_eq!(decompress(ZSTD, &z, 5).unwrap().as_ref(), b"hello");
         assert!(decompress(ZSTD, &z, 4).is_err());
         assert!(decompress(ZSTD, &z[..8], 5).is_err());
     }

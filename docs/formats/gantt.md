@@ -124,6 +124,8 @@ aggregated as sum, average, minimum of a text column, a count and an `ISINSCOPE`
 | `primaryUnit` `'year'`, `secondaryUnit` `'month'` | two rows, both of years |
 | `primaryUnit` `'month'`, `secondaryUnit` `'year'` | years on the upper row, months on the lower |
 | `autoScale` left on, 39 px a month | one row of years |
+| `autoScale` left on (Desktop 2.160.1233.0, 2026-12-08: five tasks over one year, Gantts from 420 to 800 px wide) | one row of years up to 44.2 px a month, months from 46.0 px |
+| partial first and last months (Desktop 2.160.1233.0, 2026-12-08) | labelled when a whole month is wide enough, the label cut to the part shown: "ja…" in the 29 px shown of a 46 px January, "d…" in about 26 px of a December |
 | sizes | 22 px header rows and 22 px rows for 11 px bars (15 px by default); the time line from 10 px right of the list to 10 px before the edge |
 | unit labels | drawn only in a unit at least about 34 px wide (months of 32.6 px left blank, of 34.9 px labelled, whatever the font size); none thinned out, so one month of 33 px stays blank among labelled ones; a label wider than its unit less about 10 px cut with an ellipsis ("ja…" at 12 pt in 36 px); the header rows kept when no label fits |
 | years in month labels | never, auto-scaled or fixed (a year row only through `secondaryUnit` `'year'` or the auto-scale's years) |
@@ -172,13 +174,15 @@ choices**, not compared with Desktop's drawing pixel for pixel.
 - **Time line**: from the earliest to the latest date of the tasks (collapsed ones included),
   not widened to whole units (Desktop 2.160), or `axis.start` / `axis.end` (an ISO date or a
   serial). Auto-scale (the default) picks one unit: days when a day gets at least 18 px, months
-  when a month gets 40 px, else years; month labels never carry the year (Desktop 2.160), day
+  when a month gets 45 px (Desktop 2.160.1233.0: years at 44.2 px, months at 46.0 px), else
+  years; month labels never carry the year (Desktop 2.160), day
   labels the month on the first day and each 1st. With `autoScale` off, the `primaryUnit`
   (default month) on the lower row and `secondaryUnit` on the upper one: the primary again
   when it is unset or finer, nothing when it is `none` (one row; Desktop 2.160). `formatDay`,
   `formatMonth`, `formatYear` are read as DAX `FORMAT` date patterns. Labels (12 pt unless set)
   are centred in their unit's part of the time line; a unit narrower than 34 px has no label and
-  a wider one cuts its label with an ellipsis 10 px short of its width (Desktop 2.160);
+  a wider one cuts its label with an ellipsis 10 px short of the part shown, the partial first
+  and last units judged on their whole width (Desktop 2.160);
   `position` top, bottom or both; `invertAxis` runs time right to left. Header rows are 22 px.
   Gridlines at the finest unit (on by default), shaded week days (`shadingShow`, Saturday and
   Sunday unless `shadingDays` says) where a day is at least 2 px wide.
@@ -239,8 +243,8 @@ choices**, not compared with Desktop's drawing pixel for pixel.
   zoom is its own view state. The reader's collapse is not saved to the file (how Desktop saves a
   per-member collapse in PBIR was not observed).
 - Compared with Desktop 2.160 for the points of the table above only (G155); the meaning of
-  `relativeHeight` and of a progress above 1, the auto-scale's exact month threshold, and the
-  label formats of auto-scaled days and months are BIcraft's reading.
+  `relativeHeight` and of a progress above 1, the auto-scale's day threshold, and the label
+  formats of auto-scaled days are BIcraft's reading.
 - Desktop names month labels in its UI language ("janv." in French); BIcraft uses the model's
   culture. Desktop draws lines at year boundaries across the rows, and headers an implicit
   aggregation as the bare column name ("Pct") and left-aligns numbers; BIcraft does neither.

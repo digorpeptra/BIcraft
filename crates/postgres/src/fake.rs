@@ -70,6 +70,9 @@ pub struct Script {
     pub method: Method,
     /// Accept `SSLRequest` (else answer `N`).
     pub tls: bool,
+    /// Never answer a liveness check: the connection stays open and silent, as a server that
+    /// stopped answering without closing it.
+    pub silent_checks: bool,
     pub answer: Answer,
 }
 
@@ -80,6 +83,7 @@ impl Script {
             password: password.into(),
             method: Method::Scram,
             tls: true,
+            silent_checks: false,
             answer,
         }
     }
@@ -88,8 +92,10 @@ impl Script {
 /// What the fake server saw.
 #[derive(Debug, Default, Clone)]
 pub struct Seen {
-    /// Simple queries, in order.
+    /// Simple queries, in order (empty ones apart).
     pub queries: Vec<String>,
+    /// Empty simple queries (a client checking that its connection still answers).
+    pub empty_queries: usize,
     /// Statements parsed by extended queries, in order.
     pub prepared: Vec<String>,
     /// The result formats each `Bind` asked for.
@@ -372,6 +378,18 @@ fn session(io: &mut dyn Io, script: &Script, seen: &Mutex<Seen>) -> io::Result<(
         let text = || cstrs(&body).first().cloned().unwrap_or_default();
         match tag {
             b'X' => return Ok(()),
+            b'Q' if text().trim().is_empty() => {
+                // as PostgreSQL answers an empty query string
+                note(seen, |s| s.empty_queries += 1);
+                if script.silent_checks {
+                    // as a server that stopped answering: read what the client sends, until it closes
+                    let _ = io::copy(&mut *io, &mut io::sink());
+                    return Ok(());
+                }
+                let mut out = msg(b'I', &[]);
+                out.extend(ready());
+                io.write_all(&out)?;
+            }
             b'Q' => {
                 let sql = text();
                 note(seen, |s| s.queries.push(sql.clone()));

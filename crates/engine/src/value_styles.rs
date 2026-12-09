@@ -26,7 +26,8 @@
 //!   `color` when the style has a `background` (else `color` is the cell's background), then
 //!   `font_color`, then the theme's foreground), `image` (an https URL, or a PNG or SVG `data:` URL in
 //!   the forms Desktop draws; tables and matrices). A colour is `#RRGGBB` or `{theme: n}`, the theme's
-//!   n-th data colour (resolved when applied). Unknown style keys are kept when read, so a newer
+//!   n-th data colour (a chart's data colour refers to it; a generated measure gives its value,
+//!   rewritten when the theme changes). Unknown style keys are kept when read, so a newer
 //!   BIcraft's styles survive an older one.
 //! - The first rule whose condition holds gives the style; `fallback` styles every other value.
 //! - `auto` (default true): the rules are applied to the report when they change and when a
@@ -42,7 +43,8 @@ use crate::visual_props::is_color;
 /// The column annotation that holds the value styles.
 pub(crate) const ANNOTATION: &str = "BIcraft_ValueStyles";
 /// The annotation BIcraft puts on the measures it generates for value styles:
-/// `{"table", "column", "attribute"}`.
+/// `{"table", "column", "attribute", "lineage_tag"?}` (the column's lineage tag, which a rename
+/// keeps).
 pub(crate) const GENERATED: &str = "BIcraft_ValueStylesOf";
 /// Most rules of one column.
 pub(crate) const MAX_RULES: usize = 200;
@@ -822,8 +824,10 @@ pub(crate) enum Attr {
 
 /// The attributes a table or matrix cell takes from a generated measure.
 pub(crate) const CELL_ATTRS: [Attr; 3] = [Attr::Background, Attr::Font, Attr::Icon];
-/// Every attribute that has a generated measure.
-pub(crate) const MEASURE_ATTRS: [Attr; 4] = [Attr::Background, Attr::Font, Attr::Icon, Attr::Image];
+/// Every attribute that has a generated measure (`Color`: a chart's data colours past the
+/// per-value cap, as a "Field value" data colour).
+pub(crate) const MEASURE_ATTRS: [Attr; 5] =
+    [Attr::Background, Attr::Font, Attr::Icon, Attr::Image, Attr::Color];
 
 impl Attr {
     pub(crate) fn name(self) -> &'static str {

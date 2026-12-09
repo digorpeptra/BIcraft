@@ -97,8 +97,8 @@ pub(super) fn compare(fast: Fast, expr: &str, opts: &SourceOptions, may_fall_bac
     }
     // through a sink: the chunks, end to end, are the table; the error counts the evaluator's
     let mut chunks: Vec<(TableData, Vec<usize>)> = Vec::new();
-    let mut sink = |t: TableData, e: &[usize]| -> Result<(), Error> {
-        chunks.push((t, e.to_vec()));
+    let mut sink = |t: crate::Chunk, e: &[usize]| -> Result<(), Error> {
+        chunks.push((t.into_table().unwrap(), e.to_vec()));
         Ok(())
     };
     let mut interp = eval::Interp::new(opts, Vec::new());
@@ -653,7 +653,7 @@ fn a_long_sheets_rows_reach_the_sink_in_chunks() {
     assert!(compare(excel_fast, &q, &opts, false));
     let main = parser::parse(&q, &opts.limits).unwrap();
     let mut sizes = Vec::new();
-    let mut sink = |t: TableData, _: &[usize]| -> Result<(), Error> {
+    let mut sink = |t: crate::Chunk, _: &[usize]| -> Result<(), Error> {
         sizes.push(t.row_count());
         Ok(())
     };

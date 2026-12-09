@@ -1084,7 +1084,8 @@ pub static COMMANDS: &[Command] = &[
                  culture; nothing is loaded or changed. Naming allow_connectors opens network connections \
                  (refused to readers, and in server mode unless the server allows network access). Returns \
                  {name, source: query|table|expression, columns: [{name, data_type, date_kind? (date|\
-                 datetime|time|datetimezone: a date/time column's M type)}], rows: [[values]], \
+                 datetime|time|datetimezone|duration: the M type the load kept; a duration \
+                 column stays data_type double and filters as #duration)}], rows: [[values]], \
                  row_count, truncated, scalar, sort, connectors, elapsed_ms}",
         run: |s, p| crate::query_preview::query_preview(s, p),
         // the connector checks the server's network setting itself (`refresh::connectors`)
@@ -1175,14 +1176,16 @@ pub static COMMANDS: &[Command] = &[
                  query.preview)}: \
                  evaluated by bicraft's M evaluator as query.preview is; nothing is loaded or \
                  changed. Returns {name, step, source, full, rows (rows profiled), truncated (more \
-                 rows than profiled), columns: [{name, data_type, count, valid, errors, empty (null or \
-                 empty text), valid_share, error_share, empty_share (0 to 1), distinct, unique \
-                 (values seen once), distribution: [{value, count}] (the 30 most frequent)}], column: \
-                 null | {name, data_type, statistics: {count, errors, empty, distinct, unique, min, \
+                 rows than profiled), columns: [{name, data_type, date_kind? (as query.preview), count, \
+                 valid, errors, empty (null or empty text), valid_share, error_share, empty_share (0 to \
+                 1), distinct, unique (values seen once), distribution: [{value, count}] (the 30 most \
+                 frequent)}], column: \
+                 null | {name, data_type, date_kind? (as query.preview), statistics: {count, errors, empty, distinct, unique, min, \
                  max; numbers: average, standard_deviation, zero, even, odd; text: empty_string}, \
                  values: [{value, count}] (the 100 most frequent), values_listed, histogram: null | \
                  {kind: number | date | datetime, step, bins: [{from, to (excluded), count}] (at most \
-                 20, nice bounds), binned, nulls, errors} (numbers, dates and datetimes; a range \
+                 20, nice bounds), binned, nulls, errors} (numbers, dates and datetimes; a duration's \
+                 numbers are days, and a range or filter on it writes #duration literals; a range \
                  filters with query.apply_step filter_rows {op: greater_or_equal, value: from, and: \
                  {op: less, value: to}})}, connectors, elapsed_ms}",
         run: |s, p| crate::query_profile::query_profile(s, p),

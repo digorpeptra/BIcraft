@@ -153,15 +153,13 @@ impl RecoveryConfig {
         self
     }
 
-    /// The per-user recovery folder: `BICRAFT_RECOVERY_DIR` when set, else
+    /// The per-user recovery folder: `BICRAFT_RECOVERY_DIR` when set, else `data/state/recovery`
+    /// next to the executable in portable mode ([`bicraft_env::Placement`]), else
     /// `%LOCALAPPDATA%\bicraft\recovery` on Windows, `~/Library/Application Support/BIcraft/recovery`
     /// on macOS, `$XDG_STATE_HOME/bicraft/recovery` (else `~/.local/state/bicraft/recovery`)
     /// elsewhere. `None` when none of them is known.
     pub fn default_dir() -> Option<PathBuf> {
-        if let Some(d) = bicraft_env::var_os(RECOVERY_DIR_ENV).filter(|d| !d.is_empty()) {
-            return Some(PathBuf::from(d));
-        }
-        bicraft_env::app_dir(bicraft_env::Folder::State).map(|b| b.join("recovery"))
+        bicraft_env::app_subdir(bicraft_env::Folder::State, "recovery", RECOVERY_DIR_ENV)
     }
 }
 

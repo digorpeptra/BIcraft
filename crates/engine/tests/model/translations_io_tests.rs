@@ -372,14 +372,6 @@ fn imported_translations_survive_tmdl_and_pbix() {
     let mut back = Session::new();
     run(&mut back, "file.open", json!({"path": tmdl}));
     assert_eq!(list(&mut back), want, "TMDL");
-    // A perspective added and translated before the model's first PBIX save is refused by the
-    // PBIX metadata writer (its lookups predate the new perspective; G150 entry, "Left"): the
-    // PBIX leg leaves that one translation out.
-    run(
-        &mut s,
-        "translation.set",
-        json!({"culture": "fr-FR", "object": {"perspective": "Basic"}, "property": "caption", "value": null}),
-    );
     let want = list(&mut s);
     let pbix = tmp.path().join("Shop.pbix");
     run(&mut s, "file.save_as", json!({"path": pbix, "format": "pbix"}));

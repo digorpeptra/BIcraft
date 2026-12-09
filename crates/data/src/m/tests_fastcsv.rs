@@ -224,8 +224,8 @@ fn compare(case: &Case, may_fall_back: bool) -> bool {
 /// gives up (a region that is not ASCII under a code page); then nothing else is compared.
 fn compare_chunked(case: &Case, main: &ast::Expr, fast: &Result<TableData, Error>) {
     let mut chunks: Vec<TableData> = Vec::new();
-    let mut sink = |t: TableData, _: &[usize]| -> Result<(), Error> {
-        chunks.push(t);
+    let mut sink = |t: crate::Chunk, _: &[usize]| -> Result<(), Error> {
+        chunks.push(t.into_table().unwrap());
         Ok(())
     };
     let mut interp = eval::Interp::new(&case.opts, Vec::new());

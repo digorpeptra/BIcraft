@@ -8,7 +8,7 @@
 //! (MySQL Reference Manual, *Data Types*: `YYYY-MM-DD`, `YYYY-MM-DD hh:mm:ss[.fraction]`,
 //! `[-]hhh:mm:ss[.fraction]`, decimals as digits), except `BIT`, sent as its bytes, big-endian.
 
-use bicraft_data::connect::{RemoteColumn, RemoteType, RemoteValue};
+use bicraft_data::connect::{RemoteColumn, RemoteType, RemoteValue, ValueWriter};
 
 use crate::proto::Column;
 
@@ -264,36 +264,48 @@ fn decimal(t: &str) -> bool {
 
 /// The value `bytes` of a column of kind `k` in a text row.
 pub fn decode(k: Kind, bytes: &[u8]) -> Result<RemoteValue, String> {
+    let mut out: Option<RemoteValue> = None;
+    decode_into(k, bytes, &mut out)?;
+    out.ok_or_else(|| "a value was not decoded".to_string())
+}
+
+/// [`decode`] written to `out`: a text or a decimal as borrowed text, without a
+/// [`RemoteValue`].
+pub fn decode_into(k: Kind, bytes: &[u8], out: &mut dyn ValueWriter) -> Result<(), String> {
     if matches!(k, Kind::Binary) {
-        return Ok(RemoteValue::Binary(bytes.to_vec()));
+        out.value(RemoteValue::Binary(bytes.to_vec()));
+        return Ok(());
     }
     if matches!(k, Kind::Bit1 | Kind::BitInt | Kind::BitWide) {
         if bytes.len() > 8 {
             return Err(format!("a BIT value of {} bytes", bytes.len()));
         }
         let v = bytes.iter().fold(0u64, |acc, x| (acc << 8) | u64::from(*x));
-        return Ok(match k {
+        out.value(match k {
             Kind::Bit1 => RemoteValue::Logical(v != 0),
             Kind::BitInt => {
                 RemoteValue::Int(i64::try_from(v).map_err(|_| "a BIT value out of range".to_string())?)
             }
             _ => RemoteValue::Decimal(v.to_string()),
         });
+        return Ok(());
     }
     let t = std::str::from_utf8(bytes).map_err(|_| "a text value is not UTF-8".to_string())?;
     let bad = || format!("unexpected value `{}`", short(bytes));
-    Ok(match k {
+    let v = match k {
         Kind::TinyLogical => RemoteValue::Logical(num::<i64>(t).ok_or_else(bad)? != 0),
         Kind::Int(_) => RemoteValue::Int(num(t).ok_or_else(bad)?),
         Kind::BigUnsigned => {
             num::<u64>(t).ok_or_else(bad)?;
-            RemoteValue::Decimal(t.to_string())
+            out.decimal(t);
+            return Ok(());
         }
         Kind::Decimal => {
             if !decimal(t) {
                 return Err(bad());
             }
-            RemoteValue::Decimal(t.to_string())
+            out.decimal(t);
+            return Ok(());
         }
         Kind::Single | Kind::Double => {
             let v: f64 = num(t).ok_or_else(bad)?;
@@ -305,8 +317,13 @@ pub fn decode(k: Kind, bytes: &[u8]) -> Result<RemoteValue, String> {
         Kind::Date => parse_date(t).ok_or_else(bad)?.unwrap_or(RemoteValue::Null),
         Kind::DateTime => parse_datetime(t).ok_or_else(bad)?,
         Kind::Time => parse_time(t)?,
-        _ => RemoteValue::Text(t.to_string()),
-    })
+        _ => {
+            out.text(t);
+            return Ok(());
+        }
+    };
+    out.value(v);
+    Ok(())
 }
 
 #[cfg(test)]

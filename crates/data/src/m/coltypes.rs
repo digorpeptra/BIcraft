@@ -1,8 +1,9 @@
-//! The date/time types an M query declares for its columns, read from the text without
-//! evaluating it (so external sources are fine): typed `#table` literals,
+//! The date/time and duration types an M query declares for its columns, read from the text
+//! without evaluating it (so external sources are fine): typed `#table` literals,
 //! `Table.TransformColumnTypes`, typed `Table.AddColumn`, and `Table.RenameColumns` carrying a
 //! declared type along. Power BI Desktop derives a `dateTime` column's
-//! `UnderlyingDateTimeDataType` annotation and default format string from that type.
+//! `UnderlyingDateTimeDataType` annotation and default format string from that type; a duration
+//! loads as a number of days and keeps its M type.
 //!
 //! Steps are taken in evaluation order (children before the call that uses them, `let`
 //! variables in order), the last declaration of a column wins.
@@ -31,6 +32,7 @@ fn prim(kind: Kind) -> Option<DateKind> {
         Kind::Time => Some(DateKind::Time),
         Kind::DateTime => Some(DateKind::DateTime),
         Kind::DateTimeZone => Some(DateKind::DateTimeZone),
+        Kind::Duration => Some(DateKind::Duration),
         _ => None,
     }
 }
@@ -60,6 +62,7 @@ fn type_value(e: &Expr) -> Declared {
                     "Time.Type" => Some(Some(DateKind::Time)),
                     "DateTime.Type" => Some(Some(DateKind::DateTime)),
                     "DateTimeZone.Type" => Some(Some(DateKind::DateTimeZone)),
+                    "Duration.Type" => Some(Some(DateKind::Duration)),
                     other if other.ends_with(".Type") => Some(None),
                     _ => None,
                 };
@@ -168,7 +171,7 @@ fn call(name: &str, args: &[Expr], out: &mut Columns) {
     }
 }
 
-/// The columns `tree` declares a date/time type for, in first-declaration order.
+/// The columns `tree` declares a date/time or duration type for, in first-declaration order.
 pub(crate) fn date_kinds(tree: &Expr) -> Vec<(String, DateKind)> {
     let mut out = Columns(Vec::new());
     let mut stack = vec![Work::Visit(tree)];

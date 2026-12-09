@@ -691,6 +691,21 @@ detection) evaluates its table for its first rows only (`crates/data/src/m/eval/
   comparer of two rows sorts every row). A `Table.AddColumn` under the sort whose column the
   sort does not name (by column names only, no key function) runs after it, on those n rows
   only (2026-12-03, G140).
+- **A sort over a CSV file** (since 2026-12-06, G140) whose step under it is
+  `Csv.Document(File.Contents(…))` and then the row-wise steps `PromoteHeaders`,
+  `TransformColumnTypes`, `SelectRows`, `AddColumn`, `RenameColumns`, `RemoveColumns` and
+  `ReorderColumns` reads the file in regions of 8 MiB (`crates/data/src/m/eval/stream.rs`) and
+  runs each region's rows through those steps into the same heap: a CSV file larger than
+  `max_bytes` previews after a sort, and the memory is the heap's and one region's (a UTF-16
+  file, and a file whose text does not read as UTF-8 or a single-byte code page, keeps the whole
+  read). Each region
+  is parsed by `Csv.Document` itself (so the values are the evaluator's, not the fast CSV path's
+  typed cells, and error values stay error values), starts at a record boundary of the file's
+  dialect (`QuoteStyle` included, so a quoted line break is not cut), and takes the file's first
+  record before its own rows when the first step promotes the headers, so the columns keep the
+  file's names. The rows are the whole evaluation's (a differential test in
+  `crates/data/src/m/tests_prefix.rs`). Any other step under the sort keeps the whole read,
+  capped at `max_bytes`.
 - **Anything else** (a grouping, a join, a step this list does not name, a step a `let`
   shadows) is evaluated whole and cut. A step read for its first rows is not kept: a step
   that needs it whole (a function reading `Table.RowCount(Source)`) evaluates it then.
@@ -1033,6 +1048,7 @@ data (`Arg`).
 | `columns(path)` | A table's columns (`RemoteColumn {name, ty, comparable}`) |
 | `fetch(RemoteQuery, max_rows)` | Rows of `{table, columns?, filter: [Pred], sort: [SortKey], limit?}` |
 | `fetch_chunked(RemoteQuery, max_rows, chunk)` | The same rows handed over in chunks as they arrive (at least one chunk, the first with the columns; an error from `chunk` stops the read). The default sends `fetch`'s rows as one chunk; PostgreSQL and MySQL send chunks of 65,536 rows (`connect::CHUNK_ROWS`) |
+| `fetch_columns(RemoteQuery, max_rows, out)` | The same rows written value by value into `out` (`connect::ColumnChunks`), which hands them over by column in chunks of 65,536 rows: a text or decimal as the bytes it arrived in, no per-value `RemoteValue` for them. The default hands `fetch_chunked`'s rows over as they are; PostgreSQL (text and binary formats) and MySQL (text protocol) decode each value from the message buffer into its column |
 | `folds_sort()` | The source orders rows as M does for the columns it marks comparable (default false) |
 | `root_is_table()` | The call itself is a table that nothing folds into (a native query; default false) |
 
@@ -1049,10 +1065,14 @@ In the evaluator a connector call is a lazy **remote value** (`crates/data/src/m
   the local evaluator: operators, field access, `Table.Buffer`, every other library function.
 - A query whose value is a folded table not read yet is **streamed** into the load, the Power
   Query editor's fast evaluation and the folding diagnostics (`crates/data/src/m/fastremote.rs`):
-  the rows come chunk by chunk from `fetch_chunked`, each value goes straight to its column (with
+  the rows come chunk by chunk from `fetch_columns`, each value goes straight to its column (with
   the conversions the evaluator and the load would make: the same names, types, values, error
-  values, caps and first error), and no M row is built. In the refresh each chunk is coded and
-  dropped, so the answer is never held whole.
+  values, caps and first error), and no M row is built. A column of a declared type whose
+  values all load as they are is handed over packed: whole numbers, doubles, exact decimals and
+  dates as typed arrays with their blanks, texts and logicals coded by distinct value
+  (`crates/data/src/m/wire.rs`); a value that needs the general conversion turns its column
+  back into cells for that chunk. In the refresh each chunk is coded and dropped on a thread of
+  its own while the next one is read, so the answer is never held whole.
 
 **Errors.** A source error (SQL error, missing table, unresolved column) is a catchable M
 `DataSource.Error`, as in Desktop. Missing or rejected credentials, network and service failures
@@ -1072,7 +1092,7 @@ are compared). While a remote table has not been fetched:
 | `Table.FirstN(t, n)` | `LIMIT n` | `n` a whole number (not a condition) |
 | `Table.SelectRows(t, each …)` | the filter | no limit before it; the function has one parameter and its body is a conjunction (`and`) of comparisons and lists below |
 | `Table.Sort(t, keys)` | the sort (`RemoteQuery::sort`; a later sort's keys first) | only for a source whose `folds_sort` is true (SQL Server, PostgreSQL, MySQL, OData), no limit before it, every key a visible column the source compares as M does, and not text |
-| `Table.Group(t, keys, {{name, each F}, …})` | the grouping (`RemoteQuery::group`: `SELECT keys, aggregates … GROUP BY keys`; without keys `HAVING COUNT(*) > 0`, so no row for no rows, as M) | only for a source whose `folds_group` is true (Snowflake, Databricks, SQL Server, PostgreSQL, MySQL; added 2026-12-01), no sort or limit before it, `GroupKind.Global` and no comparer; every key a visible column the source compares as M does (text of a binary collation, logical, numbers, date); each aggregate a two-item `{name, each F}` (no type) where `F` is the library's `List.Sum([c])` (numbers), `List.Min([c])` / `List.Max([c])` (numbers, dates; comparable), `List.NonNullCount([c])` or `Table.RowCount(_)`, or, for PostgreSQL and MySQL (`folds_products`, 2026-12-03), one of the four list functions of `Table.TransformRows(_, each [a] * [b] * …)`, a product of up to 8 columns that are whole numbers with doubles or with one decimal (`AggFn::Products`; PostgreSQL casts the factors to `bigint`, or all to `double precision` when one is a double, MySQL to `SIGNED`, or starts from `1e0`; the decimal stays exact). Unlike M, which multiplies in double precision, a product of whole numbers is the source's exact 64-bit one (a row past it fails the query) and one with a decimal the source's exact decimal. Nothing folds after it. The aggregates take the source's types (M gives them none) and a sum of fractions the source's order of additions; the groups come in the source's order. SQL Server sums `tinyint`/`smallint`/`int` as `bigint` and counts with `COUNT_BIG` |
+| `Table.Group(t, keys, {{name, each F}, …})` | the grouping (`RemoteQuery::group`: `SELECT keys, aggregates … GROUP BY keys`; without keys `HAVING COUNT(*) > 0`, so no row for no rows, as M) | only for a source whose `folds_group` is true (Snowflake, Databricks, SQL Server, PostgreSQL, MySQL; added 2026-12-01), no sort or limit before it, `GroupKind.Global` and no comparer; every key a visible column the source compares as M does (text of a binary collation, logical, numbers, date); each aggregate a two-item `{name, each F}` (no type) where `F` is the library's `List.Sum([c])` (numbers), `List.Min([c])` / `List.Max([c])` (numbers, dates; comparable), `List.NonNullCount([c])` or `Table.RowCount(_)`, or, for PostgreSQL and MySQL (`folds_products`, 2026-12-03 for products, 2026-12-08 for the rest) and Snowflake, SQL Server and Databricks (2026-12-08), one of the four list functions of `Table.TransformRows(_, each e)` where `e` is a row expression of at most 32 parts (`AggFn::Row`, `RowExpr`): fields, number constants, `-x`, `a * b`, `a ?? b`, `List.Sum({a, b, …})` and `if c then e else null`, `c` an `and` of comparisons whose sides are never null (constants, `x ?? constant`) and of `List.Contains({whole numbers}, x)`; numbers that are whole with doubles, or whole with decimals (a decimal with a double and two decimals multiplied are not taken). The SQL keeps M's meaning: `List.Sum({a, b})` is `CASE WHEN a IS NULL AND b IS NULL THEN NULL ELSE COALESCE(a, 0) + COALESCE(b, 0) END`, `??` is `COALESCE`, `if` is `CASE WHEN c THEN e END` (M's comparisons of values never null agree with SQL's, and `List.Contains` of a null is false as SQL's `IN` is not true); PostgreSQL casts whole columns and constants to `bigint` (its `integer` overflows at 2^31), the columns of a condition too (2026-12-08), or every column to `double precision` when the value has a double, MySQL to `SIGNED` and starts a product of doubles from `1e0`; Snowflake computes in its exact `NUMBER` and casts every column to `DOUBLE` when the value has a double; SQL Server casts whole columns and constants to `bigint` (its `int` overflows at 2^31), the columns of a condition too, or every column to `float`, and counts with `COUNT_BIG`; Databricks casts whole columns and constants to `DECIMAL(38,0)` (Spark's integers wrap past their width without ANSI mode), the columns of a condition too, or every column to `DOUBLE`; a double constant is `CAST(5e-1 AS DOUBLE)` (`float` for SQL Server); decimals stay exact ([model-objects.md](model-objects.md) "Iterators sent to the source" says what each source computes). Unlike M, which computes in double precision, a value of whole numbers is the source's exact 64-bit one (a row past it fails the query) and one with a decimal the source's exact decimal. Nothing folds after it. The aggregates take the source's types (M gives them none) and a sum of fractions the source's order of additions; the groups come in the source's order. SQL Server sums `tinyint`/`smallint`/`int` as `bigint` and counts with `COUNT_BIG` |
 | `Table.NestedJoin(l, lkeys, r, rkeys, name, JoinKind.LeftOuter)` then `Table.ExpandTableColumn(…, name, columns, newNames)` | a left join (`RemoteQuery::joins`: `LEFT JOIN (SELECT rkey AS alias, column AS newName … FROM r WHERE …) AS bicraft_joinN ON lkey = alias`) | only for a source whose `folds_join` is true (Snowflake, Databricks, SQL Server, PostgreSQL, MySQL; added 2026-12-01); `r` a remote table of the same connection (the same connector function with the same arguments) only selected and filtered, its filter holding `[key] <> null` for each right key (M's join matches two nulls, SQL's does not); no sort or limit on either side; each key pair a group key (above) of the same type or both numbers. After the join only filters and a grouping fold. A nested join that is not expanded, or any other kind, runs locally (the right table fetched on its own) |
 
 The first rows of a query (`Table.FirstN` with a literal count: the editor's preview, a Keep top
@@ -1390,6 +1410,25 @@ every type below except `interval` and unknown types, `Execute` asking for every
 is the M error `PostgreSQL: <SQLSTATE>: <message>` (a `DataSource.Error`; class `28` is a
 credentials error), catchable with `try`.
 
+**Connections.** BIcraft's own design (2026-12-08, `bicraft_data::pool`): the
+connectors of one session share up to 4 idle connections, each kept for the server, database,
+user, password and connection settings it was opened with, at most 60 s. A source gives its
+connection back when its last answer was read to the end outside a transaction; one of a
+`[Query=…]` source never goes back, and one stopped in the middle of an answer is dropped. Before
+reuse, an idle connection must answer an empty query (`EmptyQueryResponse`, then
+`ReadyForQuery` outside a transaction), else it is closed and another one opens. A DirectQuery
+visual's evaluations (the query's columns, a dimension's key check, whether the grouping folds,
+the grouped query) used to open a connection each, about ten at 50 ms each on a local
+PostgreSQL 18; they now sign in once. The check waits at most 5 s for each read and write
+(`bicraft_data::pool::CHECK_TIMEOUT`, set on the socket), not the command timeout (10 minutes
+by default): it is a round trip of a few bytes, which a server that answers at all sends back
+well within 5 s, even across continents or under load, while a server that stopped answering
+without closing the connection (a dropped route, a stalled host) now costs a visual 5 s instead
+of stalling it until the command timeout. The command timeout is set back after a check that
+succeeds; a connection whose check fails or times out is closed and another one opens. Tested
+against the scripted server with a check it never answers
+(`a_silent_pooled_connection_is_replaced_within_the_check_bound`, in each connector).
+
 **Hostile answers.** A message is at most 512 MiB and a value 256 MiB; every length is checked
 before it is used; a result over the evaluator's `max_rows` is an error (the rows are counted as they
 arrive; `Execute` asks for every row so that PostgreSQL may plan the query in parallel). Data
@@ -1442,7 +1481,8 @@ firewall treats it as a source of kind `postgresql` named by its server text as 
 **Tested.** Unit tests (messages, SCRAM with RFC 7677's vector, md5, numerics, dates, SQL), 8
 tests against the fake server (Desktop's navigation shape loaded with binary values, one folded
 `SELECT` for the common steps, navigation and `[Query=…]`, every sign-in method, refused
-sign-ins and connections, server errors as M errors, row caps and hostile answers), the fuzz
+sign-ins and connections, server errors as M errors, row caps and hostile answers; since
+2026-12-08 also `sources_sharing_a_pool_sign_in_once`), the fuzz
 smoke test, 3 engine tests (credentials, Navigator, preview, load, refresh, folding
 indicators, native query, privacy, refusals), one DirectQuery test (grouped visuals give the
 values of the rows) and one Get data UI test. The opt-in live test `real_server_opt_in` in
@@ -1467,6 +1507,19 @@ Status: implemented 2026-12-02 (G21), `crates/mysql` (layer L3), allowed by
 `allow_connectors: ["mysql"]` (CLI `--allow-connector mysql`). `MySQL.Database(server, database
 [, options])` over MySQL's client/server protocol with TLS: its options, navigation, sign-in
 methods, type mapping, folding, credentials and tests are in [mysql.md](mysql.md).
+
+**Connections.** BIcraft's own design (2026-12-08, `bicraft_data::pool`, the shape of
+PostgreSQL's above): the connectors of one session share up to 4 idle connections, each kept for
+the server, database, user, password and connection settings it was opened with, at most 60 s.
+A source gives its connection back when its last answer was read to the end without an error and
+the final `OK_Packet` or `EOF_Packet` says no transaction is open (`SERVER_STATUS_IN_TRANS`
+clear); one of a `[Query=…]` source never goes back, and one stopped in the middle of an answer
+or left after a server error is dropped. Before reuse, an idle connection must answer
+`COM_PING` with an `OK_Packet` outside a transaction within the same 5 s bound, else it is
+closed and another one opens.
+A DirectQuery visual's evaluations (the query's columns, a dimension's key check, whether the
+grouping folds, the grouped query) used to open a connection each, about ten; they now sign in
+once. SQL Server does the same ([tds.md](tds.md) "Connection").
 
 ## Refresh by BIcraft (`model.refresh`, `crates/engine/src/refresh.rs`)
 
