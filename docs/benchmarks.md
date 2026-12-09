@@ -1041,6 +1041,30 @@ order of the customers' totals, one cached scan per distinct year-to-date range:
 aggregation cache's 2 GB cap, and at 10 M rows the scans the cache cannot keep stop it at the
 export's budget (G159).
 
+### After G159 (2026-12-09)
+
+Indicative only: 3 runs each on 2026-12-09 in the night, each case started on a quiet machine
+(the bench's own check) with no other build or bench running; before and after measured in the
+same session, the "before" with a build of `main` at `5f15eb84`. Both cases export a table
+visual whose measure only the general evaluator computes, to CSV (G142):
+`export.data.measure_time_sorted` is `Ventes[ClientKey]`, `[Total]` and `[Total YTD]` sorted by
+`[Total]` descending, `export.data.measure_time_crossed` is `Ventes[Date]`, `Produit[Produit]`
+and `[Total YTD]`.
+
+| Case | 1 M rows (min–max) | before | 10 M rows (min–max) | before |
+|---|---:|---:|---:|---:|
+| `export.data.measure_time_sorted` | 5.07 s (4.91–5.13 s), 697 MB | 7.61 s, 1,933 MB | 10.28 s (10.13–10.32 s), 1,664 MB | stopped at 120 s with 5,279 rows (122.03 s), 2,696 MB |
+| `export.data.measure_time_crossed` | 8.29 s (8.16–8.57 s), 244 MB | 8.08 s, 244 MB | 17.01 s (16.90–17.10 s), 1,664 MB | 16.36 s, 1,664 MB |
+
+The sorted case now writes its 30,000 rows at 10 M rows (at 1 M rows both builds write the same
+706,460 bytes). Its groups are known before they are evaluated, so the storage engine's grouped
+scans by customer keep those 30,000 customers' groups instead of 1,000,000: each customer's dates
+come from one grouped scan instead of a scan of the fact per customer (1,000,000 customers by
+1,826 dates was past the 64 MB cap of that scan), and each year-to-date range's scan holds 30,000
+groups and stays in the cache, where 1,000,000 groups emptied it every 85 ranges. The 10 M-row
+peak is the model's columns. The crossed case's path did not change; its two builds are within
+the spread of these runs (14.83 s at 10 M rows on 2026-12-08).
+
 ### After G139 (2026-12-07)
 
 Indicative only: 3 runs each at 10 M rows, before and after the change in the same session,

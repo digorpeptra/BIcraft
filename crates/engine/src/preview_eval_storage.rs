@@ -88,8 +88,9 @@ const MAX_FOLD: usize = 1 << 14;
 /// A distinct-values key: (column, filters by content, overrides, with the blank row).
 type ValuesKey = (ColId, Vec<u64>, RelKey, bool);
 
-/// A grouped distinct-values key: (column, grouping column, filters by content, overrides).
-type ByGroupKey = (ColId, ColId, Vec<u64>, RelKey);
+/// A grouped distinct-values key: (column, grouping column, filters by content, overrides, the
+/// [`Wanted`] grouping's fingerprint or 0).
+type ByGroupKey = (ColId, ColId, Vec<u64>, RelKey, u64);
 
 /// Most bytes of one grouped distinct-values bitmap ([`Engine::values_by_group`]).
 const MAX_BY_GROUP_ENTRY: usize = 64 << 20;
@@ -177,6 +178,83 @@ pub(super) struct Lut {
     map: Option<Vec<u32>>,
     /// Codes of the grouping column.
     card: usize,
+}
+
+/// The codes of a grouping column an export asks for ([`Engine::wanted`]): a grouped scan by that
+/// column numbers their groups `1..card` and puts the rows of every other code in group 0, so
+/// its states and its cached result hold a group per code asked for instead of one per code of
+/// the column (30,000 customers of 1,000,000 at 10 M rows). The groups asked for hold the same
+/// rows, so their values are the same, whatever the aggregation; a code that is not asked for
+/// (a measure's filter on another customer) is read from the scan by every code.
+pub(super) struct Wanted {
+    col: ColId,
+    /// Each code of the column → its group (`1..card`), 0 when not asked for.
+    index: Arc<Vec<u32>>,
+    card: usize,
+    /// Fingerprint of `col` and `index`, in the cache keys of the scans it groups.
+    fp: u64,
+    /// The lookup tables made from the grouping's by it: (grouping's, its own), by the
+    /// grouping's address (kept alive here).
+    luts: HashMap<usize, (Arc<Lut>, Arc<Lut>)>,
+}
+
+impl Wanted {
+    /// The codes `codes` of column `col` (of `card` codes) asked for; `None` when none is.
+    pub(super) fn new(col: ColId, card: usize, codes: impl IntoIterator<Item = u32>) -> Option<Wanted> {
+        let mut index = vec![0u32; card];
+        for c in codes {
+            if let Some(slot) = index.get_mut(c as usize) {
+                *slot = 1;
+            }
+        }
+        let mut next = 0u32;
+        for slot in &mut index {
+            if *slot != 0 {
+                next = next.checked_add(1)?;
+                *slot = next;
+            }
+        }
+        if next == 0 {
+            return None;
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        col.hash(&mut h);
+        index.hash(&mut h);
+        Some(Wanted {
+            col,
+            index: Arc::new(index),
+            card: (next as usize).saturating_add(1),
+            fp: h.finish(),
+            luts: HashMap::new(),
+        })
+    }
+
+    /// The group of code `c`, when asked for.
+    fn group(&self, c: u32) -> Option<u32> {
+        self.index.get(c as usize).copied().filter(|g| *g != 0)
+    }
+
+    /// `l` (rows of a table → this column's codes) to this grouping's groups.
+    fn lut(&mut self, l: &Arc<Lut>) -> Arc<Lut> {
+        let at = Arc::as_ptr(l) as usize;
+        if let Some((_, own)) = self.luts.get(&at) {
+            return Arc::clone(own);
+        }
+        let map = match &l.map {
+            None => self.index.to_vec(),
+            Some(m) => m
+                .iter()
+                .map(|c| self.index.get(*c as usize).copied().unwrap_or(0))
+                .collect(),
+        };
+        let own = Arc::new(Lut {
+            col: l.col,
+            map: Some(map),
+            card: self.card,
+        });
+        self.luts.insert(at, (Arc::clone(l), Arc::clone(&own)));
+        own
+    }
 }
 
 /// The state of a cached aggregation, per group.
@@ -317,6 +395,8 @@ struct EntryKey {
     groups: Vec<ColId>,
     base: Vec<u64>,
     rels: RelKey,
+    /// The [`Wanted`] groupings of its grouping columns (their fingerprints, 0: by code).
+    wanted: Vec<u64>,
 }
 
 /// What the storage engine keeps: for one evaluation, and (aggregations, lookup tables, `ALL`
@@ -855,7 +935,15 @@ impl Engine<'_, '_> {
             fps.push(self.filter_fp(f)?);
         }
         fps.sort_unstable();
-        let key = (c, g, fps, rel_key(&rest));
+        // grouped by the codes an export asks for when it asks for `x` ([`Wanted`]): a group per
+        // customer asked for instead of one per customer
+        let asked = self
+            .wanted
+            .iter()
+            .find(|w| w.col == g)
+            .and_then(|w| w.group(x).map(|at| (w.fp, at, w.card, Arc::clone(&w.index))));
+        let key = (c, g, fps, rel_key(&rest), asked.as_ref().map_or(0, |a| a.0));
+        let x = asked.as_ref().map_or(x, |a| a.1);
         let kept = self.store_mut()?.by_group.get(&key).map(Arc::clone);
         let seen = match kept {
             Some(s) => {
@@ -864,13 +952,14 @@ impl Engine<'_, '_> {
             }
             None => {
                 let (dg, dc) = (self.col(g)?, self.col(c)?);
-                let (gcard, card) = (dg.values.len(), dc.values.len());
+                let card = dc.values.len();
+                let gcard = asked.as_ref().map_or(dg.values.len(), |a| a.2);
                 let Some(empty) = scan::Distinct::new(gcard, card, MAX_BY_GROUP_ENTRY) else {
                     return Ok(None);
                 };
                 let parts = vec![scan::KeyPart {
                     codes: dg.codes.col(),
-                    lut: None,
+                    lut: asked.as_ref().map(|a| a.3.as_slice()),
                     card: gcard,
                 }];
                 let Some(by) = scan::Key::new(parts) else {
@@ -1551,6 +1640,7 @@ impl Engine<'_, '_> {
                 if let Some(set) = set
                     && let Some(l) = self.group_lut(fc, t, *g)?
                 {
+                    let (l, set) = self.wanted_lut(*g, l, set);
                     keys.push((*g, set, l, f.clone()));
                     continue;
                 }
@@ -1627,6 +1717,30 @@ impl Engine<'_, '_> {
         }
         self.tick(groups.len().max(1))?;
         self.fold(agg, c, &d, &entry, &groups).map(Some)
+    }
+
+    /// The grouping by `g` through `l` of an aggregation filtered to `set` (codes of `g`): by the
+    /// codes an export asks for ([`Wanted`]) when it asks for each of `set`, with `set` as their
+    /// groups; else `l` and `set`.
+    fn wanted_lut(&mut self, g: ColId, l: Arc<Lut>, set: Vec<u32>) -> (Arc<Lut>, Vec<u32>) {
+        if let Some(w) = self.wanted.iter_mut().find(|w| w.col == g)
+            && let Some(groups) = set.iter().map(|c| w.group(*c)).collect::<Option<Vec<u32>>>()
+        {
+            return (w.lut(&l), groups);
+        }
+        (l, set)
+    }
+
+    /// The [`Wanted`] fingerprint of each of `keys` (0: grouped by code), for a cache key.
+    fn wanted_fps(&self, keys: &[(ColId, Arc<Lut>)]) -> Vec<u64> {
+        keys.iter()
+            .map(|(g, l)| {
+                self.wanted
+                    .iter()
+                    .find(|w| w.col == *g && w.luts.values().any(|(_, own)| Arc::ptr_eq(own, l)))
+                    .map_or(0, |w| w.fp)
+            })
+            .collect()
     }
 
     /// The aggregation over several groups of a cached scan (their rows together).
@@ -1791,6 +1905,7 @@ impl Engine<'_, '_> {
             groups: keys.iter().map(|(g, _)| *g).collect(),
             base: fps,
             rels: rel_key(fc),
+            wanted: self.wanted_fps(keys),
         };
         if let Some(e) = self.store_mut()?.entries.get(&key) {
             let e = Arc::clone(e);
@@ -1847,7 +1962,14 @@ impl Engine<'_, '_> {
                     && k.base == key.base
                     && k.rels == key.rels
                     && k.groups.len() > key.groups.len()
-                    && key.groups.iter().all(|g| k.groups.contains(g))
+                    && key.groups.iter().zip(&key.wanted).all(|(g, w)| {
+                        // the same groups of the columns kept (a column folded away may have been
+                        // grouped by the codes asked for: its groups hold every row together)
+                        k.groups
+                            .iter()
+                            .position(|x| x == g)
+                            .is_some_and(|p| k.wanted.get(p) == Some(w))
+                    })
             })
             .min_by_key(|(_, e)| e.cards.iter().product::<usize>())?;
         let pos: Vec<usize> = key
@@ -2145,6 +2267,7 @@ impl Engine<'_, '_> {
                 groups: keys.iter().map(|(g, _)| *g).collect(),
                 base: fps.clone(),
                 rels: rel_key(fc),
+                wanted: vec![0; keys.len()],
             };
             if self.store_mut()?.entries.contains_key(&key) {
                 continue;
@@ -2278,6 +2401,7 @@ impl Engine<'_, '_> {
                 groups: keys.iter().map(|(g, _)| *g).collect(),
                 base: fps.clone(),
                 rels: rel_key(fc),
+                wanted: vec![0; keys.len()],
             };
             let bytes = entry_bytes(&e);
             self.keep_charge(&|| "a grouped scan's result".into(), bytes)?;

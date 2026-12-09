@@ -1332,6 +1332,24 @@ fn an_export_with_an_iterator_past_the_grouping_caps_writes_its_first_rows() {
 /// A measure's name, its DAX and its value for each K.
 type Expected<'a> = (&'a str, &'a str, &'a dyn Fn(usize) -> String);
 
+/// Lifts an export's time budget on this thread for a test that does not test it, so a slow
+/// machine (a debug build on a CI runner) writes every row instead of stopping at the budget;
+/// the budget comes back when the guard drops.
+struct SlowMachine;
+
+impl SlowMachine {
+    fn lift_deadline() -> Self {
+        crate::preview::set_export_caps(None, Some(std::time::Duration::from_secs(3600)));
+        SlowMachine
+    }
+}
+
+impl Drop for SlowMachine {
+    fn drop(&mut self) {
+        crate::preview::set_export_caps(None, None);
+    }
+}
+
 /// The CSV rows of an export of `Huge[K]` and measure `name` = `dax` (added to `Huge`), which
 /// must write its first 30,000 rows of more than 30,000.
 fn first_rows_of(s: &mut Session, name: &str, dax: &str) -> Vec<Vec<String>> {
@@ -1365,6 +1383,7 @@ fn first_rows_of(s: &mut Session, name: &str, dax: &str) -> Vec<Vec<String>> {
 
 #[test]
 fn an_iterator_bicraft_does_not_stream_takes_the_general_evaluators_values() {
+    let _deadline = SlowMachine::lift_deadline();
     // a filter on another table, an iterator over another table and a filter on a grouping
     // column are not computed row by row: past 20,000 combinations (refused before) the general
     // evaluator computes the export's first rows, K from 0; a measure that refers to itself is
@@ -2356,7 +2375,7 @@ fn exports_like_the_visual(s: &mut Session, slicer: Option<&str>, cases: Vec<Pas
         }
         // the viewer shows its first 1,000 rows and counts them all
         let d = shown(s, &v);
-        assert_eq!(d["status"], "ok", "case {i}: {d}");
+        assert_eq!(d["status"], "ok", "{name} case {i}: {d}");
         let want = shown_rows(&d);
         assert!(want.len() > 5, "case {i}: {d}");
         let total = d["total_rows"].as_u64();
@@ -2515,6 +2534,59 @@ fn an_export_sorted_by_a_value_the_general_evaluator_computes_writes_the_rows_th
         ),
     ];
     exports_like_the_visual(&mut s, Some(&slicer), cases, "by_value");
+}
+
+#[test]
+fn an_export_whose_order_interleaves_tables_writes_the_rows_the_visual_shows() {
+    // a table's column, another table's, then the first table's again: each table's later
+    // columns are walked within the values its earlier ones picked
+    let mut s = calendar_shop();
+    let field = |f: &str| json!({"role": "Values", "field": f});
+    let slicer = add_visual(&mut s, "slicer", json!([field("Store[Region]")]));
+    let cases: Vec<PastCap> = vec![
+        (
+            json!([
+                field("Ev[T]"),
+                field("Store[Region]"),
+                field("Ev[ShopKey]"),
+                field("[Size]"),
+                field("[Amt]")
+            ]),
+            None,
+            None,
+            false,
+            false,
+        ),
+        // the dimension's blank row (key 10) on both of its columns
+        (
+            json!([
+                field("Store[Region]"),
+                field("Ev[T]"),
+                field("Store[ShopKey]"),
+                field("[Size]"),
+                field("[PY]")
+            ]),
+            None,
+            None,
+            false,
+            false,
+        ),
+        // a saved sort, largest key first, then the region and T; a filter, the slicer, totals off
+        (
+            json!([
+                field("Ev[ShopKey]"),
+                field("Store[Region]"),
+                field("Ev[T]"),
+                field("[OfT1]"),
+                field("[Size]")
+            ]),
+            Some(("Ev[ShopKey]", "desc")),
+            Some(("Ev[T]", "t3")),
+            true,
+            true,
+        ),
+    ];
+    exports_like_the_visual(&mut s, Some(&slicer), cases, "interleaved");
 }
 
 /// [`calendar_shop`] with `Tie(Label, Rank, G, Amount)`: `Label` sorted by `Rank`, which
@@ -2682,7 +2754,96 @@ fn an_export_reading_other_columns_values_in_its_groups_writes_the_rows_the_visu
 }
 
 #[test]
+fn an_export_sorted_by_a_value_beside_time_intelligence_writes_the_rows_the_visual_shows() {
+    // the bench's shape on a fact large enough for the storage engine (70,000 rows, 1,001
+    // customers): each customer's year to date beside its total, sorted by the total; the
+    // groups sorted are known before they are evaluated, so their grouped scans and their dates
+    // are read by the customers asked for only (a measure reads one customer on every row; a
+    // filter on another column leaves out some of each customer's rows); a session per case,
+    // so that the viewer evaluates each visual cold within its work cap, also on a loaded machine
+    let ytd_shop = |customers: u32| {
+        let mut s = shop();
+        let m = format!(
+            "let n = List.Numbers(0, 70000) in Table.FromColumns({{\
+             List.Transform(n, each Date.AddDays(#date(2023, 1, 1), Number.Mod(_ * 37, 700))), \
+             List.Transform(n, each \"c\" & Text.From(Number.Mod(_ * 7919, {customers}))), \
+             List.Transform(n, each \"t\" & Text.From(Number.Mod(_, 3))), \
+             List.Transform(n, each if Number.Mod(_, 11) = 0 then null else Number.Mod(_ * 13, 101))}}, \
+             {{\"Date\", \"Cust\", \"T\", \"Amount\"}})"
+        );
+        run(
+            &mut s,
+            "table.add",
+            json!({"name": "Sale", "partition": {"source_type": "m", "expression": m}}),
+        );
+        for (c, ty) in [
+            ("Date", "dateTime"),
+            ("Cust", "string"),
+            ("T", "string"),
+            ("Amount", "int64"),
+        ] {
+            run(
+                &mut s,
+                "column.add",
+                json!({"table": "Sale", "name": c, "data_type": ty}),
+            );
+        }
+        for (name, dax) in [
+            ("Amt", "SUM(Sale[Amount])"),
+            ("SaleYTD", "TOTALYTD([Amt], Sale[Date])"),
+            ("OfC7", "CALCULATE([Amt], Sale[Cust] = \"c7\")"),
+        ] {
+            add_measure(&mut s, "Sale", name, dax);
+        }
+        s
+    };
+    let field = |f: &str| json!({"role": "Values", "field": f});
+    let cases: Vec<PastCap> = vec![
+        (
+            json!([
+                field("Sale[Cust]"),
+                field("[Amt]"),
+                field("[SaleYTD]"),
+                field("[OfC7]")
+            ]),
+            Some(("[Amt]", "desc")),
+            None,
+            false,
+            false,
+        ),
+        (
+            json!([field("Sale[Cust]"), field("[Amt]"), field("[SaleYTD]")]),
+            Some(("[Amt]", "asc")),
+            None,
+            false,
+            false,
+        ),
+        (
+            json!([
+                field("Sale[Cust]"),
+                field("Sale[T]"),
+                field("[Amt]"),
+                field("[SaleYTD]")
+            ]),
+            Some(("[Amt]", "desc")),
+            Some(("Sale[T]", "t2")),
+            false,
+            false,
+        ),
+    ];
+    for (i, case) in cases.into_iter().enumerate() {
+        exports_like_the_visual(
+            &mut ytd_shop(1001),
+            None,
+            vec![case],
+            &format!("by_value_ytd{i}_"),
+        );
+    }
+}
+
+#[test]
 fn an_export_sorted_by_a_value_past_the_grouping_caps_writes_its_first_rows() {
+    let _deadline = SlowMachine::lift_deadline();
     // 60,000 groups sorted by their sum of K, beside a measure only the general evaluator
     // computes (its filter replaces the group's K): refused before; descending, the largest K
     // first; ascending, every K has a sum, so the rows are counted
@@ -2730,6 +2891,64 @@ fn an_export_sorted_by_a_value_past_the_grouping_caps_writes_its_first_rows() {
             .collect();
         assert!(read_csv(&out)[1..] == want[..], "{dir}: the first rows differ");
     }
+}
+
+#[test]
+fn an_ascending_export_past_the_grouping_caps_finds_its_blank_values_among_every_group() {
+    let _deadline = SlowMachine::lift_deadline();
+    // 60,000 groups sorted ascending by their sum of G, blank for the 1,200 K whose G is null,
+    // beside a measure only the general evaluator computes: the blank ones come first, in K's
+    // order, found without evaluating the 58,800 groups that have a sum; every group is a row,
+    // so the rows are counted
+    let mut s = shop();
+    add_scrambled(&mut s, "Huge", 60_000);
+    add_measure(&mut s, "Huge", "SumG", "SUM(Huge[G])");
+    add_measure(&mut s, "Huge", "OfK1", "CALCULATE(SUM(Huge[K]), Huge[K] = 1)");
+    let v = add_visual(
+        &mut s,
+        "tableEx",
+        json!([
+            {"role": "Values", "field": "Huge[K]"},
+            {"role": "Values", "field": "[SumG]"},
+            {"role": "Values", "field": "[OfK1]"},
+        ]),
+    );
+    run(
+        &mut s,
+        "visual.set_sort",
+        json!({"page": "Main", "visual": v, "field": "[SumG]", "direction": "asc"}),
+    );
+    let out = tmp("huge_blank_first.csv");
+    let r = s
+        .execute(
+            "visual.export_data",
+            &json!({"visual": v, "out": out.display().to_string()}),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        (
+            r["rows"].as_u64(),
+            r["truncated"].as_bool(),
+            r["total_rows"].as_u64()
+        ),
+        (Some(30_000), Some(true), Some(60_000)),
+        "{r}"
+    );
+    // blank sums first by K, then the sums ascending, ties by K
+    let mut want: Vec<(Option<u32>, u32)> = scrambled(60_000).into_iter().map(|(k, _, g)| (g, k)).collect();
+    want.sort();
+    let want: Vec<Vec<String>> = want
+        .iter()
+        .take(30_000)
+        .map(|(g, k)| {
+            vec![
+                k.to_string(),
+                g.map_or(String::new(), |g| g.to_string()),
+                "1".into(),
+            ]
+        })
+        .collect();
+    assert!(read_csv(&out)[1..] == want[..], "the first rows differ");
 }
 
 #[test]

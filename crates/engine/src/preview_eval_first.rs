@@ -11,28 +11,38 @@
 //!   narrowed to its codes ([`candidate_row`]); a row whose values are all blank is dropped, and
 //!   another pass reads the next ones (twice as many) when fewer than the rows wanted are made.
 //! - In an order of the grouping columns (its saved sort or its columns' order, ties by the other
-//!   columns) whose columns of one table come together: a combination's place is a number made
-//!   from its values' ranks, table by table in that order ([`Walk`]). Values that sort as equal
+//!   columns): a combination's place is a number made from its values' ranks, table by table in
+//!   that order ([`Walk`]). Values that sort as equal
 //!   (a sort-by column with repeated keys, texts differing in case) share a rank, and the
 //!   combinations they leave tied keep the general evaluator's order, the one the visual's
 //!   stable sort keeps: each table's combinations in the order of their first row (of their
 //!   codes, where it lists them so, [`Engine::combos_by_code`]), crossed table by table in the
-//!   order of the visual's fields.
+//!   order of the visual's fields. An order that comes back to a table after another table's
+//!   column (a table's column, another table's, then the first table's again) walks that
+//!   table's later columns within the values its earlier ones picked: its run of the columns so
+//!   far, its rows whose earlier columns have the rank picked ([`Level::prefix`]); only when no
+//!   two values of a grouping column tie, since a tie's order would then depend on both runs.
 //! - Sorted by a value, then by the grouping columns, when the row-by-row evaluator computes that
 //!   value ([`valued`]): its rows of the grouping columns and that value alone are the groups
 //!   whose value is not blank, in the visual's order, so the first ones are evaluated in full; the
 //!   groups whose value is blank sort first (ascending) or last (descending), in the order of the
 //!   grouping columns, and are found by the walk above, skipping the groups that have a value
-//!   when they are all known. The order of the first rows needs every group's value: a value the
-//!   row-by-row evaluator cannot compute keeps the refusal, as does a second sort key that is a
-//!   value.
+//!   when they are all known: descending, when they are fewer than the rows wanted; ascending,
+//!   up to [`MAX_COUNTED`] of them (the row-by-row evaluator then keeps every one), so only the
+//!   blank ones are evaluated and the rows are counted. The order of the first rows needs every
+//!   group's value: a value the row-by-row evaluator cannot compute keeps the refusal, as does a
+//!   second sort key that is a value.
 //! - The storage engine's caches serve the groups after the first one from the same grouped
 //!   scans: the grouping columns' distinct values in a group's context are its codes when one
 //!   table's row holds them, recorded instead of scanned ([`Engine::seed_values`]), and a grouped
 //!   aggregation with too many groups keeps the filters of the order's leading columns in its
 //!   base, since they change slowest ([`Engine::slow`]); a column's distinct values in a
 //!   group's context come from one scan grouped by the group's column
-//!   ([`Engine::group_values`]).
+//!   ([`Engine::group_values`]). Sorted by a value, the groups evaluated are known before they
+//!   are: a grouped scan or a column's grouped distinct values by a grouping column keep those
+//!   groups' codes only ([`Engine::wanted`]): at 10 M rows, sorted by 1,000,000 customers'
+//!   totals, the scans for 30,000 customers hold 30,000 groups each and stay cached, and those
+//!   customers' dates fit one grouped scan.
 //! - Bounded: each group's evaluation has the preview's work cap, and the export stops at its
 //!   time budget ([`super::super::PreviewLimits::budget`]) with the rows made so far
 //!   ([`Total::Stopped`]), which are the first rows of the visual's order.
@@ -45,9 +55,10 @@ use std::time::Duration;
 use bicraft_report::{FieldRef, Visual};
 
 use super::super::{
-    Ctx, Fail, GROUP_BLOCK, Grid, Out, Query, Ranked, Reach, Sorter, Total, each_once, order_spec,
-    rank_classes, rank_keys, row_by_row,
+    Ctx, Fail, GROUP_BLOCK, Grid, Out, PreviewLimits, Query, Ranked, Reach, Sorter, Total, each_once,
+    order_spec, rank_classes, rank_keys, row_by_row,
 };
+use super::storage::Wanted;
 use super::{ColId, Engine, FCtx, Field, MAX_TIME, TabId, candidate_row, out_v, visible, visual_fields};
 
 #[cfg(test)]
@@ -179,9 +190,16 @@ pub(in crate::preview) fn first_rows(
             if !walk.strict() {
                 return Ok(None);
             }
-            // the groups whose value is not blank, in the visual's order
-            let mut a: Vec<Vec<u32>> = Vec::with_capacity(rows.rows.len());
-            for row in &rows.rows {
+            // the groups whose value is not blank, in the visual's order: the first ones, and every
+            // one when the blank ones are walked (up to `MAX_COUNTED`)
+            let every = rows.total <= n;
+            let read = match desc && !every {
+                true => n,
+                false if rows.rows.len() <= MAX_COUNTED => rows.rows.len(),
+                false => n,
+            };
+            let mut a: Vec<Vec<u32>> = Vec::with_capacity(read.min(rows.rows.len()));
+            for row in rows.rows.iter().take(read) {
                 let mut cand = vec![0u32; groups.len()];
                 for (p, j) in rows.fields.iter().enumerate() {
                     if let Some(Field::Group(gi)) = fields.get(*j) {
@@ -198,30 +216,57 @@ pub(in crate::preview) fn first_rows(
                 }
                 a.push(cand);
             }
-            // `a` holds every group whose value is not blank: the others are the groups with a
-            // blank value, found without evaluating the groups of `a` again
-            let every = rows.total <= n;
-            let known: HashSet<Vec<u32>> = match every {
+            // when `a` holds every group whose value is not blank, the others are the groups with
+            // a blank value, found without evaluating the groups of `a`: an ascending sort's
+            // first rows, however many groups have a value
+            let complete = a.len() >= rows.total;
+            let known: HashSet<Vec<u32>> = match complete {
                 true => a.iter().cloned().collect(),
                 false => HashSet::new(),
             };
+            a.truncate(n);
             let one = walk.levels.len() == 1;
-            let valued_rows = |made: &mut Made<'_>, eng: &mut Engine<'_, '_>| -> Result<bool, Fail> {
+            // the groups of `a` are known before they are evaluated: a grouped scan by a grouping
+            // column keeps their groups only (`Wanted`)
+            let mut asked = Vec::with_capacity(groups.len());
+            for (gi, c) in groups.iter().enumerate() {
+                let card = eng.col(*c)?.values.len();
+                asked.extend(Wanted::new(
+                    *c,
+                    card,
+                    a.iter().filter_map(|cand| cand.get(gi).copied()),
+                ));
+            }
+            let mut asked = Some(asked);
+            let valued_rows = |made: &mut Made<'_>,
+                               eng: &mut Engine<'_, '_>,
+                               asked: &mut Option<Vec<Wanted>>|
+             -> Result<bool, Fail> {
+                eng.wanted = asked.take().unwrap_or_default();
+                let mut go = Ok(true);
                 for cand in &a {
                     let held = one && cand.iter().any(|c| *c != 0);
-                    if !made.take(eng, cand, held, None)? {
-                        return Ok(false);
+                    match made.take(eng, cand, held, None) {
+                        Ok(true) => {}
+                        other => {
+                            go = other;
+                            break;
+                        }
                     }
                 }
-                Ok(true)
+                eng.wanted = Vec::new();
+                go
             };
             let blank_rows =
                 |made: &mut Made<'_>, eng: &mut Engine<'_, '_>, walk: &mut Walk| -> Result<bool, Fail> {
                     eng.slow = slow.clone();
-                    let go = walk.run(eng, &mut |eng, cand, held| match every && known.contains(cand) {
-                        true => Ok(true),
-                        false => made.take(eng, cand, held, Some(at)),
-                    });
+                    let go = walk.run(
+                        eng,
+                        &mut |eng, cand, held| match complete && known.contains(cand) {
+                            true => Ok(true),
+                            false => made.take(eng, cand, held, Some(at)),
+                        },
+                    );
                     eng.slow = Vec::new();
                     go
                 };
@@ -231,7 +276,7 @@ pub(in crate::preview) fn first_rows(
             };
             if desc {
                 // the values, largest first, then the blank ones
-                if valued_rows(&mut made, &mut eng)? && every {
+                if valued_rows(&mut made, &mut eng, &mut asked)? && every {
                     blank_rows(&mut made, &mut eng, &mut walk)?;
                 }
             } else {
@@ -241,7 +286,11 @@ pub(in crate::preview) fn first_rows(
                     total = Total::Counted(rows.total);
                 }
                 if none_blank || blank_rows(&mut made, &mut eng, &mut walk)? {
-                    valued_rows(&mut made, &mut eng)?;
+                    // every blank one found: they and the groups with a value are all the rows
+                    if complete && !made.stopped {
+                        total = Total::Counted(made.kept.len().saturating_add(rows.total));
+                    }
+                    valued_rows(&mut made, &mut eng, &mut asked)?;
                 }
             }
             total
@@ -259,7 +308,7 @@ pub(in crate::preview) fn first_rows(
 }
 
 /// The rows of a visual sorted by a value: the row-by-row evaluator's rows of its grouping
-/// columns and that value, sorted as the visual sorts them, the first `rows_per_visual` kept;
+/// columns and that value, sorted as the visual sorts them (the first ones, [`valued`]);
 /// the field of the visual each of their cells is; how many there are.
 struct Valued {
     rows: Vec<Vec<Out>>,
@@ -270,8 +319,8 @@ struct Valued {
 /// The rows of visual `v` (its fields: `is_column` when a grouping column) whose value field `at`
 /// is not blank, in its order `spec` (`at` first, then grouping columns only): the row-by-row
 /// evaluator's rows of the grouping columns and that value alone, which are the general
-/// evaluator's rows of that visual. `None` when the row-by-row evaluator cannot compute them or
-/// count them.
+/// evaluator's rows of that visual: the first `rows_per_visual`, or (ascending) up to
+/// [`MAX_COUNTED`]. `None` when the row-by-row evaluator cannot compute them or count them.
 fn valued(
     ctx: &mut Ctx<'_>,
     v: &Visual,
@@ -309,7 +358,21 @@ fn valued(
         filters: q.filters,
         extra: &[],
     };
-    let mut g = match row_by_row(ctx, &one, &q1) {
+    // ascending, every row (up to `MAX_COUNTED`): the groups whose value is blank, which sort
+    // first, are then told apart without evaluating them
+    let wide = PreviewLimits {
+        rows_per_visual: ctx.limits.rows_per_visual.max(MAX_COUNTED),
+        ..*ctx.limits
+    };
+    let ascending = spec.first().is_some_and(|(_, desc)| !*desc);
+    let limits = if ascending { &wide } else { ctx.limits };
+    let mut c = Ctx {
+        s: ctx.s,
+        st: &mut *ctx.st,
+        model: ctx.model,
+        limits,
+    };
+    let mut g = match row_by_row(&mut c, &one, &q1) {
         Ok(g) => g,
         Err(Fail::Unsupported(r)) if r == crate::CANCELLED => return Err(Fail::Unsupported(r)),
         Err(_) => return Ok(None),
@@ -320,7 +383,6 @@ fn valued(
         Total::Over(_) | Total::Stopped(_) => return Ok(None),
     };
     Sorter::new(ctx, &one, &g.is_group, &g.groups).sort(&mut g.rows);
-    g.rows.truncate(ctx.limits.rows_per_visual);
     Ok(Some(Valued {
         rows: g.rows,
         fields: keep,
@@ -376,11 +438,12 @@ impl Made<'_> {
         }
     }
 
-    /// The grid's total: `done` when neither the rows wanted nor the time budget stopped it.
+    /// The grid's total: `done` when neither the rows wanted (unless `done` counts the rows) nor
+    /// the time budget stopped it.
     fn total(&self, done: Total) -> Total {
         if self.stopped {
             Total::Stopped(self.until)
-        } else if self.kept.len() > self.n {
+        } else if self.kept.len() > self.n && !matches!(done, Total::Counted(_)) {
             Total::Over(self.n)
         } else {
             done
@@ -393,8 +456,14 @@ impl Made<'_> {
 /// evaluator's order.
 type Block = (u128, Vec<(u64, u128)>);
 
-/// The candidates of a visual in its order of its grouping columns: one [`Level`] per table, in
-/// the order of its first column there (each table's columns together), crossed table by table.
+/// A run of one table's grouping columns in the visual's order: the table, its columns so far
+/// (grouping column, descending), and for a table met before the run before it and how many of
+/// the columns are that run's ([`Level::prefix`]).
+type Run = (TabId, Vec<(usize, bool)>, Option<(usize, usize)>);
+
+/// The candidates of a visual in its order of its grouping columns: one [`Level`] per run of a
+/// table's columns in that order, crossed level by level (a table met again: within the
+/// combination its last run picked).
 struct Walk {
     levels: Vec<Level>,
     /// The levels in the order the general evaluator crosses the tables (of their first grouping
@@ -423,11 +492,18 @@ struct Level {
     blank: bool,
     /// Every block, when one pass read them all.
     all: Option<Rc<Vec<Block>>>,
+    /// A run of a table met before in the order: the level of its last run there and how many of
+    /// `cols` are that run's (the first ones); its combinations are walked within the one picked
+    /// there.
+    prefix: Option<(usize, usize)>,
+    /// The last run of its table: it holds all of the table's grouping columns.
+    last: bool,
 }
 
 impl Walk {
     /// The walk over `groups` in `order` (grouping column, descending) under `base`; `None` when
-    /// a table's columns are not together in `order` or the ranks do not fit a key.
+    /// the ranks do not fit a key, or a table's columns are not together in `order` and some
+    /// grouping column's values tie.
     fn new(
         eng: &mut Engine<'_, '_>,
         base: &FCtx,
@@ -435,22 +511,31 @@ impl Walk {
         order: &[(usize, bool)],
         n: usize,
     ) -> Result<Option<Walk>, Fail> {
-        let mut runs: Vec<(TabId, Vec<(usize, bool)>)> = Vec::new();
+        // runs of one table's columns; a table met again (an order that interleaves tables) gets
+        // a run of its columns so far, walked within the combination its last run picked
+        let mut runs: Vec<Run> = Vec::new();
         for (g, desc) in order {
             let Some(c) = groups.get(*g).copied() else {
                 return Ok(None);
             };
             let t = eng.col_table(c)?;
-            if let Some((lt, cols)) = runs.last_mut()
+            if let Some((lt, cols, _)) = runs.last_mut()
                 && *lt == t
             {
                 cols.push((*g, *desc));
-            } else if runs.iter().any(|(lt, _)| *lt == t) {
-                return Ok(None);
+            } else if let Some(at) = runs.iter().rposition(|(lt, _, _)| *lt == t) {
+                let Some((_, before, _)) = runs.get(at) else {
+                    return Ok(None);
+                };
+                let mut cols = before.clone();
+                let len = cols.len();
+                cols.push((*g, *desc));
+                runs.push((t, cols, Some((at, len))));
             } else {
-                runs.push((t, vec![(*g, *desc)]));
+                runs.push((t, vec![(*g, *desc)], None));
             }
         }
+        let interleaved = runs.iter().any(|(_, _, p)| p.is_some());
         let mut crossed: Vec<TabId> = Vec::new();
         for c in groups {
             let t = eng.col_table(*c)?;
@@ -458,12 +543,26 @@ impl Walk {
                 crossed.push(t);
             }
         }
-        let ties: Vec<usize> = crossed
-            .iter()
-            .filter_map(|t| runs.iter().position(|(lt, _)| lt == t))
+        // interleaved, the combinations are those of distinct values only (strict, below): no
+        // two of a block tie, so the order of the levels' crossing does not matter
+        let ties: Vec<usize> = match interleaved {
+            true => (0..runs.len()).collect(),
+            false => crossed
+                .iter()
+                .filter_map(|t| runs.iter().position(|(lt, _, _)| lt == t))
+                .collect(),
+        };
+        let lasts: Vec<bool> = (0..runs.len())
+            .map(|i| {
+                let t = runs.get(i).map(|(t, _, _)| *t);
+                !runs
+                    .iter()
+                    .skip(i.saturating_add(1))
+                    .any(|(lt, _, _)| Some(*lt) == t)
+            })
             .collect();
         let mut levels = Vec::with_capacity(runs.len());
-        for (t, cols) in runs {
+        for ((t, cols, prefix), last) in runs.into_iter().zip(lasts) {
             let table = eng.tabs.get(t).map(|x| x.name.clone()).unwrap_or_default();
             let mut spec = Vec::with_capacity(cols.len());
             let mut ids = Vec::with_capacity(cols.len());
@@ -479,6 +578,9 @@ impl Walk {
             let Some((ranked, strict)) = rank_classes(eng.ctx, &spec) else {
                 return Ok(None);
             };
+            if interleaved && !strict {
+                return Ok(None);
+            }
             let by_code = !strict && eng.combos_by_code(base, t, &ids)?;
             let cards = spec
                 .iter()
@@ -505,6 +607,8 @@ impl Walk {
                 rows,
                 blank,
                 all: None,
+                prefix,
+                last,
             });
         }
         if ties.len() != levels.len() {
@@ -538,7 +642,7 @@ impl Walk {
         &mut self,
         eng: &mut Engine<'_, '_>,
         li: usize,
-        picked: &mut Vec<Vec<(u64, u128)>>,
+        picked: &mut Vec<Block>,
         f: &mut F,
     ) -> Result<bool, Fail>
     where
@@ -547,11 +651,19 @@ impl Walk {
         if li >= self.levels.len() {
             return self.emit(eng, picked, f);
         }
+        // a table met before: within the combination picked there
+        let within = match self.levels.get(li).and_then(|l| l.prefix) {
+            Some((at, _)) => match picked.get(at) {
+                Some((rank, _)) => Some(*rank),
+                None => return Ok(true),
+            },
+            None => None,
+        };
         let mut after = None;
         let mut m = first_batch(self.n);
         loop {
-            let (blocks, more) = self.blocks(eng, li, after, m)?;
-            for (_, block) in blocks.iter() {
+            let (blocks, more) = self.blocks(eng, li, after, m, within)?;
+            for block in blocks.iter() {
                 picked.push(block.clone());
                 let go = self.level(eng, li.saturating_add(1), picked, f)?;
                 picked.pop();
@@ -567,27 +679,30 @@ impl Walk {
         }
     }
 
-    /// Level `li`'s first blocks after rank key `after` holding at least `m` combinations, and
-    /// whether blocks were left out (one pass over its rows, kept when it read them all).
+    /// Level `li`'s first blocks after rank key `after` holding at least `m` combinations (within
+    /// the combination of rank key `within` of its earlier columns), and whether blocks were left
+    /// out (one pass over its rows, kept when it read them all).
     fn blocks(
         &mut self,
         eng: &mut Engine<'_, '_>,
         li: usize,
         after: Option<u128>,
         m: usize,
+        within: Option<u128>,
     ) -> Result<(Rc<Vec<Block>>, bool), Fail> {
         let Some(level) = self.levels.get_mut(li) else {
             return Ok((Rc::default(), false));
         };
         if after.is_none()
+            && within.is_none()
             && let Some(all) = &level.all
         {
             return Ok((Rc::clone(all), false));
         }
         eng.tick(level.rows)?;
-        let (blocks, more) = level.first_blocks(after, m);
+        let (blocks, more) = level.first_blocks(after, m, within);
         let blocks = Rc::new(blocks);
-        if after.is_none() && !more {
+        if after.is_none() && within.is_none() && !more {
             level.all = Some(Rc::clone(&blocks));
         }
         Ok((blocks, more))
@@ -595,7 +710,7 @@ impl Walk {
 
     /// The candidates of one block per level: their cross product, the levels' combinations
     /// crossed in the order of [`Walk::ties`].
-    fn emit<F>(&self, eng: &mut Engine<'_, '_>, picked: &[Vec<(u64, u128)>], f: &mut F) -> Result<bool, Fail>
+    fn emit<F>(&self, eng: &mut Engine<'_, '_>, picked: &[Block], f: &mut F) -> Result<bool, Fail>
     where
         F: FnMut(&mut Engine<'_, '_>, &[u32], bool) -> Result<bool, Fail>,
     {
@@ -604,7 +719,7 @@ impl Walk {
         let one = self.levels.len() == 1;
         loop {
             let mut held = one;
-            for ((level, block), i) in self.levels.iter().zip(picked).zip(&at) {
+            for ((level, (_, block)), i) in self.levels.iter().zip(picked).zip(&at) {
                 let Some((tie, key)) = block.get(*i) else {
                     return Ok(true);
                 };
@@ -617,7 +732,7 @@ impl Walk {
             // the next one: the last table crossed changes fastest
             let mut carry = true;
             for li in self.ties.iter().rev() {
-                let (Some(i), Some(block)) = (at.get_mut(*li), picked.get(*li)) else {
+                let (Some(i), Some((_, block))) = (at.get_mut(*li), picked.get(*li)) else {
                     continue;
                 };
                 *i = i.saturating_add(1);
@@ -634,10 +749,10 @@ impl Walk {
     }
 
     /// How many candidates there are, when each table has at most [`MAX_COUNTED`]
-    /// combinations.
+    /// combinations (of its last run, which holds all of its columns).
     fn count(&self, eng: &mut Engine<'_, '_>) -> Result<Option<u128>, Fail> {
         let mut total: u128 = 1;
-        for level in &self.levels {
+        for level in self.levels.iter().filter(|l| l.last) {
             eng.tick(level.rows)?;
             let Some(c) = level.count() else {
                 return Ok(None);
@@ -675,8 +790,15 @@ impl Level {
     }
 
     /// Hands each visible row (and the blank row) to `f` as its rank key, its combination's key
-    /// (the rank key when strict) and its place among tied combinations.
-    fn each_row<F: FnMut(u128, u128, u64)>(&self, f: &mut F) {
+    /// (the rank key when strict) and its place among tied combinations; with `within`, only the
+    /// rows whose earlier columns ([`Level::prefix`]) have that rank key.
+    fn each_row<F: FnMut(u128, u128, u64)>(&self, within: Option<u128>, f: &mut F) {
+        // a rank key over the earlier columns: the key divided by the ranks of the others
+        let own = self.prefix.map_or(0, |(_, len)| len);
+        let div = self.ranked.iter().skip(own).fold(1u128, |d, (rank, _, _)| {
+            d.saturating_mul(rank.len().max(1) as u128)
+        });
+        let keep = |r: u128| within.is_none_or(|w| r / div == w);
         let block = GROUP_BLOCK.min(self.rows);
         let mut ranks = vec![0u128; block];
         let mut keys = vec![0u128; block];
@@ -696,7 +818,7 @@ impl Level {
             }
             for (i, (r, k)) in rk.iter().zip(ks.iter()).enumerate() {
                 let row = start.saturating_add(i);
-                if !visible(self.mask.as_ref(), row) {
+                if !visible(self.mask.as_ref(), row) || !keep(*r) {
                     continue;
                 }
                 let key = if self.strict { *r } else { *k };
@@ -713,13 +835,15 @@ impl Level {
         }
         if self.blank {
             let (r, k) = self.blank_keys();
-            f(r, k, u64::MAX);
+            if keep(r) {
+                f(r, k, u64::MAX);
+            }
         }
     }
 
-    /// The first blocks after rank key `after` holding at least `m` combinations, and whether
-    /// blocks were left out.
-    fn first_blocks(&self, after: Option<u128>, m: usize) -> (Vec<Block>, bool) {
+    /// The first blocks after rank key `after` holding at least `m` combinations (`within`: see
+    /// [`Level::each_row`]), and whether blocks were left out.
+    fn first_blocks(&self, after: Option<u128>, m: usize, within: Option<u128>) -> (Vec<Block>, bool) {
         let mut top = Top {
             keys: BTreeMap::new(),
             sizes: BTreeMap::new(),
@@ -727,7 +851,7 @@ impl Level {
             after,
             more: false,
         };
-        self.each_row(&mut |rank, key, place| top.offer(rank, key, place));
+        self.each_row(within, &mut |rank, key, place| top.offer(rank, key, place));
         let more = top.more;
         let mut blocks: Vec<Block> = Vec::with_capacity(top.sizes.len());
         for ((rank, key), place) in top.keys {
@@ -746,7 +870,7 @@ impl Level {
     /// [`MAX_COUNTED`].
     fn count(&self) -> Option<u128> {
         let mut seen: Option<HashSet<u128>> = Some(HashSet::new());
-        self.each_row(&mut |_, key, _| {
+        self.each_row(None, &mut |_, key, _| {
             if let Some(s) = seen.as_mut()
                 && s.insert(key)
                 && s.len() > MAX_COUNTED

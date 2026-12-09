@@ -44,8 +44,10 @@ notarized) with `SHA256SUMS`. Figures are BIcraft's own, on one laptop, indicati
   the row-by-row evaluator computes; iterators, filtered measures, `COUNTROWS(FILTER())`,
   `IF`/`SWITCH`/`COALESCE` over aggregates and `RELATED` stream past that cap; XLSX parts are
   compressed on every core (1 M rows: 0.89 s, was 1.72 s). An export that cannot finish within
-  120 s stops with the rows it made and says so; the shapes still refused are listed in G159
-  (G142).
+  120 s stops with the rows it made and says so (G142). An export sorted by a value beside time
+  intelligence evaluates only the groups it writes (10 M rows: its 30,000 rows in 10.28 s, where
+  it stopped at 120 s), and orders that interleave several tables' columns are written; the
+  shapes still refused are listed in G159.
 
 ### Changed
 

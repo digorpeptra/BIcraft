@@ -904,6 +904,10 @@ struct Engine<'c, 'a> {
     /// the distinct values of a column in a group's context are read from one scan grouped by
     /// the group's column ([`Engine::values_by_group`]).
     group_values: bool,
+    /// The codes of grouping columns an export asks for, each column once (`preview_eval_first.rs`):
+    /// a grouped scan or grouped distinct values by such a column keep those codes' groups only
+    /// ([`storage::Wanted`]).
+    wanted: Vec<storage::Wanted>,
 }
 
 impl Drop for Engine<'_, '_> {
@@ -1111,6 +1115,7 @@ impl<'c, 'a> Engine<'c, 'a> {
             show_hidden_blank: false,
             slow: Vec::new(),
             group_values: false,
+            wanted: Vec::new(),
         }
         .with_store()
     }

@@ -4380,35 +4380,83 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
 
 ### G159. Export data of the general evaluator's measures, remaining shapes (2026-12-08)
 
-- **Status.** Open; split from G142 when it closed on 2026-12-08
+- **Status.** Open, partly fixed 2026-12-09; split from G142 when it closed on 2026-12-08
   ([history/gaps-done.md](history/gaps-done.md#g142-export-data-at-scale-2026-12-02-closed-2026-12-08)).
   An export past the general evaluator's 20,000 combinations is written for most visuals; these
   shapes are still refused or slow, each for the reason given.
+- **Done (2026-12-09).**
+  - A sort by a value beside time intelligence finishes within its budget at 10 M rows. The
+    time went to the grouped scans: each customer's `TOTALYTD` read its dates from a scan grouped
+    by customer, too large to keep for 1,000,000 customers (1,826 dates each, past the 64 MB
+    cap), so every customer scanned the fact on its own, and the aggregation's scan per
+    year-to-date range held 1,000,000 groups (24 MB), so the 2 GB cache was emptied every 85
+    ranges. Sorted by a value, the groups evaluated are known before they are: the export hands
+    their codes to the storage engine (`Engine::wanted`, `storage::Wanted`), whose grouped scans
+    and grouped distinct values by such a column number those codes' groups and put every other
+    code's rows in one group (`Wanted::lut`, keyed by the codes' fingerprint, `EntryKey::wanted`),
+    so 30,000 customers' scans hold 30,000 groups and stay cached and their dates fit one scan; a
+    code not asked for (a filter argument naming another customer) reads the scan by code. The
+    groups asked for hold the same rows, so their values are the same for every aggregation
+    (double sums are merged in row order either way).
+  - An ascending sort by a value with more groups that have a value than rows wanted no longer
+    evaluates every candidate to find the blank ones: the row-by-row evaluator keeps every group
+    with a value (up to 2,000,000, `valued`), the walk skips them, so only the groups whose value
+    is blank are evaluated, and `total_rows` is counted.
+  - An order that interleaves tables' columns (a table's column, another table's, then the first
+    table's again) is written when no grouping column's values tie: the table met again gets a
+    run of its columns so far, walked within the combination its earlier run picked (its rows
+    whose earlier columns have that rank, `Level::prefix`).
+
+  The rows are the full general evaluation's (tests
+  `an_export_sorted_by_a_value_beside_time_intelligence_writes_the_rows_the_visual_shows`, three
+  visuals over a 70,000-row fact of 3,001 and 1,001 customers, either direction, a measure reading
+  one customer on every row, two grouping columns, a filter; seen red with two customers' codes
+  put in one group, as was `an_export_sorted_by_a_value_past_the_grouping_caps_writes_its_first_rows`,
+  whose measure reads a customer not asked for;
+  `an_ascending_export_past_the_grouping_caps_finds_its_blank_values_among_every_group`, 60,000
+  groups, 1,200 of them blank, seen red first: stopped at its 120 s budget with 6,897 rows and
+  `total_rows` null; `an_export_whose_order_interleaves_tables_writes_the_rows_the_visual_shows`,
+  three visuals over a fact and a dimension with a blank row, a saved sort, a filter, a slicer,
+  seen red first: "more than 1 combinations of grouping values to evaluate", and with the run's
+  rows not narrowed: 1,100 rows instead of 220). Measured on 2026-12-09 (3 runs, indicative, quiet
+  machine): `export.data.measure_time_sorted` 1 M rows 7.61 s (1.93 GB) to 5.07 s (697 MB), 10 M
+  rows stopped at 122.0 s with 5,279 rows (2.70 GB) to 10.28 s with its 30,000 rows (1.66 GB, the
+  model's columns); `export.data.measure_time_crossed`, whose path did not change, 8.08 s and
+  8.29 s at 1 M rows, 16.36 s and 17.01 s at 10 M
+  ([benchmarks.md](benchmarks.md#after-g159-2026-12-09)).
 - **Left.**
-  - An order that interleaves the columns of several tables (a table's column, another table's,
-    then the first table's again): a combination's place is no longer one number per table, so
-    the first rows cannot be found table by table; refused.
+  - An order that interleaves tables' columns when a grouping column's values tie (a sort-by
+    column with repeated keys): the tied combinations' order would depend on both runs of the
+    table; refused.
   - A sort by a value the row-by-row evaluator cannot compute (time intelligence, a `CALCULATE`
     filter on a grouping column…), or a second sort key that is a value: the first rows by a
     value need every group's value and there is no exact bound short of evaluating every group,
     so it stays refused rather than unbounded. A value sort whose grouping columns tie in their
     order (a sort-by column with repeated keys) is refused too.
-  - An ascending sort by a value with more groups than rows wanted and some blank values
-    evaluates candidates in order to find the blank ones, against the time budget (120 s), so
-    such an export may stop with fewer rows.
+  - An ascending sort by a value with more than 2,000,000 groups that have a value still
+    evaluates candidates in order to find the blank ones, against the time budget (120 s).
   - A measure blank in most groups (`SAMEPERIODLASTYEAR` alone over a first year of data), and a
     crossing of several tables whose combinations are mostly blank, evaluate every candidate they
-    drop against the time budget.
-  - A sort by a value beside time intelligence evaluates each group on its own, in the value's
-    order: `TOTALYTD` per customer sorted by the customer's total scans the fact once per
-    distinct year-to-date range, within the 2 GB cache, so at 10 M rows the export stops at its
-    120 s budget with about 5,000 of its 30,000 rows (`export.data.measure_time_sorted`,
-    measured on 2026-12-08, indicative; 9.0 s at 1 M rows). Grouping those scans by range would
-    need the year-to-date ranges of every group before evaluating them.
+    drop against the time budget: no cheaper exact test was found, since only evaluating a group
+    says its value is blank (time intelligence reads other dates than the group's rows, and a
+    combination no fact row holds can have a value, as a year to date does).
   - Values the row-by-row evaluator computes over several tables, in an order of a value, still
     group every combination (up to 2,000,000); a value-sorted export over 8,000,000 groups is
     refused.
 - **Effort.** M.
+
+### G160. A visual's row count with a filter on its column beside time intelligence (2026-12-09)
+
+- **Status.** Open; found on 2026-12-09 while writing G159's test, not investigated.
+- **Seen.** On a 70,000-row fact `Sale(Date, Cust, T, Amount)` of 3,001 customers (G159's test
+  data in `crates/engine/src/export_data_tests.rs`), a table visual of `Sale[Cust]` and
+  `TOTALYTD(SUM(Sale[Amount]), Sale[Date])` with a visual filter `Cust is not c7` shows
+  `total_rows` 3,001; `dax.evaluate` of `COUNTROWS(SUMMARIZECOLUMNS(Sale[Cust], FILTER(ALL(Sale[Cust]),
+  Sale[Cust] <> "c7"), …))` and `visual.export_data` give 3,000. With `[Amt]` beside the year to
+  date, or `[Amt]` alone, the viewer counts 3,000 too.
+- **Left.** Find which row the viewer adds (its first 1,000 rows hold no `c7`) and fix it, with a
+  test against `dax.evaluate`.
+- **Effort.** S.
 
 ### G145. Date table generator (2026-12-03)
 
