@@ -1145,6 +1145,27 @@ pub fn accept_loop(
         }
         done.store(true, Ordering::SeqCst);
     });
+    close_pending(&listener);
+}
+
+/// The most connections [`close_pending`] closes.
+const MAX_PENDING_CLOSED: usize = 4096;
+
+/// Closes the connections waiting in `listener`'s queue (those that arrived after the loop's last
+/// accept, while the waker stopped): their clients see the connection end at once instead of
+/// waiting for an answer until their own timeout.
+fn close_pending(listener: &TcpListener) {
+    if listener.set_nonblocking(true).is_err() {
+        return;
+    }
+    for _ in 0..MAX_PENDING_CLOSED {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+            Err(_) => return,
+        }
+    }
 }
 
 fn dispatch(stream: TcpStream, peer: SocketAddr, conns: &Arc<Connections>, name: &str, handler: &Handler) {

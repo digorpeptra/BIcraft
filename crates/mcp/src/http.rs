@@ -425,6 +425,9 @@ struct State {
     viewer_streams: AtomicUsize,
     /// The last revision of each workspace's closed sessions ([`State::revision_floor`]).
     last_revisions: Mutex<HashMap<String, u64>>,
+    /// The last first revision given to a new session, of any workspace or view
+    /// ([`State::revision_floor`]).
+    last_floor: AtomicU64,
     /// Requests per identity ([`HttpConfig::rate_limit`]).
     rate: Option<ratelimit::Buckets<String>>,
     /// Failed authentications per client address ([`HttpConfig::auth_failure_limit`]).
@@ -517,6 +520,7 @@ impl HttpServer {
             failures: config.auth_failure_limit.map(ratelimit::Buckets::new),
             viewer_streams: AtomicUsize::new(0),
             last_revisions: Mutex::new(HashMap::new()),
+            last_floor: AtomicU64::new(0),
             conns: Connections::new(config.max_connections, config.max_connections_per_ip),
             unique,
             config,
@@ -941,6 +945,8 @@ impl State {
     /// The first revision of a new session of workspace `id`: above every revision its earlier
     /// sessions in this process reached, and above the wall clock in milliseconds (above what
     /// an earlier process can have reached, unless it ran more than one command per millisecond).
+    /// Two sessions never start at the same revision, even when opened in the same millisecond
+    /// ([`next_floor`]).
     fn revision_floor(&self, id: &str) -> u64 {
         let clock = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -952,7 +958,7 @@ impl State {
             .get(id)
             .copied()
             .unwrap_or(0);
-        clock.max(last.saturating_add(1))
+        next_floor(&self.last_floor, clock.max(last.saturating_add(1)))
     }
 
     /// The journal settings of an editor session of workspace `id` (`owner`: a document view's
@@ -2319,9 +2325,33 @@ pub fn fuzz_request(data: &[u8]) -> Option<Head> {
     Some(head)
 }
 
+/// The first revision of a new session, at least `candidate` and above every first revision
+/// given before (`last`, updated): sessions opened in the same millisecond with the same number
+/// of commands never show the same revision.
+fn next_floor(last: &AtomicU64, candidate: u64) -> u64 {
+    let mut prev = last.load(Ordering::SeqCst);
+    loop {
+        let floor = candidate.max(prev.saturating_add(1));
+        match last.compare_exchange_weak(prev, floor, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return floor,
+            Err(actual) => prev = actual,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sessions_opened_at_once_start_at_different_revisions() {
+        let last = AtomicU64::new(0);
+        let a = next_floor(&last, 1_000);
+        let b = next_floor(&last, 1_000);
+        let c = next_floor(&last, 5_000);
+        assert!(a >= 1_000 && b > a, "{a} {b}");
+        assert!(c >= 5_000 && c > b, "{b} {c}");
+    }
 
     #[test]
     fn workspace_ids_and_routes() {

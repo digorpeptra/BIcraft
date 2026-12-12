@@ -527,3 +527,30 @@ fn ipv6_clients_are_capped_per_64_prefix() {
         peer_key("10.0.0.2".parse().unwrap())
     );
 }
+
+/// A connection still queued when the accept loop ends must be closed: left in the queue, its
+/// client waited for an answer until its own timeout (a desktop window reconnecting to a
+/// restarted server stalled on a request the stopped server had queued but never accepted).
+#[test]
+fn connections_queued_at_stop_are_closed() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut client = TcpStream::connect(addr).unwrap();
+    client
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    close_pending(&listener);
+    // the listener stays open here: only closing the queued connection ends the read
+    let mut buf = [0u8; 16];
+    match client.read(&mut buf) {
+        Ok(n) => assert_eq!(n, 0, "the queued connection was answered"),
+        Err(e) => assert!(
+            !matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ),
+            "the queued connection was left open: {e}"
+        ),
+    }
+}
