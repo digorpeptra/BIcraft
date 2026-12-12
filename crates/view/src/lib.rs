@@ -941,24 +941,18 @@ fn open_in_desktop(stream: &mut TcpStream, shared: &Shared, request: &Request) {
 /// The request comes from this server's own page: the right token, and, when the client sends
 /// them (browsers do), an `Origin` naming this host and `Sec-Fetch-Site: same-origin`.
 fn same_origin(request: &Request, token: &str) -> Result<(), &'static str> {
-    if !request.token.as_deref().is_some_and(|t| same_token(t, token)) {
-        return Err("missing or wrong token");
-    }
-    if let Some(origin) = &request.origin {
-        let host = request.host.as_deref().unwrap_or_default();
-        let matches = origin
-            .strip_prefix("http://")
-            .is_some_and(|o| o.eq_ignore_ascii_case(host) && host_allowed(o));
-        if !matches {
-            return Err("cross-origin request refused");
-        }
-    }
-    if let Some(site) = &request.fetch_site
-        && !site.eq_ignore_ascii_case("same-origin")
-    {
-        return Err("cross-site request refused");
-    }
-    Ok(())
+    let host = request.host.as_deref().unwrap_or_default();
+    bicraft_http::same_origin(
+        request.token.as_deref(),
+        token,
+        request.origin.as_deref(),
+        request.fetch_site.as_deref(),
+        |origin| {
+            origin
+                .strip_prefix("http://")
+                .is_some_and(|o| o.eq_ignore_ascii_case(host) && host_allowed(o))
+        },
+    )
 }
 
 /// `POST /api/interact`: hands a reader action to the front end and answers with its result.

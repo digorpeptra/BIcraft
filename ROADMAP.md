@@ -2,7 +2,7 @@
 
 Goal: an open-source, pure-Rust tool, with a CLI and an MCP server, that reads, writes, validates and compiles Power BI files (PBIX, PBIT, PBIP, PBIR) and validates DAX on Windows, Linux and macOS.
 
-**Stage: pre-1.0**, v0.5.0 released on 2026-12-09 ([CHANGELOG.md](CHANGELOG.md)) · next: the next
+**Stage: pre-1.0**, v0.6.0 released on 2026-12-12 ([CHANGELOG.md](CHANGELOG.md)) · next: the next
 release, which closes every open P1 gap, about 160–460 agent hours of planned lots away
 (**estimated**, [docs/roadmap.md](docs/roadmap.md#plan-to-the-next-release)).
 
@@ -28,7 +28,7 @@ as in [target-app-parity.md](docs/target-app-parity.md#top-20-missing-features-a
 | **Viewer** | BIcraft app (desktop and browser) **47 of 56**, weighted 93%; HTML viewer of `bicraft-cli view` 30 of 56, weighted 68%; `bicraft-cli render` 25 of 33, weighted 90% | measured: `cargo xtask parity` |
 | **Desktop UI controls covered** | **64%** of 1488 in-scope controls of Desktop 2.160 (73% without Get data's connector list) | measured: `cargo xtask parity` over the 2.160 inventory (controls counted in Desktop as a black box) |
 | Engine commands | **323**, each with its button | measured: `cargo xtask parity` counts `COMMANDS` in `crates/engine/src/commands.rs` |
-| Open gaps | <!-- OPEN-GAPS -->**95**: P0 0, P1 7, P2 46, P3 42<!-- /OPEN-GAPS --> | measured: rows of [docs/gaps.md](docs/gaps.md) by priority, written by `cargo xtask plan-check --write` |
+| Open gaps | <!-- OPEN-GAPS -->**94**: P0 0, P1 7, P2 46, P3 41<!-- /OPEN-GAPS --> | measured: rows of [docs/gaps.md](docs/gaps.md) by priority, written by `cargo xtask plan-check --write` |
 | Connectors that run | **15** of about 211 in Desktop 2.160's Get data | measured: the 2.160 inventory ([gaps.md](docs/gaps.md) G21) |
 | **Ready for real work, agent** (CLI, MCP) | **~80%** (was ~70% on 2026-11-18) | estimated: the written formula of [target-app-parity.md](docs/target-app-parity.md#readiness) on today's measured inputs |
 | **Ready for real work, person in the app** | **~75%** (was ~70% on 2026-11-18) | estimated: same section, discounted by the 2.160 inventory |
@@ -49,14 +49,14 @@ All **estimated**. "Hours to ~95%" counts BIcraft's own work; several items also
 | An agent authoring through MCP or the CLI | ~80% | 120–250 | Connectors on real servers and more of them (G21, G68, G69); refresh beyond 16.7 M rows and other sources streamed (G50); visual calculations (G71); options that change results applied (G106); the generated M opened in Desktop (G67) |
 | A report author in the app | ~75% | 150–300 | Dialogs (34% of Desktop's dialog controls covered) and the Model view (57%, G61); Power Query interoperability and refresh scope (G67, G130); maps and the mobile layout (G92, G72); ribbon placement (G127). Look-only differences are not counted ("Interoperability first") |
 | A reader in the browser | ~80% | 40–90 | The app in the browser scores 93% weighted, the HTML viewer 68%; maps (G92), key influencers (G33), drill mode and matrix expansion observed in Desktop (G51), highlight compared (G29), high contrast compared (G73) |
-| A data engineer refreshing from sources | ~45% | 200–400 | 16 connectors run, the others are named and refused (G21); every database connector tested only against fake, test or trial servers (G68, G69); non-CSV sources loaded whole (G50); no schema-only or per-query refresh (G130); DirectQuery not compared (G10) |
+| A data engineer refreshing from sources | ~45% | 200–400 | 17 connectors run, the others are named and refused (G21); every database connector tested only against fake, test or trial servers (G68, G69); non-CSV sources loaded whole (G50); no schema-only or per-query refresh (G130); DirectQuery not compared (G10) |
 
 How each was estimated: the agent and the person are the readiness figures above. The reader is
 the app's weighted viewer parity (93%, measured) less a tenth for depth that rows do not score.
 The data engineer weighs the share of everyday refreshes BIcraft can run today (files, SQL Server,
 PostgreSQL, MySQL, Snowflake, Databricks, web, OData and SharePoint: most of a typical model's
 sources, judged) against the facts that none of the database connectors has met a production server and
-that 195 of about 211 connectors do not run. The hours add the effort sizes of the gaps named.
+that 194 of about 211 connectors do not run. The hours add the effort sizes of the gaps named.
 
 ## By dimension
 
@@ -87,9 +87,10 @@ the section below, not among them), above all:
   [docs/parity-checklist.md](docs/parity-checklist.md) "Desktop UI inventory"). Every partial or
   missing group names its gap. What carries the rest, by priority: P2 connectors and Get data
   (G21, G58), the Power Query editor's M (G67), refresh scope (G130), Options that change
-  results (auto date/time, privacy levels, relationships on load: G106), the Model view (G61),
+  results (relationships on load: G106), the Model view (G61),
   visual calculations (G71), mobile layout (G72), maps (G92), the decomposition tree (G34); P3
-  what is left of ribbon placement (G127), set as landing page (G129), key influencers (G33),
+  what is left of ribbon placement (G127), page duplicates and landing pages compared with
+  Desktop (G129), key influencers (G33),
   report settings (G63), the File view and chrome (G132) and the look of 2.160's new
   surfaces (G128). Look-only differences from Desktop are not a goal
   ([docs/gaps.md](docs/gaps.md) "Interoperability first"); features that exist only through a
@@ -101,7 +102,7 @@ the section below, not among them), above all:
 - **Connectors** (G68, G69, G21, G46): SQL Server, Web, OData and SharePoint tested only against
   test servers (Entra ID sign-in and Windows NTLM logins too, since 2026-12-01; no real tenant or
   domain, no Kerberos); Snowflake (2026-11-30) against one trial account, PostgreSQL and MySQL (2026-12-02)
-  against one local test server each, Databricks against no real workspace; the privacy firewall enforced
+  against one local test server each, Databricks and IBM Db2 (2026-12-11) against no real server; the privacy firewall enforced
   (2026-12-01) but not compared with Desktop; the Power Query editor's tools landed (2026-12-02),
   its generated M and the group order annotation not opened in Desktop (G67).
 - **Engine** (G10, G31, G32): DirectQuery read live from allowed sources (filters and, for
@@ -111,17 +112,23 @@ the section below, not among them), above all:
 - **Reader** (G51): drill, drillthrough, tooltip pages and View as agree with Desktop 2.160 on a
   synthetic report; drill mode, header icons, matrix expansion and saved drill state not observed
   in Desktop; cross-report drillthrough is BIcraft's own reading.
-- **Distribution**: v0.1.0 (2026-11-28), v0.2.0 and v0.3.0 (2026-12-02), v0.4.0 (2026-12-04), v0.5.0 (2026-12-09) published on
+- **Distribution**: v0.1.0 (2026-11-28), v0.2.0 and v0.3.0 (2026-12-02), v0.4.0 (2026-12-04), v0.5.0 (2026-12-09), v0.6.0 (2026-12-12) published on
   github.com/digorpeptra/BIcraft with Windows, Linux and (since v0.3.0) macOS archives built by `release.yml`
   ([CHANGELOG.md](CHANGELOG.md)); `bicraft-cli` and its library crates packaged for crates.io
-  at 0.5.0 (`bicraft-templates` not yet, it reads `assets/`), not yet published; the binaries are not code-signed.
+  at 0.6.0 (`bicraft-templates` not yet, it reads `assets/`), not yet published; the binaries are not code-signed.
 - **Server and sign-in**: `bicraft-cli serve`'s OIDC is tested only against a local test provider
   with generated keys, never against a real identity provider (the Entra ID, Google, Keycloak and
-  Okta setups in docs/auth.md are documentation, not tested); no token introspection, no logout,
-  viewer logins lost on restart.
+  Okta setups in docs/auth.md are documentation, not tested); token introspection is tested only
+  against a local fake endpoint; rate limits and browser logins are per process (one replica);
+  viewer logins are lost on restart unless `--viewer-logins-dir` is set, which the Helm chart does
+  not offer. The HTTP surface had one internal security review, fuzzing and a black-box run on
+  loopback (2026-12-11, [web-deployment.md](docs/web-deployment.md#security-review-2026-12-11)),
+  no outside penetration test.
 - **Kubernetes**: the image, the Helm charts and the workspace controller are tested only in a
   throwaway local kind cluster (WSL, October 2026), never on a managed cluster (AKS, EKS, GKE)
-  or under real load; one controller replica (no leader election), polling rather than watches.
+  or under real load (`bicraft-cli serve` alone was load-tested on a small model on one 4-core
+  machine, 2026-12-11, [web-deployment.md](docs/web-deployment.md#load-tests)); one controller
+  replica (no leader election), polling rather than watches.
   Treat it as a preview, not a production deployment.
 - **Platforms**: Windows and Linux (x86-64) are built, tested and released. macOS became a
   target on 2026-12-02 (AGENTS.md §5: built and tested on GitHub's macOS runners, checked

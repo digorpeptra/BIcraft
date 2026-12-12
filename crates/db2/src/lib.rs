@@ -1,0 +1,593 @@
+//! L3: the IBM Db2 connector of bicraft's Power Query evaluator.
+//!
+//! Registered in [`bicraft_data::SourceOptions::connectors`] only when the caller explicitly
+//! allows it (`allow_connectors: ["db2"]`), it runs the M function Power BI Desktop writes for
+//! IBM Db2, `DB2.Database(server, database, options)`, over DRDA (The Open Group's Distributed
+//! Relational Database Architecture; [`ddm`], [`types`]) on a TLS connection ([`tls`]), signing in
+//! with a user id and a password:
+//!
+//! - navigation: the tables and views of the database's catalog outside the system schemas
+//!   (`Name` `schema.item`, `Schema`, `Item`, `Kind` `Table`/`View`), read from the catalog of
+//!   the server's platform (Linux, UNIX and Windows, z/OS, i);
+//! - the folded query of a table ([`bicraft_data::connect::RemoteQuery`]: columns, row filter,
+//!   sort, row limit, grouping, left joins) as one `SELECT` ([`sql`]); `[Query = "…"]` runs the
+//!   native statement as given, and nothing folds into it;
+//! - Db2's types mapped to M types ([`types`]); SQL errors become catchable
+//!   `DataSource.Error`s ("Db2: SQLCODE -204, SQLSTATE 42704: …"), a refused sign-in a
+//!   credentials error.
+//!
+//! Network access goes only to the server the query names. The credentials come from a
+//! [`CredentialProvider`] the caller supplies, asked when the first connection opens; they are
+//! never logged, displayed or written. No real Db2 server has been reached yet: the protocol is
+//! implemented from its public specification and tested against the fake server of [`fake`].
+//! See `docs/formats/db2.md`.
+//!
+//! Role: connect connector
+
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unimplemented,
+    clippy::todo,
+    clippy::unreachable
+)]
+
+pub mod ccsid;
+mod conn;
+pub mod ddm;
+pub mod server;
+pub mod sql;
+pub mod tls;
+pub mod types;
+
+#[cfg(feature = "fake-server")]
+pub mod fake;
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bicraft_data::connect::{
+    Arg, Chunks, ConnectError, ConnectErrorKind, Connector, NavEntry, RemoteColumn, RemoteQuery, RemoteRows,
+    RemoteValue, Source,
+};
+use rustls::ClientConfig;
+
+use crate::conn::{Conn, ResultSet};
+pub use crate::conn::{PACKAGE, PRDID};
+
+/// The environment variables the engine's default credential provider and [`Settings::from_env`]
+/// read.
+pub const USER_ENV: &str = "BICRAFT_DB2_USER";
+pub const PASSWORD_ENV: &str = "BICRAFT_DB2_PASSWORD";
+pub const CA_FILE_ENV: &str = "BICRAFT_DB2_CA_FILE";
+pub const TRUST_ENV: &str = "BICRAFT_DB2_TRUST_SERVER_CERTIFICATE";
+
+/// The M function this connector runs.
+pub const FUNCTION: &str = "DB2.Database";
+
+/// The package collection of Db2's dynamic SQL packages, `PackageCollection`'s default.
+pub const DEFAULT_COLLECTION: &str = "NULLID";
+
+/// A password. Its `Debug` output hides it; it has no `Display`.
+#[derive(Clone)]
+pub struct Password(Arc<str>);
+
+impl Password {
+    pub fn new(text: &str) -> Self {
+        Self(text.into())
+    }
+
+    fn text(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Password {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Password(***)")
+    }
+}
+
+/// A Db2 user id and its password.
+#[derive(Debug, Clone)]
+pub struct Credential {
+    pub user: String,
+    pub password: Password,
+}
+
+/// Where the credentials of a server come from, asked with the server text of the query when a
+/// connection opens (`Err`: why there are none, shown to the user).
+pub type CredentialProvider = Arc<dyn Fn(&str) -> Result<Credential, String> + Send + Sync>;
+
+/// How the connector connects.
+#[derive(Debug, Clone)]
+pub struct Settings {
+    pub connect_timeout: Duration,
+    /// Longest wait for an answer (`CommandTimeout` of the query overrides it).
+    pub command_timeout: Duration,
+    /// Accept any server certificate (still encrypted, but not authenticated).
+    pub trust_server_certificate: bool,
+    /// More trusted CA certificates (DER), beside the bundled Mozilla roots.
+    pub extra_roots: Vec<Vec<u8>>,
+    /// Largest single value read (bytes).
+    pub max_value_bytes: usize,
+    /// Largest reply read (bytes): the query blocks of one answer.
+    pub max_reply_bytes: usize,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            connect_timeout: Duration::from_secs(15),
+            command_timeout: Duration::from_secs(10 * 60),
+            trust_server_certificate: false,
+            extra_roots: Vec::new(),
+            max_value_bytes: 256 << 20,
+            max_reply_bytes: 512 << 20,
+        }
+    }
+}
+
+impl Settings {
+    /// The defaults with `BICRAFT_DB2_CA_FILE` (a PEM file of CA certificates) and
+    /// `BICRAFT_DB2_TRUST_SERVER_CERTIFICATE` (`1`/`true`) applied.
+    pub fn from_env() -> Result<Self, String> {
+        let mut s = Self::default();
+        if let Ok(v) = bicraft_env::var(TRUST_ENV) {
+            s.trust_server_certificate = bicraft_data::wire::flag(&v).unwrap_or(false);
+        }
+        if let Some(path) = bicraft_env::var_os(CA_FILE_ENV).filter(|p| !p.is_empty()) {
+            let text = std::fs::read(&path).map_err(|e| format!("{CA_FILE_ENV}: {e}"))?;
+            s.extra_roots = tls::pem_certificates(&text).map_err(|e| format!("{CA_FILE_ENV}: {e}"))?;
+        }
+        Ok(s)
+    }
+}
+
+/// The Db2 connector ([`Connector`] named `db2`).
+pub struct Db2Connector {
+    credentials: CredentialProvider,
+    settings: Settings,
+    tls: Mutex<Option<Arc<ClientConfig>>>,
+}
+
+impl Db2Connector {
+    pub fn new(credentials: CredentialProvider, settings: Settings) -> Self {
+        Self {
+            credentials,
+            settings,
+            tls: Mutex::new(None),
+        }
+    }
+
+    fn tls(&self) -> Result<Arc<ClientConfig>, ConnectError> {
+        tls::TLS.cached_config(
+            &self.tls,
+            &self.settings.extra_roots,
+            self.settings.trust_server_certificate,
+        )
+    }
+}
+
+fn unsupported(message: impl Into<String>) -> ConnectError {
+    ConnectError::new(ConnectErrorKind::Unsupported, message)
+}
+
+/// Options of `DB2.Database` that change nothing in the rows bicraft reads (navigation columns
+/// of relationships, and which client library Desktop uses: bicraft is its own).
+const IGNORED_OPTIONS: &[&str] = &["CreateNavigationProperties", "NavigationPropertyNameGenerator"];
+
+fn logical(function: &str, name: &str, v: &Arg) -> Result<Option<bool>, ConnectError> {
+    match v {
+        Arg::Null => Ok(None),
+        Arg::Logical(b) => Ok(Some(*b)),
+        _ => Err(unsupported(format!("{function}: {name} must be a logical value"))),
+    }
+}
+
+/// A name Db2 takes as a database or package collection: 1 to 18 characters, letters, digits,
+/// `_`, `@`, `#` and `$`.
+fn db2_name(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 18
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '@' | '#' | '$'))
+}
+
+impl Connector for Db2Connector {
+    fn name(&self) -> &'static str {
+        "db2"
+    }
+
+    fn handles(&self, function: &str) -> bool {
+        function == FUNCTION
+    }
+
+    fn open(&self, function: &str, args: &[Arg]) -> Result<Box<dyn Source>, ConnectError> {
+        let text = |i: usize, what: &str| match args.get(i) {
+            Some(Arg::Text(t)) => Ok(t.clone()),
+            _ => Err(unsupported(format!("{function}: the {what} must be text"))),
+        };
+        let server_text = text(0, "server")?;
+        let server = server::parse(&server_text).map_err(unsupported)?;
+        let database = text(1, "database")?.trim().to_string();
+        if !db2_name(&database) {
+            return Err(unsupported(format!(
+                "{function}: the database name must be 1 to 18 letters, digits, _, @, # or $"
+            )));
+        }
+        if args.len() > 3 {
+            return Err(unsupported(format!("{function} takes at most 3 arguments")));
+        }
+        let mut settings = self.settings.clone();
+        let mut query = None;
+        let mut collection = DEFAULT_COLLECTION.to_string();
+        match args.get(2) {
+            None | Some(Arg::Null) => {}
+            Some(Arg::Record(fields)) => {
+                for (name, v) in fields {
+                    match (name.as_str(), v) {
+                        ("Query", Arg::Text(q)) => query = Some(q.clone()),
+                        ("Query", Arg::Null) => {}
+                        ("CommandTimeout", v) => {
+                            settings.command_timeout = bicraft_data::wire::duration(FUNCTION, name, v)?
+                        }
+                        ("ConnectionTimeout", v) => {
+                            settings.connect_timeout = bicraft_data::wire::duration(FUNCTION, name, v)?
+                        }
+                        ("PackageCollection", Arg::Null) => {}
+                        ("PackageCollection", Arg::Text(t)) if db2_name(t.trim()) => {
+                            collection = t.trim().to_ascii_uppercase();
+                        }
+                        ("PackageCollection", _) => {
+                            return Err(unsupported(format!(
+                                "{function}: PackageCollection must be a collection name of 1 to 18 letters, digits, _, @, # or $"
+                            )));
+                        }
+                        ("Implementation", Arg::Null) => {}
+                        ("Implementation", Arg::Text(t))
+                            if t.eq_ignore_ascii_case("IBM") || t.eq_ignore_ascii_case("Microsoft") => {}
+                        ("Implementation", _) => {
+                            return Err(unsupported(format!(
+                                "{function}: Implementation must be \"IBM\" or \"Microsoft\""
+                            )));
+                        }
+                        ("BinaryCodePage", Arg::Null) => {}
+                        ("BinaryCodePage", Arg::Number(n)) if *n == 0.0 => {}
+                        ("BinaryCodePage", _) => {
+                            return Err(unsupported(format!(
+                                "{function}: bicraft reads FOR BIT DATA columns as binary only (BinaryCodePage = 0)"
+                            )));
+                        }
+                        ("HierarchicalNavigation" | "UseDb2ConnectGateway", v) => {
+                            if logical(function, name, v)? == Some(true) {
+                                return Err(unsupported(format!(
+                                    "{function}: option `{name} = true` is not supported by bicraft"
+                                )));
+                            }
+                        }
+                        (n, _) if IGNORED_OPTIONS.contains(&n) => {}
+                        (n, _) => {
+                            return Err(unsupported(format!(
+                                "{function}: option `{n}` is not supported by bicraft"
+                            )));
+                        }
+                    }
+                }
+            }
+            Some(_) => return Err(unsupported(format!("{function}: the options must be a record"))),
+        }
+        if query.as_ref().is_some_and(|q| q.trim().is_empty()) {
+            return Err(unsupported(format!("{function}: the Query option is empty")));
+        }
+        Ok(Box::new(Db2Source {
+            server,
+            server_text,
+            database: database.to_ascii_uppercase(),
+            collection,
+            query,
+            settings,
+            credentials: Arc::clone(&self.credentials),
+            tls: self.tls()?,
+            conn: None,
+            listing: None,
+            tables: HashMap::new(),
+        }))
+    }
+}
+
+/// A table or view the user may read.
+#[derive(Debug, Clone)]
+struct Object {
+    schema: String,
+    item: String,
+    view: bool,
+}
+
+/// The navigation tree and queries of one connector call.
+struct Db2Source {
+    server: server::Server,
+    server_text: String,
+    database: String,
+    collection: String,
+    query: Option<String>,
+    settings: Settings,
+    credentials: CredentialProvider,
+    tls: Arc<ClientConfig>,
+    conn: Option<Conn>,
+    listing: Option<Vec<Object>>,
+    /// Columns of a table by its quoted name.
+    tables: HashMap<String, Vec<RemoteColumn>>,
+}
+
+/// Most navigation entries listed.
+const MAX_LISTING: usize = 100_000;
+
+fn text_at(row: &[RemoteValue], i: usize) -> Option<String> {
+    match row.get(i) {
+        Some(RemoteValue::Text(t)) => Some(t.trim_end().to_string()),
+        _ => None,
+    }
+}
+
+impl Db2Source {
+    fn connect(&mut self) -> Result<&mut Conn, ConnectError> {
+        if self.conn.is_none() {
+            let credential = (self.credentials)(&self.server_text)
+                .map_err(|e| ConnectError::new(ConnectErrorKind::Credentials, e))?;
+            let target = conn::Target {
+                host: &self.server.host,
+                port: self.server.port,
+                user: &credential.user,
+                password: credential.password.text(),
+                database: &self.database,
+                collection: &self.collection,
+                tls: Arc::clone(&self.tls),
+                connect_timeout: self.settings.connect_timeout,
+                command_timeout: self.settings.command_timeout,
+                max_reply: self.settings.max_reply_bytes,
+                max_value: self.settings.max_value_bytes,
+            };
+            self.conn = Some(conn::open(&target)?);
+        }
+        self.conn
+            .as_mut()
+            .ok_or_else(|| ConnectError::new(ConnectErrorKind::Network, "Db2: no connection"))
+    }
+
+    /// Runs `sql`; a failure drops the connection (it may stop in the middle of an answer).
+    fn run(&mut self, sql: &str, max_rows: usize) -> Result<ResultSet, ConnectError> {
+        let r = self.connect()?.query(sql, max_rows);
+        if r.is_err() {
+            self.conn = None;
+        }
+        r
+    }
+
+    fn objects(&mut self) -> Result<Vec<Object>, ConnectError> {
+        if let Some(l) = &self.listing {
+            return Ok(l.clone());
+        }
+        let product = self.connect()?.product.clone();
+        let r = self.run(sql::objects(&product), MAX_LISTING)?;
+        let list: Vec<Object> = r
+            .rows
+            .iter()
+            .filter_map(|row| {
+                Some(Object {
+                    schema: text_at(row, 0)?,
+                    item: text_at(row, 1)?,
+                    view: sql::is_view(&text_at(row, 2)?),
+                })
+            })
+            .collect();
+        self.listing = Some(list.clone());
+        Ok(list)
+    }
+
+    /// The quoted name of the table at `path`.
+    fn table(&mut self, path: &[String]) -> Result<String, ConnectError> {
+        let [name] = path else {
+            return Err(unsupported("this Db2 navigation path is not a table"));
+        };
+        let list = self.objects()?;
+        let o = list
+            .iter()
+            .find(|o| format!("{}.{}", o.schema, o.item) == *name)
+            .ok_or_else(|| {
+                ConnectError::new(
+                    ConnectErrorKind::DataSource,
+                    format!("Db2: no table or view `{name}`"),
+                )
+            })?;
+        Ok(sql::path(&[&o.schema, &o.item]))
+    }
+
+    fn table_columns(&mut self, name: &str) -> Result<Vec<RemoteColumn>, ConnectError> {
+        if let Some(c) = self.tables.get(name) {
+            return Ok(c.clone());
+        }
+        let described = self.connect()?.describe(&sql::columns(name));
+        let cols: Vec<RemoteColumn> = match described {
+            Ok(d) => d.iter().map(types::column).collect(),
+            Err(e) => {
+                self.conn = None;
+                return Err(e);
+            }
+        };
+        self.tables.insert(name.to_string(), cols.clone());
+        Ok(cols)
+    }
+
+    /// The statement that reads `q`'s rows: the native query, or the folded one.
+    fn statement(&mut self, q: &RemoteQuery) -> Result<String, ConnectError> {
+        if q.table.is_empty() {
+            return self
+                .query
+                .clone()
+                .ok_or_else(|| unsupported("a Db2 navigation table has no rows"));
+        }
+        self.select(q)
+    }
+
+    /// The statement of a folded query, with the tables it joins.
+    fn select(&mut self, q: &RemoteQuery) -> Result<String, ConnectError> {
+        let name = self.table(&q.table)?;
+        let cols = self.table_columns(&name)?;
+        let mut joined = Vec::with_capacity(q.joins.len());
+        for j in &q.joins {
+            let n = self.table(&j.table)?;
+            let c = self.table_columns(&n)?;
+            joined.push((n, c));
+        }
+        sql::select(q, &name, &cols, &joined).map_err(|e| ConnectError::new(ConnectErrorKind::DataSource, e))
+    }
+}
+
+impl Source for Db2Source {
+    fn lookup(
+        &mut self,
+        _path: &[String],
+        _name: &str,
+        _kind: Option<&str>,
+    ) -> Result<Option<NavEntry>, ConnectError> {
+        Ok(None)
+    }
+
+    fn list(&mut self, path: &[String]) -> Result<Vec<NavEntry>, ConnectError> {
+        if !path.is_empty() {
+            return Err(unsupported("this Db2 navigation path has no children"));
+        }
+        Ok(self
+            .objects()?
+            .iter()
+            .map(|o| NavEntry {
+                name: format!("{}.{}", o.schema, o.item),
+                kind: if o.view { "View" } else { "Table" }.to_string(),
+                leaf: true,
+                fields: vec![
+                    ("Schema".into(), o.schema.clone()),
+                    ("Item".into(), o.item.clone()),
+                ],
+            })
+            .collect())
+    }
+
+    fn columns(&mut self, path: &[String]) -> Result<Vec<RemoteColumn>, ConnectError> {
+        let name = self.table(path)?;
+        self.table_columns(&name)
+    }
+
+    fn fetch(&mut self, q: &RemoteQuery, max_rows: usize) -> Result<RemoteRows, ConnectError> {
+        let text = self.statement(q)?;
+        self.run(&text, max_rows).map(|r| RemoteRows {
+            columns: r.columns,
+            rows: r.rows,
+        })
+    }
+
+    fn fetch_chunked(
+        &mut self,
+        q: &RemoteQuery,
+        max_rows: usize,
+        chunk: &mut dyn FnMut(RemoteRows) -> Result<(), ConnectError>,
+    ) -> Result<(), ConnectError> {
+        let text = self.statement(q)?;
+        let mut chunks = Chunks::new(chunk);
+        let r = self
+            .connect()?
+            .query_each(&text, max_rows, &mut |cols, row| chunks.row(cols, row));
+        if r.is_err() || chunks.failed() {
+            // stopped in the middle of an answer: the connection is not reused
+            self.conn = None;
+        }
+        chunks.finish(r?)
+    }
+
+    fn native(&mut self, q: &RemoteQuery) -> Result<Option<String>, ConnectError> {
+        if q.table.is_empty() {
+            return Ok(self.query.clone());
+        }
+        self.select(q).map(Some)
+    }
+
+    fn folds_sort(&self) -> bool {
+        true
+    }
+
+    fn folds_group(&self) -> bool {
+        true
+    }
+
+    fn folds_products(&self) -> bool {
+        true
+    }
+
+    fn folds_join(&self) -> bool {
+        true
+    }
+
+    fn root_is_table(&self) -> bool {
+        self.query.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn options_are_checked() {
+        let c = Db2Connector::new(Arc::new(|_| Err("none".into())), Settings::default());
+        let open = |args: Vec<Arg>| c.open(FUNCTION, &args).map(|_| ());
+        let t = |s: &str| Arg::Text(s.into());
+        let rec = |f: Vec<(&str, Arg)>| Arg::Record(f.into_iter().map(|(n, v)| (n.to_string(), v)).collect());
+        assert!(open(vec![t("srv:50001"), t("sample")]).is_ok());
+        assert!(
+            open(vec![
+                t("srv"),
+                t("SAMPLE"),
+                rec(vec![("Query", t("select 1 from sysibm.sysdummy1"))])
+            ])
+            .is_ok()
+        );
+        for ok in [
+            ("CreateNavigationProperties", Arg::Logical(false)),
+            ("CommandTimeout", Arg::Duration(60_000)),
+            ("ConnectionTimeout", Arg::Duration(5_000)),
+            ("Implementation", t("Microsoft")),
+            ("PackageCollection", t("mycoll")),
+            ("BinaryCodePage", Arg::Number(0.0)),
+            ("HierarchicalNavigation", Arg::Logical(false)),
+            ("UseDb2ConnectGateway", Arg::Null),
+        ] {
+            assert!(
+                open(vec![t("srv"), t("db"), rec(vec![ok.clone()])]).is_ok(),
+                "{ok:?}"
+            );
+        }
+        for bad in [
+            ("CommandTimeout", Arg::Duration(5)),
+            ("HierarchicalNavigation", Arg::Logical(true)),
+            ("Implementation", t("ODBC")),
+            ("PackageCollection", t("no spaces")),
+            ("BinaryCodePage", Arg::Number(1208.0)),
+            ("Bogus", Arg::Null),
+            ("Query", t(" ")),
+        ] {
+            assert!(
+                open(vec![t("srv"), t("db"), rec(vec![bad.clone()])]).is_err(),
+                "{bad:?}"
+            );
+        }
+        assert!(open(vec![t("srv"), t("")]).is_err());
+        assert!(open(vec![t("srv"), t("a-very-long-database-name")]).is_err());
+        assert!(open(vec![t("a b"), t("db")]).is_err());
+        assert!(open(vec![t("srv")]).is_err());
+        assert!(c.handles("DB2.Database") && !c.handles("MySQL.Database"));
+        assert_eq!(format!("{:?}", Password::new("secret")), "Password(***)");
+    }
+}

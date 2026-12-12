@@ -105,7 +105,7 @@ server. Through `kubectl port-forward`, send one of those names as `Host`, or ad
 | `workspace.root` | `/srv/bicraft` | `--root`; the volume is mounted at `<root>/<id>` |
 | `persistence.existingClaim`, `storageClass`, `accessModes`, `size`, `annotations` | none, default class, `[ReadWriteOnce]`, `20Gi` | the workspace volume |
 | `persistence.keep` | `true` | `helm.sh/resource-policy: keep`: the volume outlives the release |
-| `model.memoryLimitMiB` | `1984` | `BICRAFT_MEMORY_LIMIT`; **pod memory limit = this + 64 MiB**; 0 = no limit |
+| `model.memoryLimitMiB` | `1984` | `BICRAFT_MEMORY_LIMIT`; **pod memory limit = this + 64 MiB**; 0 = the server takes three quarters of the pod's memory (a server always has a limit, docs/server-mode.md "Caps") |
 | `model.memoryBudgetMiB` | `0` | `BICRAFT_MEMORY_BUDGET`; 0 = half of the limit |
 | `model.memoryRequestMiB` | `0` | 0 = the pod limit (Guaranteed QoS with a matching CPU request) |
 | `model.cpu` | `2` | CPU limit in whole cores |
@@ -120,8 +120,11 @@ server. Through `kubectl port-forward`, send one of those names as `Host`, or ad
 | `server.maxUploadBytes` | `4G` | `--max-upload-bytes` |
 | `server.maxBodyBytes`, `server.queue` | `0` | `--max-body-bytes`, `--queue`; 0 = the server's defaults (8 MiB, 8) |
 | `server.maxConcurrentReads` | `0` | `--max-concurrent-reads`: read-only calls and viewer reads running at once on the workspace's session (0 = the server's default, 4; 1 = one at a time); edits run alone (`docs/web-deployment.md`, "Concurrency on one workspace"). Each running query has its own query budget: size `model.memoryLimitMiB` for them |
+| `server.maxConnections`, `server.maxConnectionsPerAddress` | `0` | `--max-connections`, `--max-connections-per-address`: connections served at once, and from one client address (0 = the server's defaults, 128 and 32). Behind an ingress or the controller's gateway every request comes from the proxy's address, so the per-address cap caps the whole server: raise it only as far as the proxy limits the load (`docs/web-deployment.md`, "Load tests") |
 | `server.idleTimeoutSeconds` | `0` | `--idle-timeout`; 0 = off |
 | `server.readyMemoryPercent` | `0` | `--ready-memory-percent`; 0 = off |
+| `server.maxDaxTimeoutSeconds`, `server.maxBatch` | `0` | `--max-dax-timeout`, `--max-batch`: the longest DAX `timeout_ms` a caller may ask for and the most commands of one `batch`; 0 = the server's defaults (120 s, 500) (docs/server-mode.md, "Caps") |
+| `server.rateLimit`, `server.authFailureLimit` | `""` | `--rate-limit`, `--auth-failure-limit` (`PER_MINUTE[:BURST]`): requests per identity, failed sign-ins per client address (the ingress' address here); empty = off (docs/auth.md, "Rate limits") |
 | `server.localOffset` | `""` | `--local-offset`: Power Query's local clock (`+02:00`, minutes, `UTC`, `machine`); empty = UTC, as in the Power BI service (docs/formats/data-sources.md, "Clock") |
 | `recovery.enabled` | `true` | `--recovery-dir <mountPath>`: journals of unsaved edits (docs/recovery.md), one subfolder per workspace, on a claim of their own |
 | `recovery.mountPath` | `/var/lib/bicraft/recovery` | must be outside `workspace.root` (the chart refuses otherwise) |
@@ -140,6 +143,7 @@ server. Through `kubectl port-forward`, send one of those names as `Host`, or ad
 | `auth.allowedHosts` | `[]` | added to `BICRAFT_ALLOWED_HOSTS` |
 | `auth.grants` | `[]` | `BICRAFT_AUTH_GRANTS` (`SUBJECT=WORKSPACES`): editors |
 | `auth.readerGrants` | `[]` | `BICRAFT_AUTH_READER_GRANTS` (same form): readers, read-only commands and file downloads (docs/auth.md "Roles"); an identity matching both is an editor |
+| `auth.ownerGrants` | `[]` | `BICRAFT_AUTH_OWNER_GRANTS` (same form): editors who may also end every browser login of the workspace |
 | `auth.apiTokens.existingSecret` / `.key` / `.tokensJson` | | the tokens file (`BICRAFT_API_TOKENS_FILE`) from a Secret, or inline (hashes only) |
 | `auth.oidc.issuers`, `.audiences`, `.scopes` | `[]` | `BICRAFT_OIDC_ISSUERS`, `_AUDIENCES`, `_SCOPES` |
 | `auth.trustedProxy.cidrs` | `[]` | `BICRAFT_TRUSTED_PROXIES` |
@@ -191,9 +195,12 @@ schema, "Milestone 2") and `docs/beyond-ram.md`:
 All three modes of `docs/auth.md` work through values; they can be combined.
 
 **API tokens (agents, CI).** As in "Install with Helm": tokens file in a Secret
-(`auth.apiTokens.existingSecret`), grants `token:<name>=<workspace>`. Rotation: add the new entry,
-roll the pod (the file is read at start; inline `tokensJson` changes restart the pod by checksum),
-switch the agent, remove the old entry.
+(`auth.apiTokens.existingSecret`), grants `token:<name>=<workspace>`. Rotation: add the new entry
+to the Secret, switch the agent, remove the old entry. The chart mounts the Secret as a volume
+(no `subPath`), so the kubelet updates the file in place and the server applies it within a few
+seconds after the kubelet's sync, without a restart (docs/auth.md, "API tokens"); inline
+`tokensJson` changes restart the pod by checksum. A Secret that no longer parses leaves the
+previous tokens in place and logs why.
 
 **OIDC (any issuer).** Set `auth.publicUrl` (audiences and resource metadata use it), the issuer,
 and allow the pod to reach the issuer's keys:
@@ -571,6 +578,12 @@ agent (`auth.readerGrants` for read-only people).
 | `POST …/api/session` | a native client's view (`bicraft`, docs/desktop.md): bearer credentials or the proxy's headers only, never the cookie; `{version: 1, view, token, access}` |
 | `POST …/api/interact?v=` | a slicer click, a data-point selection, a page change, a slicer button: on **this view only** |
 | `POST /w/<id>/view/login`, `GET /w/<id>/view/login/<code>` | the one-time browser login (bearer credential → URL → cookie) |
+| `POST …/api/logout?v=` | ends the browser login of this cookie (the app's **Sign out**); `{"all": true}` from an owner ends every login of the workspace (docs/auth.md, "Signing out") |
+
+Browser logins live in the pod's memory: a restart logs everyone out. `bicraft-cli serve
+--viewer-logins-dir DIR` keeps them across restarts in an owner-only file, but the chart mounts no
+volume for it (the pod's file system is read-only), so it is not offered as a value; the
+trusted-proxy path, whose session is the proxy's, is not affected by restarts.
 
 There is no open-in-Desktop route on a server; the page's button becomes a download of the saved
 file through `/w/<id>/files/`. Nothing the viewer does writes the project, for editors too.
@@ -628,6 +641,7 @@ never the view id, the action's values, a file name or a user id.
 | `bicraft_viewer_copy_loads_total`, `bicraft_viewer_copy_load_failures_total`, `bicraft_viewer_copy_busy_total` | counter | copies loaded (each logged as `copy_load` with its duration and size), loads that failed, reads refused because every copy was in use |
 | `bicraft_viewer_views_open`, `bicraft_viewer_logins_open` | gauge | private views and browser logins kept |
 | `bicraft_viewer_pages_total`, `bicraft_viewer_interactions_total` | counter | pages served, interactions run |
+| `bicraft_viewer_snapshots_total{source}` | counter | viewer snapshots answered: `built`, or `kept` (the view's last one, answered again while nothing it shows changed) |
 
 ## Validation
 
@@ -680,5 +694,8 @@ workspace inside the image build: take a build slot on shared machines.
   instead of polling, the controller's own `/metrics` (stage 3).
 - Tracing (OpenTelemetry spans per tool call); alerting rules shipped with the chart.
 - Per-identity rate limits (stage 2); a private CA for OIDC issuers.
-- Signed images, SBOM, image scanning, allocator measurements in the container (stage 3).
+- Signed images (they need the operator's signing key and registry), image scanning, allocator
+  measurements in the container (stage 3). The bill of materials of the binaries' crates
+  of the release archives is written by `cargo xtask sbom` ([ci.md](ci.md#assets-and-dependencies));
+  it covers the archives' targets, not the image's musl ones, and none is made for the image.
 - No image is published: building and pushing to a registry is the operator's decision.

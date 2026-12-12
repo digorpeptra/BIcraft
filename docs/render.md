@@ -931,6 +931,8 @@ number formats), funnel 0.958 (its label style is not read yet).
     (224.7K on 272 px: domain 0–250K, ticks every 100K; 1,230 on 202 px: 0–1,400, ticks every
     500). Column and line axes alike; a line axis is the data range made nice, not widened to
     zero (Desktop 2.160, [formats/pbir.md](formats/pbir.md#chart-specifics-page-types-interactions-mobile-layout)).
+    An axis whose start or end is set ends at the data's highest value, not made nice
+    (Desktop 2.160.1233.0, [formats/chart-labels.md](formats/chart-labels.md#an-axis-with-a-set-start-ends-at-the-data-2026-12-10)).
   - *Categories.* d3 v3's `rangeBands` (ported; chosen because it matched the measured bars
     best) with the category axis' `innerPadding` (20 % by default) and
     an outer padding of 0.4 categories each side; a bar is 0.966 of its slot. Categories never
@@ -949,7 +951,9 @@ number formats), funnel 0.958 (its label style is not read yet).
     `valueAxis.fontSize` / `legend.fontSize` are 10.5 and 11, Desktop 2.158 still drew every axis
     label and legend item at 12 px (its DOM's computed style), while the theme's title size and
     axis label colour applied. A visual's own `fontSize` applies. The snapshot's axis
-    `font_size` therefore comes from the visual only; tables keep the label class size.
+    `font_size` therefore comes from the visual only; tables keep the label class size. A custom
+    theme without a base theme does set them: Desktop 2.160.1233.0 drew its `*` sizes
+    ([formats/chart-labels.md](formats/chart-labels.md#a-custom-theme-without-a-base-theme-sets-the-axis-label-sizes-2026-12-10)).
   - *Category labels* (8 pt, #777): flat when every label fits its category with a gap of 0.4
     font sizes (4.8 px at 9 pt; 43.6 px "2025-01" labels: flat on 54 px categories, turned on 47 px ones);
     else word-wrapped when every word fits ("Public Sector / Organizations"); else turned 35°

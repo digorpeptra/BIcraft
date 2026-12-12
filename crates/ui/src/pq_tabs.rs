@@ -392,9 +392,12 @@ pub fn transform_ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<TabAct>
         "Click a column header first.",
         "Cliquez d'abord sur un en-tête de colonne.",
     );
-    let pick2 = l.t(
-        "Click two column headers or more first (Ctrl+click).",
-        "Cliquez d'abord sur au moins deux en-têtes de colonne (Ctrl+clic).",
+    let pick2: &str = &crate::chord_label::label(
+        l.t(
+            "Click two column headers or more first (Ctrl+click).",
+            "Cliquez d'abord sur au moins deux en-têtes de colonne (Ctrl+clic).",
+        ),
+        ui.ctx().os(),
     );
     ui.horizontal(|ui| {
         ui.set_height(widgets::RIBBON_H);
@@ -746,9 +749,12 @@ pub fn add_column_ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<TabAct
         "Click a column header first.",
         "Cliquez d'abord sur un en-tête de colonne.",
     );
-    let pick2 = l.t(
-        "Click two column headers or more first (Ctrl+click).",
-        "Cliquez d'abord sur au moins deux en-têtes de colonne (Ctrl+clic).",
+    let pick2: &str = &crate::chord_label::label(
+        l.t(
+            "Click two column headers or more first (Ctrl+click).",
+            "Cliquez d'abord sur au moins deux en-têtes de colonne (Ctrl+clic).",
+        ),
+        ui.ctx().os(),
     );
     let first = e.columns.first().cloned().unwrap_or_default();
     ui.horizontal(|ui| {

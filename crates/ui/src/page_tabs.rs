@@ -1,10 +1,11 @@
 //! The report's page tabs at the bottom of the Report view, as in Power BI Desktop: the active
 //! page, hidden pages dimmed with a crossed eye, an issue badge (`⚠ 2`, `✕ 1`), `+` to add a page,
 //! a menu on right-click (Rename inline, Duplicate, Delete with a confirmation, Hide / Show, page
-//! type, Move left / right), drag to reorder, and the keyboard: Enter or Space opens the focused
-//! tab, F2 renames it, Delete deletes it, Alt+Shift+← / → move it. Every action runs the engine's
-//! `page.*` command ([`crate::actions`]) on the document's source, whose next snapshot redraws
-//! the tabs.
+//! type, Move left / right, Open on this page, Set as landing page or Clear landing page, which
+//! the landing page's tooltip and accessible name also say), drag to reorder, and the keyboard:
+//! Enter or Space opens the focused tab, F2 renames it, Delete deletes it, Alt+Shift+← / → move
+//! it. Every action runs the engine's `page.*` command ([`crate::actions`]) on the document's
+//! source, whose next snapshot redraws the tabs.
 
 use egui::{Align2, CornerRadius, Key, Modifiers, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::{Value, json};
@@ -28,7 +29,11 @@ pub const MENU: &[&str] = &[
     "page.set_type",
     "page.move",
     "page.set_active",
+    "page.set_landing",
 ];
+
+/// Set as landing page's command.
+const LANDING: &str = "page.set_landing";
 
 /// A page as its tab shows it.
 #[derive(Debug, Clone, PartialEq)]
@@ -126,6 +131,8 @@ enum Act {
     Kind(String, String),
     Move(String, usize),
     SetActive(String),
+    /// Set as landing page (`Some`), or clear it (`None`).
+    Landing(Option<String>),
     Add,
 }
 
@@ -135,6 +142,12 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let t = Tokens::of(app.prefs.theme);
     let Some(loaded) = app.loaded.clone() else { return };
     let pages = tab_pages(&loaded.snap);
+    // the report's landing page (`page.set_landing`), named on its tab's tooltip and menu
+    let landing = loaded
+        .snap
+        .pointer("/report/landing_page")
+        .and_then(Value::as_str)
+        .map(str::to_string);
     let active = app.active_page();
     let n = pages.len();
     let mut act: Option<Act> = None;
@@ -207,11 +220,15 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                         } else {
                             p.label.as_str()
                         };
-                        let a11y = if p.hidden {
+                        let is_landing = landing.as_deref() == Some(p.name.as_str());
+                        let mut a11y = if p.hidden {
                             format!("{name} ({})", l.t("hidden", "masquée"))
                         } else {
                             name.to_string()
                         };
+                        if is_landing {
+                            a11y.push_str(&format!(" ({})", l.t("landing page", "page d'arrivée")));
+                        }
                         resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, &a11y));
                         let painter = ui.painter();
                         if on {
@@ -270,6 +287,17 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                                 format!("{} · {}", p.label, l.t("drillthrough page", "page d'extraction"))
                             }
                             _ => p.label.clone(),
+                        };
+                        let tip = if is_landing {
+                            format!(
+                                "{tip} · {}",
+                                l.t(
+                                    "landing page: the report always opens on it",
+                                    "page d'arrivée : le rapport s'ouvre toujours sur elle"
+                                )
+                            )
+                        } else {
+                            tip
                         };
                         let resp = resp.on_hover_text(tip);
                         // the mouse
@@ -374,6 +402,19 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                                     ui.close();
                                 }
                             }
+                            // Set as landing page, or clear it on the landing page's tab
+                            if let Some(c) = crate::registry::find(LANDING) {
+                                let st = crate::ribbon::state(app, c.id);
+                                let text = if is_landing {
+                                    l.t("Clear landing page", "Ne plus toujours ouvrir sur cette page")
+                                } else {
+                                    c.text(l)
+                                };
+                                if crate::menus::item(ui, text, &st, l) {
+                                    act = Some(Act::Landing((!is_landing).then(|| p.name.clone())));
+                                    ui.close();
+                                }
+                            }
                         });
                     }
                 });
@@ -458,6 +499,13 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 },
                 Then::Nothing,
             );
+        }
+        Some(Act::Landing(page)) => {
+            let params = match page {
+                Some(name) => json!({"page": name}),
+                None => json!({"clear": true}),
+            };
+            app.run(Call { id: LANDING, params }, Then::Nothing);
         }
         Some(Act::Add) => {
             let name = actions::new_page_name(l.t("Page", "Page"), &taken);

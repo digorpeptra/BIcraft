@@ -91,6 +91,70 @@ fn objects() -> Reply {
     )
 }
 
+/// The catalog's foreign keys: a two-column key of `public.orders` to `sales.targets` (in key
+/// order), a key to and a key from `other.hidden`, which is not listed, and a row with a NULL.
+fn foreign_keys() -> Reply {
+    let name = |n: &'static str| (n, oid::NAME);
+    Reply::rows(
+        &[
+            name("conname"),
+            name("nspname"),
+            name("relname"),
+            name("attname"),
+            name("nspname"),
+            name("relname"),
+            name("attname"),
+        ],
+        &[
+            &[
+                Some("orders_hidden"),
+                Some("public"),
+                Some("orders"),
+                Some("id"),
+                Some("other"),
+                Some("hidden"),
+                Some("id"),
+            ],
+            &[
+                Some("orders_target"),
+                Some("public"),
+                Some("orders"),
+                Some("city"),
+                Some("sales"),
+                Some("targets"),
+                Some("region"),
+            ],
+            &[
+                Some("orders_target"),
+                Some("public"),
+                Some("orders"),
+                Some("day"),
+                Some("sales"),
+                Some("targets"),
+                Some("day"),
+            ],
+            &[
+                Some("hidden_orders"),
+                Some("other"),
+                Some("hidden"),
+                Some("order_id"),
+                Some("public"),
+                Some("orders"),
+                Some("id"),
+            ],
+            &[
+                None,
+                Some("public"),
+                Some("recent"),
+                Some("id"),
+                Some("public"),
+                Some("orders"),
+                Some("id"),
+            ],
+        ],
+    )
+}
+
 fn all_orders() -> String {
     let cols: Vec<String> = orders_columns().iter().map(|(n, _)| format!("\"{n}\"")).collect();
     format!("SELECT {} FROM {ORDERS}", cols.join(", "))
@@ -99,10 +163,14 @@ fn all_orders() -> String {
 const FOLDED: &str = "SELECT \"id\", \"qty\" FROM \"public\".\"orders\" WHERE \"qty\" >= 2 AND \"day\" >= make_date(2026, 1, 1) \
      AND \"city\" COLLATE \"C\" = 'Paris' ORDER BY \"qty\" DESC NULLS LAST, \"id\" ASC NULLS FIRST LIMIT 2";
 
+/// A native query with its parameters' placeholders (`native_query_parameters_are_bound`).
+const BOUND: &str = "SELECT 42 AS n, 'é' AS t, now() AS ts WHERE $1 = 7 AND '@id' <> $2";
+
 /// The answers of the fake `sales` database.
 fn answer(q: &str) -> Reply {
     match q {
         s if s == sql::OBJECTS => objects(),
+        s if s == sql::FOREIGN_KEYS => foreign_keys(),
         s if s == sql::columns(ORDERS) || s == all_orders() => orders(),
         s if s == all_orders().replace(", \"raw\"", "") => match orders() {
             Reply::Rows {
@@ -121,7 +189,7 @@ fn answer(q: &str) -> Reply {
             &[("id", oid::INT4), ("qty", oid::INT2)],
             &[&[Some("1"), Some("3")]],
         ),
-        "SELECT 42 AS n, 'é' AS t, now() AS ts" => Reply::rows(
+        s if s == "SELECT 42 AS n, 'é' AS t, now() AS ts" || s.contains(BOUND) => Reply::rows(
             &[("n", oid::INT4), ("t", oid::TEXT), ("ts", oid::TIMESTAMPTZ)],
             &[&[Some("42"), Some("é"), Some("2026-12-02 10:00:00+01")]],
         ),
@@ -286,6 +354,109 @@ fn navigation_table_and_native_query() {
     assert_eq!(
         srv.seen().queries.last().unwrap(),
         "SELECT 42 AS n, 'é' AS t, now() AS ts"
+    );
+}
+
+#[test]
+fn native_query_parameters_are_bound() {
+    let srv = start(Method::Scram, true);
+    let c = connector(USER, PASSWORD);
+    let db = format!("PostgreSQL.Database(\"{}\", \"sales\")", srv.server());
+    let q = "SELECT 42 AS n, 'é' AS t, now() AS ts WHERE";
+    // M text `O'Brien "q" \ end`: quotes and a backslash
+    let who = r#""O'Brien ""q"" \ end""#;
+    let sent = r#"O'Brien "q" \ end"#;
+    for (query, params, opts, filter) in [
+        (
+            format!("{q} @id = 7 AND '@id' <> @who"),
+            format!("[who = {who}, id = 7]"),
+            "",
+            false,
+        ),
+        (
+            format!("{q} $1 = 7 AND '@id' <> $2"),
+            format!("{{7, {who}}}"),
+            "",
+            false,
+        ),
+        // folded: the steps over the query sent with its parameters bound
+        (
+            format!("{q} @id = 7 AND '@id' <> @who"),
+            format!("[id = 7, who = {who}]"),
+            ", [EnableFolding = true]",
+            true,
+        ),
+    ] {
+        let native = format!("Value.NativeQuery({db}, \"{query}\", {params}{opts})");
+        let m = if filter {
+            format!("Table.SelectRows({native}, each [n] > 0)")
+        } else {
+            native
+        };
+        let t = load_m_with(&m, &options(&c)).unwrap();
+        assert_eq!(col(&t, "n"), [CellValue::Int(42)]);
+        let seen = srv.seen();
+        let prepared = seen.prepared.last().unwrap();
+        assert!(prepared.contains(BOUND), "{prepared}");
+        assert_eq!(filter, prepared != BOUND, "{prepared}");
+        // the values travel apart from the text, unchanged; the number typed, the text not
+        assert_eq!(
+            seen.bound.last().unwrap(),
+            &[Some("7".to_string()), Some(sent.to_string())]
+        );
+        assert_eq!(seen.param_types.last().unwrap(), &[oid::INT4, 0]);
+        assert!(
+            !seen
+                .queries
+                .iter()
+                .chain(&seen.prepared)
+                .any(|t| t.contains("Brien"))
+        );
+    }
+    // a marker without its parameter is refused before anything is sent
+    let m = format!("Value.NativeQuery({db}, \"SELECT $2\", {{1}})");
+    let e = load_m_with(&m, &options(&c)).unwrap_err();
+    assert!(e.to_string().contains("$2"), "{e}");
+}
+
+/// `Tables.GetRelationships` over the database's navigation table: the foreign keys among its
+/// tables, multi-column keys in key order, read in one catalog query.
+#[test]
+fn relationships_are_the_foreign_keys_among_the_navigated_tables() {
+    let srv = start(Method::Scram, true);
+    let c = connector(USER, PASSWORD);
+    let m = format!(
+        "let\n    Source = PostgreSQL.Database(\"{}\", \"sales\"),\n    \
+         R = Tables.GetRelationships(Source),\n    \
+         Joined = Table.TransformColumns(R, {{{{\"FromColumns\", each Text.Combine(_, \",\")}}, \
+         {{\"ToColumns\", each Text.Combine(_, \",\")}}}})\nin\n    Joined",
+        srv.server()
+    );
+    let t = load_m_with(&m, &options(&c)).unwrap();
+    let text = |s: &str| CellValue::Text(s.into());
+    assert_eq!(col(&t, "FromTable"), [text("public.orders")]);
+    assert_eq!(col(&t, "FromColumns"), [text("city,day")]);
+    assert_eq!(col(&t, "ToTable"), [text("sales.targets")]);
+    assert_eq!(col(&t, "ToColumns"), [text("region,day")]);
+    assert_eq!(
+        srv.seen()
+            .queries
+            .iter()
+            .filter(|q| *q == sql::FOREIGN_KEYS)
+            .count(),
+        1
+    );
+    // a table a step changed is not the table whose keys the catalog gives
+    let m = format!(
+        "let\n    Source = PostgreSQL.Database(\"{}\", \"sales\"),\n    \
+         Firsts = Table.TransformColumns(Source, {{\"Data\", each Table.FirstN(_, 1)}})\nin\n    \
+         Tables.GetRelationships(Firsts)",
+        srv.server()
+    );
+    let r = load_m_with(&m, &options(&c));
+    assert!(
+        matches!(&r, Err(Error::UnsupportedSource(m)) if m.contains("as navigated")),
+        "{r:?}"
     );
 }
 

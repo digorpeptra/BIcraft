@@ -2,7 +2,7 @@
 #
 # The `bicraft-cli serve` image: one static musl binary on an empty base (docs/kubernetes.md).
 #
-#   docker build -f deploy/docker/Dockerfile -t bicraft:0.5.0 .
+#   docker build -f deploy/docker/Dockerfile -t bicraft:0.6.0 .
 #
 # builds the binary from the checked-out sources (`cargo build --profile dist --locked`, the
 # profile of the release archives, docs/releasing.md). To package a static `bicraft-cli` built
@@ -11,7 +11,7 @@
 # does not run on this empty base), pass the folder holding it as a named build context:
 #
 #   docker build -f deploy/docker/Dockerfile --build-arg BINARY_SOURCE=prebuilt \
-#     --build-context prebuilt=/path/to/folder -t bicraft:0.5.0 .
+#     --build-context prebuilt=/path/to/folder -t bicraft:0.6.0 .
 #
 # The final image holds the binary, its licence notices (/usr/share/doc/bicraft: LICENSE-MIT,
 # LICENSE-APACHE, NOTICE, THIRD_PARTY_NOTICES.md and licenses/, as in the release archives; `bicraft

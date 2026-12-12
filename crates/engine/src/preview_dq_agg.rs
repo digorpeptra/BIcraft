@@ -21,8 +21,12 @@
 //!   is blank, as DAX's `COUNT` of no value), `DISTINCTCOUNT` counts the key's values;
 //! - a measure `SUMX`, `AVERAGEX`, `MINX`, `MAXX` or `COUNTX` of the table, or of a `FILTER` of
 //!   it, over a row expression (`preview_dq_row.rs`: columns, `RELATED` columns, constants, `+`,
-//!   `-`, `*`, the filter's comparisons) reads a hidden column of the groups' aggregate of the
-//!   rows' values, which the source computes (`List.Sum(Table.TransformRows(_, each …))`).
+//!   `-`, `*`, divisions, `IF`, `SWITCH`, the filter's conditions) reads a hidden column of the
+//!   groups' aggregate of the
+//!   rows' values, which the source computes (`List.Sum(Table.TransformRows(_, each …))`); a
+//!   row expression with a guard (a division by a column, Currency arithmetic) also gets a hidden
+//!   count of the rows the source would not compute as DAX does, and a visual whose groups count
+//!   any takes the row path.
 //!
 //! A column of another table (a dimension) is read through a join: the dimension must be a
 //! DirectQuery or Dual table of the same connection, on the one side of an active,
@@ -281,6 +285,9 @@ struct Grouped<'m> {
     dims: Vec<Dim<'m>>,
     /// Source columns of the fact the row expressions read.
     reads: Vec<String>,
+    /// Hidden aggregate columns counting the rows whose row expression the source would not
+    /// compute as DAX does (`row::Bound::guards`): any count takes the visual to the rows.
+    guards: Vec<String>,
 }
 
 impl<'m> Grouped<'m> {
@@ -577,6 +584,7 @@ fn grouped<'m>(
         swaps: Vec::new(),
         dims: Vec::new(),
         reads: Vec::new(),
+        guards: Vec::new(),
     };
     for d in read.iter().copied().filter(|x| !std::ptr::eq(*x, t)) {
         g.dims.push(joinable(s, model, t, d, true)?);
@@ -688,6 +696,12 @@ fn grouped<'m>(
                 }
                 _ => return None,
             };
+            for guard in &b.guards {
+                let alias = g.hidden_row(Func::Count, guard, row::Kind::Whole);
+                if !g.guards.contains(&alias) {
+                    g.guards.push(alias);
+                }
+            }
             for c in b.reads {
                 g.reads
                     .push(c.source_column.clone().unwrap_or_else(|| c.name.clone()));
@@ -1112,8 +1126,20 @@ pub(super) fn compute(
             f
         }
     };
-    let mut iso = isolated(st);
     let data: Arc<LiteralTable> = Arc::clone(&f.data);
+    // a row the source did not compute as DAX does (a division by 0, a Currency out of range):
+    // the rows
+    for alias in &g.guards {
+        let counted = data.columns.get(&alias.to_lowercase())?;
+        if counted
+            .values
+            .iter()
+            .any(|v| !matches!(v, CellValue::Null | CellValue::Int(0)))
+        {
+            return None;
+        }
+    }
+    let mut iso = isolated(st);
     for (j, (d, i)) in g.dims.iter().zip(&dim_at).enumerate() {
         let rows = dim_rows(d, j, &data)?;
         let dt = copy.tables.get(*i)?;

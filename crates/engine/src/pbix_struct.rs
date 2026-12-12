@@ -1673,6 +1673,8 @@ pub(crate) fn import(s: &mut Session, p: &Value, replace: bool, must_exist: bool
         .iter()
         .map(|c| json!({"name": c.name, "data_type": c.data_type.as_tmsl()}))
         .collect();
+    // with auto date/time on, the new date columns get their hidden date tables (G106)
+    warnings.extend(crate::auto_date::follow(model(s)?, &mut m));
     s.model = Some(m);
     s.model_error = None;
     s.dirty = true;

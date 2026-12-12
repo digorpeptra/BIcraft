@@ -263,7 +263,7 @@ pub(crate) fn typed_value(ty: &str, v: &Value) -> Result<NewValue, String> {
         ("any", _) => return wrong("a text, a number or true/false"),
         (other, _) => {
             return Err(format!(
-                "parameters of type {other} cannot be set by a profile (Text, Number, Logical, Date, \
+                "parameters of type {other} cannot be set (Text, Number, Logical, Date, \
                  DateTime, Time and Any can)"
             ));
         }
@@ -273,9 +273,20 @@ pub(crate) fn typed_value(ty: &str, v: &Value) -> Result<NewValue, String> {
 
 /// The profile's parameter values, typed; every problem is collected.
 fn values(params: &[Param], prof: &Profile) -> (BTreeMap<String, NewValue>, Vec<String>) {
+    typed_values(params, &prof.parameters, &format!("profile `{}`: ", prof.name))
+}
+
+/// Values `wanted` (name → JSON value) typed against the model's parameters `params`: each one's
+/// M text, checked against its type and its list of allowed values; every problem is collected,
+/// each message starting with `prefix` (`env.apply`'s profile, `parameter.set`'s nothing).
+pub(crate) fn typed_values(
+    params: &[Param],
+    wanted: &[(String, Value)],
+    prefix: &str,
+) -> (BTreeMap<String, NewValue>, Vec<String>) {
     let mut out = BTreeMap::new();
     let mut errors = Vec::new();
-    for (name, v) in &prof.parameters {
+    for (name, v) in wanted {
         let Some(p) = params.iter().find(|p| &p.name == name) else {
             let close: Vec<&str> = params
                 .iter()
@@ -283,14 +294,10 @@ fn values(params: &[Param], prof: &Profile) -> (BTreeMap<String, NewValue>, Vec<
                 .map(|p| p.name.as_str())
                 .collect();
             errors.push(if close.is_empty() {
-                format!(
-                    "profile `{}`: `{name}` is not a parameter of the model",
-                    prof.name
-                )
+                format!("{prefix}`{name}` is not a parameter of the model")
             } else {
                 format!(
-                    "profile `{}`: `{name}` is not a parameter of the model (did you mean `{}`?)",
-                    prof.name,
+                    "{prefix}`{name}` is not a parameter of the model (did you mean `{}`?)",
                     close.join("`, `")
                 )
             });
@@ -302,8 +309,7 @@ fn values(params: &[Param], prof: &Profile) -> (BTreeMap<String, NewValue>, Vec<
                     && !list.contains(&nv.m)
                 {
                     errors.push(format!(
-                        "profile `{}`: {} is not one of the allowed values of `{name}` ({})",
-                        prof.name,
+                        "{prefix}{} is not one of the allowed values of `{name}` ({})",
                         nv.m,
                         list.join(", ")
                     ));
@@ -311,7 +317,7 @@ fn values(params: &[Param], prof: &Profile) -> (BTreeMap<String, NewValue>, Vec<
                 }
                 out.insert(name.clone(), nv);
             }
-            Err(e) => errors.push(format!("profile `{}`: parameter `{name}`: {e}", prof.name)),
+            Err(e) => errors.push(format!("{prefix}parameter `{name}`: {e}")),
         }
     }
     (out, errors)

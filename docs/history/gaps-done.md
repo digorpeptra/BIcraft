@@ -1981,3 +1981,33 @@ item against `ROADMAP.md` before you start on it.
   values over several tables sorted by a value past 2,000,000 combinations, a value sort beside
   time intelligence at 10 M rows).
 - **Effort.** M.
+
+### G160. A visual's row count with a filter on its column beside time intelligence (2026-12-09, closed 2026-12-09)
+
+- **Status.** Closed 2026-12-09: the viewer gives `dax.evaluate`'s and the export's rows.
+- **Seen.** On a 70,000-row fact `Sale(Date, Cust, T, Amount)` of 3,001 customers (G159's test
+  data in `crates/engine/src/export_data_tests.rs`), a table visual of `Sale[Cust]` and
+  `TOTALYTD(SUM(Sale[Amount]), Sale[Date])` with a visual filter `Cust is not c7` showed
+  `total_rows` 3,001; `dax.evaluate` of `COUNTROWS(SUMMARIZECOLUMNS(Sale[Cust], FILTER(ALL(Sale[Cust]),
+  Sale[Cust] <> "c7"), …))` and `visual.export_data` gave 3,000. With `[Amt]` beside the year to
+  date, or `[Amt]` alone, the viewer counted 3,000 too.
+- **Cause.** The extra row was `c7`'s: the viewer had shown the unfiltered data. Cold, the general
+  evaluator stopped at its work cap on the filtered visual, the row-by-row evaluator does not
+  compute `TOTALYTD`, so the viewer fell back to the visual without its filters (flagged with
+  `filters_ignored_reason`). The storage engine's split of a filter context into a base and
+  grouping keys (`Engine::aggregate_storage`) made the first filter on a column its key and put
+  any later filter on the same column in the base: the visual filter on `Cust` became the key and
+  each group's own `Cust` code went to the base, so the grouped `SUM` under each customer's
+  year-to-date dates was scanned once per customer (2 × 210 M rows of work against the cap of
+  400 M) instead of once for all of them. The export ran after the viewer, on warm caches, and
+  stayed under the cap.
+- **Answer.** DAX's answer is 3,000: the visual filter removes `c7`, and `SUMMARIZECOLUMNS` drops a
+  customer whose measures are all blank (none of the others here).
+- **Fixed.** `aggregate_storage` keeps every filter of one column that is a code or a small set of
+  codes as one grouping key of the codes they all allow (their intersection; the filters are a
+  conjunction, so the split stays exact), so the group's code stays out of the base and one
+  grouped scan serves every customer, as without the filter. The test
+  `a_visual_filtered_beside_time_intelligence_counts_the_rows_dax_gives` compares the viewer's
+  count and rows, the export's rows and `dax.evaluate`'s for `TOTALYTD`, `TOTALQTD`, `[Amt]`, the
+  same without the filter, a matrix, and a filter keeping one customer; it failed without the fix
+  (the filters not applied).

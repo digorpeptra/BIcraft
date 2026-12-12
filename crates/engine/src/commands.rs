@@ -487,9 +487,19 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         id: "model.set",
-        label: "Change the model's culture, implicit-measure policy or source query culture",
+        label: "Change the model's culture, implicit-measure policy, source query culture or auto date/time",
         params: "{culture?: string (e.g. en-US), discourage_implicit_measures?: bool, source_query_culture?: \
-                 string|null}: a PBIX with data refuses a culture change on save",
+                 string|null, auto_date_time?: bool, force?: bool}: a PBIX with data refuses a culture \
+                 change on save. auto_date_time (File > Options > Data load) sets the annotation \
+                 __PBI_TimeIntelligenceEnabled and applies it: on, every date column of an import table \
+                 that is not the many side of a relationship and has no variation gets a hidden \
+                 calculated LocalDateTable_<guid> (Date, Year, MonthNo, Month, QuarterNo, Quarter, Day, \
+                 Date Hierarchy), a datePartOnly relationship and a default variation, so \
+                 'T'[Date].[Year] reads it, and while it stays on later edits and table.import give new \
+                 date columns theirs; off removes every auto date table, its relationships and the \
+                 variations that point to it (refused while DAX uses one unless force). Returns \
+                 auto_date_time and auto_date_tables {added: [{table, column, date_table}]} or {removed, \
+                 removed_relationships, used_by}",
         run: crate::model_props::model_set,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
@@ -500,6 +510,8 @@ pub static COMMANDS: &[Command] = &[
             P::opt("culture", K::Text),
             P::opt("discourage_implicit_measures", K::Bool),
             P::opt("source_query_culture", K::Text),
+            P::opt("auto_date_time", K::Bool),
+            P::flag("force", false),
         ],
     },
     Command {
@@ -1069,7 +1081,7 @@ pub static COMMANDS: &[Command] = &[
         params: "{name?: a query (shared expression) or a table (its M partition), partition?: a partition \
                  of that table, expression?: M text (instead of name), limit? (1-10000, default 1000), \
                  data_root?: string (the folder file functions may read; default the session's), \
-                 allow_connectors?: [\"databricks\" | \"snowflake\" | \"sqlserver\" | \"postgresql\" | \"mysql\" | \"web\" | \"odata\" | \"sharepoint\"] (default none: a query that reads an \
+                 allow_connectors?: [\"databricks\" | \"snowflake\" | \"sqlserver\" | \"postgresql\" | \"mysql\" | \"db2\" | \"web\" | \"odata\" | \"sharepoint\"] (default none: a query that reads an \
                  external source fails), timeout_ms? (default 60000, at most 600000), step?: one of the \
                  query's applied steps (query.steps; default the result): the query as it is at that \
                  step, queries?: [{name, expression}] (the Power Query editor's drafts of other queries, \
@@ -1114,7 +1126,7 @@ pub static COMMANDS: &[Command] = &[
         id: "query.folding",
         label: "Query folding indicators: for each applied step of a Power Query (M) query, how much of the query up to it the source runs",
         params: "{name?: a query or a table (its M partition), partition?, expression?: M text (a draft; \
-                 instead of name), data_root?, allow_connectors?: [\"databricks\" | \"snowflake\" | \"sqlserver\" | \"postgresql\" | \"mysql\" | \
+                 instead of name), data_root?, allow_connectors?: [\"databricks\" | \"snowflake\" | \"sqlserver\" | \"postgresql\" | \"mysql\" | \"db2\" | \
                  \"web\" | \"odata\" | \"sharepoint\"] (default none: a step that reads an external source is unknown), \
                  timeout_ms? (all the steps together; default 60000, at most 600000)}: each step is \
                  evaluated by bicraft's M evaluator without reading any remote table's rows (navigation \
@@ -2020,7 +2032,7 @@ pub static COMMANDS: &[Command] = &[
     Command {
         id: "source.navigate",
         label: "Get data: list the sheets, tables or items of a local file or folder, with the Power Query (M) query that loads each",
-        params: "{path: string (a file, or a folder), kind?: excel|csv|json|parquet|folder (default: the \
+        params: "{path: string (a file, or a folder), kind?: excel|csv|json|xml|parquet|folder (default: the \
                  extension, folder for a folder), delimiter?: string (a text file's, one character or \
                  \"tab\"; default found from its first line), data_root?: string (the folder file \
                  functions may read; default the session's when the path is under it, else the \
@@ -2029,7 +2041,10 @@ pub static COMMANDS: &[Command] = &[
                  ranges (kind Sheet, Table, DefinedName; hidden sheets say so), a text file (File), a \
                  JSON file's list and its record's lists and records (List, Record), a folder's file \
                  list (Folder) and its CSV files appended (Combined), a Parquet file (File: \
-                 Parquet.Document(File.Contents(path)), typed by the file, no type step). Each item's \
+                 Parquet.Document(File.Contents(path)), typed by the file, no type step), an XML \
+                 document's tables (Table, named by element path root/child/…: \
+                 Xml.Tables(File.Contents(path)), each nested element's tables appended with \
+                 Table.Combine, the columns holding nested tables removed). Each item's \
                  `m` is the query \
                  Desktop's Load writes: the source, the first row promoted to headers when it reads as \
                  one, a Table.TransformColumnTypes step with types detected from the first 200 rows; \
@@ -2054,8 +2069,30 @@ pub static COMMANDS: &[Command] = &[
                  MySQL.Database(server, database){[Schema, Item]}[Data] query (the tables and views the user \
                  may see in every database but MySQL's own; Schema is the database), with the credentials of \
                  source.credentials {kind: mysql} (else BICRAFT_MYSQL_USER / _PASSWORD); preview and load with \
-                 allow_connectors [\"mysql\"]. kind web {url: string (http or https), delimiter?, \
-                 detect_types?}: the resource read once through the Web connector (with the credential \
+                 allow_connectors [\"mysql\"]. kind db2 {server: string (host or host:port, the server's TLS \
+                 port; default 50000), database: string (1 to 18 letters, digits, _, @, # or $), query?: string}: the \
+                 same through the IBM Db2 connector, each `m` a DB2.Database(server, database){[Schema, Item]}[Data] \
+                 query (the tables and views of the database's catalog outside its system schemas), with the \
+                 credentials of source.credentials {kind: db2} (else BICRAFT_DB2_USER / _PASSWORD); preview and \
+                 load with allow_connectors [\"db2\"]. kind snowflake {server: string (the account host, \
+                 <account>.snowflakecomputing.com), warehouse: string, role?: string, database?: string \
+                 (only that database; default every one)}: the tables and views (kind Table, View; name \
+                 database.schema.table; INFORMATION_SCHEMA left out) through the Snowflake connector, each \
+                 `m` the navigation query Desktop writes: Snowflake.Databases(server, warehouse, [Role, \
+                 Implementation=\"2.0\"]) then {[Name, Kind=\"Database\"]}[Data], {[Name, \
+                 Kind=\"Schema\"]}[Data] and {[Name, Kind=\"Table\" or \"View\"]}[Data] steps, with the \
+                 token of source.credentials {kind: snowflake} (else BICRAFT_SNOWFLAKE_TOKEN / _FILE); at \
+                 most 200 listings (truncated says when it stopped); preview and load with \
+                 allow_connectors [\"snowflake\"]. Returns {kind, server, warehouse, role?, database?, items, \
+                 truncated, allow_connectors}. kind databricks {server: string (the workspace host), \
+                 http_path: string (/sql/1.0/warehouses/<id>), database?: string (only that catalog)}: the \
+                 same over the catalogs, schemas and tables through the Databricks connector, each `m` a \
+                 DatabricksMultiCloud.Catalogs(server, http_path, [Catalog=null, Database=null, \
+                 EnableAutomaticProxyDiscovery=null]) navigation query (Databricks.Catalogs for an \
+                 *.azuredatabricks.net host), with the token of source.credentials {kind: databricks} (else \
+                 BICRAFT_DATABRICKS_TOKEN); allow_connectors [\"databricks\"]. Returns {kind, server, \
+                 http_path, database?, items, truncated, allow_connectors}. kind web {url: string (http or \
+                 https), delimiter?, detect_types?}: the resource read once through the Web connector (with the credential \
                  source.credentials {kind: web} holds for the URL, else anonymously): a JSON \
                  document lists as a JSON file does (Json.Document(Web.Contents(url))), other text as a \
                  text file (Csv.Document(Web.Contents(url), …)); an HTML page as its tables that have rows (kind Table, named by caption, else Table n: Web.Page(Web.Contents(url)){n}[Data]); an XML document is refused. kind odata \
@@ -2093,11 +2130,15 @@ pub static COMMANDS: &[Command] = &[
                     "excel",
                     "csv",
                     "json",
+                    "xml",
                     "parquet",
                     "folder",
                     "sqlserver",
                     "postgresql",
                     "mysql",
+                    "db2",
+                    "snowflake",
+                    "databricks",
                     "web",
                     "odata",
                     "sharepoint_folder",
@@ -2113,11 +2154,14 @@ pub static COMMANDS: &[Command] = &[
             P::opt("query", K::Text),
             P::opt("url", K::Text),
             P::opt("connection", K::Integer),
+            P::opt("warehouse", K::Text),
+            P::opt("role", K::Text),
+            P::opt("http_path", K::Text),
         ],
     },
     Command {
         id: "source.credentials",
-        label: "Data source credentials: the SQL Server login, PostgreSQL or MySQL user, or web source's credential bicraft uses for a source in this session",
+        label: "Data source credentials: the SQL Server login, PostgreSQL, MySQL or Db2 user, Snowflake or Databricks token, or web source's credential bicraft uses for a source in this session",
         params: "kind sqlserver (the default otherwise) {server: string (as the queries name it: host, host,port or \
                  host\\instance), user: string (a SQL Server login), password?: string, authentication?: sql \
                  (default) | windows (Windows authentication over NTLM: without `user`, as the signed-in \
@@ -2134,7 +2178,19 @@ pub static COMMANDS: &[Command] = &[
                  host:port), user: string (a MySQL user), password?: string, authentication?: database (the \
                  only one), clear?: bool}: for the MySQL connector (allow_connectors [\"mysql\"]); without \
                  credentials here it reads BICRAFT_MYSQL_USER and BICRAFT_MYSQL_PASSWORD. Returns {kind, server \
-                 (normalized host:port), authentication, stored, cleared?}. kind web \
+                 (normalized host:port), authentication, stored, cleared?}. kind db2 {server: string (host or \
+                 host:port), user: string (a Db2 user id), password: string, authentication?: database (the only \
+                 one), clear?: bool}: for the IBM Db2 connector (allow_connectors [\"db2\"]); without credentials \
+                 here it reads BICRAFT_DB2_USER and BICRAFT_DB2_PASSWORD. Returns {kind, server (normalized \
+                 host:port), authentication, stored, cleared?}. kind snowflake {server: string \
+                 (the account host, <account>.snowflakecomputing.com), token: string (a programmatic access \
+                 token), authentication?: token (the only one), clear?: bool}: for the Snowflake connector \
+                 (allow_connectors [\"snowflake\"]), used for that host before BICRAFT_SNOWFLAKE_TOKEN and \
+                 BICRAFT_SNOWFLAKE_TOKEN_FILE. kind databricks {server: string (the workspace host), token: \
+                 string (a personal access token), authentication?: token, clear?: bool}: for the \
+                 Databricks connector (allow_connectors [\"databricks\"]), used for that host before \
+                 BICRAFT_DATABRICKS_TOKEN. Both return {kind, server (normalized host), authentication, \
+                 stored, cleared?}. kind web \
                  (the default when `url`, `key`, `header` or `token` is given; odata and sharepoint name the same store) {url: string (http or https: the level the credential \
                  applies to; a request uses the credential of the longest stored prefix of its URL, whole \
                  path segments), authentication?: anonymous (default) | basic {user, password?} | key {key, \
@@ -2158,7 +2214,17 @@ pub static COMMANDS: &[Command] = &[
         form: &[
             P::opt(
                 "kind",
-                K::Enum(&["sqlserver", "postgresql", "mysql", "web", "odata", "sharepoint"]),
+                K::Enum(&[
+                    "sqlserver",
+                    "postgresql",
+                    "mysql",
+                    "db2",
+                    "snowflake",
+                    "databricks",
+                    "web",
+                    "odata",
+                    "sharepoint",
+                ]),
             ),
             P::opt("server", K::Text),
             P::opt("url", K::Text),
@@ -2251,9 +2317,9 @@ pub static COMMANDS: &[Command] = &[
     Command {
         id: "source.privacy",
         label: "Set the privacy level of a data source (None, Public, Organizational, Private), yours: never saved in the file",
-        params: "{source: string (a URL for kind web, a server for sqlserver, postgresql or mysql, a path for file; a URL or a \
+        params: "{source: string (a URL for kind web, a server for sqlserver, postgresql, mysql, db2 or snowflake, a host for databricks, a path for file; a URL or a \
                  folder covers what is below it), level: none|public|organizational|private, kind?: web \
-                 (default; odata and sharepoint are the same) | sqlserver | postgresql | mysql | file, clear?: bool (forget the \
+                 (default; odata and sharepoint are the same) | sqlserver | postgresql | mysql | db2 | snowflake | databricks | file, clear?: bool (forget the \
                  source's level)}: Power Query's privacy level of the source (Microsoft Learn, Privacy \
                  levels in Power Query), the user's: kept by the session, never written in or read from \
                  the file (the desktop app keeps the levels in its settings and sets them again in each \
@@ -2282,6 +2348,9 @@ pub static COMMANDS: &[Command] = &[
                     "sqlserver",
                     "postgresql",
                     "mysql",
+                    "db2",
+                    "snowflake",
+                    "databricks",
                     "file",
                 ]),
             ),
@@ -2328,8 +2397,8 @@ pub static COMMANDS: &[Command] = &[
         label: "Load the items picked in the Navigator: one import table per Power Query (M) query, as one edit",
         params: "{tables: [{name, m}] (1 to 100; `m` usually an item's query from source.navigate), \
                  data_root?: string (the folder file functions may read, kept for the session as \
-                 table.import does; pass source.navigate's), allow_connectors?: [\"sqlserver\" | \"postgresql\" | \"mysql\" | \"web\" | \
-                 \"odata\" | \"sharepoint\"] (pass source.navigate's for a SQL Server, PostgreSQL, MySQL, Web, OData or SharePoint source)}: table.import {name, m} for each, all or \
+                 table.import does; pass source.navigate's), allow_connectors?: [\"sqlserver\" | \"postgresql\" | \"mysql\" | \"db2\" | \"web\" | \
+                 \"odata\" | \"sharepoint\"] (pass source.navigate's for a SQL Server, PostgreSQL, MySQL, Db2, Web, OData or SharePoint source)}: table.import {name, m} for each, all or \
                  nothing (one edit.undo step; a failing table leaves the model as it was and names \
                  itself). Returns {tables: [table.import's answer]}",
         run: crate::get_data::source_load,
@@ -3196,6 +3265,41 @@ pub static COMMANDS: &[Command] = &[
             P::req("profile", K::Name(Obj::Profile)),
             P::opt("env_file", K::Paths),
         ],
+    },
+    Command {
+        id: "parameter.list",
+        label: "List the model's Power Query parameters with their type, current value and allowed values",
+        params: "{}: returns {parameters: [{name, type (the parameter's Type, else the value's), value \
+                 (as parameter.set takes it: text, number, true/false, a date YYYY-MM-DD, a date and \
+                 time YYYY-MM-DDTHH:MM:SS, a time HH:MM:SS; null when written otherwise), m (the \
+                 value's M text), editable (a type parameter.set writes), allowed? (the List of \
+                 allowed values), description, used_as (the source roles it fills)}]}. Read-only",
+        run: |s, p| crate::param_values::parameter_list(s, p),
+        server: ServerPolicy::ALLOWED.read_only(),
+        replay: Replay::Skip,
+        place: Place::palette("Parameters", "list"),
+        shortcut: None,
+        enabled: &[Need::Model],
+        form: &[],
+    },
+    Command {
+        id: "parameter.set",
+        label: "Edit parameters: set the current value of the model's Power Query parameters",
+        params: "{values: {name: value}, dry_run?: bool}: each value is typed against the \
+                 parameter's Type (Text, Number, Logical, Date YYYY-MM-DD, DateTime \
+                 YYYY-MM-DDTHH:MM:SS, Time HH:MM:SS, Any) and its list of allowed values, as \
+                 env.apply types a profile's; a name that is not a parameter or a wrong value \
+                 refuses them all. Only the value's literal is rewritten, the rest of the M text \
+                 stays. One edit; `dry_run` previews. Returns {dry_run, changed, parameters: \
+                 [{name, type, before, after, m_before, m_after}], warnings}; the tables that use \
+                 them load the new values at the next refresh",
+        run: crate::param_values::parameter_set,
+        server: ServerPolicy::ALLOWED,
+        replay: Replay::Exact,
+        place: Place::ribbon(Tab::Home, "Queries", "Edit parameters", "edit"),
+        shortcut: None,
+        enabled: &[Need::Model],
+        form: &[P::req("values", K::Json), P::flag("dry_run", false)],
     },
     Command {
         id: "column.add",
@@ -4228,7 +4332,7 @@ pub static COMMANDS: &[Command] = &[
     Command {
         id: "view.set_direct_query",
         label: "Let visuals and DAX queries read DirectQuery tables from their sources live (explicitly allowed connectors)",
-        params: "{allow_connectors: [\"databricks\" | \"snowflake\" | \"sqlserver\" | \"postgresql\" | \"mysql\" | \"web\" | \"odata\" | \"sharepoint\"] \
+        params: "{allow_connectors: [\"databricks\" | \"snowflake\" | \"sqlserver\" | \"postgresql\" | \"mysql\" | \"db2\" | \"web\" | \"odata\" | \"sharepoint\"] \
                  ([] stops), max_rows?: int (1 to 50000000, default 1000000: most rows one source query may \
                  return)}: for this session only (never saved or journaled). A DirectQuery table whose query calls \
                  only allowed connectors is read from its source when a visual, dax.evaluate or report.render \
@@ -5019,6 +5123,22 @@ pub static COMMANDS: &[Command] = &[
         form: &[P::req("page", K::Name(Obj::Page))],
     },
     Command {
+        id: "page.set_landing",
+        label: "Make a page the landing page, which the report always opens on for every reader, or clear it",
+        params: "{page?: name or display name, clear?: bool}: written as pages.json `landingPageName` \
+                 (PBIR pagesMetadata 1.1.0), which takes precedence over the page the report opens \
+                 on (page.set_active); `clear` removes it. A legacy layout (Report/Layout) has no \
+                 such setting and is refused. Removing the page clears it. Returns {landing_page, \
+                 display_name, previous, changed}",
+        run: report::page_set_landing,
+        server: ServerPolicy::ALLOWED,
+        replay: Replay::Exact,
+        place: Place::menu(Menu::Page, "Set as landing page", "home"),
+        shortcut: None,
+        enabled: &[Need::Report],
+        form: &[P::opt("page", K::Name(Obj::Page)), P::flag("clear", false)],
+    },
+    Command {
         id: "page.set_display_option",
         label: "Set how a page is scaled: fit to page, fit to width or actual size (View › Page view)",
         params: "{page (name or display name), display_option: FitToPage|FitToWidth|ActualSize}: \
@@ -5074,7 +5194,7 @@ pub static COMMANDS: &[Command] = &[
         run: report::visual_set_position,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Visual, "Arrange", "Position and size", "fit-small"),
+        place: Place::ribbon(Tab::Format, "Arrange", "Position and size", "fit-small"),
         shortcut: None,
         enabled: &[Need::Report],
         form: &[
@@ -5097,7 +5217,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::layout::visual_place,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Visual, "Arrange", "Snap to grid", "grid"),
+        place: Place::ribbon(Tab::Format, "Arrange", "Snap to grid", "grid"),
         shortcut: None,
         enabled: &[Need::Report],
         form: &[
@@ -5730,7 +5850,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::rich::visual_set_action,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Visual, "Interactions", "Action", "link"),
+        place: Place::ribbon(Tab::Format, "Interactions", "Action", "link"),
         shortcut: None,
         enabled: &[Need::Report],
         form: &[
@@ -6439,7 +6559,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::visual_extras::page_interactions,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Visual, "Interactions", "Edit interactions", "link"),
+        place: Place::ribbon(Tab::Format, "Interactions", "Edit interactions", "link"),
         shortcut: None,
         enabled: &[Need::Report],
         form: &[
@@ -6666,7 +6786,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::report_settings::report_settings,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Visual, "Interactions", "Interaction settings", "settings"),
+        place: Place::ribbon(Tab::Format, "Interactions", "Interaction settings", "settings"),
         shortcut: None,
         enabled: &[Need::Report],
         form: &[
@@ -6815,7 +6935,7 @@ pub static COMMANDS: &[Command] = &[
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
         place: Place::ribbon(
-            Tab::Visual,
+            Tab::Format,
             "Interactions",
             "Apply drill down filters to",
             "hierarchy",
@@ -6839,7 +6959,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::visual_extras::visual_order,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Visual, "Arrange", "Layer order", "layers"),
+        place: Place::ribbon(Tab::Format, "Arrange", "Layer order", "layers"),
         shortcut: None,
         enabled: &[Need::Report],
         form: &[
@@ -6858,7 +6978,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::visual_extras::visual_set_hidden,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Visual, "Arrange", "Show or hide", "eye"),
+        place: Place::ribbon(Tab::Format, "Arrange", "Show or hide", "eye"),
         shortcut: None,
         enabled: &[Need::Report],
         form: &[
@@ -6895,7 +7015,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::visual_extras::visual_tab_order,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Visual, "Arrange", "Tab order", "sort"),
+        place: Place::ribbon(Tab::Format, "Arrange", "Tab order", "sort"),
         shortcut: None,
         enabled: &[Need::Report],
         form: &[P::req("page", K::Name(Obj::Page)), P::req("visuals", K::List)],
@@ -7038,7 +7158,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::canvas_edit::visual_align,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Visual, "Arrange", "Align", "align"),
+        place: Place::ribbon(Tab::Format, "Arrange", "Align", "align"),
         shortcut: None,
         enabled: &[Need::Report],
         form: &[
@@ -7057,7 +7177,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::canvas_edit::visual_group,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Visual, "Arrange", "Group", "group"),
+        place: Place::ribbon(Tab::Format, "Arrange", "Group", "group"),
         shortcut: None,
         enabled: &[Need::Report],
         form: &[
@@ -7075,7 +7195,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::canvas_edit::visual_ungroup,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Visual, "Arrange", "Ungroup", "ungroup"),
+        place: Place::ribbon(Tab::Format, "Arrange", "Ungroup", "ungroup"),
         shortcut: None,
         enabled: &[Need::Report],
         form: &[
@@ -7096,7 +7216,7 @@ pub static COMMANDS: &[Command] = &[
         run: crate::visual_extras::visual_mobile,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
-        place: Place::ribbon(Tab::Visual, "Arrange", "Mobile layout", "mobile"),
+        place: Place::ribbon(Tab::Format, "Arrange", "Mobile layout", "mobile"),
         shortcut: None,
         enabled: &[Need::Report],
         form: &[
@@ -7771,7 +7891,7 @@ pub static COMMANDS: &[Command] = &[
                  table left out, excludeFromModelRefresh, is listed in `skipped`), schema?: bool (default \
                  false: data only, the rows loaded into the columns the model has; true: schema and data, \
                  each table's columns first follow its query's, as model.refresh_schema does, then the rows \
-                 load; the result's `schema` lists the column changes), allow_connectors?: [\"databricks\" | \"snowflake\" | \"sqlserver\" | \"postgresql\" | \"mysql\" | \"web\" | \"odata\" | \"sharepoint\"] (default none: a \
+                 load; the result's `schema` lists the column changes), allow_connectors?: [\"databricks\" | \"snowflake\" | \"sqlserver\" | \"postgresql\" | \"mysql\" | \"db2\" | \"web\" | \"odata\" | \"sharepoint\"] (default none: a \
                  query that reads an external source fails, as before), external_links?: bool (default false: \
                  Databricks results inline, network only to the workspace host the query names; true: large \
                  results through presigned cloud-storage links, fetched without the token), data_root?: \
@@ -7801,8 +7921,9 @@ pub static COMMANDS: &[Command] = &[
                  previous_bytes, backup, verified, phases_ms: {load, encode, write_verify}, elapsed_ms, \
                  warnings}. On a PBIP project: M partitions run in bicraft's Power Query evaluator (column selections, simple \
                  row filters and row limits fold into the source query; DateTimeZone.UtcNow() is the \
-                 refresh time), then calculated tables and columns in its DAX evaluator. The Databricks \
-                 token is read from the environment variable BICRAFT_DATABRICKS_TOKEN (the CLI asks for \
+                 refresh time), then calculated tables and columns in its DAX evaluator. A Snowflake or \
+                 Databricks token source.credentials keeps for the query's host is used first; else the \
+                 Databricks token is read from the environment variable BICRAFT_DATABRICKS_TOKEN (the CLI asks for \
                  it, masked, when unset), the Snowflake programmatic access token from \
                  BICRAFT_SNOWFLAKE_TOKEN or the file BICRAFT_SNOWFLAKE_TOKEN_FILE names (the CLI also asks), \
                  when the first request is made; a token is never written, logged or \
@@ -7810,7 +7931,8 @@ pub static COMMANDS: &[Command] = &[
                  BICRAFT_SQLSERVER_USER / BICRAFT_SQLSERVER_PASSWORD, read when a connection opens, never \
                  written, logged or returned. PostgreSQL credentials likewise come from \
                  source.credentials {kind: postgresql} or BICRAFT_POSTGRESQL_USER / BICRAFT_POSTGRESQL_PASSWORD. MySQL credentials from \
-                 source.credentials {kind: mysql} or BICRAFT_MYSQL_USER / BICRAFT_MYSQL_PASSWORD. Writes <Name>.SemanticModel/.pbi/bicraft-data.bin (bicraft's own format; \
+                 source.credentials {kind: mysql} or BICRAFT_MYSQL_USER / BICRAFT_MYSQL_PASSWORD. Db2 credentials from \
+                 source.credentials {kind: db2} or BICRAFT_DB2_USER / BICRAFT_DB2_PASSWORD. Writes <Name>.SemanticModel/.pbi/bicraft-data.bin (bicraft's own format; \
                  .pbi/cache.abf is never read, written or copied) only when every import table loads; \
                  with `tables`, the other tables of the previous snapshot are kept. dax.evaluate, \
                  report.render and the viewer then read that snapshot while it is newer than the \
@@ -7949,6 +8071,21 @@ pub static COMMANDS: &[Command] = &[
         server: ServerPolicy::ALLOWED.read_only(),
         replay: Replay::Skip,
         place: Place::ribbon(Tab::File, "About", "Licences", "info"),
+        shortcut: None,
+        enabled: &[],
+        form: &[],
+    },
+    Command {
+        id: "about.diagnostics",
+        label: "What to paste in a bug report: BIcraft's version and build, the system it runs on and what is open (never a path or a name)",
+        params: "{}: returns {product, version, build: debug|release, os, arch, family, session: \
+                 {kind, format, model, report, tables, pages, unsaved}, text (the same as lines to \
+                 copy)}; needs no open file. The app copies `text` with its own lines (the shell, \
+                 the UI language and theme)",
+        run: |s, p| crate::about::about_diagnostics(s, p),
+        server: ServerPolicy::ALLOWED.read_only(),
+        replay: Replay::Skip,
+        place: Place::ribbon(Tab::File, "About", "Copy diagnostics", "copy"),
         shortcut: None,
         enabled: &[],
         form: &[],

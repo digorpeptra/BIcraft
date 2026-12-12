@@ -220,7 +220,7 @@ fn buttons_screenshots() {
         let page = h.state().page_names()[0].0.clone();
         let name = go["name"].as_str().unwrap().to_string();
         bicraft_ui::canvas::select(h.state_mut(), &page, std::slice::from_ref(&name));
-        h.state_mut().ribbon_tab = RTab::Visual;
+        h.state_mut().ribbon_tab = RTab::Format;
         steps(&mut h, 3);
         h.get_by_label(action).click();
         steps(&mut h, 6);

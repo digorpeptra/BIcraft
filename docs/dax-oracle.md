@@ -615,19 +615,32 @@ twice, a `none` role) are checked by `rls_several_roles_keep_a_blank_row_only_fo
 with the engine's values. What the recording changed is in
 [view-snapshot.md](view-snapshot.md) ("View as").
 
-## Visual calculations: `tests/visual_calculations` (G71, 2026-12-02)
+## Visual calculations: `tests/visual_calculations` (G71, 2026-12-02 and 2026-12-10)
 
 | File | What it is |
 |---|---|
 | `crates/engine/tests/visual_calculations/shop.bim` | Synthetic model, ours: `Sales` (product, region, amount) and `Product` (category) |
-| `crates/engine/tests/visual_calculations/expected.json` | A table (18 calculations) and a matrix (14 calculations), each as the engine's visual-calculation query (`TABLE … WITH VISUAL SHAPE`, its axes, totals and densified cells) and the rows it returned (Power BI Desktop 2.160.1151.0) |
-| `calculations_match_the_engine` in `crates/engine/src/preview_viscalc_tests.rs` | Builds the same visuals with `visual.calculation.add`, evaluates them and compares every data, subtotal and total cell with the engine's row of the same keys; engine rows the visual does not show (densified cells, collapsed levels) are counted, not compared |
+| `crates/engine/tests/visual_calculations/trend.bim` | Synthetic model, ours: `Sales` (year, region, category, amount; 13 rows, sparse) |
+| `crates/engine/tests/visual_calculations/expected.json` | Each visual as the engine's visual-calculation query (`TABLE … WITH VISUAL SHAPE`, its axes, totals and densified cells) and the rows it returned, or `error` when the engine refused it. On `shop.bim`: a table (18 calculations) and a matrix (14), Power BI Desktop 2.160.1151.0. On `trend.bim` (`engine_version` 2.160.1233.0, recorded 2026-12-10): a two-column table, two matrices, a column chart, a line chart with a legend, a column chart with small multiples and one with a legend and small multiples (94 calculations), and 16 calculations the engine refuses, one query each |
+| `calculations_match_the_engine` in `crates/engine/src/preview_viscalc_tests.rs` | Builds the same visuals with `visual.calculation.add` (and the hidden flags a query lists), evaluates them and compares every data, subtotal and total cell with the engine's row of the same keys; engine rows the visual does not show (densified cells, collapsed levels, a chart's totals) are counted, not compared; a refused calculation must have a `reason` |
 
 The query form follows SQLBI's public description of the queries Desktop sends for visual
 calculations. Result on 2026-12-02: **240 cells agree**, none differ; 6 engine cells are not
 shown by the visuals (densified or collapsed-level cells). Before the recording changed BIcraft,
 232 agreed and 11 differed (`RANK` and `ROWNUMBER` on totals, densified cells in a walk, cells of
 collapsed levels).
+
+The 2026-12-10 recording takes its query form from what Power BI Desktop 2.160.1233.0 sent its
+engine for reports BIcraft wrote (read from the engine's query trace; the observations are in
+[formats/visual-calculations.md](formats/visual-calculations.md), "What Desktop sends"): a
+table's columns as one group, the chart axes as `rows`, `columns`, `rowpages`. Result: **1,050
+cells agree** (1,290 with the 2026-12-02 recording), none differ, the 16 refused calculations have a
+reason. Before the recording changed
+BIcraft, 72 differed: a table's columns taken as a hierarchy (`COLLAPSE` and the resets of the
+two-column table), relative resets on the deepest level, and 16 calculations the engine refuses
+(`MATCHBY` on any axis, `PARTITIONBY` of a field off the walked axis or of a value, a lookup or a
+field reference with several cells, `MOD` by zero) that BIcraft evaluated, leaving a blank in the
+failing cells.
 
 ## Signature corpus (M11.40, 2026-11-23)
 
@@ -826,6 +839,49 @@ Measured on the recording:
   `Value.NativeQuery`, `Value.ResourceExpression`. Outside that rule and the connectors are
   also left `Arrow.*`, `SqlExpression.*`, `AccessControlEntry.ConditionToIdentities`,
   `DirectQueryCapabilities.From`, `Python.Execute` and `R.Execute`.
+
+- 2026-12-11 (G108, sixth lot): 5 more functions from `library_only`
+  ([formats/data-sources.md](formats/data-sources.md) "Added in G108" and *Native queries*,
+  [formats/arrow.md](formats/arrow.md)): `Value.NativeQuery` (through the SQL Server,
+  PostgreSQL, MySQL, Snowflake and Databricks connectors), `Arrow.Document`, `Arrow.FromBinary`,
+  `Arrow.ToBinary`, and `Excel.CurrentWorkbook` as a refusal with its reason. Their counts are the
+  ones `#shared` gave; the signature test still finds 416 of 416 recorded functions in
+  agreement. Measured on the corpus with a script of ours that re-creates the fifth lot's two
+  counts (on the commit before this lot it gives 357 missing by name and 21 outside connectors:
+  the fifth lot's 358 and 22 less `Parquet.Document`, which landed in between): 352 missing by
+  name, 19 outside connectors: `Access.Database`, `AdobeAnalytics.Cubes`, `Embedded.Value`,
+  `Excel.ShapeTable`, `Identity.From`, `Identity.IsMemberOf`, `IdentityProvider.Default`,
+  `List.ConformToPageReader`, `Parquet.Metadata`, `Pdf.Tables`, `Progress.DataSourceProgress`,
+  `RData.FromBinary`, `Table.ClearDown`, `Table.ConformToPageReader`,
+  `Table.FilterWithDataTable`, `Tables.GetRelationships`, `Value.Alternates`, `Value.Firewall`,
+  `Value.ResourceExpression`; outside that rule `SqlExpression.*`, `Python.Execute`, `R.Execute`
+  are left.
+
+- 2026-12-11 (G108, seventh lot): 2 more functions from `library_only`
+  ([formats/data-sources.md](formats/data-sources.md) "Added in G108"): `Tables.GetRelationships`
+  (the relationships BIcraft's tables carry, none; a connector's tables refused) and
+  `Table.FilterWithDataTable` (refused: internal, no described behaviour), with the counts
+  `#shared` gave; the signature test finds 182 later functions with those counts and still
+  416 of 416 recorded functions in agreement. Measured with the sixth lot's two counts (the same
+  script gives 352 and 19 on the commit before this lot): 350 missing by name, 17 outside
+  connectors (the sixth lot's list less these two).
+
+- 2026-12-12 (G108, eighth lot): 3 more functions from `library_only`
+  ([formats/data-sources.md](formats/data-sources.md) "Added in G108", [formats/parquet.md](formats/parquet.md)
+  *Metadata*): `Parquet.Metadata` (the footer as the Parquet specification names it) and
+  `SqlExpression.SchemaFrom` and `SqlExpression.ToExpression` (refused: internal, no described
+  behaviour), with the counts `#shared` gave; the signature test finds 185 later functions with
+  those counts and still 416 of 416 recorded functions in agreement. Measured with the sixth
+  lot's two counts (the same script gives 350 and 17 on the commit before this lot): 347
+  missing by name, 16 outside connectors (the seventh lot's list less `Parquet.Metadata`);
+  outside that rule `Python.Execute` and `R.Execute` are left.
+- 2026-12-12 (G108): `Tables.GetRelationships` gives the foreign keys among a connector's tables
+  as navigated, read from the catalog of the SQL Server (`sys.foreign_keys`,
+  `sys.foreign_key_columns`), PostgreSQL (`pg_constraint`) and MySQL
+  (`information_schema.KEY_COLUMN_USAGE`) connectors ([formats/data-sources.md](formats/data-sources.md)
+  "Added in G108"); other connectors' tables, a table a step changed and a native query's table
+  stay refused with their reason. No count changes (the function was already in the catalogue);
+  tried on each connector's fake server only.
 
 The probe query also showed that BIcraft's M parser refused `type type` (the primitive type of
 types); fixed, with the regression test `type_type_is_the_primitive_type_of_types`.

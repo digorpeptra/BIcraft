@@ -614,6 +614,12 @@ mod tests_library_lot4;
 #[cfg(test)]
 mod tests_library_lot5;
 #[cfg(test)]
+mod tests_library_lot6;
+#[cfg(test)]
+mod tests_library_lot7;
+#[cfg(test)]
+mod tests_library_lot8;
+#[cfg(test)]
 mod tests_library_more;
 #[cfg(test)]
 mod tests_library_types;

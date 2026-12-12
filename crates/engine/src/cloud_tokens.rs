@@ -1,0 +1,237 @@
+//! The tokens of the Snowflake and Databricks connectors for this session (G58): kept by
+//! `source.credentials {kind: snowflake | databricks, server, token}` in memory only (never
+//! written to a file, a journal, a log or an answer), keyed by the account or workspace host, and
+//! asked by the connectors at each request before the environment's token (`refresh::connectors`,
+//! `BICRAFT_SNOWFLAKE_TOKEN`, `BICRAFT_DATABRICKS_TOKEN`). See docs/formats/data-sources.md,
+//! *Snowflake* and *Databricks*.
+//! Role: authenticate connector token
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use serde_json::{Value, json};
+
+use crate::Session;
+use crate::params::{allow, opt_bool, opt_str, str_param};
+
+/// Longest token accepted, in bytes.
+const MAX_TOKEN: usize = 16 * 1024;
+/// Most hosts a session keeps a token for, per connector.
+const MAX_HOSTS: usize = 1000;
+
+/// The Snowflake and Databricks tokens of a session, by normalized host.
+#[derive(Clone, Default)]
+pub struct CloudTokens {
+    snowflake: Arc<Mutex<HashMap<String, bicraft_snowflake::Token>>>,
+    databricks: Arc<Mutex<HashMap<String, bicraft_databricks::Token>>>,
+}
+
+impl std::fmt::Debug for CloudTokens {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "CloudTokens({} Snowflake, {} Databricks hosts)",
+            lock(&self.snowflake).len(),
+            lock(&self.databricks).len()
+        )
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    match m.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    }
+}
+
+/// The host a token is kept under: the connector's own reading of `server`.
+fn host(kind: &str, server: &str) -> Result<String, String> {
+    match kind {
+        "snowflake" => bicraft_snowflake::parse_host(server),
+        _ => bicraft_databricks::parse_host(server),
+    }
+}
+
+impl CloudTokens {
+    /// Whether a token is kept for `server` of connector `kind` (`snowflake` or `databricks`).
+    pub fn has(&self, kind: &str, server: &str) -> bool {
+        let Ok(h) = host(kind, server) else {
+            return false;
+        };
+        match kind {
+            "snowflake" => lock(&self.snowflake).contains_key(&h),
+            "databricks" => lock(&self.databricks).contains_key(&h),
+            _ => false,
+        }
+    }
+
+    /// The hosts a token is kept for: (kind, host), sorted.
+    pub fn list(&self) -> Vec<(&'static str, String)> {
+        let mut out: Vec<(&'static str, String)> = lock(&self.snowflake)
+            .keys()
+            .map(|h| ("snowflake", h.clone()))
+            .chain(lock(&self.databricks).keys().map(|h| ("databricks", h.clone())))
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// What the Snowflake connector asks for an account host's token.
+    pub(crate) fn snowflake_hosts(&self) -> bicraft_snowflake::HostTokens {
+        let map = Arc::clone(&self.snowflake);
+        Arc::new(move |h: &str| lock(&map).get(&h.to_ascii_lowercase()).cloned())
+    }
+
+    /// What the Databricks connector asks for a workspace host's token.
+    pub(crate) fn databricks_hosts(&self) -> bicraft_databricks::HostTokens {
+        let map = Arc::clone(&self.databricks);
+        Arc::new(move |h: &str| lock(&map).get(&h.to_ascii_lowercase()).cloned())
+    }
+}
+
+/// `source.credentials {kind: snowflake | databricks, server, token?, authentication?, clear?}`.
+pub(crate) fn source_credentials(s: &mut Session, p: &Value, kind: &'static str) -> Result<Value, String> {
+    allow(p, &["kind", "server", "authentication", "token", "clear"])?;
+    let server = str_param(p, "server")?;
+    let h = host(kind, server)?;
+    let tokens = &s.cloud_tokens;
+    if opt_bool(p, "clear")?.unwrap_or(false) {
+        let cleared = match kind {
+            "snowflake" => lock(&tokens.snowflake).remove(&h).is_some(),
+            _ => lock(&tokens.databricks).remove(&h).is_some(),
+        };
+        return Ok(json!({"kind": kind, "server": h, "stored": false, "cleared": cleared}));
+    }
+    match opt_str(p, "authentication")?
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        None | Some("token") => {}
+        Some(other) => {
+            return Err(format!(
+                "unknown `authentication` `{other}` for {kind} (expected token: a {})",
+                if kind == "snowflake" {
+                    "programmatic access token"
+                } else {
+                    "personal access token"
+                }
+            ));
+        }
+    }
+    let text = match p.get("token") {
+        Some(Value::String(t)) => t.as_str(),
+        None | Some(Value::Null) => return Err("`token` must hold the access token".into()),
+        Some(_) => return Err("`token` must be text".into()),
+    };
+    if text.len() > MAX_TOKEN || text.chars().any(char::is_control) {
+        return Err(format!(
+            "`token` is longer than {MAX_TOKEN} bytes or holds a control character"
+        ));
+    }
+    let full = |n: usize| {
+        if n >= MAX_HOSTS {
+            Err(format!("this session already keeps {MAX_HOSTS} {kind} tokens"))
+        } else {
+            Ok(())
+        }
+    };
+    match kind {
+        "snowflake" => {
+            let t = bicraft_snowflake::Token::new(text).ok_or("`token` is empty")?;
+            let mut m = lock(&tokens.snowflake);
+            if !m.contains_key(&h) {
+                full(m.len())?;
+            }
+            m.insert(h.clone(), t);
+        }
+        _ => {
+            let t = bicraft_databricks::Token::new(text).ok_or("`token` is empty")?;
+            let mut m = lock(&tokens.databricks);
+            if !m.contains_key(&h) {
+                full(m.len())?;
+            }
+            m.insert(h.clone(), t);
+        }
+    }
+    Ok(json!({"kind": kind, "server": h, "authentication": "token", "stored": true}))
+}
+
+/// Tests of other crates (the UI's kittests): a connector's requests for `host` go to a fake on
+/// the loopback `base` (`testsupport/fake_snowflake.rs`, `fake_databricks.rs`); the connectors
+/// refuse any other base.
+#[cfg(any(test, feature = "fake-endpoints"))]
+impl Session {
+    pub fn fake_snowflake_endpoint(&mut self, host: &str, base: &str) {
+        let settings = bicraft_snowflake::Settings {
+            poll_initial: std::time::Duration::from_millis(5),
+            poll_max: std::time::Duration::from_millis(20),
+            retry_delay: std::time::Duration::from_millis(1),
+            ..bicraft_snowflake::Settings::default()
+        };
+        self.snowflake_test_endpoint = Some((host.to_string(), base.to_string(), settings));
+    }
+
+    pub fn fake_databricks_endpoint(&mut self, host: &str, base: &str) {
+        self.test_endpoint = Some(crate::refresh::TestEndpoint {
+            host: host.to_string(),
+            base: base.to_string(),
+            settings: bicraft_databricks::Settings {
+                poll_initial: std::time::Duration::from_millis(5),
+                poll_max: std::time::Duration::from_millis(20),
+                retry_delay: std::time::Duration::from_millis(1),
+                ..bicraft_databricks::Settings::default()
+            },
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokens_are_kept_by_host_and_never_shown() {
+        let mut s = Session::new();
+        let set = |s: &mut Session, kind, p: Value| source_credentials(s, &p, kind);
+        let r = set(
+            &mut s,
+            "snowflake",
+            json!({"server": "https://Acct.snowflakecomputing.com/", "token": "pat-hunter2"}),
+        )
+        .unwrap();
+        assert_eq!(r["server"], "acct.snowflakecomputing.com");
+        assert!(!r.to_string().contains("hunter2"));
+        assert!(s.cloud_tokens.has("snowflake", "ACCT.snowflakecomputing.com"));
+        assert!(!s.cloud_tokens.has("databricks", "acct.snowflakecomputing.com"));
+        assert!((s.cloud_tokens.snowflake_hosts())("acct.snowflakecomputing.com").is_some());
+        assert!(!format!("{:?}", s.cloud_tokens).contains("hunter2"));
+        for (kind, p) in [
+            ("snowflake", json!({"server": "evil.example", "token": "t"})),
+            (
+                "snowflake",
+                json!({"server": "a.snowflakecomputing.com", "token": " "}),
+            ),
+            ("snowflake", json!({"server": "a.snowflakecomputing.com"})),
+            ("databricks", json!({"server": "h.example.com/x", "token": "t"})),
+            ("databricks", json!({"server": "h.example.com", "token": "a\nb"})),
+            (
+                "databricks",
+                json!({"server": "h.example.com", "token": "t", "authentication": "oauth"}),
+            ),
+            (
+                "databricks",
+                json!({"server": "h.example.com", "token": "t", "user": "u"}),
+            ),
+        ] {
+            assert!(set(&mut s, kind, p.clone()).is_err(), "{p}");
+        }
+        let r = set(
+            &mut s,
+            "snowflake",
+            json!({"server": "acct.snowflakecomputing.com", "clear": true}),
+        )
+        .unwrap();
+        assert_eq!(r["cleared"], true);
+        assert!(s.cloud_tokens.list().is_empty());
+    }
+}

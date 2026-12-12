@@ -252,6 +252,9 @@ pub(super) struct Metrics {
     /// Viewer pages served, and interactions run on private views (viewer.rs).
     pub(super) viewer_pages: AtomicU64,
     pub(super) viewer_interactions: AtomicU64,
+    /// Viewer snapshots built, and answered from the view's kept one (viewer.rs).
+    pub(super) viewer_snapshots_built: AtomicU64,
+    pub(super) viewer_snapshots_kept: AtomicU64,
     /// Agents' requests to the UI control channel's relay (`--viewer-control`), and those that
     /// failed (refused, timed out, or answered with an error by the page).
     pub(super) control_requests: AtomicU64,
@@ -295,6 +298,8 @@ impl Metrics {
             copy_busy: AtomicU64::new(0),
             viewer_pages: AtomicU64::new(0),
             viewer_interactions: AtomicU64::new(0),
+            viewer_snapshots_built: AtomicU64::new(0),
+            viewer_snapshots_kept: AtomicU64::new(0),
             control_requests: AtomicU64::new(0),
             control_errors: AtomicU64::new(0),
             workspaces: workspace_label.then(|| Mutex::new(HashMap::new())),
@@ -710,6 +715,22 @@ pub(super) fn render(state: &State) -> String {
         "Interactions run on private views.",
         m.viewer_interactions.load(Ordering::Relaxed),
     );
+    header(
+        &mut out,
+        "bicraft_viewer_snapshots_total",
+        "counter",
+        "Viewer snapshots answered: built, or kept (the view's last one, nothing it shows having changed).",
+    );
+    for (source, n) in [
+        ("built", &m.viewer_snapshots_built),
+        ("kept", &m.viewer_snapshots_kept),
+    ] {
+        let _ = writeln!(
+            out,
+            "bicraft_viewer_snapshots_total{{source=\"{source}\"}} {}",
+            n.load(Ordering::Relaxed)
+        );
+    }
     counter(
         &mut out,
         "bicraft_control_requests_total",

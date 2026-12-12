@@ -264,6 +264,10 @@ pub enum Then {
     VisualCalcPreview(String),
     /// The answer of Autodetect relationships ([`crate::autodetect::answer`]).
     Autodetect,
+    /// The answers of Edit parameters' list and OK ([`crate::param_edit::answer`]).
+    ParamEdit,
+    /// About's diagnostics, to the clipboard ([`crate::backstage::diagnostics_answer`]).
+    Diagnostics,
     /// The answer of New date table ([`crate::date_table_dialog::answer`]).
     DateTable,
     /// The answer of Insert › Icons ([`crate::icon_gallery::answer`]).
@@ -369,6 +373,9 @@ const MAX_SENT: usize = 500;
 
 pub struct App {
     pub lang: Lang,
+    /// The platform egui reports (the browser's on the web), read each frame: the key names of
+    /// messages written away from a frame ([`crate::chord_label`]).
+    pub os: egui::os::OperatingSystem,
     /// The session's UI language for the text inside visuals (`--lang`).
     pub ui_tag: String,
     pub origin: Option<Origin>,
@@ -377,8 +384,12 @@ pub struct App {
     pub loaded: Option<Loaded>,
     pub error: Option<String>,
     pub status: String,
-    /// A server's answer: `reader` or `editor`.
+    /// Text to put on the clipboard at the next frame ([`crate::backstage::diagnostics_answer`]).
+    pub copy_out: Option<String>,
+    /// A server's answer: `reader`, `editor` or `owner`.
     pub access: Option<String>,
+    /// The answer of [`Shell::sign_out`] while it runs.
+    signing_out: Option<crate::shell::SignOutSlot>,
     /// The commands sent and not answered yet: (tag, id, what to do with the answer).
     calls: Vec<(u64, &'static str, Then)>,
     /// The Info page's `file.inspect` and the revision it was read at.
@@ -499,6 +510,7 @@ impl App {
         }
         App {
             lang: Lang::from_tag(lang_tag),
+            os: egui::os::OperatingSystem::from_target_os(),
             ui_tag: lang_tag.to_string(),
             origin: None,
             worker: None,
@@ -506,7 +518,9 @@ impl App {
             loaded: None,
             error: None,
             status: String::new(),
+            copy_out: None,
             access: None,
+            signing_out: None,
             calls: Vec::new(),
             info: None,
             info_rev: None,
@@ -1078,6 +1092,8 @@ impl App {
                         crate::viscalc_dialog::preview_answer(self, &asked, r)
                     }
                     (Then::Autodetect, r) => crate::autodetect::answer(self, r),
+                    (Then::ParamEdit, r) => crate::param_edit::answer(self, r),
+                    (Then::Diagnostics, r) => crate::backstage::diagnostics_answer(self, r),
                     (Then::DateTable, r) => crate::date_table_dialog::answer(self, r),
                     (Then::Icon, r) => crate::icon_gallery::answer(self, r),
                     (Then::Rels(step), r) => crate::relationships_dialog::answer(self, step, r),
@@ -1236,6 +1252,7 @@ impl App {
 
     /// Starts a pending source and takes in what the sources and the renderer sent.
     pub fn logic(&mut self, ctx: &egui::Context) {
+        self.os = ctx.os();
         if !self.fonts {
             crate::fonts::install(ctx);
             self.fonts = true;
@@ -1268,6 +1285,10 @@ impl App {
         let updates = self.worker.as_ref().map(Worker::poll).unwrap_or_default();
         for u in updates {
             self.handle(u);
+        }
+        // a text an answer asked to copy (About's diagnostics)
+        if let Some(text) = self.copy_out.take() {
+            ctx.copy_text(text);
         }
         // the other documents' sources keep running: take in what they sent, each in turn
         for i in 0..self.docs.len() {
@@ -1533,6 +1554,7 @@ impl App {
         crate::view_as::show(self, ui.ctx());
         crate::relationships_dialog::show(self, ui.ctx());
         crate::autodetect::show(self, ui.ctx());
+        crate::param_edit::show(self, ui.ctx());
         crate::roles_dialog::show(self, ui.ctx());
         crate::perspective_dialog::show(self, ui.ctx());
         crate::theme_dialog::show(self, ui.ctx());
@@ -1902,8 +1924,9 @@ impl App {
                     );
                 }
                 let search = format!(
-                    "{} (Ctrl+Shift+P)",
-                    l.t("Search commands", "Rechercher une commande")
+                    "{} ({})",
+                    l.t("Search commands", "Rechercher une commande"),
+                    crate::chord_label::label("Ctrl+Shift+P", right.ctx().os())
                 );
                 if widgets::icon_toggle(&mut right, Icon::Search, &search, true, self.palette.is_some())
                     .clicked()
@@ -2584,13 +2607,15 @@ impl App {
                             ui.add_space(8.0);
                         }
                         if let Some(a) = &self.access {
-                            let editor = a == "editor";
-                            let role = if editor {
-                                l.t("editor", "éditeur")
-                            } else {
-                                l.t("reader", "lecteur")
+                            let (role, writes) = match a.as_str() {
+                                "owner" => (l.t("owner", "propriétaire"), true),
+                                "editor" => (l.t("editor", "éditeur"), true),
+                                _ => (l.t("reader", "lecteur"), false),
                             };
-                            widgets::pill(ui, role, editor.then_some(t.accent), true);
+                            if self.shell.sign_out.is_some() {
+                                self.sign_out_button(ui);
+                            }
+                            widgets::pill(ui, role, writes.then_some(t.accent), true);
                         }
                         if let Some((label, dot)) = self.connection() {
                             widgets::pill(ui, &label, Some(dot), false);
@@ -2605,6 +2630,47 @@ impl App {
                 });
             });
         crate::keyboard::section(self, ui, Section::Status, r.response.rect);
+    }
+
+    /// Sign out (the browser on a server, [`Shell::sign_out`]): ends the page's login on the
+    /// server, then the page reloads to the server's sign-in answer; says so when the sign-in is
+    /// not the server's to end (a proxy's or an identity provider's).
+    fn sign_out_button(&mut self, ui: &mut egui::Ui) {
+        let l = self.lang;
+        let answer = self.signing_out.as_ref().and_then(|s| s.borrow_mut().take());
+        if let Some(answer) = answer {
+            self.signing_out = None;
+            self.status = match answer {
+                Ok(0) => l
+                    .t(
+                        "This server did not sign you in: sign out where you signed in (your organisation's sign-in page).",
+                        "Ce serveur ne vous a pas connecté : déconnectez-vous là où vous vous êtes connecté (la page de connexion de votre organisation).",
+                    )
+                    .to_string(),
+                Ok(_) => l.t("Signed out.", "Déconnecté.").to_string(),
+                Err(why) => format!("{}: {why}", l.t("Sign-out failed", "Échec de la déconnexion")),
+            };
+        }
+        let busy = self.signing_out.is_some();
+        if busy {
+            // the answer comes from the browser's fetch, outside egui's events
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        let r = widgets::small_button(ui, Icon::Lock, l.t("Sign out", "Se déconnecter"), !busy, false)
+            .on_hover_text(l.t(
+                "End your sign-in on this server",
+                "Mettre fin à votre connexion sur ce serveur",
+            ));
+        if r.clicked()
+            && !busy
+            && let Some(out) = &self.shell.sign_out
+        {
+            let slot: crate::shell::SignOutSlot = Default::default();
+            out(slot.clone());
+            self.signing_out = Some(slot);
+            self.status = l.t("Signing out…", "Déconnexion…").to_string();
+        }
     }
 
     /// The connection pill: live (a snapshot and no error) or connecting.
@@ -3366,16 +3432,26 @@ impl App {
         }
         if let Some(h) = hovered {
             if !h.tip.is_empty() && !page_tip && !hovered_waits {
-                let tip = h.tip.clone();
-                let _ = resp.clone().on_hover_ui_at_pointer(|ui| {
-                    egui::Grid::new("bicraft-tip").num_columns(2).show(ui, |ui| {
-                        for (k, v) in tip.iter().take(12) {
-                            ui.label(RichText::new(clip(k, 80)).weak());
-                            ui.label(clip(v, 120));
-                            ui.end_row();
-                        }
-                    });
-                });
+                // the report's tooltip, drawn as Desktop draws it (data_tip.rs)
+                if let Some(p) = resp.hover_pos() {
+                    let look = self
+                        .loaded
+                        .as_ref()
+                        .map(|l| crate::data_tip::look(&l.snap))
+                        .unwrap_or_default();
+                    let tip = crate::data_tip::Tip {
+                        head: h.tip_head.as_deref(),
+                        rows: &h.tip,
+                        marks: &h.tip_marks,
+                    };
+                    crate::data_tip::show_at(
+                        ui.ctx(),
+                        egui::Id::unique("bicraft-tip"),
+                        p + egui::vec2(16.0, 16.0),
+                        &look,
+                        tip,
+                    );
+                }
             }
             // a region that only carries a right-click menu or the app's controls is not a link
             if matches!(h.action, HitAction::Send { .. } | HitAction::Popup(_)) {

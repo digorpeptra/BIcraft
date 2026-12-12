@@ -11,7 +11,7 @@ use std::sync::Arc;
 use bicraft_ui::App;
 use bicraft_ui::control::{Job, Ticket};
 use bicraft_ui::remote::{Failure, asset_ids};
-use bicraft_ui::shell::{Caps, PrefsStore, Shell};
+use bicraft_ui::shell::{Caps, PrefsStore, Shell, SignOutSlot};
 use bicraft_ui::source::{Assets, Driver, Link, Loaded, Origin, Request, Running, Server, Update};
 use serde_json::Value;
 use wasm_bindgen::JsCast as _;
@@ -372,6 +372,8 @@ fn shell() -> Shell {
         s.download = Some(Box::new(move |rel: &str| download(&ws, rel)));
         // File › Export › Print: the PDF report.print wrote, printed by the browser
         s.print = Some(Box::new(move |rel: &str| print_pdf(&ws2, rel)));
+        // the status bar's Sign out: the server ends the page's browser login
+        s.sign_out = Some(Box::new(sign_out));
     }
     // Import a visual from a file: the browser's file input, the file read in the page
     s.upload = Some(Box::new(upload));
@@ -1007,6 +1009,39 @@ fn print_bytes(bytes: &[u8]) -> Option<()> {
 
 /// Downloads workspace file `rel` (`GET /w/<ws>/files/<rel>`, which answers it as an
 /// attachment): a link with `download`, clicked, then removed.
+/// Ends the page's sign-in on its server (`POST …/api/logout`, docs/auth.md, "Signing out"),
+/// with the page's view and interaction token; once a browser login ended, the page reloads and
+/// the server answers as to anyone signed out. The slot gets the number of logins ended (0: the
+/// sign-in is a proxy's or an identity provider's, not the server's) or why it failed.
+fn sign_out(slot: SignOutSlot) {
+    let cfg = Config::from_meta(meta);
+    let pathname = web_sys::window()
+        .and_then(|w| w.location().pathname().ok())
+        .unwrap_or_default();
+    let (Some(view), Some(token)) = (cfg.view, cfg.interact_token) else {
+        *slot.borrow_mut() = Some(Err("this page has no view of its own".into()));
+        return;
+    };
+    let url = format!("{}api/logout?v={view}", protocol::api_root(&pathname));
+    spawn_local(async move {
+        let answer = match fetch(&url, Some((&token, "")), 64 * 1024).await {
+            Ok((200, body)) => Ok(serde_json::from_slice::<Value>(&body)
+                .ok()
+                .and_then(|v| v.get("ended").and_then(Value::as_u64))
+                .unwrap_or(0)),
+            Ok((status, body)) => {
+                Err(Failure::Status(status, bicraft_ui::remote::message(&body)).to_string())
+            }
+            Err(e) => Err(e.to_string()),
+        };
+        let reload = matches!(answer, Ok(n) if n > 0);
+        *slot.borrow_mut() = Some(answer);
+        if reload && let Some(w) = web_sys::window() {
+            let _ = w.location().reload();
+        }
+    });
+}
+
 fn download(ws: &str, rel: &str) {
     let Some(url) = protocol::file_url(ws, rel) else {
         return;

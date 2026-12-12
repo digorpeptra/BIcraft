@@ -51,6 +51,7 @@ Producers may add fields; consumers ignore unknown fields. All names are as in t
   },
   "report": null | {
     "active_page": "<page name>",
+    "landing_page": "<page name>" | null,  // pages.json landingPageName (page.set_landing)
     "pages": [ {
       "name": "<20 hex>", "display_name": "Overview", "width": 1280, "height": 720, "hidden": false,
       "page_type": "report|tooltip|drillthrough",

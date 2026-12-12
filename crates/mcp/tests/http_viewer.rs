@@ -1,8 +1,10 @@
 //! The live viewer of `bicraft-cli serve` over real sockets (docs/kubernetes.md, "Viewer"; docs/auth.md,
 //! "The viewer in a browser"): the page and its private views, readers seeing saved files only
 //! (also over MCP), a reader's private `file.open` keeping the editor's undo history, copies
-//! reloaded on a save, an upload and an external change, the browser login, CSRF, the trusted
-//! header, metrics and logs without model data, and the viewer turned off.
+//! reloaded on a save, an upload and an external change, the browser login and its logout (an
+//! owner's for everyone), logins kept across a restart, CSRF, the trusted header, metrics and
+//! logs without model data, the server's caps on DAX timeouts and batches, and the viewer turned
+//! off.
 
 #[path = "../../../testsupport/tempdir.rs"]
 mod tempdir;
@@ -1065,4 +1067,406 @@ fn readers_export_data_and_pdf_from_their_own_view_within_the_policy() {
     let e1 = page(a, &bearer(&t.editor));
     let r = interact(a, &bearer(&t.editor), &e1, &export);
     assert_eq!(r.status, 400, "{}", r.text());
+}
+
+/// A browser login of `who` (a bearer header) on workspace `a`: the `Cookie:` header line.
+fn login_cookie(a: SocketAddr, who: &str) -> String {
+    let r = request(a, "POST", "/w/a/view/login", who, b"");
+    assert_eq!(r.status, 200, "{}", r.text());
+    let url = r.json()["url"].as_str().unwrap().to_string();
+    let path = url.split_once("127.0.0.1").unwrap().1;
+    let path = &path[path.find('/').unwrap()..];
+    let r = request(a, "GET", path, "", b"");
+    assert_eq!(r.status, 303, "{}", r.text());
+    let set = r.header("set-cookie").unwrap();
+    format!("Cookie: {}\r\n", set.split(';').next().unwrap())
+}
+
+/// `POST …/api/logout` from page `p` with the page's token and same-origin headers.
+fn logout(a: SocketAddr, auth: &str, p: &Page, body: &[u8]) -> Response {
+    let headers = format!(
+        "{auth}Origin: http://127.0.0.1\r\nSec-Fetch-Site: same-origin\r\nX-Bicraft-Token: {}\r\n\
+         Content-Type: application/json\r\n",
+        p.token
+    );
+    request(
+        a,
+        "POST",
+        &format!("/w/a/view/api/logout?v={}", p.vid),
+        &headers,
+        body,
+    )
+}
+
+#[test]
+fn logout_ends_the_browser_login() {
+    let t = tokens();
+    let dir = workspace("viewer-logout");
+    let server = start(&dir, config(&t));
+    let a = server.addr();
+    let cookie = login_cookie(a, &bearer(&t.reader));
+    let other = login_cookie(a, &bearer(&t.reader));
+    let p = page(a, &cookie);
+    // CSRF: the page's token is required, like every POST route
+    let no_token = format!("{cookie}Origin: http://127.0.0.1\r\nContent-Type: application/json\r\n");
+    let r = request(
+        a,
+        "POST",
+        &format!("/w/a/view/api/logout?v={}", p.vid),
+        &no_token,
+        b"",
+    );
+    assert_eq!(r.status, 403, "{}", r.text());
+    assert_eq!(
+        request(a, "GET", "/w/a/view/api/logout", &cookie, b"").status,
+        405
+    );
+    let r = logout(a, &cookie, &p, b"");
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(r.json(), json!({"ok": true, "ended": 1}));
+    let clear = r.header("set-cookie").unwrap();
+    assert!(
+        clear.starts_with("bicraft_view=;") && clear.contains("Max-Age=0") && clear.contains("Path=/w/a/"),
+        "{clear}"
+    );
+    // the login is over on the server too: the old cookie no longer opens anything
+    assert_eq!(request(a, "GET", "/w/a/view/", &cookie, b"").status, 401);
+    assert_eq!(
+        request(a, "GET", "/w/a/files/model.bim", &cookie, b"").status,
+        401
+    );
+    // another browser's login stays
+    assert_eq!(request(a, "GET", "/w/a/view/", &other, b"").status, 200);
+    // signed in another way (a bearer token): nothing of the server's to end
+    let rd = bearer(&t.reader);
+    let p = page(a, &rd);
+    assert_eq!(logout(a, &rd, &p, b"").json()["ended"], 0);
+    // only an owner ends everybody's logins
+    let p = page(a, &other);
+    let r = logout(a, &other, &p, br#"{"all": true}"#);
+    assert_eq!(r.status, 403, "{}", r.text());
+    assert_eq!(request(a, "GET", "/w/a/view/", &other, b"").status, 200);
+}
+
+#[test]
+fn an_owner_ends_every_login_of_the_workspace() {
+    let t = tokens();
+    let dir = workspace("viewer-owner");
+    let mut c = auth(&t, false);
+    c.acl
+        .grants
+        .push(Grant::parse_text_as("token:ed=a", Access::Owner).unwrap());
+    let config = HttpConfig {
+        auth: Some(Arc::new(Authenticator::new(c).unwrap())),
+        ..HttpConfig::default()
+    };
+    let server = start(&dir, config);
+    let a = server.addr();
+    let (ed, rd) = (bearer(&t.editor), bearer(&t.reader));
+    let (one, two) = (login_cookie(a, &rd), login_cookie(a, &rd));
+    // an owner works as an editor everywhere
+    assert_eq!(session(a, &ed).json()["access"], "owner");
+    run(a, &t.editor, "file.open", json!({"path": "model.bim"}));
+    let p = page(a, &ed);
+    let r = logout(a, &ed, &p, br#"{"all": true}"#);
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(r.json()["ended"], 2);
+    for cookie in [&one, &two] {
+        assert_eq!(request(a, "GET", "/w/a/view/", cookie, b"").status, 401);
+    }
+    assert_eq!(
+        request(a, "POST", "/w/a/view/login", &rd, b"").status,
+        200,
+        "a new login works"
+    );
+}
+
+#[test]
+fn logins_are_kept_across_a_restart_only_when_asked() {
+    let t = tokens();
+    let dir = workspace("viewer-keep");
+    let keep = TempDir::new("viewer-keep-logins");
+    let kept = || HttpConfig {
+        logins_dir: Some(keep.path().to_path_buf()),
+        ..config(&t)
+    };
+    let server = start(&dir, kept());
+    let cookie = login_cookie(server.addr(), &bearer(&t.reader));
+    let ended = login_cookie(server.addr(), &bearer(&t.reader));
+    let p = page(server.addr(), &ended);
+    assert_eq!(logout(server.addr(), &ended, &p, b"").status, 200);
+    drop(server);
+    // hashed, never the cookie value; readable by the owner only
+    let file = keep.path().join("viewer-logins.json");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let value = cookie.trim().trim_start_matches("Cookie: bicraft_view=");
+    assert_eq!(value.len(), 64);
+    assert!(!text.contains(value), "{text}");
+    assert_eq!(text.matches("\"sha256\"").count(), 1, "the ended login is gone");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    // the next run takes the login back; the ended one stays ended
+    let server = start(&dir, kept());
+    assert_eq!(
+        request(server.addr(), "GET", "/w/a/view/", &cookie, b"").status,
+        200
+    );
+    assert_eq!(
+        request(server.addr(), "GET", "/w/a/view/", &ended, b"").status,
+        401
+    );
+    drop(server);
+    // a login kept from a token whose secret changed meanwhile is over
+    let rotated = tokens();
+    let server = start(
+        &dir,
+        HttpConfig {
+            logins_dir: Some(keep.path().to_path_buf()),
+            ..config(&rotated)
+        },
+    );
+    assert_eq!(
+        request(server.addr(), "GET", "/w/a/view/", &cookie, b"").status,
+        401
+    );
+    drop(server);
+    // without the setting, a restart logs everyone out (the default)
+    let server = start(&dir, config(&t));
+    assert_eq!(
+        request(server.addr(), "GET", "/w/a/view/", &cookie, b"").status,
+        401
+    );
+    drop(server);
+    // a damaged file starts with no login rather than failing
+    std::fs::write(&file, "not json").unwrap();
+    let server = start(&dir, kept());
+    assert_eq!(
+        request(server.addr(), "GET", "/w/a/view/", &cookie, b"").status,
+        401
+    );
+}
+
+#[test]
+fn server_caps_on_dax_timeouts_and_batches() {
+    let t = tokens();
+    let dir = workspace("viewer-caps");
+    let caps = HttpConfig {
+        max_dax_timeout_ms: 5_000,
+        max_batch_steps: 2,
+        ..config(&t)
+    };
+    let server = start(&dir, caps);
+    let a = server.addr();
+    run(a, &t.editor, "file.open", json!({"path": "model.bim"}));
+    let query = |timeout: u64| {
+        call(
+            a,
+            &t.editor,
+            "run_command",
+            json!({"command": "dax.evaluate", "params": {"query": "EVALUATE ROW(\"v\", 1)", "timeout_ms": timeout}}),
+        )
+    };
+    assert_eq!(query(5_000)["isError"], false, "at the cap");
+    let r = query(5_001);
+    assert_eq!(r["isError"], true);
+    assert!(r.to_string().contains("cap of 5000 ms"), "{r}");
+    // the convenience tool goes through the same check
+    let r = call(
+        a,
+        &t.editor,
+        "evaluate_dax_query",
+        json!({"query": "EVALUATE ROW(\"v\", 1)", "timeout_ms": 600_000}),
+    );
+    assert_eq!(r["isError"], true, "{r}");
+    let step = json!({"command": "model.summary"});
+    let r = call(a, &t.editor, "batch", json!({"commands": [step, step, step]}));
+    assert_eq!(r["isError"], true);
+    assert!(r.to_string().contains("cap of 2"), "{r}");
+    assert_eq!(
+        call(a, &t.editor, "batch", json!({"commands": [step, step]}))["isError"],
+        false
+    );
+}
+
+#[test]
+fn a_login_ends_with_the_api_token_it_came_from() {
+    let t = tokens();
+    let dir = workspace("viewer-revoked");
+    let files = TempDir::new("viewer-revoked-tokens");
+    let file = files.path().join("tokens.json");
+    let write = |list: &[(&str, &str)]| {
+        let entries: Vec<Value> = list
+            .iter()
+            .map(|(name, token)| entry_json(name, &tokens::hash_token(token).unwrap(), &[], &[]))
+            .collect();
+        std::fs::write(&file, json!({ "tokens": entries }).to_string()).unwrap();
+    };
+    write(&[("rd", &t.reader), ("rd2", &t.reader2)]);
+    let mut c = AuthConfig::default();
+    c.add_tokens_file(&file).unwrap();
+    for g in ["token:rd=a", "token:rd2=a"] {
+        c.acl
+            .grants
+            .push(Grant::parse_text_as(g, Access::Reader).unwrap());
+    }
+    let auth = Arc::new(Authenticator::new(c).unwrap());
+    let server = start(
+        &dir,
+        HttpConfig {
+            auth: Some(Arc::clone(&auth)),
+            ..HttpConfig::default()
+        },
+    );
+    let a = server.addr();
+    let rd = login_cookie(a, &bearer(&t.reader));
+    let rd2 = login_cookie(a, &bearer(&t.reader2));
+    assert_eq!(request(a, "GET", "/w/a/view/", &rd, b"").status, 200);
+    // `rd` leaked: it is rotated (same name, a new secret), and `rd2` is removed
+    let fresh = tokens::generate().unwrap();
+    write(&[("rd", &fresh)]);
+    assert_eq!(auth.reload_tokens().unwrap(), Some(1));
+    assert_eq!(request(a, "GET", "/w/a/view/", &rd, b"").status, 401, "rotated");
+    assert_eq!(request(a, "GET", "/w/a/files/model.bim", &rd, b"").status, 401);
+    assert_eq!(request(a, "GET", "/w/a/view/", &rd2, b"").status, 401, "removed");
+    // the new secret logs in again
+    let again = login_cookie(a, &bearer(&fresh));
+    assert_eq!(request(a, "GET", "/w/a/view/", &again, b"").status, 200);
+}
+
+/// Viewer reads waiting for the workspace's session are not tool calls: they must not take the
+/// tool-call queue's places (`--queue`), or a few busy viewers lock agents out with 503 while no
+/// tool call runs (seen in the load test, docs/web-deployment.md "Load tests").
+#[test]
+fn waiting_viewer_reads_leave_the_tool_call_queue_to_tool_calls() {
+    // minutes of evaluation without a budget: its timeout ends it
+    const LONG: &str = "EVALUATE ROW(\"x\", SUMX(GENERATESERIES(1, 100000), \
+                        SUMX(GENERATESERIES(1, 100000), [Value])))";
+    let dir = workspace("viewer-queue");
+    let server = start(
+        &dir,
+        HttpConfig {
+            queue_per_workspace: 2,
+            max_concurrent_reads: 1,
+            ..HttpConfig::default()
+        },
+    );
+    let a = server.addr();
+    ok(a, "", "open_file", json!({"path": "model.bim"}));
+    let pages: Vec<Page> = (0..3).map(|_| page(a, "")).collect();
+    std::thread::scope(|s| {
+        // a long query holds the only read place: one tool call in the queue
+        let long = s.spawn(|| {
+            call(
+                a,
+                "",
+                "evaluate_dax_query",
+                json!({"query": LONG, "timeout_ms": 4000}),
+            )
+        });
+        let started = std::time::Instant::now();
+        while !server.metrics_text().contains("\nbicraft_concurrent_reads 1") {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "the long query never ran"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // three viewers wait behind it
+        let viewers: Vec<_> = pages.iter().map(|p| s.spawn(move || state(a, "", p))).collect();
+        std::thread::sleep(Duration::from_millis(500));
+        // the second tool call has a place: it waits and runs (`call` asserts 200, not 503)
+        let r = call(a, "", "list_commands", json!({}));
+        assert_eq!(r["isError"], false, "{r}");
+        assert_eq!(
+            long.join().unwrap()["isError"],
+            true,
+            "the long query ends on its budget"
+        );
+        // and the viewers get their snapshots (`state` asserts 200)
+        for v in viewers {
+            v.join().unwrap();
+        }
+    });
+}
+
+/// `bicraft_viewer_snapshots_total`: (built, kept).
+fn snapshots(server: &HttpServer) -> (u64, u64) {
+    let text = server.metrics_text();
+    let count = |source: &str| -> u64 {
+        let line = format!("bicraft_viewer_snapshots_total{{source=\"{source}\"}} ");
+        text.lines()
+            .find_map(|l| l.strip_prefix(line.as_str()))
+            .unwrap_or_else(|| panic!("no {line} in {text}"))
+            .parse()
+            .unwrap()
+    };
+    (count("built"), count("kept"))
+}
+
+/// The first value of visual `name` in a snapshot, or null while it waits for its data.
+fn card_value(snap: &Value, name: &str) -> Value {
+    let pages = snap["report"]["pages"].as_array().cloned().unwrap_or_default();
+    pages
+        .iter()
+        .flat_map(|p| p["visuals"].as_array().cloned().unwrap_or_default())
+        .find(|v| v["name"] == name)
+        .map_or(Value::Null, |v| v["data"]["rows"][0][0].clone())
+}
+
+#[test]
+fn an_unchanged_view_is_answered_from_its_kept_snapshot() {
+    let t = tokens();
+    let dir = workspace("viewer-kept");
+    let server = start(&dir, config(&t));
+    let a = server.addr();
+    let ed = bearer(&t.editor);
+    let (slicer, card_name) = shop(a, &t.editor);
+    let p = page(a, &ed);
+    // built until the visuals have their data
+    let mut built = Value::Null;
+    for _ in 0..100 {
+        built = state(a, &ed, &p);
+        if !card_value(&built, &card_name).is_null() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(card_value(&built, &card_name), json!(155));
+    let (b0, k0) = snapshots(&server);
+    // nothing changed: the same bytes, not built again
+    assert_eq!(state(a, &ed, &p), built);
+    assert_eq!(snapshots(&server), (b0, k0 + 1));
+    // a read-only call changes the last command only
+    measure(a, &t.editor, "Total");
+    let mut after = state(a, &ed, &p);
+    assert_eq!(snapshots(&server), (b0, k0 + 2));
+    assert_ne!(after["last_command"], built["last_command"]);
+    assert_eq!(after["last_command"]["id"], "dax.evaluate", "{after}");
+    after["last_command"] = built["last_command"].clone();
+    assert_eq!(after, built);
+    // the view's own interaction, then an edit: built again, with what changed
+    let r = interact(
+        a,
+        &ed,
+        &p,
+        &json!({"action": "slicer_toggle", "page": "Main", "visual": slicer, "value": "Toys"}),
+    );
+    assert_eq!(r.status, 200);
+    assert_eq!(card(a, &ed, &p, &card_name), json!(5));
+    let (b1, _) = snapshots(&server);
+    assert!(b1 > b0);
+    run(
+        a,
+        &t.editor,
+        "measure.set",
+        json!({"table": "Sales", "name": "Total", "expression": "SUM(Sales[Amount]) * 2"}),
+    );
+    assert_eq!(card(a, &ed, &p, &card_name), json!(10));
+    assert!(snapshots(&server).0 > b1);
 }

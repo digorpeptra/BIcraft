@@ -1,0 +1,11 @@
+POST /w/a/mcp HTTP/1.1
+Host: localhost:7878
+Authorization: Bearer bct_fuzz-token-0123456789abcdefghijklmnopqrstuv
+Content-Type: application/json
+Accept: application/json, text/event-stream
+MCP-Protocol-Version: 2026-07-28
+Mcp-Method: tools/call
+Mcp-Name: =?base64?bGlzdF9jb21tYW5kcw==?=
+Content-Length: 2
+
+{}

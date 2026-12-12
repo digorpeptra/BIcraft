@@ -7,6 +7,9 @@
 //! them). Their licences require the notices to travel with every copy, so the binary carries
 //! them itself: `bicraft-cli licenses`, the MCP `run_command`, and the
 //! container image all reach this text.
+//!
+//! `about.diagnostics`: the lines a bug report needs (version, build, system, what kind of file
+//! is open), which the app's About copies; never a path, a file name or a model's names.
 
 use serde_json::{Value, json};
 
@@ -119,6 +122,53 @@ pub(crate) fn about_licenses(_: &Session, p: &Value) -> Result<Value, String> {
     }))
 }
 
+/// `about.diagnostics {}`: what to paste in a bug report.
+pub(crate) fn about_diagnostics(s: &Session, p: &Value) -> Result<Value, String> {
+    crate::params::allow(p, &[])?;
+    let build = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+    let source = crate::snapshot::source_json(s);
+    let kind = source.get("kind").and_then(Value::as_str).unwrap_or("none");
+    let format = source.get("format").and_then(Value::as_str);
+    let tables = s.model.as_ref().map_or(0, |m| m.tables.len());
+    let pages = s.report.as_ref().map_or(0, |r| r.pages.len());
+    let unsaved = s.dirty || s.report_dirty;
+    let (os, arch, family) = (
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        std::env::consts::FAMILY,
+    );
+    let version = env!("CARGO_PKG_VERSION");
+    let text = format!(
+        "BIcraft {version} ({build})\nEngine system: {os} {arch} ({family})\nOpen file: {}\nModel: {} ({tables} tables) · Report: {} ({pages} pages) · Unsaved edits: {}",
+        format.unwrap_or("none"),
+        if s.model.is_some() { "yes" } else { "no" },
+        if s.report.is_some() { "yes" } else { "no" },
+        if unsaved { "yes" } else { "no" },
+    );
+    Ok(json!({
+        "product": "BIcraft",
+        "version": version,
+        "build": build,
+        "os": os,
+        "arch": arch,
+        "family": family,
+        "session": {
+            "kind": kind,
+            "format": format,
+            "model": s.model.is_some(),
+            "report": s.report.is_some(),
+            "tables": tables,
+            "pages": pages,
+            "unsaved": unsaved,
+        },
+        "text": text,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,5 +191,37 @@ mod tests {
         assert_eq!(v["license"], LICENSE);
         assert_eq!(v["files"].as_array().map(Vec::len), Some(LICENSE_FILES.len()));
         assert!(about_licenses(&s, &json!({"x": 1})).is_err());
+    }
+
+    /// The copied text says what kind of file is open, never what it is called: a report pasted
+    /// in a public issue must not leak a client's names.
+    #[test]
+    fn diagnostics_name_no_file_and_no_model_object() {
+        let dir = crate::tempdir::TempDir::new("about-diagnostics");
+        let mut s = Session::new();
+        s.execute("model.new", &json!({"name": "AcmeSecretModel"}))
+            .unwrap();
+        s.execute("table.add", &json!({"name": "AcmeSecretTable"}))
+            .unwrap();
+        s.execute("report.new", &json!({})).unwrap();
+        s.execute(
+            "project.new",
+            &json!({"dir": dir.path(), "name": "AcmeSecretFile", "format": "tmdl"}),
+        )
+        .unwrap();
+        let mut s = Session::new();
+        s.execute("file.open", &json!({"path": dir.join("AcmeSecretFile.pbip")}))
+            .unwrap();
+        let v = about_diagnostics(&s, &json!({})).unwrap();
+        let all = v.to_string();
+        assert!(!all.contains("AcmeSecret"), "{all}");
+        assert_eq!(v["session"]["tables"], 1);
+        assert_eq!(v["session"]["format"], json!("pbip-tmdl"));
+        let text = v["text"].as_str().unwrap();
+        assert!(
+            text.contains(env!("CARGO_PKG_VERSION")) && text.contains(std::env::consts::OS),
+            "{text}"
+        );
+        assert!(about_diagnostics(&s, &json!({"x": 1})).is_err());
     }
 }

@@ -377,9 +377,9 @@ log) runs at each merge and in its own CI job, apart from the code gate.
   ([docs/dax-oracle.md](docs/dax-oracle.md)); public tests read that data and never need the
   oracles, Windows or the engine.
 - Record the Desktop version with every observation: formats drift between releases. The
-  version used for black-box tests is Power BI Desktop 2.160.1151.0 (Store edition, installed
-  by the Store on 2026-11-24 in the late afternoon; notes recorded with an earlier release,
-  2.159.1231.0 or 2.158.1304.0, keep that version). Check the running version before each
+  version used for black-box tests is Power BI Desktop 2.160.1233.0 (Store edition, installed
+  by the Store on 2026-12-06 in the evening; notes recorded with an earlier release,
+  2.160.1151.0, 2.159.1231.0 or 2.158.1304.0, keep that version). Check the running version before each
   session: the Store updates Desktop on its own.
 - Oracles treat Microsoft software as a black box: inputs we wrote, the outputs it writes,
   answers to public APIs. Results are stored as our own classes and values, never as Desktop

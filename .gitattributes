@@ -7,3 +7,5 @@
 *.bin binary
 *.png binary
 crates/bpa/rules/BPARules.json -text
+# fuzz seeds are raw inputs (HTTP heads end lines with CRLF): stored byte for byte
+fuzz/corpus/** -text

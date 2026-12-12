@@ -907,6 +907,4546 @@
      ]
     }
    ]
+  },
+  {
+   "id": "tr-table",
+   "visual_type": "tableEx",
+   "fields": [
+    {
+     "role": "Values",
+     "field": "Sales[Year]"
+    },
+    {
+     "role": "Values",
+     "field": "Sales[Region]"
+    },
+    {
+     "role": "Values",
+     "field": "Sum(Sales[Amount])"
+    }
+   ],
+   "keys": [
+    "Year",
+    "Region"
+   ],
+   "calculations": [
+    [
+     "Run",
+     "RUNNINGSUM([Sum of Amount])"
+    ],
+    [
+     "Coll",
+     "COLLAPSE([Sum of Amount], ROWS)"
+    ],
+    [
+     "RunHP",
+     "RUNNINGSUM([Sum of Amount], HIGHESTPARENT)"
+    ],
+    [
+     "RunYear",
+     "RUNNINGSUM([Sum of Amount], [Year])"
+    ],
+    [
+     "Lvl",
+     "IF(ISATLEVEL([Region]), 1, 0)"
+    ],
+    [
+     "Prev",
+     "PREVIOUS([Sum of Amount])"
+    ],
+    [
+     "LkYR",
+     "LOOKUP([Sum of Amount], [Year], 2023, [Region], \"West\")"
+    ],
+    [
+     "OffP",
+     "CALCULATE([Sum of Amount], OFFSET(-1, ROWS, ORDERBY([Year], ASC), PARTITIONBY([Region])))"
+    ],
+    [
+     "RankP",
+     "RANK(DENSE, ROWS, ORDERBY([Sum of Amount], DESC), PARTITIONBY([Year]))"
+    ],
+    [
+     "RowNoM",
+     "ROWNUMBER(ROWS, ORDERBY([Region], DESC, [Year], ASC))"
+    ],
+    [
+     "WinP",
+     "SUMX(WINDOW(1, ABS, 0, REL, ROWS, ORDERBY([Year]), PARTITIONBY([Region])), [Sum of Amount])"
+    ],
+    [
+     "IdxP",
+     "CALCULATE([Sum of Amount], INDEX(-1, ROWS, ORDERBY([Sum of Amount], ASC), PARTITIONBY([Region])))"
+    ],
+    [
+     "LkInf2",
+     "LOOKUP([Sum of Amount], [Year], 2024, [Region], \"North\", INFERRED)"
+    ],
+    [
+     "LkNone",
+     "LOOKUP([Sum of Amount], [Year], 2021, [Region], \"West\")"
+    ],
+    [
+     "LkTfull",
+     "LOOKUPWITHTOTALS([Sum of Amount], [Year], 2022, [Region], \"North\")"
+    ],
+    [
+     "LkTnone",
+     "LOOKUPWITHTOTALS([Sum of Amount])"
+    ],
+    [
+     "Order2",
+     "CALCULATE([Sum of Amount], OFFSET(-1, ROWS, ORDERBY([Region], DESC, [Year], DESC)))"
+    ],
+    [
+     "RunLP",
+     "RUNNINGSUM([Sum of Amount], LOWESTPARENT)"
+    ],
+    [
+     "Run1",
+     "RUNNINGSUM([Sum of Amount], 1)"
+    ],
+    [
+     "RunM1",
+     "RUNNINGSUM([Sum of Amount], -1)"
+    ],
+    [
+     "RunReg",
+     "RUNNINGSUM([Sum of Amount], [Region])"
+    ],
+    [
+     "CollAllT",
+     "COLLAPSEALL([Sum of Amount], ROWS)"
+    ],
+    [
+     "LvlY",
+     "IF(ISATLEVEL([Year]), 1, 0)"
+    ]
+   ],
+   "query": "DEFINE\nVAR __Core = SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(ROLLUPGROUP(Sales[Year], Sales[Region]), \"T1\"), \"Sum of Amount\", SUM(Sales[Amount]))\nVAR __In = SELECTCOLUMNS(__Core, \"Year\", Sales[Year], \"Region\", Sales[Region], \"T1\", [T1], \"Sum of Amount\", [Sum of Amount])\nTABLE '__V' = __In WITH VISUAL SHAPE AXIS rows GROUP [Year], [Region] TOTAL [T1] ORDER BY [Year] ASC, [Region] ASC DENSIFY \"IsDensifiedRow\"\nCOLUMN '__V'[Run] = RUNNINGSUM([Sum of Amount])\nCOLUMN '__V'[Coll] = COLLAPSE([Sum of Amount], ROWS)\nCOLUMN '__V'[RunHP] = RUNNINGSUM([Sum of Amount], HIGHESTPARENT)\nCOLUMN '__V'[RunYear] = RUNNINGSUM([Sum of Amount], [Year])\nCOLUMN '__V'[Lvl] = IF(ISATLEVEL([Region]), 1, 0)\nCOLUMN '__V'[Prev] = PREVIOUS([Sum of Amount])\nCOLUMN '__V'[LkYR] = LOOKUP([Sum of Amount], [Year], 2023, [Region], \"West\")\nCOLUMN '__V'[OffP] = CALCULATE([Sum of Amount], OFFSET(-1, ROWS, ORDERBY([Year], ASC), PARTITIONBY([Region])))\nCOLUMN '__V'[RankP] = RANK(DENSE, ROWS, ORDERBY([Sum of Amount], DESC), PARTITIONBY([Year]))\nCOLUMN '__V'[RowNoM] = ROWNUMBER(ROWS, ORDERBY([Region], DESC, [Year], ASC))\nCOLUMN '__V'[WinP] = SUMX(WINDOW(1, ABS, 0, REL, ROWS, ORDERBY([Year]), PARTITIONBY([Region])), [Sum of Amount])\nCOLUMN '__V'[IdxP] = CALCULATE([Sum of Amount], INDEX(-1, ROWS, ORDERBY([Sum of Amount], ASC), PARTITIONBY([Region])))\nCOLUMN '__V'[LkInf2] = LOOKUP([Sum of Amount], [Year], 2024, [Region], \"North\", INFERRED)\nCOLUMN '__V'[LkNone] = LOOKUP([Sum of Amount], [Year], 2021, [Region], \"West\")\nCOLUMN '__V'[LkTfull] = LOOKUPWITHTOTALS([Sum of Amount], [Year], 2022, [Region], \"North\")\nCOLUMN '__V'[LkTnone] = LOOKUPWITHTOTALS([Sum of Amount])\nCOLUMN '__V'[Order2] = CALCULATE([Sum of Amount], OFFSET(-1, ROWS, ORDERBY([Region], DESC, [Year], DESC)))\nCOLUMN '__V'[RunLP] = RUNNINGSUM([Sum of Amount], LOWESTPARENT)\nCOLUMN '__V'[Run1] = RUNNINGSUM([Sum of Amount], 1)\nCOLUMN '__V'[RunM1] = RUNNINGSUM([Sum of Amount], -1)\nCOLUMN '__V'[RunReg] = RUNNINGSUM([Sum of Amount], [Region])\nCOLUMN '__V'[CollAllT] = COLLAPSEALL([Sum of Amount], ROWS)\nCOLUMN '__V'[LvlY] = IF(ISATLEVEL([Year]), 1, 0)\nEVALUATE '__V'",
+   "model": "trend",
+   "ordered": false,
+   "engine_version": "2.160.1233.0",
+   "recorded": "2026-12-10",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "__V[Run]",
+       "type": "double"
+      },
+      {
+       "name": "__V[Coll]",
+       "type": "double"
+      },
+      {
+       "name": "__V[RunHP]",
+       "type": "double"
+      },
+      {
+       "name": "__V[RunYear]",
+       "type": "double"
+      },
+      {
+       "name": "__V[Lvl]",
+       "type": "int64"
+      },
+      {
+       "name": "__V[Prev]",
+       "type": "double"
+      },
+      {
+       "name": "__V[LkYR]",
+       "type": "double"
+      },
+      {
+       "name": "__V[OffP]",
+       "type": "double"
+      },
+      {
+       "name": "__V[RankP]",
+       "type": "int64"
+      },
+      {
+       "name": "__V[RowNoM]",
+       "type": "int64"
+      },
+      {
+       "name": "__V[WinP]",
+       "type": "double"
+      },
+      {
+       "name": "__V[IdxP]",
+       "type": "double"
+      },
+      {
+       "name": "__V[LkInf2]",
+       "type": "double"
+      },
+      {
+       "name": "__V[LkNone]",
+       "type": "double"
+      },
+      {
+       "name": "__V[LkTfull]",
+       "type": "double"
+      },
+      {
+       "name": "__V[LkTnone]",
+       "type": "double"
+      },
+      {
+       "name": "__V[Order2]",
+       "type": "double"
+      },
+      {
+       "name": "__V[RunLP]",
+       "type": "double"
+      },
+      {
+       "name": "__V[Run1]",
+       "type": "double"
+      },
+      {
+       "name": "__V[RunM1]",
+       "type": "double"
+      },
+      {
+       "name": "__V[RunReg]",
+       "type": "double"
+      },
+      {
+       "name": "__V[CollAllT]",
+       "type": "double"
+      },
+      {
+       "name": "__V[LvlY]",
+       "type": "int64"
+      },
+      {
+       "name": "__V[Year]",
+       "type": "int64"
+      },
+      {
+       "name": "__V[Region]",
+       "type": "string"
+      },
+      {
+       "name": "__V[T1]",
+       "type": "boolean"
+      },
+      {
+       "name": "__V[Sum of Amount]",
+       "type": "double"
+      },
+      {
+       "name": "__V[IsDensifiedRow]",
+       "type": "boolean"
+      }
+     ],
+     "rows": [
+      {
+       "__V[Run]": 144,
+       "__V[Coll]": 144,
+       "__V[RunHP]": 144,
+       "__V[RunYear]": 144,
+       "__V[Lvl]": 0,
+       "__V[Prev]": null,
+       "__V[LkYR]": 4,
+       "__V[OffP]": null,
+       "__V[RankP]": 1,
+       "__V[RowNoM]": 1,
+       "__V[WinP]": 144,
+       "__V[IdxP]": 144,
+       "__V[LkInf2]": 30,
+       "__V[LkNone]": null,
+       "__V[LkTfull]": 15,
+       "__V[LkTnone]": 144,
+       "__V[Order2]": null,
+       "__V[RunLP]": 144,
+       "__V[Run1]": 144,
+       "__V[RunM1]": 144,
+       "__V[RunReg]": 144,
+       "__V[CollAllT]": 144,
+       "__V[LvlY]": 0,
+       "__V[Year]": null,
+       "__V[Region]": null,
+       "__V[T1]": true,
+       "__V[Sum of Amount]": 144,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 15,
+       "__V[Coll]": 144,
+       "__V[RunHP]": 15,
+       "__V[RunYear]": 15,
+       "__V[Lvl]": 1,
+       "__V[Prev]": null,
+       "__V[LkYR]": 4,
+       "__V[OffP]": null,
+       "__V[RankP]": 2,
+       "__V[RowNoM]": 8,
+       "__V[WinP]": 15,
+       "__V[IdxP]": 30,
+       "__V[LkInf2]": 30,
+       "__V[LkNone]": null,
+       "__V[LkTfull]": 15,
+       "__V[LkTnone]": 144,
+       "__V[Order2]": 15,
+       "__V[RunLP]": 15,
+       "__V[Run1]": 15,
+       "__V[RunM1]": 15,
+       "__V[RunReg]": 15,
+       "__V[CollAllT]": 144,
+       "__V[LvlY]": 1,
+       "__V[Year]": 2021,
+       "__V[Region]": "North",
+       "__V[T1]": false,
+       "__V[Sum of Amount]": 15,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 50,
+       "__V[Coll]": 144,
+       "__V[RunHP]": 15,
+       "__V[RunYear]": 15,
+       "__V[Lvl]": 1,
+       "__V[Prev]": 20,
+       "__V[LkYR]": 4,
+       "__V[OffP]": 15,
+       "__V[RankP]": 1,
+       "__V[RowNoM]": 9,
+       "__V[WinP]": 30,
+       "__V[IdxP]": 30,
+       "__V[LkInf2]": 30,
+       "__V[LkNone]": null,
+       "__V[LkTfull]": 15,
+       "__V[LkTnone]": 144,
+       "__V[Order2]": 9,
+       "__V[RunLP]": 15,
+       "__V[Run1]": 15,
+       "__V[RunM1]": 15,
+       "__V[RunReg]": 15,
+       "__V[CollAllT]": 144,
+       "__V[LvlY]": 1,
+       "__V[Year]": 2022,
+       "__V[Region]": "North",
+       "__V[T1]": false,
+       "__V[Sum of Amount]": 15,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 69,
+       "__V[Coll]": 144,
+       "__V[RunHP]": 9,
+       "__V[RunYear]": 9,
+       "__V[Lvl]": 1,
+       "__V[Prev]": 7,
+       "__V[LkYR]": 4,
+       "__V[OffP]": 15,
+       "__V[RankP]": 2,
+       "__V[RowNoM]": 10,
+       "__V[WinP]": 39,
+       "__V[IdxP]": 30,
+       "__V[LkInf2]": 30,
+       "__V[LkNone]": null,
+       "__V[LkTfull]": 15,
+       "__V[LkTnone]": 144,
+       "__V[Order2]": 30,
+       "__V[RunLP]": 9,
+       "__V[Run1]": 9,
+       "__V[RunM1]": 9,
+       "__V[RunReg]": 9,
+       "__V[CollAllT]": 144,
+       "__V[LvlY]": 1,
+       "__V[Year]": 2023,
+       "__V[Region]": "North",
+       "__V[T1]": false,
+       "__V[Sum of Amount]": 9,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 128,
+       "__V[Coll]": 144,
+       "__V[RunHP]": 30,
+       "__V[RunYear]": 30,
+       "__V[Lvl]": 1,
+       "__V[Prev]": 4,
+       "__V[LkYR]": 4,
+       "__V[OffP]": 9,
+       "__V[RankP]": 1,
+       "__V[RowNoM]": 11,
+       "__V[WinP]": 69,
+       "__V[IdxP]": 30,
+       "__V[LkInf2]": 30,
+       "__V[LkNone]": null,
+       "__V[LkTfull]": 15,
+       "__V[LkTnone]": 144,
+       "__V[Order2]": 20,
+       "__V[RunLP]": 30,
+       "__V[Run1]": 30,
+       "__V[RunM1]": 30,
+       "__V[RunReg]": 30,
+       "__V[CollAllT]": 144,
+       "__V[LvlY]": 1,
+       "__V[Year]": 2024,
+       "__V[Region]": "North",
+       "__V[T1]": false,
+       "__V[Sum of Amount]": 30,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 35,
+       "__V[Coll]": 144,
+       "__V[RunHP]": 20,
+       "__V[RunYear]": 20,
+       "__V[Lvl]": 1,
+       "__V[Prev]": 15,
+       "__V[LkYR]": 4,
+       "__V[OffP]": null,
+       "__V[RankP]": 1,
+       "__V[RowNoM]": 4,
+       "__V[WinP]": 20,
+       "__V[IdxP]": 25,
+       "__V[LkInf2]": 30,
+       "__V[LkNone]": null,
+       "__V[LkTfull]": 15,
+       "__V[LkTnone]": 144,
+       "__V[Order2]": 3,
+       "__V[RunLP]": 20,
+       "__V[Run1]": 20,
+       "__V[RunM1]": 20,
+       "__V[RunReg]": 20,
+       "__V[CollAllT]": 144,
+       "__V[LvlY]": 1,
+       "__V[Year]": 2021,
+       "__V[Region]": "South",
+       "__V[T1]": false,
+       "__V[Sum of Amount]": 20,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 53,
+       "__V[Coll]": 144,
+       "__V[RunHP]": 3,
+       "__V[RunYear]": 3,
+       "__V[Lvl]": 1,
+       "__V[Prev]": 15,
+       "__V[LkYR]": 4,
+       "__V[OffP]": 20,
+       "__V[RankP]": 3,
+       "__V[RowNoM]": 5,
+       "__V[WinP]": 23,
+       "__V[IdxP]": 25,
+       "__V[LkInf2]": 30,
+       "__V[LkNone]": null,
+       "__V[LkTfull]": 15,
+       "__V[LkTnone]": 144,
+       "__V[Order2]": 25,
+       "__V[RunLP]": 3,
+       "__V[Run1]": 3,
+       "__V[RunM1]": 3,
+       "__V[RunReg]": 3,
+       "__V[CollAllT]": 144,
+       "__V[LvlY]": 1,
+       "__V[Year]": 2022,
+       "__V[Region]": "South",
+       "__V[T1]": false,
+       "__V[Sum of Amount]": 3,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 94,
+       "__V[Coll]": 144,
+       "__V[RunHP]": 25,
+       "__V[RunYear]": 25,
+       "__V[Lvl]": 1,
+       "__V[Prev]": 9,
+       "__V[LkYR]": 4,
+       "__V[OffP]": 3,
+       "__V[RankP]": 1,
+       "__V[RowNoM]": 6,
+       "__V[WinP]": 48,
+       "__V[IdxP]": 25,
+       "__V[LkInf2]": 30,
+       "__V[LkNone]": null,
+       "__V[LkTfull]": 15,
+       "__V[LkTnone]": 144,
+       "__V[Order2]": 6,
+       "__V[RunLP]": 25,
+       "__V[Run1]": 25,
+       "__V[RunM1]": 25,
+       "__V[RunReg]": 25,
+       "__V[CollAllT]": 144,
+       "__V[LvlY]": 1,
+       "__V[Year]": 2023,
+       "__V[Region]": "South",
+       "__V[T1]": false,
+       "__V[Sum of Amount]": 25,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 134,
+       "__V[Coll]": 144,
+       "__V[RunHP]": 6,
+       "__V[RunYear]": 6,
+       "__V[Lvl]": 1,
+       "__V[Prev]": 30,
+       "__V[LkYR]": 4,
+       "__V[OffP]": 25,
+       "__V[RankP]": 3,
+       "__V[RowNoM]": 7,
+       "__V[WinP]": 54,
+       "__V[IdxP]": 25,
+       "__V[LkInf2]": 30,
+       "__V[LkNone]": null,
+       "__V[LkTfull]": 15,
+       "__V[LkTnone]": 144,
+       "__V[Order2]": 7,
+       "__V[RunLP]": 6,
+       "__V[Run1]": 6,
+       "__V[RunM1]": 6,
+       "__V[RunReg]": 6,
+       "__V[CollAllT]": 144,
+       "__V[LvlY]": 1,
+       "__V[Year]": 2024,
+       "__V[Region]": "South",
+       "__V[T1]": false,
+       "__V[Sum of Amount]": 6,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 60,
+       "__V[Coll]": 144,
+       "__V[RunHP]": 7,
+       "__V[RunYear]": 7,
+       "__V[Lvl]": 1,
+       "__V[Prev]": 3,
+       "__V[LkYR]": 4,
+       "__V[OffP]": null,
+       "__V[RankP]": 2,
+       "__V[RowNoM]": 1,
+       "__V[WinP]": 7,
+       "__V[IdxP]": 10,
+       "__V[LkInf2]": 30,
+       "__V[LkNone]": null,
+       "__V[LkTfull]": 15,
+       "__V[LkTnone]": 144,
+       "__V[Order2]": 4,
+       "__V[RunLP]": 7,
+       "__V[Run1]": 7,
+       "__V[RunM1]": 7,
+       "__V[RunReg]": 7,
+       "__V[CollAllT]": 144,
+       "__V[LvlY]": 1,
+       "__V[Year]": 2022,
+       "__V[Region]": "West",
+       "__V[T1]": false,
+       "__V[Sum of Amount]": 7,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 98,
+       "__V[Coll]": 144,
+       "__V[RunHP]": 4,
+       "__V[RunYear]": 4,
+       "__V[Lvl]": 1,
+       "__V[Prev]": 25,
+       "__V[LkYR]": 4,
+       "__V[OffP]": 7,
+       "__V[RankP]": 3,
+       "__V[RowNoM]": 2,
+       "__V[WinP]": 11,
+       "__V[IdxP]": 10,
+       "__V[LkInf2]": 30,
+       "__V[LkNone]": null,
+       "__V[LkTfull]": 15,
+       "__V[LkTnone]": 144,
+       "__V[Order2]": 10,
+       "__V[RunLP]": 4,
+       "__V[Run1]": 4,
+       "__V[RunM1]": 4,
+       "__V[RunReg]": 4,
+       "__V[CollAllT]": 144,
+       "__V[LvlY]": 1,
+       "__V[Year]": 2023,
+       "__V[Region]": "West",
+       "__V[T1]": false,
+       "__V[Sum of Amount]": 4,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 144,
+       "__V[Coll]": 144,
+       "__V[RunHP]": 10,
+       "__V[RunYear]": 10,
+       "__V[Lvl]": 1,
+       "__V[Prev]": 6,
+       "__V[LkYR]": 4,
+       "__V[OffP]": 4,
+       "__V[RankP]": 2,
+       "__V[RowNoM]": 3,
+       "__V[WinP]": 21,
+       "__V[IdxP]": 10,
+       "__V[LkInf2]": 30,
+       "__V[LkNone]": null,
+       "__V[LkTfull]": 15,
+       "__V[LkTnone]": 144,
+       "__V[Order2]": null,
+       "__V[RunLP]": 10,
+       "__V[Run1]": 10,
+       "__V[RunM1]": 10,
+       "__V[RunReg]": 10,
+       "__V[CollAllT]": 144,
+       "__V[LvlY]": 1,
+       "__V[Year]": 2024,
+       "__V[Region]": "West",
+       "__V[T1]": false,
+       "__V[Sum of Amount]": 10,
+       "__V[IsDensifiedRow]": false
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "tr-table/LkY",
+   "visual_type": "tableEx",
+   "fields": [
+    {
+     "role": "Values",
+     "field": "Sales[Year]"
+    },
+    {
+     "role": "Values",
+     "field": "Sales[Region]"
+    },
+    {
+     "role": "Values",
+     "field": "Sum(Sales[Amount])"
+    }
+   ],
+   "keys": [
+    "Year",
+    "Region"
+   ],
+   "calculations": [
+    [
+     "LkY",
+     "LOOKUP([Sum of Amount], [Year], 2022)"
+    ]
+   ],
+   "query": "DEFINE\nVAR __Core = SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(ROLLUPGROUP(Sales[Year], Sales[Region]), \"T1\"), \"Sum of Amount\", SUM(Sales[Amount]))\nVAR __In = SELECTCOLUMNS(__Core, \"Year\", Sales[Year], \"Region\", Sales[Region], \"T1\", [T1], \"Sum of Amount\", [Sum of Amount])\nTABLE '__V' = __In WITH VISUAL SHAPE AXIS rows GROUP [Year], [Region] TOTAL [T1] ORDER BY [Year] ASC, [Region] ASC DENSIFY \"IsDensifiedRow\"\nCOLUMN '__V'[LkY] = LOOKUP([Sum of Amount], [Year], 2022)\nEVALUATE '__V'",
+   "model": "trend",
+   "ordered": false,
+   "engine_version": "2.160.1233.0",
+   "recorded": "2026-12-10",
+   "error": true
+  },
+  {
+   "id": "tr-table/LkInf",
+   "visual_type": "tableEx",
+   "fields": [
+    {
+     "role": "Values",
+     "field": "Sales[Year]"
+    },
+    {
+     "role": "Values",
+     "field": "Sales[Region]"
+    },
+    {
+     "role": "Values",
+     "field": "Sum(Sales[Amount])"
+    }
+   ],
+   "keys": [
+    "Year",
+    "Region"
+   ],
+   "calculations": [
+    [
+     "LkInf",
+     "LOOKUP([Sum of Amount], [Year], 2024, INFERRED)"
+    ]
+   ],
+   "query": "DEFINE\nVAR __Core = SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(ROLLUPGROUP(Sales[Year], Sales[Region]), \"T1\"), \"Sum of Amount\", SUM(Sales[Amount]))\nVAR __In = SELECTCOLUMNS(__Core, \"Year\", Sales[Year], \"Region\", Sales[Region], \"T1\", [T1], \"Sum of Amount\", [Sum of Amount])\nTABLE '__V' = __In WITH VISUAL SHAPE AXIS rows GROUP [Year], [Region] TOTAL [T1] ORDER BY [Year] ASC, [Region] ASC DENSIFY \"IsDensifiedRow\"\nCOLUMN '__V'[LkInf] = LOOKUP([Sum of Amount], [Year], 2024, INFERRED)\nEVALUATE '__V'",
+   "model": "trend",
+   "ordered": false,
+   "engine_version": "2.160.1233.0",
+   "recorded": "2026-12-10",
+   "error": true
+  },
+  {
+   "id": "tr-table/LkT",
+   "visual_type": "tableEx",
+   "fields": [
+    {
+     "role": "Values",
+     "field": "Sales[Year]"
+    },
+    {
+     "role": "Values",
+     "field": "Sales[Region]"
+    },
+    {
+     "role": "Values",
+     "field": "Sum(Sales[Amount])"
+    }
+   ],
+   "keys": [
+    "Year",
+    "Region"
+   ],
+   "calculations": [
+    [
+     "LkT",
+     "LOOKUPWITHTOTALS([Sum of Amount], [Region], \"North\")"
+    ]
+   ],
+   "query": "DEFINE\nVAR __Core = SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(ROLLUPGROUP(Sales[Year], Sales[Region]), \"T1\"), \"Sum of Amount\", SUM(Sales[Amount]))\nVAR __In = SELECTCOLUMNS(__Core, \"Year\", Sales[Year], \"Region\", Sales[Region], \"T1\", [T1], \"Sum of Amount\", [Sum of Amount])\nTABLE '__V' = __In WITH VISUAL SHAPE AXIS rows GROUP [Year], [Region] TOTAL [T1] ORDER BY [Year] ASC, [Region] ASC DENSIFY \"IsDensifiedRow\"\nCOLUMN '__V'[LkT] = LOOKUPWITHTOTALS([Sum of Amount], [Region], \"North\")\nEVALUATE '__V'",
+   "model": "trend",
+   "ordered": false,
+   "engine_version": "2.160.1233.0",
+   "recorded": "2026-12-10",
+   "error": true
+  },
+  {
+   "id": "tr-table/OffMB",
+   "visual_type": "tableEx",
+   "fields": [
+    {
+     "role": "Values",
+     "field": "Sales[Year]"
+    },
+    {
+     "role": "Values",
+     "field": "Sales[Region]"
+    },
+    {
+     "role": "Values",
+     "field": "Sum(Sales[Amount])"
+    }
+   ],
+   "keys": [
+    "Year",
+    "Region"
+   ],
+   "calculations": [
+    [
+     "OffMB",
+     "CALCULATE([Sum of Amount], OFFSET(-1, ROWS, ORDERBY([Year], ASC, [Region], ASC), MATCHBY([Year], [Region])))"
+    ]
+   ],
+   "query": "DEFINE\nVAR __Core = SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(ROLLUPGROUP(Sales[Year], Sales[Region]), \"T1\"), \"Sum of Amount\", SUM(Sales[Amount]))\nVAR __In = SELECTCOLUMNS(__Core, \"Year\", Sales[Year], \"Region\", Sales[Region], \"T1\", [T1], \"Sum of Amount\", [Sum of Amount])\nTABLE '__V' = __In WITH VISUAL SHAPE AXIS rows GROUP [Year], [Region] TOTAL [T1] ORDER BY [Year] ASC, [Region] ASC DENSIFY \"IsDensifiedRow\"\nCOLUMN '__V'[OffMB] = CALCULATE([Sum of Amount], OFFSET(-1, ROWS, ORDERBY([Year], ASC, [Region], ASC), MATCHBY([Year], [Region])))\nEVALUATE '__V'",
+   "model": "trend",
+   "ordered": false,
+   "engine_version": "2.160.1233.0",
+   "recorded": "2026-12-10",
+   "error": true
+  },
+  {
+   "id": "tr-table/PrevMB",
+   "visual_type": "tableEx",
+   "fields": [
+    {
+     "role": "Values",
+     "field": "Sales[Year]"
+    },
+    {
+     "role": "Values",
+     "field": "Sales[Region]"
+    },
+    {
+     "role": "Values",
+     "field": "Sum(Sales[Amount])"
+    }
+   ],
+   "keys": [
+    "Year",
+    "Region"
+   ],
+   "calculations": [
+    [
+     "PrevMB",
+     "CALCULATE([Sum of Amount], OFFSET(-1, ROWS, MATCHBY([Year], [Region])))"
+    ]
+   ],
+   "query": "DEFINE\nVAR __Core = SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(ROLLUPGROUP(Sales[Year], Sales[Region]), \"T1\"), \"Sum of Amount\", SUM(Sales[Amount]))\nVAR __In = SELECTCOLUMNS(__Core, \"Year\", Sales[Year], \"Region\", Sales[Region], \"T1\", [T1], \"Sum of Amount\", [Sum of Amount])\nTABLE '__V' = __In WITH VISUAL SHAPE AXIS rows GROUP [Year], [Region] TOTAL [T1] ORDER BY [Year] ASC, [Region] ASC DENSIFY \"IsDensifiedRow\"\nCOLUMN '__V'[PrevMB] = CALCULATE([Sum of Amount], OFFSET(-1, ROWS, MATCHBY([Year], [Region])))\nEVALUATE '__V'",
+   "model": "trend",
+   "ordered": false,
+   "engine_version": "2.160.1233.0",
+   "recorded": "2026-12-10",
+   "error": true
+  },
+  {
+   "id": "tr-table/Exp",
+   "visual_type": "tableEx",
+   "fields": [
+    {
+     "role": "Values",
+     "field": "Sales[Year]"
+    },
+    {
+     "role": "Values",
+     "field": "Sales[Region]"
+    },
+    {
+     "role": "Values",
+     "field": "Sum(Sales[Amount])"
+    }
+   ],
+   "keys": [
+    "Year",
+    "Region"
+   ],
+   "calculations": [
+    [
+     "Exp",
+     "EXPAND([Sum of Amount], ROWS)"
+    ]
+   ],
+   "query": "DEFINE\nVAR __Core = SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(ROLLUPGROUP(Sales[Year], Sales[Region]), \"T1\"), \"Sum of Amount\", SUM(Sales[Amount]))\nVAR __In = SELECTCOLUMNS(__Core, \"Year\", Sales[Year], \"Region\", Sales[Region], \"T1\", [T1], \"Sum of Amount\", [Sum of Amount])\nTABLE '__V' = __In WITH VISUAL SHAPE AXIS rows GROUP [Year], [Region] TOTAL [T1] ORDER BY [Year] ASC, [Region] ASC DENSIFY \"IsDensifiedRow\"\nCOLUMN '__V'[Exp] = EXPAND([Sum of Amount], ROWS)\nEVALUATE '__V'",
+   "model": "trend",
+   "ordered": false,
+   "engine_version": "2.160.1233.0",
+   "recorded": "2026-12-10",
+   "error": true
+  },
+  {
+   "id": "tr-table/PBm",
+   "visual_type": "tableEx",
+   "fields": [
+    {
+     "role": "Values",
+     "field": "Sales[Year]"
+    },
+    {
+     "role": "Values",
+     "field": "Sales[Region]"
+    },
+    {
+     "role": "Values",
+     "field": "Sum(Sales[Amount])"
+    }
+   ],
+   "keys": [
+    "Year",
+    "Region"
+   ],
+   "calculations": [
+    [
+     "PBm",
+     "RANK(DENSE, ROWS, ORDERBY([Year]), DEFAULT, PARTITIONBY([Sum of Amount]))"
+    ]
+   ],
+   "query": "DEFINE\nVAR __Core = SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(ROLLUPGROUP(Sales[Year], Sales[Region]), \"T1\"), \"Sum of Amount\", SUM(Sales[Amount]))\nVAR __In = SELECTCOLUMNS(__Core, \"Year\", Sales[Year], \"Region\", Sales[Region], \"T1\", [T1], \"Sum of Amount\", [Sum of Amount])\nTABLE '__V' = __In WITH VISUAL SHAPE AXIS rows GROUP [Year], [Region] TOTAL [T1] ORDER BY [Year] ASC, [Region] ASC DENSIFY \"IsDensifiedRow\"\nCOLUMN '__V'[PBm] = RANK(DENSE, ROWS, ORDERBY([Year]), DEFAULT, PARTITIONBY([Sum of Amount]))\nEVALUATE '__V'",
+   "model": "trend",
+   "ordered": false,
+   "engine_version": "2.160.1233.0",
+   "recorded": "2026-12-10",
+   "error": true
+  },
+  {
+   "id": "tr-table/Mod0",
+   "visual_type": "tableEx",
+   "fields": [
+    {
+     "role": "Values",
+     "field": "Sales[Year]"
+    },
+    {
+     "role": "Values",
+     "field": "Sales[Region]"
+    },
+    {
+     "role": "Values",
+     "field": "Sum(Sales[Amount])"
+    }
+   ],
+   "keys": [
+    "Year",
+    "Region"
+   ],
+   "calculations": [
+    [
+     "Mod0",
+     "MOD(5, 0)"
+    ]
+   ],
+   "query": "DEFINE\nVAR __Core = SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(ROLLUPGROUP(Sales[Year], Sales[Region]), \"T1\"), \"Sum of Amount\", SUM(Sales[Amount]))\nVAR __In = SELECTCOLUMNS(__Core, \"Year\", Sales[Year], \"Region\", Sales[Region], \"T1\", [T1], \"Sum of Amount\", [Sum of Amount])\nTABLE '__V' = __In WITH VISUAL SHAPE AXIS rows GROUP [Year], [Region] TOTAL [T1] ORDER BY [Year] ASC, [Region] ASC DENSIFY \"IsDensifiedRow\"\nCOLUMN '__V'[Mod0] = MOD(5, 0)\nEVALUATE '__V'",
+   "model": "trend",
+   "ordered": false,
+   "engine_version": "2.160.1233.0",
+   "recorded": "2026-12-10",
+   "error": true
+  },
+  {
+   "id": "tr-matrix",
+   "visual_type": "pivotTable",
+   "fields": [
+    {
+     "role": "Rows",
+     "field": "Sales[Year]"
+    },
+    {
+     "role": "Columns",
+     "field": "Sales[Region]"
+    },
+    {
+     "role": "Values",
+     "field": "Sum(Sales[Amount])"
+    }
+   ],
+   "keys": [
+    "Year",
+    "Region"
+   ],
+   "calculations": [
+    [
+     "LkR",
+     "LOOKUP([Sum of Amount], [Region], \"North\")"
+    ],
+    [
+     "LkMT",
+     "LOOKUPWITHTOTALS([Sum of Amount], [Year], 2021)"
+    ],
+    [
+     "LkYR",
+     "LOOKUP([Sum of Amount], [Year], 2022, [Region], \"South\")"
+    ],
+    [
+     "LkInf",
+     "LOOKUP([Sum of Amount], [Region], \"West\", INFERRED)"
+    ],
+    [
+     "OffCols",
+     "CALCULATE([Sum of Amount], OFFSET(1, COLUMNS, ORDERBY([Region], DESC)))"
+    ],
+    [
+     "RankCols",
+     "RANK(SKIP, COLUMNS, ORDERBY([Sum of Amount], DESC))"
+    ],
+    [
+     "RankBlF",
+     "RANK(DENSE, ROWS, ORDERBY([Sum of Amount], ASC), FIRST)"
+    ],
+    [
+     "RankBlL",
+     "RANK(DENSE, ROWS, ORDERBY([Sum of Amount], ASC), LAST)"
+    ],
+    [
+     "RankBlD",
+     "RANK(DENSE, ROWS, ORDERBY([Sum of Amount], ASC), DEFAULT)"
+    ],
+    [
+     "RowNoRC",
+     "ROWNUMBER(ROWS COLUMNS)"
+    ],
+    [
+     "WinPC",
+     "SUMX(WINDOW(-1, REL, 0, REL, COLUMNS, PARTITIONBY([Region])), [Sum of Amount])"
+    ],
+    [
+     "WinPR",
+     "SUMX(WINDOW(-1, REL, 0, REL, ROWS COLUMNS, PARTITIONBY([Region])), [Sum of Amount])"
+    ],
+    [
+     "LkNone",
+     "LOOKUP([Sum of Amount], [Year], 2030)"
+    ],
+    [
+     "OBc",
+     "RANK(DENSE, ROWS, ORDERBY([Region], DESC))"
+    ],
+    [
+     "OBc2",
+     "CALCULATE([Sum of Amount], OFFSET(-1, ROWS, ORDERBY([Region], ASC, [Year], DESC)))"
+    ]
+   ],
+   "query": "DEFINE\nVAR __Core = SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Sales[Year], \"T1\"), ROLLUPADDISSUBTOTAL(Sales[Region], \"T2\"), \"Sum of Amount\", SUM(Sales[Amount]))\nVAR __In = SELECTCOLUMNS(__Core, \"Year\", Sales[Year], \"Region\", Sales[Region], \"T1\", [T1], \"T2\", [T2], \"Sum of Amount\", [Sum of Amount])\nTABLE '__V' = __In WITH VISUAL SHAPE AXIS rows GROUP [Year] TOTAL [T1] ORDER BY [Year] ASC AXIS columns GROUP [Region] TOTAL [T2] ORDER BY [Region] ASC DENSIFY \"IsDensifiedRow\"\nCOLUMN '__V'[LkR] = LOOKUP([Sum of Amount], [Region], \"North\")\nCOLUMN '__V'[LkMT] = LOOKUPWITHTOTALS([Sum of Amount], [Year], 2021)\nCOLUMN '__V'[LkYR] = LOOKUP([Sum of Amount], [Year], 2022, [Region], \"South\")\nCOLUMN '__V'[LkInf] = LOOKUP([Sum of Amount], [Region], \"West\", INFERRED)\nCOLUMN '__V'[OffCols] = CALCULATE([Sum of Amount], OFFSET(1, COLUMNS, ORDERBY([Region], DESC)))\nCOLUMN '__V'[RankCols] = RANK(SKIP, COLUMNS, ORDERBY([Sum of Amount], DESC))\nCOLUMN '__V'[RankBlF] = RANK(DENSE, ROWS, ORDERBY([Sum of Amount], ASC), FIRST)\nCOLUMN '__V'[RankBlL] = RANK(DENSE, ROWS, ORDERBY([Sum of Amount], ASC), LAST)\nCOLUMN '__V'[RankBlD] = RANK(DENSE, ROWS, ORDERBY([Sum of Amount], ASC), DEFAULT)\nCOLUMN '__V'[RowNoRC] = ROWNUMBER(ROWS COLUMNS)\nCOLUMN '__V'[WinPC] = SUMX(WINDOW(-1, REL, 0, REL, COLUMNS, PARTITIONBY([Region])), [Sum of Amount])\nCOLUMN '__V'[WinPR] = SUMX(WINDOW(-1, REL, 0, REL, ROWS COLUMNS, PARTITIONBY([Region])), [Sum of Amount])\nCOLUMN '__V'[LkNone] = LOOKUP([Sum of Amount], [Year], 2030)\nCOLUMN '__V'[OBc] = RANK(DENSE, ROWS, ORDERBY([Region], DESC))\nCOLUMN '__V'[OBc2] = CALCULATE([Sum of Amount], OFFSET(-1, ROWS, ORDERBY([Region], ASC, [Year], DESC)))\nEVALUATE '__V'",
+   "model": "trend",
+   "ordered": false,
+   "engine_version": "2.160.1233.0",
+   "recorded": "2026-12-10",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "__V[LkR]",
+       "type": "double"
+      },
+      {
+       "name": "__V[LkMT]",
+       "type": "double"
+      },
+      {
+       "name": "__V[LkYR]",
+       "type": "double"
+      },
+      {
+       "name": "__V[LkInf]",
+       "type": "double"
+      },
+      {
+       "name": "__V[OffCols]",
+       "type": "double"
+      },
+      {
+       "name": "__V[RankCols]",
+       "type": "int64"
+      },
+      {
+       "name": "__V[RankBlF]",
+       "type": "int64"
+      },
+      {
+       "name": "__V[RankBlL]",
+       "type": "int64"
+      },
+      {
+       "name": "__V[RankBlD]",
+       "type": "int64"
+      },
+      {
+       "name": "__V[RowNoRC]",
+       "type": "int64"
+      },
+      {
+       "name": "__V[WinPC]",
+       "type": "double"
+      },
+      {
+       "name": "__V[WinPR]",
+       "type": "double"
+      },
+      {
+       "name": "__V[LkNone]",
+       "type": "double"
+      },
+      {
+       "name": "__V[OBc]",
+       "type": "int64"
+      },
+      {
+       "name": "__V[OBc2]",
+       "type": "double"
+      },
+      {
+       "name": "__V[Year]",
+       "type": "int64"
+      },
+      {
+       "name": "__V[Region]",
+       "type": "string"
+      },
+      {
+       "name": "__V[T1]",
+       "type": "boolean"
+      },
+      {
+       "name": "__V[T2]",
+       "type": "boolean"
+      },
+      {
+       "name": "__V[Sum of Amount]",
+       "type": "double"
+      },
+      {
+       "name": "__V[IsDensifiedRow]",
+       "type": "boolean"
+      }
+     ],
+     "rows": [
+      {
+       "__V[LkR]": 69,
+       "__V[LkMT]": 35,
+       "__V[LkYR]": 3,
+       "__V[LkInf]": 21,
+       "__V[OffCols]": null,
+       "__V[RankCols]": 1,
+       "__V[RankBlF]": 1,
+       "__V[RankBlL]": 1,
+       "__V[RankBlD]": 1,
+       "__V[RowNoRC]": 1,
+       "__V[WinPC]": 144,
+       "__V[WinPR]": 144,
+       "__V[LkNone]": null,
+       "__V[OBc]": 1,
+       "__V[OBc2]": null,
+       "__V[Year]": null,
+       "__V[Region]": null,
+       "__V[T1]": true,
+       "__V[T2]": true,
+       "__V[Sum of Amount]": 144,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[LkR]": 15,
+       "__V[LkMT]": 35,
+       "__V[LkYR]": 3,
+       "__V[LkInf]": null,
+       "__V[OffCols]": null,
+       "__V[RankCols]": 1,
+       "__V[RankBlF]": 2,
+       "__V[RankBlL]": 2,
+       "__V[RankBlD]": 2,
+       "__V[RowNoRC]": 1,
+       "__V[WinPC]": 35,
+       "__V[WinPR]": 35,
+       "__V[LkNone]": null,
+       "__V[OBc]": 1,
+       "__V[OBc2]": 25,
+       "__V[Year]": 2021,
+       "__V[Region]": null,
+       "__V[T1]": false,
+       "__V[T2]": true,
+       "__V[Sum of Amount]": 35,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[LkR]": 15,
+       "__V[LkMT]": 35,
+       "__V[LkYR]": 3,
+       "__V[LkInf]": 7,
+       "__V[OffCols]": null,
+       "__V[RankCols]": 1,
+       "__V[RankBlF]": 1,
+       "__V[RankBlL]": 1,
+       "__V[RankBlD]": 1,
+       "__V[RowNoRC]": 2,
+       "__V[WinPC]": 25,
+       "__V[WinPR]": 60,
+       "__V[LkNone]": null,
+       "__V[OBc]": 1,
+       "__V[OBc2]": 38,
+       "__V[Year]": 2022,
+       "__V[Region]": null,
+       "__V[T1]": false,
+       "__V[T2]": true,
+       "__V[Sum of Amount]": 25,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[LkR]": 9,
+       "__V[LkMT]": 35,
+       "__V[LkYR]": 3,
+       "__V[LkInf]": 4,
+       "__V[OffCols]": null,
+       "__V[RankCols]": 1,
+       "__V[RankBlF]": 3,
+       "__V[RankBlL]": 3,
+       "__V[RankBlD]": 3,
+       "__V[RowNoRC]": 3,
+       "__V[WinPC]": 38,
+       "__V[WinPR]": 63,
+       "__V[LkNone]": null,
+       "__V[OBc]": 1,
+       "__V[OBc2]": 46,
+       "__V[Year]": 2023,
+       "__V[Region]": null,
+       "__V[T1]": false,
+       "__V[T2]": true,
+       "__V[Sum of Amount]": 38,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[LkR]": 30,
+       "__V[LkMT]": 35,
+       "__V[LkYR]": 3,
+       "__V[LkInf]": 10,
+       "__V[OffCols]": null,
+       "__V[RankCols]": 1,
+       "__V[RankBlF]": 4,
+       "__V[RankBlL]": 4,
+       "__V[RankBlD]": 4,
+       "__V[RowNoRC]": 4,
+       "__V[WinPC]": 46,
+       "__V[WinPR]": 84,
+       "__V[LkNone]": null,
+       "__V[OBc]": 1,
+       "__V[OBc2]": null,
+       "__V[Year]": 2024,
+       "__V[Region]": null,
+       "__V[T1]": false,
+       "__V[T2]": true,
+       "__V[Sum of Amount]": 46,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[LkR]": 69,
+       "__V[LkMT]": 35,
+       "__V[LkYR]": 3,
+       "__V[LkInf]": 21,
+       "__V[OffCols]": null,
+       "__V[RankCols]": 1,
+       "__V[RankBlF]": 1,
+       "__V[RankBlL]": 1,
+       "__V[RankBlD]": 1,
+       "__V[RowNoRC]": 1,
+       "__V[WinPC]": 69,
+       "__V[WinPR]": 69,
+       "__V[LkNone]": null,
+       "__V[OBc]": 1,
+       "__V[OBc2]": null,
+       "__V[Year]": null,
+       "__V[Region]": "North",
+       "__V[T1]": true,
+       "__V[T2]": false,
+       "__V[Sum of Amount]": 69,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[LkR]": 15,
+       "__V[LkMT]": 35,
+       "__V[LkYR]": 3,
+       "__V[LkInf]": null,
+       "__V[OffCols]": null,
+       "__V[RankCols]": 2,
+       "__V[RankBlF]": 2,
+       "__V[RankBlL]": 2,
+       "__V[RankBlD]": 2,
+       "__V[RowNoRC]": 1,
+       "__V[WinPC]": 15,
+       "__V[WinPR]": 15,
+       "__V[LkNone]": null,
+       "__V[OBc]": 1,
+       "__V[OBc2]": 15,
+       "__V[Year]": 2021,
+       "__V[Region]": "North",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[Sum of Amount]": 15,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[LkR]": 15,
+       "__V[LkMT]": 35,
+       "__V[LkYR]": 3,
+       "__V[LkInf]": 7,
+       "__V[OffCols]": null,
+       "__V[RankCols]": 1,
+       "__V[RankBlF]": 2,
+       "__V[RankBlL]": 2,
+       "__V[RankBlD]": 2,
+       "__V[RowNoRC]": 2,
+       "__V[WinPC]": 15,
+       "__V[WinPR]": 30,
+       "__V[LkNone]": null,
+       "__V[OBc]": 1,
+       "__V[OBc2]": 9,
+       "__V[Year]": 2022,
+       "__V[Region]": "North",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[Sum of Amount]": 15,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[LkR]": 9,
+       "__V[LkMT]": 35,
+       "__V[LkYR]": 3,
+       "__V[LkInf]": 4,
+       "__V[OffCols]": null,
+       "__V[RankCols]": 2,
+       "__V[RankBlF]": 1,
+       "__V[RankBlL]": 1,
+       "__V[RankBlD]": 1,
+       "__V[RowNoRC]": 3,
+       "__V[WinPC]": 9,
+       "__V[WinPR]": 24,
+       "__V[LkNone]": null,
+       "__V[OBc]": 1,
+       "__V[OBc2]": 30,
+       "__V[Year]": 2023,
+       "__V[Region]": "North",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[Sum of Amount]": 9,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[LkR]": 30,
+       "__V[LkMT]": 35,
+       "__V[LkYR]": 3,
+       "__V[LkInf]": 10,
+       "__V[OffCols]": null,
+       "__V[RankCols]": 1,
+       "__V[RankBlF]": 3,
+       "__V[RankBlL]": 3,
+       "__V[RankBlD]": 3,
+       "__V[RowNoRC]": 4,
+       "__V[WinPC]": 30,
+       "__V[WinPR]": 39,
+       "__V[LkNone]": null,
+       "__V[OBc]": 1,
+       "__V[OBc2]": null,
+       "__V[Year]": 2024,
+       "__V[Region]": "North",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[Sum of Amount]": 30,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[LkR]": 69,
+       "__V[LkMT]": 35,
+       "__V[LkYR]": 3,
+       "__V[LkInf]": 21,
+       "__V[OffCols]": 69,
+       "__V[RankCols]": 2,
+       "__V[RankBlF]": 1,
+       "__V[RankBlL]": 1,
+       "__V[RankBlD]": 1,
+       "__V[RowNoRC]": 2,
+       "__V[WinPC]": 54,
+       "__V[WinPR]": 54,
+       "__V[LkNone]": null,
+       "__V[OBc]": 1,
+       "__V[OBc2]": null,
+       "__V[Year]": null,
+       "__V[Region]": "South",
+       "__V[T1]": true,
+       "__V[T2]": false,
+       "__V[Sum of Amount]": 54,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[LkR]": 15,
+       "__V[LkMT]": 35,
+       "__V[LkYR]": 3,
+       "__V[LkInf]": null,
+       "__V[OffCols]": 15,
+       "__V[RankCols]": 1,
+       "__V[RankBlF]": 3,
+       "__V[RankBlL]": 3,
+       "__V[RankBlD]": 3,
+       "__V[RowNoRC]": 5,
+       "__V[WinPC]": 20,
+       "__V[WinPR]": 20,
+       "__V[LkNone]": null,
+       "__V[OBc]": 1,
+       "__V[OBc2]": 3,
+       "__V[Year]": 2021,
+       "__V[Region]": "South",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[Sum of Amount]": 20,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[LkR]": 15,
+       "__V[LkMT]": 35,
+       "__V[LkYR]": 3,
+       "__V[LkInf]": 7,
+       "__V[OffCols]": 15,
+       "__V[RankCols]": 3,
+       "__V[RankBlF]": 1,
+       "__V[RankBlL]": 1,
+       "__V[RankBlD]": 1,
+       "__V[RowNoRC]": 6,
+       "__V[WinPC]": 3,
+       "__V[WinPR]": 23,
+       "__V[LkNone]": null,
+       "__V[OBc]": 1,
+       "__V[OBc2]": 25,
+       "__V[Year]": 2022,
+       "__V[Region]": "South",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[Sum of Amount]": 3,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[LkR]": 9,
+       "__V[LkMT]": 35,
+       "__V[LkYR]": 3,
+       "__V[LkInf]": 4,
+       "__V[OffCols]": 9,
+       "__V[RankCols]": 1,
+       "__V[RankBlF]": 4,
+       "__V[RankBlL]": 4,
+       "__V[RankBlD]": 4,
+       "__V[RowNoRC]": 7,
+       "__V[WinPC]": 25,
+       "__V[WinPR]": 28,
+       "__V[LkNone]": null,
+       "__V[OBc]": 1,
+       "__V[OBc2]": 6,
+       "__V[Year]": 2023,
+       "__V[Region]": "South",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[Sum of Amount]": 25,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[LkR]": 30,
+       "__V[LkMT]": 35,
+       "__V[LkYR]": 3,
+       "__V[LkInf]": 10,
+       "__V[OffCols]": 30,
+       "__V[RankCols]": 3,
+       "__V[RankBlF]": 2,
+       "__V[RankBlL]": 2,
+       "__V[RankBlD]": 2,
+       "__V[RowNoRC]": 8,
+       "__V[WinPC]": 6,
+       "__V[WinPR]": 31,
+       "__V[LkNone]": null,
+       "__V[OBc]": 1,
+       "__V[OBc2]": null,
+       "__V[Year]": 2024,
+       "__V[Region]": "South",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[Sum of Amount]": 6,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[LkR]": 69,
+       "__V[LkMT]": 35,
+       "__V[LkYR]": 3,
+       "__V[LkInf]": 21,
+       "__V[OffCols]": 54,
+       "__V[RankCols]": 3,
+       "__V[RankBlF]": 1,
+       "__V[RankBlL]": 1,
+       "__V[RankBlD]": 1,
+       "__V[RowNoRC]": 3,
+       "__V[WinPC]": 21,
+       "__V[WinPR]": 21,
+       "__V[LkNone]": null,
+       "__V[OBc]": 1,
+       "__V[OBc2]": null,
+       "__V[Year]": null,
+       "__V[Region]": "West",
+       "__V[T1]": true,
+       "__V[T2]": false,
+       "__V[Sum of Amount]": 21,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[LkR]": 15,
+       "__V[LkMT]": 35,
+       "__V[LkYR]": 3,
+       "__V[LkInf]": null,
+       "__V[OffCols]": 20,
+       "__V[RankCols]": 3,
+       "__V[RankBlF]": 1,
+       "__V[RankBlL]": 4,
+       "__V[RankBlD]": 1,
+       "__V[RowNoRC]": 9,
+       "__V[WinPC]": null,
+       "__V[WinPR]": null,
+       "__V[LkNone]": null,
+       "__V[OBc]": 1,
+       "__V[OBc2]": 7,
+       "__V[Year]": 2021,
+       "__V[Region]": "West",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[Sum of Amount]": null,
+       "__V[IsDensifiedRow]": true
+      },
+      {
+       "__V[LkR]": 15,
+       "__V[LkMT]": 35,
+       "__V[LkYR]": 3,
+       "__V[LkInf]": 7,
+       "__V[OffCols]": 3,
+       "__V[RankCols]": 2,
+       "__V[RankBlF]": 3,
+       "__V[RankBlL]": 2,
+       "__V[RankBlD]": 3,
+       "__V[RowNoRC]": 10,
+       "__V[WinPC]": 7,
+       "__V[WinPR]": 7,
+       "__V[LkNone]": null,
+       "__V[OBc]": 1,
+       "__V[OBc2]": 4,
+       "__V[Year]": 2022,
+       "__V[Region]": "West",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[Sum of Amount]": 7,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[LkR]": 9,
+       "__V[LkMT]": 35,
+       "__V[LkYR]": 3,
+       "__V[LkInf]": 4,
+       "__V[OffCols]": 25,
+       "__V[RankCols]": 3,
+       "__V[RankBlF]": 2,
+       "__V[RankBlL]": 1,
+       "__V[RankBlD]": 2,
+       "__V[RowNoRC]": 11,
+       "__V[WinPC]": 4,
+       "__V[WinPR]": 11,
+       "__V[LkNone]": null,
+       "__V[OBc]": 1,
+       "__V[OBc2]": 10,
+       "__V[Year]": 2023,
+       "__V[Region]": "West",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[Sum of Amount]": 4,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[LkR]": 30,
+       "__V[LkMT]": 35,
+       "__V[LkYR]": 3,
+       "__V[LkInf]": 10,
+       "__V[OffCols]": 6,
+       "__V[RankCols]": 2,
+       "__V[RankBlF]": 4,
+       "__V[RankBlL]": 3,
+       "__V[RankBlD]": 4,
+       "__V[RowNoRC]": 12,
+       "__V[WinPC]": 10,
+       "__V[WinPR]": 14,
+       "__V[LkNone]": null,
+       "__V[OBc]": 1,
+       "__V[OBc2]": null,
+       "__V[Year]": 2024,
+       "__V[Region]": "West",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[Sum of Amount]": 10,
+       "__V[IsDensifiedRow]": false
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "tr-matrix/OffMB",
+   "visual_type": "pivotTable",
+   "fields": [
+    {
+     "role": "Rows",
+     "field": "Sales[Year]"
+    },
+    {
+     "role": "Columns",
+     "field": "Sales[Region]"
+    },
+    {
+     "role": "Values",
+     "field": "Sum(Sales[Amount])"
+    }
+   ],
+   "keys": [
+    "Year",
+    "Region"
+   ],
+   "calculations": [
+    [
+     "OffMB",
+     "CALCULATE([Sum of Amount], OFFSET(-1, ROWS, MATCHBY([Year])))"
+    ]
+   ],
+   "query": "DEFINE\nVAR __Core = SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Sales[Year], \"T1\"), ROLLUPADDISSUBTOTAL(Sales[Region], \"T2\"), \"Sum of Amount\", SUM(Sales[Amount]))\nVAR __In = SELECTCOLUMNS(__Core, \"Year\", Sales[Year], \"Region\", Sales[Region], \"T1\", [T1], \"T2\", [T2], \"Sum of Amount\", [Sum of Amount])\nTABLE '__V' = __In WITH VISUAL SHAPE AXIS rows GROUP [Year] TOTAL [T1] ORDER BY [Year] ASC AXIS columns GROUP [Region] TOTAL [T2] ORDER BY [Region] ASC DENSIFY \"IsDensifiedRow\"\nCOLUMN '__V'[OffMB] = CALCULATE([Sum of Amount], OFFSET(-1, ROWS, MATCHBY([Year])))\nEVALUATE '__V'",
+   "model": "trend",
+   "ordered": false,
+   "engine_version": "2.160.1233.0",
+   "recorded": "2026-12-10",
+   "error": true
+  },
+  {
+   "id": "tr-matrix/WinPM",
+   "visual_type": "pivotTable",
+   "fields": [
+    {
+     "role": "Rows",
+     "field": "Sales[Year]"
+    },
+    {
+     "role": "Columns",
+     "field": "Sales[Region]"
+    },
+    {
+     "role": "Values",
+     "field": "Sum(Sales[Amount])"
+    }
+   ],
+   "keys": [
+    "Year",
+    "Region"
+   ],
+   "calculations": [
+    [
+     "WinPM",
+     "SUMX(WINDOW(-1, REL, 0, REL, ROWS, PARTITIONBY([Region])), [Sum of Amount])"
+    ]
+   ],
+   "query": "DEFINE\nVAR __Core = SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Sales[Year], \"T1\"), ROLLUPADDISSUBTOTAL(Sales[Region], \"T2\"), \"Sum of Amount\", SUM(Sales[Amount]))\nVAR __In = SELECTCOLUMNS(__Core, \"Year\", Sales[Year], \"Region\", Sales[Region], \"T1\", [T1], \"T2\", [T2], \"Sum of Amount\", [Sum of Amount])\nTABLE '__V' = __In WITH VISUAL SHAPE AXIS rows GROUP [Year] TOTAL [T1] ORDER BY [Year] ASC AXIS columns GROUP [Region] TOTAL [T2] ORDER BY [Region] ASC DENSIFY \"IsDensifiedRow\"\nCOLUMN '__V'[WinPM] = SUMX(WINDOW(-1, REL, 0, REL, ROWS, PARTITIONBY([Region])), [Sum of Amount])\nEVALUATE '__V'",
+   "model": "trend",
+   "ordered": false,
+   "engine_version": "2.160.1233.0",
+   "recorded": "2026-12-10",
+   "error": true
+  },
+  {
+   "id": "tr-matrix/OffMBRC",
+   "visual_type": "pivotTable",
+   "fields": [
+    {
+     "role": "Rows",
+     "field": "Sales[Year]"
+    },
+    {
+     "role": "Columns",
+     "field": "Sales[Region]"
+    },
+    {
+     "role": "Values",
+     "field": "Sum(Sales[Amount])"
+    }
+   ],
+   "keys": [
+    "Year",
+    "Region"
+   ],
+   "calculations": [
+    [
+     "OffMBRC",
+     "CALCULATE([Sum of Amount], OFFSET(-1, ROWS COLUMNS, MATCHBY([Year], [Region])))"
+    ]
+   ],
+   "query": "DEFINE\nVAR __Core = SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Sales[Year], \"T1\"), ROLLUPADDISSUBTOTAL(Sales[Region], \"T2\"), \"Sum of Amount\", SUM(Sales[Amount]))\nVAR __In = SELECTCOLUMNS(__Core, \"Year\", Sales[Year], \"Region\", Sales[Region], \"T1\", [T1], \"T2\", [T2], \"Sum of Amount\", [Sum of Amount])\nTABLE '__V' = __In WITH VISUAL SHAPE AXIS rows GROUP [Year] TOTAL [T1] ORDER BY [Year] ASC AXIS columns GROUP [Region] TOTAL [T2] ORDER BY [Region] ASC DENSIFY \"IsDensifiedRow\"\nCOLUMN '__V'[OffMBRC] = CALCULATE([Sum of Amount], OFFSET(-1, ROWS COLUMNS, MATCHBY([Year], [Region])))\nEVALUATE '__V'",
+   "model": "trend",
+   "ordered": false,
+   "engine_version": "2.160.1233.0",
+   "recorded": "2026-12-10",
+   "error": true
+  },
+  {
+   "id": "tr-matrix2",
+   "visual_type": "pivotTable",
+   "fields": [
+    {
+     "role": "Rows",
+     "field": "Sales[Category]"
+    },
+    {
+     "role": "Rows",
+     "field": "Sales[Year]"
+    },
+    {
+     "role": "Values",
+     "field": "Sum(Sales[Amount])"
+    }
+   ],
+   "keys": [
+    "Category",
+    "Year"
+   ],
+   "calculations": [
+    [
+     "RankByCat",
+     "RANK(DENSE, ROWS, ORDERBY([Sum of Amount], DESC), PARTITIONBY([Category]))"
+    ],
+    [
+     "LkCat",
+     "LOOKUP([Sum of Amount], [Category], \"A\")"
+    ],
+    [
+     "LkBoth",
+     "LOOKUP([Sum of Amount], [Category], \"B\", [Year], 2022)"
+    ],
+    [
+     "LkT",
+     "LOOKUPWITHTOTALS([Sum of Amount], [Category], \"A\")"
+    ],
+    [
+     "RunHP",
+     "RUNNINGSUM([Sum of Amount], HIGHESTPARENT)"
+    ],
+    [
+     "RowNo",
+     "ROWNUMBER(ROWS, ORDERBY([Category], DESC, [Year], DESC))"
+    ],
+    [
+     "WinCat",
+     "SUMX(WINDOW(1, ABS, -1, ABS, ROWS, PARTITIONBY([Category])), [Sum of Amount])"
+    ],
+    [
+     "LkInfCY",
+     "LOOKUP([Sum of Amount], [Category], \"A\", [Year], 2023, INFERRED)"
+    ],
+    [
+     "LP",
+     "RUNNINGSUM([Sum of Amount], LOWESTPARENT)"
+    ],
+    [
+     "RM2",
+     "RUNNINGSUM([Sum of Amount], -2)"
+    ],
+    [
+     "R2",
+     "RUNNINGSUM([Sum of Amount], 2)"
+    ],
+    [
+     "RC",
+     "RUNNINGSUM([Sum of Amount], [Category])"
+    ]
+   ],
+   "query": "DEFINE\nVAR __Core = SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Sales[Category], \"T1\"), ROLLUPADDISSUBTOTAL(Sales[Year], \"T2\"), \"Sum of Amount\", SUM(Sales[Amount]))\nVAR __In = SELECTCOLUMNS(__Core, \"Category\", Sales[Category], \"Year\", Sales[Year], \"T1\", [T1], \"T2\", [T2], \"Sum of Amount\", [Sum of Amount])\nTABLE '__V' = __In WITH VISUAL SHAPE AXIS rows GROUP [Category] TOTAL [T1] GROUP [Year] TOTAL [T2] ORDER BY [Category] ASC, [Year] ASC DENSIFY \"IsDensifiedRow\"\nCOLUMN '__V'[RankByCat] = RANK(DENSE, ROWS, ORDERBY([Sum of Amount], DESC), PARTITIONBY([Category]))\nCOLUMN '__V'[LkCat] = LOOKUP([Sum of Amount], [Category], \"A\")\nCOLUMN '__V'[LkBoth] = LOOKUP([Sum of Amount], [Category], \"B\", [Year], 2022)\nCOLUMN '__V'[LkT] = LOOKUPWITHTOTALS([Sum of Amount], [Category], \"A\")\nCOLUMN '__V'[RunHP] = RUNNINGSUM([Sum of Amount], HIGHESTPARENT)\nCOLUMN '__V'[RowNo] = ROWNUMBER(ROWS, ORDERBY([Category], DESC, [Year], DESC))\nCOLUMN '__V'[WinCat] = SUMX(WINDOW(1, ABS, -1, ABS, ROWS, PARTITIONBY([Category])), [Sum of Amount])\nCOLUMN '__V'[LkInfCY] = LOOKUP([Sum of Amount], [Category], \"A\", [Year], 2023, INFERRED)\nCOLUMN '__V'[LP] = RUNNINGSUM([Sum of Amount], LOWESTPARENT)\nCOLUMN '__V'[RM2] = RUNNINGSUM([Sum of Amount], -2)\nCOLUMN '__V'[R2] = RUNNINGSUM([Sum of Amount], 2)\nCOLUMN '__V'[RC] = RUNNINGSUM([Sum of Amount], [Category])\nEVALUATE '__V'",
+   "model": "trend",
+   "ordered": false,
+   "engine_version": "2.160.1233.0",
+   "recorded": "2026-12-10",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "__V[RankByCat]",
+       "type": "int64"
+      },
+      {
+       "name": "__V[LkCat]",
+       "type": "double"
+      },
+      {
+       "name": "__V[LkBoth]",
+       "type": "double"
+      },
+      {
+       "name": "__V[LkT]",
+       "type": "double"
+      },
+      {
+       "name": "__V[RunHP]",
+       "type": "double"
+      },
+      {
+       "name": "__V[RowNo]",
+       "type": "int64"
+      },
+      {
+       "name": "__V[WinCat]",
+       "type": "double"
+      },
+      {
+       "name": "__V[LkInfCY]",
+       "type": "double"
+      },
+      {
+       "name": "__V[LP]",
+       "type": "double"
+      },
+      {
+       "name": "__V[RM2]",
+       "type": "double"
+      },
+      {
+       "name": "__V[R2]",
+       "type": "double"
+      },
+      {
+       "name": "__V[RC]",
+       "type": "double"
+      },
+      {
+       "name": "__V[Category]",
+       "type": "string"
+      },
+      {
+       "name": "__V[Year]",
+       "type": "int64"
+      },
+      {
+       "name": "__V[T1]",
+       "type": "boolean"
+      },
+      {
+       "name": "__V[T2]",
+       "type": "boolean"
+      },
+      {
+       "name": "__V[Sum of Amount]",
+       "type": "double"
+      },
+      {
+       "name": "__V[IsDensifiedRow]",
+       "type": "boolean"
+      }
+     ],
+     "rows": [
+      {
+       "__V[RankByCat]": 1,
+       "__V[LkCat]": 106,
+       "__V[LkBoth]": 10,
+       "__V[LkT]": 106,
+       "__V[RunHP]": 144,
+       "__V[RowNo]": 1,
+       "__V[WinCat]": 144,
+       "__V[LkInfCY]": 29,
+       "__V[LP]": 144,
+       "__V[RM2]": 144,
+       "__V[R2]": 144,
+       "__V[RC]": 144,
+       "__V[Category]": null,
+       "__V[Year]": null,
+       "__V[T1]": true,
+       "__V[T2]": true,
+       "__V[Sum of Amount]": 144,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[RankByCat]": 1,
+       "__V[LkCat]": 106,
+       "__V[LkBoth]": 10,
+       "__V[LkT]": 106,
+       "__V[RunHP]": 106,
+       "__V[RowNo]": 2,
+       "__V[WinCat]": 106,
+       "__V[LkInfCY]": 29,
+       "__V[LP]": 106,
+       "__V[RM2]": 106,
+       "__V[R2]": 106,
+       "__V[RC]": 106,
+       "__V[Category]": "A",
+       "__V[Year]": null,
+       "__V[T1]": false,
+       "__V[T2]": true,
+       "__V[Sum of Amount]": 106,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[RankByCat]": 1,
+       "__V[LkCat]": 106,
+       "__V[LkBoth]": 10,
+       "__V[LkT]": 106,
+       "__V[RunHP]": 38,
+       "__V[RowNo]": 1,
+       "__V[WinCat]": 38,
+       "__V[LkInfCY]": 29,
+       "__V[LP]": 144,
+       "__V[RM2]": 144,
+       "__V[R2]": 38,
+       "__V[RC]": 38,
+       "__V[Category]": "B",
+       "__V[Year]": null,
+       "__V[T1]": false,
+       "__V[T2]": true,
+       "__V[Sum of Amount]": 38,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[RankByCat]": 2,
+       "__V[LkCat]": 30,
+       "__V[LkBoth]": 10,
+       "__V[LkT]": 106,
+       "__V[RunHP]": 30,
+       "__V[RowNo]": 8,
+       "__V[WinCat]": 106,
+       "__V[LkInfCY]": 29,
+       "__V[LP]": 30,
+       "__V[RM2]": 30,
+       "__V[R2]": 30,
+       "__V[RC]": 30,
+       "__V[Category]": "A",
+       "__V[Year]": 2021,
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[Sum of Amount]": 30,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[RankByCat]": 4,
+       "__V[LkCat]": 15,
+       "__V[LkBoth]": 10,
+       "__V[LkT]": 106,
+       "__V[RunHP]": 45,
+       "__V[RowNo]": 7,
+       "__V[WinCat]": 106,
+       "__V[LkInfCY]": 29,
+       "__V[LP]": 45,
+       "__V[RM2]": 45,
+       "__V[R2]": 15,
+       "__V[RC]": 45,
+       "__V[Category]": "A",
+       "__V[Year]": 2022,
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[Sum of Amount]": 15,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[RankByCat]": 3,
+       "__V[LkCat]": 29,
+       "__V[LkBoth]": 10,
+       "__V[LkT]": 106,
+       "__V[RunHP]": 74,
+       "__V[RowNo]": 6,
+       "__V[WinCat]": 106,
+       "__V[LkInfCY]": 29,
+       "__V[LP]": 74,
+       "__V[RM2]": 74,
+       "__V[R2]": 29,
+       "__V[RC]": 74,
+       "__V[Category]": "A",
+       "__V[Year]": 2023,
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[Sum of Amount]": 29,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[RankByCat]": 1,
+       "__V[LkCat]": 32,
+       "__V[LkBoth]": 10,
+       "__V[LkT]": 106,
+       "__V[RunHP]": 106,
+       "__V[RowNo]": 5,
+       "__V[WinCat]": 106,
+       "__V[LkInfCY]": 29,
+       "__V[LP]": 106,
+       "__V[RM2]": 106,
+       "__V[R2]": 32,
+       "__V[RC]": 106,
+       "__V[Category]": "A",
+       "__V[Year]": 2024,
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[Sum of Amount]": 32,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[RankByCat]": 4,
+       "__V[LkCat]": 30,
+       "__V[LkBoth]": 10,
+       "__V[LkT]": 106,
+       "__V[RunHP]": 5,
+       "__V[RowNo]": 4,
+       "__V[WinCat]": 38,
+       "__V[LkInfCY]": 29,
+       "__V[LP]": 5,
+       "__V[RM2]": 5,
+       "__V[R2]": 5,
+       "__V[RC]": 5,
+       "__V[Category]": "B",
+       "__V[Year]": 2021,
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[Sum of Amount]": 5,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[RankByCat]": 2,
+       "__V[LkCat]": 15,
+       "__V[LkBoth]": 10,
+       "__V[LkT]": 106,
+       "__V[RunHP]": 15,
+       "__V[RowNo]": 3,
+       "__V[WinCat]": 38,
+       "__V[LkInfCY]": 29,
+       "__V[LP]": 15,
+       "__V[RM2]": 15,
+       "__V[R2]": 10,
+       "__V[RC]": 15,
+       "__V[Category]": "B",
+       "__V[Year]": 2022,
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[Sum of Amount]": 10,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[RankByCat]": 3,
+       "__V[LkCat]": 29,
+       "__V[LkBoth]": 10,
+       "__V[LkT]": 106,
+       "__V[RunHP]": 24,
+       "__V[RowNo]": 2,
+       "__V[WinCat]": 38,
+       "__V[LkInfCY]": 29,
+       "__V[LP]": 24,
+       "__V[RM2]": 24,
+       "__V[R2]": 9,
+       "__V[RC]": 24,
+       "__V[Category]": "B",
+       "__V[Year]": 2023,
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[Sum of Amount]": 9,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[RankByCat]": 1,
+       "__V[LkCat]": 32,
+       "__V[LkBoth]": 10,
+       "__V[LkT]": 106,
+       "__V[RunHP]": 38,
+       "__V[RowNo]": 1,
+       "__V[WinCat]": 38,
+       "__V[LkInfCY]": 29,
+       "__V[LP]": 38,
+       "__V[RM2]": 38,
+       "__V[R2]": 14,
+       "__V[RC]": 38,
+       "__V[Category]": "B",
+       "__V[Year]": 2024,
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[Sum of Amount]": 14,
+       "__V[IsDensifiedRow]": false
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "tr-matrix2/OffMB2",
+   "visual_type": "pivotTable",
+   "fields": [
+    {
+     "role": "Rows",
+     "field": "Sales[Category]"
+    },
+    {
+     "role": "Rows",
+     "field": "Sales[Year]"
+    },
+    {
+     "role": "Values",
+     "field": "Sum(Sales[Amount])"
+    }
+   ],
+   "keys": [
+    "Category",
+    "Year"
+   ],
+   "calculations": [
+    [
+     "OffMB2",
+     "CALCULATE([Sum of Amount], OFFSET(-1, ROWS, ORDERBY([Year]), PARTITIONBY([Category]), MATCHBY([Category], [Year])))"
+    ]
+   ],
+   "query": "DEFINE\nVAR __Core = SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Sales[Category], \"T1\"), ROLLUPADDISSUBTOTAL(Sales[Year], \"T2\"), \"Sum of Amount\", SUM(Sales[Amount]))\nVAR __In = SELECTCOLUMNS(__Core, \"Category\", Sales[Category], \"Year\", Sales[Year], \"T1\", [T1], \"T2\", [T2], \"Sum of Amount\", [Sum of Amount])\nTABLE '__V' = __In WITH VISUAL SHAPE AXIS rows GROUP [Category] TOTAL [T1] GROUP [Year] TOTAL [T2] ORDER BY [Category] ASC, [Year] ASC DENSIFY \"IsDensifiedRow\"\nCOLUMN '__V'[OffMB2] = CALCULATE([Sum of Amount], OFFSET(-1, ROWS, ORDERBY([Year]), PARTITIONBY([Category]), MATCHBY([Category], [Year])))\nEVALUATE '__V'",
+   "model": "trend",
+   "ordered": false,
+   "engine_version": "2.160.1233.0",
+   "recorded": "2026-12-10",
+   "error": true
+  },
+  {
+   "id": "tr-matrix2/LkInf",
+   "visual_type": "pivotTable",
+   "fields": [
+    {
+     "role": "Rows",
+     "field": "Sales[Category]"
+    },
+    {
+     "role": "Rows",
+     "field": "Sales[Year]"
+    },
+    {
+     "role": "Values",
+     "field": "Sum(Sales[Amount])"
+    }
+   ],
+   "keys": [
+    "Category",
+    "Year"
+   ],
+   "calculations": [
+    [
+     "LkInf",
+     "LOOKUP([Sum of Amount], [Year], 2023, INFERRED)"
+    ]
+   ],
+   "query": "DEFINE\nVAR __Core = SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Sales[Category], \"T1\"), ROLLUPADDISSUBTOTAL(Sales[Year], \"T2\"), \"Sum of Amount\", SUM(Sales[Amount]))\nVAR __In = SELECTCOLUMNS(__Core, \"Category\", Sales[Category], \"Year\", Sales[Year], \"T1\", [T1], \"T2\", [T2], \"Sum of Amount\", [Sum of Amount])\nTABLE '__V' = __In WITH VISUAL SHAPE AXIS rows GROUP [Category] TOTAL [T1] GROUP [Year] TOTAL [T2] ORDER BY [Category] ASC, [Year] ASC DENSIFY \"IsDensifiedRow\"\nCOLUMN '__V'[LkInf] = LOOKUP([Sum of Amount], [Year], 2023, INFERRED)\nEVALUATE '__V'",
+   "model": "trend",
+   "ordered": false,
+   "engine_version": "2.160.1233.0",
+   "recorded": "2026-12-10",
+   "error": true
+  },
+  {
+   "id": "tr-matrix2/LkY",
+   "visual_type": "pivotTable",
+   "fields": [
+    {
+     "role": "Rows",
+     "field": "Sales[Category]"
+    },
+    {
+     "role": "Rows",
+     "field": "Sales[Year]"
+    },
+    {
+     "role": "Values",
+     "field": "Sum(Sales[Amount])"
+    }
+   ],
+   "keys": [
+    "Category",
+    "Year"
+   ],
+   "calculations": [
+    [
+     "LkY",
+     "LOOKUP([Sum of Amount], [Year], 2023)"
+    ]
+   ],
+   "query": "DEFINE\nVAR __Core = SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Sales[Category], \"T1\"), ROLLUPADDISSUBTOTAL(Sales[Year], \"T2\"), \"Sum of Amount\", SUM(Sales[Amount]))\nVAR __In = SELECTCOLUMNS(__Core, \"Category\", Sales[Category], \"Year\", Sales[Year], \"T1\", [T1], \"T2\", [T2], \"Sum of Amount\", [Sum of Amount])\nTABLE '__V' = __In WITH VISUAL SHAPE AXIS rows GROUP [Category] TOTAL [T1] GROUP [Year] TOTAL [T2] ORDER BY [Category] ASC, [Year] ASC DENSIFY \"IsDensifiedRow\"\nCOLUMN '__V'[LkY] = LOOKUP([Sum of Amount], [Year], 2023)\nEVALUATE '__V'",
+   "model": "trend",
+   "ordered": false,
+   "engine_version": "2.160.1233.0",
+   "recorded": "2026-12-10",
+   "error": true
+  },
+  {
+   "id": "tr-column",
+   "visual_type": "clusteredColumnChart",
+   "fields": [
+    {
+     "role": "Category",
+     "field": "Sales[Year]"
+    },
+    {
+     "role": "Y",
+     "field": "Sum(Sales[Amount])"
+    }
+   ],
+   "keys": [
+    "Year"
+   ],
+   "calculations": [
+    [
+     "Run",
+     "RUNNINGSUM([Sum of Amount])"
+    ],
+    [
+     "Prev",
+     "PREVIOUS([Sum of Amount])"
+    ],
+    [
+     "Next",
+     "NEXT([Sum of Amount])"
+    ],
+    [
+     "Mov",
+     "MOVINGAVERAGE([Sum of Amount], 2)"
+    ],
+    [
+     "Rank",
+     "RANK(DENSE, ORDERBY([Sum of Amount], DESC))"
+    ],
+    [
+     "Share",
+     "DIVIDE([Sum of Amount], COLLAPSEALL([Sum of Amount], ROWS))"
+    ],
+    [
+     "Lk",
+     "LOOKUP([Sum of Amount], [Year], 2022)"
+    ],
+    [
+     "LkT",
+     "LOOKUPWITHTOTALS([Sum of Amount])"
+    ],
+    [
+     "RowNo",
+     "ROWNUMBER(ORDERBY([Sum of Amount], ASC))"
+    ],
+    [
+     "First",
+     "FIRST([Sum of Amount])"
+    ],
+    [
+     "Last",
+     "LAST([Sum of Amount])"
+    ],
+    [
+     "LkNone",
+     "LOOKUP([Sum of Amount], [Year], 2030)"
+    ],
+    [
+     "HP",
+     "RUNNINGSUM([Sum of Amount], HIGHESTPARENT)"
+    ],
+    [
+     "LP",
+     "RUNNINGSUM([Sum of Amount], LOWESTPARENT)"
+    ],
+    [
+     "RM2",
+     "RUNNINGSUM([Sum of Amount], -2)"
+    ]
+   ],
+   "query": "DEFINE\nVAR __Core = SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Sales[Year], \"T1\"), \"Sum of Amount\", SUM(Sales[Amount]))\nVAR __In = SELECTCOLUMNS(__Core, \"Year\", Sales[Year], \"T1\", [T1], \"Sum of Amount\", [Sum of Amount])\nTABLE '__V' = __In WITH VISUAL SHAPE AXIS rows GROUP [Year] TOTAL [T1] ORDER BY [Year] ASC DENSIFY \"IsDensifiedRow\"\nCOLUMN '__V'[Run] = RUNNINGSUM([Sum of Amount])\nCOLUMN '__V'[Prev] = PREVIOUS([Sum of Amount])\nCOLUMN '__V'[Next] = NEXT([Sum of Amount])\nCOLUMN '__V'[Mov] = MOVINGAVERAGE([Sum of Amount], 2)\nCOLUMN '__V'[Rank] = RANK(DENSE, ORDERBY([Sum of Amount], DESC))\nCOLUMN '__V'[Share] = DIVIDE([Sum of Amount], COLLAPSEALL([Sum of Amount], ROWS))\nCOLUMN '__V'[Lk] = LOOKUP([Sum of Amount], [Year], 2022)\nCOLUMN '__V'[LkT] = LOOKUPWITHTOTALS([Sum of Amount])\nCOLUMN '__V'[RowNo] = ROWNUMBER(ORDERBY([Sum of Amount], ASC))\nCOLUMN '__V'[First] = FIRST([Sum of Amount])\nCOLUMN '__V'[Last] = LAST([Sum of Amount])\nCOLUMN '__V'[LkNone] = LOOKUP([Sum of Amount], [Year], 2030)\nCOLUMN '__V'[HP] = RUNNINGSUM([Sum of Amount], HIGHESTPARENT)\nCOLUMN '__V'[LP] = RUNNINGSUM([Sum of Amount], LOWESTPARENT)\nCOLUMN '__V'[RM2] = RUNNINGSUM([Sum of Amount], -2)\nEVALUATE '__V'",
+   "model": "trend",
+   "ordered": false,
+   "engine_version": "2.160.1233.0",
+   "recorded": "2026-12-10",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "__V[Run]",
+       "type": "double"
+      },
+      {
+       "name": "__V[Prev]",
+       "type": "double"
+      },
+      {
+       "name": "__V[Next]",
+       "type": "double"
+      },
+      {
+       "name": "__V[Mov]",
+       "type": "double"
+      },
+      {
+       "name": "__V[Rank]",
+       "type": "int64"
+      },
+      {
+       "name": "__V[Share]",
+       "type": "double"
+      },
+      {
+       "name": "__V[Lk]",
+       "type": "double"
+      },
+      {
+       "name": "__V[LkT]",
+       "type": "double"
+      },
+      {
+       "name": "__V[RowNo]",
+       "type": "int64"
+      },
+      {
+       "name": "__V[First]",
+       "type": "double"
+      },
+      {
+       "name": "__V[Last]",
+       "type": "double"
+      },
+      {
+       "name": "__V[LkNone]",
+       "type": "double"
+      },
+      {
+       "name": "__V[HP]",
+       "type": "double"
+      },
+      {
+       "name": "__V[LP]",
+       "type": "double"
+      },
+      {
+       "name": "__V[RM2]",
+       "type": "double"
+      },
+      {
+       "name": "__V[Year]",
+       "type": "int64"
+      },
+      {
+       "name": "__V[T1]",
+       "type": "boolean"
+      },
+      {
+       "name": "__V[Sum of Amount]",
+       "type": "double"
+      },
+      {
+       "name": "__V[IsDensifiedRow]",
+       "type": "boolean"
+      }
+     ],
+     "rows": [
+      {
+       "__V[Run]": 144,
+       "__V[Prev]": null,
+       "__V[Next]": null,
+       "__V[Mov]": 144,
+       "__V[Rank]": 1,
+       "__V[Share]": 1,
+       "__V[Lk]": 25,
+       "__V[LkT]": 144,
+       "__V[RowNo]": 1,
+       "__V[First]": 144,
+       "__V[Last]": 144,
+       "__V[LkNone]": null,
+       "__V[HP]": 144,
+       "__V[LP]": 144,
+       "__V[RM2]": 144,
+       "__V[Year]": null,
+       "__V[T1]": true,
+       "__V[Sum of Amount]": 144,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 35,
+       "__V[Prev]": null,
+       "__V[Next]": 25,
+       "__V[Mov]": 35,
+       "__V[Rank]": 3,
+       "__V[Share]": 0.24305555555555555,
+       "__V[Lk]": 25,
+       "__V[LkT]": 144,
+       "__V[RowNo]": 2,
+       "__V[First]": 35,
+       "__V[Last]": 46,
+       "__V[LkNone]": null,
+       "__V[HP]": 35,
+       "__V[LP]": 35,
+       "__V[RM2]": 35,
+       "__V[Year]": 2021,
+       "__V[T1]": false,
+       "__V[Sum of Amount]": 35,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 60,
+       "__V[Prev]": 35,
+       "__V[Next]": 38,
+       "__V[Mov]": 30,
+       "__V[Rank]": 4,
+       "__V[Share]": 0.1736111111111111,
+       "__V[Lk]": 25,
+       "__V[LkT]": 144,
+       "__V[RowNo]": 1,
+       "__V[First]": 35,
+       "__V[Last]": 46,
+       "__V[LkNone]": null,
+       "__V[HP]": 25,
+       "__V[LP]": 25,
+       "__V[RM2]": 25,
+       "__V[Year]": 2022,
+       "__V[T1]": false,
+       "__V[Sum of Amount]": 25,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 98,
+       "__V[Prev]": 25,
+       "__V[Next]": 46,
+       "__V[Mov]": 31.5,
+       "__V[Rank]": 2,
+       "__V[Share]": 0.2638888888888889,
+       "__V[Lk]": 25,
+       "__V[LkT]": 144,
+       "__V[RowNo]": 3,
+       "__V[First]": 35,
+       "__V[Last]": 46,
+       "__V[LkNone]": null,
+       "__V[HP]": 38,
+       "__V[LP]": 38,
+       "__V[RM2]": 38,
+       "__V[Year]": 2023,
+       "__V[T1]": false,
+       "__V[Sum of Amount]": 38,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 144,
+       "__V[Prev]": 38,
+       "__V[Next]": null,
+       "__V[Mov]": 42,
+       "__V[Rank]": 1,
+       "__V[Share]": 0.3194444444444444,
+       "__V[Lk]": 25,
+       "__V[LkT]": 144,
+       "__V[RowNo]": 4,
+       "__V[First]": 35,
+       "__V[Last]": 46,
+       "__V[LkNone]": null,
+       "__V[HP]": 46,
+       "__V[LP]": 46,
+       "__V[RM2]": 46,
+       "__V[Year]": 2024,
+       "__V[T1]": false,
+       "__V[Sum of Amount]": 46,
+       "__V[IsDensifiedRow]": false
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "tr-column/MB1",
+   "visual_type": "clusteredColumnChart",
+   "fields": [
+    {
+     "role": "Category",
+     "field": "Sales[Year]"
+    },
+    {
+     "role": "Y",
+     "field": "Sum(Sales[Amount])"
+    }
+   ],
+   "keys": [
+    "Year"
+   ],
+   "calculations": [
+    [
+     "MB1",
+     "CALCULATE([Sum of Amount], OFFSET(-1, MATCHBY([Year])))"
+    ]
+   ],
+   "query": "DEFINE\nVAR __Core = SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Sales[Year], \"T1\"), \"Sum of Amount\", SUM(Sales[Amount]))\nVAR __In = SELECTCOLUMNS(__Core, \"Year\", Sales[Year], \"T1\", [T1], \"Sum of Amount\", [Sum of Amount])\nTABLE '__V' = __In WITH VISUAL SHAPE AXIS rows GROUP [Year] TOTAL [T1] ORDER BY [Year] ASC DENSIFY \"IsDensifiedRow\"\nCOLUMN '__V'[MB1] = CALCULATE([Sum of Amount], OFFSET(-1, MATCHBY([Year])))\nEVALUATE '__V'",
+   "model": "trend",
+   "ordered": false,
+   "engine_version": "2.160.1233.0",
+   "recorded": "2026-12-10",
+   "error": true
+  },
+  {
+   "id": "tr-column/RankMB",
+   "visual_type": "clusteredColumnChart",
+   "fields": [
+    {
+     "role": "Category",
+     "field": "Sales[Year]"
+    },
+    {
+     "role": "Y",
+     "field": "Sum(Sales[Amount])"
+    }
+   ],
+   "keys": [
+    "Year"
+   ],
+   "calculations": [
+    [
+     "RankMB",
+     "RANK(DENSE, ROWS, ORDERBY([Sum of Amount], DESC), DEFAULT, , MATCHBY([Year]))"
+    ]
+   ],
+   "query": "DEFINE\nVAR __Core = SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Sales[Year], \"T1\"), \"Sum of Amount\", SUM(Sales[Amount]))\nVAR __In = SELECTCOLUMNS(__Core, \"Year\", Sales[Year], \"T1\", [T1], \"Sum of Amount\", [Sum of Amount])\nTABLE '__V' = __In WITH VISUAL SHAPE AXIS rows GROUP [Year] TOTAL [T1] ORDER BY [Year] ASC DENSIFY \"IsDensifiedRow\"\nCOLUMN '__V'[RankMB] = RANK(DENSE, ROWS, ORDERBY([Sum of Amount], DESC), DEFAULT, , MATCHBY([Year]))\nEVALUATE '__V'",
+   "model": "trend",
+   "ordered": false,
+   "engine_version": "2.160.1233.0",
+   "recorded": "2026-12-10",
+   "error": true
+  },
+  {
+   "id": "tr-line-legend",
+   "visual_type": "lineChart",
+   "fields": [
+    {
+     "role": "Category",
+     "field": "Sales[Year]"
+    },
+    {
+     "role": "Series",
+     "field": "Sales[Region]"
+    },
+    {
+     "role": "Y",
+     "field": "Sum(Sales[Amount])"
+    }
+   ],
+   "keys": [
+    "Year",
+    "Region"
+   ],
+   "calculations": [
+    [
+     "Run",
+     "RUNNINGSUM([Sum of Amount])"
+    ],
+    [
+     "RunC",
+     "RUNNINGSUM([Sum of Amount], COLUMNS)"
+    ],
+    [
+     "RunRC",
+     "RUNNINGSUM([Sum of Amount], ROWS COLUMNS)"
+    ],
+    [
+     "Prev",
+     "PREVIOUS([Sum of Amount])"
+    ],
+    [
+     "Share",
+     "DIVIDE([Sum of Amount], COLLAPSE([Sum of Amount], COLUMNS))"
+    ],
+    [
+     "LkT",
+     "LOOKUPWITHTOTALS([Sum of Amount], [Region], \"North\")"
+    ],
+    [
+     "Lk",
+     "LOOKUP([Sum of Amount], [Region], \"South\")"
+    ],
+    [
+     "Rank",
+     "RANK(DENSE, ROWS, ORDERBY([Sum of Amount], DESC))"
+    ],
+    [
+     "Last",
+     "LAST([Sum of Amount])"
+    ],
+    [
+     "FirstC",
+     "FIRST([Sum of Amount], COLUMNS)"
+    ]
+   ],
+   "query": "DEFINE\nVAR __Core = SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Sales[Year], \"T1\"), ROLLUPADDISSUBTOTAL(Sales[Region], \"T2\"), \"Sum of Amount\", SUM(Sales[Amount]))\nVAR __In = SELECTCOLUMNS(__Core, \"Year\", Sales[Year], \"Region\", Sales[Region], \"T1\", [T1], \"T2\", [T2], \"Sum of Amount\", [Sum of Amount])\nTABLE '__V' = __In WITH VISUAL SHAPE AXIS rows GROUP [Year] TOTAL [T1] ORDER BY [Year] ASC AXIS columns GROUP [Region] TOTAL [T2] ORDER BY [Region] ASC DENSIFY \"IsDensifiedRow\"\nCOLUMN '__V'[Run] = RUNNINGSUM([Sum of Amount])\nCOLUMN '__V'[RunC] = RUNNINGSUM([Sum of Amount], COLUMNS)\nCOLUMN '__V'[RunRC] = RUNNINGSUM([Sum of Amount], ROWS COLUMNS)\nCOLUMN '__V'[Prev] = PREVIOUS([Sum of Amount])\nCOLUMN '__V'[Share] = DIVIDE([Sum of Amount], COLLAPSE([Sum of Amount], COLUMNS))\nCOLUMN '__V'[LkT] = LOOKUPWITHTOTALS([Sum of Amount], [Region], \"North\")\nCOLUMN '__V'[Lk] = LOOKUP([Sum of Amount], [Region], \"South\")\nCOLUMN '__V'[Rank] = RANK(DENSE, ROWS, ORDERBY([Sum of Amount], DESC))\nCOLUMN '__V'[Last] = LAST([Sum of Amount])\nCOLUMN '__V'[FirstC] = FIRST([Sum of Amount], COLUMNS)\nEVALUATE '__V'",
+   "model": "trend",
+   "ordered": false,
+   "hidden": [
+    "Sum of Amount"
+   ],
+   "engine_version": "2.160.1233.0",
+   "recorded": "2026-12-10",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "__V[Run]",
+       "type": "double"
+      },
+      {
+       "name": "__V[RunC]",
+       "type": "double"
+      },
+      {
+       "name": "__V[RunRC]",
+       "type": "double"
+      },
+      {
+       "name": "__V[Prev]",
+       "type": "double"
+      },
+      {
+       "name": "__V[Share]",
+       "type": "double"
+      },
+      {
+       "name": "__V[LkT]",
+       "type": "double"
+      },
+      {
+       "name": "__V[Lk]",
+       "type": "double"
+      },
+      {
+       "name": "__V[Rank]",
+       "type": "int64"
+      },
+      {
+       "name": "__V[Last]",
+       "type": "double"
+      },
+      {
+       "name": "__V[FirstC]",
+       "type": "double"
+      },
+      {
+       "name": "__V[Year]",
+       "type": "int64"
+      },
+      {
+       "name": "__V[Region]",
+       "type": "string"
+      },
+      {
+       "name": "__V[T1]",
+       "type": "boolean"
+      },
+      {
+       "name": "__V[T2]",
+       "type": "boolean"
+      },
+      {
+       "name": "__V[Sum of Amount]",
+       "type": "double"
+      },
+      {
+       "name": "__V[IsDensifiedRow]",
+       "type": "boolean"
+      }
+     ],
+     "rows": [
+      {
+       "__V[Run]": 144,
+       "__V[RunC]": 144,
+       "__V[RunRC]": 144,
+       "__V[Prev]": null,
+       "__V[Share]": 1,
+       "__V[LkT]": 69,
+       "__V[Lk]": 54,
+       "__V[Rank]": 1,
+       "__V[Last]": 144,
+       "__V[FirstC]": 144,
+       "__V[Year]": null,
+       "__V[Region]": null,
+       "__V[T1]": true,
+       "__V[T2]": true,
+       "__V[Sum of Amount]": 144,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 35,
+       "__V[RunC]": 35,
+       "__V[RunRC]": 35,
+       "__V[Prev]": null,
+       "__V[Share]": 1,
+       "__V[LkT]": 69,
+       "__V[Lk]": 20,
+       "__V[Rank]": 3,
+       "__V[Last]": 46,
+       "__V[FirstC]": 35,
+       "__V[Year]": 2021,
+       "__V[Region]": null,
+       "__V[T1]": false,
+       "__V[T2]": true,
+       "__V[Sum of Amount]": 35,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 60,
+       "__V[RunC]": 25,
+       "__V[RunRC]": 60,
+       "__V[Prev]": 35,
+       "__V[Share]": 1,
+       "__V[LkT]": 69,
+       "__V[Lk]": 3,
+       "__V[Rank]": 4,
+       "__V[Last]": 46,
+       "__V[FirstC]": 25,
+       "__V[Year]": 2022,
+       "__V[Region]": null,
+       "__V[T1]": false,
+       "__V[T2]": true,
+       "__V[Sum of Amount]": 25,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 98,
+       "__V[RunC]": 38,
+       "__V[RunRC]": 98,
+       "__V[Prev]": 25,
+       "__V[Share]": 1,
+       "__V[LkT]": 69,
+       "__V[Lk]": 25,
+       "__V[Rank]": 2,
+       "__V[Last]": 46,
+       "__V[FirstC]": 38,
+       "__V[Year]": 2023,
+       "__V[Region]": null,
+       "__V[T1]": false,
+       "__V[T2]": true,
+       "__V[Sum of Amount]": 38,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 144,
+       "__V[RunC]": 46,
+       "__V[RunRC]": 144,
+       "__V[Prev]": 38,
+       "__V[Share]": 1,
+       "__V[LkT]": 69,
+       "__V[Lk]": 6,
+       "__V[Rank]": 1,
+       "__V[Last]": 46,
+       "__V[FirstC]": 46,
+       "__V[Year]": 2024,
+       "__V[Region]": null,
+       "__V[T1]": false,
+       "__V[T2]": true,
+       "__V[Sum of Amount]": 46,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 69,
+       "__V[RunC]": 69,
+       "__V[RunRC]": 69,
+       "__V[Prev]": null,
+       "__V[Share]": 0.4791666666666667,
+       "__V[LkT]": 69,
+       "__V[Lk]": 54,
+       "__V[Rank]": 1,
+       "__V[Last]": 69,
+       "__V[FirstC]": 69,
+       "__V[Year]": null,
+       "__V[Region]": "North",
+       "__V[T1]": true,
+       "__V[T2]": false,
+       "__V[Sum of Amount]": 69,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 15,
+       "__V[RunC]": 15,
+       "__V[RunRC]": 15,
+       "__V[Prev]": null,
+       "__V[Share]": 0.42857142857142855,
+       "__V[LkT]": 69,
+       "__V[Lk]": 20,
+       "__V[Rank]": 2,
+       "__V[Last]": 30,
+       "__V[FirstC]": 15,
+       "__V[Year]": 2021,
+       "__V[Region]": "North",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[Sum of Amount]": 15,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 30,
+       "__V[RunC]": 15,
+       "__V[RunRC]": 30,
+       "__V[Prev]": 15,
+       "__V[Share]": 0.6,
+       "__V[LkT]": 69,
+       "__V[Lk]": 3,
+       "__V[Rank]": 2,
+       "__V[Last]": 30,
+       "__V[FirstC]": 15,
+       "__V[Year]": 2022,
+       "__V[Region]": "North",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[Sum of Amount]": 15,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 39,
+       "__V[RunC]": 9,
+       "__V[RunRC]": 39,
+       "__V[Prev]": 15,
+       "__V[Share]": 0.23684210526315788,
+       "__V[LkT]": 69,
+       "__V[Lk]": 25,
+       "__V[Rank]": 3,
+       "__V[Last]": 30,
+       "__V[FirstC]": 9,
+       "__V[Year]": 2023,
+       "__V[Region]": "North",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[Sum of Amount]": 9,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 69,
+       "__V[RunC]": 30,
+       "__V[RunRC]": 69,
+       "__V[Prev]": 9,
+       "__V[Share]": 0.6521739130434783,
+       "__V[LkT]": 69,
+       "__V[Lk]": 6,
+       "__V[Rank]": 1,
+       "__V[Last]": 30,
+       "__V[FirstC]": 30,
+       "__V[Year]": 2024,
+       "__V[Region]": "North",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[Sum of Amount]": 30,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 54,
+       "__V[RunC]": 123,
+       "__V[RunRC]": 123,
+       "__V[Prev]": null,
+       "__V[Share]": 0.375,
+       "__V[LkT]": 69,
+       "__V[Lk]": 54,
+       "__V[Rank]": 1,
+       "__V[Last]": 54,
+       "__V[FirstC]": 69,
+       "__V[Year]": null,
+       "__V[Region]": "South",
+       "__V[T1]": true,
+       "__V[T2]": false,
+       "__V[Sum of Amount]": 54,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 20,
+       "__V[RunC]": 35,
+       "__V[RunRC]": 89,
+       "__V[Prev]": null,
+       "__V[Share]": 0.5714285714285714,
+       "__V[LkT]": 69,
+       "__V[Lk]": 20,
+       "__V[Rank]": 2,
+       "__V[Last]": 6,
+       "__V[FirstC]": 15,
+       "__V[Year]": 2021,
+       "__V[Region]": "South",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[Sum of Amount]": 20,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 23,
+       "__V[RunC]": 18,
+       "__V[RunRC]": 92,
+       "__V[Prev]": 20,
+       "__V[Share]": 0.12,
+       "__V[LkT]": 69,
+       "__V[Lk]": 3,
+       "__V[Rank]": 4,
+       "__V[Last]": 6,
+       "__V[FirstC]": 15,
+       "__V[Year]": 2022,
+       "__V[Region]": "South",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[Sum of Amount]": 3,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 48,
+       "__V[RunC]": 34,
+       "__V[RunRC]": 117,
+       "__V[Prev]": 3,
+       "__V[Share]": 0.6578947368421053,
+       "__V[LkT]": 69,
+       "__V[Lk]": 25,
+       "__V[Rank]": 1,
+       "__V[Last]": 6,
+       "__V[FirstC]": 9,
+       "__V[Year]": 2023,
+       "__V[Region]": "South",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[Sum of Amount]": 25,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 54,
+       "__V[RunC]": 36,
+       "__V[RunRC]": 123,
+       "__V[Prev]": 25,
+       "__V[Share]": 0.13043478260869565,
+       "__V[LkT]": 69,
+       "__V[Lk]": 6,
+       "__V[Rank]": 3,
+       "__V[Last]": 6,
+       "__V[FirstC]": 30,
+       "__V[Year]": 2024,
+       "__V[Region]": "South",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[Sum of Amount]": 6,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 21,
+       "__V[RunC]": 144,
+       "__V[RunRC]": 144,
+       "__V[Prev]": null,
+       "__V[Share]": 0.14583333333333334,
+       "__V[LkT]": 69,
+       "__V[Lk]": 54,
+       "__V[Rank]": 1,
+       "__V[Last]": 21,
+       "__V[FirstC]": 69,
+       "__V[Year]": null,
+       "__V[Region]": "West",
+       "__V[T1]": true,
+       "__V[T2]": false,
+       "__V[Sum of Amount]": 21,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": null,
+       "__V[RunC]": 35,
+       "__V[RunRC]": 123,
+       "__V[Prev]": null,
+       "__V[Share]": null,
+       "__V[LkT]": 69,
+       "__V[Lk]": 20,
+       "__V[Rank]": 4,
+       "__V[Last]": 10,
+       "__V[FirstC]": 15,
+       "__V[Year]": 2021,
+       "__V[Region]": "West",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[Sum of Amount]": null,
+       "__V[IsDensifiedRow]": true
+      },
+      {
+       "__V[Run]": 7,
+       "__V[RunC]": 25,
+       "__V[RunRC]": 130,
+       "__V[Prev]": null,
+       "__V[Share]": 0.28,
+       "__V[LkT]": 69,
+       "__V[Lk]": 3,
+       "__V[Rank]": 2,
+       "__V[Last]": 10,
+       "__V[FirstC]": 15,
+       "__V[Year]": 2022,
+       "__V[Region]": "West",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[Sum of Amount]": 7,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 11,
+       "__V[RunC]": 38,
+       "__V[RunRC]": 134,
+       "__V[Prev]": 7,
+       "__V[Share]": 0.10526315789473684,
+       "__V[LkT]": 69,
+       "__V[Lk]": 25,
+       "__V[Rank]": 3,
+       "__V[Last]": 10,
+       "__V[FirstC]": 9,
+       "__V[Year]": 2023,
+       "__V[Region]": "West",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[Sum of Amount]": 4,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 21,
+       "__V[RunC]": 46,
+       "__V[RunRC]": 144,
+       "__V[Prev]": 4,
+       "__V[Share]": 0.21739130434782608,
+       "__V[LkT]": 69,
+       "__V[Lk]": 6,
+       "__V[Rank]": 1,
+       "__V[Last]": 10,
+       "__V[FirstC]": 30,
+       "__V[Year]": 2024,
+       "__V[Region]": "West",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[Sum of Amount]": 10,
+       "__V[IsDensifiedRow]": false
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "tr-sm",
+   "visual_type": "clusteredColumnChart",
+   "fields": [
+    {
+     "role": "Category",
+     "field": "Sales[Year]"
+    },
+    {
+     "role": "Rows",
+     "field": "Sales[Category]"
+    },
+    {
+     "role": "Y",
+     "field": "Sum(Sales[Amount])"
+    }
+   ],
+   "keys": [
+    "Year",
+    "Category"
+   ],
+   "calculations": [
+    [
+     "Run",
+     "RUNNINGSUM([Sum of Amount])"
+    ],
+    [
+     "RunP",
+     "RUNNINGSUM([Sum of Amount], ROWPAGES)"
+    ],
+    [
+     "RunRP",
+     "RUNNINGSUM([Sum of Amount], ROWS ROWPAGES)"
+    ],
+    [
+     "Prev",
+     "PREVIOUS([Sum of Amount])"
+    ],
+    [
+     "CollP",
+     "COLLAPSE([Sum of Amount], ROWPAGES)"
+    ],
+    [
+     "CollAll",
+     "COLLAPSEALL([Sum of Amount], ROWS)"
+    ],
+    [
+     "First",
+     "FIRST([Sum of Amount])"
+    ],
+    [
+     "Rank",
+     "RANK(DENSE, ORDERBY([Sum of Amount], DESC))"
+    ],
+    [
+     "Lvl",
+     "IF(ISATLEVEL([Category]), 1, 0)"
+    ],
+    [
+     "LkT",
+     "LOOKUPWITHTOTALS([Sum of Amount], [Year], 2023)"
+    ],
+    [
+     "Lk",
+     "LOOKUP([Sum of Amount], [Year], 2021)"
+    ],
+    [
+     "Mov",
+     "MOVINGAVERAGE([Sum of Amount], 2)"
+    ]
+   ],
+   "query": "DEFINE\nVAR __Core = SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Sales[Year], \"T1\"), ROLLUPADDISSUBTOTAL(Sales[Category], \"T2\"), \"Sum of Amount\", SUM(Sales[Amount]))\nVAR __In = SELECTCOLUMNS(__Core, \"Year\", Sales[Year], \"Category\", Sales[Category], \"T1\", [T1], \"T2\", [T2], \"Sum of Amount\", [Sum of Amount])\nTABLE '__V' = __In WITH VISUAL SHAPE AXIS rows GROUP [Year] TOTAL [T1] ORDER BY [Year] ASC AXIS rowpages GROUP [Category] TOTAL [T2] ORDER BY [Category] ASC DENSIFY \"IsDensifiedRow\"\nCOLUMN '__V'[Run] = RUNNINGSUM([Sum of Amount])\nCOLUMN '__V'[RunP] = RUNNINGSUM([Sum of Amount], ROWPAGES)\nCOLUMN '__V'[RunRP] = RUNNINGSUM([Sum of Amount], ROWS ROWPAGES)\nCOLUMN '__V'[Prev] = PREVIOUS([Sum of Amount])\nCOLUMN '__V'[CollP] = COLLAPSE([Sum of Amount], ROWPAGES)\nCOLUMN '__V'[CollAll] = COLLAPSEALL([Sum of Amount], ROWS)\nCOLUMN '__V'[First] = FIRST([Sum of Amount])\nCOLUMN '__V'[Rank] = RANK(DENSE, ORDERBY([Sum of Amount], DESC))\nCOLUMN '__V'[Lvl] = IF(ISATLEVEL([Category]), 1, 0)\nCOLUMN '__V'[LkT] = LOOKUPWITHTOTALS([Sum of Amount], [Year], 2023)\nCOLUMN '__V'[Lk] = LOOKUP([Sum of Amount], [Year], 2021)\nCOLUMN '__V'[Mov] = MOVINGAVERAGE([Sum of Amount], 2)\nEVALUATE '__V'",
+   "model": "trend",
+   "ordered": false,
+   "engine_version": "2.160.1233.0",
+   "recorded": "2026-12-10",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "__V[Run]",
+       "type": "double"
+      },
+      {
+       "name": "__V[RunP]",
+       "type": "double"
+      },
+      {
+       "name": "__V[RunRP]",
+       "type": "double"
+      },
+      {
+       "name": "__V[Prev]",
+       "type": "double"
+      },
+      {
+       "name": "__V[CollP]",
+       "type": "double"
+      },
+      {
+       "name": "__V[CollAll]",
+       "type": "double"
+      },
+      {
+       "name": "__V[First]",
+       "type": "double"
+      },
+      {
+       "name": "__V[Rank]",
+       "type": "int64"
+      },
+      {
+       "name": "__V[Lvl]",
+       "type": "int64"
+      },
+      {
+       "name": "__V[LkT]",
+       "type": "double"
+      },
+      {
+       "name": "__V[Lk]",
+       "type": "double"
+      },
+      {
+       "name": "__V[Mov]",
+       "type": "double"
+      },
+      {
+       "name": "__V[Year]",
+       "type": "int64"
+      },
+      {
+       "name": "__V[Category]",
+       "type": "string"
+      },
+      {
+       "name": "__V[T1]",
+       "type": "boolean"
+      },
+      {
+       "name": "__V[T2]",
+       "type": "boolean"
+      },
+      {
+       "name": "__V[Sum of Amount]",
+       "type": "double"
+      },
+      {
+       "name": "__V[IsDensifiedRow]",
+       "type": "boolean"
+      }
+     ],
+     "rows": [
+      {
+       "__V[Run]": 144,
+       "__V[RunP]": 144,
+       "__V[RunRP]": 144,
+       "__V[Prev]": null,
+       "__V[CollP]": 144,
+       "__V[CollAll]": 144,
+       "__V[First]": 144,
+       "__V[Rank]": 1,
+       "__V[Lvl]": 0,
+       "__V[LkT]": 38,
+       "__V[Lk]": 35,
+       "__V[Mov]": 144,
+       "__V[Year]": null,
+       "__V[Category]": null,
+       "__V[T1]": true,
+       "__V[T2]": true,
+       "__V[Sum of Amount]": 144,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 35,
+       "__V[RunP]": 35,
+       "__V[RunRP]": 35,
+       "__V[Prev]": null,
+       "__V[CollP]": 35,
+       "__V[CollAll]": 144,
+       "__V[First]": 35,
+       "__V[Rank]": 3,
+       "__V[Lvl]": 0,
+       "__V[LkT]": 38,
+       "__V[Lk]": 35,
+       "__V[Mov]": 35,
+       "__V[Year]": 2021,
+       "__V[Category]": null,
+       "__V[T1]": false,
+       "__V[T2]": true,
+       "__V[Sum of Amount]": 35,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 60,
+       "__V[RunP]": 25,
+       "__V[RunRP]": 60,
+       "__V[Prev]": 35,
+       "__V[CollP]": 25,
+       "__V[CollAll]": 144,
+       "__V[First]": 35,
+       "__V[Rank]": 4,
+       "__V[Lvl]": 0,
+       "__V[LkT]": 38,
+       "__V[Lk]": 35,
+       "__V[Mov]": 30,
+       "__V[Year]": 2022,
+       "__V[Category]": null,
+       "__V[T1]": false,
+       "__V[T2]": true,
+       "__V[Sum of Amount]": 25,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 98,
+       "__V[RunP]": 38,
+       "__V[RunRP]": 98,
+       "__V[Prev]": 25,
+       "__V[CollP]": 38,
+       "__V[CollAll]": 144,
+       "__V[First]": 35,
+       "__V[Rank]": 2,
+       "__V[Lvl]": 0,
+       "__V[LkT]": 38,
+       "__V[Lk]": 35,
+       "__V[Mov]": 31.5,
+       "__V[Year]": 2023,
+       "__V[Category]": null,
+       "__V[T1]": false,
+       "__V[T2]": true,
+       "__V[Sum of Amount]": 38,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 144,
+       "__V[RunP]": 46,
+       "__V[RunRP]": 144,
+       "__V[Prev]": 38,
+       "__V[CollP]": 46,
+       "__V[CollAll]": 144,
+       "__V[First]": 35,
+       "__V[Rank]": 1,
+       "__V[Lvl]": 0,
+       "__V[LkT]": 38,
+       "__V[Lk]": 35,
+       "__V[Mov]": 42,
+       "__V[Year]": 2024,
+       "__V[Category]": null,
+       "__V[T1]": false,
+       "__V[T2]": true,
+       "__V[Sum of Amount]": 46,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 106,
+       "__V[RunP]": 106,
+       "__V[RunRP]": 106,
+       "__V[Prev]": null,
+       "__V[CollP]": 144,
+       "__V[CollAll]": 106,
+       "__V[First]": 106,
+       "__V[Rank]": 1,
+       "__V[Lvl]": 1,
+       "__V[LkT]": 38,
+       "__V[Lk]": 30,
+       "__V[Mov]": 106,
+       "__V[Year]": null,
+       "__V[Category]": "A",
+       "__V[T1]": true,
+       "__V[T2]": false,
+       "__V[Sum of Amount]": 106,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 30,
+       "__V[RunP]": 30,
+       "__V[RunRP]": 30,
+       "__V[Prev]": null,
+       "__V[CollP]": 35,
+       "__V[CollAll]": 106,
+       "__V[First]": 30,
+       "__V[Rank]": 2,
+       "__V[Lvl]": 1,
+       "__V[LkT]": 38,
+       "__V[Lk]": 30,
+       "__V[Mov]": 30,
+       "__V[Year]": 2021,
+       "__V[Category]": "A",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[Sum of Amount]": 30,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 45,
+       "__V[RunP]": 15,
+       "__V[RunRP]": 45,
+       "__V[Prev]": 30,
+       "__V[CollP]": 25,
+       "__V[CollAll]": 106,
+       "__V[First]": 30,
+       "__V[Rank]": 4,
+       "__V[Lvl]": 1,
+       "__V[LkT]": 38,
+       "__V[Lk]": 30,
+       "__V[Mov]": 22.5,
+       "__V[Year]": 2022,
+       "__V[Category]": "A",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[Sum of Amount]": 15,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 74,
+       "__V[RunP]": 29,
+       "__V[RunRP]": 74,
+       "__V[Prev]": 15,
+       "__V[CollP]": 38,
+       "__V[CollAll]": 106,
+       "__V[First]": 30,
+       "__V[Rank]": 3,
+       "__V[Lvl]": 1,
+       "__V[LkT]": 38,
+       "__V[Lk]": 30,
+       "__V[Mov]": 22,
+       "__V[Year]": 2023,
+       "__V[Category]": "A",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[Sum of Amount]": 29,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 106,
+       "__V[RunP]": 32,
+       "__V[RunRP]": 106,
+       "__V[Prev]": 29,
+       "__V[CollP]": 46,
+       "__V[CollAll]": 106,
+       "__V[First]": 30,
+       "__V[Rank]": 1,
+       "__V[Lvl]": 1,
+       "__V[LkT]": 38,
+       "__V[Lk]": 30,
+       "__V[Mov]": 30.5,
+       "__V[Year]": 2024,
+       "__V[Category]": "A",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[Sum of Amount]": 32,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 38,
+       "__V[RunP]": 144,
+       "__V[RunRP]": 144,
+       "__V[Prev]": null,
+       "__V[CollP]": 144,
+       "__V[CollAll]": 38,
+       "__V[First]": 38,
+       "__V[Rank]": 1,
+       "__V[Lvl]": 1,
+       "__V[LkT]": 38,
+       "__V[Lk]": 5,
+       "__V[Mov]": 38,
+       "__V[Year]": null,
+       "__V[Category]": "B",
+       "__V[T1]": true,
+       "__V[T2]": false,
+       "__V[Sum of Amount]": 38,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 5,
+       "__V[RunP]": 35,
+       "__V[RunRP]": 111,
+       "__V[Prev]": null,
+       "__V[CollP]": 35,
+       "__V[CollAll]": 38,
+       "__V[First]": 5,
+       "__V[Rank]": 4,
+       "__V[Lvl]": 1,
+       "__V[LkT]": 38,
+       "__V[Lk]": 5,
+       "__V[Mov]": 5,
+       "__V[Year]": 2021,
+       "__V[Category]": "B",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[Sum of Amount]": 5,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 15,
+       "__V[RunP]": 25,
+       "__V[RunRP]": 121,
+       "__V[Prev]": 5,
+       "__V[CollP]": 25,
+       "__V[CollAll]": 38,
+       "__V[First]": 5,
+       "__V[Rank]": 2,
+       "__V[Lvl]": 1,
+       "__V[LkT]": 38,
+       "__V[Lk]": 5,
+       "__V[Mov]": 7.5,
+       "__V[Year]": 2022,
+       "__V[Category]": "B",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[Sum of Amount]": 10,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 24,
+       "__V[RunP]": 38,
+       "__V[RunRP]": 130,
+       "__V[Prev]": 10,
+       "__V[CollP]": 38,
+       "__V[CollAll]": 38,
+       "__V[First]": 5,
+       "__V[Rank]": 3,
+       "__V[Lvl]": 1,
+       "__V[LkT]": 38,
+       "__V[Lk]": 5,
+       "__V[Mov]": 9.5,
+       "__V[Year]": 2023,
+       "__V[Category]": "B",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[Sum of Amount]": 9,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 38,
+       "__V[RunP]": 46,
+       "__V[RunRP]": 144,
+       "__V[Prev]": 9,
+       "__V[CollP]": 46,
+       "__V[CollAll]": 38,
+       "__V[First]": 5,
+       "__V[Rank]": 1,
+       "__V[Lvl]": 1,
+       "__V[LkT]": 38,
+       "__V[Lk]": 5,
+       "__V[Mov]": 11.5,
+       "__V[Year]": 2024,
+       "__V[Category]": "B",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[Sum of Amount]": 14,
+       "__V[IsDensifiedRow]": false
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "tr-sm-legend",
+   "visual_type": "clusteredColumnChart",
+   "fields": [
+    {
+     "role": "Category",
+     "field": "Sales[Year]"
+    },
+    {
+     "role": "Series",
+     "field": "Sales[Region]"
+    },
+    {
+     "role": "Rows",
+     "field": "Sales[Category]"
+    },
+    {
+     "role": "Y",
+     "field": "Sum(Sales[Amount])"
+    }
+   ],
+   "keys": [
+    "Year",
+    "Region",
+    "Category"
+   ],
+   "calculations": [
+    [
+     "Run",
+     "RUNNINGSUM([Sum of Amount])"
+    ],
+    [
+     "RunC",
+     "RUNNINGSUM([Sum of Amount], COLUMNS)"
+    ],
+    [
+     "RunP",
+     "RUNNINGSUM([Sum of Amount], ROWPAGES)"
+    ],
+    [
+     "Share",
+     "DIVIDE([Sum of Amount], COLLAPSE([Sum of Amount], COLUMNS))"
+    ],
+    [
+     "CollP",
+     "COLLAPSE([Sum of Amount], ROWPAGES)"
+    ],
+    [
+     "Prev",
+     "PREVIOUS([Sum of Amount])"
+    ],
+    [
+     "LkT",
+     "LOOKUPWITHTOTALS([Sum of Amount], [Region], \"West\")"
+    ]
+   ],
+   "query": "DEFINE\nVAR __Core = SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(Sales[Year], \"T1\"), ROLLUPADDISSUBTOTAL(Sales[Region], \"T2\"), ROLLUPADDISSUBTOTAL(Sales[Category], \"T3\"), \"Sum of Amount\", SUM(Sales[Amount]))\nVAR __In = SELECTCOLUMNS(__Core, \"Year\", Sales[Year], \"Region\", Sales[Region], \"Category\", Sales[Category], \"T1\", [T1], \"T2\", [T2], \"T3\", [T3], \"Sum of Amount\", [Sum of Amount])\nTABLE '__V' = __In WITH VISUAL SHAPE AXIS rows GROUP [Year] TOTAL [T1] ORDER BY [Year] ASC AXIS columns GROUP [Region] TOTAL [T2] ORDER BY [Region] ASC AXIS rowpages GROUP [Category] TOTAL [T3] ORDER BY [Category] ASC DENSIFY \"IsDensifiedRow\"\nCOLUMN '__V'[Run] = RUNNINGSUM([Sum of Amount])\nCOLUMN '__V'[RunC] = RUNNINGSUM([Sum of Amount], COLUMNS)\nCOLUMN '__V'[RunP] = RUNNINGSUM([Sum of Amount], ROWPAGES)\nCOLUMN '__V'[Share] = DIVIDE([Sum of Amount], COLLAPSE([Sum of Amount], COLUMNS))\nCOLUMN '__V'[CollP] = COLLAPSE([Sum of Amount], ROWPAGES)\nCOLUMN '__V'[Prev] = PREVIOUS([Sum of Amount])\nCOLUMN '__V'[LkT] = LOOKUPWITHTOTALS([Sum of Amount], [Region], \"West\")\nEVALUATE '__V'",
+   "model": "trend",
+   "ordered": false,
+   "hidden": [
+    "Sum of Amount"
+   ],
+   "engine_version": "2.160.1233.0",
+   "recorded": "2026-12-10",
+   "results": [
+    {
+     "columns": [
+      {
+       "name": "__V[Run]",
+       "type": "double"
+      },
+      {
+       "name": "__V[RunC]",
+       "type": "double"
+      },
+      {
+       "name": "__V[RunP]",
+       "type": "double"
+      },
+      {
+       "name": "__V[Share]",
+       "type": "double"
+      },
+      {
+       "name": "__V[CollP]",
+       "type": "double"
+      },
+      {
+       "name": "__V[Prev]",
+       "type": "double"
+      },
+      {
+       "name": "__V[LkT]",
+       "type": "double"
+      },
+      {
+       "name": "__V[Year]",
+       "type": "int64"
+      },
+      {
+       "name": "__V[Region]",
+       "type": "string"
+      },
+      {
+       "name": "__V[Category]",
+       "type": "string"
+      },
+      {
+       "name": "__V[T1]",
+       "type": "boolean"
+      },
+      {
+       "name": "__V[T2]",
+       "type": "boolean"
+      },
+      {
+       "name": "__V[T3]",
+       "type": "boolean"
+      },
+      {
+       "name": "__V[Sum of Amount]",
+       "type": "double"
+      },
+      {
+       "name": "__V[IsDensifiedRow]",
+       "type": "boolean"
+      }
+     ],
+     "rows": [
+      {
+       "__V[Run]": 144,
+       "__V[RunC]": 144,
+       "__V[RunP]": 144,
+       "__V[Share]": 1,
+       "__V[CollP]": 144,
+       "__V[Prev]": null,
+       "__V[LkT]": 21,
+       "__V[Year]": null,
+       "__V[Region]": null,
+       "__V[Category]": null,
+       "__V[T1]": true,
+       "__V[T2]": true,
+       "__V[T3]": true,
+       "__V[Sum of Amount]": 144,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 35,
+       "__V[RunC]": 35,
+       "__V[RunP]": 35,
+       "__V[Share]": 1,
+       "__V[CollP]": 35,
+       "__V[Prev]": null,
+       "__V[LkT]": 21,
+       "__V[Year]": 2021,
+       "__V[Region]": null,
+       "__V[Category]": null,
+       "__V[T1]": false,
+       "__V[T2]": true,
+       "__V[T3]": true,
+       "__V[Sum of Amount]": 35,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 60,
+       "__V[RunC]": 25,
+       "__V[RunP]": 25,
+       "__V[Share]": 1,
+       "__V[CollP]": 25,
+       "__V[Prev]": 35,
+       "__V[LkT]": 21,
+       "__V[Year]": 2022,
+       "__V[Region]": null,
+       "__V[Category]": null,
+       "__V[T1]": false,
+       "__V[T2]": true,
+       "__V[T3]": true,
+       "__V[Sum of Amount]": 25,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 144,
+       "__V[RunC]": 46,
+       "__V[RunP]": 46,
+       "__V[Share]": 1,
+       "__V[CollP]": 46,
+       "__V[Prev]": 38,
+       "__V[LkT]": 21,
+       "__V[Year]": 2024,
+       "__V[Region]": null,
+       "__V[Category]": null,
+       "__V[T1]": false,
+       "__V[T2]": true,
+       "__V[T3]": true,
+       "__V[Sum of Amount]": 46,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 98,
+       "__V[RunC]": 38,
+       "__V[RunP]": 38,
+       "__V[Share]": 1,
+       "__V[CollP]": 38,
+       "__V[Prev]": 25,
+       "__V[LkT]": 21,
+       "__V[Year]": 2023,
+       "__V[Region]": null,
+       "__V[Category]": null,
+       "__V[T1]": false,
+       "__V[T2]": true,
+       "__V[T3]": true,
+       "__V[Sum of Amount]": 38,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 69,
+       "__V[RunC]": 69,
+       "__V[RunP]": 69,
+       "__V[Share]": 0.4791666666666667,
+       "__V[CollP]": 69,
+       "__V[Prev]": null,
+       "__V[LkT]": 21,
+       "__V[Year]": null,
+       "__V[Region]": "North",
+       "__V[Category]": null,
+       "__V[T1]": true,
+       "__V[T2]": false,
+       "__V[T3]": true,
+       "__V[Sum of Amount]": 69,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 15,
+       "__V[RunC]": 15,
+       "__V[RunP]": 15,
+       "__V[Share]": 0.42857142857142855,
+       "__V[CollP]": 15,
+       "__V[Prev]": null,
+       "__V[LkT]": 21,
+       "__V[Year]": 2021,
+       "__V[Region]": "North",
+       "__V[Category]": null,
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[T3]": true,
+       "__V[Sum of Amount]": 15,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 30,
+       "__V[RunC]": 15,
+       "__V[RunP]": 15,
+       "__V[Share]": 0.6,
+       "__V[CollP]": 15,
+       "__V[Prev]": 15,
+       "__V[LkT]": 21,
+       "__V[Year]": 2022,
+       "__V[Region]": "North",
+       "__V[Category]": null,
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[T3]": true,
+       "__V[Sum of Amount]": 15,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 69,
+       "__V[RunC]": 30,
+       "__V[RunP]": 30,
+       "__V[Share]": 0.6521739130434783,
+       "__V[CollP]": 30,
+       "__V[Prev]": 9,
+       "__V[LkT]": 21,
+       "__V[Year]": 2024,
+       "__V[Region]": "North",
+       "__V[Category]": null,
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[T3]": true,
+       "__V[Sum of Amount]": 30,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 39,
+       "__V[RunC]": 9,
+       "__V[RunP]": 9,
+       "__V[Share]": 0.23684210526315788,
+       "__V[CollP]": 9,
+       "__V[Prev]": 15,
+       "__V[LkT]": 21,
+       "__V[Year]": 2023,
+       "__V[Region]": "North",
+       "__V[Category]": null,
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[T3]": true,
+       "__V[Sum of Amount]": 9,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 54,
+       "__V[RunC]": 123,
+       "__V[RunP]": 54,
+       "__V[Share]": 0.375,
+       "__V[CollP]": 54,
+       "__V[Prev]": null,
+       "__V[LkT]": 21,
+       "__V[Year]": null,
+       "__V[Region]": "South",
+       "__V[Category]": null,
+       "__V[T1]": true,
+       "__V[T2]": false,
+       "__V[T3]": true,
+       "__V[Sum of Amount]": 54,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 20,
+       "__V[RunC]": 35,
+       "__V[RunP]": 20,
+       "__V[Share]": 0.5714285714285714,
+       "__V[CollP]": 20,
+       "__V[Prev]": null,
+       "__V[LkT]": 21,
+       "__V[Year]": 2021,
+       "__V[Region]": "South",
+       "__V[Category]": null,
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[T3]": true,
+       "__V[Sum of Amount]": 20,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 23,
+       "__V[RunC]": 18,
+       "__V[RunP]": 3,
+       "__V[Share]": 0.12,
+       "__V[CollP]": 3,
+       "__V[Prev]": 20,
+       "__V[LkT]": 21,
+       "__V[Year]": 2022,
+       "__V[Region]": "South",
+       "__V[Category]": null,
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[T3]": true,
+       "__V[Sum of Amount]": 3,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 54,
+       "__V[RunC]": 36,
+       "__V[RunP]": 6,
+       "__V[Share]": 0.13043478260869565,
+       "__V[CollP]": 6,
+       "__V[Prev]": 25,
+       "__V[LkT]": 21,
+       "__V[Year]": 2024,
+       "__V[Region]": "South",
+       "__V[Category]": null,
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[T3]": true,
+       "__V[Sum of Amount]": 6,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 48,
+       "__V[RunC]": 34,
+       "__V[RunP]": 25,
+       "__V[Share]": 0.6578947368421053,
+       "__V[CollP]": 25,
+       "__V[Prev]": 3,
+       "__V[LkT]": 21,
+       "__V[Year]": 2023,
+       "__V[Region]": "South",
+       "__V[Category]": null,
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[T3]": true,
+       "__V[Sum of Amount]": 25,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 21,
+       "__V[RunC]": 144,
+       "__V[RunP]": 21,
+       "__V[Share]": 0.14583333333333334,
+       "__V[CollP]": 21,
+       "__V[Prev]": null,
+       "__V[LkT]": 21,
+       "__V[Year]": null,
+       "__V[Region]": "West",
+       "__V[Category]": null,
+       "__V[T1]": true,
+       "__V[T2]": false,
+       "__V[T3]": true,
+       "__V[Sum of Amount]": 21,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": null,
+       "__V[RunC]": 35,
+       "__V[RunP]": null,
+       "__V[Share]": null,
+       "__V[CollP]": null,
+       "__V[Prev]": null,
+       "__V[LkT]": 21,
+       "__V[Year]": 2021,
+       "__V[Region]": "West",
+       "__V[Category]": null,
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[T3]": true,
+       "__V[Sum of Amount]": null,
+       "__V[IsDensifiedRow]": true
+      },
+      {
+       "__V[Run]": 7,
+       "__V[RunC]": 25,
+       "__V[RunP]": 7,
+       "__V[Share]": 0.28,
+       "__V[CollP]": 7,
+       "__V[Prev]": null,
+       "__V[LkT]": 21,
+       "__V[Year]": 2022,
+       "__V[Region]": "West",
+       "__V[Category]": null,
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[T3]": true,
+       "__V[Sum of Amount]": 7,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 21,
+       "__V[RunC]": 46,
+       "__V[RunP]": 10,
+       "__V[Share]": 0.21739130434782608,
+       "__V[CollP]": 10,
+       "__V[Prev]": 4,
+       "__V[LkT]": 21,
+       "__V[Year]": 2024,
+       "__V[Region]": "West",
+       "__V[Category]": null,
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[T3]": true,
+       "__V[Sum of Amount]": 10,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 11,
+       "__V[RunC]": 38,
+       "__V[RunP]": 4,
+       "__V[Share]": 0.10526315789473684,
+       "__V[CollP]": 4,
+       "__V[Prev]": 7,
+       "__V[LkT]": 21,
+       "__V[Year]": 2023,
+       "__V[Region]": "West",
+       "__V[Category]": null,
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[T3]": true,
+       "__V[Sum of Amount]": 4,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 106,
+       "__V[RunC]": 106,
+       "__V[RunP]": 106,
+       "__V[Share]": 1,
+       "__V[CollP]": 144,
+       "__V[Prev]": null,
+       "__V[LkT]": 21,
+       "__V[Year]": null,
+       "__V[Region]": null,
+       "__V[Category]": "A",
+       "__V[T1]": true,
+       "__V[T2]": true,
+       "__V[T3]": false,
+       "__V[Sum of Amount]": 106,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 30,
+       "__V[RunC]": 30,
+       "__V[RunP]": 30,
+       "__V[Share]": 1,
+       "__V[CollP]": 35,
+       "__V[Prev]": null,
+       "__V[LkT]": 21,
+       "__V[Year]": 2021,
+       "__V[Region]": null,
+       "__V[Category]": "A",
+       "__V[T1]": false,
+       "__V[T2]": true,
+       "__V[T3]": false,
+       "__V[Sum of Amount]": 30,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 45,
+       "__V[RunC]": 15,
+       "__V[RunP]": 15,
+       "__V[Share]": 1,
+       "__V[CollP]": 25,
+       "__V[Prev]": 30,
+       "__V[LkT]": 21,
+       "__V[Year]": 2022,
+       "__V[Region]": null,
+       "__V[Category]": "A",
+       "__V[T1]": false,
+       "__V[T2]": true,
+       "__V[T3]": false,
+       "__V[Sum of Amount]": 15,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 106,
+       "__V[RunC]": 32,
+       "__V[RunP]": 32,
+       "__V[Share]": 1,
+       "__V[CollP]": 46,
+       "__V[Prev]": 29,
+       "__V[LkT]": 21,
+       "__V[Year]": 2024,
+       "__V[Region]": null,
+       "__V[Category]": "A",
+       "__V[T1]": false,
+       "__V[T2]": true,
+       "__V[T3]": false,
+       "__V[Sum of Amount]": 32,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 74,
+       "__V[RunC]": 29,
+       "__V[RunP]": 29,
+       "__V[Share]": 1,
+       "__V[CollP]": 38,
+       "__V[Prev]": 15,
+       "__V[LkT]": 21,
+       "__V[Year]": 2023,
+       "__V[Region]": null,
+       "__V[Category]": "A",
+       "__V[T1]": false,
+       "__V[T2]": true,
+       "__V[T3]": false,
+       "__V[Sum of Amount]": 29,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 55,
+       "__V[RunC]": 55,
+       "__V[RunP]": 55,
+       "__V[Share]": 0.5188679245283019,
+       "__V[CollP]": 69,
+       "__V[Prev]": null,
+       "__V[LkT]": 21,
+       "__V[Year]": null,
+       "__V[Region]": "North",
+       "__V[Category]": "A",
+       "__V[T1]": true,
+       "__V[T2]": false,
+       "__V[T3]": false,
+       "__V[Sum of Amount]": 55,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 10,
+       "__V[RunC]": 10,
+       "__V[RunP]": 10,
+       "__V[Share]": 0.3333333333333333,
+       "__V[CollP]": 15,
+       "__V[Prev]": null,
+       "__V[LkT]": 21,
+       "__V[Year]": 2021,
+       "__V[Region]": "North",
+       "__V[Category]": "A",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[T3]": false,
+       "__V[Sum of Amount]": 10,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 25,
+       "__V[RunC]": 15,
+       "__V[RunP]": 15,
+       "__V[Share]": 1,
+       "__V[CollP]": 15,
+       "__V[Prev]": 10,
+       "__V[LkT]": 21,
+       "__V[Year]": 2022,
+       "__V[Region]": "North",
+       "__V[Category]": "A",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[T3]": false,
+       "__V[Sum of Amount]": 15,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 55,
+       "__V[RunC]": 30,
+       "__V[RunP]": 30,
+       "__V[Share]": 0.9375,
+       "__V[CollP]": 30,
+       "__V[Prev]": null,
+       "__V[LkT]": 21,
+       "__V[Year]": 2024,
+       "__V[Region]": "North",
+       "__V[Category]": "A",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[T3]": false,
+       "__V[Sum of Amount]": 30,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 25,
+       "__V[RunC]": null,
+       "__V[RunP]": null,
+       "__V[Share]": null,
+       "__V[CollP]": 9,
+       "__V[Prev]": 15,
+       "__V[LkT]": 21,
+       "__V[Year]": 2023,
+       "__V[Region]": "North",
+       "__V[Category]": "A",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[T3]": false,
+       "__V[Sum of Amount]": null,
+       "__V[IsDensifiedRow]": true
+      },
+      {
+       "__V[Run]": 45,
+       "__V[RunC]": 100,
+       "__V[RunP]": 45,
+       "__V[Share]": 0.42452830188679247,
+       "__V[CollP]": 54,
+       "__V[Prev]": null,
+       "__V[LkT]": 21,
+       "__V[Year]": null,
+       "__V[Region]": "South",
+       "__V[Category]": "A",
+       "__V[T1]": true,
+       "__V[T2]": false,
+       "__V[T3]": false,
+       "__V[Sum of Amount]": 45,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 20,
+       "__V[RunC]": 30,
+       "__V[RunP]": 20,
+       "__V[Share]": 0.6666666666666666,
+       "__V[CollP]": 20,
+       "__V[Prev]": null,
+       "__V[LkT]": 21,
+       "__V[Year]": 2021,
+       "__V[Region]": "South",
+       "__V[Category]": "A",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[T3]": false,
+       "__V[Sum of Amount]": 20,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 20,
+       "__V[RunC]": 15,
+       "__V[RunP]": null,
+       "__V[Share]": null,
+       "__V[CollP]": 3,
+       "__V[Prev]": 20,
+       "__V[LkT]": 21,
+       "__V[Year]": 2022,
+       "__V[Region]": "South",
+       "__V[Category]": "A",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[T3]": false,
+       "__V[Sum of Amount]": null,
+       "__V[IsDensifiedRow]": true
+      },
+      {
+       "__V[Run]": 45,
+       "__V[RunC]": 30,
+       "__V[RunP]": null,
+       "__V[Share]": null,
+       "__V[CollP]": 6,
+       "__V[Prev]": 25,
+       "__V[LkT]": 21,
+       "__V[Year]": 2024,
+       "__V[Region]": "South",
+       "__V[Category]": "A",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[T3]": false,
+       "__V[Sum of Amount]": null,
+       "__V[IsDensifiedRow]": true
+      },
+      {
+       "__V[Run]": 45,
+       "__V[RunC]": 25,
+       "__V[RunP]": 25,
+       "__V[Share]": 0.8620689655172413,
+       "__V[CollP]": 25,
+       "__V[Prev]": null,
+       "__V[LkT]": 21,
+       "__V[Year]": 2023,
+       "__V[Region]": "South",
+       "__V[Category]": "A",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[T3]": false,
+       "__V[Sum of Amount]": 25,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 6,
+       "__V[RunC]": 106,
+       "__V[RunP]": 6,
+       "__V[Share]": 0.05660377358490566,
+       "__V[CollP]": 21,
+       "__V[Prev]": null,
+       "__V[LkT]": 21,
+       "__V[Year]": null,
+       "__V[Region]": "West",
+       "__V[Category]": "A",
+       "__V[T1]": true,
+       "__V[T2]": false,
+       "__V[T3]": false,
+       "__V[Sum of Amount]": 6,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": null,
+       "__V[RunC]": 30,
+       "__V[RunP]": null,
+       "__V[Share]": null,
+       "__V[CollP]": null,
+       "__V[Prev]": null,
+       "__V[LkT]": 21,
+       "__V[Year]": 2021,
+       "__V[Region]": "West",
+       "__V[Category]": "A",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[T3]": false,
+       "__V[Sum of Amount]": null,
+       "__V[IsDensifiedRow]": true
+      },
+      {
+       "__V[Run]": null,
+       "__V[RunC]": 15,
+       "__V[RunP]": null,
+       "__V[Share]": null,
+       "__V[CollP]": 7,
+       "__V[Prev]": null,
+       "__V[LkT]": 21,
+       "__V[Year]": 2022,
+       "__V[Region]": "West",
+       "__V[Category]": "A",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[T3]": false,
+       "__V[Sum of Amount]": null,
+       "__V[IsDensifiedRow]": true
+      },
+      {
+       "__V[Run]": 6,
+       "__V[RunC]": 32,
+       "__V[RunP]": 2,
+       "__V[Share]": 0.0625,
+       "__V[CollP]": 10,
+       "__V[Prev]": 4,
+       "__V[LkT]": 21,
+       "__V[Year]": 2024,
+       "__V[Region]": "West",
+       "__V[Category]": "A",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[T3]": false,
+       "__V[Sum of Amount]": 2,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 4,
+       "__V[RunC]": 29,
+       "__V[RunP]": 4,
+       "__V[Share]": 0.13793103448275862,
+       "__V[CollP]": 4,
+       "__V[Prev]": null,
+       "__V[LkT]": 21,
+       "__V[Year]": 2023,
+       "__V[Region]": "West",
+       "__V[Category]": "A",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[T3]": false,
+       "__V[Sum of Amount]": 4,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 38,
+       "__V[RunC]": 38,
+       "__V[RunP]": 144,
+       "__V[Share]": 1,
+       "__V[CollP]": 144,
+       "__V[Prev]": null,
+       "__V[LkT]": 21,
+       "__V[Year]": null,
+       "__V[Region]": null,
+       "__V[Category]": "B",
+       "__V[T1]": true,
+       "__V[T2]": true,
+       "__V[T3]": false,
+       "__V[Sum of Amount]": 38,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 5,
+       "__V[RunC]": 5,
+       "__V[RunP]": 35,
+       "__V[Share]": 1,
+       "__V[CollP]": 35,
+       "__V[Prev]": null,
+       "__V[LkT]": 21,
+       "__V[Year]": 2021,
+       "__V[Region]": null,
+       "__V[Category]": "B",
+       "__V[T1]": false,
+       "__V[T2]": true,
+       "__V[T3]": false,
+       "__V[Sum of Amount]": 5,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 15,
+       "__V[RunC]": 10,
+       "__V[RunP]": 25,
+       "__V[Share]": 1,
+       "__V[CollP]": 25,
+       "__V[Prev]": 5,
+       "__V[LkT]": 21,
+       "__V[Year]": 2022,
+       "__V[Region]": null,
+       "__V[Category]": "B",
+       "__V[T1]": false,
+       "__V[T2]": true,
+       "__V[T3]": false,
+       "__V[Sum of Amount]": 10,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 38,
+       "__V[RunC]": 14,
+       "__V[RunP]": 46,
+       "__V[Share]": 1,
+       "__V[CollP]": 46,
+       "__V[Prev]": 9,
+       "__V[LkT]": 21,
+       "__V[Year]": 2024,
+       "__V[Region]": null,
+       "__V[Category]": "B",
+       "__V[T1]": false,
+       "__V[T2]": true,
+       "__V[T3]": false,
+       "__V[Sum of Amount]": 14,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 24,
+       "__V[RunC]": 9,
+       "__V[RunP]": 38,
+       "__V[Share]": 1,
+       "__V[CollP]": 38,
+       "__V[Prev]": 10,
+       "__V[LkT]": 21,
+       "__V[Year]": 2023,
+       "__V[Region]": null,
+       "__V[Category]": "B",
+       "__V[T1]": false,
+       "__V[T2]": true,
+       "__V[T3]": false,
+       "__V[Sum of Amount]": 9,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 14,
+       "__V[RunC]": 14,
+       "__V[RunP]": 69,
+       "__V[Share]": 0.3684210526315789,
+       "__V[CollP]": 69,
+       "__V[Prev]": null,
+       "__V[LkT]": 21,
+       "__V[Year]": null,
+       "__V[Region]": "North",
+       "__V[Category]": "B",
+       "__V[T1]": true,
+       "__V[T2]": false,
+       "__V[T3]": false,
+       "__V[Sum of Amount]": 14,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 5,
+       "__V[RunC]": 5,
+       "__V[RunP]": 15,
+       "__V[Share]": 1,
+       "__V[CollP]": 15,
+       "__V[Prev]": null,
+       "__V[LkT]": 21,
+       "__V[Year]": 2021,
+       "__V[Region]": "North",
+       "__V[Category]": "B",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[T3]": false,
+       "__V[Sum of Amount]": 5,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 5,
+       "__V[RunC]": null,
+       "__V[RunP]": 15,
+       "__V[Share]": null,
+       "__V[CollP]": 15,
+       "__V[Prev]": 5,
+       "__V[LkT]": 21,
+       "__V[Year]": 2022,
+       "__V[Region]": "North",
+       "__V[Category]": "B",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[T3]": false,
+       "__V[Sum of Amount]": null,
+       "__V[IsDensifiedRow]": true
+      },
+      {
+       "__V[Run]": 14,
+       "__V[RunC]": null,
+       "__V[RunP]": 30,
+       "__V[Share]": null,
+       "__V[CollP]": 30,
+       "__V[Prev]": 9,
+       "__V[LkT]": 21,
+       "__V[Year]": 2024,
+       "__V[Region]": "North",
+       "__V[Category]": "B",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[T3]": false,
+       "__V[Sum of Amount]": null,
+       "__V[IsDensifiedRow]": true
+      },
+      {
+       "__V[Run]": 14,
+       "__V[RunC]": 9,
+       "__V[RunP]": 9,
+       "__V[Share]": 1,
+       "__V[CollP]": 9,
+       "__V[Prev]": null,
+       "__V[LkT]": 21,
+       "__V[Year]": 2023,
+       "__V[Region]": "North",
+       "__V[Category]": "B",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[T3]": false,
+       "__V[Sum of Amount]": 9,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 9,
+       "__V[RunC]": 23,
+       "__V[RunP]": 54,
+       "__V[Share]": 0.23684210526315788,
+       "__V[CollP]": 54,
+       "__V[Prev]": null,
+       "__V[LkT]": 21,
+       "__V[Year]": null,
+       "__V[Region]": "South",
+       "__V[Category]": "B",
+       "__V[T1]": true,
+       "__V[T2]": false,
+       "__V[T3]": false,
+       "__V[Sum of Amount]": 9,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": null,
+       "__V[RunC]": 5,
+       "__V[RunP]": 20,
+       "__V[Share]": null,
+       "__V[CollP]": 20,
+       "__V[Prev]": null,
+       "__V[LkT]": 21,
+       "__V[Year]": 2021,
+       "__V[Region]": "South",
+       "__V[Category]": "B",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[T3]": false,
+       "__V[Sum of Amount]": null,
+       "__V[IsDensifiedRow]": true
+      },
+      {
+       "__V[Run]": 3,
+       "__V[RunC]": 3,
+       "__V[RunP]": 3,
+       "__V[Share]": 0.3,
+       "__V[CollP]": 3,
+       "__V[Prev]": null,
+       "__V[LkT]": 21,
+       "__V[Year]": 2022,
+       "__V[Region]": "South",
+       "__V[Category]": "B",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[T3]": false,
+       "__V[Sum of Amount]": 3,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 9,
+       "__V[RunC]": 6,
+       "__V[RunP]": 6,
+       "__V[Share]": 0.42857142857142855,
+       "__V[CollP]": 6,
+       "__V[Prev]": null,
+       "__V[LkT]": 21,
+       "__V[Year]": 2024,
+       "__V[Region]": "South",
+       "__V[Category]": "B",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[T3]": false,
+       "__V[Sum of Amount]": 6,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 3,
+       "__V[RunC]": 9,
+       "__V[RunP]": 25,
+       "__V[Share]": null,
+       "__V[CollP]": 25,
+       "__V[Prev]": 3,
+       "__V[LkT]": 21,
+       "__V[Year]": 2023,
+       "__V[Region]": "South",
+       "__V[Category]": "B",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[T3]": false,
+       "__V[Sum of Amount]": null,
+       "__V[IsDensifiedRow]": true
+      },
+      {
+       "__V[Run]": 15,
+       "__V[RunC]": 38,
+       "__V[RunP]": 21,
+       "__V[Share]": 0.39473684210526316,
+       "__V[CollP]": 21,
+       "__V[Prev]": null,
+       "__V[LkT]": 21,
+       "__V[Year]": null,
+       "__V[Region]": "West",
+       "__V[Category]": "B",
+       "__V[T1]": true,
+       "__V[T2]": false,
+       "__V[T3]": false,
+       "__V[Sum of Amount]": 15,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": null,
+       "__V[RunC]": 5,
+       "__V[RunP]": null,
+       "__V[Share]": null,
+       "__V[CollP]": null,
+       "__V[Prev]": null,
+       "__V[LkT]": 21,
+       "__V[Year]": 2021,
+       "__V[Region]": "West",
+       "__V[Category]": "B",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[T3]": false,
+       "__V[Sum of Amount]": null,
+       "__V[IsDensifiedRow]": true
+      },
+      {
+       "__V[Run]": 7,
+       "__V[RunC]": 10,
+       "__V[RunP]": 7,
+       "__V[Share]": 0.7,
+       "__V[CollP]": 7,
+       "__V[Prev]": null,
+       "__V[LkT]": 21,
+       "__V[Year]": 2022,
+       "__V[Region]": "West",
+       "__V[Category]": "B",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[T3]": false,
+       "__V[Sum of Amount]": 7,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 15,
+       "__V[RunC]": 14,
+       "__V[RunP]": 10,
+       "__V[Share]": 0.5714285714285714,
+       "__V[CollP]": 10,
+       "__V[Prev]": null,
+       "__V[LkT]": 21,
+       "__V[Year]": 2024,
+       "__V[Region]": "West",
+       "__V[Category]": "B",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[T3]": false,
+       "__V[Sum of Amount]": 8,
+       "__V[IsDensifiedRow]": false
+      },
+      {
+       "__V[Run]": 7,
+       "__V[RunC]": 9,
+       "__V[RunP]": 4,
+       "__V[Share]": null,
+       "__V[CollP]": 4,
+       "__V[Prev]": 7,
+       "__V[LkT]": 21,
+       "__V[Year]": 2023,
+       "__V[Region]": "West",
+       "__V[Category]": "B",
+       "__V[T1]": false,
+       "__V[T2]": false,
+       "__V[T3]": false,
+       "__V[Sum of Amount]": null,
+       "__V[IsDensifiedRow]": true
+      }
+     ]
+    }
+   ]
   }
  ]
 }

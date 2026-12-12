@@ -58,9 +58,10 @@ pub struct Probe {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceRequest {
     pub connector: String,
-    /// `list` (a navigation table's items) or `query` (a table's rows).
+    /// `list` (a navigation table's items), `query` (a table's rows) or `keys` (tables' foreign
+    /// keys).
     pub kind: &'static str,
-    /// The native query, or the navigation path.
+    /// The native query, the navigation path, or how many tables' keys were asked for.
     pub text: String,
     pub rows: usize,
     /// BIcraft's own time for the request, in milliseconds.

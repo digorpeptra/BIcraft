@@ -12,9 +12,12 @@ limitations) and the DAX reference pages of the visual calculation functions (`R
 `EXPANDALL`, `ISATLEVEL`, `RANGE`, `LOOKUP`, `LOOKUPWITHTOTALS`, `OFFSET`, `INDEX`, `WINDOW`,
 `RANK`, `ROWNUMBER`); Microsoft's published PBIR
 schemas vendored in `crates/pbir/schemas` (semanticQuery 1.0.0–1.4.0 `QueryNativeVisualCalc`,
-visualContainer `hidden` and `nativeQueryRef` on a projection). No Desktop run and no DAX engine
-was used: every expected value in the tests is computed by hand from those pages. **Not checked
-against the engine.**
+visualContainer `hidden` and `nativeQueryRef` on a projection). Black-box observations: the
+engine's results for visual-shape queries over our synthetic models (2026-12-02, Power BI Desktop
+2.160.1151.0; 2026-12-10, 2.160.1233.0), and on 2026-12-10 the query texts Power BI Desktop
+2.160.1233.0 sent its engine when it opened reports BIcraft wrote (a table, a matrix, column and
+line charts with a legend and with small multiples; read from the engine's query trace, not from
+Desktop's files). The test values not recorded are computed by hand from the Learn pages.
 
 ## Storage
 
@@ -48,7 +51,9 @@ calculations in their dependency order.
 
 The visual is evaluated without its calculations; its rows, total and subtotals give the visual
 matrix: one level per number of row-axis and column-axis grouping fields kept, the leaves being
-the visual's rows. Missing levels (the total and subtotals a table or chart does not show) are
+the visual's rows. A table's columns are one level, not a hierarchy (Desktop sends them as one
+group of the row axis): below its total, a table has one level, so `COLLAPSE(…, ROWS)` is the
+total and a reset by any of its fields restarts on every row. Missing levels (the total and subtotals a table or chart does not show) are
 evaluated too when an expression navigates. A matrix is densified first: every row member
 meets every column member at each level, the missing combinations being blank cells that the
 walks, ranks and lookups see but the visual does not show (at most a million cells, else a
@@ -58,18 +63,22 @@ data as columns of kind `visual_calculation`, at their place among the fields.
 | Part | Evaluated |
 |---|---|
 | Axes | `ROWS`, `COLUMNS`, `ROWPAGES` (the small multiples) and their combinations (`ROWS COLUMNS`, `ROWS ROWPAGES`…: one sequence, the last axis outermost); an axis the visual lacks is ignored; small multiples partition unless `ROWPAGES` is named |
-| Reset | `NONE`, `HIGHESTPARENT`, `LOWESTPARENT`, an integer (absolute when positive, relative when negative), a field of the axis |
-| Order | along each axis, by the grouping fields' values, or by their model sort-by column when they have one (a month name by its month number); `ORDERBY` of fields or expressions (`ASC`/`DESC`), ties broken by the axis order; `PARTITIONBY` of the visual's fields; `MATCHBY` of the visual's fields (those the level keeps must single out the current cell in its partition, else an error in that cell); blanks `DEFAULT`, `FIRST`, `LAST` |
+| Reset | `NONE`, `HIGHESTPARENT`, `LOWESTPARENT`, an integer (absolute when positive, relative when negative), a field of the axis; on the axis's deepest level a relative reset (`LOWESTPARENT`, `-k`) never goes above the first level (on a one-level axis it restarts on every row), on a subtotal level it can reach the total (the engine, 2026-12-10); an absolute reset at or above its level restarts on every cell; a reset with `ORDERBY` or `PARTITIONBY` is refused (Learn's function pages) |
+| Order | along each axis, by the grouping fields' values, or by their model sort-by column when they have one (a month name by its month number); `ORDERBY` of fields or expressions (`ASC`/`DESC`), ties broken by the axis order; `PARTITIONBY` of fields of the walked axes (another field: the calculation is refused, as the engine refuses it); `MATCHBY` is refused (the engine finds none of the visual's fields in the relation it walks, on any axis, 2026-12-10); blanks `DEFAULT`, `FIRST`, `LAST` |
 | Window shortcuts | `RUNNINGSUM`, `MOVINGAVERAGE` (window size, include current), `PREVIOUS`, `NEXT` (steps), `FIRST`, `LAST` |
-| Window functions | `OFFSET`, `INDEX` (1-based, negative from the end, 0 or blank: no cell), `WINDOW` (`ABS`/`REL` bounds, cut to the partition) as the table of `CALCULATE` and of the `X` functions; `RANK` (`SKIP`, `DENSE`), `ROWNUMBER` (1 on a total of the walked axes) |
-| Lookups | `LOOKUP` (fields not filtered keep the current cell's values; `EXPLICIT`; with `INFERRED`, a field on the axis of a filtered field that has one value among the cells matching the filters takes that value instead of the current cell's), `LOOKUPWITHTOTALS` (fields not filtered are at their total); one matching cell, else an error in that cell (blank) |
+| Window functions | `OFFSET`, `INDEX` (1-based, negative from the end, 0 or blank: no cell), `WINDOW` (`ABS`/`REL` bounds, cut to the partition) as the table of `CALCULATE` and of the `X` functions; `RANK` (`SKIP`, `DENSE`), `ROWNUMBER` (1 on a total of the walked axes; a subtotal is ranked among the cells of its own level in its partition, as the engine does) |
+| Lookups | `LOOKUP` (fields not filtered keep the current cell's values; `EXPLICIT`; with `INFERRED`, a field on the axis of a filtered field that has one value among the cells matching the filters takes that value instead of the current cell's), `LOOKUPWITHTOTALS` (fields not filtered are at their total); no matching cell: blank; several: an error |
 | Navigation | `COLLAPSE`, `COLLAPSEALL`, `EXPAND`, `EXPANDALL` (scalar form, axis and levels, or fields), along `ROWPAGES` too (the cell across the small multiples, and back to each multiple's cells), `ISATLEVEL`, `RANGE` (as the table of `CALCULATE` and of the `X` functions) |
 | Aggregations over the matrix | `SUM`, `AVERAGE`, `MIN`, `MAX`, `COUNT`, `COUNTA`, `COUNTBLANK`, `DISTINCTCOUNT`, `COUNTROWS`, `SUMX`, `AVERAGEX`, `MINX`, `MAXX`, `COUNTX`, `COUNTAX` |
 | Scalars | arithmetic, comparison, `&`, `IF`, `SWITCH`, `DIVIDE`, `BLANK`, `ISBLANK`, `AND`, `OR`, `NOT`, `COALESCE`, two-argument `MIN`/`MAX`, `ABS`, `SQRT`, `INT`, `SIGN`, `EXP`, `LN`, `ROUND`, `POWER`, `MOD`, `VAR … RETURN` |
-| Not evaluated | `MATCHBY` of anything but the visual's fields, a model table as a window function's relation, any other function |
+| Not evaluated | a model table as a window function's relation, any other function |
 
 A calculation that is not evaluated keeps an empty column whose `reason` says why ("ORDERBY
-[Nope]"); the visual's other values stay. Division by
+[Nope]"); the visual's other values stay. An error in any cell (several cells where a lookup or a
+field reference needs one, `MOD` by zero, a refused `MATCHBY` or `PARTITIONBY`, a reset with
+`ORDERBY` or `PARTITIONBY`) fails the whole
+calculation the same way, with the error as its reason: the engine fails the visual's query then,
+and Desktop shows the visual in error, where BIcraft keeps the other columns. Division by
 zero is blank, as in DAX. Rows beyond the visual's row limit are not in the matrix. Window
 functions visit at most 20 million cells per calculation and positions are capped, so a long
 axis or a huge position gives a reason, never an overflow. The semantics come from the Learn
@@ -81,18 +90,28 @@ matrix with 14 (running sums, previous and next, first and last, moving averages
 `COLLAPSE`/`COLLAPSEALL`/`EXPAND`, `ISATLEVEL`, `RANK`, `ROWNUMBER`, `LOOKUP`,
 `LOOKUPWITHTOTALS`, `OFFSET`, `INDEX`, `WINDOW`, resets and the `COLUMNS` and `ROWS COLUMNS`
 axes): every cell the visual shows agrees (240). The recording changed two rules: `RANK` and
-`ROWNUMBER` are 1 on a total (Learn says blank), and the matrix is densified. The other test
-values are computed by hand from the Learn pages.
+`ROWNUMBER` are 1 on a total (Learn says blank), and the matrix is densified.
+
+Checked again on 2026-12-10 (Power BI Desktop 2.160.1233.0, the model `trend.bim`): a two-column
+table, two matrices, a column chart, a line chart with a legend, a column chart with small
+multiples and one with a legend and small multiples, 94 calculations (`LOOKUP` with one or two
+fields, `INFERRED`, no match; `LOOKUPWITHTOTALS`; `PARTITIONBY` on the walked axis and across
+`ROWS COLUMNS`; `ORDERBY` of two fields, ascending and descending, and of a field of the other
+axis; blanks `FIRST`, `LAST`, `DEFAULT` over densified cells; every reset form; `ROWPAGES`,
+`ROWS ROWPAGES`, `COLLAPSE` along `ROWPAGES`), plus 16 calculations the engine refuses: every cell
+agrees and each refused calculation has a reason. The recording changed four rules: a table's
+columns are one level; relative resets on the deepest level; an error fails the calculation, a
+lookup without a match is blank; `MATCHBY` is refused and `PARTITIONBY` takes only the walked
+axes' fields.
 
 `LOOKUP … INFERRED` (2026-11-24): Learn says the engine fills in the axis columns that the
 supplied coordinates determine functionally (a day from a year, quarter and month). BIcraft reads
 "determined" from the visual matrix itself: a field on the axis of a supplied field that holds a
 single value among the cells matching the supplied values; a field on another axis, or one with
 several values there, keeps the current cell's value as with `EXPLICIT`. A supplied value that
-conflicts with the inferred one matches no cell (blank). `MATCHBY` (2026-11-24): in the visual
-matrix every cell is already its own row, so `MATCHBY` changes no value; it checks that its
-fields single out the current cell within the partition (an error in that cell otherwise, as
-DAX gives when the columns do not identify the current row).
+conflicts with the inferred one matches no cell (blank). `MATCHBY`: evaluated from 2026-11-24 to
+2026-12-10 as a check that its fields single out the current cell; the engine refuses it instead
+(above), so BIcraft refuses it too.
 
 The small multiples (2026-11-27). Learn's reference treats `ROWPAGES` as one more axis: when a
 visual has small multiples, the cells of each multiple form a page, and a function that walks
@@ -104,6 +123,20 @@ other missing levels when an expression navigates): `COLLAPSE(…, ROWPAGES)`, `
 multiple, `EXPAND` along `ROWPAGES` comes back down to the multiples' cells, `ISATLEVEL` of a
 small-multiple field is false there, and `LOOKUPWITHTOTALS` puts a small-multiple field it is not
 given at its total, as it does the other axes' fields.
+
+## What Desktop sends (2026-12-10)
+
+Read from the engine's query trace while Power BI Desktop 2.160.1233.0 opened reports BIcraft
+wrote. Each visual with calculations is one query: the visual's grouped data, then a table with a
+visual shape, one axis per visual axis (`rows`, then `columns`, then `rowpages` for the small
+multiples), each with its groups, their sort order and `DENSIFY`; the calculations are columns of
+that table. A table's columns are one group; a matrix has one group per field. A chart's groups
+have a total only when a calculation needs one (a lookup, `COLLAPSE`), so a chart's own cells
+are its leaves; the values of the cells a visual shows do not depend on the totals sent. The
+recorded queries in `tests/visual_calculations` are BIcraft's simpler form of the same shape
+(every group with its total). A chart with a legend and a value besides the calculation (the
+calculation adds a second value) shows Desktop's error that the legend allows one value; hiding
+the base value shows the calculation. BIcraft draws both (not compared further).
 
 ## Display
 
@@ -121,7 +154,10 @@ unless `force`). Slicers, text boxes, Q&A, key influencers, decomposition trees 
 visuals refuse calculations, as the Learn page lists. In the app, a visual's More options ›
 New calculation opens the edit window (`crates/ui/src/viscalc_dialog.rs`): the visual's fields
 with a switch to hide each, a name, the templates, the formula bar, and the visual matrix as
-evaluated; Apply runs add or set, the bin runs remove.
+evaluated; Apply runs add or set, the bin runs remove. A field of the window's list dragged onto
+the formula bar is inserted in brackets where it is dropped (a caret shows where); a field that
+is not a calculation, clicked or Enter, is inserted at the formula's cursor (2026-12-10; text
+only, no command).
 
 `preview: true` (2026-11-27) checks and evaluates as the command would, then returns the result
 with `data`, the data the visual would show, and changes nothing: no undo step, no journal line,

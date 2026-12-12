@@ -452,9 +452,12 @@ fn body(ui: &mut Ui, g: &mut Grid, l: Lang, t: &Tokens, acts: &mut Vec<Act>, clo
         .labelled_by(r.id);
     });
     ui.label(
-        RichText::new(l.t(
-            "Type or paste (Ctrl+V) cells copied from a spreadsheet. A column's type: Detect reads it from its cells.",
-            "Saisissez ou collez (Ctrl+V) des cellules copiées d'un tableur. Type d'une colonne : Détecter le lit dans ses cellules.",
+        RichText::new(crate::chord_label::label(
+            l.t(
+                "Type or paste (Ctrl+V) cells copied from a spreadsheet. A column's type: Detect reads it from its cells.",
+                "Saisissez ou collez (Ctrl+V) des cellules copiées d'un tableur. Type d'une colonne : Détecter le lit dans ses cellules.",
+            ),
+            ui.ctx().os(),
         ))
         .color(t.text_dim),
     );

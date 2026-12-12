@@ -16,6 +16,7 @@ fn tab(t: ETab) -> &'static str {
         ETab::Analyze => "Tab::Analyze",
         ETab::View => "Tab::View",
         ETab::Optimize => "Tab::Optimize",
+        ETab::Format => "Tab::Format",
         ETab::Visual => "Tab::Visual",
         ETab::Table => "Tab::Table",
         ETab::Measure => "Tab::Measure",
@@ -235,7 +236,7 @@ fn needs_values_reads_the_required_parameters() {
     assert!(!find("edit.undo").unwrap().needs_values(&json!({})));
     let groups = ribbon_groups(Tab::Home);
     assert!(groups.iter().any(|(g, _)| *g == "Undo"));
-    assert_eq!(menu_commands(Menu::Page).len(), 5);
+    assert_eq!(menu_commands(Menu::Page).len(), 6);
 }
 
 /// Every reason the UI can show has its French words; the place paths read as the palette shows

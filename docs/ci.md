@@ -244,6 +244,22 @@ and the `plan-check` workflow runs it on pull requests and pushes. It checks tha
   versions warn.
   An advisory published after a commit fails the job on the next run, with no change in the
   tree.
+- **`cargo xtask sbom [--out FILE]`** (not in the gate) writes a CycloneDX 1.5 JSON software bill
+  of materials of the shipped binaries, `bicraft` and `bicraft-cli`. Its components are the crates
+  of both binaries' dependency graphs for the four release targets (one `cargo metadata --locked`
+  run with a `--filter-platform` per target of release.yml's build matrix), over normal and build
+  edges and never dev edges, the walk that gives the archives' `THIRD_PARTY_CRATES.md`
+  ([releasing.md](releasing.md)). Each crates.io crate has its name, version, purl
+  (`pkg:cargo/NAME@VERSION`), its manifest's licence expression and the SHA-256 checksum
+  `Cargo.lock` records; the workspace crates are components too (applications for the two
+  binaries, libraries for the rest), without purl or hash since they are built from this tree;
+  `dependencies` lists every edge. A crate from another source than crates.io, or one
+  `Cargo.lock` has no checksum for, is an error. Two runs give the same bytes on any host:
+  components and edges are sorted, there is no serial number, and `metadata.timestamp` is written
+  only when `SOURCE_DATE_EPOCH` is set. Without `--out` it prints to stdout. The release job of
+  release.yml does not call it yet: a step beside `SHA256SUMS` would run `cargo xtask sbom --out
+  bicraft-<version>.cdx.json` and attach the file to the draft release (a workflow change, its
+  own pull request).
 - **Dependabot**: weekly, Mondays; crates grouped (the egui stack together, other minor and
   patch bumps together, each major alone; three open pull requests at most), actions in one
   group (two at most).

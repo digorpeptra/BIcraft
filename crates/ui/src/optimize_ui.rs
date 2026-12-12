@@ -80,7 +80,7 @@ const PRESET_ITEMS: [(Option<&str>, &str, &str); 3] = [
 pub fn button(app: &mut App, ui: &mut Ui, c: &'static Cmd, big: bool) -> bool {
     let st = crate::ribbon::state(app, c.id);
     let label = c.text(app.lang);
-    let tip = c.tooltip(app.lang, &st, app.caps().reserved_keys);
+    let tip = c.tooltip(app.lang, &st, app.caps().reserved_keys, ui.ctx().os());
     match c.id {
         PAUSE => {
             let on = paused(app);
@@ -309,7 +309,7 @@ pub fn performance_group(app: &mut App, ui: &mut Ui) {
     };
     let label = c.text(app.lang);
     let st = crate::ribbon::state(app, PERF);
-    let tip = c.tooltip(app.lang, &st, app.caps().reserved_keys);
+    let tip = c.tooltip(app.lang, &st, app.caps().reserved_keys, ui.ctx().os());
     let on = app.cmd.perf.open;
     let mut go = false;
     widgets::group(ui, |ui| {

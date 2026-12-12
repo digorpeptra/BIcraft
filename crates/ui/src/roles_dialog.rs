@@ -786,9 +786,12 @@ fn editor_ui(ui: &mut Ui, cx: &mut Cx<'_>) {
                 l,
             );
             ui.label(
-                RichText::new(l.t(
-                    "A True/False expression evaluated for each row: the rows where it is True stay. Ctrl+Space lists the names.",
-                    "Une expression Vrai/Faux évaluée pour chaque ligne : les lignes où elle est vraie restent. Ctrl+Espace liste les noms.",
+                RichText::new(crate::chord_label::label(
+                    l.t(
+                        "A True/False expression evaluated for each row: the rows where it is True stay. Ctrl+Space lists the names.",
+                        "Une expression Vrai/Faux évaluée pour chaque ligne : les lignes où elle est vraie restent. Ctrl+Espace liste les noms.",
+                    ),
+                    ui.ctx().os(),
                 ))
                 .size(11.0)
                 .color(t.text_dim),

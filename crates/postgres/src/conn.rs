@@ -2,21 +2,22 @@
 //! handshake, the startup message, authentication, then queries: simple queries (`Query`, values
 //! in text format) for navigation and native SQL, and extended queries (`Parse`, `Describe`,
 //! `Bind`, `Execute`, `Sync`, values in binary format where BIcraft reads it) for folded
-//! queries.
+//! queries and native SQL with bound parameters.
 
 use std::io::{BufReader, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bicraft_data::connect::{
     ColumnChunks, ConnectError, ConnectErrorKind, RemoteColumn, RemoteValue, ValueWriter,
 };
-use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
 
 use crate::auth::{SCRAM_SHA_256, Scram, md5_password};
-use crate::proto::{self, Auth, Backend, Field, ServerError, io_error, protocol};
+use bicraft_data::wire::{self, network};
+
+use crate::proto::{self, Auth, Backend, Field, PRODUCT, Param, ServerError, io_error, protocol};
 use crate::types;
 
 /// What [`open`] needs.
@@ -144,10 +145,6 @@ impl ResultSet {
     }
 }
 
-fn network(message: impl Into<String>) -> ConnectError {
-    ConnectError::new(ConnectErrorKind::Network, message.into())
-}
-
 /// A server error as the M error Power Query shows (`DataSource.Error`, "PostgreSQL: …"); a
 /// refused sign-in (SQLSTATE class 28) is a credentials error.
 pub fn server_error(e: &ServerError) -> ConnectError {
@@ -161,25 +158,6 @@ pub fn server_error(e: &ServerError) -> ConnectError {
         text.push_str(&format!(" ({})", e.detail));
     }
     ConnectError::new(kind, text)
-}
-
-fn tcp(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, ConnectError> {
-    let addrs: Vec<_> = (host, port)
-        .to_socket_addrs()
-        .map_err(|e| network(format!("PostgreSQL: cannot resolve `{host}` ({e})")))?
-        .take(16)
-        .collect();
-    let mut last = None;
-    for a in &addrs {
-        match TcpStream::connect_timeout(a, timeout) {
-            Ok(s) => return Ok(s),
-            Err(e) => last = Some(e),
-        }
-    }
-    Err(network(match last {
-        Some(e) => format!("PostgreSQL: cannot connect to {host}:{port} ({e})"),
-        None => format!("PostgreSQL: `{host}` has no address"),
-    }))
 }
 
 /// `SSLRequest`, then the TLS handshake on the bare stream.
@@ -203,31 +181,13 @@ fn start_tls(mut tcp: TcpStream, config: Arc<ClientConfig>, host: &str) -> Resul
     }
     // Nothing the server sent before the handshake is read as plain text: the next bytes go to
     // the TLS layer, which refuses anything but a handshake record.
-    let name = ServerName::try_from(host.to_string()).map_err(|_| {
-        ConnectError::new(
-            ConnectErrorKind::Unsupported,
-            format!("PostgreSQL: `{host}` is not a host name"),
-        )
-    })?;
-    let conn = ClientConnection::new(config, name).map_err(|e| crate::tls::tls_error(&e))?;
-    let mut stream = StreamOwned::new(conn, tcp);
-    for _ in 0..64 {
-        if !stream.conn.is_handshaking() {
-            return Ok(Inner::Tls(Box::new(stream)));
-        }
-        stream.conn.complete_io(&mut stream.sock).map_err(|e| {
-            match e.get_ref().and_then(|i| i.downcast_ref::<rustls::Error>()) {
-                Some(t) => crate::tls::tls_error(t),
-                None => io_error(&e),
-            }
-        })?;
-    }
-    Err(protocol("the TLS handshake did not finish"))
+    let stream = crate::tls::TLS.handshake(tcp, config, host)?;
+    Ok(Inner::Tls(Box::new(stream)))
 }
 
 /// Connects and authenticates.
 pub fn open(t: &Target<'_>) -> Result<Conn, ConnectError> {
-    let tcp = tcp(t.host, t.port, t.connect_timeout)?;
+    let tcp = wire::tcp(PRODUCT, t.host, t.port, t.connect_timeout)?;
     let _ = tcp.set_nodelay(true);
     tcp.set_read_timeout(Some(t.connect_timeout))
         .and_then(|()| tcp.set_write_timeout(Some(t.connect_timeout)))
@@ -606,9 +566,10 @@ impl Conn {
         Ok(columns)
     }
 
-    /// The row description of `sql`, prepared as the unnamed statement but not run.
-    pub fn describe(&mut self, sql: &str) -> Result<Vec<Field>, ConnectError> {
-        let mut msg = proto::parse(sql)?;
+    /// The row description of `sql`, prepared as the unnamed statement with the types of
+    /// `params` but not run; a statement taking more parameters is refused.
+    pub fn describe(&mut self, sql: &str, params: &[Param]) -> Result<Vec<Field>, ConnectError> {
+        let mut msg = proto::parse(sql, params)?;
         msg.extend_from_slice(&proto::describe(b'S')?);
         msg.extend_from_slice(&proto::sync());
         self.send(&msg)?;
@@ -621,7 +582,7 @@ impl Conn {
                 | Backend::ParameterStatus { .. }
                 | Backend::Notification => {}
                 Backend::ParameterDescription(p) => {
-                    if !p.is_empty() {
+                    if p.len() > params.len() {
                         error.get_or_insert(ConnectError::new(
                             ConnectErrorKind::Unsupported,
                             "PostgreSQL: the statement takes parameters",
@@ -654,9 +615,16 @@ impl Conn {
     /// `Execute` asks for every row and the cap is counted here: a row count in `Execute` tells
     /// the server the portal may be suspended, and PostgreSQL then never plans the query in
     /// parallel (its documentation, *When Can Parallel Query Be Used?*).
-    pub fn extended_query(&mut self, sql: &str, max_rows: usize) -> Result<ResultSet, ConnectError> {
+    ///
+    /// `params` are bound to the statement's `$1`, `$2`…, their values sent apart from its text.
+    pub fn extended_query(
+        &mut self,
+        sql: &str,
+        params: &[Param],
+        max_rows: usize,
+    ) -> Result<ResultSet, ConnectError> {
         let mut out = ResultSet::default();
-        let columns = self.extended_query_each(sql, max_rows, &mut out.keep())?;
+        let columns = self.extended_query_each(sql, params, max_rows, &mut out.keep())?;
         out.columns = columns;
         Ok(out)
     }
@@ -665,10 +633,11 @@ impl Conn {
     pub fn extended_query_each(
         &mut self,
         sql: &str,
+        params: &[Param],
         max_rows: usize,
         sink: RowSink<'_>,
     ) -> Result<Vec<RemoteColumn>, ConnectError> {
-        self.extended_query_rows(sql, max_rows, Rows::Each(sink))
+        self.extended_query_rows(sql, params, max_rows, Rows::Each(sink))
     }
 
     /// [`Conn::extended_query`] writing each value into its column as it arrives (G139): the
@@ -676,24 +645,26 @@ impl Conn {
     pub fn extended_query_columns(
         &mut self,
         sql: &str,
+        params: &[Param],
         max_rows: usize,
         out: &mut ColumnChunks<'_>,
     ) -> Result<Vec<RemoteColumn>, ConnectError> {
-        self.extended_query_rows(sql, max_rows, Rows::Columns(out))
+        self.extended_query_rows(sql, params, max_rows, Rows::Columns(out))
     }
 
     fn extended_query_rows(
         &mut self,
         sql: &str,
+        params: &[Param],
         max_rows: usize,
         mut rows: Rows<'_, '_>,
     ) -> Result<Vec<RemoteColumn>, ConnectError> {
-        let fields = self.describe(sql)?;
+        let fields = self.describe(sql, params)?;
         let formats: Vec<i16> = fields
             .iter()
             .map(|f| i16::from(types::binary(f.type_oid)))
             .collect();
-        let mut msg = proto::bind(&formats)?;
+        let mut msg = proto::bind(params, &formats)?;
         msg.extend_from_slice(&proto::execute(0)?);
         msg.extend_from_slice(&proto::sync());
         self.send(&msg)?;

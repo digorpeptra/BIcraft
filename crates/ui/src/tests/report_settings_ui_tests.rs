@@ -345,10 +345,7 @@ fn data_load_privacy_and_model_pages_run_their_commands() {
     assert_eq!(model(&h, "auto_date_time"), json!(false));
     click_option(&mut h, "Auto date/time for this file");
     steps(&mut h, 4);
-    assert_eq!(
-        last(&h, "model.set_annotation"),
-        json!({"name": "__PBI_TimeIntelligenceEnabled", "value": "1"})
-    );
+    assert_eq!(last(&h, "model.set"), json!({"auto_date_time": true}));
     assert_eq!(model(&h, "auto_date_time"), json!(true));
     // discourage implicit measures: model.set
     click_option(&mut h, "Discourage implicit measures");

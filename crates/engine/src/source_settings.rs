@@ -86,10 +86,13 @@ fn kind_param(p: &Value) -> Result<&'static str, String> {
             Some("sqlserver") => "sqlserver",
             Some("postgresql") => "postgresql",
             Some("mysql") => "mysql",
+            Some("db2") => "db2",
+            Some("snowflake") => "snowflake",
+            Some("databricks") => "databricks",
             Some("file") | Some("folder") => "file",
             Some(k) => {
                 return Err(format!(
-                    "unknown `kind` `{k}` (expected web, sqlserver, postgresql, mysql or file)"
+                    "unknown `kind` `{k}` (expected web, sqlserver, postgresql, mysql, db2, snowflake, databricks or file)"
                 ));
             }
         },
@@ -317,6 +320,9 @@ fn source_of(function: &str, role: &str, value: &str) -> Option<(&'static str, S
         "server" if function.starts_with("Sql.") => Some(("sqlserver", value.to_string())),
         "server" if function.starts_with("PostgreSQL.") => Some(("postgresql", value.to_string())),
         "server" if function.starts_with("MySQL.") => Some(("mysql", value.to_string())),
+        "server" if function.starts_with("DB2.") => Some(("db2", value.to_string())),
+        "server" if function.starts_with("Snowflake.") => Some(("snowflake", value.to_string())),
+        "host" if function.starts_with("Databricks") => Some(("databricks", value.to_string())),
         "path" | "folder" => Some(("file", value.to_string())),
         _ => None,
     }
@@ -366,6 +372,11 @@ pub(crate) fn source_settings(s: &Session, p: &Value) -> Result<Value, String> {
             .entry(("web".to_string(), auth::normalize(&prefix)))
             .or_insert_with(|| (prefix.clone(), Vec::new()));
     }
+    for (kind, host) in s.cloud_tokens.list() {
+        found
+            .entry((kind.to_string(), normalize(kind, &host)))
+            .or_insert_with(|| (host, Vec::new()));
+    }
     for (kind, name) in s.sign_ins.sources() {
         found
             .entry((kind, name.clone()))
@@ -390,6 +401,8 @@ pub(crate) fn source_settings(s: &Session, p: &Value) -> Result<Value, String> {
                 }),
                 "postgresql" => s.pg_credentials.get(&shown).map(|_| "database"),
                 "mysql" => s.mysql_credentials.get(&shown).map(|_| "database"),
+                "db2" => s.db2_credentials.get(&shown).map(|_| "database"),
+                "snowflake" | "databricks" => s.cloud_tokens.has(&kind, &shown).then_some("token"),
                 _ => None,
             };
             // a web source's sign-in is kept for its exact prefix here

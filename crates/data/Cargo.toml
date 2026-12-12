@@ -11,6 +11,12 @@ exclude.workspace = true
 keywords = ["power-bi", "power-query", "m-language", "csv"]
 categories = ["parser-implementations"]
 
+[features]
+# The wire-protocol SQL connectors' TLS client (`wire::tls`).
+tls = ["dep:rustls", "dep:webpki-roots"]
+# The TLS server and listener of their scripted test servers (`wire::fake`).
+fake-server = ["tls"]
+
 [dependencies]
 bicraft-locale.workspace = true
 bicraft-mem.workspace = true
@@ -31,6 +37,12 @@ thiserror.workspace = true
 # `Xml.Tables` and `Xml.Document` (`m::lib::xmldoc`): no DTD, a node cap; already in the
 # dependency tree through `bicraft-engine` and `bicraft-webdata`
 roxmltree = "0.21"
+# `wire::tls`, feature `tls`: TLS without an async runtime and without OpenSSL, rustls with ring
+# and the bundled Mozilla roots, as the MySQL, PostgreSQL and SQL Server connectors use it.
+# Licences: Apache-2.0/ISC/MIT (rustls), Apache-2.0 AND ISC (ring), CDLA-Permissive-2.0
+# (webpki-roots); THIRD_PARTY_NOTICES.md.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+webpki-roots = { version = "1", optional = true }
 
 [dev-dependencies]
 # the fuzz smoke test reads BICRAFT_FUZZ_* (tests/fuzz_smoke.rs)

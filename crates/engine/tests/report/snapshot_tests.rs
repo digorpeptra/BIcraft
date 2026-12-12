@@ -255,6 +255,33 @@ fn snapshot_of_a_model_only_session() {
     assert_eq!(snap["validation"]["report"], Value::Null);
 }
 
+/// The validations a snapshot keeps for the next one follow every change of the session, an
+/// undo included; the stamp a server keeps a view's snapshot under moves with them, and there
+/// is none while the Performance analyzer records (each snapshot is then built and recorded).
+#[test]
+fn kept_validations_and_the_stamp_follow_every_change() {
+    let mut s = model_session();
+    let invalid = |s: &Session| s.snapshot()["validation"]["model"]["invalid_count"].clone();
+    assert_eq!(invalid(&s), 0);
+    let stamp = s.snapshot_stamp();
+    assert!(stamp.is_some());
+    assert_eq!(invalid(&s), 0);
+    assert_eq!(s.snapshot_stamp(), stamp, "a snapshot changes nothing");
+    run(
+        &mut s,
+        "measure.set",
+        json!({"table": "Sales", "name": "Total", "expression": "SUM(Sales[Nope])", "force": true}),
+    );
+    assert_eq!(invalid(&s), 1);
+    assert_ne!(s.snapshot_stamp(), stamp);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(invalid(&s), 0);
+    run(&mut s, "perf.start", json!({}));
+    assert_eq!(s.snapshot_stamp(), None);
+    run(&mut s, "perf.stop", json!({}));
+    assert!(s.snapshot_stamp().is_some());
+}
+
 fn literal_title(text: &str) -> Value {
     json!({"title": [{"properties": {"text": {"expr": {"Literal": {"Value": text}}}}}]})
 }
@@ -660,6 +687,58 @@ fn snapshot_theme_background_and_format() {
     // no theme collection: theme null
     let bare = with_report(Report::default());
     assert_eq!(bare.snapshot()["report"]["theme"], Value::Null);
+}
+
+#[test]
+fn a_custom_theme_without_base_sets_the_axis_label_sizes() {
+    // Desktop 2.160.1233.0 drew a custom theme's `*` categoryAxis and valueAxis fontSize (14 and
+    // 6 pt) when the report has no base theme; a visual's own size still wins
+    let mut s = model_session();
+    run(&mut s, "report.new", json!({}));
+    run(
+        &mut s,
+        "theme.customize",
+        json!({"name": "Probe", "styles": [
+            {"visual_type": "*", "object": "categoryAxis", "property": "fontSize", "value": 14},
+            {"visual_type": "*", "object": "valueAxis", "property": "fontSize", "value": 6}]}),
+    );
+    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    let mut names = Vec::new();
+    for own in [None, Some(10)] {
+        let mut objects = Vec::new();
+        if let Some(size) = own {
+            objects.push(json!({"object": "categoryAxis", "property": "fontSize", "value": size}));
+        }
+        let v = run(
+            &mut s,
+            "visual.add",
+            json!({"page": page, "visual_type": "lineChart", "x": 0, "y": 0, "width": 300, "height": 200,
+                   "fields": [{"role": "Category", "field": "Product[Product]"}, {"role": "Y", "field": "[Total]"}]}),
+        );
+        if !objects.is_empty() {
+            run(
+                &mut s,
+                "visual.format",
+                json!({"page": page, "visual": v["visual"], "objects": objects}),
+            );
+        }
+        names.push(v["visual"].clone());
+    }
+    let snap = s.snapshot();
+    let format = |name: &Value| {
+        snap["report"]["pages"][0]["visuals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["name"] == *name)
+            .unwrap()["format"]
+            .clone()
+    };
+    let themed = format(&names[0]);
+    assert_eq!(themed["x_axis"]["font_size"], 14, "{themed}");
+    assert_eq!(themed["y_axis"]["font_size"], 6, "{themed}");
+    let own = format(&names[1]);
+    assert_eq!(own["x_axis"]["font_size"], 10, "{own}");
 }
 
 #[test]

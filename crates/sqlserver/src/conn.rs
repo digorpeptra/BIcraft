@@ -1,7 +1,7 @@
 //! One connection: TCP, `PRELOGIN`, the TLS handshake, `LOGIN7`, then SQL batches whose first
 //! result set is read.
 
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,7 +12,9 @@ use crate::login::{self, ENCRYPT_NOT_SUP, ENCRYPT_OFF, ENCRYPT_ON, ENCRYPT_REQ, 
 use crate::packet::{self, LOGIN7, PRELOGIN, REPLY, SQL_BATCH, SSPI_MESSAGE};
 use crate::sspi::Context;
 use crate::token::{Column, ServerMessage, Token, Tokens};
-use crate::wire::{io_error, protocol};
+use bicraft_data::wire::{self, network};
+
+use crate::wire::{PRODUCT, io_error, protocol};
 
 /// Server error numbers of a refused login ([MS-TDS] leaves them to the server; these are SQL
 /// Server's documented login failures).
@@ -73,10 +75,6 @@ pub struct ResultSet {
     pub rows: Vec<Vec<RemoteValue>>,
 }
 
-fn network(message: impl Into<String>) -> ConnectError {
-    ConnectError::new(ConnectErrorKind::Network, message.into())
-}
-
 /// A server error as the M error Power Query shows (`DataSource.Error`, "Microsoft SQL: …").
 pub fn server_error(m: &ServerMessage) -> ConnectError {
     let kind = if LOGIN_FAILED.contains(&m.number) {
@@ -87,28 +85,9 @@ pub fn server_error(m: &ServerMessage) -> ConnectError {
     ConnectError::new(kind, format!("Microsoft SQL: {}", m.text))
 }
 
-fn tcp(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, ConnectError> {
-    let addrs: Vec<_> = (host, port)
-        .to_socket_addrs()
-        .map_err(|e| network(format!("SQL Server: cannot resolve `{host}` ({e})")))?
-        .take(16)
-        .collect();
-    let mut last = None;
-    for a in &addrs {
-        match TcpStream::connect_timeout(a, timeout) {
-            Ok(s) => return Ok(s),
-            Err(e) => last = Some(e),
-        }
-    }
-    Err(network(match last {
-        Some(e) => format!("SQL Server: cannot connect to {host}:{port} ({e})"),
-        None => format!("SQL Server: `{host}` has no address"),
-    }))
-}
-
 /// Connects and logs in.
 pub fn open(t: &Target<'_>) -> Result<Opened, ConnectError> {
-    let mut tcp = tcp(t.host, t.port, t.connect_timeout)?;
+    let mut tcp = wire::tcp(PRODUCT, t.host, t.port, t.connect_timeout)?;
     let _ = tcp.set_nodelay(true);
     tcp.set_read_timeout(Some(t.connect_timeout))
         .and_then(|()| tcp.set_write_timeout(Some(t.connect_timeout)))

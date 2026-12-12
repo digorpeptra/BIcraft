@@ -1,7 +1,7 @@
 //! File › Options and settings (the File view's Options page): the current file's Regional
 //! settings (the model culture, `model.set {culture}`), Data load (type detection for Get data,
-//! a window preference; the file's auto date/time, `model.set_annotation`), Privacy (the Data
-//! source settings dialog; levels are recorded, not applied), Semantic model (discourage
+//! a window preference; the file's auto date/time, `model.set {auto_date_time}`), Privacy (the Data
+//! source settings dialog; the firewall applies the levels), Semantic model (discourage
 //! implicit measures, `model.set`), its Report settings, as in Desktop's Options › Current file ›
 //! Report settings, its Query reduction, then Save automatically and auto-recovery, and the
 //! global pages. Each control runs its command with the one value it changes; the page reads the
@@ -322,14 +322,9 @@ fn not_applied(ui: &mut Ui, l: Lang, items: &[(EnFr, EnFr)]) {
     }
 }
 
-/// The command auto date/time runs.
-pub const ANNOTATION: &str = "model.set_annotation";
-/// The model annotation of auto date/time (`"1"` on, `"0"` off).
-const AUTO_DATE: &str = "__PBI_TimeIntelligenceEnabled";
-
 /// Data load: type detection for Get data (a window preference, `source.navigate
-/// {detect_types}`), the file's auto date/time (`model.set_annotation`), and the load options
-/// BIcraft does not apply.
+/// {detect_types}`), the file's auto date/time (`model.set {auto_date_time}`, which adds or
+/// removes the hidden date tables), and the load options BIcraft does not apply.
 fn data_load(app: &mut App, ui: &mut Ui) {
     let l = app.lang;
     page_title(ui, l.t("Data load", "Chargement des données"));
@@ -358,7 +353,7 @@ fn data_load(app: &mut App, ui: &mut Ui) {
         .and_then(|x| x.snap.pointer("/model/auto_date_time"))
         .cloned();
     if let Some(auto) = auto {
-        let can = crate::ribbon::state(app, ANNOTATION);
+        let can = crate::ribbon::state(app, MODEL_SET);
         // an absent annotation: Power BI Desktop applies its own option (on for a new file)
         let mut on = auto.as_bool().unwrap_or(false);
         let r = ui.add_enabled(
@@ -374,8 +369,8 @@ fn data_load(app: &mut App, ui: &mut Ui) {
         if r.changed() {
             app.run(
                 crate::actions::Call {
-                    id: ANNOTATION,
-                    params: json!({"name": AUTO_DATE, "value": if on { "1" } else { "0" }}),
+                    id: MODEL_SET,
+                    params: json!({ "auto_date_time": on }),
                 },
                 Then::Output(OUTPUT),
             );
@@ -383,8 +378,8 @@ fn data_load(app: &mut App, ui: &mut Ui) {
         dim(
             ui,
             l.t(
-                "Saved with the model for Power BI Desktop; BIcraft itself does not create the hidden date tables.",
-                "Enregistré avec le modèle pour Power BI Desktop ; BIcraft ne crée pas lui-même les tables de dates masquées.",
+                "On, each date column of an imported table gets a hidden date table (Year, Quarter, Month, Day), now and when data is loaded; off removes them.",
+                "Activée, chaque colonne de date d'une table importée reçoit une table de dates masquée (Année, Trimestre, Mois, Jour), maintenant et au chargement des données ; désactivée, elles sont supprimées.",
             ),
         );
         if let Err(why) = &can {
@@ -436,15 +431,16 @@ fn data_load(app: &mut App, ui: &mut Ui) {
     );
 }
 
-/// Privacy: BIcraft records each source's privacy level but runs no formula firewall.
+/// Privacy: each source's privacy level, set in the Data source settings dialog, which the
+/// privacy firewall applies unless the file ignores the levels ([`crate::privacy_options`]).
 fn privacy(app: &mut App, ui: &mut Ui) {
     let l = app.lang;
     page_title(ui, l.t("Privacy", "Confidentialité"));
     dim(
         ui,
         l.t(
-            "BIcraft records each data source's privacy level, but does not apply privacy levels when it combines sources: the levels do not change how queries run.",
-            "BIcraft enregistre le niveau de confidentialité de chaque source de données, mais n'applique pas ces niveaux quand il combine des sources : ils ne changent pas l'exécution des requêtes.",
+            "Each data source's privacy level is set in Data source settings; when queries combine sources, the privacy firewall applies the levels unless this file ignores them.",
+            "Le niveau de confidentialité de chaque source de données se règle dans Paramètres de source de données ; quand des requêtes combinent des sources, le pare-feu de confidentialité applique ces niveaux, sauf si ce fichier les ignore.",
         ),
     );
     let can = crate::ribbon::state(app, crate::source_settings::LIST);

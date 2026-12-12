@@ -8,7 +8,7 @@
 //! uploaded. See docs/releasing.md.
 
 mod archive;
-mod notices;
+pub mod notices;
 mod sha256;
 mod smoke;
 
@@ -28,6 +28,12 @@ usage: cargo xtask dist [--out DIR] [--only windows|linux|macos] [--no-build] [-
   --webui DIR    the browser app bundle to embed (default: built by `cargo xtask webui`;
                  docs/webui.md). Release binaries always embed it: a binary without it fails.
 ";
+
+/// The target triples of the release archives (release.yml's build matrix), for
+/// `cargo xtask sbom`.
+pub fn release_triples() -> [&'static str; 4] {
+    [Target::Windows, Target::Linux, Target::MacArm64, Target::MacX64].map(Target::triple)
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Target {

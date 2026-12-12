@@ -282,6 +282,8 @@ struct Matrix {
     /// Small-multiple fields: the visual's cells keep them, a walk partitions by them unless it
     /// walks `ROWPAGES`.
     pages: Vec<usize>,
+    /// The row-axis fields form one level (a table's columns), not one level each.
+    one_row_level: bool,
     /// Per field: the names it is referred to by.
     names: Vec<Vec<String>>,
     levels: HashMap<Lv, Level>,
@@ -307,13 +309,23 @@ impl Matrix {
     }
 
     fn kept(&self, lv: Lv) -> Vec<usize> {
-        self.pages
+        self.fields_at(Ax::Pages, lv.2)
             .iter()
-            .take(lv.2)
-            .chain(self.rows.iter().take(lv.0))
-            .chain(self.cols.iter().take(lv.1))
+            .chain(self.fields_at(Ax::Rows, lv.0))
+            .chain(self.fields_at(Ax::Cols, lv.1))
             .copied()
             .collect()
+    }
+
+    /// The fields of axis `ax` that its level `d` keeps.
+    fn fields_at(&self, ax: Ax, d: usize) -> &[usize] {
+        let all = self.axis_fields(ax);
+        let n = if ax == Ax::Rows && self.one_row_level {
+            if d > 0 { all.len() } else { 0 }
+        } else {
+            d.min(all.len())
+        };
+        all.get(..n).unwrap_or(&[])
     }
 
     fn key(&self, lv: Lv, row: &[V]) -> String {
@@ -355,8 +367,10 @@ impl Matrix {
             .map_or(&[], Vec::as_slice)
     }
 
+    /// How many levels axis `ax` has below its total.
     fn depth(&self, ax: Ax) -> usize {
         match ax {
+            Ax::Rows if self.one_row_level => usize::from(!self.rows.is_empty()),
             Ax::Rows => self.rows.len(),
             Ax::Cols => self.cols.len(),
             Ax::Pages => self.pages.len(),
@@ -381,7 +395,7 @@ impl Matrix {
     /// The axis and level (0-based) of grouping field `f` (a small multiple's on `ROWPAGES`).
     fn axis_of(&self, f: usize) -> Option<(Ax, usize)> {
         if let Some(k) = self.rows.iter().position(|x| *x == f) {
-            return Some((Ax::Rows, k));
+            return Some((Ax::Rows, if self.one_row_level { 0 } else { k }));
         }
         if let Some(k) = self.pages.iter().position(|x| *x == f) {
             return Some((Ax::Pages, k));
@@ -426,13 +440,12 @@ fn densify(m: &mut Matrix) -> bool {
         let Some(level) = m.levels.get(&lv) else { continue };
         let width = level.rows.first().map_or(0, Vec::len);
         let row_fields: Vec<usize> = m
-            .pages
+            .fields_at(Ax::Pages, lv.2)
             .iter()
-            .take(lv.2)
-            .chain(m.rows.iter().take(lv.0))
+            .chain(m.fields_at(Ax::Rows, lv.0))
             .copied()
             .collect();
-        let col_fields: Vec<usize> = m.cols.iter().take(lv.1).copied().collect();
+        let col_fields: Vec<usize> = m.fields_at(Ax::Cols, lv.1).to_vec();
         let mut row_members: Vec<Vec<V>> = Vec::new();
         let mut col_members: Vec<Vec<V>> = Vec::new();
         let mut seen_r = std::collections::HashSet::new();
@@ -548,8 +561,6 @@ struct Walk {
     order: Vec<(OrderKey, bool)>,
     /// `PARTITIONBY` fields.
     partition: Vec<usize>,
-    /// `MATCHBY` fields: they must single out the current cell within its partition.
-    matchby: Vec<usize>,
 }
 
 /// One key of an `ORDERBY`: a field of the visual, or an expression evaluated at each cell.
@@ -589,7 +600,8 @@ enum Reset {
     /// Partition by the first `k` fields of the axis (and every field when the cell is at or
     /// above that level).
     Absolute(usize),
-    /// Partition by the fields `k` or more levels above the cell's.
+    /// Partition by the fields `k` or more levels above the cell's; on the axis's deepest level,
+    /// by its first level at least (the engine's results, Desktop 2.160.1233.0).
     Relative(usize),
     /// By a field of the axis.
     Field(usize),
@@ -666,7 +678,6 @@ impl Eval<'_> {
             reset: Reset::None,
             order: Vec::new(),
             partition: Vec::new(),
-            matchby: Vec::new(),
         };
         for a in args.iter().skip(from).flatten() {
             if let Some(ax) = axes_of(a) {
@@ -734,26 +745,41 @@ impl Eval<'_> {
                         w.partition.push(f);
                     }
                 }
-                Expr::Call { name, args, .. } if name.eq_ignore_ascii_case("MATCHBY") => {
-                    for e in args.iter().flatten() {
-                        let Expr::Column {
-                            table: None, name, ..
-                        } = e
-                        else {
-                            return unsupported("MATCHBY of something else than a field of the visual");
-                        };
-                        let f = self
-                            .m
-                            .field(name)
-                            .ok_or_else(|| Fail::Unsupported(format!("MATCHBY [{name}]")))?;
-                        w.matchby.push(f);
-                    }
+                // the engine refuses MATCHBY of the visual's fields, on every axis (Desktop
+                // 2.160.1233.0): they are not columns of the relation the function walks
+                Expr::Call { name, .. } if name.eq_ignore_ascii_case("MATCHBY") => {
+                    return Err(Fail::Error(
+                        "MATCHBY is refused: its fields are not columns of the axis the function walks"
+                            .into(),
+                    ));
                 }
                 _ => return unsupported("an argument of a visual calculation function"),
             }
         }
+        // a reset goes with neither ORDERBY nor PARTITIONBY (Learn's pages of RANK, ROWNUMBER,
+        // OFFSET, INDEX and WINDOW)
+        if w.reset != Reset::None && (!w.order.is_empty() || !w.partition.is_empty()) {
+            return Err(Fail::Error(
+                "a reset cannot be combined with ORDERBY or PARTITIONBY".into(),
+            ));
+        }
         // an axis that is not on the visual is ignored
         w.axes.retain(|a| self.m.depth(*a) > 0);
+        // PARTITIONBY takes only fields of the walked axes (the engine refuses the others)
+        for f in &w.partition {
+            if !self.m.axis_of(*f).is_some_and(|(ax, _)| w.axes.contains(&ax)) {
+                let name = self
+                    .m
+                    .names
+                    .get(*f)
+                    .and_then(|n| n.first())
+                    .cloned()
+                    .unwrap_or_default();
+                return Err(Fail::Error(format!(
+                    "PARTITIONBY [{name}] is refused: it is no field of the axis the function walks"
+                )));
+            }
+        }
         Ok(w)
     }
 
@@ -787,6 +813,7 @@ impl Eval<'_> {
         let reset = match w.reset {
             Reset::None => 0,
             Reset::Absolute(k) => k.min(d),
+            Reset::Relative(k) if d > 0 && d == m.depth(first) => d.saturating_sub(k).max(1),
             Reset::Relative(k) => d.saturating_sub(k),
             Reset::Field(f) => match m.axis_of(f) {
                 Some((ax, k)) if ax == first => k.saturating_add(1).min(d),
@@ -796,10 +823,10 @@ impl Eval<'_> {
         let mut part: Vec<usize> = Vec::new();
         for ax in [Ax::Pages, Ax::Rows, Ax::Cols] {
             if !w.axes.contains(&ax) {
-                part.extend(m.axis_fields(ax).iter().take(m.kept_on(lv, ax)));
+                part.extend(m.fields_at(ax, m.kept_on(lv, ax)));
             }
         }
-        part.extend(m.axis_fields(first).iter().take(reset));
+        part.extend(m.fields_at(first, reset));
         part.extend(w.partition.iter().copied());
         let pkey = |r: &[V]| -> String {
             part.iter()
@@ -812,27 +839,10 @@ impl Eval<'_> {
         let cells: Vec<usize> = (0..level.rows.len())
             .filter(|r| level.rows.get(*r).is_some_and(|x| pkey(x) == me))
             .collect();
-        // MATCHBY: its fields kept at this level must single out the current cell (which the walk
-        // then starts from, as without MATCHBY); fields the level does not keep (a subtotal's)
-        // are left out
-        let kept = m.kept(lv);
-        let by: Vec<usize> = w.matchby.iter().copied().filter(|f| kept.contains(f)).collect();
-        if !by.is_empty() {
-            let mine: Vec<String> = by.iter().map(|f| m.cell(lv, row, *f).key()).collect();
-            let same = cells
-                .iter()
-                .filter(|r| by.iter().zip(&mine).all(|(f, k)| m.cell(lv, **r, *f).key() == *k))
-                .count();
-            if same != 1 {
-                return Err(Fail::Error(
-                    "the MATCHBY fields do not single out the current cell of the visual matrix".into(),
-                ));
-            }
-        }
         // the walked axes' fields, the last axis outermost, in their sort-by order
         let mut axis: Vec<usize> = Vec::new();
         for ax in w.axes.iter().rev() {
-            axis.extend(m.axis_fields(*ax).iter().take(m.kept_on(lv, *ax)));
+            axis.extend(m.fields_at(*ax, m.kept_on(lv, *ax)));
         }
         // the order: ORDERBY (ties by the axes), else the axes
         let mut keyed: Vec<(usize, Vec<V>, Vec<V>)> = Vec::with_capacity(cells.len());
@@ -847,11 +857,7 @@ impl Eval<'_> {
                         OrderKey::Field(f) => m.cell(lv, r, *f),
                         OrderKey::Expr(e) => {
                             self.tick(1)?;
-                            match self.eval(e, &Cx::Cell(lv, r), env, depth) {
-                                Ok(v) => v,
-                                Err(Fail::Error(_)) => V::Blank,
-                                Err(u) => return Err(u),
-                            }
+                            self.eval(e, &Cx::Cell(lv, r), env, depth)?
                         }
                     });
                 }
@@ -923,7 +929,7 @@ impl Eval<'_> {
                     .m
                     .field(name)
                     .ok_or_else(|| Fail::Unsupported(format!("no field [{name}]")))?;
-                Ok(self.value(f, cx))
+                self.value(f, cx)
             }
             Expr::Column { .. } => unsupported("a model column in a visual calculation"),
             Expr::Unary { op, operand, .. } => {
@@ -967,17 +973,20 @@ impl Eval<'_> {
         }
     }
 
-    /// Field `f` in `cx`: its cell, or over several cells their one value (else blank).
-    fn value(&self, f: usize, cx: &Cx) -> V {
+    /// Field `f` in `cx`: its cell, or over several cells their one value (an error when they
+    /// differ, as the engine's; blank over no cell).
+    fn value(&self, f: usize, cx: &Cx) -> Result<V, Fail> {
         let lv = cx.lv();
         let mut it = cx.cells().into_iter().map(|r| self.m.cell(lv, r, f));
         let Some(first) = it.next() else {
-            return V::Blank;
+            return Ok(V::Blank);
         };
         if it.all(|x| x.key() == first.key()) {
-            first
+            Ok(first)
         } else {
-            V::Blank
+            Err(Fail::Error(
+                "a field of the visual has several values where one is expected".into(),
+            ))
         }
     }
 
@@ -1349,11 +1358,10 @@ impl Eval<'_> {
                 found = Some(r);
             }
         }
+        // no matching cell: blank, as the engine gives (Desktop 2.160.1233.0)
         match found {
             Some(r) => self.eval(e, &Cx::Cell(target, r), env, d),
-            None => Err(Fail::Error(format!(
-                "no cell of the visual matrix matches {up}'s filters"
-            ))),
+            None => Ok(V::Blank),
         }
     }
 
@@ -1866,9 +1874,14 @@ fn evaluate(m: &mut Matrix, sp: &Split) -> Results {
                 let n = ev.m.levels.get(lv).map_or(0, |l| l.rows.len());
                 let mut col = Vec::with_capacity(n);
                 for r in 0..n {
+                    // an error in any cell fails the whole calculation, as the engine fails the
+                    // visual's query (Desktop 2.160.1233.0)
                     match ev.eval(expr, &Cx::Cell(*lv, r), &[], 0) {
                         Ok(v) => col.push(v),
-                        Err(Fail::Error(_)) => col.push(V::Blank),
+                        Err(Fail::Error(e)) => {
+                            why = Some(format!("an error in a cell of the visual matrix: {e}"));
+                            break 'levels;
+                        }
                         Err(Fail::Unsupported(w)) => {
                             why = Some(w);
                             break 'levels;
@@ -1984,7 +1997,9 @@ pub(super) fn apply(
             }
         }
     }
-    let (n, c, p) = (m.rows.len(), m.cols.len(), m.pages.len());
+    // a table's columns are one level of its rows (Desktop sends them as one group)
+    m.one_row_level = v.visual_type.as_deref() == Some("tableEx");
+    let (n, c, p) = (m.depth(Ax::Rows), m.depth(Ax::Cols), m.depth(Ax::Pages));
     let rows_of = |x: Option<&Value>| -> Vec<Vec<V>> {
         x.and_then(Value::as_array)
             .into_iter()

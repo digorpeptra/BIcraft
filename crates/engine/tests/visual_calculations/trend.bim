@@ -1,0 +1,21 @@
+{
+ "name": "BicraftVisualCalculationsTrend",
+ "compatibilityLevel": 1567,
+ "model": {
+  "culture": "en-US",
+  "tables": [
+   {
+    "name": "Sales",
+    "columns": [
+     {"type": "calculatedTableColumn", "name": "Year", "dataType": "int64", "isNameInferred": true, "isDataTypeInferred": true, "sourceColumn": "[Year]"},
+     {"type": "calculatedTableColumn", "name": "Region", "dataType": "string", "isNameInferred": true, "isDataTypeInferred": true, "sourceColumn": "[Region]"},
+     {"type": "calculatedTableColumn", "name": "Category", "dataType": "string", "isNameInferred": true, "isDataTypeInferred": true, "sourceColumn": "[Category]"},
+     {"type": "calculatedTableColumn", "name": "Amount", "dataType": "double", "isNameInferred": true, "isDataTypeInferred": true, "sourceColumn": "[Amount]"}
+    ],
+    "partitions": [
+     {"name": "Sales", "source": {"type": "calculated", "expression": "DATATABLE(\"Year\", INTEGER, \"Region\", STRING, \"Category\", STRING, \"Amount\", DOUBLE, {{2021, \"North\", \"A\", 10}, {2021, \"South\", \"A\", 20}, {2021, \"North\", \"B\", 5}, {2022, \"North\", \"A\", 15}, {2022, \"West\", \"B\", 7}, {2022, \"South\", \"B\", 3}, {2023, \"South\", \"A\", 25}, {2023, \"North\", \"B\", 9}, {2023, \"West\", \"A\", 4}, {2024, \"North\", \"A\", 30}, {2024, \"South\", \"B\", 6}, {2024, \"West\", \"B\", 8}, {2024, \"West\", \"A\", 2}})"}}
+    ]
+   }
+  ]
+ }
+}

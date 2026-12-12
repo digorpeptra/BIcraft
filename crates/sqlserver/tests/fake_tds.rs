@@ -67,11 +67,36 @@ fn objects() -> Vec<u8> {
     t
 }
 
+/// The catalog's foreign keys: a two-column key of `dbo.Orders` to `sales.Targets` (in key
+/// order) and a key of `dbo.Orders` to itself.
+fn foreign_keys() -> Vec<u8> {
+    let mut t = tok::columns(&[
+        ("name", tok::NVARCHAR),
+        ("name", tok::NVARCHAR),
+        ("name", tok::NVARCHAR),
+        ("name", tok::NVARCHAR),
+        ("name", tok::NVARCHAR),
+        ("name", tok::NVARCHAR),
+        ("name", tok::NVARCHAR),
+    ]);
+    for (k, c, (rs, ro), rc) in [
+        ("FK_Orders_Targets", "city", ("sales", "Targets"), "city"),
+        ("FK_Orders_Targets", "day", ("sales", "Targets"), "day"),
+        ("FK_Orders_Self", "parent", ("dbo", "Orders"), "id"),
+    ] {
+        let cells = [k, "dbo", "Orders", c, rs, ro, rc].map(|v| tok::nvarchar(Some(v)));
+        let cells: Vec<&[u8]> = cells.iter().map(Vec::as_slice).collect();
+        t.extend_from_slice(&tok::row(&cells));
+    }
+    t
+}
+
 /// The answers of the fake `Sales` database.
 fn answer(sql: &str) -> Option<Vec<u8>> {
     let all = "SELECT [id], [day], [qty], [amount], CAST([status] AS nvarchar(50)) AS [status], [city] FROM [dbo].[Orders]";
     Some(match sql {
         s if s == sql::objects(None) => objects(),
+        s if s == sql::foreign_keys(None) || s == sql::foreign_keys(Some("Sales")) => foreign_keys(),
         ORDERS_COLUMNS => orders_meta(tok::VARCHAR),
         s if s == all => orders_rows(),
         "SELECT TOP (2) [id], [qty] FROM [dbo].[Orders] WHERE [qty] >= 2 AND [day] >= DATEFROMPARTS(2026, 1, 1) ORDER BY [qty] DESC, [id] ASC" =>
@@ -284,6 +309,70 @@ fn native_query_and_databases_navigation() {
         ]
     );
     assert_eq!(col(&t, "Kind")[1], CellValue::Text("View".into()));
+}
+
+/// `Tables.GetRelationships` over a database's tables: the foreign keys among them, a
+/// multi-column key in key order and a key of a table to itself, as `Sql.Database`,
+/// `Sql.Databases` and hierarchical navigation name the tables; a key to a table outside the
+/// set is left out.
+#[test]
+fn relationships_are_the_foreign_keys_among_the_navigated_tables() {
+    let srv = server();
+    let c = connector(USER, PASSWORD, true);
+    let relationships = |tables: &str| {
+        let m = format!(
+            "let\n    R = Tables.GetRelationships({tables}),\n    \
+             Joined = Table.TransformColumns(R, {{{{\"FromColumns\", each Text.Combine(_, \",\")}}, \
+             {{\"ToColumns\", each Text.Combine(_, \",\")}}}})\nin\n    Joined",
+        );
+        let t = load_m_with(&m, &options(&c)).unwrap();
+        let texts = |name: &str| -> Vec<String> {
+            col(&t, name)
+                .iter()
+                .map(|v| match v {
+                    CellValue::Text(s) => s.to_string(),
+                    other => format!("{other:?}"),
+                })
+                .collect()
+        };
+        (
+            texts("FromTable"),
+            texts("FromColumns"),
+            texts("ToTable"),
+            texts("ToColumns"),
+        )
+    };
+    let both = (
+        vec!["dbo.Orders".to_string(), "dbo.Orders".to_string()],
+        vec!["city,day".to_string(), "parent".to_string()],
+        vec!["sales.Targets".to_string(), "dbo.Orders".to_string()],
+        vec!["city,day".to_string(), "id".to_string()],
+    );
+    let server = srv.server();
+    assert_eq!(
+        relationships(&format!("Sql.Database(\"{server}\", \"Sales\")")),
+        both
+    );
+    assert_eq!(
+        relationships(&format!("Sql.Databases(\"{server}\"){{[Name=\"Sales\"]}}[Data]")),
+        both
+    );
+    // the schema `dbo` alone: the key to `sales.Targets` leaves the set
+    let one = (
+        vec!["Orders".to_string()],
+        vec!["parent".to_string()],
+        vec!["Orders".to_string()],
+        vec!["id".to_string()],
+    );
+    assert_eq!(
+        relationships(&format!(
+            "Sql.Database(\"{server}\", \"Sales\", [HierarchicalNavigation=true]){{[Name=\"dbo\"]}}[Data]"
+        )),
+        one
+    );
+    let batches = srv.seen().batches;
+    assert!(batches.contains(&sql::foreign_keys(None)), "{batches:?}");
+    assert!(batches.contains(&sql::foreign_keys(Some("Sales"))), "{batches:?}");
 }
 
 #[test]

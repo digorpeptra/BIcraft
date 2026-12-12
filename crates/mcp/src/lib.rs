@@ -35,8 +35,8 @@ use serde_json::{Value, json};
 
 pub use bicraft_http::StreamLimits;
 pub use http::{
-    ControlToken, DrainReport, HostPolicy, HttpConfig, HttpServer, LogFormat, LogSink, ShutdownSignal,
-    VIEWER_CONTROL_HEADER, ZipLimits, log_event,
+    ControlToken, DrainReport, HostPolicy, HttpConfig, HttpServer, LogFormat, LogSink, RateLimit,
+    ShutdownSignal, VIEWER_CONTROL_HEADER, ZipLimits, log_event,
 };
 pub use tools::{Role, ToolResult, call_tool, call_tool_as, tool_definitions};
 

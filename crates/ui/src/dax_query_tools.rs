@@ -521,12 +521,13 @@ pub fn paste(app: &mut App, pad: Pad) {
     match &app.shell.read_clipboard {
         Some(read) => read(slot.clone()),
         None => {
-            app.status = l
-                .t(
+            app.status = crate::chord_label::label(
+                l.t(
                     "This window cannot read the clipboard: paste with Ctrl+V in the editor.",
                     "Cette fenêtre ne peut pas lire le presse-papiers : collez avec Ctrl+V dans l'éditeur.",
-                )
-                .to_string();
+                ),
+                app.os,
+            );
             return;
         }
     }
@@ -698,12 +699,14 @@ pub fn edit_buttons(app: &mut App, ui: &mut Ui, pad: Pad) {
         Pad::Dax => app.cmd.dax_query.find.is_some(),
         Pad::Tmdl => app.cmd.tmdl.find.is_some(),
     };
+    // the tips name their keys in the platform's names
+    let os = ctx.os();
     let icon = |ui: &mut Ui, icon: Icon, tip: &str, on: bool| {
-        widgets::icon_toggle(ui, icon, tip, true, on).clicked()
+        widgets::icon_toggle(ui, icon, &crate::chord_label::label(tip, os), true, on).clicked()
     };
     let labelled = |ui: &mut Ui, icon: Icon, label: &str, tip: &str, on: bool| {
         widgets::small_button(ui, icon, label, true, on)
-            .on_hover_text(tip)
+            .on_hover_text(crate::chord_label::label(tip, os))
             .clicked()
     };
     if icon(

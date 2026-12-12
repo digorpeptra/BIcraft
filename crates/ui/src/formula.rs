@@ -1666,7 +1666,8 @@ fn bar_ui(app: &mut App, ui: &mut Ui, editor_h: f32, t: &Tokens) {
 }
 
 fn icon_button(ui: &mut Ui, icon: Icon, tip: &str, enabled: bool) -> egui::Response {
-    crate::widgets::icon_toggle(ui, icon, tip, enabled, false)
+    let tip = crate::chord_label::label(tip, ui.ctx().os());
+    crate::widgets::icon_toggle(ui, icon, &tip, enabled, false)
 }
 
 /// The editor: keys first (the list, Enter, Esc), then the text, then the list and the

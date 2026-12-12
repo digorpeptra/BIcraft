@@ -50,6 +50,7 @@ pub const CONNECTORS: &[&str] = &[
     "sqlserver",
     "postgresql",
     "mysql",
+    "db2",
     "web",
     "odata",
     "sharepoint",
@@ -63,6 +64,7 @@ pub(crate) fn family_of(function: &str) -> Option<&'static str> {
         "Sql.Database" | "Sql.Databases" => "sqlserver",
         "PostgreSQL.Database" => "postgresql",
         "MySQL.Database" => "mysql",
+        "DB2.Database" => "db2",
         "Web.Contents" => "web",
         "OData.Feed" => "odata",
         "SharePoint.Files" | "SharePoint.Contents" | "SharePoint.Tables" => "sharepoint",
@@ -71,7 +73,8 @@ pub(crate) fn family_of(function: &str) -> Option<&'static str> {
 }
 
 /// Where the Databricks token comes from (`model.refresh` with `allow_connectors:
-/// ["databricks"]`). `None` in the session: the environment variable
+/// ["databricks"]`). A token `source.credentials {kind: databricks}` keeps for the workspace host
+/// comes first (`cloud_tokens.rs`). `None` in the session: the environment variable
 /// `BICRAFT_DATABRICKS_TOKEN`. The CLI adds a masked console prompt when it is unset.
 #[derive(Clone)]
 pub struct TokenSource(pub bicraft_databricks::TokenProvider);
@@ -94,7 +97,8 @@ pub fn token_from_env() -> Result<bicraft_databricks::Token, String> {
 }
 
 /// Where the Snowflake token comes from (`model.refresh` with `allow_connectors:
-/// ["snowflake"]`). `None` in the session: [`bicraft_snowflake::token_from_env`]
+/// ["snowflake"]`). A token `source.credentials {kind: snowflake}` keeps for the account host
+/// comes first (`cloud_tokens.rs`). `None` in the session: [`bicraft_snowflake::token_from_env`]
 /// (`BICRAFT_SNOWFLAKE_TOKEN`, else the file `BICRAFT_SNOWFLAKE_TOKEN_FILE` names). The CLI adds a
 /// masked console prompt when neither is set.
 #[derive(Clone)]
@@ -137,7 +141,7 @@ impl StatementLogs {
 }
 
 /// A test warehouse: requests for `host` go to the loopback `base`, with `settings`.
-#[cfg(test)]
+#[cfg(any(test, feature = "fake-endpoints"))]
 #[derive(Debug, Clone)]
 pub(crate) struct TestEndpoint {
     pub host: String,
@@ -337,7 +341,7 @@ pub(crate) fn connectors(
                     external_links,
                     ..bicraft_databricks::Settings::default()
                 };
-                #[cfg(test)]
+                #[cfg(any(test, feature = "fake-endpoints"))]
                 if let Some(t) = &s.test_endpoint {
                     settings = bicraft_databricks::Settings {
                         external_links,
@@ -345,8 +349,9 @@ pub(crate) fn connectors(
                     };
                 }
                 #[allow(unused_mut)]
-                let mut c = bicraft_databricks::DatabricksConnector::new(provider, settings);
-                #[cfg(test)]
+                let mut c = bicraft_databricks::DatabricksConnector::new(provider, settings)
+                    .with_host_tokens(s.cloud_tokens.databricks_hosts());
+                #[cfg(any(test, feature = "fake-endpoints"))]
                 if let Some(t) = &s.test_endpoint {
                     c = c.with_test_endpoint(&t.host, &t.base)?;
                 }
@@ -362,6 +367,7 @@ pub(crate) fn connectors(
             "sqlserver" => out.push(crate::sqlserver::connector(s)?),
             "postgresql" => out.push(crate::postgres::connector(s)?),
             "mysql" => out.push(crate::mysql::connector(s)?),
+            "db2" => out.push(crate::db2::connector(s)?),
             "web" => out.push(crate::webdata::web(s)?),
             "odata" => out.push(crate::webdata::odata(s)?),
             "sharepoint" => out.push(crate::webdata::sharepoint(s)?),
@@ -383,15 +389,16 @@ fn snowflake(s: &Session) -> Result<Arc<bicraft_snowflake::SnowflakeConnector>, 
         Some(SnowflakeTokenSource(p)) => Arc::clone(p),
         None => Arc::new(bicraft_snowflake::token_from_env),
     };
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fake-endpoints"))]
     if let Some((host, base, settings)) = &s.snowflake_test_endpoint {
-        let c = bicraft_snowflake::SnowflakeConnector::new(provider, settings.clone());
+        let c = bicraft_snowflake::SnowflakeConnector::new(provider, settings.clone())
+            .with_host_tokens(s.cloud_tokens.snowflake_hosts());
         return Ok(Arc::new(c.with_test_endpoint(host, base)?));
     }
-    Ok(Arc::new(bicraft_snowflake::SnowflakeConnector::new(
-        provider,
-        bicraft_snowflake::Settings::default(),
-    )))
+    Ok(Arc::new(
+        bicraft_snowflake::SnowflakeConnector::new(provider, bicraft_snowflake::Settings::default())
+            .with_host_tokens(s.cloud_tokens.snowflake_hosts()),
+    ))
 }
 
 pub(crate) fn string_list(p: &Value, key: &str) -> Result<Option<Vec<String>>, String> {

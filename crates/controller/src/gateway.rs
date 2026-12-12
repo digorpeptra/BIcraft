@@ -680,7 +680,8 @@ fn upstream_head(ctx: &Ctx, raw: &[u8], id: &Identity, level: Access, host: &str
         .collect();
     groups.push(
         match level {
-            Access::Editor => EDITOR_GROUP,
+            // the pod behind the gateway sees no browser login to manage: an owner is an editor there
+            Access::Editor | Access::Owner => EDITOR_GROUP,
             Access::Reader => READER_GROUP,
         }
         .to_string(),

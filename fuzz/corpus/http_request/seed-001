@@ -1,0 +1,6 @@
+GET /w/a/files/dir/Ventes%20%C3%A9t%C3%A9.pbix HTTP/1.1
+Host: localhost
+X-Forwarded-User: ana
+X-Forwarded-Email: ana@example.com
+X-Forwarded-Groups: bi,ops
+

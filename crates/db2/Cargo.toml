@@ -1,0 +1,27 @@
+[package]
+name = "bicraft-db2"
+description = "IBM Db2 connector of BIcraft's Power Query evaluator (DRDA over TLS: EXCSAT, ACCSEC, SECCHK with a user and password, ACCRDB, prepared queries read through FD:OCA), run only when explicitly allowed"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
+
+[features]
+# A scripted DRDA server on 127.0.0.1 for the tests of this crate and of the engine (src/fake.rs).
+fake-server = ["bicraft-data/fake-server"]
+
+[dependencies]
+bicraft-data = { workspace = true, features = ["tls"] }
+bicraft-env.workspace = true
+# TLS without an async runtime and without OpenSSL, configured as crates/mysql does: rustls with
+# ring and the bundled Mozilla roots. Licences: Apache-2.0/ISC/MIT (rustls); THIRD_PARTY_NOTICES.md.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+
+[dev-dependencies]
+bicraft-db2 = { path = ".", features = ["fake-server"] }
+
+[lints]
+workspace = true

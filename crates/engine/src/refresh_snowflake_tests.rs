@@ -138,3 +138,26 @@ fn a_missing_snowflake_token_stops_before_any_request() {
     let e = s.execute("model.refresh", &json!({})).unwrap_err();
     assert!(e.contains("allow_connectors"), "{e}");
 }
+
+#[test]
+fn a_token_entered_for_the_host_comes_before_the_environments() {
+    let dir = TempDir::new("engine-refresh-snowflake-stored");
+    let server = FakeServer::start(account());
+    let mut s = project(&dir);
+    connect(&mut s, &server, Some("env-token-not-this-account"));
+    let e = s
+        .execute("model.refresh", &json!({"allow_connectors": ["snowflake"]}))
+        .unwrap_err();
+    assert!(e.contains("401"), "{e}");
+    run(
+        &mut s,
+        "source.credentials",
+        json!({"kind": "snowflake", "server": HOST, "token": "engine-snowflake-pat-0000"}),
+    );
+    let r = run(
+        &mut s,
+        "model.refresh",
+        json!({"allow_connectors": ["snowflake"]}),
+    );
+    assert_eq!(r["tables"][0]["rows"], 2, "{r}");
+}

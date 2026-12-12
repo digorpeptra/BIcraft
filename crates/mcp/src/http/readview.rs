@@ -34,7 +34,7 @@ use serde_json::Value;
 
 use super::ops::Reopen;
 use super::rwgate::{ReadGuard, SessionLock, WriteGuard};
-use super::{Queued, State, WorkspaceError, new_session};
+use super::{Queued, State, WorkspaceError};
 
 /// A copy unused for this long is dropped.
 pub(super) const COPY_IDLE: Duration = Duration::from_secs(600);
@@ -83,6 +83,8 @@ pub(super) struct Views {
     pub(super) viewers: Mutex<HashMap<String, super::viewer::Viewer>>,
     /// The assets (report images) of the sessions viewers read, by source.
     pub(super) assets: Mutex<HashMap<String, super::viewer::AssetMap>>,
+    /// The views' last snapshots, serialized, answered again while nothing they show changed.
+    pub(super) kept: Mutex<super::viewer::KeptSnapshots>,
     /// The files viewers' exports made, offered to the view that asked ([`super::viewer`]).
     pub(super) downloads: Mutex<Vec<super::viewer::Offered>>,
     /// The revision of each workspace file, by workspace-relative path: bumped by every save
@@ -105,6 +107,7 @@ impl Views {
             readers: Mutex::new(HashMap::new()),
             viewers: Mutex::new(HashMap::new()),
             assets: Mutex::new(HashMap::new()),
+            kept: Mutex::new(super::viewer::KeptSnapshots::default()),
             downloads: Mutex::new(Vec::new()),
             files: Mutex::new(HashMap::new()),
         }
@@ -362,7 +365,7 @@ impl State {
         dir: &Path,
         f: impl FnOnce(&Session) -> R,
     ) -> Result<R, ViewError> {
-        let (workspace, _place) = self.checkout(id, dir).map_err(workspace_error)?;
+        let workspace = self.checkout(id, dir).map_err(workspace_error)?;
         let _queued = Queued(&workspace.pending);
         self.reopen_first(id, &workspace)?;
         let session = workspace
@@ -441,7 +444,7 @@ impl State {
         //    read side (an editor's command waits until the read is over)
         let mut f = Some(f);
         let wanted: Option<Reopen> = {
-            let (workspace, _place) = self.checkout(id, dir).map_err(workspace_error)?;
+            let workspace = self.checkout(id, dir).map_err(workspace_error)?;
             let _queued = Queued(&workspace.pending);
             self.reopen_first(id, &workspace)?;
             let mut guard = if exclusive {
@@ -480,7 +483,7 @@ impl State {
         };
         // 2. nothing saved to read: an empty session (a model.new never saved, nothing open)
         let Some(spec) = wanted else {
-            let mut empty = new_session(dir, self.config.allow_network).map_err(ViewError::Failed)?;
+            let mut empty = self.config.session(dir).map_err(ViewError::Failed)?;
             let served = Served::Empty;
             let r = f(ViewSession::Alone(&mut empty), &served);
             return Ok((r, served));
@@ -624,7 +627,9 @@ impl State {
     ) -> Result<(), ViewError> {
         let started = Instant::now();
         let before = bicraft_mem::stats().used;
-        let opened = new_session(dir, self.config.allow_network)
+        let opened = self
+            .config
+            .session(dir)
             .and_then(|mut s| copy.spec.clone().apply_result(&mut s).map(|_| s));
         let took = started.elapsed();
         match opened {

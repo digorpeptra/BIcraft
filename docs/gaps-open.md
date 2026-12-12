@@ -96,7 +96,9 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     not unique at the source (checked with two folded queries, kept for the session) leaves the
     visual on the rows, since the join would repeat fact rows. Tested on the fakes:
     same values as from the rows, the statements' text, hostile texts (quotes, an injection
-    attempt, unicode, `#(lf)`) bound and never in a statement. Left: tables with several
+    attempt, unicode, `#(lf)`) bound and never in a statement. A join with no column list
+    (never built by the M evaluator, which names the table's columns before a join) lists each
+    joined column once on every connector (2026-12-10). Left: tables with several
     partitions are not queried (no `UNION ALL`); both-direction, many-to-many, inactive or
     text-keyed relationships, snowflaked dimensions (a dimension of a dimension) and richer
     measures read the rows; a Dual table read alone still uses its imported rows; nothing
@@ -443,6 +445,19 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     and `_PASSWORD`, privacy levels of kind `mysql`. Tested against an in-process fake server
     (handshake, every sign-in, every type, error packets, hostile answers, a fuzz smoke test) and
     once against a local MySQL 8.4.13 server ([formats/mysql.md](formats/mysql.md)).
+  - **IBM Db2 (2026-12-11):** `DB2.Database(server, database [, options])` runs over DRDA
+    (`crates/db2`, written from The Open Group's DRDA V5 volumes): TLS from the first byte,
+    `EXCSAT`, `ACCSEC`/`SECCHK` with a user id and password, `ACCRDB`, statements prepared in
+    `NULLID.SYSSH200` (`PackageCollection` changes the collection) and read through
+    `OPNQRY`/`CNTQRY` query blocks in the server's representation (both byte orders, EBCDIC
+    parameters), `Schema`/`Item` navigation over the platform's catalog (Linux, UNIX and
+    Windows, z/OS, i), the folding of selections, filters, limits (`FETCH FIRST`), sorts, groups
+    and left joins into one `SELECT` (text kept local), user and password through
+    `source.credentials {kind: "db2"}` (memory only) or `BICRAFT_DB2_USER` and `_PASSWORD`,
+    privacy levels of kind `db2`, Get data's IBM Db2 database entry and Navigator. **No real Db2
+    server was available**: tested only against an in-process fake DRDA server (every type,
+    rows across query blocks, refusals, SQL errors, hostile answers, a fuzz smoke test and the
+    `db2_replies` fuzz target) ([formats/db2.md](formats/db2.md)).
   - **Parquet files (2026-12-02):** `Parquet.Document(binary [, options])` now runs over
     `crates/parquet` (`bicraft-parquet`, BIcraft's own reader of the flat subset, read from the
     format specification): the footer's Thrift compact metadata (bounded), data pages v1 and v2,
@@ -487,25 +502,33 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     comparing the Databricks type mapping with Desktop's connector; proxies. Snowflake: key-pair
     (JWT) and OAuth sign-in, proxies, private link hosts (accepted, never tried), multi-partition
     and gzip answers and the time, timestamp, binary and semi-structured types from a real account
-    (only the fake), the type mapping against Desktop's Snowflake connector, `Value.NativeQuery`,
+    (only the fake), the type mapping against Desktop's Snowflake connector, `Value.NativeQuery` on a real account,
     sort folding, the Kubernetes chart's Secret for the token. PostgreSQL:
-    SASLprep, channel binding, Kerberos, GSSAPI and certificate sign-in, `Value.NativeQuery`, the
+    SASLprep, channel binding, Kerberos, GSSAPI and certificate sign-in, `Value.NativeQuery` with
+    bound parameters against a real server (bound since 2026-12-11, tried on the fake only), the
     type mapping and error texts against Desktop's PostgreSQL connector. MySQL: the RSA key exchange
     on unencrypted connections, `OldGuids`, `HierarchicalNavigation`, stored functions in the
-    navigation, text folding, MariaDB's own sign-in methods, the navigation shape, type mapping
-    and error texts against Desktop's MySQL connector.
+    navigation, text folding, `Value.NativeQuery` parameters bound through a prepared statement
+    against a real server (bound since 2026-12-12, binary rows read, tried on the fake only), MariaDB's own sign-in methods, the navigation shape, type mapping
+    and error texts against Desktop's MySQL connector. Db2: a first run against a real server
+    (the SQLCA and descriptor layouts follow the specification only), connections without TLS
+    and the encrypted user id and password mechanisms, Kerberos, a connection pool, large
+    objects, `XML` and `DECFLOAT` (refused with a `CAST` advice), EBCDIC text beyond printable
+    ASCII, `HierarchicalNavigation`, text folding, the navigation shape, type mapping and error
+    texts against Desktop's Db2 connector.
     Parquet: nested and repeated columns, LZO and Brotli pages, `FLOAT16` and `INTERVAL`
     values, encrypted files and columns stored in other files are refused; the file is read
     whole (no column pruning, row-group streaming or combine of a folder's `.parquet` files);
     the type mapping, the options and the error texts not compared with Desktop.
-- **Where.** `crates/data`, `crates/parquet`, `crates/databricks`, `crates/snowflake`, `crates/postgres`, `crates/mysql`, `crates/engine/src/refresh.rs`,
+- **Where.** `crates/data`, `crates/parquet`, `crates/databricks`, `crates/snowflake`, `crates/postgres`, `crates/mysql`, `crates/db2`, `crates/engine/src/refresh.rs`,
   `crates/engine/src/preview_eval*.rs`, `crates/engine/src/pbix_struct.rs`.
 - **Connectors against Desktop 2.160 (2026-12-02).** Desktop 2.160.1151.0's Get data lists about
   211 connectors (counted on captures, ±3; [parity-checklist.md](parity-checklist.md) "Desktop UI
-  inventory"). BIcraft runs 16: Excel workbook, Text/CSV, XML, JSON, Parquet, folder, SharePoint
-  folder, SQL Server, PostgreSQL, MySQL, Snowflake, Databricks, web, OData feed, SharePoint list and blank
-  query. Order for the rest, by what users connect to and what needs no closed service: first
-  the other databases on the user's own servers (Oracle, Db2, Teradata, SAP HANA, Sybase,
+  inventory"). BIcraft runs 17: Excel workbook, Text/CSV, XML, JSON, Parquet, folder, SharePoint
+  folder, SQL Server, PostgreSQL, MySQL, IBM Db2 (2026-12-11, fake server only), Snowflake,
+  Databricks, web, OData feed, SharePoint list and blank query. Order for the rest, by what users
+  connect to and what needs no closed service: first the other databases on the user's own
+  servers (Oracle, Teradata, SAP HANA, Sybase,
   Vertica, Access) and the open forms (ODBC, PDF); then Azure's databases that speak a
   protocol BIcraft already has (Azure SQL Database and Synapse over TDS, Azure Database for
   PostgreSQL); then the third-party online services, each its own REST API; Fabric (8 entries),
@@ -713,6 +736,19 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   is spent in the grouped scan and the top-k (34 ms warm, 88 ms cold at 10 M); the reply's rows
   as objects; data beyond RAM; the 100 M tier measured once only, without aggregations, on a
   shared machine and not against reference results.
+- **2026-12-10, one group per customer** (branch `perf/g31-q17`, `docs/storage-engine.md` "One
+  group per customer", `docs/benchmarks.md` "One group per customer"): a `TOPN` over
+  `SUMMARIZECOLUMNS` whose first key is a sum, an average or a row count reads each group's
+  value from the scans' sums and counts in two passes on the scan threads and builds only the
+  candidates' values (`VecPlan::quick`, `quick_top`); a value-encoded column summed by more than
+  65,536 groups sums its data ids through the radix partitions (`scan_groups_ids_within`,
+  `IdSums`). Measured at 10 M rows (indicative, 3 alternating rounds, 22/22 the reference
+  answers): Q17 warm 26.9 → 9.4 ms, cold 87.3 → 69.9 ms; the medians of the 22 queries
+  unchanged (cold 3.10 → 3.00 ms). Reply rows: about 2 ms per 1,000 rows from the engine's
+  answer to the client's parsed reply (Q05), so the rows stay objects keyed by column name.
+- **Left (2026-12-10).** Q17 cold is now mostly its grouped scan of a million customers (about
+  60 ms at 10 M rows); data beyond RAM; the 100 M tier measured once only (not run again here),
+  without aggregations, on a shared machine and not against reference results.
 - **Effort.** M (what is left).
 - **Depends on.** Nothing.
 
@@ -2005,12 +2041,29 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
 - **Parquet file (2026-12-02, G21).** A gallery button beside JSON picks a `.parquet` file;
   `source.navigate {kind: "parquet"}` lists it as one item, `Parquet.Document(File.Contents(path))`
   with no type step ([formats/parquet.md](formats/parquet.md)).
-- **Left.** No other database or online connector in the gallery (Snowflake and Databricks run
-  only from M); the Navigator's M (step names, `Csv.Document` without
+- **Snowflake and Databricks (2026-12-10).** Gallery buttons (Snowflake: server, warehouse,
+  optional role and database; Databricks: server hostname, HTTP path, optional catalog; both an
+  access token) run `source.credentials {kind: snowflake | databricks, server, token}` then
+  `source.navigate {kind: snowflake | databricks}`, which lists the tables and views
+  (`database.schema.table`) with their navigation queries; the token typed is kept for the host
+  in memory and used before `BICRAFT_SNOWFLAKE_TOKEN` / `BICRAFT_DATABRICKS_TOKEN` by previews,
+  loads, refreshes and DirectQuery; Data source settings lists the host and edits or clears its
+  token ([formats/data-sources.md](formats/data-sources.md), *Snowflake* and *Databricks*).
+  Tested against the fake account and warehouse only, not a live Snowflake or Databricks account.
+- **XML file (2026-12-10).** A gallery button beside JSON picks a `.xml` file;
+  `source.navigate {kind: "xml"}` lists the root element and each nested element path as a table
+  (`root/child/…`) over `Xml.Tables(File.Contents(path))`, each nested path's tables appended,
+  the columns holding nested tables removed so every item loads; step names are BIcraft's own
+  ([formats/data-sources.md](formats/data-sources.md), *Navigator*). The document goes through
+  `Xml.Tables`'s caps (no DTD, node and depth caps).
+- **Left.** No other database or online connector in the gallery; the XML Navigator's M not
+  compared with what Desktop's XML Navigator writes; the Snowflake and Databricks Navigator queries not compared with
+  what Desktop's Navigator writes; the Navigator's M (step names, `Csv.Document` without
   `Columns`, BIcraft's own folder combine) not compared with what Desktop writes; xlsx is tested
   in `crates/data` only.
 - **Desktop 2.160 (2026-12-02).** The gallery covers 12 of the 15 connectors BIcraft runs (G21);
-  Snowflake, Databricks and XML have no entry yet. Desktop's ribbon Get data menu adds a switch
+  Snowflake, Databricks and XML have no entry yet (Snowflake and Databricks added 2026-12-10: 14
+  of 15; XML added 2026-12-10: 15 of 15). Desktop's ribbon Get data menu adds a switch
   to its new Power Query experience (look and workflow, not a goal).
 - **Effort.** M (done).
 
@@ -2785,7 +2838,7 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   `window_arguments_out_of_reach_give_reasons`). 2026-11-24: `MATCHBY` of the visual's fields
   (they must single out the current cell in its partition, else an error in that cell) and
   `LOOKUP … INFERRED` (a field on a supplied field's axis with one value among the matching cells
-  is inferred, not taken from the current cell) (`matchby_and_lookup_inferred_follow_the_matrix`).
+  is inferred, not taken from the current cell) (`matchby_and_lookup_inferred_follow_the_matrix`, since 2026-12-10 `matchby_is_refused_and_lookup_inferred_follows_the_matrix`).
   2026-11-27: the small multiples as `ROWPAGES` levels: the visual matrix has levels without the
   small-multiple fields, so `COLLAPSE`/`COLLAPSEALL`/`EXPAND` along `ROWPAGES` (or to a
   small-multiple field), `ISATLEVEL` of one and `LOOKUPWITHTOTALS` without a value for each small
@@ -2803,20 +2856,51 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   of the walked axes; a matrix is densified (every row member meets every column member, blank
   cells the walks see and the visual hides), which also changes `ROWNUMBER`/`MATCHBY` over
   sparse columns. [formats/visual-calculations.md](formats/visual-calculations.md).
-- **Left.** Only those two visuals are recorded: charts, small multiples (`ROWPAGES`), `LOOKUP
-  … INFERRED`, `MATCHBY`, `PARTITIONBY`, `ORDERBY` of several fields, blanks ordering and the
-  error cells are still computed by hand from the Learn pages. `COLLAPSE`/`EXPAND` over several axes (`ROWS ROWPAGES`) take
-  levels off the last-named axis first, as for `ROWS COLUMNS` (BIcraft's reading). `INFERRED` reads functional dependence from the visual matrix's
-  values along the supplied fields' axes, not from the model (Learn does not say how the engine
-  finds it; a field on another axis is never inferred). Not evaluated (the column stays empty
-  with its reason): `MATCHBY` of anything but the visual's fields, a model table as a window
-  function's relation, other DAX functions. `RANK`/`ROWNUMBER` at subtotals are not recorded; the
-  sort-by order is not applied to `ORDERBY` of a field; the axis order ignores the visual's own
-  sort (by value); rows beyond the visual's row limit are not in the matrix. The `queryRef` written for a calculation is its name (Desktop's choice is not
-  documented). Hiding a matrix's row or column grouping field is drawn by dropping its column
-  only (the matrix's levels are not rebuilt without it; not compared with Desktop). The edit
-  window has no field-list drag into the calculation; its live preview is not compared with
-  Desktop's edit mode.
+- **Engine and Desktop check (2026-12-10**, branch `feat/g71-visual-calcs`, Power BI Desktop
+  2.160.1233.0). The queries Desktop sent its engine for reports BIcraft wrote (a table, a
+  matrix, column and line charts with a legend and with small multiples) were read from the
+  engine's query trace; on the synthetic `trend.bim`, a two-column table, two matrices, a column
+  chart, a line chart with a legend and two small-multiples charts (94 calculations: `LOOKUP`,
+  `INFERRED`, no match, `LOOKUPWITHTOTALS`, `PARTITIONBY`, `ORDERBY` of several fields, blanks
+  ordering, every reset, `ROWPAGES`) and 16 calculations the engine refuses are recorded in
+  `crates/engine/tests/visual_calculations/` and checked by `calculations_match_the_engine`: every
+  cell agrees (1,050), every refused calculation has a reason. Changed to follow the engine: a table's
+  columns are one level of its rows; a relative reset on the deepest level stays at the first
+  level at least; an error in any cell fails the whole calculation (its reason), and a lookup
+  with no match is blank; `MATCHBY` is refused; `PARTITIONBY` takes only fields of the walked
+  axes. The edit window: a field of its list dragged onto the formula bar is inserted in brackets
+  where it is dropped, and a field clicked (or Enter) at the cursor (kittest
+  `a_field_dragged_onto_the_formula_or_clicked_is_inserted`).
+  [formats/visual-calculations.md](formats/visual-calculations.md).
+- **Ranks at subtotals (2026-12-11**, branch `feat/g71-subtotals`). The engine's recordings above
+  already hold `RANK` and `ROWNUMBER` at subtotal and total rows (each level ranked within its own
+  level: a matrix's category subtotals among themselves, a column total's cells down the rows, a
+  `ROWS COLUMNS` walk through the totals), and BIcraft agrees; `calculations_match_the_engine` now
+  expands a matrix of two row levels, so the leaf rows under the column total are compared too
+  (1,348 cells agree, 42 more). From Learn's pages of `RANK`, `ROWNUMBER`, `OFFSET`, `INDEX` and
+  `WINDOW`: a reset combined with `ORDERBY` or `PARTITIONBY` is refused with a reason (it was
+  evaluated), and an absolute reset at or above its level restarts on every cell, so `RANK` and
+  `ROWNUMBER` are 1 on its subtotals (`rank_and_rownumber_reset_at_the_subtotals`). The pages
+  say nothing of an error in one cell of a visual calculation, so the error scope is unchanged.
+- **Left.** Desktop's own rendering of the recorded charts was not compared value by value (the
+  values come from the engine with the query form Desktop sends, BIcraft's form adding totals the
+  visual does not show). An error fails only the calculation in BIcraft, where Desktop shows the
+  whole visual in error; a chart with a legend and a second value draws in BIcraft where Desktop
+  shows an error; the documentation does not say what one cell's error does, so this follows the
+  engine's refused queries only. `RANK`/`ROWNUMBER` with a reset are not recorded (Learn's rules
+  are followed: one at or above an absolute reset's level, no `ORDERBY` or `PARTITIONBY` with a
+  reset); the relative-reset rule is
+  read from a one-axis matrix and charts (several axes not recorded); the sort-by order is not
+  applied to `ORDERBY` of a field; the axis order ignores the visual's own sort (by value); rows
+  beyond the visual's row limit are not in the matrix. `INFERRED` reads functional dependence from
+  the visual matrix's values along the supplied fields' axes, not from the model (agrees on the
+  recorded cases). `COLLAPSE`/`EXPAND` over several axes (`ROWS ROWPAGES`) take levels off the
+  last-named axis first (BIcraft's reading). Not evaluated (the column stays empty with its
+  reason): a model table as a window function's relation, other DAX functions. The `queryRef`
+  written for a calculation is its name (Desktop's choice is not documented). Hiding a matrix's
+  row or column grouping field is drawn by dropping its column only (not compared with Desktop).
+  The live preview is not compared with Desktop's edit mode; fields dragged from the report's Data
+  pane (rather than the window's list) are not taken.
 - **Effort.** M (LOOKUP and the window functions over the matrix: M).
 
 ### G72. Mobile layout view left (2026-11-19)
@@ -3783,8 +3867,8 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   `every_listed_currency_and_date_round_trips`.
 - **Left (Desktop UI groups).** Parse › XML: the M evaluator has no `Xml.Tables` (the menu shows
   XML greyed with the reason); Desktop's own TMDL Format layout not compared with BIcraft's
-  writer's; BIcraft does not apply auto date/time (no hidden date tables built), privacy levels,
-  relationships on load or parallel loading, and the Build pane does not enforce discourage
+  writer's; BIcraft does not apply relationships on load or parallel loading (auto date/time and
+  privacy levels are, below), and the Build pane does not enforce discourage
   implicit measures; the currency and date entries beyond Desktop's `$`, `€` and named dates
   were not opened in Desktop's card (it may show them as Custom); the Statistics step names and M
   (`Calculated Sum`, `Inserted Maximum`, `List.NonNullCount(List.Distinct(…))`) were not compared
@@ -3803,6 +3887,27 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   and narrative visuals, the Sync slicers pane with a slicer, the Model view's column
   properties, the calendar editor (a preview feature), the paginated report dialog, the inside
   of Publish, Share and sign-in. Placement is G127; the look-only differences are G128.
+- **Auto date/time applied (2026-12-10).** `model.set {auto_date_time}` (File › Options › Data
+  load's checkbox now runs it) writes `__PBI_TimeIntelligenceEnabled` and applies it
+  (`crates/engine/src/auto_date.rs`): on, each date column of an import table that is not the many
+  side of a relationship gets a hidden calculated `LocalDateTable_<guid>` (Date, Year, MonthNo,
+  Month, QuarterNo, Quarter, Day, Date Hierarchy, over the column's full years), a `datePartOnly`
+  relationship and a default variation, so `'Sales'[Order Date].[Year]` validates and evaluates
+  after a refresh; while it stays on, any model edit or `table.import` that brings a new date
+  column gives it its table; off removes them all, refused while DAX uses one unless `force`
+  (Microsoft Learn's rules; [formats/dax-functions.md](formats/dax-functions.md#auto-datetime-applied-g106)).
+  Opened in Desktop 2.160.1233.0: a PBIX and a PBIP BIcraft wrote this way load, and a card over
+  a measure that reads the variation's Day, QuarterNo and Year shows the value BIcraft computes.
+  The Options page's Privacy text said the levels were not applied: the firewall (G46) has applied
+  them since 2026-11; the text now says so. Test:
+  `auto_date_time_gives_each_date_column_its_hidden_date_table`. Left: Desktop's
+  `DateTableTemplate_` table is not written; a column that leaves the rules keeps its table; a
+  schema refresh that retypes a column adds no table until the next edit. Relationships on load
+  (import from sources, update on refresh, autodetect after load): a PBIP keeps them in
+  `.pbi/editorSettings.json` (seen in a Desktop-saved project of the corpus), but where a PBIX
+  keeps "Autodetect new relationships" was not observed (its `Settings` part holds only
+  `TypeDetectionEnabled` and `RelationshipImportEnabled` in the files Desktop saved), and
+  BIcraft's PBIP writer carries no `.pbi` file: both need a Desktop observation first.
 - **Effort.** S.
 
 ### G111. BIcraft visuals built in left (2026-11-23)
@@ -4150,10 +4255,22 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   palette and not on the ribbon, the Tools tab runs `query.native` and `query.diagnose`, a
   table's menu adds, edits and deletes a partition, and the coverage test reaches the
   `query_editor` place through the editor's commands.
-- **Left.** Edit parameters in Home's Transform data menu (parameters are edited in the Power
-  Query editor only); the measure's and calculated table's menus of the Data pane, which the 2.160
-  reading marked partial without listing what they lack.
-- **Effort.** S.
+- **Done (2026-12-11).** Edit parameters: the arrow next to Home › Transform data opens its menu
+  (Transform data, Data source settings, Edit parameters); Edit parameters is a dialog of the
+  model's Power Query parameters (`parameter.list`, palette) whose OK runs the new
+  `parameter.set {values}` (typed as `env.apply` types a profile's, one undo step; the palette's
+  entry opens the same dialog). The Data pane's menus gained Delete from model on a measure, a
+  column and a table (`measure.remove`, `column.remove`, `table.remove`), New column (in the
+  formula bar) and Mark as date table (the form with the date category) on a table, and a
+  calculated table's menu no longer offers Incremental refresh, which filters a Power Query
+  query. Tests: `param_edit_ui_tests.rs` (the menu, the dialog's labelled boxes, OK and the model
+  following, a wrong number keeping OK greyed, French, the palette),
+  `the_data_pane_menus_delete_add_columns_and_mark_date_tables`, `param_values` engine tests.
+- **Left.** The Data pane's measure and calculated table menus compared item by item with a
+  Desktop 2.160 session (the inventory did not list what they lack); Unhide all and Add to
+  filters are not on those menus (each object's Hide / Unhide, and Report › Filters, reach the
+  same commands).
+- **Effort.** S (a Desktop session).
 
 ### G128. Desktop 2.160 surfaces reached another way (2026-12-02)
 
@@ -4175,10 +4292,18 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   P3: what is left changes no file BIcraft cannot already write.
 - **Status.** Open; found by the Desktop 2.160 inventory (a page tab's menu: set as landing page,
   duplicate, rename, delete, hide, move to).
-- **Left.** Set as landing page (which page opens first, which `report.apply`'s `active_page`
-  already writes) on the page tab's menu; compare a duplicated page with one Desktop writes
-  (names, the copy's display name).
-- **Effort.** S.
+- **Done (2026-12-11).** Set as landing page on the page tab's menu runs the new
+  `page.set_landing {page | clear}`, which writes `pages.json` `landingPageName` (the public
+  pagesMetadata 1.1.0 schema: the page every reader opens on, over `activePageName`, which Open on
+  this page writes); the landing page's tab says so in its tooltip and accessible name and its
+  menu offers Clear landing page; removing the page clears it; a legacy layout, which has no such
+  setting, is refused ([formats/pbir.md](formats/pbir.md#opening-page-and-landing-page-pagesjson)).
+  Tests: `the_landing_page_is_written_read_and_cleared` (engine, through a PBIP),
+  `a_page_tab_sets_and_clears_the_landing_page` (UI).
+- **Left.** A file Desktop 2.160 saves with a landing page not compared (`landingPageName` comes
+  from the public schema); compare a duplicated page with one Desktop writes (names, the copy's
+  display name).
+- **Effort.** S (a Desktop session).
 
 ### G130. Refresh scope (2026-12-02)
 
@@ -4202,10 +4327,17 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
 
 - **Status.** Open; look and workflow only ("Interoperability first"): files and results stay the
   same.
-- **Left.** The File view's recommended and pinned files and its keyword filter; About's copy of
-  diagnostics; an External tools registry that starts a registered tool on the open file (Desktop
-  passes its own engine's address, which BIcraft does not have, so a tool would get the file).
-  Shared files, OneDrive and SharePoint stay out of scope (closed services).
+- **Done (2026-12-11).** File › Info's About has Copy diagnostics: the new `about.diagnostics`
+  answers BIcraft's version and build, the engine's system and the kind of file open (never a
+  path, a file name or a model's names), and the app adds its shell, UI language and theme before
+  copying the lines to the clipboard. Pinned recent files and the keyword filter were already
+  there (the File view's Home and Open › Recent: Pin, a search box). Tests:
+  `diagnostics_name_no_file_and_no_model_object` (engine),
+  `copy_diagnostics_puts_the_report_lines_on_the_clipboard` (UI).
+- **Left.** The File view's recommended files (look and workflow); an External tools registry
+  that starts a registered tool on the open file (Desktop passes its own engine's address, which
+  BIcraft does not have, so a tool would get the file). Shared files, OneDrive and SharePoint stay
+  out of scope (closed services).
 - **Effort.** S.
 
 ### G133. macOS built on GitHub's runners only (2026-12-02)
@@ -4219,6 +4351,16 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   `~/Library/Application Support/BIcraft`, the recovery journals in its `recovery` folder, the
   aggregation cache in `~/Library/Caches/BIcraft`; the app's chords take Cmd (egui's `command`
   modifier).
+- **Done.**
+  - 2026-12-11: shortcut labels follow the platform egui reports (the browser's on the web). Every
+    label (the ribbon's tooltips, the command palette, the shortcut list, the hints written in
+    sentences) goes through `bicraft_ui::chord_label::label`: on macOS a chord reads with the
+    system's symbols in its order, Control, Option, Shift, Command (`Ctrl+Shift+P` reads `⇧⌘P`,
+    `Ctrl+click` `⌘click`), elsewhere as written. `Ctrl` in a label is egui's `command`; the
+    shortcut list's Ctrl+Tab, read from the Control key itself, is written `Control+Tab` and reads
+    `⌃Tab` on macOS, `Ctrl+Tab` elsewhere. The bundled fonts draw the four symbols. Tests:
+    `the_same_chord_reads_in_each_platforms_names`,
+    `chords_inside_sentences_are_swapped_and_the_rest_kept`, `on_macos_no_row_says_ctrl`.
 - **Left.**
   - No macOS build has run yet: the private repository's Actions are off, so the first one is the
     next release tag or a manual run of the workflows on the public repository. Tests that fail
@@ -4230,14 +4372,13 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     blocks the first run until the user allows it (README "Downloads").
   - No `.app` bundle, icon, file associations or Homebrew formula: the desktop app starts from a
     terminal.
-  - Shortcut labels (tooltips, the palette, the shortcut list) still read "Ctrl+…" where the key
-    is Cmd on macOS; the keys themselves follow the platform.
+  - Nobody has looked at the macOS labels (`⇧⌘P`) on a Mac.
   - The high-contrast setting is not read on macOS (Windows and Linux only).
 - **Effort.** M (most of it needs a Mac or an Apple developer account).
 
 ### G141. DirectQuery rows read back (2026-12-02)
 
-- **Status.** Open; partly fixed on 2026-12-02, 2026-12-03 and 2026-12-08. A DirectQuery table visual whose
+- **Status.** Open; partly fixed on 2026-12-02, 2026-12-03, 2026-12-08, 2026-12-09 and 2026-12-10. A DirectQuery table visual whose
   measure is not sent to the source (`SUMX`) reads the fact's rows back: 22.2 s and 2.71 GB at
   10 M rows from PostgreSQL (8.0 M rows after the filter), against 1.58 s when the sum is sent as
   a `GROUP BY` (measured, [benchmarks.md](benchmarks.md#recent-features-2026-12-02)).
@@ -4364,10 +4505,74 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     `FILTER` condition is answered by the grouped query (test
     `postgresql_integer_columns_past_2_31_are_sent_in_the_group_by`: a fake PostgreSQL over
     `integer` columns that fail past 2^31, seen red with the condition uncast).
+  - 2026-12-09: the iterators' row expressions also take `||`, `OR` and `NOT` in conditions, `IF`
+    and `SWITCH` bodies, `DIVIDE(x, y[, a])` and `/` by a constant other than 0, on the five
+    sources (`RowExpr::If`, `RowExpr::Div`, `RowCond::Or`, `RowCond::Not`). Each keeps DAX's
+    rule as BIcraft's evaluator computes it: a blank condition is false and an `IF` without
+    else blank (`CASE WHEN c THEN v [ELSE w] END`); `SWITCH(x, n, …)` matches a blank with no
+    arm (`x IN (n)`); under `NOT` a list is written `x IS NOT NULL AND x IN (…)`, since SQL's
+    `NOT (NULL IN (…))` is NULL where DAX's `NOT` of a blank's list is true; `DIVIDE` is blank
+    (or its alternate) for a blank or 0 divisor (`NULLIF(y, 0)`); every quotient starts from
+    the source's double 1.0, as PostgreSQL and SQL Server truncate whole-number quotients and
+    MySQL and Snowflake make them decimals. Kept on the rows: a division by a column with `/`
+    (DAX's infinity on 0 or blank; SQL fails or gives NULL), a Currency in a division (DAX
+    rounds the quotient to 4 places), and `IF` / `SWITCH` branches that mix a Currency with
+    another kind (each row keeps its branch's type in DAX, so `AVERAGEX` of Currency and whole
+    values is a double where the source's column would be a Currency rounded to 4 places: found
+    by the new tests). Text conditions keep the rows on every source: DAX's text `=` lowers
+    with Unicode's full mapping (case-insensitive, accent-sensitive, trailing spaces kept, the
+    Kelvin sign equal to `k`), which no source's SQL gives without the column's collation
+    (MySQL's default ignores accents, SQL Server's `=` trailing spaces, PostgreSQL's `LOWER`
+    follows the locale) ([model-objects.md](formats/model-objects.md) "Iterators sent to the
+    source", *Text conditions*). Tests `<source>_iterators_of_conditions_ifs_and_divisions_are_sent_in_the_group_by`
+    for PostgreSQL, MySQL, Snowflake, SQL Server and Databricks (14 measures: divisions by 0 and
+    by a blank, alternates, a `RELATED` divisor, a quotient in a condition, a blank `SWITCH`
+    subject; the fake SQL evaluator gained `OR`, `NOT`, `NULLIF` and `/` with PostgreSQL's
+    whole-number division and a failure on 0), seen red with the M parser not taking the new
+    shapes, with the `NOT` guard removed (`NotIn`, `Floor` differ on all five), with `NULLIF`
+    removed (every statement fails), and without the 1.0 (whole-number quotients on MySQL and
+    Snowflake); `postgresql_iterators_the_source_would_not_compute_as_dax_read_the_rows` and the
+    binder's and `bicraft_data::connect` unit tests (Currency quotients, column and 0 divisors,
+    Currency branches beside another kind), seen red with the type and divisor guards removed.
+    Against the fake servers only; not measured (the bench's PostgreSQL server was not
+    available). The bench's `dq.pg.rows` and the test
+    `postgresql_rows_read_only_the_columns_a_visual_needs` read the rows through `SUMX(…,
+    IF(Quantite >= 0, …))`, which is now sent; they use `IF(NOT ISBLANK(…), …)` instead, the
+    same value under their filters, still read from the rows.
+  - 2026-12-10: divisions by a column with `/` and Currency arithmetic are sent on the five
+    sources. `a / b` is written as `DIVIDE`'s `NULLIF` quotient, and a guard counts in the same
+    grouped query the rows where a value that is not blank is divided by a blank or 0 (an
+    infinity in DAX, which no source gives the same on every platform): any such row in the
+    visual's groups takes it to the rows (`row::Bound::guard`, `Grouped::guards`; the test holds
+    under the `FILTER`, `IF`, `SWITCH` and `DIVIDE` conditions that lead to the division, so
+    `IF(b <> 0, a / b)` counts none). A Currency divided by, or multiplied by, a whole number or a
+    double is a Currency computed as the evaluator does: the double of its ten-thousandths
+    (`CAST(CAST(a * 10000 AS bigint) AS double)`, exact) divided or multiplied, rounded half away
+    from zero in exact steps (`SIGN`, `FLOOR`, `ABS`; no source's `ROUND` of a double does so
+    everywhere), times `0.0001` (`RowExpr::Units`, `RowExpr::Round`); a number divided by a
+    Currency, and Currency by Currency, are doubles of those ten-thousandths over 10 000. The
+    guard also counts a Currency past ±900 719 925 474 (its double would not be exact) and a
+    rounded product or quotient past 2^52 ten-thousandths ([model-objects.md](formats/model-objects.md)
+    "Iterators sent to the source", *Currency arithmetic* and *Guards*). Kept on the rows: a
+    Currency added to a double (the evaluator types it by the double's values: one holding a
+    whole number adds exactly), `IF` / `SWITCH` / `DIVIDE` alternates mixing a Currency with
+    another kind (the evaluator's type of an iterator depends on the branches its rows take), a
+    Currency rounding within another one. Tests
+    `<source>_divisions_by_columns_and_currency_arithmetic_are_sent_in_the_group_by` for the five
+    sources (13 measures: divisions by a column under a `FILTER`, an `IF` and a `SWITCH` arm,
+    blank by blank, Currency quotients and products with ties at half a ten-thousandth, negative
+    ones too, a number by a Currency, Currency by Currency; the fake SQL evaluator gained `SIGN`,
+    `FLOOR`, `ABS` and exact decimal literals), `postgresql_rows_the_source_would_not_compute_as_dax_take_the_visual_to_the_rows`
+    (a division by a blank over the table, in a `FILTER` and in an `IF` branch, a Currency past
+    the double's exact range, a product past 2^52), and the binder's and `bicraft_data::connect`
+    unit tests. Against the fake servers only; not measured.
 - **Left.**
-  - Iterators the fold does not take still read the rows: `IF` / `SWITCH` bodies, divisions,
-    text conditions (DAX compares text case-insensitively), `||` and `NOT`, a Currency with a
-    double, `RELATED` through two relationships.
+  - Iterators the fold does not take still read the rows: text conditions (DAX's
+    case-insensitive, accent-sensitive comparison needs each column's collation from the
+    source), `IF` / `SWITCH` branches and `DIVIDE` alternates mixing a Currency with another
+    kind, a Currency with a double in a sum, a Currency rounding within another, `RELATED`
+    through two relationships; a visual with a row divided by a blank or 0 sends the grouped
+    query and then reads the rows.
   - The bench has no MySQL or SQL Server DirectQuery case, so their connection reuse
     (2026-12-08) is not measured.
   - `dq.pg.rows` (4.17 s, within its 5 s budget since 2026-12-08) still reads the 8.0 M fact
@@ -4444,19 +4649,6 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     group every combination (up to 2,000,000); a value-sorted export over 8,000,000 groups is
     refused.
 - **Effort.** M.
-
-### G160. A visual's row count with a filter on its column beside time intelligence (2026-12-09)
-
-- **Status.** Open; found on 2026-12-09 while writing G159's test, not investigated.
-- **Seen.** On a 70,000-row fact `Sale(Date, Cust, T, Amount)` of 3,001 customers (G159's test
-  data in `crates/engine/src/export_data_tests.rs`), a table visual of `Sale[Cust]` and
-  `TOTALYTD(SUM(Sale[Amount]), Sale[Date])` with a visual filter `Cust is not c7` shows
-  `total_rows` 3,001; `dax.evaluate` of `COUNTROWS(SUMMARIZECOLUMNS(Sale[Cust], FILTER(ALL(Sale[Cust]),
-  Sale[Cust] <> "c7"), …))` and `visual.export_data` give 3,000. With `[Amt]` beside the year to
-  date, or `[Amt]` alone, the viewer counts 3,000 too.
-- **Left.** Find which row the viewer adds (its first 1,000 rows hold no `c7`) and fix it, with a
-  test against `dax.evaluate`.
-- **Effort.** S.
 
 ### G145. Date table generator (2026-12-03)
 
@@ -4645,6 +4837,12 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     visual, BIcraft 32 px). Measured 2026-12-04, not changed yet.
   - Which base theme `report.new` writes (the classic look is kept, as Desktop's blank report
     observed in `theme.rs`).
+- **Done (2026-12-10).** A French template is written with a `fr-FR` model culture
+  (`template.new`, `Lang::culture`): the energy template's "Coûts et carbone" page wrote its axis
+  dates ("Jan 2026") and data labels ("95.2%") in English in BIcraft, because the renderer follows
+  the model culture and the templates' model was `en-US` with French translations only; Desktop
+  wrote them in French from its regional settings ([formats/locales.md](formats/locales.md#visuals-which-culture)).
+  The same page's other differences are G156's.
 - **Effort.** M.
 ### G152. Value styles on the model (2026-12-03)
 
@@ -5095,7 +5293,32 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     wide enough ([formats/gantt.md](formats/gantt.md#what-desktop-2160-draws-black-box-2026-12-04)).
   - A constant line crossing a stacked segment's label does not hide it, front or back: the
     sales forecast's missing "43%" has another cause.
+- **Done (2026-12-10, Desktop 2.160.1233.0).** The French energy template's "Coûts et carbone"
+  page compared with Desktop as a black box, then two synthetic reports
+  ([formats/chart-labels.md](formats/chart-labels.md#an-axis-with-a-set-start-ends-at-the-data-2026-12-10),
+  [formats/tooltips.md](formats/tooltips.md)):
+  - A value axis whose start (or end) is set ends at the data's highest value, not made nice:
+    Desktop ended axes starting at 0 at 161, 151, 132, 109 and 677 (`axes::scale`).
+  - A custom theme without a base theme sets the axis label sizes: Desktop drew its `*`
+    `categoryAxis` and `valueAxis` sizes (9 and 8 pt in the template, 14 and 6 pt in a probe);
+    under a base theme they stay ignored (`theme.rs`, `visual_format`).
+  - Default tooltips: a line chart's point shows its category in bold, then every line's value
+    with a dot in its colour; the box takes the report theme's `visualTooltip` background, label
+    and value colours and size (white, `#333333`, 9 pt without one), square, with 16 px of
+    padding (`hits::line_tip`, `crates/ui/src/data_tip.rs`). BIcraft showed the hovered line
+    only, in the app's own tooltip style.
+  - Not BIcraft's: the colours (an sRGB capture of Desktop drew the file's exact values; the
+    screenshot's shift was the display's colour profile, [render.md](render.md)) and the font
+    weight (the app draws the bundled Selawik, whose Semibold has slightly thicker stems than
+    Segoe UI Semibold, and Selawik has no Semilight, so Segoe UI Semilight text falls to its
+    Light; a render with system fonts uses Segoe UI).
 - **Left.**
+  - From the energy page (2026-12-10): a line chart's category points (12 months on 584 px:
+    47.1 px apart in Desktop, the first about 20 px in; BIcraft 43.7 px with the column charts'
+    outer padding, 32 px in; [formats/chart-labels.md](formats/chart-labels.md#category-points-of-a-line-chart-2026-12-10-not-yet-followed));
+    the legend's "━" line glyph about 9 px narrower in BIcraft (a fallback font), which shifts a
+    right-aligned legend's texts; chart baselines 3 to 4 px lower than Desktop's; a date
+    category's tooltip head in Desktop's long date form.
   - Smaller: the Gantt's month names follow Desktop's UI language, its year lines, the bare
     names and left-aligned numbers of its implicit aggregations.
   - The sales forecast's "43%" (the "Best case" segment of the stacked `barChart` "Path to

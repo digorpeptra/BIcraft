@@ -1,6 +1,7 @@
 //! Home › Get data (G58; Power BI Desktop's Get data and Navigator): a dialog that first shows
 //! the sources BIcraft's Power Query evaluator reads (an Excel workbook, a text or CSV file, a
-//! JSON file, a Parquet file, a folder, a SQL Server, PostgreSQL or MySQL database; Enter data; a
+//! JSON file, an XML file, a Parquet file, a folder, a SQL Server, PostgreSQL, MySQL or IBM Db2 database; Enter
+//! data; a
 //! blank query through `table.import`'s form), then, once a file is picked (or a server and
 //! database typed) and Connect runs `source.navigate`, the Navigator: the source's items with a
 //! check box each, a preview of the one clicked (`query.preview` on its query), and Load, which
@@ -14,7 +15,12 @@
 //! sharepoint_list, url}`; previews and Load pass the answer's `allow_connectors` (`web`,
 //! `odata`, `sharepoint`).
 //!
-//! A SQL Server database (lot 11), a PostgreSQL or a MySQL database (G21) takes a server, a database, an
+//! A Snowflake account or a Databricks SQL warehouse (G58) takes a host, a warehouse (an HTTP path
+//! for Databricks), an optional role and database (or catalog) and an access token: Connect first
+//! runs `source.credentials {kind: snowflake | databricks, server, token}` when a token is typed
+//! (the field is emptied once sent), then `source.navigate`.
+//!
+//! A SQL Server database (lot 11), a PostgreSQL, MySQL or IBM Db2 database (G21) takes a server, a database, an
 //! optional SQL statement and a login: Connect first runs `source.credentials` with the login
 //! (held by the session in memory only; the password field is emptied once sent and never kept
 //! in [`App::sent`]), then `source.navigate`; previews and Load pass the answer's
@@ -64,11 +70,15 @@ pub enum Source {
     Excel,
     Csv,
     Json,
+    Xml,
     Parquet,
     Folder,
     Sql,
     Postgres,
     MySql,
+    Db2,
+    Snowflake,
+    Databricks,
     Web,
     OData,
     SharePointFolder,
@@ -76,15 +86,19 @@ pub enum Source {
 }
 
 impl Source {
-    pub const ALL: [Source; 12] = [
+    pub const ALL: [Source; 16] = [
         Source::Excel,
         Source::Csv,
         Source::Json,
+        Source::Xml,
         Source::Parquet,
         Source::Folder,
         Source::Sql,
         Source::Postgres,
         Source::MySql,
+        Source::Db2,
+        Source::Snowflake,
+        Source::Databricks,
         Source::Web,
         Source::OData,
         Source::SharePointFolder,
@@ -93,7 +107,12 @@ impl Source {
 
     /// Whether the source is a database server (a server, a database, a login).
     fn is_database(self) -> bool {
-        matches!(self, Source::Sql | Source::Postgres | Source::MySql)
+        matches!(self, Source::Sql | Source::Postgres | Source::MySql | Source::Db2)
+    }
+
+    /// Whether the source is a cloud warehouse (a host, a warehouse, a token).
+    fn is_cloud(self) -> bool {
+        matches!(self, Source::Snowflake | Source::Databricks)
     }
 
     /// Whether the source is read from a URL.
@@ -110,11 +129,15 @@ impl Source {
             Source::Excel => "excel",
             Source::Csv => "csv",
             Source::Json => "json",
+            Source::Xml => "xml",
             Source::Parquet => "parquet",
             Source::Folder => "folder",
             Source::Sql => "sqlserver",
             Source::Postgres => "postgresql",
             Source::MySql => "mysql",
+            Source::Db2 => "db2",
+            Source::Snowflake => "snowflake",
+            Source::Databricks => "databricks",
             Source::Web => "web",
             Source::OData => "odata",
             Source::SharePointFolder => "sharepoint_folder",
@@ -127,11 +150,15 @@ impl Source {
             Source::Excel => l.t("Excel workbook", "Classeur Excel"),
             Source::Csv => l.t("Text/CSV", "Texte/CSV"),
             Source::Json => "JSON",
+            Source::Xml => "XML",
             Source::Parquet => "Parquet",
             Source::Folder => l.t("Folder", "Dossier"),
             Source::Sql => l.t("SQL Server database", "Base de données SQL Server"),
             Source::Postgres => l.t("PostgreSQL database", "Base de données PostgreSQL"),
             Source::MySql => l.t("MySQL database", "Base de données MySQL"),
+            Source::Db2 => l.t("IBM Db2 database", "Base de données IBM Db2"),
+            Source::Snowflake => "Snowflake",
+            Source::Databricks => "Databricks",
             Source::Web => "Web",
             Source::OData => l.t("OData feed", "Flux OData"),
             Source::SharePointFolder => l.t("SharePoint folder", "Dossier SharePoint"),
@@ -153,6 +180,10 @@ impl Source {
                 "A JSON file: its list of records, or each list and record it holds.",
                 "Un fichier JSON : sa liste d'enregistrements, ou chaque liste et enregistrement qu'il contient.",
             ),
+            Source::Xml => l.t(
+                "An XML file: its root element and each nested element as a table, named by its path. Documents that declare a DTD are not read.",
+                "Un fichier XML : son élément racine et chaque élément imbriqué sous forme de table, nommés par leur chemin. Les documents qui déclarent une DTD ne sont pas lus.",
+            ),
             Source::Parquet => l.t(
                 "A Parquet file: its columns, typed by the file. Nested and repeated columns are not read.",
                 "Un fichier Parquet : ses colonnes, typées par le fichier. Les colonnes imbriquées ou répétées ne sont pas lues.",
@@ -172,6 +203,18 @@ impl Source {
             Source::MySql => l.t(
                 "The tables and views of a MySQL server's databases, or the result of a SQL statement. The connection is encrypted; the user name and password are kept in memory for this session only, never in the file.",
                 "Les tables et vues des bases d'un serveur MySQL, ou le résultat d'une instruction SQL. La connexion est chiffrée ; le nom d'utilisateur et le mot de passe ne sont gardés qu'en mémoire, pour cette session, jamais dans le fichier.",
+            ),
+            Source::Db2 => l.t(
+                "The tables and views of an IBM Db2 database, or the result of a SQL statement. The connection is encrypted (the server's TLS port); the user id and password are kept in memory for this session only, never in the file.",
+                "Les tables et vues d'une base IBM Db2, ou le résultat d'une instruction SQL. La connexion est chiffrée (le port TLS du serveur) ; l'identifiant et le mot de passe ne sont gardés qu'en mémoire, pour cette session, jamais dans le fichier.",
+            ),
+            Source::Snowflake => l.t(
+                "The tables and views of a Snowflake account's databases, read through Snowflake's SQL API with a programmatic access token. The token is kept in memory for this session only, never in the file.",
+                "Les tables et vues des bases d'un compte Snowflake, lues par l'API SQL de Snowflake avec un jeton d'accès programmatique. Le jeton n'est gardé qu'en mémoire, pour cette session, jamais dans le fichier.",
+            ),
+            Source::Databricks => l.t(
+                "The tables and views of a Databricks workspace's catalogs, read through a SQL warehouse with a personal access token. The token is kept in memory for this session only, never in the file.",
+                "Les tables et vues des catalogues d'un espace de travail Databricks, lues par un entrepôt SQL avec un jeton d'accès personnel. Le jeton n'est gardé qu'en mémoire, pour cette session, jamais dans le fichier.",
             ),
             Source::Web => l.t(
                 "A JSON document or a delimited text file at an http or https address. Web pages (HTML) are not read.",
@@ -196,11 +239,12 @@ impl Source {
         match self {
             Source::Folder => Icon::Folder,
             Source::Sql => Icon::Server,
-            Source::Postgres | Source::MySql => Icon::Server,
+            Source::Postgres | Source::MySql | Source::Db2 => Icon::Server,
+            Source::Snowflake | Source::Databricks => Icon::Server,
             Source::Web => Icon::Language,
             Source::OData => Icon::Link,
             Source::SharePointFolder => Icon::Folder,
-            Source::Json | Source::Parquet => Icon::File,
+            Source::Json | Source::Xml | Source::Parquet => Icon::File,
             _ => Icon::Table,
         }
     }
@@ -210,11 +254,15 @@ impl Source {
             Source::Excel => Some(&["xlsx", "xlsm"]),
             Source::Csv => Some(&["csv", "tsv", "txt", "prn"]),
             Source::Json => Some(&["json"]),
+            Source::Xml => Some(&["xml"]),
             Source::Parquet => Some(&["parquet"]),
             Source::Folder
             | Source::Sql
             | Source::Postgres
             | Source::MySql
+            | Source::Db2
+            | Source::Snowflake
+            | Source::Databricks
             | Source::Web
             | Source::OData
             | Source::SharePointFolder
@@ -286,6 +334,21 @@ pub struct SqlForm {
     /// environment's.
     pub user: String,
     pub password: Secret,
+}
+
+/// A Snowflake account's or a Databricks warehouse's connection, typed in the gallery.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CloudForm {
+    /// The account host (Snowflake) or the workspace host (Databricks).
+    pub server: String,
+    /// The warehouse (Snowflake) or the SQL warehouse's HTTP path (Databricks).
+    pub warehouse: String,
+    /// A role (Snowflake only); empty: the user's default.
+    pub role: String,
+    /// One database (Snowflake) or catalog (Databricks) to list; empty: every one.
+    pub database: String,
+    /// An access token; empty: the token entered before for this host, else the environment's.
+    pub token: Secret,
 }
 
 /// How a web source authenticates (`source.credentials {kind: web, authentication}`).
@@ -407,6 +470,8 @@ pub struct GetData {
     /// A text file's delimiter; empty: detected.
     pub delimiter: String,
     pub sql: SqlForm,
+    /// A Snowflake account or a Databricks warehouse.
+    pub cloud: CloudForm,
     /// The address of a Web, OData or SharePoint source.
     pub url: String,
     /// The credential of a Web, OData or SharePoint source.
@@ -444,6 +509,7 @@ fn open_on(app: &mut App, source: Source) {
         path: String::new(),
         delimiter: String::new(),
         sql: SqlForm::default(),
+        cloud: CloudForm::default(),
         url: String::new(),
         auth: WebAuth::default(),
         nav: None,
@@ -556,6 +622,7 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                         d.source = src;
                     }
                     let path = match (v.get("server"), v.get("url")) {
+                        (Some(_), _) if s(&v, "database").is_empty() => s(&v, "server"),
                         (Some(_), _) => format!("{} › {}", s(&v, "server"), s(&v, "database")),
                         (None, Some(_)) => s(&v, "url"),
                         _ => s(&v, "path"),
@@ -638,6 +705,10 @@ pub fn connect(app: &mut App) {
         connect_sql(app);
         return;
     }
+    if d.source.is_cloud() {
+        connect_cloud(app);
+        return;
+    }
     if d.source.is_url() {
         connect_url(app);
         return;
@@ -711,7 +782,7 @@ fn connect_url(app: &mut App) {
     );
 }
 
-/// Connect on a SQL Server, PostgreSQL or MySQL database: `source.credentials` when a login is typed
+/// Connect on a SQL Server, PostgreSQL, MySQL or Db2 database: `source.credentials` when a login is typed
 /// (the password field is emptied at once), then `source.navigate`.
 fn connect_sql(app: &mut App) {
     let l = app.lang;
@@ -749,7 +820,51 @@ fn connect_sql(app: &mut App) {
     );
 }
 
-/// `source.navigate` on the SQL Server, PostgreSQL or MySQL database or the address typed.
+/// Connect on a Snowflake account or a Databricks warehouse: `source.credentials` when a token is
+/// typed (the field is emptied at once), then `source.navigate`.
+fn connect_cloud(app: &mut App) {
+    let l = app.lang;
+    let Some(d) = app.cmd.get_data.as_mut() else {
+        return;
+    };
+    let server = d.cloud.server.trim().to_string();
+    if server.is_empty() || d.cloud.warehouse.trim().is_empty() {
+        d.problem = Some(
+            if d.source == Source::Snowflake {
+                l.t(
+                    "Type the server and the warehouse.",
+                    "Saisissez le serveur et l'entrepôt.",
+                )
+            } else {
+                l.t(
+                    "Type the server hostname and the HTTP path.",
+                    "Saisissez le nom d'hôte du serveur et le chemin HTTP.",
+                )
+            }
+            .into(),
+        );
+        return;
+    }
+    if d.cloud.token.is_empty() {
+        navigate(app);
+        return;
+    }
+    let token = std::mem::take(&mut d.cloud.token).0;
+    d.generation = d.generation.wrapping_add(1);
+    d.busy = true;
+    d.problem = None;
+    let g = d.generation;
+    let kind = d.source.kind();
+    app.run(
+        Call {
+            id: CREDENTIALS,
+            params: json!({"kind": kind, "server": server, "token": token.trim()}),
+        },
+        Then::GetData(Step::Credentials(g)),
+    );
+}
+
+/// `source.navigate` on the database, the cloud warehouse or the address typed.
 fn navigate(app: &mut App) {
     let detect = !app.prefs.no_type_detection;
     let Some(d) = app.cmd.get_data.as_mut() else {
@@ -758,7 +873,22 @@ fn navigate(app: &mut App) {
     d.generation = d.generation.wrapping_add(1);
     d.busy = true;
     d.problem = None;
-    let p = if d.source.is_url() {
+    let p = if d.source.is_cloud() {
+        let c = &d.cloud;
+        let mut p = json!({"kind": d.source.kind(), "server": c.server.trim()});
+        if d.source == Source::Snowflake {
+            p["warehouse"] = json!(c.warehouse.trim());
+            if !c.role.trim().is_empty() {
+                p["role"] = json!(c.role.trim());
+            }
+        } else {
+            p["http_path"] = json!(c.warehouse.trim());
+        }
+        if !c.database.trim().is_empty() {
+            p["database"] = json!(c.database.trim());
+        }
+        p
+    } else if d.source.is_url() {
         let mut p = json!({"kind": d.source.kind(), "url": d.url.trim()});
         // File › Options and settings › Data load: type detection off
         if !detect && d.source.kind() == "web" {
@@ -1072,6 +1202,8 @@ fn gallery(
             ui.add_space(8.0);
             if d.source.is_database() {
                 sql_fields(ui, &mut d.sql, d.source, l, t, acts);
+            } else if d.source.is_cloud() {
+                cloud_fields(ui, &mut d.cloud, d.source, l, t, acts);
             } else if d.source.is_url() {
                 url_fields(ui, d, l, t, acts);
             } else {
@@ -1087,8 +1219,11 @@ fn gallery(
                     ui.spinner();
                 }
                 let ready = match d.source {
-                    Source::Sql | Source::Postgres | Source::MySql => {
+                    Source::Sql | Source::Postgres | Source::MySql | Source::Db2 => {
                         !d.sql.server.trim().is_empty() && !d.sql.database.trim().is_empty()
+                    }
+                    Source::Snowflake | Source::Databricks => {
+                        !d.cloud.server.trim().is_empty() && !d.cloud.warehouse.trim().is_empty()
                     }
                     Source::Web | Source::OData | Source::SharePointFolder | Source::SharePointList => {
                         !d.url.trim().is_empty()
@@ -1107,10 +1242,10 @@ fn gallery(
     });
 }
 
-/// A SQL Server, PostgreSQL or MySQL database: server, database, an optional SQL statement, a login.
+/// A SQL Server, PostgreSQL, MySQL or Db2 database: server, database, an optional SQL statement, a login.
 fn sql_fields(ui: &mut Ui, f: &mut SqlForm, source: Source, l: Lang, t: &Tokens, acts: &mut Vec<Act>) {
     let enter = |ui: &Ui, r: &egui::Response| r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-    let hint = if matches!(source, Source::Postgres | Source::MySql) {
+    let hint = if matches!(source, Source::Postgres | Source::MySql | Source::Db2) {
         l.t("host or host:port", "hôte ou hôte:port")
     } else {
         l.t(
@@ -1144,6 +1279,7 @@ fn sql_fields(ui: &mut Ui, f: &mut SqlForm, source: Source, l: Lang, t: &Tokens,
     let heading = match source {
         Source::Postgres => l.t("PostgreSQL user", "Utilisateur PostgreSQL"),
         Source::MySql => l.t("MySQL user", "Utilisateur MySQL"),
+        Source::Db2 => l.t("Db2 user", "Utilisateur Db2"),
         _ => l.t("SQL Server login", "Identifiant SQL Server"),
     };
     ui.label(RichText::new(heading).font(theme::bold(13.0)));
@@ -1172,10 +1308,97 @@ fn sql_fields(ui: &mut Ui, f: &mut SqlForm, source: Source, l: Lang, t: &Tokens,
             "Kept in memory for this session only, never in the file. Empty: the user entered before for this server, else BICRAFT_MYSQL_USER and BICRAFT_MYSQL_PASSWORD. Without TLS, a server that asks for the password itself (caching_sha2_password's full authentication) is refused.",
             "Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : l'utilisateur déjà saisi pour ce serveur, sinon BICRAFT_MYSQL_USER et BICRAFT_MYSQL_PASSWORD. Sans TLS, un serveur qui demande le mot de passe lui-même (authentification complète de caching_sha2_password) est refusé.",
         ),
+        Source::Db2 => l.t(
+            "Kept in memory for this session only, never in the file. Empty: the user entered before for this server, else BICRAFT_DB2_USER and BICRAFT_DB2_PASSWORD. The server must accept TLS on its port (default 50000); Kerberos and encrypted user id and password sign-in are not supported.",
+            "Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : l'utilisateur déjà saisi pour ce serveur, sinon BICRAFT_DB2_USER et BICRAFT_DB2_PASSWORD. Le serveur doit accepter TLS sur son port (50000 par défaut) ; les connexions Kerberos et à identifiant et mot de passe chiffrés ne sont pas prises en charge.",
+        ),
         _ =>         l.t(
             "Kept in memory for this session only, never in the file. Empty: the login entered before for this server, else BICRAFT_SQLSERVER_USER and BICRAFT_SQLSERVER_PASSWORD. Windows authentication is not supported.",
             "Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : l'identifiant déjà saisi pour ce serveur, sinon BICRAFT_SQLSERVER_USER et BICRAFT_SQLSERVER_PASSWORD. L'authentification Windows n'est pas prise en charge.",
         ),
+    };
+    ui.label(RichText::new(note).color(t.text_dim));
+}
+
+/// A Snowflake account (server, warehouse, optional role and database) or a Databricks warehouse
+/// (server hostname, HTTP path, optional catalog), and the access token.
+fn cloud_fields(ui: &mut Ui, f: &mut CloudForm, source: Source, l: Lang, t: &Tokens, acts: &mut Vec<Act>) {
+    let enter = |ui: &Ui, r: &egui::Response| r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    let snow = source == Source::Snowflake;
+    let (server, hint) = if snow {
+        (
+            l.t("Server", "Serveur"),
+            l.t(
+                "The account host: <account>.snowflakecomputing.com",
+                "L'hôte du compte : <compte>.snowflakecomputing.com",
+            ),
+        )
+    } else {
+        (
+            l.t("Server hostname", "Nom d'hôte du serveur"),
+            l.t(
+                "The workspace host, without https:// or a path",
+                "L'hôte de l'espace de travail, sans https:// ni chemin",
+            ),
+        )
+    };
+    let r = labelled_text(ui, server, &mut f.server, 330.0).on_hover_text(hint);
+    if enter(ui, &r) {
+        acts.push(Act::Connect);
+    }
+    let r = if snow {
+        labelled_text(ui, l.t("Warehouse", "Entrepôt"), &mut f.warehouse, 330.0)
+    } else {
+        labelled_text(ui, l.t("HTTP path", "Chemin HTTP"), &mut f.warehouse, 330.0).on_hover_text(l.t(
+            "The SQL warehouse's HTTP path: /sql/1.0/warehouses/<id>",
+            "Le chemin HTTP de l'entrepôt SQL : /sql/1.0/warehouses/<id>",
+        ))
+    };
+    if enter(ui, &r) {
+        acts.push(Act::Connect);
+    }
+    if snow {
+        labelled_text(ui, l.t("Role", "Rôle"), &mut f.role, 200.0)
+            .on_hover_text(l.t("Optional", "Facultatif"));
+    }
+    let label = if snow {
+        l.t("Database", "Base de données")
+    } else {
+        l.t("Catalog", "Catalogue")
+    };
+    labelled_text(ui, label, &mut f.database, 200.0).on_hover_text(l.t(
+        "Optional: list only this one",
+        "Facultatif : ne lister que celui-ci",
+    ));
+    ui.add_space(6.0);
+    let r = ui
+        .horizontal(|ui| {
+            let r = ui.add_sized(
+                [110.0, 20.0],
+                egui::Label::new(l.t("Access token", "Jeton d'accès")),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut f.token.0)
+                    .password(true)
+                    .char_limit(16 * 1024)
+                    .desired_width(330.0),
+            )
+            .labelled_by(r.id)
+        })
+        .inner;
+    if enter(ui, &r) {
+        acts.push(Act::Connect);
+    }
+    let note = if snow {
+        l.t(
+            "A programmatic access token. Kept in memory for this session only, never in the file. Empty: the token entered before for this server, else BICRAFT_SNOWFLAKE_TOKEN or the file BICRAFT_SNOWFLAKE_TOKEN_FILE names. Key pair, OAuth and password sign-in are not supported.",
+            "Un jeton d'accès programmatique. Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : le jeton déjà saisi pour ce serveur, sinon BICRAFT_SNOWFLAKE_TOKEN ou le fichier que nomme BICRAFT_SNOWFLAKE_TOKEN_FILE. Les connexions par paire de clés, OAuth et mot de passe ne sont pas prises en charge.",
+        )
+    } else {
+        l.t(
+            "A personal access token. Kept in memory for this session only, never in the file. Empty: the token entered before for this server, else BICRAFT_DATABRICKS_TOKEN. Browser sign-in (OAuth) is not supported.",
+            "Un jeton d'accès personnel. Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : le jeton déjà saisi pour ce serveur, sinon BICRAFT_DATABRICKS_TOKEN. La connexion par le navigateur (OAuth) n'est pas prise en charge.",
+        )
     };
     ui.label(RichText::new(note).color(t.text_dim));
 }

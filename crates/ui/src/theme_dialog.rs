@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 
+use bicraft_visuals::is_hex_color as is_color;
 use egui::{Color32, RichText, Ui, vec2};
 use serde_json::{Map, Value, json};
 
@@ -472,12 +473,6 @@ pub struct Dialog {
     /// Every setting by id ([`id_of`]): `null` when the theme does not set it.
     pub values: BTreeMap<String, Value>,
     init: BTreeMap<String, Value>,
-}
-
-/// `#RGB`, `#RRGGBB` or `#RRGGBBAA` (the theme schema's colour pattern).
-fn is_color(s: &str) -> bool {
-    s.strip_prefix('#')
-        .is_some_and(|h| matches!(h.len(), 3 | 6 | 8) && h.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// A colour as the picker shows it (`#RGB` expanded); `None` for anything else.

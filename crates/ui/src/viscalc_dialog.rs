@@ -8,6 +8,9 @@
 //! Delete runs `visual.calculation.remove`. The engine checks the expression; its error goes to
 //! the error bar and the window stays open.
 //!
+//! A field of the list dragged onto the formula bar is inserted in brackets where it is dropped;
+//! a field that is not a calculation, clicked (or Enter), is inserted at the formula's cursor.
+//!
 //! While the name or the expression is being typed, the window previews it: once the text has
 //! not changed for [`DEBOUNCE_MS`], it sends Apply's command with `preview: true` (the engine
 //! evaluates the visual with the calculation and changes nothing) and shows the answer's data in
@@ -44,6 +47,8 @@ pub struct Editor {
     pub expression: String,
     /// The name was typed (a template then keeps it).
     pub named: bool,
+    /// Where the formula bar's cursor was last (a character index): a field clicked goes there.
+    pub caret: Option<usize>,
     /// The live preview of what is typed.
     pub live: Live,
 }
@@ -102,6 +107,25 @@ const TEMPLATES: [(&str, &str, &str); 9] = [
 
 fn bracket(n: &str) -> String {
     format!("[{}]", n.replace(']', "]]"))
+}
+
+/// One of the visual's fields dragged from the window's list onto the formula bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldDrag(pub String);
+
+/// Inserts field `name`, in brackets, into `e`'s expression at character `at` (the end when past
+/// it, or when `None`), and leaves the cursor after it.
+pub fn insert_field(e: &mut Editor, at: Option<usize>, name: &str) {
+    let text = bracket(name);
+    let chars = e.expression.chars().count();
+    let at = at.unwrap_or(chars).min(chars);
+    let byte = e
+        .expression
+        .char_indices()
+        .nth(at)
+        .map_or(e.expression.len(), |(b, _)| b);
+    e.expression.insert_str(byte, &text);
+    e.caret = Some(at.saturating_add(text.chars().count()));
 }
 
 /// The snapshot entry of the edited visual.
@@ -164,6 +188,7 @@ pub fn open(app: &mut App, page: String, visual: String, editing: Option<String>
         name,
         expression,
         named: false,
+        caret: None,
         live: Live::default(),
     };
     e.live = settled(&e);
@@ -370,9 +395,16 @@ fn body(app: &mut App, ui: &mut Ui, e: &mut Editor, l: Lang, close: &mut bool) {
                             if hidden {
                                 text = text.color(t.text_dim).italics();
                             }
+                            let drag_tip = l.t(
+                                "Drag into the formula to insert it",
+                                "Glisser dans la formule pour l'insérer",
+                            );
                             if calc {
                                 let editing = e.editing.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(&name));
-                                let r = ui.selectable_label(editing, text);
+                                let r = ui
+                                    .add(egui::Button::selectable(editing, text).sense(egui::Sense::click_and_drag()))
+                                    .on_hover_text(drag_tip);
+                                r.dnd_set_drag_payload(FieldDrag(name.clone()));
                                 if r.clicked() {
                                     e.editing = Some(name.clone());
                                     e.name.clone_from(&name);
@@ -397,7 +429,17 @@ fn body(app: &mut App, ui: &mut Ui, e: &mut Editor, l: Lang, close: &mut bool) {
                                     }
                                 });
                             } else {
-                                ui.label(text);
+                                // clicked (or Enter): inserted at the formula's cursor
+                                let tip = format!("{} {name}", l.t("Insert into the formula:", "Insérer dans la formule :"));
+                                let r = ui
+                                    .add(egui::Label::new(text).sense(egui::Sense::click_and_drag()))
+                                    .on_hover_text(format!("{tip}. {drag_tip}"));
+                                r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &tip));
+                                r.dnd_set_drag_payload(FieldDrag(name.clone()));
+                                if r.clicked() {
+                                    let at = e.caret;
+                                    insert_field(e, at, &name);
+                                }
                             }
                             if hidden {
                                 ui.label(RichText::new(l.t("hidden", "masqué")).color(t.text_dim).small());
@@ -524,16 +566,35 @@ fn formula_bar(ui: &mut Ui, e: &mut Editor, fs: &[Value], l: Lang, t: &Tokens, a
         ui.fonts_mut(|f| f.layout_job(job))
     };
     let label = l.t("Formula", "Formule");
-    let r = ui.add(
-        egui::TextEdit::multiline(&mut e.expression)
-            .char_limit(32_000)
-            .desired_rows(3)
-            .desired_width(560.0)
-            .font(crate::formula::mono())
-            .hint_text(l.t("RUNNINGSUM([Sales Amount])", "RUNNINGSUM([Montant des ventes])"))
-            .layouter(&mut layouter),
-    );
+    let o = egui::TextEdit::multiline(&mut e.expression)
+        .char_limit(32_000)
+        .desired_rows(3)
+        .desired_width(560.0)
+        .font(crate::formula::mono())
+        .hint_text(l.t("RUNNINGSUM([Sales Amount])", "RUNNINGSUM([Montant des ventes])"))
+        .layouter(&mut layouter)
+        .show(ui);
+    let r = &o.response.response;
     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, label));
+    if let Some(c) = o.cursor_range {
+        e.caret = Some(c.primary.index.0);
+    }
+    // a field of the list dragged in: a caret where it would land, and dropped, inserted there
+    let at_pointer = |p: egui::Pos2| o.galley.cursor_from_pos(p - o.galley_pos).index.0;
+    if r.dnd_hover_payload::<FieldDrag>().is_some()
+        && let Some(p) = ui.ctx().pointer_hover_pos()
+    {
+        let c = o
+            .galley
+            .pos_from_cursor(egui::text::CCursor::new(at_pointer(p)))
+            .translate(o.galley_pos.to_vec2());
+        ui.painter()
+            .vline(c.min.x, c.y_range(), egui::Stroke::new(2.0, t.ring));
+    }
+    if let Some(drag) = r.dnd_release_payload::<FieldDrag>() {
+        let at = ui.ctx().pointer_interact_pos().map(at_pointer);
+        insert_field(e, at, &drag.0);
+    }
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         let ok = !e.expression.trim().is_empty() && !e.name.trim().is_empty();

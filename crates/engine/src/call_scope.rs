@@ -151,3 +151,15 @@ pub(crate) fn key_influencers(estimate: Option<bool>) -> Guard {
 pub(crate) fn key_influencers_now() -> Option<bool> {
     SCOPE.with(|s| s.borrow().key_influencers)
 }
+
+/// The current call overrides what a snapshot shows: a render's language, culture, time or key
+/// influencers ([`crate::Session::snapshot_stamp`]).
+pub(crate) fn overridden() -> bool {
+    SCOPE.with(|s| {
+        let s = s.borrow();
+        s.ui_language.is_some()
+            || s.display_culture.is_some()
+            || s.as_of.is_some()
+            || s.key_influencers.is_some()
+    })
+}

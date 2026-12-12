@@ -602,12 +602,39 @@ impl<'a> Key<'a> {
     }
 }
 
+/// Where a scan reads each selected row's value: a column's codes ([`Col`]), or a compressed
+/// column's data ids ([`DataIds`]).
+trait Values: Copy + Send + Sync {
+    /// The values of rows `start..start + len`: a slice of the column, or unpacked into `buf`.
+    fn values<'b>(&'b self, start: usize, len: usize, buf: &'b mut Vec<u32>) -> &'b [u32];
+}
+
+impl Values for Col<'_> {
+    #[inline]
+    fn values<'b>(&'b self, start: usize, len: usize, buf: &'b mut Vec<u32>) -> &'b [u32] {
+        self.block(start, len, buf)
+    }
+}
+
+/// A compressed column read by data id rather than by code ([`scan_groups_ids_within`]).
+#[derive(Debug, Clone, Copy)]
+pub struct DataIds<'a>(pub &'a Packed);
+
+impl Values for DataIds<'_> {
+    #[inline]
+    fn values<'b>(&'b self, start: usize, len: usize, buf: &'b mut Vec<u32>) -> &'b [u32] {
+        buf.resize(len, 0);
+        self.0.fill_ids(start, buf);
+        buf
+    }
+}
+
 /// Calls `f(row, group, value)` for every selected row of `start..start + len` (at most
 /// [`BLOCK`] rows).
 #[inline]
-fn each_selected(
+fn each_selected<W: Values>(
     sel: &Plan<'_>,
-    values: Option<Col<'_>>,
+    values: Option<W>,
     start: usize,
     len: usize,
     scr: &mut Scratch,
@@ -633,7 +660,7 @@ fn each_selected(
         }
     }
     let vs: &[u32] = match &values {
-        Some(v) => v.block(start, len, vbuf),
+        Some(v) => v.values(start, len, vbuf),
         None => &[],
     };
     if sel.keys.is_empty() {
@@ -803,10 +830,35 @@ pub fn scan_groups_within<S: Ranged>(
     make: impl Fn(usize) -> S + Sync,
 ) -> Option<S> {
     let groups = key.groups();
-    scan_groups_in::<S, false>(
+    scan_groups_in::<S, false, _>(
         sel,
         key,
         values,
+        group_bytes,
+        max_routed,
+        0,
+        groups,
+        usize::MAX,
+        make,
+    )
+}
+
+/// [`scan_groups_within`] feeding the sinks each selected row's data id of `ids` instead of a
+/// code: the sums of a value-encoded column by a high-cardinality grouping ([`IdSums`]) read its
+/// ids as they are unpacked, with no id → code table and no value table per row.
+pub fn scan_groups_ids_within<S: Ranged>(
+    sel: &Selection<'_>,
+    key: &Key<'_>,
+    ids: &Packed,
+    group_bytes: usize,
+    max_routed: usize,
+    make: impl Fn(usize) -> S + Sync,
+) -> Option<S> {
+    let groups = key.groups();
+    scan_groups_in::<S, false, _>(
+        sel,
+        key,
+        Some(DataIds(ids)),
         group_bytes,
         max_routed,
         0,
@@ -835,7 +887,7 @@ pub fn scan_groups_range<S: Ranged>(
     make: impl Fn(usize) -> S + Sync,
 ) -> Option<S> {
     let len = len.min(key.groups().saturating_sub(lo));
-    scan_groups_in::<S, true>(
+    scan_groups_in::<S, true, _>(
         sel,
         key,
         values,
@@ -874,10 +926,10 @@ fn range_threads(rows: usize, bytes: usize, max_states: usize) -> usize {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn scan_groups_in<S: Ranged, const RANGE: bool>(
+fn scan_groups_in<S: Ranged, const RANGE: bool, W: Values>(
     sel: &Selection<'_>,
     key: &Key<'_>,
-    values: Option<Col<'_>>,
+    values: Option<W>,
     group_bytes: usize,
     max_routed: usize,
     lo: usize,
@@ -889,7 +941,7 @@ fn scan_groups_in<S: Ranged, const RANGE: bool>(
     let threads = configured_threads();
     if per_worker(sel.rows, bytes, max_states) || threads <= 1 || too_small(sel.rows) || groups < threads {
         let t = range_threads(sel.rows, bytes, max_states);
-        return scan_in::<S, RANGE>(sel, key, values, t, lo, groups, || make(groups));
+        return scan_in::<S, RANGE, _>(sel, key, values, t, lo, groups, || make(groups));
     }
     // partitions of about 256 KiB of state each, a power of two of groups
     let per = (PARTITION_BYTES / group_bytes.max(1)).max(64).next_power_of_two();
@@ -1044,14 +1096,14 @@ pub fn scan<S: Sink>(
     threads: usize,
     make: impl Fn() -> S + Sync,
 ) -> Option<S> {
-    scan_in::<S, false>(sel, key, values, threads, 0, usize::MAX, make)
+    scan_in::<S, false, _>(sel, key, values, threads, 0, usize::MAX, make)
 }
 
 /// [`scan`] feeding only the groups `lo..lo + groups` (numbered from 0) when `RANGE`.
-fn scan_in<S: Sink, const RANGE: bool>(
+fn scan_in<S: Sink, const RANGE: bool, W: Values>(
     sel: &Selection<'_>,
     key: &Key<'_>,
-    values: Option<Col<'_>>,
+    values: Option<W>,
     threads: usize,
     lo: usize,
     groups: usize,
@@ -2183,7 +2235,7 @@ pub fn filter_list(rows: &[u32], key: &Key<'_>, keep: &[bool], threads: usize) -
                 let mut at = first;
                 while at <= last {
                     let len = (last + 1 - at).min(BLOCK);
-                    each_selected(plan, None, at, len, &mut scr, |_, g, _| by_row.push(g));
+                    each_selected(plan, None::<Col<'_>>, at, len, &mut scr, |_, g, _| by_row.push(g));
                     at = at.saturating_add(len);
                 }
                 for r in chunk {
@@ -2565,6 +2617,64 @@ impl Sink for IntSums<'_> {
         for (a, b) in self.counts.iter_mut().zip(other.counts) {
             *a = a.wrapping_add(b);
         }
+    }
+}
+
+/// Exact sums of a compressed column's values read by data id ([`IdValues`]: for a value-encoded
+/// column, the sum of its ids from `first` on) and their counts per group, fed by
+/// [`scan_groups_ids_within`]. The same sums and counts as [`sum_by_id`] gives.
+#[derive(Debug, Clone)]
+pub struct IdSums<'a> {
+    pub vals: IdValues<'a>,
+    pub sums: Vec<i128>,
+    pub counts: Vec<u64>,
+}
+
+impl<'a> IdSums<'a> {
+    pub fn new(groups: usize, vals: IdValues<'a>) -> Self {
+        IdSums {
+            vals,
+            sums: vec![0; groups],
+            counts: vec![0; groups],
+        }
+    }
+}
+
+impl Sink for IdSums<'_> {
+    #[inline]
+    fn add(&mut self, group: usize, id: u32, _row: usize) {
+        let v = match self.vals {
+            IdValues::Affine { first } => (id >= first).then_some(i128::from(id)),
+            IdValues::Table { values, valid } => {
+                if valid.get(id as usize).copied().unwrap_or(false) {
+                    values.get(id as usize).map(|x| i128::from(*x))
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(v) = v
+            && let (Some(s), Some(n)) = (self.sums.get_mut(group), self.counts.get_mut(group))
+        {
+            *s = s.saturating_add(v);
+            *n = n.wrapping_add(1);
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        for (a, b) in self.sums.iter_mut().zip(other.sums) {
+            *a = a.saturating_add(b);
+        }
+        for (a, b) in self.counts.iter_mut().zip(other.counts) {
+            *a = a.wrapping_add(b);
+        }
+    }
+}
+
+impl Ranged for IdSums<'_> {
+    fn append(&mut self, other: Self) {
+        self.sums.extend(other.sums);
+        self.counts.extend(other.counts);
     }
 }
 

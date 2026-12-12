@@ -42,7 +42,8 @@ dynamic registration; clients then use a pre-registered client id).
 
 ## Request flow
 
-For `/w/<id>/mcp`, in order: `Host` check → route → **authentication** (401/403/400) → **ACL**
+For `/w/<id>/mcp`, in order: `Host` check → route → the client address' **failed sign-in limit**
+(429, "Rate limits") → **authentication** (401/403/400) → the identity's **rate limit** (429) → **ACL**
 (a workspace the identity may not open answers 404 exactly like a missing one) → method, `Origin`,
 body and the MCP checks of `docs/web-deployment.md`. Authentication runs before anything that could
 reveal whether a workspace exists.
@@ -54,7 +55,8 @@ Per request, the modes are tried as follows:
    identity and `Authorization` is not read (oauth2-proxy may forward its own ID token there).
 2. Else `Authorization: Bearer <token>`: a token whose SHA-256 matches a configured API token is
    that token's identity; otherwise, with OIDC issuers, a JWT is validated against the issuer its
-   `iss` names. Another scheme (`Basic`…) counts as no credentials.
+   `iss` names, and a token that is not a JWT goes to the issuers configured for introspection
+   ("Introspection" below). Another scheme (`Basic`…) counts as no credentials.
 3. No credentials: 401 with the challenge.
 
 `Authorization` and the identity headers must appear at most once (400 otherwise).
@@ -89,6 +91,37 @@ Per issuer:
 
 Without `--public-url`, the public URL is `http://<Host>` (loopback development only); set it on
 any real deployment so resource URLs, metadata URLs and audiences are the ones clients see.
+
+### Introspection (RFC 7662)
+
+Status: implemented 2026-12-11 (code `crates/auth/src/introspect.rs`). Some issuers hand out opaque
+access tokens that only they can read. An issuer with an `introspection` entry in the file asks its
+introspection endpoint about each bearer token that is not a JWT (API tokens are matched first, so
+they never leave the server):
+
+```json
+{"oidc": [{"issuer": "https://idp.example.com", "audiences": ["bicraft"],
+           "introspection": {"endpoint": "https://idp.example.com/oauth2/introspect",
+                             "client_id": "bicraft-rs",
+                             "client_secret_file": "/etc/bicraft/introspection-secret",
+                             "cache_secs": 60}}]}
+```
+
+- The request is `POST` `token=…&token_type_hint=access_token` with HTTP Basic client
+  authentication (RFC 7662 §2.1); the same fetcher as the keys (`https`, or `http` on loopback;
+  10 s timeout, 1 MiB cap).
+- The client secret comes from a file (`client_secret_file`, relative to the configuration file)
+  or a variable (`client_secret_env`), exactly one of them; never from a flag or the file itself.
+- `"active": false` answers 401 `token not active`; an endpoint that fails, answers another status
+  or no `active` field answers 401 `token introspection failed`, and nothing is cached.
+- An active answer is checked like a JWT's claims: `iss` (when present) equal to the issuer, `exp`
+  and `nbf` with the leeway when present, `aud` against the same audiences (required), the required
+  claims and scopes, then the identity claims.
+- Answers are cached by the token's SHA-256 for `cache_secs` (60 by default, 300 at most, 0: no
+  cache) and never past the token's `exp`; at most 4096 entries, the expired ones dropped first,
+  then the oldest. A revoked token is therefore refused at most `cache_secs` later.
+- An issuer with introspection still validates JWTs with its keys when it has them; its keys are
+  not fetched at start.
 
 ## Trusted identity header
 
@@ -128,7 +161,15 @@ loses nothing, and every request stays cheap (a slow hash per request would let 
 server's CPU). The presented token is hashed and compared with every stored hash with a
 constant-time comparison that never stops at the first match. Tokens are identities in the ACL as
 `token:<name>`, and their `roles` and `groups` match `role:` and `group:` grants. Rotation: add the
-new entry, deploy, switch the agent, remove the old entry (the file is read at start).
+new entry, switch the agent, remove the old entry.
+
+**Reloading.** The server checks the tokens file every 5 s (its path, size and SHA-256) and applies
+a changed file without a restart: the log says `API tokens file changed: N API token(s) now`. A file
+that does not parse, or holds a bad entry, changes nothing: the previous tokens stay and the log
+says why once, until the file changes again. The tokens given in the configuration file itself stay
+as they are. In Kubernetes, a `Secret` mounted as a volume (not with `subPath`) is updated in place
+by the kubelet, so a rotation is an edit of the `Secret`. Polling rather than `SIGHUP`, because
+`SIGHUP` already drains the server and works the same on every platform.
 
 ## Workspace ACL
 
@@ -153,23 +194,28 @@ separated by `;` or spaces. In the file: `{"subject": "group:bi-team", "workspac
 
 Reader grants have the same form: `--reader-grant 'group:bi-viewers=*'`,
 `BICRAFT_AUTH_READER_GRANTS`, or `"access": "reader"` in the file (`"editor"` is the default).
+Owner grants too: `--owner-grant`, `BICRAFT_AUTH_OWNER_GRANTS`, `"access": "owner"`.
 
 ## Roles
 
-Status: implemented 2026-10-27 (web stage 2, "ACL and roles"). Two access levels:
+Status: implemented 2026-10-27 (web stage 2, "ACL and roles"); `owner` added 2026-12-11. Three
+access levels:
 
-| Level | MCP endpoint | File routes |
-|---|---|---|
-| `editor` | every command server mode allows | `GET`, `HEAD`, `PUT`, `POST` (zip), `DELETE` |
-| `reader` | read-only commands only (below) | `GET` and `HEAD` only; the others answer 403 |
+| Level | MCP endpoint | File routes | Viewer |
+|---|---|---|---|
+| `owner` | as `editor` | as `editor` | as `editor`, and may end **every** browser login of the workspace (`POST …/view/api/logout` with `{"all": true}`, "Signing out" below): after a leaver is taken out of the grants, or a login link went to the wrong person |
+| `editor` | every command server mode allows | `GET`, `HEAD`, `PUT`, `POST` (zip), `DELETE` | its MCP session |
+| `reader` | read-only commands only (below) | `GET` and `HEAD` only; the others answer 403 | saved files |
 
 **Precedence.** An identity's access on a workspace is the **highest** level among all the grants
 that match it, whatever their kind (`user:`, `group:`, `role:`, `token:`…), their source (file,
 variable, flag) or their order. There are no deny rules: someone in a reader group and in an editor
 group is an editor; to make someone a reader only, take them out of every editor grant. No matching
-grant: the workspace is closed (404). The levels are ordered (`bicraft_auth::Access`), so an
-`owner` or `admin` level (managing a workspace or its ACL) can be added above `editor` later
-without changing the rule.
+grant: the workspace is closed (404). The levels are ordered (`bicraft_auth::Access`): an owner
+grant beats an editor grant. Grants still come from the server's configuration only (there is no
+route that edits them), so an owner manages the workspace's sessions, not its ACL. Behind the
+controller's gateway an owner is an editor (the gateway hands the workspace pod editor or reader
+only).
 
 **What a reader may run comes from the commands themselves.** Each engine command declares an
 `effect` in its row of the command table (`bicraft_engine::Effect`, on its `ServerPolicy`), and
@@ -252,7 +298,7 @@ The login cookie: `bicraft_view=<64 hex>; Path=/w/<id>/; HttpOnly; SameSite=Lax`
 the public URL is `https`). It names a server-side login (256 random bits from the OS generator,
 stored as its SHA-256) bound to one workspace and one identity, re-checked against the ACL on every
 request; it lasts 12 h at most and ends after 2 h unused; logins are in memory, so a restart logs
-everyone out. It is accepted on the viewer's routes and on `GET`/`HEAD` of the file routes (the
+everyone out unless `--viewer-logins-dir` is set (below). It is accepted on the viewer's routes and on `GET`/`HEAD` of the file routes (the
 download link) only: never on the MCP endpoint, never for uploads or deletions. Why not the token
 in the URL: a long-lived credential in a URL ends up in proxy logs and browser history; the code
 is useless once redeemed and expires in a minute. Why `Lax` and not `Strict`: a login link opened
@@ -260,12 +306,38 @@ from a chat or a mail is a cross-site navigation, and a `Strict` cookie set duri
 on the redirect to the page; the routes a `Lax` cookie reaches cross-site are `GET`s that change
 nothing, and the `POST` routes need the CSRF checks below.
 
+**Logins kept across restarts** (opt-in, 2026-12-11). With `--viewer-logins-dir DIR` the server
+writes its browser logins to `DIR/viewer-logins.json`: for each, the SHA-256 of the cookie value
+(never the value itself), the workspace, the identity and both expiry times, as Unix times. The file
+is readable by the server's user only (mode 0600 on Unix, an owner-only ACL on Windows), written
+after each new login or logout and at most once a minute as logins are used; it is read at start,
+expired entries and anything malformed dropped (a damaged file starts with no login and a warning).
+`DIR` must not be inside `--root` (its files would be listed and downloaded); it is created if
+missing. A login taken back after a restart is still re-checked against the grants on every
+request.
+
+**A login made with an API token ends with the token** (2026-12-11). The login keeps the SHA-256
+of the token it was made with (also in the logins file); on every request it takes the groups and
+roles of the tokens file's current entry for that name, and it ends when the entry is gone or holds
+another secret, after a reload of the file or a restart with `--viewer-logins-dir`. Rotating a token
+signs its browser logins out. Logins from the other modes keep the identity they were made with.
+
+**Signing out.** `POST /w/<id>/view/api/logout?v=<view>` (the page's view id and interaction token,
+with the CSRF checks below) ends the browser login whose cookie came with it, closes the page's own
+view and answers `{"ok": true, "ended": N}` with a `Set-Cookie` that clears the cookie. A sign-in
+that is not the server's (the trusted header of a proxy, a bearer token) gives `ended: 0`: sign out
+at the proxy or the identity provider. With the body `{"all": true}`, an owner ends every browser
+login of the workspace (403 for anyone else). The browser app shows **Sign out** next to the role in
+its status bar (a shell action of the browser page, `Shell::sign_out` in `crates/ui`: it is not an
+engine command because it ends the page's own HTTP login, which no engine session knows about);
+once the login ended, the page reloads and gets the server's sign-in answer.
+
 **CSRF.** Each page load gets a private view id (`?v=`, bound to the identity that loaded the
 page: another identity's requests with it answer 404) and an interaction token (32 hex digits,
 embedded in the page; a native client such as `bicraft` gets both from `POST …/view/api/session`
 with a bearer credential or the proxy's headers, never the cookie: docs/desktop.md). `POST …/api/interact` needs the token in `X-Bicraft-Token`, and, when the
 browser sends them, `Origin` equal to the public origin (`--public-url`, else `http://<Host>`) and
-`Sec-Fetch-Site: same-origin`; otherwise 403. Set `--public-url` on every deployment behind an
+`Sec-Fetch-Site: same-origin`; otherwise 403. The same checks guard `POST …/api/logout`. Set `--public-url` on every deployment behind an
 ingress: it is the origin browsers send.
 
 **No open-in-Desktop.** There is no route that launches anything on the server. The page offers a
@@ -293,6 +365,10 @@ Relative file names in it are relative to its folder.
 | `--proxy-user-header H`, `--proxy-email-header H`, `--proxy-groups-header H` | | header names (an empty value turns e-mail or groups off) |
 | `--grant SUBJECT=WORKSPACES` | `BICRAFT_AUTH_GRANTS` | editor grants |
 | `--reader-grant SUBJECT=WORKSPACES` | `BICRAFT_AUTH_READER_GRANTS` | reader grants (same form) |
+| `--owner-grant SUBJECT=WORKSPACES` | `BICRAFT_AUTH_OWNER_GRANTS` | owner grants (same form) |
+| `--rate-limit N[:B]` | | requests per minute per identity, bursts of `B` (default `N`); off by default |
+| `--auth-failure-limit N[:B]` | | failed sign-ins per minute per client address; off by default |
+| `--viewer-logins-dir DIR` | | keep the viewer's browser logins across restarts; off by default |
 
 Variables holding lists accept commas or spaces. A non-loopback `--listen` needs an
 authentication mode **and** `--public-url` or `--allow-host` (the `Host` names answered;
@@ -333,6 +409,27 @@ Full file:
   ]
 }
 ```
+
+## Rate limits
+
+Status: implemented 2026-12-11 (code `crates/mcp/src/http/ratelimit.rs`). Both are off by default
+and use token buckets (a bucket holds `B` requests and refills at `N` a minute):
+
+- `--rate-limit N[:B]`: every authenticated request of one identity (its mode, issuer and subject,
+  or token name) spends one, on the MCP endpoint, the file routes and the viewer alike. An empty
+  bucket answers 429 with `Retry-After` (whole seconds until one request is back) before the ACL
+  is read.
+- `--auth-failure-limit N[:B]`: only failed authentications (401, 403 and 400 from the
+  authenticator) spend from the bucket of the TCP peer address, checked before the credentials are
+  read: an address that keeps guessing gets 429 without its guesses being tried. An IPv6 client
+  counts by its /64 (a client usually holds the whole prefix), as for the connection cap per
+  address; an IPv4-mapped address counts as IPv4. Behind an ingress
+  the peer is the ingress itself, so size it for every client together, or leave it off and limit
+  at the ingress.
+
+Each limiter keeps at most 10 000 buckets: when full, the buckets that have refilled completely
+(the same as new) go first, then the least recently used. A 429 answer is a JSON-RPC error with
+code -31005 on the MCP endpoint, `rate_limited` in the request log.
 
 ## Provider examples
 
@@ -438,8 +535,8 @@ Mixed modes are common: OIDC for people, tokens for agents, in one file or with 
 
 ## Security notes
 
-- Tokens, secrets and claim values are never logged or sent back; the startup line lists the
-  modes, the issuers and counts only. Failure descriptions are coarse (`token expired`, `invalid
+- Tokens, secrets, cookie values and claim values are never logged or sent back; the startup line
+  lists the modes, the issuers and counts only. Failure descriptions are coarse (`token expired`, `invalid
   signature`…).
 - TLS ends at the ingress; inside the cluster use a mesh or a `NetworkPolicy`. With
   `--public-url http://…` on a non-loopback address, tokens cross the network in clear: only for
@@ -452,22 +549,28 @@ Mixed modes are common: OIDC for people, tokens for agents, in one file or with 
   rate-limited refetches, key rotation dropping old keys, discovery naming another issuer, several
   issuers, 20 000 mutated headers), `crates/auth/tests/modes.rs` (trusted header from trusted and
   untrusted peers, API tokens, constant-time comparison, ACL subjects, configuration errors and
-  file, challenge shapes), `crates/mcp/tests/http_auth.rs` (the same over real sockets: 401/403/400
-  with `WWW-Authenticate`, both metadata documents, ACL 404 identical to a missing workspace,
-  duplicate credentials, non-loopback binding refused without authentication, hostile headers),
+  file, challenge shapes, owner grants, the tokens file read again when it changes and kept when
+  it breaks, introspection against a loopback endpoint: active, inactive, another issuer, endpoint
+  errors, the cache and its bound), `crates/mcp/tests/http_auth.rs` (the same over real sockets:
+  401/403/400 with `WWW-Authenticate`, both metadata documents, ACL 404 identical to a missing
+  workspace, duplicate credentials, non-loopback binding refused without authentication, hostile
+  headers, 429 with `Retry-After` per identity and per address, a changed tokens file applied
+  without a restart and logged without a token),
   `crates/mcp/tests/http_roles.rs` (readers: hidden tools and commands, every refusal path,
   `batch` refused whole, writing parameters, `file.open` over unsaved changes, file routes GET
   only, reads after a restart and an idle close, precedence, an editor still doing everything),
   `crates/mcp/tests/http_viewer.rs` (the viewer: private views, readers on saved files over the
   viewer and MCP, a reader's private `file.open` keeping the editor's undo history, copies reloaded
   after a save, an upload and an external change, the copy cap, the one-time login and its cookie,
-  CSRF and `Host` checks, the trusted header, logs and metrics without model data),
+  logout and an owner's logout of everyone, logins kept across a restart only when asked, CSRF and
+  `Host` checks, the trusted header, logs and metrics without model data),
   `crates/engine/tests/commands/roles_tests.rs` (every command classified),
   `apps/bicraft-cli/tests/serve.rs` (token helpers, flags and variables, refusals).
 
 ## Left for later
 
-- Per-identity rate limits (stage 2); an `owner` level. (Private reads per reader: done, "Roles".)
-- Token introspection (RFC 7662) for issuers with opaque access tokens; mTLS-bound tokens.
-- Reloading the tokens file without a restart.
-- Viewer logins persisted across restarts; a logout route.
+- mTLS-bound tokens (RFC 8705): TLS ends at the ingress, so the server never sees the client's
+  certificate.
+- Rate limits and logins shared between replicas: each process keeps its own (one replica per
+  workspace today).
+- An owner editing the grants of a workspace (grants come from the configuration only).

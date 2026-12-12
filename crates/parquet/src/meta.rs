@@ -1,6 +1,6 @@
 //! The footer's `FileMetaData` and the page headers, decoded from the Thrift compact protocol
-//! (field ids of `parquet.thrift`, apache/parquet-format). Only the fields the reader uses are
-//! kept; the rest are skipped.
+//! (field ids of `parquet.thrift`, apache/parquet-format). Only the fields the reader or
+//! [`crate::metadata`] uses are kept; the rest are skipped.
 
 use crate::thrift::Reader;
 use crate::{Error, Result};
@@ -63,9 +63,12 @@ pub struct SchemaElement {
 pub struct ChunkMeta {
     pub file_path: Option<String>,
     pub ty: i32,
+    pub encodings: Vec<i32>,
+    pub path_in_schema: Vec<String>,
     pub codec: i32,
     pub num_values: i64,
     pub total_compressed: i64,
+    pub total_uncompressed: i64,
     pub data_page_offset: i64,
     pub dictionary_page_offset: Option<i64>,
     pub has_meta: bool,
@@ -75,13 +78,17 @@ pub struct ChunkMeta {
 pub struct RowGroup {
     pub columns: Vec<ChunkMeta>,
     pub num_rows: i64,
+    pub total_byte_size: i64,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct FileMeta {
+    pub version: i32,
     pub schema: Vec<SchemaElement>,
     pub num_rows: i64,
     pub row_groups: Vec<RowGroup>,
+    pub key_value: Vec<(String, Option<String>)>,
+    pub created_by: Option<String>,
 }
 
 /// Page types.
@@ -236,8 +243,17 @@ fn column_meta(r: &mut Reader, t: u8, c: &mut ChunkMeta) -> Result<()> {
     r.struct_field(t, |r, id, t| {
         match id {
             1 => c.ty = r.int_field(t)?,
+            2 => r.list_field(t, |r, et| {
+                c.encodings.push(r.int_field(et)?);
+                Ok(())
+            })?,
+            3 => r.list_field(t, |r, et| {
+                c.path_in_schema.push(r.string_field(et)?);
+                Ok(())
+            })?,
             4 => c.codec = r.int_field(t)?,
             5 => c.num_values = r.i64_field(t)?,
+            6 => c.total_uncompressed = r.i64_field(t)?,
             7 => c.total_compressed = r.i64_field(t)?,
             9 => c.data_page_offset = r.i64_field(t)?,
             11 => c.dictionary_page_offset = Some(r.i64_field(t)?),
@@ -264,6 +280,7 @@ fn row_group(r: &mut Reader, t: u8) -> Result<RowGroup> {
                 g.columns.push(c);
                 Ok(())
             })?,
+            2 => g.total_byte_size = r.i64_field(t)?,
             3 => g.num_rows = r.i64_field(t)?,
             _ => r.skip(t)?,
         }
@@ -278,6 +295,7 @@ pub fn file_meta(buf: &[u8]) -> Result<FileMeta> {
     let mut r = Reader::new(buf);
     r.read_struct(|r, id, t| {
         match id {
+            1 => m.version = r.int_field(t)?,
             2 => r.list_field(t, |r, et| {
                 m.schema.push(schema_element(r, et)?);
                 Ok(())
@@ -287,6 +305,20 @@ pub fn file_meta(buf: &[u8]) -> Result<FileMeta> {
                 m.row_groups.push(row_group(r, et)?);
                 Ok(())
             })?,
+            5 => r.list_field(t, |r, et| {
+                let (mut key, mut value) = (String::new(), None);
+                r.struct_elem(et, |r, id, t| {
+                    match id {
+                        1 => key = r.string_field(t)?,
+                        2 => value = Some(r.string_field(t)?),
+                        _ => r.skip(t)?,
+                    }
+                    Ok(())
+                })?;
+                m.key_value.push((key, value));
+                Ok(())
+            })?,
+            6 => m.created_by = Some(r.string_field(t)?),
             _ => r.skip(t)?,
         }
         Ok(())

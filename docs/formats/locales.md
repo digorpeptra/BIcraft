@@ -182,6 +182,12 @@ while DAX `FORMAT` text measures kept the model culture (`Nov 2026`), and the sl
 item was Desktop's own UI string. The file has nothing to change for this; a report shows in
 English only where Desktop's regional setting is English.
 
+Since 2026-12-10 a French template is written with a `fr-FR` model culture (`template.new`,
+`Lang::culture`), so BIcraft's own drawing of it, which follows the model culture, writes its
+axis dates and data labels in French as Desktop does on a French Windows ("janv. 2026",
+"95,2 %"). The templates' `FORMAT` calls without a culture use `"0"` only, whose text is the same
+in both cultures.
+
 ## Visuals: a field's own date format
 
 A field in a visual can carry its own format string (the projection's `format` in

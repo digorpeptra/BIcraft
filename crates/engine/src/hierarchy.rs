@@ -7,6 +7,7 @@ use serde_json::{Map, Value, json};
 
 use crate::Session;
 use crate::edit::{Edit, apply, check_name, new_guid, table_index};
+use crate::model_props::available_in_mdx;
 use crate::params::{allow, opt_bool, opt_str, str_param};
 
 /// Most levels of one hierarchy.
@@ -17,15 +18,6 @@ fn hierarchies(t: &Table) -> &[Value] {
         .get("hierarchies")
         .and_then(Value::as_array)
         .map_or(&[], Vec::as_slice)
-}
-
-/// TOM's `isAvailableInMdx` (legacy spelling `isAvailableInMDX`), true by default.
-fn available_in_mdx(c: &bicraft_model::Column) -> bool {
-    c.extra
-        .get("isAvailableInMdx")
-        .or_else(|| c.extra.get("isAvailableInMDX"))
-        .and_then(Value::as_bool)
-        .unwrap_or(true)
 }
 
 fn hierarchy_name(h: &Value) -> &str {

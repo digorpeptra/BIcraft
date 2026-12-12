@@ -610,6 +610,28 @@ pub fn process_resident_bytes() -> Option<u64> {
     status_kib("VmRSS:").map(|k| k.saturating_mul(1024))
 }
 
+/// The memory this process may use, where the system says it without `unsafe` code: the
+/// container's limit (cgroup v2 `memory.max`, else cgroup v1 `memory.limit_in_bytes`), else the
+/// machine's physical memory (`MemTotal` in `/proc/meminfo`); `None` elsewhere (Windows, macOS).
+/// `bicraft-cli serve` sizes its default memory limit from it.
+pub fn system_memory_bytes() -> Option<u64> {
+    let read = |p: &str| std::fs::read_to_string(p).ok();
+    let cgroup = |text: Option<String>| {
+        text.and_then(|t| t.trim().parse::<u64>().ok())
+            // an "unlimited" v1 limit is a huge number near i64::MAX
+            .filter(|b| *b > 0 && *b < (1u64 << 60))
+    };
+    cgroup(read("/sys/fs/cgroup/memory.max"))
+        .or_else(|| cgroup(read("/sys/fs/cgroup/memory/memory.limit_in_bytes")))
+        .or_else(|| {
+            read("/proc/meminfo")?
+                .lines()
+                .find_map(|l| l.strip_prefix("MemTotal:"))
+                .and_then(|rest| rest.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
+                .map(|k| k.saturating_mul(1024))
+        })
+}
+
 fn status_kib(field: &str) -> Option<u64> {
     let text = std::fs::read_to_string("/proc/self/status").ok()?;
     text.lines()

@@ -728,7 +728,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "description": "Refresh the open PBIP project's import tables with bicraft itself, into its own data snapshot <Name>.SemanticModel/.pbi/bicraft-data.bin (never .pbi/cache.abf): M queries in bicraft's Power Query evaluator, external connectors only when allowed (Databricks through the SQL Statement Execution API of the warehouse in the query's HTTP path; column selections, simple filters and row limits fold into the SQL), then calculated tables and columns in its DAX evaluator. The Databricks token is read by the server from its environment variable BICRAFT_DATABRICKS_TOKEN, set by the user; never pass a token in a parameter. Nothing is written unless every import table loads. evaluate_dax_query and render_page then read the refreshed data. A query whose M, the queries and parameters it references and the local files it read did not change since the last refresh keeps its rows (listed in reused); one reading a connector or the clock always runs; full: true runs every query. Returns {path, refreshed_at, tables: [{table, origin, rows, statements: [{sql, rows, ms}], reused}], kept, reused, skipped, not_computed, warnings}.",
             "inputSchema": schema(json!({
                 "tables": {"type": "array", "items": {"type": "string"}, "description": "Tables to refresh (default every table); the other tables of the previous snapshot are kept"},
-                "allow_connectors": {"type": "array", "items": {"type": "string", "enum": ["databricks", "snowflake", "sqlserver", "postgresql", "mysql", "web", "odata"]}, "description": "External connectors bicraft may run (default none: a query that reads one fails)"},
+                "allow_connectors": {"type": "array", "items": {"type": "string", "enum": ["databricks", "snowflake", "sqlserver", "postgresql", "mysql", "db2", "web", "odata"]}, "description": "External connectors bicraft may run (default none: a query that reads one fails)"},
                 "external_links": boolean("Databricks: fetch large results through presigned cloud-storage links (default false: inline results, network only to the workspace host)"),
                 "data_root": string("The only folder File.Contents / Folder.* may read"),
                 "full": boolean("Run every query again (default false: a query whose M, parameters and local files did not change keeps its rows)"),
@@ -846,7 +846,7 @@ impl From<bicraft_auth::Access> for Role {
     fn from(a: bicraft_auth::Access) -> Self {
         match a {
             bicraft_auth::Access::Reader => Role::Reader,
-            bicraft_auth::Access::Editor => Role::Editor,
+            bicraft_auth::Access::Editor | bicraft_auth::Access::Owner => Role::Editor,
         }
     }
 }
@@ -1002,6 +1002,17 @@ fn batch(session: &mut Session, args: &Map<String, Value>) -> ToolResult {
     let Some(commands) = args.get("commands").and_then(Value::as_array) else {
         return ToolResult::error("missing array `commands`");
     };
+    if let Some(cap) = session
+        .server_config()
+        .and_then(bicraft_engine::ServerConfig::batch_cap)
+        && commands.len() > cap
+    {
+        return ToolResult::error(format!(
+            "a batch of {} commands is over this server's cap of {cap} (bicraft-cli serve --max-batch); \
+             nothing ran: split it into batches of {cap} or fewer",
+            commands.len()
+        ));
+    }
     let atomic = match args.get("atomic") {
         None | Some(Value::Null) => true,
         Some(Value::Bool(b)) => *b,

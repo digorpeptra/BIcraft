@@ -585,3 +585,26 @@ fn a_missing_file_under_the_data_root_names_its_step() {
     );
     assert!(!snapshot_file(&s).exists(), "{e}");
 }
+
+#[test]
+fn a_databricks_token_entered_for_the_host_comes_before_the_environments() {
+    let dir = TempDir::new("engine-refresh-stored-token");
+    let server = FakeServer::start(warehouse());
+    let mut s = project(&dir);
+    connect(&mut s, &server, "env-token-not-this-workspace");
+    let e = s
+        .execute("model.refresh", &json!({"allow_connectors": ["databricks"]}))
+        .unwrap_err();
+    assert!(e.contains("401"), "{e}");
+    run(
+        &mut s,
+        "source.credentials",
+        json!({"kind": "databricks", "server": HOST, "token": "engine-test-token-0000"}),
+    );
+    let r = run(
+        &mut s,
+        "model.refresh",
+        json!({"allow_connectors": ["databricks"]}),
+    );
+    assert_eq!(r["tables"][0]["rows"], 3, "{r}");
+}

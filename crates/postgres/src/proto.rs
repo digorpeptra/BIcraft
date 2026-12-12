@@ -17,21 +17,16 @@ pub const PROTOCOL_3_0: i32 = 3 << 16;
 /// The request code of `SSLRequest`.
 pub const SSL_REQUEST: i32 = 80_877_103;
 
+/// The connector's name in its errors.
+pub(crate) const PRODUCT: &str = "PostgreSQL";
+
 /// A protocol error (a malformed or truncated message): the connection is not reused.
 pub fn protocol(message: impl Into<String>) -> ConnectError {
-    ConnectError::new(
-        ConnectErrorKind::Network,
-        format!("PostgreSQL: {}", message.into()),
-    )
+    bicraft_data::wire::protocol(PRODUCT, message)
 }
 
 pub fn io_error(e: &std::io::Error) -> ConnectError {
-    use std::io::ErrorKind;
-    match e.kind() {
-        ErrorKind::UnexpectedEof => protocol("the server's answer ended early"),
-        ErrorKind::TimedOut | ErrorKind::WouldBlock => protocol("the server did not answer in time"),
-        _ => protocol(format!("connection failed: {e}")),
-    }
+    bicraft_data::wire::io_error(PRODUCT, e)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -117,20 +112,43 @@ pub fn query(sql: &str) -> Result<Vec<u8>, ConnectError> {
     tagged(b'Q', &body)
 }
 
-/// `Parse` of the unnamed statement, without parameters.
-pub fn parse(sql: &str) -> Result<Vec<u8>, ConnectError> {
+/// A parameter bound to a statement: its type (0: left for the server to infer from where the
+/// parameter stands, as for a quoted constant) and its value in text format (`None`: NULL).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Param {
+    pub type_oid: u32,
+    pub value: Option<Vec<u8>>,
+}
+
+/// `Parse` of the unnamed statement, its parameters of the types given.
+pub fn parse(sql: &str, params: &[Param]) -> Result<Vec<u8>, ConnectError> {
     let mut body = vec![0];
     cstr(&mut body, sql, "query")?;
-    body.extend_from_slice(&0i16.to_be_bytes());
+    let n = i16::try_from(params.len()).map_err(|_| protocol("too many parameters"))?;
+    body.extend_from_slice(&n.to_be_bytes());
+    for p in params {
+        body.extend_from_slice(&p.type_oid.to_be_bytes());
+    }
     tagged(b'P', &body)
 }
 
-/// `Bind` of the unnamed statement to the unnamed portal, without parameters, each result
-/// column in the format given (0 text, 1 binary).
-pub fn bind(formats: &[i16]) -> Result<Vec<u8>, ConnectError> {
+/// `Bind` of the unnamed statement to the unnamed portal: the parameters' values in text format,
+/// each result column in the format given (0 text, 1 binary).
+pub fn bind(params: &[Param], formats: &[i16]) -> Result<Vec<u8>, ConnectError> {
     let mut body = vec![0, 0];
-    body.extend_from_slice(&0i16.to_be_bytes()); // parameter formats
-    body.extend_from_slice(&0i16.to_be_bytes()); // parameters
+    body.extend_from_slice(&0i16.to_be_bytes()); // parameter formats: all text
+    let n = i16::try_from(params.len()).map_err(|_| protocol("too many parameters"))?;
+    body.extend_from_slice(&n.to_be_bytes());
+    for p in params {
+        match &p.value {
+            None => body.extend_from_slice(&(-1i32).to_be_bytes()),
+            Some(v) => {
+                let len = i32::try_from(v.len()).map_err(|_| protocol("a parameter is too long"))?;
+                body.extend_from_slice(&len.to_be_bytes());
+                body.extend_from_slice(v);
+            }
+        }
+    }
     let n = i16::try_from(formats.len()).map_err(|_| protocol("too many result columns"))?;
     body.extend_from_slice(&n.to_be_bytes());
     for f in formats {

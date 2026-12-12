@@ -526,6 +526,61 @@ fn kernel_edges() {
     }
 }
 
+/// The sums of data ids by a grouping (`scan_groups_ids_within`) against a naive loop: many
+/// groups (radix-partitioned, routed by small windows or all at once) and few (one sink per
+/// worker), with blank ids, a filter and a selection that keeps nothing.
+#[test]
+fn id_sums_by_many_groups_match_a_naive_loop() {
+    let n = 300_000usize;
+    let vals: Vec<u32> = (0..n)
+        .map(|i| {
+            let r = splitmix(i as u64 ^ 0xA5);
+            if r.is_multiple_of(17) {
+                0
+            } else {
+                1 + (r % 5_000) as u32
+            }
+        })
+        .collect();
+    let pv = pack_as(&vals, 65_536, Layout::Mixed);
+    let mask: Vec<bool> = (0..n).map(|i| !splitmix(i as u64).is_multiple_of(5)).collect();
+    let affine = IdValues::Affine { first: 3 };
+    set_threads(Some(4));
+    for card in [400_000usize, 1_000] {
+        let key_codes: Vec<u32> = (0..n)
+            .map(|i| (splitmix(i as u64 ^ 0x77) % card as u64) as u32)
+            .collect();
+        let pk = pack_as(&key_codes, 65_536, Layout::Plain);
+        let key = Key::new(vec![KeyPart {
+            codes: Col::Packed(&pk),
+            lut: None,
+            card,
+        }])
+        .unwrap();
+        let group = |i: usize| key_codes[i] as usize;
+        let sel = Selection {
+            rows: n,
+            preds: Vec::new(),
+            masks: vec![&mask[..]],
+            none: false,
+        };
+        let want = naive(n, &|i| mask[i], &group, card, &vals, affine);
+        for routed in [usize::MAX, 1 << 20] {
+            let got =
+                scan_groups_ids_within(&sel, &key, &pv, 24, routed, |len| IdSums::new(len, affine)).unwrap();
+            assert_eq!((got.sums, got.counts), want, "{card} groups, routed {routed}");
+        }
+        let none = Selection {
+            none: true,
+            ..sel.clone()
+        };
+        let got =
+            scan_groups_ids_within(&none, &key, &pv, 24, usize::MAX, |len| IdSums::new(len, affine)).unwrap();
+        assert_eq!((got.sums, got.counts), (vec![0; card], vec![0; card]));
+    }
+    set_threads(None);
+}
+
 /// Throughput of the grouped-sum kernel on the engine bench's shapes, 1 and all threads, best of
 /// 5 (`BICRAFT_MICRO_ROWS`, default 10 M; 2^20-row segments like VertiPaq's):
 /// - Q03: one value-encoded column (21-bit ids) by a 10-bit foreign key through a lookup to

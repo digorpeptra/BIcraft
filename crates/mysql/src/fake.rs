@@ -4,21 +4,24 @@
 //! its script (`mysql_native_password`, `caching_sha2_password` by its fast or full path, or
 //! `mysql_clear_password`; optionally after an authentication switch), checking the answer the
 //! way a server does, from the stored hash only, then answers `COM_QUERY` with the text result
-//! sets its script returns, written by hand from the protocol's packet formats. No real MySQL is
+//! sets its script returns, written by hand from the protocol's packet formats. Prepared
+//! statements are answered too: `COM_STMT_PREPARE` counts every `?` of the text as a placeholder
+//! (a real server skips those inside quotes and comments), `COM_STMT_EXECUTE` notes the values
+//! bound and answers the script's result set with binary rows, each text cell written in its
+//! column type's binary form, and `COM_STMT_CLOSE` forgets the statement. No real MySQL is
 //! involved.
 
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use ring::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY, SHA256, digest};
-use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 
 use crate::auth;
-use crate::proto::{MAX_CHUNK, cap, put_lenenc};
+use crate::proto::{Layout, MAX_CHUNK, Rd, cap, layout, put_lenenc};
 use crate::types::{field, flag};
 
 /// The test CA that signed the fake server's certificate.
@@ -176,6 +179,20 @@ pub struct Seen {
     pub cleartext: Vec<String>,
     /// `COM_PING`s (a client checking that its idle connection still answers).
     pub pings: usize,
+    /// The values bound to each `COM_STMT_EXECUTE`, in order (the statement's text is in
+    /// `queries`, noted when it was prepared).
+    pub bound: Vec<Vec<Bound>>,
+    /// The statements closed (`COM_STMT_CLOSE`).
+    pub closed: usize,
+}
+
+/// A value bound to a prepared statement, as the fake server read it from `COM_STMT_EXECUTE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bound {
+    /// Its `enum_field_types` code.
+    pub ty: u8,
+    /// Its bytes: a number's little-endian, a string's content; `None` for NULL.
+    pub value: Option<Vec<u8>>,
 }
 
 /// A running fake server; it stops with the test process.
@@ -200,40 +217,14 @@ fn other(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
 }
 
-fn config() -> io::Result<Arc<ServerConfig>> {
-    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(CERT_PEM)
-        .collect::<Result<_, _>>()
-        .map_err(|e| other(format!("{e:?}")))?;
-    let key = PrivateKeyDer::from_pem_slice(KEY_PEM).map_err(|e| other(format!("{e:?}")))?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let c = ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(other)?
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(other)?;
-    Ok(Arc::new(c))
-}
-
 /// Starts a server with `script` on an ephemeral port of 127.0.0.1.
 pub fn start(script: Script) -> io::Result<FakeServer> {
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    let port = listener.local_addr()?.port();
-    let tls = config()?;
-    let seen = Arc::new(Mutex::new(Seen::default()));
-    let s2 = Arc::clone(&seen);
-    let thread = std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let (script, tls, seen) = (script.clone(), Arc::clone(&tls), Arc::clone(&s2));
-            std::thread::spawn(move || {
-                let _ = serve(stream, &script, tls, &seen);
-            });
-        }
-    });
+    let tls = bicraft_data::wire::fake::server_config(CERT_PEM, KEY_PEM, false)?;
+    let l = bicraft_data::wire::fake::listen(script, tls, serve)?;
     Ok(FakeServer {
-        port,
-        seen,
-        _thread: thread,
+        port: l.port,
+        seen: l.seen,
+        _thread: l.thread,
     })
 }
 
@@ -337,8 +328,113 @@ pub fn text_row(values: &[Option<Vec<u8>>]) -> Vec<u8> {
     v
 }
 
-/// The packets of a whole text result set; its last packet carries `status`.
-pub fn result_set(out: &mut Out, columns: &[Col], rows: &[Vec<Option<Vec<u8>>>], status: u16) {
+/// A text cell in the binary form of its column's type: numbers little-endian, dates and times
+/// as their fields after a length byte, the rest length-encoded as it is. A cell that does not
+/// read as its type is written as zero.
+pub fn binary_value(c: &Col, cell: &[u8]) -> Vec<u8> {
+    let t = std::str::from_utf8(cell).unwrap_or_default();
+    let int = |w: usize| {
+        let v: i128 = t.parse().unwrap_or(0);
+        v.to_le_bytes().get(..w).unwrap_or_default().to_vec()
+    };
+    let num = |s: &str| s.parse::<u32>().unwrap_or(0);
+    match c.ty {
+        field::TINY => int(1),
+        field::SHORT | field::YEAR => int(2),
+        field::LONG | field::INT24 => int(4),
+        field::LONGLONG => int(8),
+        field::FLOAT => t.parse::<f32>().unwrap_or(0.0).to_le_bytes().to_vec(),
+        field::DOUBLE => t.parse::<f64>().unwrap_or(0.0).to_le_bytes().to_vec(),
+        field::DATE
+        | field::NEWDATE
+        | field::DATETIME
+        | field::DATETIME2
+        | field::TIMESTAMP
+        | field::TIMESTAMP2 => {
+            let (date, time) = t.split_once(' ').unwrap_or((t, "00:00:00"));
+            let d: Vec<u32> = date.split('-').map(num).collect();
+            let (hms, frac) = time.split_once('.').unwrap_or((time, ""));
+            let h: Vec<u32> = hms.split(':').map(num).collect();
+            let us = num(&format!("{frac:0<6}"));
+            let at = |v: &[u32], i: usize| v.get(i).copied().unwrap_or(0);
+            let mut v = Vec::new();
+            v.extend_from_slice(&(at(&d, 0) as u16).to_le_bytes());
+            v.extend_from_slice(&[at(&d, 1) as u8, at(&d, 2) as u8]);
+            v.extend_from_slice(&[at(&h, 0) as u8, at(&h, 1) as u8, at(&h, 2) as u8]);
+            v.extend_from_slice(&us.to_le_bytes());
+            // the shortest length that keeps every field that is not zero
+            let n = if v.iter().all(|b| *b == 0) {
+                0
+            } else if us != 0 {
+                11
+            } else if v.get(4..7).is_some_and(|x| x.iter().any(|b| *b != 0)) {
+                7
+            } else {
+                4
+            };
+            v.truncate(n);
+            v.insert(0, n as u8);
+            v
+        }
+        field::TIME | field::TIME2 => {
+            let (neg, t) = t.strip_prefix('-').map_or((0u8, t), |r| (1, r));
+            let (hms, frac) = t.split_once('.').unwrap_or((t, ""));
+            let h: Vec<u32> = hms.split(':').map(num).collect();
+            let at = |i: usize| h.get(i).copied().unwrap_or(0);
+            let us = num(&format!("{frac:0<6}"));
+            let mut v = vec![neg];
+            v.extend_from_slice(&(at(0) / 24).to_le_bytes());
+            v.extend_from_slice(&[(at(0) % 24) as u8, at(1) as u8, at(2) as u8]);
+            v.extend_from_slice(&us.to_le_bytes());
+            let n = if v.iter().all(|b| *b == 0) {
+                0
+            } else if us != 0 {
+                12
+            } else {
+                8
+            };
+            v.truncate(n);
+            v.insert(0, n as u8);
+            v
+        }
+        _ => {
+            let mut v = Vec::new();
+            lenenc_str(&mut v, cell);
+            v
+        }
+    }
+}
+
+/// A binary row: `0x00`, the null bitmap (bits from 2), then each value that is not null in its
+/// column type's binary form ([`binary_value`]).
+pub fn binary_row(columns: &[Col], values: &[Option<Vec<u8>>]) -> Vec<u8> {
+    let mut nulls = vec![0u8; (columns.len() + 9) / 8];
+    let mut tail = Vec::new();
+    for (i, (c, x)) in columns.iter().zip(values).enumerate() {
+        match x {
+            None => {
+                if let Some(b) = nulls.get_mut((i + 2) / 8) {
+                    *b |= 1 << ((i + 2) % 8);
+                }
+            }
+            Some(cell) => tail.extend_from_slice(&binary_value(c, cell)),
+        }
+    }
+    let mut v = vec![0];
+    v.extend_from_slice(&nulls);
+    v.extend_from_slice(&tail);
+    v
+}
+
+/// The packets of a whole result set with rows written by `row`; its last packet carries
+/// `status`.
+fn rows_set(
+    out: &mut Out,
+    columns: &[Col],
+    rows: &[Vec<Option<Vec<u8>>>],
+    status: u16,
+    row: impl Fn(&[Col], &[Option<Vec<u8>>]) -> Vec<u8>,
+) {
     let mut count = Vec::new();
     put_lenenc(&mut count, columns.len() as u64);
     out.packet(&count);
@@ -347,24 +443,93 @@ pub fn result_set(out: &mut Out, columns: &[Col], rows: &[Vec<Option<Vec<u8>>>],
     }
     out.packet(&eof(2));
     for r in rows {
-        out.packet(&text_row(r));
+        out.packet(&row(columns, r));
     }
     out.packet(&eof(status));
 }
 
-fn reply(out: &mut Out, r: &Reply, more: bool) {
+/// The packets of a whole text result set; its last packet carries `status`.
+pub fn result_set(out: &mut Out, columns: &[Col], rows: &[Vec<Option<Vec<u8>>>], status: u16) {
+    rows_set(out, columns, rows, status, |_, r| text_row(r));
+}
+
+/// The packets of a whole binary result set (an execution's); its last packet carries `status`.
+pub fn binary_result_set(out: &mut Out, columns: &[Col], rows: &[Vec<Option<Vec<u8>>>], status: u16) {
+    rows_set(out, columns, rows, status, binary_row);
+}
+
+/// `r` written to `out`, its rows binary when `binary` (an execution's).
+fn reply(out: &mut Out, r: &Reply, more: bool, binary: bool) {
     let status = if more { 2 | crate::proto::MORE_RESULTS } else { 2 };
     match r {
+        Reply::Rows { columns, rows } if binary => binary_result_set(out, columns, rows, status),
         Reply::Rows { columns, rows } => result_set(out, columns, rows, status),
         Reply::Ok => out.packet(&ok(status)),
         Reply::Error(code, state, m) => out.packet(&err(*code, state, m)),
         Reply::Raw(b) => out.bytes.extend_from_slice(b),
         Reply::Many(v) => {
             for (i, r) in v.iter().enumerate() {
-                reply(out, r, more || i + 1 < v.len());
+                reply(out, r, more || i + 1 < v.len(), binary);
             }
         }
     }
+}
+
+/// A `COM_STMT_PREPARE_OK` of statement `id`, then its parameters' and columns' definitions.
+fn prepared(out: &mut Out, id: u32, params: u16, columns: &[Col]) {
+    let mut v = vec![0];
+    v.extend_from_slice(&id.to_le_bytes());
+    v.extend_from_slice(&(columns.len() as u16).to_le_bytes());
+    v.extend_from_slice(&params.to_le_bytes());
+    v.extend_from_slice(&[0, 0, 0]);
+    out.packet(&v);
+    if params > 0 {
+        for _ in 0..params {
+            out.packet(&column_definition(&Col::new("?", field::VAR_STRING)));
+        }
+        out.packet(&eof(2));
+    }
+    if !columns.is_empty() {
+        for c in columns {
+            out.packet(&column_definition(c));
+        }
+        out.packet(&eof(2));
+    }
+}
+
+/// The values a `COM_STMT_EXECUTE` binds to a statement of `count` parameters; `None` when the
+/// packet does not read as one.
+fn bound_values(p: &[u8], count: usize) -> Option<Vec<Bound>> {
+    // after the command, the statement id, the flags and the iteration count
+    let mut r = Rd(p.get(10..)?);
+    if count == 0 {
+        return r.is_empty().then(Vec::new);
+    }
+    let nulls = r.bytes(count.div_ceil(8)).ok()?;
+    if r.u8().ok()? != 1 {
+        return None;
+    }
+    let mut types = Vec::with_capacity(count);
+    for _ in 0..count {
+        types.push((r.u8().ok()?, r.u8().ok()?));
+    }
+    let mut out = Vec::with_capacity(count);
+    for (i, (ty, _flags)) in types.into_iter().enumerate() {
+        let null = nulls.get(i / 8).is_some_and(|b| b & (1 << (i % 8)) != 0);
+        let value = match (null, layout(ty)?) {
+            (true, _) => None,
+            // a NULL type without its bit in the null bitmap is malformed
+            (false, Layout::Null) => return None,
+            (false, Layout::Fixed(n)) => Some(r.bytes(n).ok()?.to_vec()),
+            (false, Layout::LenEnc) => Some(r.lenenc_bytes().ok()??.to_vec()),
+            (false, Layout::Temporal) => {
+                let n = usize::from(r.u8().ok()?);
+                Some(r.bytes(n).ok()?.to_vec())
+            }
+        };
+        out.push(Bound { ty, value });
+    }
+    r.is_empty().then_some(out)
 }
 
 fn read_packet(r: &mut dyn Io) -> io::Result<(u8, Vec<u8>)> {
@@ -563,6 +728,9 @@ fn serve(mut tcp: TcpStream, script: &Script, tls: Arc<ServerConfig>, seen: &Mut
     note(seen, |s| s.auth.push(format!("ok {:?}", script.method)));
     send(&mut *io, &mut out, &ok(2))?;
     let mut answered = 0usize;
+    // the prepared statements: their text and parameter count, by id
+    let mut statements: HashMap<u32, (String, u16)> = HashMap::new();
+    let mut next_id = 0u32;
     loop {
         if script.close_after.is_some_and(|n| answered >= n) {
             // the server ends the idle connection: the client sees it closed
@@ -586,11 +754,55 @@ fn serve(mut tcp: TcpStream, script: &Script, tls: Arc<ServerConfig>, seen: &Mut
                 note(seen, |s| s.queries.push(sql.clone()));
                 answered += 1;
                 let r = (script.answer)(&sql);
-                reply(&mut out, &r, false);
+                reply(&mut out, &r, false, false);
                 if matches!(r, Reply::Raw(_)) {
                     // a hostile answer ends the connection
                     return io.write_all(&out.bytes);
                 }
+            }
+            Some(&crate::proto::COM_STMT_PREPARE) => {
+                let sql = String::from_utf8_lossy(&p[1..]).into_owned();
+                note(seen, |s| s.queries.push(sql.clone()));
+                match (script.answer)(&sql) {
+                    Reply::Error(code, state, m) => out.packet(&err(code, &state, &m)),
+                    r => {
+                        next_id += 1;
+                        let params = sql.matches('?').count() as u16;
+                        let columns = match r {
+                            Reply::Rows { columns, .. } => columns,
+                            _ => Vec::new(),
+                        };
+                        prepared(&mut out, next_id, params, &columns);
+                        statements.insert(next_id, (sql, params));
+                    }
+                }
+            }
+            Some(&crate::proto::COM_STMT_EXECUTE) => {
+                let id = p
+                    .get(1..5)
+                    .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+                match statements.get(&id) {
+                    None => out.packet(&err(1243, "HY000", "Unknown prepared statement handler")),
+                    Some((sql, count)) => match bound_values(&p, usize::from(*count)) {
+                        None => out.packet(&err(1210, "HY000", "Incorrect arguments to EXECUTE")),
+                        Some(values) => {
+                            note(seen, |s| s.bound.push(values));
+                            answered += 1;
+                            let r = (script.answer)(sql);
+                            reply(&mut out, &r, false, true);
+                            if matches!(r, Reply::Raw(_)) {
+                                return io.write_all(&out.bytes);
+                            }
+                        }
+                    },
+                }
+            }
+            Some(&crate::proto::COM_STMT_CLOSE) => {
+                let id = p
+                    .get(1..5)
+                    .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+                statements.remove(&id);
+                note(seen, |s| s.closed += 1);
             }
             Some(_) => out.packet(&err(1047, "08S01", "Unknown command")),
         }

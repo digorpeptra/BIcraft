@@ -83,6 +83,14 @@ spec:
             - --max-concurrent-reads
             - {{ int .Values.server.maxConcurrentReads | quote }}
             {{- end }}
+            {{- if gt (int .Values.server.maxConnections) 0 }}
+            - --max-connections
+            - {{ int .Values.server.maxConnections | quote }}
+            {{- end }}
+            {{- if gt (int .Values.server.maxConnectionsPerAddress) 0 }}
+            - --max-connections-per-address
+            - {{ int .Values.server.maxConnectionsPerAddress | quote }}
+            {{- end }}
             {{- if gt (int .Values.server.idleTimeoutSeconds) 0 }}
             - --idle-timeout
             - {{ int .Values.server.idleTimeoutSeconds | quote }}
@@ -90,6 +98,22 @@ spec:
             {{- if gt (int .Values.server.readyMemoryPercent) 0 }}
             - --ready-memory-percent
             - {{ int .Values.server.readyMemoryPercent | quote }}
+            {{- end }}
+            {{- if gt (int .Values.server.maxDaxTimeoutSeconds) 0 }}
+            - --max-dax-timeout
+            - {{ int .Values.server.maxDaxTimeoutSeconds | quote }}
+            {{- end }}
+            {{- if gt (int .Values.server.maxBatch) 0 }}
+            - --max-batch
+            - {{ int .Values.server.maxBatch | quote }}
+            {{- end }}
+            {{- with .Values.server.rateLimit }}
+            - --rate-limit
+            - {{ . | toString | quote }}
+            {{- end }}
+            {{- with .Values.server.authFailureLimit }}
+            - --auth-failure-limit
+            - {{ . | toString | quote }}
             {{- end }}
             {{- with .Values.server.localOffset }}
             # Power Query's local clock (UTC without it, as in the Power BI service)
@@ -201,6 +225,10 @@ spec:
             {{- end }}
             {{- with .Values.auth.readerGrants }}
             - name: BICRAFT_AUTH_READER_GRANTS
+              value: {{ join ";" . | quote }}
+            {{- end }}
+            {{- with .Values.auth.ownerGrants }}
+            - name: BICRAFT_AUTH_OWNER_GRANTS
               value: {{ join ";" . | quote }}
             {{- end }}
             {{- with .Values.auth.oidc.issuers }}

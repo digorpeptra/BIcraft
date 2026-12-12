@@ -1,0 +1,4 @@
+POST /w/a/mcp/view/0123456789abcdef0123456789abcdef HTTP/1.0
+Host: [::1]
+Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJodHRwczovL2lzc3Vlci5leGFtcGxlIn0.c2ln
+

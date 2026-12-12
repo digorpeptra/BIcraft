@@ -41,6 +41,10 @@ pub enum JwtError {
     ClaimMismatch,
     /// The issuer's keys cannot be fetched now.
     KeysUnavailable,
+    /// The introspection endpoint says the token is not active (RFC 7662).
+    Inactive,
+    /// The introspection endpoint cannot be asked or gave no usable answer.
+    IntrospectionFailed,
 }
 
 impl JwtError {
@@ -59,6 +63,8 @@ impl JwtError {
             JwtError::WrongAudience => "token not issued for this resource",
             JwtError::ClaimMismatch => "required claim missing or different",
             JwtError::KeysUnavailable => "issuer keys unavailable",
+            JwtError::Inactive => "token not active",
+            JwtError::IntrospectionFailed => "token introspection failed",
         }
     }
 }

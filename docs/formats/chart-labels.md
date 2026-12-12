@@ -6,7 +6,9 @@ whose data is invented, with one visual drawn in several variants per page; what
 drawn page and the text nodes of the report canvas (font size, fill, box). The sections dated
 2026-12-08 come from Power BI Desktop 2.160.1233.0 (Store edition, French UI, updated by the Store
 since the earlier sessions) opening synthetic reports BIcraft wrote from its own invented data
-(four reports of two to six pages, one rule per visual). The general label rules BIcraft draws are
+(four reports of two to six pages, one rule per visual); the sections dated 2026-12-10 come from
+the same release opening two more synthetic reports and the French energy template's report, all
+BIcraft's own invented data. The general label rules BIcraft draws are
 in [render.md](../render.md) ("Data labels").
 
 ## Stacked charts have no position outside the segments
@@ -216,3 +218,30 @@ and 2,000 in plain numbers ("1 000", "2 000") and the others in thousands ("0K",
 axis of 10,000 (fitted on Desktop 2.158); it now writes them past 2,000 (`fmt::axis_fmt_units`,
 `axes::axis_unit`). Where between 2,000 and 2,500 the switch lies was not measured.
 
+## An axis with a set start ends at the data (2026-12-10)
+
+Line and column charts of 584 × 184 px whose value axis has `start` 0 (`valueAxis.start`, as the
+templates set it) and highest values 161, 151, 132, 109 and 677: Desktop 2.160.1233.0 ended each
+axis at that highest value, not made nice, with the ticks of the nice rule inside it (0 and 100 up
+to 161 and 151; 0, 50 and 100 up to 132 and 109; 0 and 500 up to 677), so the highest point or
+column touches the plot's top. The same charts without a start kept the nice end (677 → 800, as
+BIcraft drew). BIcraft now ends an axis whose start or end is set at the data's highest value
+(`axes::scale`); an end that is set still wins.
+
+## A custom theme without a base theme sets the axis label sizes (2026-12-10)
+
+The energy template's theme (a custom theme with no base theme) sets `*` `categoryAxis.fontSize`
+9 and `valueAxis.fontSize` 8; Desktop 2.160.1233.0 drew its category labels at 12 px and its value
+labels at 10.67 px. A probe report with the same kind of theme set to 14 and 6 pt drew
+18.67 px and 8 px labels, and a visual's own `categoryAxis.fontSize` still won. Under a base theme
+Desktop 2.158 ignored those theme sizes ([render.md](../render.md), "Chart text size"), and BIcraft
+keeps that; without a base theme the snapshot's axis `font_size` now takes the theme's
+(`theme.rs`, `visual_format`).
+
+## Category points of a line chart (2026-12-10, not yet followed)
+
+The energy template's carbon intensity line (12 text months on a 584 px chart) put its points
+47.1 px apart in Desktop 2.160.1233.0, the first one about 20 px inside the plot, as bands with
+almost no outer padding; BIcraft spaces them 43.7 px with the column charts' outer padding of 0.4
+categories, the first point 32 px inside. Not changed yet: one chart measured, the rule (outer
+padding by chart type, width or count) needs more widths and category counts (G156).

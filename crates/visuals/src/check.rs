@@ -236,7 +236,8 @@ fn check_literal(p: &Property, text: &str) -> Result<(), String> {
     }
 }
 
-fn is_hex_color(s: &str) -> bool {
+/// `#RGB`, `#RRGGBB` or `#RRGGBBAA` (the theme schema's colour pattern).
+pub fn is_hex_color(s: &str) -> bool {
     s.strip_prefix('#')
         .is_some_and(|h| matches!(h.len(), 3 | 6 | 8) && h.chars().all(|c| c.is_ascii_hexdigit()))
 }

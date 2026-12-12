@@ -382,7 +382,7 @@ fn ctrl_click_and_ctrl_a_select_several() {
     click_rep(&mut h, rh.center(), Modifiers::COMMAND);
     let sel = canvas::selection(h.state());
     assert_eq!(sel, vec![chart.clone(), card.clone()]);
-    // the Visual tab and its Arrange group act on both
+    // the Format tab and its Arrange group act on both
     click_rep(&mut h, rh.center(), Modifiers::COMMAND);
     assert_eq!(canvas::selection(h.state()), vec![card.clone()]);
     key(&mut h, Key::A, Modifiers::COMMAND);
@@ -416,7 +416,7 @@ fn the_arrange_menus_align_order_and_group() {
     click_rep(&mut h, rc.center(), Modifiers::NONE);
     let rs = rect_of(h.state(), &slicer);
     click_rep(&mut h, rs.center(), Modifiers::COMMAND);
-    h.state_mut().ribbon_tab = RTab::Visual;
+    h.state_mut().ribbon_tab = RTab::Format;
     steps(&mut h, 3);
     h.get_by_label("Align").click();
     steps(&mut h, 3);
@@ -682,13 +682,13 @@ fn right_rep(h: &mut Harness<'static, App>, p: Pos2) {
     right_click(h, s);
 }
 
-/// The group made of the card and the slicer (Visual › Group), then nothing selected.
+/// The group made of the card and the slicer (Format › Group), then nothing selected.
 fn grouped(h: &mut Harness<'static, App>) -> (String, String) {
     let (card, rc) = find(h.state(), "card");
     let (_, rs) = find(h.state(), "slicer");
     click_rep(h, rc.center(), Modifiers::NONE);
     click_rep(h, rs.center(), Modifiers::COMMAND);
-    h.state_mut().ribbon_tab = RTab::Visual;
+    h.state_mut().ribbon_tab = RTab::Format;
     steps(h, 3);
     h.get_by_label("Group").click();
     steps(h, 4);

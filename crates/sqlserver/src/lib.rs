@@ -12,6 +12,8 @@
 //! - the folded query of a table ([`bicraft_data::connect::RemoteQuery`]: columns, row filter,
 //!   sort, row limit) as one `SELECT` ([`sql`]); `[Query = "…"]` runs the native query as given,
 //!   and nothing folds into it;
+//! - the foreign keys among the navigated tables (`Tables.GetRelationships`), read from
+//!   `sys.foreign_keys` and `sys.foreign_key_columns` ([`sql::foreign_keys`]);
 //! - SQL Server types mapped to M types ([`types`]); server errors become catchable
 //!   `DataSource.Error`s ("Microsoft SQL: …"), a refused login a credentials error.
 //!
@@ -52,7 +54,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bicraft_data::connect::{
-    Arg, ConnectError, ConnectErrorKind, Connector, NavEntry, RemoteColumn, RemoteQuery, RemoteRows, Source,
+    Arg, ConnectError, ConnectErrorKind, Connector, ForeignKey, NativeQuery, NavEntry, RemoteColumn,
+    RemoteQuery, RemoteRows, Source,
 };
 use rustls::ClientConfig;
 
@@ -215,16 +218,11 @@ impl SqlServerConnector {
     }
 
     fn tls(&self) -> Result<Arc<ClientConfig>, ConnectError> {
-        let mut slot = match self.tls.lock() {
-            Ok(s) => s,
-            Err(p) => p.into_inner(),
-        };
-        if let Some(c) = slot.as_ref() {
-            return Ok(Arc::clone(c));
-        }
-        let c = tls::config(&self.settings.extra_roots, self.settings.trust_server_certificate)?;
-        *slot = Some(Arc::clone(&c));
-        Ok(c)
+        tls::TLS.cached_config(
+            &self.tls,
+            &self.settings.extra_roots,
+            self.settings.trust_server_certificate,
+        )
     }
 }
 
@@ -244,17 +242,6 @@ const IGNORED_OPTIONS: &[&str] = &[
     "ContextInfo",
     "OmitSRGColumns",
 ];
-
-/// A duration option, bounded to 1 s – 24 h.
-fn duration(function: &str, name: &str, v: &Arg) -> Result<Duration, ConnectError> {
-    match v {
-        Arg::Duration(ms) if *ms >= 1000 && *ms <= 86_400_000 => Ok(Duration::from_millis(ms.unsigned_abs())),
-        Arg::Duration(_) => Err(unsupported(format!(
-            "{function}: {name} must be between 1 second and 24 hours"
-        ))),
-        _ => Err(unsupported(format!("{function}: {name} must be a duration"))),
-    }
-}
 
 impl Connector for SqlServerConnector {
     fn name(&self) -> &'static str {
@@ -301,8 +288,12 @@ impl Connector for SqlServerConnector {
                         ("Query", Arg::Null) => {}
                         ("HierarchicalNavigation", Arg::Logical(b)) => hierarchical = *b,
                         ("HierarchicalNavigation", Arg::Null) => {}
-                        ("CommandTimeout", v) => settings.command_timeout = duration(function, name, v)?,
-                        ("ConnectionTimeout", v) => settings.connect_timeout = duration(function, name, v)?,
+                        ("CommandTimeout", v) => {
+                            settings.command_timeout = bicraft_data::wire::duration(function, name, v)?
+                        }
+                        ("ConnectionTimeout", v) => {
+                            settings.connect_timeout = bicraft_data::wire::duration(function, name, v)?
+                        }
                         (n, _) if IGNORED_OPTIONS.contains(&n) => {}
                         (n, _) => {
                             return Err(unsupported(format!(
@@ -323,6 +314,8 @@ impl Connector for SqlServerConnector {
             all,
             database,
             query,
+            prelude: String::new(),
+            fold: false,
             hierarchical,
             settings,
             credentials: Arc::clone(&self.credentials),
@@ -352,6 +345,10 @@ struct SqlSource {
     all: bool,
     database: Option<String>,
     query: Option<String>,
+    /// `DECLARE`s of a native query's parameters, sent before every statement.
+    prelude: String,
+    /// `Value.NativeQuery` with `EnableFolding = true`: later steps fold over the query.
+    fold: bool,
     hierarchical: bool,
     settings: Settings,
     credentials: CredentialProvider,
@@ -514,6 +511,13 @@ impl SqlSource {
 
     /// Runs `sql`; a failure other than a server error drops the connection.
     fn run(&mut self, sql: &str, max_rows: usize) -> Result<ResultSet, ConnectError> {
+        let batch;
+        let sql = if self.prelude.is_empty() {
+            sql
+        } else {
+            batch = format!("{}{sql}", self.prelude);
+            &batch
+        };
         let r = self.connect()?.query(sql, max_rows);
         if let Err(e) = &r
             && e.kind != ConnectErrorKind::DataSource
@@ -555,8 +559,12 @@ impl SqlSource {
         Ok(list)
     }
 
-    /// The quoted name of the table at `path`.
+    /// The quoted name of the table at `path`; a folding native query's root is the query as a
+    /// derived table.
     fn table(&mut self, path: &[String]) -> Result<String, ConnectError> {
+        if let (true, [], Some(q)) = (self.fold, path, &self.query) {
+            return Ok(sql::derived(q));
+        }
         let (db, rest) = self.split(path)?;
         let (schema, item) = match (self.hierarchical, rest) {
             (true, [schema, item]) => (schema.clone(), item.clone()),
@@ -608,11 +616,7 @@ impl SqlSource {
 impl Drop for SqlSource {
     /// The connection goes back to the pool when it waits for a batch.
     fn drop(&mut self) {
-        if let (Some(conn), Some(key)) = (self.conn.take(), self.key)
-            && !std::thread::panicking()
-        {
-            self.pool.0.put(key, conn);
-        }
+        self.pool.0.give_back(self.key, self.conn.take());
     }
 }
 
@@ -696,7 +700,7 @@ impl Source for SqlSource {
     }
 
     fn fetch(&mut self, q: &RemoteQuery, max_rows: usize) -> Result<RemoteRows, ConnectError> {
-        if q.table.is_empty() {
+        if q.table.is_empty() && !(self.fold && !NativeQuery::plain(q)) {
             let Some(native) = self.query.clone() else {
                 return Err(unsupported("a SQL Server navigation table has no rows"));
             };
@@ -707,10 +711,15 @@ impl Source for SqlSource {
     }
 
     fn native(&mut self, q: &RemoteQuery) -> Result<Option<String>, ConnectError> {
-        if q.table.is_empty() {
-            return Ok(self.query.clone());
-        }
-        self.select(q).map(Some)
+        let text = if q.table.is_empty() && !(self.fold && !NativeQuery::plain(q)) {
+            match self.query.clone() {
+                Some(t) => t,
+                None => return Ok(None),
+            }
+        } else {
+            self.select(q)?
+        };
+        Ok(Some(format!("{}{text}", self.prelude)))
     }
 
     fn folds_sort(&self) -> bool {
@@ -726,17 +735,137 @@ impl Source for SqlSource {
     }
 
     fn folds_join(&self) -> bool {
-        true
+        self.query.is_none()
     }
 
     fn root_is_table(&self) -> bool {
         self.query.is_some()
+    }
+
+    fn root_folds(&self) -> bool {
+        self.fold
+    }
+
+    /// The foreign keys of each database the tables at `tables` are in, from `sys.foreign_keys`
+    /// and `sys.foreign_key_columns` (the evaluator keeps those among `tables`); the tables get
+    /// their navigation paths (`schema.item`, or the schema then the item with hierarchical
+    /// navigation, after the database for `Sql.Databases`).
+    fn foreign_keys(&mut self, tables: &[Vec<String>]) -> Result<Option<Vec<ForeignKey>>, ConnectError> {
+        let mut databases: Vec<Option<String>> = Vec::new();
+        for path in tables {
+            let (db, _) = self.split(path)?;
+            if !databases.contains(&db) {
+                databases.push(db);
+            }
+        }
+        let mut out = Vec::new();
+        for db in databases {
+            let r = self.run(&sql::foreign_keys(db.as_deref()), MAX_LISTING)?;
+            let hierarchical = self.hierarchical;
+            out.extend(ForeignKey::from_rows(&r.rows, |schema, item| {
+                let mut path: Vec<String> = db.iter().cloned().collect();
+                if hierarchical {
+                    path.extend([schema.to_string(), item.to_string()]);
+                } else {
+                    path.push(format!("{schema}.{item}"));
+                }
+                path
+            }));
+        }
+        Ok(Some(out))
+    }
+
+    /// A database's node (`Sql.Database`'s root, or a database of `Sql.Databases`) runs the
+    /// query in that database, its record parameters declared before it.
+    fn native_query(
+        &mut self,
+        path: &[String],
+        native: &NativeQuery,
+    ) -> Result<Option<Box<dyn Source>>, ConnectError> {
+        let database = match (self.all, path) {
+            (false, []) if self.query.is_none() => self.database.clone(),
+            (true, [db]) => Some(db.clone()),
+            _ => {
+                return Err(unsupported(
+                    "Value.NativeQuery: give a SQL Server database (Sql.Database, or a database of Sql.Databases)",
+                ));
+            }
+        };
+        if native.query.trim().is_empty() {
+            return Err(unsupported("Value.NativeQuery: the query is empty"));
+        }
+        let prelude = sql::declares(&native.named("SQL Server")?).map_err(unsupported)?;
+        Ok(Some(Box::new(SqlSource {
+            server: self.server.clone(),
+            server_text: self.server_text.clone(),
+            all: false,
+            database,
+            query: Some(native.query.clone()),
+            prelude,
+            fold: native.fold,
+            hierarchical: false,
+            settings: self.settings.clone(),
+            credentials: Arc::clone(&self.credentials),
+            tls: Arc::clone(&self.tls),
+            conn: None,
+            pool: self.pool.clone(),
+            key: None,
+            listings: HashMap::new(),
+            tables: HashMap::new(),
+        })))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_queries_run_in_a_database_with_their_parameters_declared() {
+        let c = SqlServerConnector::new(Arc::new(|_| Err("none".into())), Settings::default());
+        let mut all = c.open("Sql.Databases", &[Arg::Text("srv".into())]).unwrap();
+        let params = Arg::Record(vec![
+            ("id".into(), Arg::Number(5.0)),
+            ("name".into(), Arg::Text("O'Brien".into())),
+            ("ok".into(), Arg::Logical(true)),
+            ("rate".into(), Arg::Number(0.5)),
+            ("none".into(), Arg::Null),
+        ]);
+        let q = |parameters: Arg, fold: bool| NativeQuery {
+            query: "select * from t where id = @id".into(),
+            parameters,
+            fold,
+        };
+        let mut native = all
+            .native_query(&["db".into()], &q(params, true))
+            .unwrap()
+            .unwrap();
+        assert!(native.root_is_table() && native.root_folds());
+        assert_eq!(
+            native.native(&RemoteQuery::default()).unwrap().unwrap(),
+            "DECLARE @id bigint = 5;\nDECLARE @name nvarchar(max) = N'O''Brien';\nDECLARE @ok bit = 1;\n\
+             DECLARE @rate float = 5e-1;\nDECLARE @none sql_variant = NULL;\nselect * from t where id = @id"
+        );
+        // the server's node, a list of parameters, an irregular or repeated name are refused
+        assert!(all.native_query(&[], &q(Arg::Null, false)).is_err());
+        assert!(
+            all.native_query(&["db".into()], &q(Arg::List(vec![Arg::Number(1.0)]), false))
+                .is_err()
+        );
+        for name in ["a b", "1a", "x;--"] {
+            let p = Arg::Record(vec![(name.into(), Arg::Number(1.0))]);
+            assert!(all.native_query(&["db".into()], &q(p, false)).is_err(), "{name}");
+        }
+        let twice = Arg::Record(vec![("a".into(), Arg::Null), ("A".into(), Arg::Null)]);
+        assert!(all.native_query(&["db".into()], &q(twice, false)).is_err());
+        // a database's own node, without folding
+        let mut one = c
+            .open("Sql.Database", &[Arg::Text("srv".into()), Arg::Text("db".into())])
+            .unwrap();
+        let plain = one.native_query(&[], &q(Arg::Null, false)).unwrap().unwrap();
+        assert!(plain.root_is_table() && !plain.root_folds());
+        assert!(sql::derived("select 1 -- c").ends_with("-- c\n) AS [_]"));
+    }
 
     #[test]
     fn options_are_checked() {

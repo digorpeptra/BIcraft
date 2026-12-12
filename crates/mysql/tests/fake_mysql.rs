@@ -1,18 +1,19 @@
 //! The MySQL connector end to end against the scripted fake server (src/fake.rs): TLS after
 //! `SSLRequest`, the sign-in methods and switches, navigation, folding into the SELECT sent, the
-//! types, native statements, errors as M errors, hostile answers. No real MySQL is needed;
+//! types, native statements and their parameters bound to prepared statements (binary rows),
+//! errors as M errors, hostile answers. No real MySQL is needed;
 //! `real_server_opt_in` runs against one only when `BICRAFT_MYSQL_TEST_SERVER` is set.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bicraft_data::connect::{
-    Arg, ColumnChunks, ConnectErrorKind, Connector, Handed, RemoteQuery, RemoteValue,
+    Arg, ColumnChunks, ConnectErrorKind, Connector, Handed, NativeQuery, RemoteQuery, RemoteValue,
 };
 use bicraft_data::m::load_m_with;
 use bicraft_data::{CellValue, DataType, Error, SourceOptions, TableData};
-use bicraft_mysql::fake::{self, Col, FakeServer, Method, Reply, Script};
-use bicraft_mysql::types::field;
+use bicraft_mysql::fake::{self, Bound, Col, FakeServer, Method, Reply, Script};
+use bicraft_mysql::types::{field, flag};
 use bicraft_mysql::{Credential, MySqlConnector, Password, Pool, Settings, sql, tls};
 
 const USER: &str = "reader";
@@ -114,6 +115,39 @@ fn objects() -> Reply {
     )
 }
 
+/// The catalog's foreign keys: a two-column key of `shop.orders` to `stock.items` of another
+/// database (in key order) and a key of `shop.orders` to itself.
+fn foreign_keys() -> Reply {
+    let c = |n: &str| Col::new(n, field::VAR_STRING);
+    let row = |k: &'static str, col: &'static str, to: &'static [&'static str; 2], to_col: &'static str| {
+        [
+            Some(k),
+            Some("shop"),
+            Some("orders"),
+            Some(col),
+            Some(to[0]),
+            Some(to[1]),
+            Some(to_col),
+        ]
+    };
+    Reply::rows(
+        &[
+            c("CONSTRAINT_NAME"),
+            c("TABLE_SCHEMA"),
+            c("TABLE_NAME"),
+            c("COLUMN_NAME"),
+            c("REFERENCED_TABLE_SCHEMA"),
+            c("REFERENCED_TABLE_NAME"),
+            c("REFERENCED_COLUMN_NAME"),
+        ],
+        &[
+            &row("fk_items", "item_id", &["stock", "items"], "id"),
+            &row("fk_items", "shop_id", &["stock", "items"], "shop"),
+            &row("fk_parent", "parent_id", &["shop", "orders"], "id"),
+        ],
+    )
+}
+
 fn names() -> Vec<String> {
     orders_columns().iter().map(|c| c.name.clone()).collect()
 }
@@ -128,12 +162,141 @@ const FOLDED: &str = "SELECT `id`, `qty` FROM `shop`.`orders` WHERE `qty` >= 2 A
 
 const NATIVE: &str = "SET @x = 1; SELECT 42 AS n, 'é' AS t; SELECT 2 AS other";
 
+/// A native query with its parameters' markers turned into `?`
+/// (`native_query_parameters_are_bound_to_a_prepared_statement`).
+const BOUND: &str = "SELECT 42 AS n, 'é' AS t FROM DUAL WHERE ? = 7 AND '@id' <> ?";
+
+/// A statement answered with [`every_type`]: as text (`COM_QUERY`), and prepared with one
+/// parameter (binary rows).
+const EVERY_TEXT: &str = "SELECT every";
+const EVERY_BOUND: &str = "SELECT every WHERE ?";
+
+/// A column of every type the text path reads, with a row of values, a row of zero dates and
+/// limits, and a row of nulls.
+fn every_type() -> Reply {
+    let c = Col::new;
+    let columns = vec![
+        c("tb", field::TINY).length(1),
+        c("ti", field::TINY).length(4),
+        c("tu", field::TINY).unsigned().length(3),
+        c("sm", field::SHORT),
+        c("su", field::SHORT).unsigned(),
+        c("md", field::INT24),
+        c("i", field::LONG),
+        c("iu", field::LONG).unsigned(),
+        c("bg", field::LONGLONG),
+        c("bu", field::LONGLONG).unsigned(),
+        c("f", field::FLOAT),
+        c("db", field::DOUBLE),
+        c("dc", field::NEWDECIMAL),
+        c("dt", field::DATE),
+        c("ts", field::DATETIME),
+        c("tp", field::TIMESTAMP),
+        c("tm", field::TIME),
+        c("yr", field::YEAR).unsigned(),
+        c("v", field::VAR_STRING),
+        Col {
+            flags: flag::ENUM,
+            ..c("e", field::STRING)
+        },
+        c("vb", field::VAR_STRING).binary(),
+        c("bl", field::BLOB),
+        c("bb", field::BLOB).binary(),
+        c("b1", field::BIT).unsigned().length(1),
+        c("b12", field::BIT).unsigned().length(12),
+        c("b64", field::BIT).unsigned().length(64),
+        c("j", field::JSON).binary(),
+        c("g", field::GEOMETRY).binary(),
+        c("nl", field::NULL),
+    ];
+    let t = |s: &str| Some(s.as_bytes().to_vec());
+    let b = |v: &[u8]| Some(v.to_vec());
+    let rows = vec![
+        vec![
+            t("2"),
+            t("-128"),
+            t("255"),
+            t("-32768"),
+            t("65535"),
+            t("-8388608"),
+            t("-2147483648"),
+            t("4294967295"),
+            t("-9223372036854775808"),
+            t("18446744073709551615"),
+            t("0.1"),
+            t("0.30000000000000004"),
+            t("-12345.6780"),
+            t("2026-12-02"),
+            t("2026-12-02 13:45:30.250000"),
+            t("2026-12-02 13:45:30"),
+            t("10:20:30.5"),
+            t("2026"),
+            t("héllo 'q' \\ \"x\""),
+            t("medium"),
+            b(&[0, 0xFF]),
+            t("a long text"),
+            b(&[1, 0, 2]),
+            b(&[1]),
+            b(&[0x01, 0x02]),
+            b(&[0xFF; 8]),
+            t("{\"a\": 1}"),
+            b(&[1, 2, 3]),
+            None,
+        ],
+        vec![
+            t("0"),
+            t("127"),
+            t("0"),
+            t("32767"),
+            t("0"),
+            t("8388607"),
+            t("2147483647"),
+            t("0"),
+            t("9223372036854775807"),
+            t("0"),
+            t("-2.5"),
+            t("1e300"),
+            t("0.00"),
+            t("0000-00-00"),
+            t("0000-00-00 00:00:00"),
+            t("1970-01-01 00:00:01"),
+            t("00:00:00"),
+            t("1901"),
+            t(""),
+            t(""),
+            b(&[]),
+            t(""),
+            b(&[]),
+            b(&[0]),
+            b(&[0, 0]),
+            b(&[0; 8]),
+            t("[]"),
+            b(&[]),
+            None,
+        ],
+        vec![None; 29],
+    ];
+    Reply::Rows { columns, rows }
+}
+
+/// A binary result set of one `LONG` column whose row is `row` (hostile answers).
+fn binary_answer(row: &[u8]) -> Reply {
+    let mut out = fake::Out::new(1);
+    out.packet(&[1]);
+    out.packet(&fake::column_definition(&Col::new("a", field::LONG)));
+    out.packet(&fake::eof(2));
+    out.packet(row);
+    out.packet(&fake::eof(2));
+    Reply::Raw(out.bytes)
+}
+
 /// The answers of the fake `shop` database.
 fn answer(q: &str) -> Reply {
     let all: Vec<String> = names();
     let all: Vec<&str> = all.iter().map(String::as_str).collect();
     match q {
         s if s == sql::OBJECTS || s == sql::OBJECTS_ONE => objects(),
+        s if s == sql::FOREIGN_KEYS => foreign_keys(),
         s if s == sql::columns(ORDERS) => match orders_of(&all) {
             Reply::Rows { columns, .. } => Reply::Rows {
                 columns,
@@ -161,6 +324,28 @@ fn answer(q: &str) -> Reply {
             ),
             Reply::rows(&[Col::new("other", field::LONGLONG)], &[&[Some("2")]]),
         ]),
+        BOUND => Reply::rows(
+            &[Col::new("n", field::LONGLONG), Col::new("t", field::VAR_STRING)],
+            &[&[Some("42"), Some("é")]],
+        ),
+        s if s == sql::columns(&sql::derived(BOUND)) => Reply::Rows {
+            columns: vec![Col::new("n", field::LONGLONG), Col::new("t", field::VAR_STRING)],
+            rows: vec![],
+        },
+        s if s == format!("SELECT `n` FROM {}", sql::derived(BOUND)) => {
+            Reply::rows(&[Col::new("n", field::LONGLONG)], &[&[Some("42")]])
+        }
+        "SELECT ?, ?, ?, ?" | "SELECT '?', ?" => {
+            Reply::rows(&[Col::new("a", field::LONGLONG)], &[&[Some("1")]])
+        }
+        EVERY_TEXT | EVERY_BOUND => every_type(),
+        // hostile binary rows: a value cut short, a byte after the values, a value for a NULL
+        // column, a row without its header; a column type without a binary layout
+        "SELECT ? cut" => binary_answer(&[0, 0, 5, 0]),
+        "SELECT ? tail" => binary_answer(&[0, 0, 5, 0, 0, 0, 9]),
+        "SELECT ? head" => binary_answer(&[1, 0, 5, 0, 0, 0]),
+        "SELECT ? null" => Reply::rows(&[Col::new("a", field::NULL)], &[&[Some("1")]]),
+        "SELECT ? odd" => Reply::rows(&[Col::new("a", 20)], &[&[Some("1")]]),
         "SELECT 1" => Reply::rows(&[Col::new("1", field::LONGLONG)], &[&[Some("1")]]),
         "SELECT 1/0x" => Reply::error(1064, "42000", "You have an error in your SQL syntax"),
         "DO 1" => Reply::Ok,
@@ -415,6 +600,217 @@ fn navigation_table_and_native_query() {
     assert_eq!(col(&t, "n"), [CellValue::Int(42)]);
     assert_eq!(col(&t, "t"), [CellValue::Text("é".into())]);
     assert_eq!(srv.seen().queries.last().unwrap(), NATIVE);
+}
+
+#[test]
+fn native_query_parameters_are_bound_to_a_prepared_statement() {
+    let srv = start(Method::CachingFast, true);
+    let c = connector(USER, PASSWORD);
+    let db = format!("MySQL.Database(\"{}\", \"shop\")", srv.server());
+    let q = "SELECT 42 AS n, 'é' AS t FROM DUAL WHERE";
+    // a text with quotes and backslashes arrives as it is, never in the query's text
+    let who = "O'Brien \\ \"x\" \\'";
+    let m_who = who.replace('"', "\"\"");
+    let want = [
+        Bound {
+            ty: field::LONGLONG,
+            value: Some(7i64.to_le_bytes().to_vec()),
+        },
+        Bound {
+            ty: field::VAR_STRING,
+            value: Some(who.as_bytes().to_vec()),
+        },
+    ];
+    for (query, params) in [
+        (
+            format!("{q} @id = 7 AND '@id' <> @who"),
+            format!("[id = 7, who = \"{m_who}\"]"),
+        ),
+        (format!("{q} ? = 7 AND '@id' <> ?"), format!("{{7, \"{m_who}\"}}")),
+    ] {
+        let m = format!("Value.NativeQuery({db}, \"{query}\", {params})");
+        let t = load_m_with(&m, &options(&c)).unwrap();
+        assert_eq!(col(&t, "n"), [CellValue::Int(42)]);
+        assert_eq!(col(&t, "t"), [CellValue::Text("é".into())]);
+        let seen = srv.seen();
+        assert_eq!(seen.queries.last().unwrap(), BOUND);
+        assert_eq!(seen.bound.last().unwrap(), &want);
+    }
+    // each statement is closed after its answer
+    let seen = srv.seen();
+    assert_eq!(seen.closed, seen.bound.len());
+    // a value of each kind, a null among them
+    let m = format!("Value.NativeQuery({db}, \"SELECT ?, ?, ?, ?\", {{null, true, 0.5, #binary({{1, 2}})}})");
+    load_m_with(&m, &options(&c)).unwrap();
+    assert_eq!(
+        srv.seen().bound.last().unwrap(),
+        &[
+            Bound {
+                ty: field::NULL,
+                value: None
+            },
+            Bound {
+                ty: field::TINY,
+                value: Some(vec![1])
+            },
+            Bound {
+                ty: field::DOUBLE,
+                value: Some(0.5f64.to_le_bytes().to_vec())
+            },
+            Bound {
+                ty: field::BLOB,
+                value: Some(vec![1, 2])
+            },
+        ]
+    );
+    // steps folded over the query: its columns and the folded statement are prepared too, with
+    // the same values
+    let m = format!(
+        "Table.SelectColumns(Value.NativeQuery({db}, \"{q} ? = 7 AND '@id' <> ?\", {{7, \"{m_who}\"}}, \
+         [EnableFolding = true]), {{\"n\"}})"
+    );
+    let t = load_m_with(&m, &options(&c)).unwrap();
+    assert_eq!(col(&t, "n"), [CellValue::Int(42)]);
+    let seen = srv.seen();
+    assert_eq!(
+        seen.queries.last().unwrap(),
+        &format!("SELECT `n` FROM {}", sql::derived(BOUND))
+    );
+    assert!(seen.queries.contains(&sql::columns(&sql::derived(BOUND))));
+    assert_eq!(seen.bound.len(), seen.closed);
+    assert!(seen.bound.iter().rev().take(2).all(|b| b == &want));
+    // without parameters the query goes as text
+    let before = srv.seen().bound.len();
+    let m = format!("Value.NativeQuery({db}, \"SELECT 1\", [])");
+    load_m_with(&m, &options(&c)).unwrap();
+    assert_eq!(srv.seen().bound.len(), before);
+    assert_eq!(srv.seen().queries.last().unwrap(), "SELECT 1");
+    // as many `?` as parameters, checked before anything is sent
+    let m = format!("Value.NativeQuery({db}, \"SELECT ?\", {{1, 2}})");
+    let e = load_m_with(&m, &options(&c)).unwrap_err();
+    assert!(e.to_string().contains("markers"), "{e}");
+    // a server that counts other placeholders: the statement closed, the query refused
+    let closed = srv.seen().closed;
+    let m = format!("Value.NativeQuery({db}, \"SELECT '?', ?\", {{1}})");
+    let e = load_m_with(&m, &options(&c)).unwrap_err();
+    assert!(e.to_string().contains("counts 2 parameters"), "{e}");
+    assert_eq!(srv.seen().closed, closed + 1);
+}
+
+/// The binary rows of a prepared statement decode to the same columns and values as the text
+/// rows of the same answer, through each way rows are read (all at once, and into columns).
+#[test]
+fn binary_rows_decode_as_text_rows() {
+    let srv = start(Method::CachingFast, true);
+    let c = connector(USER, PASSWORD);
+    let open = || {
+        c.open(
+            "MySQL.Database",
+            &[Arg::Text(srv.server()), Arg::Text("shop".into())],
+        )
+        .unwrap()
+    };
+    let mut text = source(&srv, Some(EVERY_TEXT));
+    let mut db = open();
+    let mut bound = db
+        .native_query(
+            &[],
+            &NativeQuery {
+                query: EVERY_BOUND.into(),
+                parameters: Arg::List(vec![Arg::Number(1.0)]),
+                fold: false,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    let a = text.fetch(&RemoteQuery::default(), 10).unwrap();
+    let b = bound.fetch(&RemoteQuery::default(), 10).unwrap();
+    assert_eq!(a.rows.len(), 3);
+    assert_eq!(a, b);
+    assert_eq!(srv.seen().queries.last().unwrap(), EVERY_BOUND);
+    // loaded by the evaluator (values decoded into their columns; a model column holds no
+    // binary value)
+    let server = srv.server();
+    let load = |source: String| {
+        load_m_with(
+            &format!("Table.RemoveColumns({source}, {{\"vb\", \"bb\", \"g\"}})"),
+            &options(&c),
+        )
+        .unwrap()
+    };
+    let t = load(format!(
+        "MySQL.Database(\"{server}\", \"shop\", [Query = \"{EVERY_TEXT}\"])"
+    ));
+    let u = load(format!(
+        "Value.NativeQuery(MySQL.Database(\"{server}\", \"shop\"), \"{EVERY_BOUND}\", {{1}})"
+    ));
+    assert_eq!(t.row_count(), 3);
+    assert_eq!(t, u);
+}
+
+#[test]
+fn hostile_binary_answers_are_errors() {
+    let srv = start(Method::CachingFast, true);
+    let c = connector(USER, PASSWORD);
+    for (q, want) in [
+        ("SELECT ? cut", "cut short"),
+        ("SELECT ? tail", "more values"),
+        ("SELECT ? head", "0x00"),
+        ("SELECT ? null", "binary row has a value"),
+        ("SELECT ? odd", "binary values"),
+        ("SELECT ? missing", "1146"),
+    ] {
+        let mut db = c
+            .open(
+                "MySQL.Database",
+                &[Arg::Text(srv.server()), Arg::Text("shop".into())],
+            )
+            .unwrap();
+        let mut s = db
+            .native_query(
+                &[],
+                &NativeQuery {
+                    query: q.into(),
+                    parameters: Arg::List(vec![Arg::Number(1.0)]),
+                    fold: false,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        let e = s.fetch(&RemoteQuery::default(), 10).unwrap_err();
+        assert!(e.message.contains(want), "{q}: {}", e.message);
+    }
+}
+
+/// `Tables.GetRelationships` over the navigation table: the foreign keys among its tables, a
+/// multi-column key in key order and a key of a table to itself, read in one catalog query.
+#[test]
+fn relationships_are_the_foreign_keys_among_the_navigated_tables() {
+    let srv = start(Method::CachingFast, true);
+    let m = format!(
+        "let\n    Source = MySQL.Database(\"{}\", \"shop\"),\n    \
+         R = Tables.GetRelationships(Source),\n    \
+         Joined = Table.TransformColumns(R, {{{{\"FromColumns\", each Text.Combine(_, \",\")}}, \
+         {{\"ToColumns\", each Text.Combine(_, \",\")}}}})\nin\n    Joined",
+        srv.server()
+    );
+    let t = load_m_with(&m, &options(&connector(USER, PASSWORD))).unwrap();
+    let text = |s: &str| CellValue::Text(s.into());
+    assert_eq!(col(&t, "FromTable"), [text("shop.orders"), text("shop.orders")]);
+    assert_eq!(
+        col(&t, "FromColumns"),
+        [text("item_id,shop_id"), text("parent_id")]
+    );
+    assert_eq!(col(&t, "ToTable"), [text("stock.items"), text("shop.orders")]);
+    assert_eq!(col(&t, "ToColumns"), [text("id,shop"), text("id")]);
+    assert_eq!(
+        srv.seen()
+            .queries
+            .iter()
+            .filter(|q| *q == sql::FOREIGN_KEYS)
+            .count(),
+        1
+    );
 }
 
 #[test]

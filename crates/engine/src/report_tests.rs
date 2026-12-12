@@ -200,3 +200,57 @@ fn model_renames_report_and_optionally_rewrite_bindings() {
 fn first_page(s: &Session) -> String {
     report(s).pages[0].name.clone()
 }
+
+/// A page tab's Set as landing page writes `pages.json` `landingPageName` (pagesMetadata 1.1.0),
+/// reads back from the project, shows in the snapshot, clears, and goes with a removed page.
+#[test]
+fn the_landing_page_is_written_read_and_cleared() {
+    let dir = crate::tempdir::TempDir::new("landing-page");
+    let mut s = session();
+    run(&mut s, "page.add", json!({"display_name": "Second"}));
+    let second = report(&s).pages[1].name.clone();
+    let out = run(&mut s, "page.set_landing", json!({"page": "Second"}));
+    assert_eq!(out["landing_page"], json!(second));
+    assert_eq!(out["changed"], true);
+    // a second time changes nothing; the active page stays the first
+    let out = run(&mut s, "page.set_landing", json!({"page": second}));
+    assert_eq!(out["changed"], false);
+    assert_ne!(report(&s).active_page.as_deref(), Some(second.as_str()));
+    assert_eq!(s.snapshot()["report"]["landing_page"], json!(second));
+    run(
+        &mut s,
+        "project.new",
+        json!({"dir": dir.path(), "name": "Land", "format": "tmdl"}),
+    );
+    let pages_json = std::fs::read_to_string(
+        dir.join("Land.Report")
+            .join("definition")
+            .join("pages")
+            .join("pages.json"),
+    )
+    .unwrap();
+    let doc: Value = serde_json::from_str(&pages_json).unwrap();
+    assert_eq!(doc["landingPageName"], json!(second));
+    assert!(
+        doc["$schema"].as_str().unwrap().contains("/pagesMetadata/1.1.0/"),
+        "{doc}"
+    );
+    let mut s = Session::new();
+    run(&mut s, "file.open", json!({"path": dir.join("Land.pbip")}));
+    assert_eq!(s.snapshot()["report"]["landing_page"], json!(second));
+    // removing the page takes the setting with it
+    run(&mut s, "page.remove", json!({"page": second}));
+    assert_eq!(s.snapshot()["report"]["landing_page"], Value::Null);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.snapshot()["report"]["landing_page"], json!(second));
+    run(&mut s, "page.set_landing", json!({"clear": true}));
+    assert_eq!(s.snapshot()["report"]["landing_page"], Value::Null);
+    // a page or clear, not both or neither; an unknown page
+    for bad in [
+        json!({}),
+        json!({"page": second, "clear": true}),
+        json!({"page": "Nope"}),
+    ] {
+        assert!(s.execute("page.set_landing", &bad).is_err(), "{bad}");
+    }
+}

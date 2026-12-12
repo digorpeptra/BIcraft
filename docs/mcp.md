@@ -201,7 +201,7 @@ Other editing commands, through `run_command` or `batch`:
 | `column.rename` | `{table, name, new_name, update_dax?}`: `column.set` with only a new name |
 | `column.set` / `column.add` properties | `sort_by_column?: "Column"\|null`, `is_available_in_mdx?`, `is_key?`, `data_category?` (see *Model properties*) |
 | `measure.add` / `measure.set` | `format_string_definition?: string\|null`: the dynamic format string; `data_category?: string\|null`: the measure's data category, as a column's (see *Model properties*) |
-| `model.set` | `{culture?, discourage_implicit_measures?: bool, source_query_culture?: string\|null}` |
+| `model.set` | `{culture?, discourage_implicit_measures?: bool, source_query_culture?: string\|null, auto_date_time?: bool, force?}` |
 | `model.set_annotation` | `{name, value: string\|null}`; also `table.set_annotation {table, name, value}`, `column.set_annotation {table, column, name, value}`, `measure.set_annotation {measure, table?, name, value}`. `null` removes; returns `previous` |
 | `column.remove_variation` | `{table, name, variation?, force?}`: removes a column's date variations (all by default), their relationships and the auto date tables (`LocalDateTable_…`) no other variation uses |
 | `column.remove` | `{table, name, force?}`: also removes the relationships that use it; on a calculated table the expression is rewritten to select the other columns (`expression_rewritten`) |
@@ -270,6 +270,7 @@ Other editing commands, through `run_command` or `batch`:
 | `page.rename` | `{page, display_name}`: the display name; the page name (folder) never changes |
 | `page.move` | `{page, index}`: 0-based |
 | `page.set_active` | `{page}`: the page the report opens on |
+| `page.set_landing` | `{page}` or `{clear: true}`: the landing page, which the report always opens on for every reader (`pages.json` `landingPageName`, pagesMetadata 1.1.0), over the active page; refused on a legacy layout; removing the page clears it. The snapshot's `report.landing_page` names it |
 | `visual.set_position` | `{page, visual, x?, y?, z?, width?, height?}` |
 | `visual.place` | `{page, visual, col, row, col_span?, row_span?, grid?: {columns?, rows?, margin?, gutter?}}`: puts a visual on a grid cell (see *Layout*) |
 | `page.arrange` | `{page, layout?, visuals?: [name \| {visual, place?}], dry_run?}`: lays out a page on shelves or a grid (see *Layout*) |
@@ -418,15 +419,18 @@ way for both; where the rows go differs (*On a PBIX* below):
   without the token). Without it a query that reads an external source fails as before, and the
   error says to pass `allow_connectors`. Column selections, simple row filters and row limits
   fold into the SQL; the rest runs locally.
-- **Token.** Read from `BICRAFT_DATABRICKS_TOKEN` in the environment of the process (the MCP
-  server's, the CLI's); the CLI asks for it, masked, when the variable is unset on an interactive
-  console. No parameter or option takes a token. It is read when the first request is made and
-  never written, logged or returned.
+- **Token.** A token `source.credentials {kind: "databricks", server, token}` keeps for the
+  workspace host comes first (in the session's memory only; Get data › Databricks sets it;
+  refused in server mode); else it is read from `BICRAFT_DATABRICKS_TOKEN` in the environment of
+  the process (the MCP server's, the CLI's); the CLI asks for it, masked, when the variable is
+  unset on an interactive console. No command-line option takes a token. It is read when the
+  first request is made and never written, logged or returned.
 - **Snowflake.** `allow_connectors: ["snowflake"]` runs `Snowflake.Databases(server, warehouse
   [, [Role = …]])` through Snowflake's SQL API on `https://<account>.snowflakecomputing.com` only,
-  with a programmatic access token from `BICRAFT_SNOWFLAKE_TOKEN` or the file
+  with a programmatic access token `source.credentials {kind: "snowflake", server, token}` keeps
+  for the account host, else from `BICRAFT_SNOWFLAKE_TOKEN` or the file
   `BICRAFT_SNOWFLAKE_TOKEN_FILE` names (the CLI also asks, masked), handled like the Databricks
-  token ([formats/data-sources.md](formats/data-sources.md), *Snowflake*).
+  token; `source.navigate {kind: "snowflake" | "databricks"}` lists their tables and views (G58) ([formats/data-sources.md](formats/data-sources.md), *Snowflake*).
 - **PostgreSQL.** `allow_connectors: ["postgresql"]` runs `PostgreSQL.Database(server, database
   [, [Query = …]])` over the PostgreSQL protocol (TLS by default), with the user and password
   `source.credentials {kind: "postgresql"}` holds for the session or, without one,
@@ -438,6 +442,13 @@ way for both; where the rows go differs (*On a PBIX* below):
   `BICRAFT_MYSQL_USER` and `BICRAFT_MYSQL_PASSWORD`; `source.navigate {kind: "mysql"}` lists its
   tables and views; the password is never written, logged or returned
   ([formats/mysql.md](formats/mysql.md)).
+- **IBM Db2.** `allow_connectors: ["db2"]` runs `DB2.Database(server, database [, [Query = …,
+  PackageCollection = …]])` over DRDA, always inside TLS (the server's TLS port, 50000 by
+  default), with the user id and password `source.credentials {kind: "db2"}` holds for the
+  session or, without one, `BICRAFT_DB2_USER` and `BICRAFT_DB2_PASSWORD`;
+  `source.navigate {kind: "db2"}` lists its tables and views; the password is never written,
+  logged or returned. Tested against a fake DRDA server only, never a real Db2 server
+  ([formats/db2.md](formats/db2.md)).
 - Calculated tables and columns are then evaluated by BIcraft's DAX evaluator (PBIP:
   `not_computed` lists the ones it cannot evaluate; PBIX: nothing is written then).
 - **A failing query.** Nothing is refreshed, and the error names every import table that failed,
@@ -1497,7 +1508,14 @@ all-or-nothing (a `measure.add` whose format string is refused adds no measure).
   `__PBI_` are Desktop's own and come with a warning.
 - **`model.set`**: `culture` (e.g. `fr-FR`), `discourage_implicit_measures`,
   `source_query_culture` (`null` clears). A PBIX with data refuses a culture change on save (its
-  stored text is collated for the old culture).
+  stored text is collated for the old culture). `auto_date_time` (File › Options › Data load)
+  writes `__PBI_TimeIntelligenceEnabled` and applies it: on, each date column of an import table
+  that is not the many side of a relationship and has no variation gets a hidden
+  `LocalDateTable_<guid>`, its `datePartOnly` relationship and a default variation (`added`), and
+  while it stays on every later edit or `table.import` gives a new date column its own; off
+  removes every auto date table, its relationships and the variations pointing to it
+  (`removed`), refused while DAX uses one unless `force`
+  ([formats/dax-functions.md](formats/dax-functions.md#auto-datetime-applied-g106)).
 - **Date variations.** Desktop's auto date/time gives each date column a variation that points
   through a relationship to a hidden `LocalDateTable_<guid>`. `column.remove_variation` removes a
   column's variations, their relationships and the auto date tables no other variation uses,
@@ -1835,7 +1853,7 @@ the model, as the editor's steps stay in the editor until Close & Apply.
   frequent `values` come back too. Error values are counted per column by BIcraft's evaluator
   (they load as blanks elsewhere); which statistics Desktop shows for each type was not compared.
   With `full: true`, a CSV or Parquet query the fast paths read, or a connector's folded query
-  (PostgreSQL, MySQL, Databricks, Snowflake, SQL Server), is streamed: its rows are counted
+  (PostgreSQL, MySQL, Db2, Databricks, Snowflake, SQL Server), is streamed: its rows are counted
   chunk by chunk as the source sends them and never held, whatever their number (what is kept
   is each column's distinct values and their counts); another query is evaluated whole under the
   evaluator's caps ([data-sources.md](formats/data-sources.md), *Fast CSV loading* and
@@ -1996,6 +2014,14 @@ The sources of the M queries can be listed and moved without running them: `sour
 servers, databases, Databricks hosts, URLs) and the profiles of `bicraft.env.yaml` (`env.apply`,
 `env.check`). Only literals are rewritten, the rest of the M stays byte for byte, and each rewrite is
 one edit with a `dry_run` preview. See [sources-env.md](sources-env.md).
+
+Edit parameters (Home › Transform data's menu) sets the current values of the model's Power Query
+parameters without a profile: `parameter.list {}` reads them (`{parameters: [{name, type, value,
+m, editable, allowed?, description, used_as}]}`, each `value` as `parameter.set` takes it back:
+text, number, true/false, `YYYY-MM-DD`, `YYYY-MM-DDTHH:MM:SS`, `HH:MM:SS`), and
+`parameter.set {values: {name: value}, dry_run?}` writes them, typed against each parameter's
+Type and list of allowed values as `env.apply` types a profile's; one wrong name or value
+refuses them all. One edit; the tables load the new values at their next refresh.
 
 ## Undo, redo and atomic batches
 
@@ -2568,7 +2594,7 @@ Page and layout commands:
   group as `source` or `target` stands for every visual inside it (nested groups too): one rule
   per pair between them, a later rule of the call winning for a pair; a group and one of its own
   visuals have no pair and are refused.
-  The app's Edit interactions mode (Visual tab) sends it with one rule per icon click.
+  The app's Edit interactions mode (Format tab) sends it with one rule per icon click.
 - **`report.settings`** writes `report.json` `settings`: `default_interaction: "filter"` sets
   `defaultFilterActionIsDataFilter: true` (Desktop's report option "Change default visual
   interaction from cross highlighting to cross filtering"; `"highlight"` removes it), and

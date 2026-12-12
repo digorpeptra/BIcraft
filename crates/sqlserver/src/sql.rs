@@ -7,8 +7,12 @@
 //! `CAST(… AS nvarchar(…))`, so their text arrives in Unicode whatever the collation.
 
 use bicraft_data::connect::{
-    AggFn, CmpOp, Grouping, ListFn, Literal, Pred, RemoteColumn, RemoteQuery, RemoteType, RowKind, RowSql,
+    AggFn, Arg, Grouping, ListFn, Literal, RemoteColumn, RemoteQuery, RemoteType, RowKind, RowSql,
 };
+
+#[cfg(test)]
+use bicraft_data::connect::{CmpOp, Pred};
+use bicraft_data::sql_text::{self, Dialect};
 
 use crate::token::Column;
 
@@ -20,6 +24,70 @@ pub fn ident(name: &str) -> String {
 /// `[a].[b].[c]`.
 pub fn path(names: &[&str]) -> String {
     names.iter().map(|n| ident(n)).collect::<Vec<_>>().join(".")
+}
+
+/// A native query as a derived table, so the steps that fold after it read from it: on lines of
+/// its own, so a comment ending the query does not swallow the closing parenthesis.
+pub fn derived(query: &str) -> String {
+    format!("(\n{query}\n) AS {}", ident("_"))
+}
+
+/// The `DECLARE` of each named parameter of a native query (`Value.NativeQuery(…, [id = 5])`
+/// reads `@id`), in order, one per line: a regular name, and a null, logical, number, text or
+/// binary value, written as a literal of the value's own kind. Sent before the query in the
+/// same batch.
+pub fn declares(params: &[(String, Arg)]) -> Result<String, String> {
+    let mut out = String::new();
+    let mut seen: Vec<String> = Vec::new();
+    for (name, value) in params {
+        let regular = name.len() <= 127
+            && name
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !regular {
+            return Err(format!(
+                "Value.NativeQuery: the parameter name `{name}` is not a regular SQL Server name"
+            ));
+        }
+        let folded = name.to_ascii_lowercase();
+        if seen.contains(&folded) {
+            return Err(format!(
+                "Value.NativeQuery: the parameter `{name}` is given twice"
+            ));
+        }
+        seen.push(folded);
+        let (ty, lit) = match value {
+            Arg::Null => ("sql_variant", "NULL".to_string()),
+            Arg::Logical(b) => ("bit", if *b { "1" } else { "0" }.to_string()),
+            Arg::Number(x) if !x.is_finite() => {
+                return Err(format!(
+                    "Value.NativeQuery: the parameter `{name}` is not a finite number"
+                ));
+            }
+            Arg::Number(x) if x.fract() == 0.0 && x.abs() <= 9_007_199_254_740_992.0 => {
+                ("bigint", format!("{x:.0}"))
+            }
+            Arg::Number(x) => ("float", format!("{x:e}")),
+            Arg::Text(t) => ("nvarchar(max)", text_literal(t)),
+            Arg::Binary(b) => {
+                let mut hex = String::with_capacity(2 + b.len().saturating_mul(2));
+                hex.push_str("0x");
+                for byte in b {
+                    hex.push_str(&format!("{byte:02X}"));
+                }
+                ("varbinary(max)", hex)
+            }
+            _ => {
+                return Err(format!(
+                    "Value.NativeQuery: the parameter `{name}` must be null, a logical, a number, a text or a binary value"
+                ));
+            }
+        };
+        out.push_str(&format!("DECLARE @{name} {ty} = {lit};\n"));
+    }
+    Ok(out)
 }
 
 /// `N'text'`.
@@ -36,36 +104,20 @@ fn literal(v: &Literal) -> String {
     }
 }
 
-/// A predicate in M semantics as T-SQL: a SQL comparison with `NULL` excludes the row, which
-/// matches M except for `<>`, where M keeps nulls.
-fn predicate(p: &Pred) -> String {
-    match p {
-        Pred::IsNull(c) => format!("{} IS NULL", ident(c)),
-        Pred::NotNull(c) => format!("{} IS NOT NULL", ident(c)),
-        Pred::And(v) => {
-            let parts: Vec<String> = v.iter().map(predicate).collect();
-            format!("({})", parts.join(" AND "))
-        }
-        Pred::In { column, values } => {
-            let vs: Vec<String> = values.iter().map(literal).collect();
-            if vs.is_empty() {
-                "1 = 0".to_string()
-            } else {
-                format!("{} IN ({})", ident(column), vs.join(", "))
-            }
-        }
-        Pred::Compare { column, op, value } => {
-            let c = ident(column);
-            let v = literal(value);
-            match op {
-                CmpOp::Eq => format!("{c} = {v}"),
-                CmpOp::Ne => format!("({c} <> {v} OR {c} IS NULL)"),
-                CmpOp::Lt => format!("{c} < {v}"),
-                CmpOp::Le => format!("{c} <= {v}"),
-                CmpOp::Gt => format!("{c} > {v}"),
-                CmpOp::Ge => format!("{c} >= {v}"),
-            }
-        }
+/// The dialect of [`sql_text`].
+struct Tsql;
+
+impl Dialect for Tsql {
+    fn ident(&self, name: &str) -> String {
+        ident(name)
+    }
+
+    fn literal(&mut self, v: &Literal) -> Result<String, String> {
+        Ok(literal(v))
+    }
+
+    fn never(&self) -> &'static str {
+        "1 = 0"
     }
 }
 
@@ -110,28 +162,15 @@ pub fn select_joined(
                 .find(|c| c.name == n)
                 .ok_or_else(|| format!("The column '{n}' of the table wasn't found."))
         };
-        let mut items: Vec<String> = Vec::new();
         for k in &j.keys {
-            items.push(format!("{} AS {}", ident(&find(&k.right)?.name), ident(&k.alias)));
+            find(&k.right)?;
         }
         for (c, n) in &j.columns {
             let mut col = find(c)?.clone();
-            items.push(format!("{} AS {}", ident(&col.name), ident(n)));
             col.name.clone_from(n);
             added.push(col);
         }
-        let on: Vec<String> = j
-            .keys
-            .iter()
-            .map(|k| format!("{} = {}", ident(&k.left), ident(&k.alias)))
-            .collect();
-        from.push_str(&format!(
-            " LEFT JOIN (SELECT {} FROM {name}{}) AS {} ON {}",
-            items.join(", "),
-            where_clause(&j.filter),
-            ident(&format!("bicraft_join{i}")),
-            on.join(" AND ")
-        ));
+        from.push_str(&sql_text::left_join(&mut Tsql, i, j, name, true)?);
     }
     let all: Vec<Column> = columns.iter().chain(&added).cloned().collect();
     let table = from.as_str();
@@ -153,7 +192,9 @@ pub fn select_joined(
         return grouped(q, g, table, columns);
     }
     let mut list: Vec<String> = wanted.iter().map(|c| item(c)).collect();
-    if !q.joins.is_empty() {
+    // a column list names the table's columns only; without one, `wanted` already holds the
+    // joins' columns after the table's
+    if q.columns.as_ref().is_some_and(|c| !c.is_empty()) && !q.joins.is_empty() {
         list.extend(added.iter().map(item));
     }
     let mut sql = String::from("SELECT ");
@@ -167,40 +208,9 @@ pub fn select_joined(
     });
     sql.push_str(" FROM ");
     sql.push_str(table);
-    sql.push_str(&where_clause(&q.filter));
-    if !q.sort.is_empty() {
-        let keys: Vec<String> = q
-            .sort
-            .iter()
-            .map(|k| {
-                format!(
-                    "{} {}",
-                    ident(&k.column),
-                    if k.descending { "DESC" } else { "ASC" }
-                )
-            })
-            .collect();
-        sql.push_str(" ORDER BY ");
-        sql.push_str(&keys.join(", "));
-    }
+    sql.push_str(&sql_text::where_clause(&mut Tsql, &q.filter, true)?);
+    sql.push_str(&sql_text::order_by(&Tsql, &q.sort, "ASC", "DESC"));
     Ok(sql)
-}
-
-/// ` WHERE a AND b …` (top-level conjunctions flattened), or nothing.
-fn where_clause(filter: &[Pred]) -> String {
-    if filter.is_empty() {
-        return String::new();
-    }
-    fn flat<'p>(p: &'p Pred, out: &mut Vec<&'p Pred>) {
-        match p {
-            Pred::And(v) => v.iter().for_each(|p| flat(p, out)),
-            other => out.push(other),
-        }
-    }
-    let mut atoms = Vec::new();
-    filter.iter().for_each(|p| flat(p, &mut atoms));
-    let parts: Vec<String> = atoms.into_iter().map(predicate).collect();
-    format!(" WHERE {}", parts.join(" AND "))
 }
 
 /// `SELECT keys, aggregates FROM table [WHERE …] GROUP BY keys`: sums of `tinyint`, `smallint`
@@ -262,11 +272,17 @@ fn grouped(q: &RemoteQuery, g: &Grouping, table: &str, columns: &[Column]) -> Re
                 };
                 let real = |x: f64| format!("CAST({x:e} AS float)");
                 let int = |n: i64| format!("CAST({n} AS bigint)");
+                // a `money` times 10 000 is a `money`, which overflows past 922 337 203 685 477
+                let units =
+                    |e: &str| format!("CAST(CAST(CAST(({e}) AS decimal(38,4)) * 10000 AS bigint) AS float)");
+                let whole = |e: &str| format!("CAST({e} AS bigint)");
                 let w = RowSql {
                     ident: &ident,
                     value: &value,
                     real: &real,
                     double_product: "",
+                    units: &units,
+                    whole: &whole,
                 };
                 let f = match f {
                     ListFn::Count => "COUNT_BIG",
@@ -277,18 +293,7 @@ fn grouped(q: &RemoteQuery, g: &Grouping, table: &str, columns: &[Column]) -> Re
         };
         items.push(format!("{e} AS {}", ident(&a.name)));
     }
-    if items.is_empty() {
-        items.push("COUNT_BIG(*)".to_string());
-    }
-    let mut sql = format!("SELECT {} FROM {table}", items.join(", "));
-    sql.push_str(&where_clause(&q.filter));
-    if g.keys.is_empty() {
-        sql.push_str(" HAVING COUNT_BIG(*) > 0");
-    } else {
-        let keys: Vec<String> = g.keys.iter().map(|k| ident(k)).collect();
-        sql.push_str(&format!(" GROUP BY {}", keys.join(", ")));
-    }
-    Ok(sql)
+    sql_text::grouped(&mut Tsql, q, &g.keys, table, items, "COUNT_BIG(*)")
 }
 
 /// The columns of a table, without rows.
@@ -308,6 +313,25 @@ pub fn objects(database: Option<&str>) -> String {
         "SELECT s.name, o.name, o.type FROM {p}sys.objects AS o JOIN {p}sys.schemas AS s \
          ON s.schema_id = o.schema_id WHERE o.type IN ('U', 'V') AND o.is_ms_shipped = 0 \
          ORDER BY s.name, o.name"
+    )
+}
+
+/// The foreign keys of a database (`None`: the login's), a row per key column in key order: its
+/// name, the holding table's schema and name, the column, the referenced table's schema and name
+/// and the referenced column.
+pub fn foreign_keys(database: Option<&str>) -> String {
+    let p = database.map(|d| format!("{}.", ident(d))).unwrap_or_default();
+    format!(
+        "SELECT f.name, ps.name, po.name, pc.name, rs.name, ro.name, rc.name \
+         FROM {p}sys.foreign_keys AS f \
+         JOIN {p}sys.foreign_key_columns AS k ON k.constraint_object_id = f.object_id \
+         JOIN {p}sys.objects AS po ON po.object_id = k.parent_object_id \
+         JOIN {p}sys.schemas AS ps ON ps.schema_id = po.schema_id \
+         JOIN {p}sys.columns AS pc ON pc.object_id = k.parent_object_id AND pc.column_id = k.parent_column_id \
+         JOIN {p}sys.objects AS ro ON ro.object_id = k.referenced_object_id \
+         JOIN {p}sys.schemas AS rs ON rs.schema_id = ro.schema_id \
+         JOIN {p}sys.columns AS rc ON rc.object_id = k.referenced_object_id AND rc.column_id = k.referenced_column_id \
+         ORDER BY ps.name, po.name, f.name, k.constraint_column_id"
     )
 }
 
@@ -529,5 +553,34 @@ mod join_tests {
         );
         // a join without its table's columns
         assert!(select_joined(&q, "[dbo].[O]", &orders, &[]).is_err());
+    }
+
+    #[test]
+    fn a_join_without_a_column_list_selects_each_joined_column_once() {
+        let orders = vec![col("id", &[0x38]), col("cust", &[0x38])];
+        let customers = vec![col("cid", &[0x38]), col("name", NV_BIN2), col("code", V_BIN)];
+        let joined = [("[dbo].[C]".to_string(), customers)];
+        for columns in [None, Some(vec![])] {
+            let q = RemoteQuery {
+                columns,
+                joins: vec![Join {
+                    table: vec!["dbo".into(), "C".into()],
+                    filter: vec![Pred::NotNull("cid".into())],
+                    keys: vec![JoinKey {
+                        left: "cust".into(),
+                        right: "cid".into(),
+                        alias: "bicraft_join0_key0".into(),
+                    }],
+                    columns: vec![("name".into(), "cname".into()), ("code".into(), "ccode".into())],
+                }],
+                ..Default::default()
+            };
+            let sql = select_joined(&q, "[dbo].[O]", &orders, &joined).unwrap();
+            let list = sql.split(" FROM [dbo].[O]").next().unwrap();
+            // the table's columns and each joined one, once
+            for name in ["[id]", "[cust]", "[cname]", "AS [ccode]"] {
+                assert_eq!(list.matches(name).count(), 1, "{name} in {sql}");
+            }
+        }
     }
 }

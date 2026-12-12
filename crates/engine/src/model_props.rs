@@ -23,14 +23,17 @@
 
 use bicraft_dax::deps::{ObjectRef, expression_dependencies};
 use bicraft_dax::types::{ScalarType, ValueType};
-use bicraft_dax::{Context, Diagnostic, ExprKind, Severity, validate_as};
+use bicraft_dax::{Context, ExprKind, validate_as};
 use bicraft_model::{Annotation, Column, SemanticModel, Table};
 use bicraft_vertipaq::CellValue;
 use serde_json::{Map, Value, json};
 
 use crate::Session;
 use crate::commands::model;
-use crate::edit::{self, Edit, apply, check_name, dax_column, dax_measure, dax_table, table_index};
+use crate::edit::{
+    self, Edit, apply, check_name, dax_column, dax_measure, dax_table, measure_position, summarize,
+    table_index,
+};
 use crate::params::{allow, change_str, force, opt_bool, opt_str, str_param};
 
 const MEASURE_KEYS: &[&str] = &["format_string_definition", "data_category"];
@@ -166,19 +169,6 @@ fn force_only(force: bool) -> Value {
     json!({ "force": force })
 }
 
-fn summarize(diags: &[Diagnostic]) -> String {
-    let errors: Vec<String> = diags
-        .iter()
-        .filter(|d| d.severity == Severity::Error)
-        .map(|d| format!("{}:{}: {} [{}]", d.line, d.column, d.message, d.code))
-        .collect();
-    if errors.is_empty() {
-        "the expression is incomplete".into()
-    } else {
-        errors.join(", ")
-    }
-}
-
 // ---------------------------------------------------------------------------------------------
 // Measures: format_string_definition
 // ---------------------------------------------------------------------------------------------
@@ -308,7 +298,7 @@ fn set_category(
     (category, mut notes): Category,
 ) -> Result<Value, String> {
     apply(s, &force_only(false), |m| {
-        let (ti, mi) = find_measure(m, name)?;
+        let (ti, mi) = measure_position(m, name)?;
         let t = m
             .tables
             .get_mut(ti)
@@ -344,19 +334,6 @@ fn set_category(
     })
 }
 
-fn find_measure(m: &SemanticModel, name: &str) -> Result<(usize, usize), String> {
-    m.tables
-        .iter()
-        .enumerate()
-        .find_map(|(ti, t)| {
-            t.measures
-                .iter()
-                .position(|x| x.name.eq_ignore_ascii_case(name))
-                .map(|mi| (ti, mi))
-        })
-        .ok_or_else(|| format!("no measure named `{name}`"))
-}
-
 fn set_definition(
     s: &mut Session,
     name: &str,
@@ -365,7 +342,7 @@ fn set_definition(
     force: bool,
 ) -> Result<Value, String> {
     apply(s, &force_only(force), |m| {
-        let (ti, mi) = find_measure(m, name)?;
+        let (ti, mi) = measure_position(m, name)?;
         let t = m
             .tables
             .get_mut(ti)
@@ -509,7 +486,8 @@ fn normalize_category(c: &str, notes: &mut Vec<String>) -> Option<String> {
     Some(c.to_string())
 }
 
-fn available_in_mdx(c: &Column) -> bool {
+/// TOM's `isAvailableInMdx` (legacy spelling `isAvailableInMDX`), true by default.
+pub(crate) fn available_in_mdx(c: &Column) -> bool {
     c.extra
         .get(AVAILABLE_IN_MDX)
         .or_else(|| c.extra.get(AVAILABLE_IN_MDX_LEGACY))
@@ -1055,7 +1033,7 @@ fn set_annotation(s: &mut Session, p: &Value, target: Target) -> Result<Value, S
                 (r, &mut c.annotations)
             }
             Target::Measure(measure, table) => {
-                let (ti, mi) = find_measure(m, measure)?;
+                let (ti, mi) = measure_position(m, measure)?;
                 let t = m
                     .tables
                     .get_mut(ti)
@@ -1146,7 +1124,13 @@ pub(crate) fn check_culture(key: &str, c: &str) -> Result<(), String> {
 pub(crate) fn model_set(s: &mut Session, p: &Value) -> Result<Value, String> {
     allow(
         p,
-        &["culture", "discourage_implicit_measures", "source_query_culture"],
+        &[
+            "culture",
+            "discourage_implicit_measures",
+            "source_query_culture",
+            "auto_date_time",
+            "force",
+        ],
     )?;
     let culture = opt_str(p, "culture")?.map(str::to_string);
     if let Some(c) = &culture {
@@ -1157,14 +1141,42 @@ pub(crate) fn model_set(s: &mut Session, p: &Value) -> Result<Value, String> {
     if let Some(Some(c)) = &source_culture {
         check_culture("source_query_culture", c)?;
     }
-    if culture.is_none() && discourage.is_none() && source_culture.is_none() {
+    let auto_date = opt_bool(p, "auto_date_time")?;
+    let force = force(p)?;
+    if culture.is_none() && discourage.is_none() && source_culture.is_none() && auto_date.is_none() {
         return Err(
-            "model.set needs at least one of `culture`, `discourage_implicit_measures`, `source_query_culture`"
+            "model.set needs at least one of `culture`, `discourage_implicit_measures`, `source_query_culture`, `auto_date_time`"
                 .into(),
         );
     }
+    // turning auto date/time off removes its tables: refused while DAX uses one, unless force
+    let mut used_by = Vec::new();
+    if auto_date == Some(false) {
+        for t in crate::auto_date::tables(model(s)?) {
+            used_by.extend(table_used_by(s, &t)?);
+        }
+        if !used_by.is_empty() && !force {
+            let labels: Vec<String> = used_by.iter().map(|(_, l)| l.clone()).collect();
+            let tables = crate::auto_date::tables(model(s)?).join(", ");
+            return Err(crate::dax_rename::refusal(
+                &format!("auto date/time table(s) {tables}"),
+                &labels,
+            ));
+        }
+    }
+    let used_by: Vec<Value> = used_by.into_iter().map(|(v, _)| v).collect();
     let has_data = crate::preview::stored_backup(s).is_some();
-    apply(s, &Value::Null, |m| {
+    apply(s, &force_only(force), |m| {
+        let mut auto_date_tables = Value::Null;
+        if let Some(on) = auto_date {
+            crate::auto_date::set_flag(m, on);
+            auto_date_tables = if on {
+                json!({"added": crate::auto_date::add_all(m)})
+            } else {
+                let (tables, relationships) = crate::auto_date::remove_all(m);
+                json!({"removed": tables, "removed_relationships": relationships, "used_by": used_by})
+            };
+        }
         let mut notes = Vec::new();
         if let Some(c) = &culture
             && m.culture.as_deref() != Some(c.as_str())
@@ -1215,8 +1227,14 @@ pub(crate) fn model_set(s: &mut Session, p: &Value) -> Result<Value, String> {
             "culture": m.culture,
             "discourage_implicit_measures": m.extra.get("discourageImplicitMeasures").and_then(Value::as_bool).unwrap_or(false),
             "source_query_culture": m.extra.get("sourceQueryCulture"),
+            "auto_date_time": crate::auto_date::is_on(m),
+            "auto_date_tables": auto_date_tables,
         }));
         edit.notes.extend(notes);
+        if auto_date == Some(false) {
+            // visuals bound to a removed variation are reported
+            edit = edit.breaking();
+        }
         Ok(edit)
     })
 }
@@ -1238,15 +1256,15 @@ pub(crate) fn is_auto_date_table(t: &Table) -> bool {
 
 /// A variation of a column: (table, column, variation name, relationship, target table).
 #[derive(Debug, Clone)]
-struct VarRef {
+pub(crate) struct VarRef {
     table: String,
     column: String,
     name: String,
     relationship: Option<String>,
-    target: Option<String>,
+    pub(crate) target: Option<String>,
 }
 
-fn all_variations(m: &SemanticModel) -> Vec<VarRef> {
+pub(crate) fn all_variations(m: &SemanticModel) -> Vec<VarRef> {
     let mut out = Vec::new();
     for t in &m.tables {
         for c in &t.columns {
@@ -1273,7 +1291,7 @@ fn same(a: &VarRef, b: &VarRef) -> bool {
 
 /// Removes the variations `gone` from the raw `variations` collections (other properties of the
 /// remaining entries are kept as they are).
-fn drop_variations(m: &mut SemanticModel, gone: &[VarRef]) {
+pub(crate) fn drop_variations(m: &mut SemanticModel, gone: &[VarRef]) {
     for t in &mut m.tables {
         for c in &mut t.columns {
             let Some(Value::Array(list)) = c.extra.get_mut("variations") else {
@@ -1295,7 +1313,7 @@ fn drop_variations(m: &mut SemanticModel, gone: &[VarRef]) {
 }
 
 /// Removes table `name` with its relationships and row filters; returns the relationships.
-fn drop_table(m: &mut SemanticModel, name: &str) -> Vec<String> {
+pub(crate) fn drop_table(m: &mut SemanticModel, name: &str) -> Vec<String> {
     m.tables.retain(|t| !t.name.eq_ignore_ascii_case(name));
     let mut removed = Vec::new();
     m.relationships.retain(|r| {

@@ -76,7 +76,7 @@ fn result_types() {
 fn library_names() {
     assert_eq!(library_name("Table.SelectRows"), LibraryName::Evaluated);
     assert_eq!(library_name("Databricks.Catalogs"), LibraryName::Connector);
-    assert_eq!(library_name("Table.FilterWithDataTable"), LibraryName::Documented);
+    assert_eq!(library_name("Table.ConformToPageReader"), LibraryName::Documented);
     assert_eq!(library_name("Int64.Type"), LibraryName::Documented);
     assert_eq!(library_name("JoinKind.LeftOuter"), LibraryName::Documented);
     assert_eq!(library_name("Table.NoSuchThing"), LibraryName::Unknown);

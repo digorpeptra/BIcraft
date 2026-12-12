@@ -415,9 +415,12 @@ pub fn controls(app: &mut App, ui: &Ui, page_rect: Rect, zoom: f32) -> bool {
             if resp.double_clicked() {
                 v = whole(v);
             }
-            let hint = l.t(
-                "+ and − zoom, the left and right arrows move along it, Home shows all of it; Ctrl+wheel zooms",
-                "+ et − zooment, les flèches gauche et droite la parcourent, Origine la montre en entier ; Ctrl+molette zoome",
+            let hint = crate::chord_label::label(
+                l.t(
+                    "+ and − zoom, the left and right arrows move along it, Home shows all of it; Ctrl+wheel zooms",
+                    "+ et − zooment, les flèches gauche et droite la parcourent, Origine la montre en entier ; Ctrl+molette zoome",
+                ),
+                resp.ctx.os(),
             );
             on |= resp.on_hover_text(format!("{label}\n{hint}")).hovered();
         }

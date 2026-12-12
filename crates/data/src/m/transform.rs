@@ -94,24 +94,7 @@ fn duration_m(ms: i64) -> String {
 }
 
 /// A text literal: `"…"` with `"` doubled and control characters escaped (`#(lf)`).
-pub fn text(s: &str) -> String {
-    let mut out = String::with_capacity(s.len().saturating_add(2));
-    out.push('"');
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => out.push_str("\"\""),
-            '\r' => out.push_str("#(cr)"),
-            '\n' => out.push_str("#(lf)"),
-            '\t' => out.push_str("#(tab)"),
-            '#' if chars.peek() == Some(&'(') => out.push_str("#(#)"),
-            c if c.is_control() => out.push_str(&format!("#({:04X})", u32::from(c))),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
+pub use super::sources::text_literal as text;
 
 /// A list of texts: `{"A", "B"}`.
 fn texts(items: &[String]) -> String {

@@ -42,9 +42,12 @@ other.
 | `dax_expression` | dax | `parse_expression`, `validate` (no model), `validate_as` against a model, kind chosen by input length | text (lossy UTF-8) |
 | `dax_query` | dax | `parse_query`, `validate_query` with and without a model | text (lossy UTF-8) |
 | `mcp_handle` | mcp | `handle` on a fresh `Server`, one JSON-RPC message per line (≤ 64); every reply must be JSON | lines |
+| `http_request` | mcp | `bicraft_http::parse_head` with the server's head limits and unique headers, then on a parsed head: the route (`/w/<id>/…`, viewer, files), the files path decoding and normalization, the login cookie, `Accept`, the MCP header checks, `authenticate` (API token, trusted header from a trusted and an untrusted peer, HS256 JWT) and the ACL | a request head (bytes) |
+| `zip_extract` | engine | `bicraft_opc::for_each_zip_entry` under small caps (1000 entries, 4 MiB per entry, 8 MiB in all), every entry read to its end; every name must be plain and relative and the workspace sandbox must keep it inside the root | ZIP bytes |
 | `tds_tokens` | sqlserver | `Tokens::next_token` until the end or an error (rows decoded against their `COLMETADATA`) | a TDS token stream |
 | `pg_messages` | postgres | `proto::read_message` and `Backend::parse` over the stream, each `DataRow` value decoded by `types::decode` in text and binary form against the last row description, SASL continue messages through a SCRAM exchange | a PostgreSQL backend message stream |
-| `mysql_packets` | mysql | `proto::read_packet` over the stream (sequence ids from the first packet), the first packet read by `parse_handshake`, each by `parse_err`, `status`, `parse_column` and `parse_row` against the columns read so far, each value decoded by `types::decode` as its column's kind and as every other kind | a MySQL server packet stream |
+| `mysql_packets` | mysql | `proto::read_packet` over the stream (sequence ids from the first packet), the first packet read by `parse_handshake`, each by `parse_err`, `parse_prepared`, `status`, `parse_column`, and `parse_row` and `parse_binary_row` against the columns read so far, each value decoded by `types::decode` (text) or `types::decode_binary` (binary) as its column's kind and as every other kind | a MySQL server packet stream |
+| `db2_replies` | db2 | `ddm::read_dss` over the stream and `ddm::objects` of each structure; `SQLCARD` through `types::sqlca`, `SQLDARD` through `types::sqldard` and `QRYDSC` through `types::qrydsc` (three representations: big-endian, little-endian, hexadecimal floats), `QRYDTA` through `types::row` against the columns described so far, every value decoded by its kind | a DRDA reply stream |
 | `odata_payloads` | webdata | `csdl::parse` (`$metadata`), the URL checks, `odata::date` / `time` / `base64`, `odata::page_rows` against a column of every type (JSON light, verbose JSON, Atom), `legacy::from_atom`, the HTML reader (`bicraft_data::html`: parse, every table, a selector from the input) | text or bytes |
 | `m_evaluate` | data | `m::load_m` (parsing and evaluation together, no file access, no connector) on the text as a query and as the one cell of a `#table`, which forces a value the query would leave unread; the default `Limits` but a 5 s wall-clock cap (the smoke test: 2 million units of work, 1 s); the error `load_m` makes of a panic on its evaluation thread is a finding | M text (lossy UTF-8) |
 | `snowflake_answers` | snowflake | `read_answer`: each body through `decode_body` (gzip by its magic, 1 MiB cap), the statement's answer through `parse_result`, partitions through `parse_partition`, the row caps (10 000 rows), every cell through the type readers | three frames: the HTTP 200 answer, partitions 1 and 2 |
@@ -92,12 +95,13 @@ takes longer than **3 s** in a debug build (`-slow.bin`), or makes no progress f
 | pbir | pbir_read | 600 | 5.5 s |
 | layout | layout_read | 10 000 | 6–8 s |
 | dax | dax_expression, dax_query | 40 000 + 30 000 | 1.7 s |
-| mcp | mcp_handle (+ filter check) | 2 000 | 4–9 s |
+| mcp | mcp_handle (+ filter check), http_request | 2 000 + 20 000 | 4–9 s (http_request: not timed on Windows) |
 | pbix | pbix_package, pbix_parts, pbiviz_read | 3 000 + 3 000 + 3 000 | 3 s (pbiviz_read: 0.05 s) |
-| engine | import_readers | 3 000 | 0.3 s |
+| engine | import_readers, zip_extract | 3 000 + 3 000 | 0.3 s (zip_extract: not timed on Windows) |
 | sqlserver | tds_tokens | 20 000 | 0.1 s |
 | postgres | pg_messages | 20 000 | 1.8 s |
 | mysql | mysql_packets | 20 000 | 0.2 s |
+| db2 | db2_replies | 20 000 | 0.2 s |
 | webdata | odata_payloads | 20 000 | 1 s (estimated) |
 | data | m_evaluate | 3 000 (each evaluated twice) | 2 s |
 | snowflake | snowflake_answers | 50 000 | 0.3 s |
@@ -205,6 +209,14 @@ No panic, timeout (> 10 s) or OOM (> 1.5 GB) in about 105 million executions. No
 `pbir_read` (~48 ms per input under ASan, mostly `validate_documents`) and `mcp_handle` are the slowest targets
 and deserve longer campaigns.
 
+2026-12-11, Linux, 4 cores, nightly + cargo-fuzz 0.13.2 (libFuzzer, ASan), the two server targets
+1 200 s each, side by side under `nice -n 19`, from the seeds of `fuzz/corpus`:
+
+| Target | Executions | exec/s | cov | ft | Peak RSS | Crashes / timeouts / OOMs |
+|---|---:|---:|---:|---:|---:|---|
+| http_request | 17 766 879 | 14 793 | 1 509 | 5 076 | 525 MB | 0 / 0 / 0 |
+| zip_extract | 918 031 | 764 | 2 694 | 10 426 | 524 MB | 0 / 0 / 0 |
+
 ## Findings
 
 | Id | Target | Kind | Reproducer | Location | Status |
@@ -215,6 +227,8 @@ and deserve longer campaigns.
 | F4 | (code reading) opc | no aggregate cap | — | `crates/opc/src/package.rs`, `Package::read` | fixed (M7.3) |
 | F5 | tmdl_read (smoke, 100 000 inputs) | round trip (not a crash) | smoke input #42697 (`BICRAFT_FUZZ_SMOKE_ITERS=100000`) | `crates/tmdl/src/write.rs`, `Emitter::prop` / `classify` | fixed (2026-11-04) |
 | F6 | snowflake_answers (smoke, seeds) | wrong refusal (not a crash) | the seed partition with `-62135596800.000000000` (0001-01-01) | `crates/snowflake/src/types.rs`, `millis` | fixed (2026-12-02) |
+| F7 | (code reading) http | control bytes accepted in a header value | `control_bytes_in_a_header_value_are_refused` (`crates/http/src/tests.rs`) | `crates/http/src/lib.rs`, `parse_head` | fixed (2026-12-11) |
+| F8 | (black-box probe) opc | memory amplification before the entry cap | the `zip64_declaring` seed of `zip_extract`; `a_declared_count_past_the_cap_is_refused_before_the_archive_is_opened`, `a_huge_directory_is_refused_before_it_is_read_whole` (`crates/opc/src/extract.rs`) | `crates/opc/src/extract.rs`, `for_each_entry` | fixed (2026-12-11) |
 
 **F1: TMDL writer emits a fence the reader cannot close.** The reader accepts an indented multi-line
 expression containing a line that is just ```` ``` ````. When the writer fences that expression (because it
@@ -303,6 +317,20 @@ failed the query, though M dates reach 0001 to 9999.
 millisecond (still rounded toward the earlier instant). Regression test
 `timestamps_cover_the_m_date_range` (`crates/snowflake/src/types.rs`), seen red first. The
 Databricks reader parses `YYYY-MM-DD` text into days and milliseconds and never had the limit.
+
+**F7: control bytes in a header value.** Writing the `http_request` target: `parse_head` trimmed
+a header value but accepted a bare CR, NUL or another control byte inside it, and the value went
+on to handlers, logs and the controller's gateway. *Fixed 2026-12-11*: a value with a C0 control
+byte other than tab is a 400 (RFC 9110 §5.5). Regression test seen red first.
+
+**F8: ZIP memory before the entry cap.** On the black-box run of `bicraft-cli serve` (stage 3
+security review, [web-deployment.md](web-deployment.md)), a 92 MB upload holding a million empty
+entries took the server from 17 MB to 231 MB before the entry cap refused it: the zip crate reads
+the whole central directory into memory, and reserves room for the count a zip64 end record
+declares, before an entry can be counted. *Fixed 2026-12-11*: `for_each_entry` checks every
+declared zip64 count before it opens the archive and reads the directory under a budget (512 bytes
+per allowed entry, plus 1 MiB); the same upload now peaks at 18 MB. Both regression tests seen red
+first; the declared-count archive is a `zip_extract` seed.
 
 ## Where things live
 

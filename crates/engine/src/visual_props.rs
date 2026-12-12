@@ -926,10 +926,7 @@ pub(crate) fn check_ident(s: &str, what: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn is_color(s: &str) -> bool {
-    s.strip_prefix('#')
-        .is_some_and(|h| matches!(h.len(), 3 | 6 | 8) && h.chars().all(|c| c.is_ascii_hexdigit()))
-}
+pub(crate) use bicraft_visuals::is_hex_color as is_color;
 
 // ---------------------------------------------------------------------------------------------
 // Formatting edits

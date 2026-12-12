@@ -112,6 +112,12 @@ pub type ReadClipboard = Box<dyn Fn(crate::canvas::ClipSlot)>;
 /// Hands a file of the server workspace to the user as a download (the browser: its file route,
 /// `GET /w/<id>/files/<path>`): the exports (PDF, data, PNG) the commands wrote there.
 pub type Download = Box<dyn Fn(&str)>;
+/// The answer of [`Shell::sign_out`], now or later: the number of browser logins the server
+/// ended (0: the sign-in is not the server's own, a proxy's or an identity provider's), or why it
+/// failed.
+pub type SignOutSlot = std::rc::Rc<std::cell::RefCell<Option<Result<u64, String>>>>;
+/// Ends the window's sign-in on its server ([`Shell::sign_out`]).
+pub type SignOut = Box<dyn Fn(SignOutSlot)>;
 
 /// Most documents open at once in one window (each holds a source: an engine session on the
 /// desktop, with its model and data). Opening one more is refused with a message.
@@ -172,6 +178,10 @@ pub struct Shell {
     /// printed by the browser's own print); none: the engine hands the PDF to the operating
     /// system's PDF application (the desktop).
     pub print: Option<Download>,
+    /// Ends the page's sign-in on its server (the browser on `bicraft-cli serve`:
+    /// `POST /w/<id>/view/api/logout`, docs/auth.md, "Signing out"), offered beside the role in
+    /// the status bar; none: no sign-out (the desktop's token is its own to drop).
+    pub sign_out: Option<SignOut>,
     /// The operating system asks for high contrast (the browser: `forced-colors: active` or
     /// `prefers-contrast: more`): a window without a theme preference starts in the
     /// high-contrast theme with the report pages in high contrast. The desktop sets it from
@@ -212,6 +222,7 @@ impl Shell {
             read_clipboard: None,
             download: None,
             print: None,
+            sign_out: None,
             system_high_contrast: false,
             system_contrast: None,
             placement: bicraft_env::Placement::PerUser,

@@ -62,7 +62,7 @@ pub(crate) fn value(cell: &Value, ty: RemoteType) -> Result<RemoteValue, String>
         other => other.to_string().into(),
     };
     let t = text.as_ref().trim();
-    let bad = || format!("unexpected {ty:?} value `{}`", short(t));
+    let bad = || format!("unexpected {ty:?} value `{}`", bicraft_data::remote_sql::short(t));
     Ok(match ty {
         RemoteType::Text | RemoteType::Any | RemoteType::Record | RemoteType::Table => {
             RemoteValue::Text(text.into_owned())
@@ -133,13 +133,6 @@ pub(crate) fn value(cell: &Value, ty: RemoteType) -> Result<RemoteValue, String>
         }
         RemoteType::Binary => RemoteValue::Binary(hex(t).ok_or_else(bad)?),
     })
-}
-
-fn short(s: &str) -> String {
-    match s.char_indices().nth(40) {
-        Some((i, _)) => format!("{}…", s.get(..i).unwrap_or(s)),
-        None => s.to_string(),
-    }
 }
 
 fn float(t: &str) -> Option<f64> {

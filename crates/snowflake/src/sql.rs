@@ -6,8 +6,11 @@
 //! binding read by `TO_DATE(?, 'YYYY-MM-DD')`; a logical is `TRUE` or `FALSE`.
 
 use bicraft_data::connect::{
-    AggFn, CmpOp, Grouping, Join, Literal, Pred, RemoteColumn, RemoteQuery, RemoteType, RowKind, RowSql,
+    AggFn, Arg, Grouping, Literal, RemoteColumn, RemoteQuery, RemoteType, RowKind, RowSql,
 };
+#[cfg(test)]
+use bicraft_data::connect::{CmpOp, Join, Pred};
+use bicraft_data::sql_text::{self, Dialect};
 use serde_json::{Map, Value, json};
 
 /// A statement and its bind variables (`(type, value)`, numbered from 1 in order).
@@ -15,6 +18,10 @@ use serde_json::{Map, Value, json};
 pub struct Statement {
     pub sql: String,
     pub bindings: Vec<(String, String)>,
+    /// The database and schema a native query runs in (the request's `database` and
+    /// `schema`); `None` for statements that name their tables in full.
+    pub database: Option<String>,
+    pub schema: Option<String>,
 }
 
 impl Statement {
@@ -22,7 +29,52 @@ impl Statement {
         Self {
             sql: sql.into(),
             bindings: Vec::new(),
+            database: None,
+            schema: None,
         }
+    }
+
+    /// `Value.NativeQuery`'s statement: the query as written, in the database (and schema) of
+    /// `path`, its parameters a list bound in order to its `?` markers (a number whole up to
+    /// 2^53 as `FIXED`, another as `REAL`, a text as `TEXT`, a logical as `BOOLEAN`).
+    pub fn native(query: &str, path: &[String], parameters: &Arg) -> Result<Self, String> {
+        let (database, schema) = match path {
+            [d] => (d.clone(), None),
+            [d, s] => (d.clone(), Some(s.clone())),
+            _ => return Err("Value.NativeQuery: give a Snowflake database or schema".into()),
+        };
+        let mut st = Self::plain(query);
+        st.database = Some(database);
+        st.schema = schema;
+        let items: &[Arg] = match parameters {
+            Arg::Null => &[],
+            Arg::List(l) => l,
+            Arg::Record(f) if f.is_empty() => &[],
+            _ => {
+                return Err(
+                    "Value.NativeQuery: Snowflake parameters are positional (`?`): give them as a list"
+                        .into(),
+                );
+            }
+        };
+        for (i, a) in items.iter().enumerate() {
+            let (ty, v) = match a {
+                Arg::Number(x) if x.is_finite() && x.fract() == 0.0 && x.abs() <= 9_007_199_254_740_992.0 => {
+                    ("FIXED", format!("{x:.0}"))
+                }
+                Arg::Number(x) if x.is_finite() => ("REAL", format!("{x:?}")),
+                Arg::Text(t) => ("TEXT", t.clone()),
+                Arg::Logical(b) => ("BOOLEAN", b.to_string()),
+                _ => {
+                    return Err(format!(
+                        "Value.NativeQuery: Snowflake parameter {} must be a finite number, a text or a logical",
+                        i + 1
+                    ));
+                }
+            };
+            st.bind(ty, v);
+        }
+        Ok(st)
     }
 
     fn bind(&mut self, ty: &str, value: String) -> &'static str {
@@ -62,37 +114,13 @@ fn literal(st: &mut Statement, v: &Literal) -> String {
     }
 }
 
-/// A predicate in M semantics (`Pred`) as SQL: SQL `NULL` comparisons exclude the row, which
-/// matches M except for `<>`, where M keeps nulls.
-fn predicate(st: &mut Statement, p: &Pred) -> String {
-    match p {
-        Pred::IsNull(c) => format!("{} IS NULL", ident(c)),
-        Pred::NotNull(c) => format!("{} IS NOT NULL", ident(c)),
-        Pred::And(v) => {
-            let parts: Vec<String> = v.iter().map(|p| predicate(st, p)).collect();
-            format!("({})", parts.join(" AND "))
-        }
-        Pred::In { column, values } => {
-            let c = ident(column);
-            let vs: Vec<String> = values.iter().map(|v| literal(st, v)).collect();
-            if vs.is_empty() {
-                "FALSE".to_string()
-            } else {
-                format!("{c} IN ({})", vs.join(", "))
-            }
-        }
-        Pred::Compare { column, op, value } => {
-            let c = ident(column);
-            let v = literal(st, value);
-            match op {
-                CmpOp::Eq => format!("{c} = {v}"),
-                CmpOp::Ne => format!("({c} <> {v} OR {c} IS NULL)"),
-                CmpOp::Lt => format!("{c} < {v}"),
-                CmpOp::Le => format!("{c} <= {v}"),
-                CmpOp::Gt => format!("{c} > {v}"),
-                CmpOp::Ge => format!("{c} >= {v}"),
-            }
-        }
+impl Dialect for Statement {
+    fn ident(&self, name: &str) -> String {
+        ident(name)
+    }
+
+    fn literal(&mut self, v: &Literal) -> Result<String, String> {
+        Ok(literal(self, v))
     }
 }
 
@@ -100,80 +128,8 @@ fn predicate(st: &mut Statement, p: &Pred) -> String {
 /// grouping's row expressions may read ([`RemoteQuery::row_columns`]).
 pub fn select(q: &RemoteQuery, columns: &[RemoteColumn]) -> Result<Statement, String> {
     let mut st = Statement::plain("");
-    let cols = match (&q.group, &q.columns) {
-        (Some(g), _) => group_list(g, columns)?,
-        (None, None) => "*".to_string(),
-        (None, Some(c)) if c.is_empty() => "*".to_string(),
-        (None, Some(c)) => c.iter().map(|n| ident(n)).collect::<Vec<_>>().join(", "),
-    };
-    // a join's columns after the table's
-    let added: Vec<String> = q
-        .joins
-        .iter()
-        .flat_map(|j| j.columns.iter().map(|(_, n)| ident(n)))
-        .collect();
-    let cols = if q.group.is_none() && !added.is_empty() {
-        format!("{cols}, {}", added.join(", "))
-    } else {
-        cols
-    };
-    let mut sql = format!("SELECT {cols} FROM {}", path(&q.table));
-    for (i, j) in q.joins.iter().enumerate() {
-        sql.push_str(&join(&mut st, i, j));
-    }
-    if !q.filter.is_empty() {
-        // Top-level conjunctions are flattened into the WHERE list.
-        fn flat<'p>(p: &'p Pred, out: &mut Vec<&'p Pred>) {
-            match p {
-                Pred::And(v) => v.iter().for_each(|p| flat(p, out)),
-                other => out.push(other),
-            }
-        }
-        let mut atoms = Vec::new();
-        q.filter.iter().for_each(|p| flat(p, &mut atoms));
-        let parts: Vec<String> = atoms.iter().map(|p| predicate(&mut st, p)).collect();
-        sql.push_str(" WHERE ");
-        sql.push_str(&parts.join(" AND "));
-    }
-    if let Some(g) = &q.group {
-        sql.push_str(&group_tail(g));
-    } else if let Some(n) = q.limit {
-        sql.push_str(&format!(" LIMIT {n}"));
-    }
-    st.sql = sql;
+    st.sql = sql_text::select_bound(&mut st, q, |g| group_list(g, columns))?;
     Ok(st)
-}
-
-/// ` LEFT JOIN (SELECT key AS alias, …, column AS name, … FROM table WHERE …) AS j ON left =
-/// alias …`: the joined table's columns under their new names, its keys under names no other
-/// column has, so no reference is ambiguous.
-fn join(st: &mut Statement, i: usize, j: &Join) -> String {
-    let mut items: Vec<String> = j
-        .keys
-        .iter()
-        .map(|k| format!("{} AS {}", ident(&k.right), ident(&k.alias)))
-        .collect();
-    items.extend(
-        j.columns
-            .iter()
-            .map(|(c, n)| format!("{} AS {}", ident(c), ident(n))),
-    );
-    let mut inner = format!("SELECT {} FROM {}", items.join(", "), path(&j.table));
-    if !j.filter.is_empty() {
-        let parts: Vec<String> = j.filter.iter().map(|p| predicate(st, p)).collect();
-        inner.push_str(" WHERE ");
-        inner.push_str(&parts.join(" AND "));
-    }
-    let on: Vec<String> = j
-        .keys
-        .iter()
-        .map(|k| format!("{} = {}", ident(&k.left), ident(&k.alias)))
-        .collect();
-    format!(
-        " LEFT JOIN ({inner}) AS {} ON {}",
-        ident(&format!("bicraft_join{i}")),
-        on.join(" AND ")
-    )
 }
 
 /// The select list of a grouping: the keys, then each aggregate under its name. A row
@@ -199,11 +155,15 @@ fn group_list(g: &Grouping, columns: &[RemoteColumn]) -> Result<String, String> 
                     _ => ident(c),
                 };
                 let real = |x: f64| format!("CAST({x:e} AS DOUBLE)");
+                let units = |e: &str| format!("CAST(CAST(({e}) * 10000 AS BIGINT) AS DOUBLE)");
+                let whole = |e: &str| format!("CAST({e} AS BIGINT)");
                 let w = RowSql {
                     ident: &ident,
                     value: &value,
                     real: &real,
                     double_product: "",
+                    units: &units,
+                    whole: &whole,
                 };
                 format!("{}({})", f.sql(), e.sql(kind, columns, &w)?)
             }
@@ -215,16 +175,6 @@ fn group_list(g: &Grouping, columns: &[RemoteColumn]) -> Result<String, String> 
     } else {
         items.join(", ")
     })
-}
-
-/// `GROUP BY` the keys; without keys, no row for no rows (as M's `Table.Group`).
-fn group_tail(g: &Grouping) -> String {
-    if g.keys.is_empty() {
-        " HAVING COUNT(*) > 0".to_string()
-    } else {
-        let keys: Vec<String> = g.keys.iter().map(|k| ident(k)).collect();
-        format!(" GROUP BY {}", keys.join(", "))
-    }
 }
 
 /// A statement as View native query shows it: the SQL, then one comment line per bind variable
@@ -268,6 +218,35 @@ pub(crate) fn tables(database: &str, schema: &str) -> Statement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_statements_bind_a_list_in_their_database() {
+        let path = ["DB".to_string(), "PUBLIC".to_string()];
+        let params = Arg::List(vec![
+            Arg::Number(7.0),
+            Arg::Number(0.25),
+            Arg::Text("x".into()),
+            Arg::Logical(false),
+        ]);
+        let st = Statement::native("select ? , ?, ?, ?", &path, &params).unwrap();
+        assert_eq!(st.database.as_deref(), Some("DB"));
+        assert_eq!(st.schema.as_deref(), Some("PUBLIC"));
+        assert_eq!(
+            st.bindings,
+            [
+                ("FIXED", "7"),
+                ("REAL", "0.25"),
+                ("TEXT", "x"),
+                ("BOOLEAN", "false")
+            ]
+            .map(|(t, v)| (t.to_string(), v.to_string()))
+        );
+        assert!(Statement::native("q", &path[..1], &Arg::Null).is_ok());
+        assert!(Statement::native("q", &[], &Arg::Null).is_err());
+        let named = Arg::Record(vec![("a".into(), Arg::Null)]);
+        assert!(Statement::native("q", &path, &named).is_err());
+        assert!(Statement::native("q", &path, &Arg::List(vec![Arg::Null])).is_err());
+    }
 
     /// [`select`] of a query without row expressions.
     pub(super) fn sel(q: &RemoteQuery) -> Statement {

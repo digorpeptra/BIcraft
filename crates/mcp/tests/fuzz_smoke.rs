@@ -1,5 +1,7 @@
 //! Fuzz smoke test (M7.3): mutated JSON-RPC lines must get a reply or be ignored, never panic,
-//! hang or exhaust memory. Mirrors the `mcp_handle` cargo-fuzz target (docs/fuzzing.md).
+//! hang or exhaust memory. Mirrors the `mcp_handle` cargo-fuzz target (docs/fuzzing.md). Also the
+//! `http_request` target: request heads through the HTTP endpoint's parsing, routing and
+//! authentication.
 //!
 //! Each input is a session: one message per line, on a fresh server. Messages that could touch
 //! the file system (open/save/project tools and `file.*` / `project.*` commands, or any `path` /
@@ -173,6 +175,87 @@ fn mcp_handle() {
         b"\"force\":true",
     ]);
     smoke::run("mcp_handle", &seeds(), &dict, 2000, session);
+}
+
+// ------------------------------------------------------------------------------------------------
+// http_request: one request head through the HTTP endpoint's parsing, routing and authentication
+// (`bicraft_mcp::http::fuzz_request`, the `http_request` cargo-fuzz target)
+
+/// Shared logic with the `http_request` fuzz target: a head that parses has a rooted path, at
+/// most the server's header count, and no control byte (a tab aside) in any header value.
+fn exercise_head(data: &[u8]) {
+    if let Some(head) = bicraft_mcp::http::fuzz_request(data) {
+        assert!(head.path.starts_with('/'), "{head:?}");
+        assert!(head.headers.len() <= 64, "{head:?}");
+        for (name, value) in &head.headers {
+            assert!(
+                !value.bytes().any(|b| b < b' ' && b != b'\t'),
+                "a control byte passed in {name}: {value:?}"
+            );
+        }
+    }
+}
+
+fn http_seeds() -> Vec<Vec<u8>> {
+    let token = bicraft_mcp::http::FUZZ_TOKEN;
+    let cookie = "0123456789abcdef".repeat(4);
+    vec![
+        format!(
+            "POST /w/a/mcp HTTP/1.1\r\nHost: localhost:7878\r\nAuthorization: Bearer {token}\r\n\
+             Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\n\
+             MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/call\r\n\
+             Mcp-Name: =?base64?bGlzdF9jb21tYW5kcw==?=\r\nContent-Length: 2\r\n\r\n{{}}"
+        ),
+        "GET /w/a/files/dir/Ventes%20%C3%A9t%C3%A9.pbix HTTP/1.1\r\nHost: localhost\r\n\
+         X-Forwarded-User: ana\r\nX-Forwarded-Email: ana@example.com\r\nX-Forwarded-Groups: bi,ops\r\n\r\n"
+            .to_string(),
+        format!(
+            "GET /w/a/view/api/state?v=0123456789abcdef0123456789abcdef HTTP/1.1\r\nHost: localhost\r\n\
+             Cookie: theme=dark; bicraft_view={cookie}\r\nSec-Fetch-Site: same-origin\r\n\r\n"
+        ),
+        "POST /w/a/mcp/view/0123456789abcdef0123456789abcdef HTTP/1.0\nHost: [::1]\n\
+         Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJodHRwczovL2lzc3Vlci5leGFtcGxlIn0.c2ln\n\n"
+            .to_string(),
+        "PUT /w/a/files/..%2F..%2Fetc%2Fpasswd HTTP/1.1\r\nHost: localhost\r\nOverwrite: T\r\n\
+         Content-Length: 0\r\n\r\n"
+            .to_string(),
+        "GET /.well-known/oauth-protected-resource/w/a/mcp HTTP/1.1\r\nHost: localhost\r\n\r\n".to_string(),
+    ]
+    .into_iter()
+    .map(String::into_bytes)
+    .collect()
+}
+
+#[test]
+fn http_request() {
+    let dict: &[&[u8]] = &[
+        b"\r\n",
+        b"\n",
+        b": ",
+        b"\r",
+        b"\0",
+        b"\t",
+        b"%2F",
+        b"%00",
+        b"%C3%A9",
+        b"..",
+        b"\\",
+        b"Bearer ",
+        b"Basic ",
+        b"Content-Length: ",
+        b"Transfer-Encoding: chunked",
+        b"Host: localhost",
+        b"Cookie: bicraft_view=",
+        b"X-Forwarded-User: ",
+        b"=?base64?",
+        b"?=",
+        b"/w/a/",
+        b"files/",
+        b"view/",
+        b"/mcp",
+        b"HTTP/1.1",
+    ];
+    smoke::run("http_request", &http_seeds(), dict, 20_000, exercise_head);
 }
 
 #[test]

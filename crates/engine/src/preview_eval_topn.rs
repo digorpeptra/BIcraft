@@ -22,6 +22,7 @@ use bicraft_dax::ast::Expr;
 
 use super::super::Fail;
 use super::super::store::ColData;
+use super::storage::{Quick, VecPlan};
 use super::tables::{pairs, sort_cmp};
 use super::{Bind, ColId, Combos, Engine, Env, FCtx, MeasureDef, Scope, TCol, Tab, V, arg, num};
 
@@ -109,6 +110,22 @@ impl TopKey {
         }
     }
 
+    /// The key of rows `rows` (positions of this key), in that order.
+    fn at(&self, rows: &[usize]) -> TopKey {
+        match self {
+            TopKey::Int(v) => TopKey::Int(
+                rows.iter()
+                    .map(|r| v.get(*r).copied().unwrap_or((0, 0)))
+                    .collect(),
+            ),
+            TopKey::Float(v) => TopKey::Float(
+                rows.iter()
+                    .map(|r| v.get(*r).copied().unwrap_or((0, 0.0)))
+                    .collect(),
+            ),
+        }
+    }
+
     /// Rows `a` and `b` in ascending order of this key.
     pub(super) fn cmp_rows(&self, a: usize, b: usize) -> Ordering {
         match self {
@@ -144,7 +161,11 @@ const PAR_ROWS: usize = 1 << 17;
 
 /// The shares a key of `len` rows is read in: one per thread, of at least [`PAR_ROWS`] rows.
 fn par_shares(len: usize) -> usize {
-    bicraft_scan::configured_threads().min(len / PAR_ROWS).max(1)
+    #[cfg(test)]
+    let per = TEST_PAR_ROWS.with(std::cell::Cell::get).unwrap_or(PAR_ROWS);
+    #[cfg(not(test))]
+    let per = PAR_ROWS;
+    bicraft_scan::configured_threads().min(len / per.max(1)).max(1)
 }
 
 /// The positions of `v` not after its `take`-th value in ascending (or descending) order.
@@ -219,20 +240,181 @@ pub(super) fn bound_with<T: Copy + Send + Sync>(
     Some(out.into_iter().flatten().collect())
 }
 
-/// `f` of every share `0..shares`, one thread each when there are several; a worker that fails
-/// has its share computed again on this thread.
+/// `f` of every share `0..shares`, one task each on the scans' worker pool when there are
+/// several (no thread started); when a task fails, every share is computed again on this thread.
 fn on_shares<R: Send>(shares: usize, f: &(dyn Fn(usize) -> R + Sync)) -> Vec<R> {
     if shares < 2 {
         return (0..shares).map(f).collect();
     }
-    let got: Vec<Option<R>> = std::thread::scope(|sc| {
-        let hs: Vec<_> = (0..shares).map(|i| sc.spawn(move || f(i))).collect();
-        hs.into_iter().map(|h| h.join().ok()).collect()
-    });
-    got.into_iter()
-        .enumerate()
-        .map(|(i, g)| g.unwrap_or_else(|| f(i)))
-        .collect()
+    bicraft_scan::pool::map(shares, f).unwrap_or_else(|| (0..shares).map(f).collect())
+}
+
+/// [`Engine::grouping_top`] when its first key is item `key` (`desc`: descending), read from the
+/// items' grouped scans without building their values ([`VecPlan::quick`]): the number of kept
+/// combinations (some `counted` item not blank, every one when none is counted), the candidates
+/// (the kept combinations not after the `take`-th on that key, in order) and their key. Two
+/// passes by shares on several threads, nothing stored per combination: the first counts the
+/// kept ones and keeps each share's `take` best keys (a top-k with a threshold), whose `take`-th
+/// bounds the candidates; the second lists them. `None` when some item's value is not one number
+/// read so (another aggregation, an overflow, a NaN): the values are then built, as
+/// `SUMMARIZECOLUMNS` builds them.
+fn quick_top(
+    plans: &[VecPlan],
+    combos: &Combos,
+    counted: &[usize],
+    key: usize,
+    n: f64,
+    desc: bool,
+) -> Option<(usize, Vec<u32>, TopKey)> {
+    let q = Quicks {
+        plans,
+        codes: combos.codes.as_slice(),
+        width: combos.width,
+        len: combos.len(),
+        counted,
+        key,
+    };
+    // the key's kind: Currency units, else numbers (one kind per item: its scan's)
+    if plans.get(key)?.is_cur() {
+        let read = |v: Quick| match v {
+            Quick::Cur(x) => Some((1u8, x)),
+            Quick::Blank => Some((0, 0)),
+            Quick::Num(_) => None,
+        };
+        let (len, cands, keys) = q.top(n, desc, &read, &|x: &(u8, i64), y: &(u8, i64)| x.cmp(y))?;
+        Some((len, cands, TopKey::Int(keys)))
+    } else {
+        let read = |v: Quick| match v {
+            Quick::Num(x) => Some((1u8, x)),
+            Quick::Blank => Some((0, 0.0)),
+            Quick::Cur(_) => None,
+        };
+        let (len, cands, keys) = q.top(n, desc, &read, &cmp_f)?;
+        Some((len, cands, TopKey::Float(keys)))
+    }
+}
+
+/// The combinations of a grouping and the scans of its items, read by [`quick_top`].
+struct Quicks<'a> {
+    plans: &'a [VecPlan],
+    codes: &'a [u32],
+    width: usize,
+    len: usize,
+    counted: &'a [usize],
+    key: usize,
+}
+
+impl Quicks<'_> {
+    /// The first key of combination `ci` as `read` gives it, `Some(None)` when the combination
+    /// is not kept, `None` when a value is not read so.
+    fn key_of<T>(
+        &self,
+        ci: usize,
+        vals: &mut [Quick],
+        read: &impl Fn(Quick) -> Option<T>,
+    ) -> Option<Option<T>> {
+        let at = ci.checked_mul(self.width)?;
+        let combo = self.codes.get(at..at.checked_add(self.width)?)?;
+        for (o, p) in vals.iter_mut().zip(self.plans) {
+            *o = p.quick(p.group_of(combo))?;
+        }
+        let keep = self.counted.is_empty()
+            || self
+                .counted
+                .iter()
+                .any(|ii| vals.get(*ii).is_some_and(|v| !matches!(v, Quick::Blank)));
+        if !keep {
+            return Some(None);
+        }
+        read(*vals.get(self.key)?).map(Some)
+    }
+
+    /// See [`quick_top`]: `cmp` orders the keys ascending.
+    fn top<T: Copy + Send + Sync>(
+        &self,
+        n: f64,
+        desc: bool,
+        read: &(impl Fn(Quick) -> Option<T> + Sync),
+        cmp: &(impl Fn(&T, &T) -> Ordering + Sync),
+    ) -> Option<(usize, Vec<u32>, Vec<T>)> {
+        let nc = self.len;
+        let ord = |x: &T, y: &T| if desc { cmp(y, x) } else { cmp(x, y) };
+        // at most this many rows are taken (`n` capped by the kept combinations, not known yet)
+        let most = if n >= nc as f64 { nc } else { n as usize };
+        let shares = par_shares(nc);
+        let chunk = nc.div_ceil(shares).max(1);
+        let rows = |s: usize| {
+            let lo = s.saturating_mul(chunk).min(nc);
+            lo..lo.saturating_add(chunk).min(nc)
+        };
+        // 1: each share's kept combinations and its `most` best keys
+        let firsts = on_shares(shares, &|s| {
+            let mut vals = vec![Quick::Blank; self.plans.len()];
+            let cap = most.saturating_mul(2).max(1);
+            let mut buf: Vec<T> = Vec::with_capacity(cap.min(chunk));
+            let mut worst: Option<T> = None;
+            let mut kept = 0usize;
+            for ci in rows(s) {
+                let Some(k) = self.key_of(ci, &mut vals, read)? else {
+                    continue;
+                };
+                kept = kept.saturating_add(1);
+                if most == 0 || worst.as_ref().is_some_and(|w| ord(&k, w) != Ordering::Less) {
+                    continue;
+                }
+                buf.push(k);
+                if buf.len() >= cap && buf.len() > most {
+                    buf.select_nth_unstable_by(most.saturating_sub(1), ord);
+                    buf.truncate(most);
+                    worst = buf.get(most.saturating_sub(1)).copied();
+                }
+            }
+            if buf.len() > most {
+                buf.select_nth_unstable_by(most.saturating_sub(1), ord);
+                buf.truncate(most);
+            }
+            Some((kept, buf))
+        });
+        let mut len = 0usize;
+        let mut best: Vec<T> = Vec::new();
+        for f in firsts {
+            let (k, b) = f?;
+            len = len.saturating_add(k);
+            best.extend(b);
+        }
+        // the bound: the `take`-th best key, unless every kept combination is a candidate
+        let take = most.min(len);
+        let thr = match take.checked_sub(1) {
+            Some(at) if at < len.saturating_sub(1) && at < best.len() => {
+                best.select_nth_unstable_by(at, ord);
+                best.get(at).copied()
+            }
+            _ => None,
+        };
+        drop(best);
+        // 2: the candidates of each share, in order
+        let lists = on_shares(shares, &|s| {
+            let mut vals = vec![Quick::Blank; self.plans.len()];
+            let (mut cands, mut keys) = (Vec::new(), Vec::new());
+            for ci in rows(s) {
+                let Some(k) = self.key_of(ci, &mut vals, read)? else {
+                    continue;
+                };
+                if thr.as_ref().is_none_or(|t| ord(&k, t) != Ordering::Greater) {
+                    cands.push(u32::try_from(ci).ok()?);
+                    keys.push(k);
+                }
+            }
+            Some((cands, keys))
+        });
+        let (mut cands, mut keys) = (Vec::new(), Vec::new());
+        for l in lists {
+            let (c, k) = l?;
+            cands.extend(c);
+            keys.extend(k);
+        }
+        Some((len, cands, keys))
+    }
 }
 
 /// `TOPN`'s rows among `cands` (positions, in position order) for the order `cmp`: the `take`
@@ -467,17 +649,17 @@ impl Engine<'_, '_> {
                     },
                     nc.saturating_mul(per),
                 )?;
-                let mut vectors = Vec::with_capacity(direct.len());
+                let mut plans = Vec::with_capacity(direct.len());
                 for (agg, c) in &direct {
-                    match self.vector_agg(*agg, *c, &fc, &groups, &combos)? {
-                        Some(v) => vectors.push(v),
+                    match self.vector_plan(*agg, *c, &fc, &groups)? {
+                        Some(p) => plans.push(p),
                         None => return Ok(None),
                     }
                 }
-                Ok(Some((vectors, charge)))
+                Ok(Some((plans, charge)))
             })();
             match whole {
-                Ok(Some((vectors, charge))) => Ok(Some(Computed::Whole(combos, vectors, charge))),
+                Ok(Some((plans, charge))) => Ok(Some(Computed::Whole(combos, plans, charge))),
                 Ok(None) => Ok(None),
                 // the values fit, not with the grouped scans that compute them: block by block
                 Err(_) if self.mem.refused > refused => {
@@ -491,29 +673,16 @@ impl Engine<'_, '_> {
         if let Some(o) = saved_outer {
             self.outer = o;
         }
-        let (combos, vectors, _charge) = match computed? {
+        let (combos, plans, _charge) = match computed? {
             None => return Ok(None),
             Some(Computed::Done((rows, len))) => {
                 #[cfg(test)]
                 GROUPING_TOPS.with(|c| c.set(c.get().saturating_add(1)));
                 return Ok(Some((Tab::tuples(cols, rows), len)));
             }
-            Some(Computed::Whole(c, v, ch)) => (c, v, ch),
+            Some(Computed::Whole(c, p, ch)) => (c, p, ch),
         };
-        let kept: Vec<u32> = (0..combos.len())
-            .filter(|ci| {
-                counted.is_empty()
-                    || counted.iter().any(|ii| {
-                        vectors
-                            .get(*ii)
-                            .and_then(|v| v.get(*ci))
-                            .is_some_and(|v| !v.is_blank())
-                    })
-            })
-            .filter_map(|ci| u32::try_from(ci).ok())
-            .collect();
-        let len = kept.len();
-        let take = if n >= len as f64 { len } else { n as usize };
+        let first = keys.first().copied();
         let gdata = groups
             .iter()
             .map(|c| self.col(*c))
@@ -524,37 +693,109 @@ impl Engine<'_, '_> {
                 _ => V::Blank,
             }
         };
-        let item_value =
-            |ii: usize, ci: usize| -> &V { vectors.get(ii).and_then(|v| v.get(ci)).unwrap_or(&V::Blank) };
-        let kept_at = |p: usize| kept.get(p).map_or(usize::MAX, |ci| *ci as usize);
-        // the first key once for every kept group: its `take`-th value bounds the candidates
-        let first = keys.first().copied();
-        let k0 = match first {
-            Some((KeyAt::Item(ii), _)) => TopKey::read(len, |p| item_value(ii, kept_at(p))),
-            Some((KeyAt::Group(gi), _)) => {
-                let vals: Vec<V> = (0..len).map(|p| group_value(gi, kept_at(p))).collect();
-                TopKey::read(len, |p| vals.get(p).unwrap_or(&V::Blank))
+        // the kept groups' count, the candidates (combinations not after the `take`-th on the
+        // first key, in order) and their first key: when that key is an item, in two passes that
+        // read the items' values from their scans without building them
+        let quick = match first {
+            Some((KeyAt::Item(ii), desc)) => {
+                for _ in &plans {
+                    self.tick(combos.len())?;
+                }
+                quick_top(&plans, &combos, &counted, ii, n, desc)
             }
-            None => None,
+            _ => None,
         };
-        let cands: Vec<usize> = match (&k0, first) {
-            (Some(k), Some((_, desc))) => k.candidates(take, desc),
-            _ => (0..len).collect(),
+        let (len, cands, k0, vectors) = match quick {
+            Some((len, cands, k0)) => {
+                #[cfg(test)]
+                QUICK_TOPS.with(|c| c.set(c.get().saturating_add(1)));
+                (len, cands, Some(k0), None)
+            }
+            None => {
+                // every group's values, as SUMMARIZECOLUMNS builds them
+                let mut vectors = Vec::with_capacity(plans.len());
+                for plan in &plans {
+                    vectors.push(self.vector_fill(plan, combos.len(), |i, pos, out| {
+                        let Some(combo) = combos.get(i) else {
+                            return false;
+                        };
+                        for (o, p) in out.iter_mut().zip(pos) {
+                            match combo.get(*p) {
+                                Some(x) => *o = *x,
+                                None => return false,
+                            }
+                        }
+                        true
+                    })?);
+                }
+                let item = |ii: usize, ci: usize| -> &V {
+                    vectors
+                        .get(ii)
+                        .and_then(|v: &Vec<V>| v.get(ci))
+                        .unwrap_or(&V::Blank)
+                };
+                let kept: Vec<u32> = (0..combos.len())
+                    .filter(|ci| counted.is_empty() || counted.iter().any(|ii| !item(*ii, *ci).is_blank()))
+                    .filter_map(|ci| u32::try_from(ci).ok())
+                    .collect();
+                let len = kept.len();
+                let take = if n >= len as f64 { len } else { n as usize };
+                let kept_at = |p: usize| kept.get(p).map_or(usize::MAX, |ci| *ci as usize);
+                // the first key once for every kept group: its `take`-th value bounds the
+                // candidates
+                let key = match first {
+                    Some((KeyAt::Item(ii), _)) => TopKey::read(len, |p| item(ii, kept_at(p))),
+                    Some((KeyAt::Group(gi), _)) => {
+                        let vals: Vec<V> = (0..len).map(|p| group_value(gi, kept_at(p))).collect();
+                        TopKey::read(len, |p| vals.get(p).unwrap_or(&V::Blank))
+                    }
+                    None => None,
+                };
+                let at: Vec<usize> = match (&key, first) {
+                    (Some(k), Some((_, desc))) => k.candidates(take, desc),
+                    _ => (0..len).collect(),
+                };
+                let cands: Vec<u32> = at.iter().filter_map(|p| kept.get(*p).copied()).collect();
+                let k0 = key.map(|k| k.at(&at));
+                (len, cands, k0, Some(vectors))
+            }
         };
-        // every key of the candidates, then the exact selection among them
+        let take = if n >= len as f64 { len } else { n as usize };
+        let cand = |j: usize| cands.get(j).map_or(usize::MAX, |ci| *ci as usize);
+        // the items' values of the candidates, read from their scans when none was built
         let nk = cands.len();
+        let read = if vectors.is_some() { 0 } else { plans.len() };
         let _mini_charge = self.charge_bytes(
             &move || format!("the sort keys of {nk} TOPN() candidates"),
-            nk.saturating_mul(super::mem::row_bytes(keys.len())),
+            nk.saturating_mul(super::mem::row_bytes(keys.len().saturating_add(read))),
         )?;
-        let mut mini: Vec<Vec<V>> = Vec::with_capacity(cands.len());
-        for p in &cands {
-            let ci = kept_at(*p);
+        let mut vals: Vec<Vec<V>> = Vec::with_capacity(if read > 0 { nk } else { 0 });
+        if read > 0 {
+            for j in 0..nk {
+                let combo = combos.get(cand(j));
+                let mut r = Vec::with_capacity(plans.len());
+                for plan in &plans {
+                    let g = combo.and_then(|c| plan.group_of(c));
+                    r.push(self.plan_value(plan, g)?);
+                }
+                vals.push(r);
+            }
+        }
+        // item `ii` of candidate `j`
+        let item_value = |ii: usize, j: usize| -> &V {
+            match &vectors {
+                Some(v) => v.get(ii).and_then(|v| v.get(cand(j))).unwrap_or(&V::Blank),
+                None => vals.get(j).and_then(|r| r.get(ii)).unwrap_or(&V::Blank),
+            }
+        };
+        // every key of the candidates, then the exact selection among them
+        let mut mini: Vec<Vec<V>> = Vec::with_capacity(nk);
+        for j in 0..nk {
             mini.push(
                 keys.iter()
                     .map(|(at, _)| match at {
-                        KeyAt::Item(ii) => item_value(*ii, ci).clone(),
-                        KeyAt::Group(gi) => group_value(*gi, ci),
+                        KeyAt::Item(ii) => item_value(*ii, j).clone(),
+                        KeyAt::Group(gi) => group_value(*gi, cand(j)),
                     })
                     .collect(),
             );
@@ -563,10 +804,7 @@ impl Engine<'_, '_> {
         let cmp = |a: usize, b: usize| -> Ordering {
             for (k, (_, desc)) in keys.iter().enumerate() {
                 let o = match (&k0, k) {
-                    (Some(k0), 0) => k0.cmp_rows(
-                        cands.get(a).copied().unwrap_or(usize::MAX),
-                        cands.get(b).copied().unwrap_or(usize::MAX),
-                    ),
+                    (Some(k0), 0) => k0.cmp_rows(a, b),
                     _ => {
                         let x = mini.get(a).and_then(|r| r.get(k)).unwrap_or(&blank);
                         let y = mini.get(b).and_then(|r| r.get(k)).unwrap_or(&blank);
@@ -580,17 +818,17 @@ impl Engine<'_, '_> {
             }
             Ordering::Equal
         };
-        let picked = top_rows((0..cands.len()).collect(), take, &cmp);
+        let picked = top_rows((0..nk).collect(), take, &cmp);
         // only the kept rows are built
         let mut rows = Vec::with_capacity(picked.len());
         for j in picked {
-            let ci = cands.get(j).map_or(usize::MAX, |p| kept_at(*p));
+            let ci = cand(j);
             let mut row = Vec::with_capacity(cols.len());
             for gi in 0..groups.len() {
                 row.push(group_value(gi, ci));
             }
             for ii in 0..direct.len() {
-                row.push(item_value(ii, ci).clone());
+                row.push(item_value(ii, j).clone());
             }
             rows.push(row);
         }
@@ -874,6 +1112,10 @@ impl Engine<'_, '_> {
 thread_local! {
     /// How many `TOPN`s the grouping path answered on this thread (tests check it runs).
     pub(super) static GROUPING_TOPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many of them read their items' values from the scans without building them.
+    pub(super) static QUICK_TOPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Tests: the fewest rows of a share (instead of [`PAR_ROWS`]), so small data goes by shares.
+    pub(super) static TEST_PAR_ROWS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// How many of them went block by block under a memory cap.
     pub(super) static GROUPING_BLOCKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many ranges of groups were scanned by [`Engine::grouping_top_ranges`].
@@ -1044,13 +1286,14 @@ impl TopSel {
 /// Rows a block selection picked, and the number of groups kept.
 type Picked = (Vec<Vec<V>>, usize);
 
-/// Every group's values, and their reservation.
-type Charged = (Vec<Vec<V>>, super::mem::Charge);
+/// The grouped scans every group's values are read from, and the reservation of those values.
+type Charged = (Vec<VecPlan>, super::mem::Charge);
 
-/// What [`Engine::grouping_top`] computed: every group's values (with their reservation), or the
-/// rows the block path already selected and the number of kept groups.
+/// What [`Engine::grouping_top`] computed: the grouped scans of every group's values (with the
+/// values' reservation), or the rows the block path already selected and the number of kept
+/// groups.
 enum Computed {
-    Whole(Combos, Vec<Vec<V>>, super::mem::Charge),
+    Whole(Combos, Vec<VecPlan>, super::mem::Charge),
     Done(Picked),
 }
 

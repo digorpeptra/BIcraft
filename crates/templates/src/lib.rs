@@ -55,6 +55,14 @@ impl Lang {
         }
     }
 
+    /// The model culture of a template in this language: `en-US` or `fr-FR`.
+    pub fn culture(self) -> &'static str {
+        match self {
+            Lang::En => "en-US",
+            Lang::Fr => "fr-FR",
+        }
+    }
+
     /// The template language of a language tag (`fr`, `fr-FR`, `fr_CA`): French for French,
     /// English for every other well-formed tag; `None` for an empty one.
     pub fn of_tag(tag: &str) -> Option<Lang> {

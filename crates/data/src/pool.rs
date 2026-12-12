@@ -139,6 +139,16 @@ impl<C: Pooled> Pool<C> {
         }
     }
 
+    /// [`Pool::put`] of a source's connection when it is dropped: when it has a key (`None`:
+    /// one that does not go back, a native query's) and the thread is not panicking.
+    pub fn give_back(&self, key: Option<u64>, conn: Option<C>) {
+        if let (Some(conn), Some(key)) = (conn, key)
+            && !std::thread::panicking()
+        {
+            self.put(key, conn);
+        }
+    }
+
     /// Keeps `conn` for the next source of `key` when it waits for a statement; else drops it.
     pub fn put(&self, key: u64, conn: C) {
         if !conn.is_idle() {

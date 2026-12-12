@@ -11,11 +11,13 @@ mod tempdir;
 
 mod analyze_tests;
 mod apply_define_tests;
+mod auto_date_tests;
 mod autodetect_tests;
 mod bulk_dax_tests;
 mod data_view_tests;
 mod date_table_tests;
 mod dax_queries_tests;
+mod db2_tests;
 mod edit_tests;
 mod get_data_tests;
 mod groups_tests;

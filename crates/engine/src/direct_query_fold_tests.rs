@@ -1,15 +1,19 @@
 //! G141: iterators over row expressions the source computes as DAX does are sent to the fake
 //! PostgreSQL, MySQL, Snowflake, SQL Server and Databricks servers in the `GROUP BY` query: sums
 //! and differences with constants (DAX's blanks), `RELATED` columns of a dimension joined
-//! many-to-one, `FILTER` conditions of comparisons, `IN` lists and `&&`. Each visual gets the
-//! values of the rows (blanks, negatives, fractions, Currency); a `RELATED` across a relationship
-//! the join cannot follow reads the rows.
+//! many-to-one, `FILTER` conditions of comparisons, `IN` lists, `&&`, `||` and `NOT`, `IF` and
+//! `SWITCH` bodies, `DIVIDE` and `/` by a constant. Each visual gets the values of the rows
+//! (blanks, negatives, fractions, Currency, divisions by 0 and by a blank); a `RELATED` across a
+//! relationship the join cannot follow, a Currency quotient and a division by a column read the
+//! rows.
 //!
 //! The fakes answer with a small SQL evaluator of their own (`Sql`): it runs the statements the
 //! connectors write (`SELECT [TOP (n)] … FROM t [LEFT JOIN (SELECT …) AS j ON …] [WHERE …]
-//! [GROUP BY …]` with `CASE`, `COALESCE`, `CAST`, `IN`, `IS NULL`, `SUM`, `MIN`, `MAX`, `COUNT`,
-//! `COUNT_BIG`) over the rows below, with SQL's own rules: NULL propagates, whole numbers are
-//! exact 64-bit integers, decimals exact; with a narrow dialect (SQL Server, Databricks,
+//! [GROUP BY …]` with `CASE`, `COALESCE`, `NULLIF`, `CAST`, `IN`, `IS NULL`, `AND`, `OR`, `NOT`,
+//! `/`, `SIGN`, `FLOOR`, `ABS`, `SUM`, `MIN`, `MAX`, `COUNT`, `COUNT_BIG`) over the rows below,
+//! with SQL's own rules: NULL propagates (three-valued `AND`, `OR`, `NOT`), a division by 0
+//! fails, whole numbers are exact 64-bit integers, decimals (a literal such as `0.0001` too)
+//! exact, doubles IEEE; with a narrow dialect (SQL Server, Databricks,
 //! PostgreSQL's `integer`), the whole-number columns and constants are 32-bit `int`s whose sums
 //! and products fail (SQL Server, PostgreSQL) or wrap (Spark without ANSI mode) past 2^31.
 
@@ -119,8 +123,28 @@ impl V {
 }
 
 /// `a op b` with SQL's rules: NULL for a NULL, exact whole numbers and decimals, else doubles;
-/// two `int`s give an `int`, past 2^31 an error or, with `wrap`, the low 32 bits.
+/// two `int`s give an `int`, past 2^31 an error or, with `wrap`, the low 32 bits. `/` divides
+/// whole numbers into a whole number (PostgreSQL's and SQL Server's rule), a double by anything
+/// into a double, fails on a decimal by a decimal or a whole number (the connectors divide only
+/// doubles) and on a division by 0.
 fn arith(op: char, a: V, b: V, wrap: bool) -> Result<V, String> {
+    if op == '/' {
+        return match (a.wide(), b.wide()) {
+            (V::Null, _) | (_, V::Null) => Ok(V::Null),
+            (V::I(_), V::I(0)) => Err("division by zero".into()),
+            (V::I(x), V::I(y)) => Ok(V::I(x / y)),
+            (x, y) if !matches!(x, V::F(_)) && !matches!(y, V::F(_)) => {
+                Err("the fake divides decimals only by doubles".into())
+            }
+            (x, y) => {
+                let (x, y) = (x.f().ok_or("not a number")?, y.f().ok_or("not a number")?);
+                if y == 0.0 {
+                    return Err("division by zero".into());
+                }
+                Ok(V::F(x / y))
+            }
+        };
+    }
     if let (V::N(x), V::N(y)) = (a, b) {
         let r = match op {
             '+' => x + y,
@@ -192,11 +216,16 @@ enum E {
     Bin(char, Box<E>, Box<E>),
     Cmp(String, Box<E>, Box<E>),
     And(Vec<E>),
+    Or(Vec<E>),
+    Not(Box<E>),
+    NullIf(Box<E>, Box<E>),
     IsNull(Box<E>, bool),
     In(Box<E>, Vec<E>),
     Case(Vec<(E, E)>, Option<Box<E>>),
     Coalesce(Vec<E>),
     Cast(Box<E>, Ty),
+    /// `SIGN`, `FLOOR` or `ABS` of a double.
+    Fn(String, Box<E>),
     Agg(String, Option<Box<E>>),
 }
 
@@ -405,15 +434,34 @@ impl Sql {
     }
 
     fn expr(&mut self) -> Option<E> {
-        let mut parts = vec![self.not_and()?];
+        let mut parts = vec![self.and()?];
+        while self.word("OR") {
+            parts.push(self.and()?);
+        }
+        Some(if parts.len() == 1 {
+            parts.pop()?
+        } else {
+            E::Or(parts)
+        })
+    }
+
+    fn and(&mut self) -> Option<E> {
+        let mut parts = vec![self.not()?];
         while self.word("AND") {
-            parts.push(self.not_and()?);
+            parts.push(self.not()?);
         }
         Some(if parts.len() == 1 {
             parts.pop()?
         } else {
             E::And(parts)
         })
+    }
+
+    fn not(&mut self) -> Option<E> {
+        if self.word("NOT") {
+            return Some(E::Not(Box::new(self.not()?)));
+        }
+        self.not_and()
     }
 
     fn not_and(&mut self) -> Option<E> {
@@ -456,10 +504,16 @@ impl Sql {
 
     fn term(&mut self) -> Option<E> {
         let mut a = self.unary()?;
-        while self.sym("*") {
-            a = E::Bin('*', Box::new(a), Box::new(self.unary()?));
+        loop {
+            let op = if self.sym("*") {
+                '*'
+            } else if self.sym("/") {
+                '/'
+            } else {
+                return Some(a);
+            };
+            a = E::Bin(op, Box::new(a), Box::new(self.unary()?));
         }
-        Some(a)
     }
 
     fn unary(&mut self) -> Option<E> {
@@ -474,6 +528,12 @@ impl Sql {
         self.at += 1;
         Some(match t {
             Tok::Ident(c) => E::Col(c),
+            // a decimal literal of up to 4 places is an exact decimal
+            Tok::Num(n) if n.contains('.') && !n.contains(['e', 'E']) && n.split('.').nth(1)?.len() <= 4 => {
+                let (whole, frac) = n.split_once('.')?;
+                let units = format!("{whole}{frac:0<4}").parse::<i128>().ok()?;
+                E::Lit(V::D(units))
+            }
             Tok::Num(n) if n.contains(['.', 'e', 'E']) => E::Lit(V::F(n.parse().ok()?)),
             Tok::Num(n) => {
                 let n: i64 = n.parse().ok()?;
@@ -537,6 +597,24 @@ impl Sql {
                     return None;
                 };
                 self.sym(")").then(|| E::Cast(Box::new(e), ty))?
+            }
+            Tok::Word(w) if ["SIGN", "FLOOR", "ABS"].contains(&w.as_str()) => {
+                if !self.sym("(") {
+                    return None;
+                }
+                let x = self.expr()?;
+                self.sym(")").then(|| E::Fn(w, Box::new(x)))?
+            }
+            Tok::Word(w) if w == "NULLIF" => {
+                if !self.sym("(") {
+                    return None;
+                }
+                let a = self.expr()?;
+                if !self.sym(",") {
+                    return None;
+                }
+                let b = self.expr()?;
+                self.sym(")").then(|| E::NullIf(Box::new(a), Box::new(b)))?
             }
             Tok::Word(w) if w == "COALESCE" => {
                 if !self.sym("(") {
@@ -609,6 +687,29 @@ fn eval(e: &E, env: &Env, group: &[Env], d: &Dialect) -> Result<V, String> {
             }
             out
         }
+        E::Or(v) => {
+            let mut out = V::B(false);
+            for x in v {
+                match eval(x, env, group, d)? {
+                    V::B(true) => return Ok(V::B(true)),
+                    V::B(false) => {}
+                    _ => out = V::Null,
+                }
+            }
+            out
+        }
+        E::Not(x) => match eval(x, env, group, d)? {
+            V::B(b) => V::B(!b),
+            _ => V::Null,
+        },
+        E::NullIf(a, b) => {
+            let a = eval(a, env, group, d)?;
+            if compare(a, eval(b, env, group, d)?).is_some_and(|o| o.is_eq()) {
+                V::Null
+            } else {
+                a
+            }
+        }
         E::IsNull(x, null) => V::B((eval(x, env, group, d)? == V::Null) == *null),
         E::In(x, list) => {
             let x = eval(x, env, group, d)?;
@@ -649,6 +750,23 @@ fn eval(e: &E, env: &Env, group: &[Env], d: &Dialect) -> Result<V, String> {
             (_, Ty::D) => return Err("the fake casts only numbers without a fraction to a decimal".into()),
             (V::I(i), _) => V::I(i),
             (v, _) => V::I(v.f().ok_or("not a number")?.round() as i64),
+        },
+        E::Fn(f, x) => match eval(x, env, group, d)? {
+            V::Null => V::Null,
+            v => {
+                let x = v.f().ok_or("not a number")?;
+                V::F(match f.as_str() {
+                    "SIGN" => {
+                        if x == 0.0 {
+                            0.0
+                        } else {
+                            x.signum()
+                        }
+                    }
+                    "FLOOR" => x.floor(),
+                    _ => x.abs(),
+                })
+            }
         },
         E::Agg(f, arg) => {
             let Some(arg) = arg else {
@@ -705,11 +823,12 @@ fn ty_of(e: &E, cols: &[(String, Ty)]) -> Option<Ty> {
     match e {
         E::Col(c) => cols.iter().find(|(n, _)| n == c).map(|(_, t)| *t),
         E::Lit(v) => v.ty(),
-        E::Neg(x) => t(x),
+        E::Neg(x) | E::NullIf(x, _) => t(x),
         E::Bin(_, a, b) => widest(&mut [t(a), t(b)].into_iter()),
         E::Case(arms, other) => widest(&mut arms.iter().map(|(_, v)| t(v)).chain(other.iter().map(|o| t(o)))),
         E::Coalesce(v) => widest(&mut v.iter().map(t)),
         E::Cast(_, ty) => Some(*ty),
+        E::Fn(..) => Some(Ty::F),
         E::Agg(f, Some(x)) if f != "COUNT" && f != "COUNT_BIG" => t(x),
         _ => Some(Ty::I),
     }
@@ -960,6 +1079,191 @@ const WIDE: &[(&str, &str)] = &[
     (
         "HugeIf",
         "COUNTX(FILTER(Sales, Sales[QTY] * 1000000000 > 3000000000), Sales[ID])",
+    ),
+];
+
+/// Measures of `||` and `NOT` conditions (a blank in a list under `NOT`), `IF` and `SWITCH`
+/// bodies (no else, whole numbers with doubles, Currency branches, a blank subject),
+/// and divisions: `DIVIDE` by 0 and by a blank (blank, or the alternate result), `/` by
+/// constants, a `RELATED` divisor, a quotient in a condition.
+const MORE: &[(&str, &str)] = &[
+    (
+        "Either",
+        "SUMX(FILTER(Sales, Sales[QTY] > 3 || Sales[GRP] = 3), Sales[PRICE])",
+    ),
+    (
+        "NotIn",
+        "COUNTX(FILTER(Sales, NOT(Sales[GRP] IN {1, 2})), Sales[ID])",
+    ),
+    (
+        "NotBoth",
+        "SUMX(FILTER(Sales, NOT (Sales[QTY] >= 2 && Sales[QTY] <= 4) || RELATED(Product[CAT]) IN {2}), \
+         Sales[AMOUNT])",
+    ),
+    (
+        "Clipped",
+        "SUMX(Sales, IF(Sales[QTY] > 0, Sales[QTY] * Sales[PRICE], 0))",
+    ),
+    ("Cheap", "SUMX(Sales, IF(Sales[PRICE] < 1, Sales[AMOUNT]))"),
+    (
+        "Mixed",
+        "MINX(Sales, IF(Sales[GRP] = 2, Sales[QTY], Sales[PRICE]))",
+    ),
+    (
+        "Floor",
+        "AVERAGEX(Sales, IF(NOT(Sales[QTY] IN {4, 7}), Sales[AMOUNT], Sales[AMOUNT] * -2))",
+    ),
+    (
+        "Banded",
+        "SUMX(Sales, SWITCH(Sales[GRP], 1, Sales[QTY], 2, Sales[QTY] * 10, -1))",
+    ),
+    (
+        "Sign",
+        "MAXX(Sales, SWITCH(TRUE(), Sales[PRICE] > 1, 1, Sales[PRICE] < 0, -1, 0))",
+    ),
+    ("Unit", "SUMX(Sales, DIVIDE(Sales[PRICE], Sales[QTY] - 4))"),
+    ("UnitOr", "SUMX(Sales, DIVIDE(Sales[QTY], Sales[QTY] - 4, 100))"),
+    ("Quarter", "AVERAGEX(Sales, Sales[QTY] / 4 - Sales[PRICE] / -0.5)"),
+    (
+        "PerKg",
+        "SUMX(Sales, DIVIDE(Sales[QTY], RELATED(Product[WEIGHT])))",
+    ),
+    (
+        "Ratio",
+        "COUNTX(FILTER(Sales, DIVIDE(Sales[QTY], Sales[GRP]) > 1), Sales[ID])",
+    ),
+];
+
+/// Statements the sources get for [`MORE`]: a list under `NOT` is never NULL, a division starts
+/// from the double 1 and divides by `NULLIF(y, 0)` (by a constant as it is).
+const WANT_PG: &[&str] = &[
+    "(NOT (CAST(\"GRP\" AS bigint) IS NOT NULL AND CAST(\"GRP\" AS bigint) IN (1, 2)))",
+    " OR ",
+    "ELSE CAST(0 AS bigint) END",
+    "(CAST(1 AS double precision) * (CAST(\"PRICE\" AS double precision)) / NULLIF(",
+    "/ CAST(4 AS bigint))",
+];
+const WANT_MY: &[&str] = &[
+    "(NOT (`GRP` IS NOT NULL AND `GRP` IN (1, 2)))",
+    " OR ",
+    "(1e0 * (`PRICE`) / NULLIF(",
+];
+const WANT_SF: &[&str] = &[
+    "(NOT (\"GRP\" IS NOT NULL AND \"GRP\" IN (1, 2)))",
+    " OR ",
+    "(CAST(1e0 AS DOUBLE) * (CAST(\"PRICE\" AS DOUBLE)) / NULLIF(",
+];
+const WANT_MS: &[&str] = &[
+    "(NOT (CAST([GRP] AS bigint) IS NOT NULL AND CAST([GRP] AS bigint) IN (1, 2)))",
+    " OR ",
+    "(CAST(1e0 AS float) * (CAST([PRICE] AS float)) / NULLIF(",
+];
+const WANT_DBX: &[&str] = &[
+    "(NOT (CAST(`GRP` AS DECIMAL(38,0)) IS NOT NULL AND CAST(`GRP` AS DECIMAL(38,0)) IN (1, 2)))",
+    " OR ",
+    "(CAST(1e0 AS DOUBLE) * (CAST(`PRICE` AS DOUBLE)) / NULLIF(",
+];
+
+/// Divisions by a column where no row divides a value by a blank or 0 (a `FILTER`, an `IF`, a
+/// `SWITCH` arm keeps those out; a blank divided by a blank is blank), and Currency arithmetic:
+/// quotients and products by whole numbers and doubles rounded half away from zero (ties at half
+/// a ten-thousandth, negative ones too: -5.5001 / 2, 0.0007 / -2), a number divided by a
+/// Currency, Currency by Currency.
+const DIVS: &[(&str, &str)] = &[
+    (
+        "PerQty",
+        "SUMX(FILTER(Sales, Sales[QTY] <> 0), Sales[PRICE] / Sales[QTY])",
+    ),
+    (
+        "Blanks",
+        "SUMX(FILTER(Sales, Sales[GRP] <> 1), Sales[PRICE] / Sales[QTY])",
+    ),
+    (
+        "Guarded",
+        "SUMX(Sales, IF(Sales[QTY] <> 0, Sales[AMOUNT] / Sales[QTY]))",
+    ),
+    (
+        "Arm",
+        "AVERAGEX(Sales, SWITCH(TRUE(), Sales[QTY] = 0, 0, Sales[PRICE] / Sales[QTY]))",
+    ),
+    ("Half", "SUMX(Sales, Sales[AMOUNT] / 2)"),
+    ("HalfNeg", "AVERAGEX(Sales, Sales[AMOUNT] / -2)"),
+    ("Share", "MINX(Sales, DIVIDE(Sales[AMOUNT], Sales[QTY] - 2))"),
+    ("Disc", "SUMX(Sales, Sales[AMOUNT] * Sales[PRICE])"),
+    ("HalfOff", "AVERAGEX(Sales, Sales[AMOUNT] * 0.5)"),
+    ("Vat", "MAXX(Sales, 1.2 * Sales[AMOUNT])"),
+    (
+        "PerAmt",
+        "SUMX(FILTER(Sales, Sales[AMOUNT] <> 0), Sales[QTY] / Sales[AMOUNT])",
+    ),
+    ("Sq", "SUMX(Sales, Sales[AMOUNT] * RELATED(Product[LIST]))"),
+    (
+        "OfList",
+        "AVERAGEX(Sales, DIVIDE(Sales[AMOUNT], RELATED(Product[LIST])))",
+    ),
+];
+
+/// Statements the sources get for [`DIVS`]: a Currency's ten-thousandths as an exact double, a
+/// rounding half away from zero in exact steps, and the count of the rows to keep off the
+/// source (a value divided by a blank or 0).
+const WANT_DIVS: &[&str] = &[
+    "FLOOR(ABS(",
+    " THEN 1 ELSE 0 END) AS ",
+    " * 0.0001)",
+    " IS NOT NULL AND COALESCE(",
+];
+const UNITS_PG: &str = "CAST(CAST((\"AMOUNT\") * 10000 AS bigint) AS double precision)";
+const UNITS_MY: &str = "(1e0 * CAST((`AMOUNT`) * 10000 AS SIGNED))";
+const UNITS_SF: &str = "CAST(CAST((\"AMOUNT\") * 10000 AS BIGINT) AS DOUBLE)";
+const UNITS_MS: &str = "CAST(CAST(CAST(([AMOUNT]) AS decimal(38,4)) * 10000 AS bigint) AS float)";
+const UNITS_DBX: &str = "CAST(CAST((`AMOUNT`) * 10000 AS BIGINT) AS DOUBLE)";
+
+/// Each of [`WANT_DIVS`] and `units` among the statements `queries`.
+fn sent_divs(queries: &[String], units: &str) {
+    for want in WANT_DIVS.iter().chain([&units]) {
+        assert!(queries.iter().any(|q| q.contains(want)), "{want}\n{queries:#?}");
+    }
+}
+
+/// Measures with a row the source would not compute as DAX does: a value divided by a blank (an
+/// infinity in DAX) over the table, within a `FILTER` and within an `IF` branch, a Currency
+/// whose ten-thousandths pass 2^53 (its double would not be exact), a Currency product whose
+/// ten-thousandths pass 2^52. The grouped query counts those rows, and the visual reads the rows.
+const GUARDED: &[(&str, &str)] = &[
+    ("Inf", "SUMX(Sales, Sales[PRICE] / Sales[QTY])"),
+    (
+        "InfIn",
+        "SUMX(FILTER(Sales, Sales[GRP] = 1), Sales[PRICE] / Sales[QTY])",
+    ),
+    (
+        "InfIf",
+        "SUMX(Sales, IF(Sales[GRP] = 1, Sales[PRICE] / Sales[QTY], 0))",
+    ),
+    ("Vast", "SUMX(Sales, Sales[AMOUNT] * 1000000000000 / 3)"),
+    (
+        "Scaled",
+        "SUMX(Sales, Sales[AMOUNT] * (Sales[PRICE] * 100000000000))",
+    ),
+];
+
+/// Measures whose row expressions the sources would not compute as DAX does: a Currency with a
+/// double (the evaluator's type depends on the double's values), a Currency rounding within
+/// another, branches mixing a Currency with another kind, a double in a condition.
+const KEPT: &[(&str, &str)] = &[
+    ("Added", "SUMX(Sales, Sales[AMOUNT] + Sales[PRICE])"),
+    ("Nested", "SUMX(Sales, Sales[AMOUNT] / 2 * Sales[PRICE])"),
+    (
+        "Either",
+        "SUMX(Sales, IF(Sales[QTY] > 0, Sales[AMOUNT], Sales[PRICE]))",
+    ),
+    // DAX's average of Currency and whole values is a double, of Currency values a Currency
+    (
+        "Ones",
+        "AVERAGEX(Sales, IF(NOT(Sales[QTY] IN {4, 7}), Sales[AMOUNT], 1))",
+    ),
+    (
+        "Halves",
+        "SUMX(FILTER(Sales, Sales[QTY] > 1 || Sales[PRICE] > 0.5), Sales[ID])",
     ),
 ];
 
@@ -1230,6 +1534,64 @@ mod postgres {
     }
 
     #[test]
+    fn postgresql_iterators_of_conditions_ifs_and_divisions_are_sent_in_the_group_by() {
+        let (srv, _dir, mut s, visuals) = start("shop", &PG, MORE);
+        check(&mut s, "postgresql", &visuals);
+        let queries = srv.seen().prepared;
+        for want in WANT_PG {
+            assert!(queries.iter().any(|q| q.contains(want)), "{want}\n{queries:#?}");
+        }
+    }
+
+    #[test]
+    fn postgresql_divisions_by_columns_and_currency_arithmetic_are_sent_in_the_group_by() {
+        let (srv, _dir, mut s, visuals) = start("shop", &PG, DIVS);
+        check(&mut s, "postgresql", &visuals);
+        sent_divs(&srv.seen().prepared, UNITS_PG);
+    }
+
+    /// Each of [`GUARDED`] sends the grouped query, whose count of the rows the source would not
+    /// compute as DAX does takes every visual to the rows.
+    #[test]
+    fn postgresql_rows_the_source_would_not_compute_as_dax_take_the_visual_to_the_rows() {
+        let mut folded = Vec::new();
+        for m in GUARDED {
+            let (srv, _dir, s, visuals) = start("shop", &PG, &[*m]);
+            for v in &visuals {
+                let d = data(&s, v);
+                if path(&d) != "rows" {
+                    folded.push((m.0, path(&d).to_string()));
+                }
+            }
+            let queries = srv.seen().prepared;
+            assert!(
+                queries
+                    .iter()
+                    .any(|q| q.contains(" GROUP BY ") && q.contains("COUNT(CASE WHEN ")),
+                "{m:?}: {queries:#?}"
+            );
+        }
+        assert!(folded.is_empty(), "{folded:?}");
+    }
+
+    /// Each of [`KEPT`] reads the rows, with their values.
+    #[test]
+    fn postgresql_iterators_the_source_would_not_compute_as_dax_read_the_rows() {
+        let mut folded = Vec::new();
+        for m in KEPT {
+            let (_srv, _dir, s, visuals) = start("shop", &PG, &[*m]);
+            for v in &visuals {
+                let d = data(&s, v);
+                assert_eq!(d["status"], "ok", "{m:?}: {d}");
+                if path(&d) != "rows" {
+                    folded.push((m.0, path(&d).to_string()));
+                }
+            }
+        }
+        assert!(folded.is_empty(), "{folded:?}");
+    }
+
+    #[test]
     fn postgresql_related_columns_of_another_connection_read_the_rows() {
         let (srv, _dir, s, visuals) = start("other", &PG, MEASURES);
         let d = data(&s, &visuals[0]);
@@ -1285,8 +1647,7 @@ mod mysql {
         Reply::rows(&cols, &refs)
     }
 
-    #[test]
-    fn mysql_iterators_of_sums_related_columns_and_filters_are_sent_in_the_group_by() {
+    fn start(measures: &[(&str, &str)]) -> (fake::FakeServer, TempDir, Session, Vec<String>) {
         let srv = fake::start(Script::new(USER, PASSWORD, Arc::new(reply))).unwrap();
         let server = srv.server();
         let query = |t: &str, _: &str| {
@@ -1296,7 +1657,7 @@ mod mysql {
             )
         };
         let dir = TempDir::new("engine-dq-fold-mysql");
-        let (mut s, visuals) = session(&dir, "mysql", &query, "shop", MEASURES, |s| {
+        let (s, visuals) = session(&dir, "mysql", &query, "shop", measures, |s| {
             s.mysql_settings = Some(crate::MySqlSettings {
                 extra_roots: tls::pem_certificates(fake::CA_PEM).unwrap(),
                 ..crate::MySqlSettings::default()
@@ -1307,6 +1668,12 @@ mod mysql {
                 json!({"kind": "mysql", "server": server, "user": USER, "password": PASSWORD}),
             );
         });
+        (srv, dir, s, visuals)
+    }
+
+    #[test]
+    fn mysql_iterators_of_sums_related_columns_and_filters_are_sent_in_the_group_by() {
+        let (srv, _dir, mut s, visuals) = start(MEASURES);
         check(&mut s, "mysql", &visuals);
         let queries = srv.seen().queries;
         for want in [
@@ -1320,6 +1687,23 @@ mod mysql {
         }
         let count = || srv.seen().queries.iter().filter(|q| is_joined_group(q)).count();
         hostile(&mut s, &visuals[0], &count);
+    }
+
+    #[test]
+    fn mysql_iterators_of_conditions_ifs_and_divisions_are_sent_in_the_group_by() {
+        let (srv, _dir, mut s, visuals) = start(MORE);
+        check(&mut s, "mysql", &visuals);
+        let queries = srv.seen().queries;
+        for want in WANT_MY {
+            assert!(queries.iter().any(|q| q.contains(want)), "{want}\n{queries:#?}");
+        }
+    }
+
+    #[test]
+    fn mysql_divisions_by_columns_and_currency_arithmetic_are_sent_in_the_group_by() {
+        let (srv, _dir, mut s, visuals) = start(DIVS);
+        check(&mut s, "mysql", &visuals);
+        sent_divs(&srv.seen().queries, UNITS_MY);
     }
 }
 
@@ -1364,8 +1748,7 @@ mod snowflake {
         Ok((cols, rows))
     }
 
-    #[test]
-    fn snowflake_iterators_of_sums_related_columns_and_filters_are_sent_in_the_group_by() {
+    fn start(measures: &[(&str, &str)]) -> (FakeServer, TempDir, Session, Vec<String>) {
         let mut tables = HashMap::new();
         for t in ["sales", "product"] {
             tables.insert(
@@ -1389,9 +1772,15 @@ mod snowflake {
             )
         };
         let dir = TempDir::new("engine-dq-fold-snowflake");
-        let (mut s, visuals) = session(&dir, "snowflake", &query, "SHOP", &all_measures(), |s| {
+        let (s, visuals) = session(&dir, "snowflake", &query, "SHOP", measures, |s| {
             snowflake(s, &server)
         });
+        (server, dir, s, visuals)
+    }
+
+    #[test]
+    fn snowflake_iterators_of_sums_related_columns_and_filters_are_sent_in_the_group_by() {
+        let (server, _dir, mut s, visuals) = start(&all_measures());
         check(&mut s, "snowflake", &visuals);
         let queries = server.statements();
         for want in [
@@ -1407,6 +1796,23 @@ mod snowflake {
         }
         let count = || server.statements().iter().filter(|q| is_joined_group(q)).count();
         hostile(&mut s, &visuals[0], &count);
+    }
+
+    #[test]
+    fn snowflake_iterators_of_conditions_ifs_and_divisions_are_sent_in_the_group_by() {
+        let (server, _dir, mut s, visuals) = start(MORE);
+        check(&mut s, "snowflake", &visuals);
+        let queries = server.statements();
+        for want in WANT_SF {
+            assert!(queries.iter().any(|q| q.contains(want)), "{want}\n{queries:#?}");
+        }
+    }
+
+    #[test]
+    fn snowflake_divisions_by_columns_and_currency_arithmetic_are_sent_in_the_group_by() {
+        let (server, _dir, mut s, visuals) = start(DIVS);
+        check(&mut s, "snowflake", &visuals);
+        sent_divs(&server.statements(), UNITS_SF);
     }
 }
 
@@ -1498,8 +1904,7 @@ mod sqlserver {
         Some(t)
     }
 
-    #[test]
-    fn sql_server_iterators_of_sums_related_columns_and_filters_are_sent_in_the_group_by() {
+    fn start(measures: &[(&str, &str)]) -> (fake::FakeServer, TempDir, Session, Vec<String>) {
         let srv = fake::start(Script::new(USER, PASSWORD, Arc::new(reply))).unwrap();
         let server = srv.server();
         let query = |t: &str, db: &str| {
@@ -1509,7 +1914,7 @@ mod sqlserver {
             )
         };
         let dir = TempDir::new("engine-dq-fold-sqlserver");
-        let (mut s, visuals) = session(&dir, "sqlserver", &query, "shop", &all_measures(), |s| {
+        let (s, visuals) = session(&dir, "sqlserver", &query, "shop", measures, |s| {
             s.sql_settings = Some(crate::SqlSettings {
                 extra_roots: tls::pem_certificates(fake::CA_PEM).unwrap(),
                 ..crate::SqlSettings::default()
@@ -1520,6 +1925,12 @@ mod sqlserver {
                 json!({"server": server, "user": USER, "password": PASSWORD}),
             );
         });
+        (srv, dir, s, visuals)
+    }
+
+    #[test]
+    fn sql_server_iterators_of_sums_related_columns_and_filters_are_sent_in_the_group_by() {
+        let (srv, _dir, mut s, visuals) = start(&all_measures());
         check(&mut s, "sqlserver", &visuals);
         let queries = srv.seen().batches;
         for want in [
@@ -1536,6 +1947,23 @@ mod sqlserver {
         }
         let count = || srv.seen().batches.iter().filter(|q| is_joined_group(q)).count();
         hostile(&mut s, &visuals[0], &count);
+    }
+
+    #[test]
+    fn sql_server_iterators_of_conditions_ifs_and_divisions_are_sent_in_the_group_by() {
+        let (srv, _dir, mut s, visuals) = start(MORE);
+        check(&mut s, "sqlserver", &visuals);
+        let queries = srv.seen().batches;
+        for want in WANT_MS {
+            assert!(queries.iter().any(|q| q.contains(want)), "{want}\n{queries:#?}");
+        }
+    }
+
+    #[test]
+    fn sql_server_divisions_by_columns_and_currency_arithmetic_are_sent_in_the_group_by() {
+        let (srv, _dir, mut s, visuals) = start(DIVS);
+        check(&mut s, "sqlserver", &visuals);
+        sent_divs(&srv.seen().batches, UNITS_MS);
     }
 }
 
@@ -1584,8 +2012,7 @@ mod databricks {
         Ok((cols, rows))
     }
 
-    #[test]
-    fn databricks_iterators_of_sums_related_columns_and_filters_are_sent_in_the_group_by() {
+    fn start(measures: &[(&str, &str)]) -> (FakeServer, TempDir, Session, Vec<String>) {
         let mut tables = HashMap::new();
         for t in ["sales", "product"] {
             tables.insert(
@@ -1610,7 +2037,7 @@ mod databricks {
             )
         };
         let dir = TempDir::new("engine-dq-fold-databricks");
-        let (mut s, visuals) = session(&dir, "databricks", &query, "shop", &all_measures(), |s| {
+        let (s, visuals) = session(&dir, "databricks", &query, "shop", measures, |s| {
             s.test_endpoint = Some(TestEndpoint {
                 host: DB_HOST.into(),
                 base: server.base.clone(),
@@ -1625,6 +2052,12 @@ mod databricks {
                 bicraft_databricks::Token::new(DB_TOKEN).ok_or_else(|| "no token".to_string())
             })));
         });
+        (server, dir, s, visuals)
+    }
+
+    #[test]
+    fn databricks_iterators_of_sums_related_columns_and_filters_are_sent_in_the_group_by() {
+        let (server, _dir, mut s, visuals) = start(&all_measures());
         check(&mut s, "databricks", &visuals);
         let queries = server.statements();
         for want in [
@@ -1639,5 +2072,22 @@ mod databricks {
         }
         let count = || server.statements().iter().filter(|q| is_joined_group(q)).count();
         hostile(&mut s, &visuals[0], &count);
+    }
+
+    #[test]
+    fn databricks_iterators_of_conditions_ifs_and_divisions_are_sent_in_the_group_by() {
+        let (server, _dir, mut s, visuals) = start(MORE);
+        check(&mut s, "databricks", &visuals);
+        let queries = server.statements();
+        for want in WANT_DBX {
+            assert!(queries.iter().any(|q| q.contains(want)), "{want}\n{queries:#?}");
+        }
+    }
+
+    #[test]
+    fn databricks_divisions_by_columns_and_currency_arithmetic_are_sent_in_the_group_by() {
+        let (server, _dir, mut s, visuals) = start(DIVS);
+        check(&mut s, "databricks", &visuals);
+        sent_divs(&server.statements(), UNITS_DBX);
     }
 }

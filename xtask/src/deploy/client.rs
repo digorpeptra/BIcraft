@@ -71,6 +71,9 @@ pub fn connect(addr: SocketAddr) -> Result<TcpStream, String> {
         .map_err(|e| format!("connect {addr}: {e}"))?;
     s.set_read_timeout(Some(TIMEOUT)).map_err(|e| e.to_string())?;
     s.set_write_timeout(Some(TIMEOUT)).map_err(|e| e.to_string())?;
+    // the head and the body are two writes: without this, Nagle holds the body for the server's
+    // delayed acknowledgement
+    s.set_nodelay(true).map_err(|e| e.to_string())?;
     Ok(s)
 }
 

@@ -8,8 +8,14 @@
 //! and `NULLS LAST` descending, M's order (PostgreSQL's default puts nulls last ascending).
 
 use bicraft_data::connect::{
-    AggFn, CmpOp, Grouping, ListFn, Literal, Pred, RemoteColumn, RemoteQuery, RemoteType, RowKind, RowSql,
+    AggFn, Arg, Grouping, ListFn, Literal, RemoteColumn, RemoteQuery, RemoteType, RowKind, RowSql,
 };
+#[cfg(test)]
+use bicraft_data::connect::{CmpOp, Pred};
+use bicraft_data::sql_text::{self, Dialect, find_column};
+
+use crate::proto::Param;
+use crate::types::oid;
 
 /// `"name"`.
 pub fn ident(name: &str) -> String {
@@ -33,6 +39,36 @@ pub fn text_literal(t: &str) -> Result<String, String> {
     })
 }
 
+/// A native query's parameter as bound to its placeholder, typed as the constant it stands for
+/// would be: null and text left for the server to infer from where they stand (a quoted
+/// constant's `unknown`), a logical a `boolean`, a whole number up to 2^53 an `integer` or a
+/// `bigint`, another finite number a `double precision`, a binary value a `bytea`. Text holding
+/// a NUL character is refused (PostgreSQL text cannot hold one).
+pub fn parameter(v: &Arg) -> Result<Param, String> {
+    let (type_oid, value) = match v {
+        Arg::Null => (0, None),
+        Arg::Logical(b) => (oid::BOOL, Some(if *b { "t" } else { "f" }.to_string())),
+        Arg::Number(x) if !x.is_finite() => return Err("not a finite number".into()),
+        Arg::Number(x) if x.fract() == 0.0 && x.abs() <= 9_007_199_254_740_992.0 => {
+            let whole = format!("{x:.0}");
+            let fits = whole.parse::<i32>().is_ok();
+            (if fits { oid::INT4 } else { oid::INT8 }, Some(whole))
+        }
+        Arg::Number(x) => (oid::FLOAT8, Some(format!("{x:e}"))),
+        Arg::Text(t) if t.contains('\0') => return Err("PostgreSQL text cannot hold a NUL character".into()),
+        Arg::Text(t) => (0, Some(t.clone())),
+        Arg::Binary(b) => {
+            let hex: String = b.iter().map(|byte| format!("{byte:02x}")).collect();
+            (oid::BYTEA, Some(format!("\\x{hex}")))
+        }
+        _ => return Err("must be null, a logical, a number, a text or a binary value".into()),
+    };
+    Ok(Param {
+        type_oid,
+        value: value.map(String::into_bytes),
+    })
+}
+
 fn literal(v: &Literal) -> Result<String, String> {
     Ok(match v {
         Literal::Logical(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
@@ -50,60 +86,21 @@ fn operand(column: &str, value: &Literal) -> String {
     }
 }
 
-/// A predicate in M semantics as SQL: a SQL comparison with `NULL` excludes the row, which
-/// matches M except for `<>`, where M keeps nulls.
-fn predicate(p: &Pred) -> Result<String, String> {
-    Ok(match p {
-        Pred::IsNull(c) => format!("{} IS NULL", ident(c)),
-        Pred::NotNull(c) => format!("{} IS NOT NULL", ident(c)),
-        Pred::And(v) => {
-            let parts: Vec<String> = v.iter().map(predicate).collect::<Result<_, _>>()?;
-            format!("({})", parts.join(" AND "))
-        }
-        Pred::In { column, values } => {
-            let vs: Vec<String> = values.iter().map(literal).collect::<Result<_, _>>()?;
-            match values.first() {
-                None => "FALSE".to_string(),
-                Some(first) => format!("{} IN ({})", operand(column, first), vs.join(", ")),
-            }
-        }
-        Pred::Compare { column, op, value } => {
-            let c = operand(column, value);
-            let v = literal(value)?;
-            match op {
-                CmpOp::Eq => format!("{c} = {v}"),
-                CmpOp::Ne => format!("({c} <> {v} OR {} IS NULL)", ident(column)),
-                CmpOp::Lt => format!("{c} < {v}"),
-                CmpOp::Le => format!("{c} <= {v}"),
-                CmpOp::Gt => format!("{c} > {v}"),
-                CmpOp::Ge => format!("{c} >= {v}"),
-            }
-        }
-    })
-}
+/// The dialect of [`sql_text`].
+struct Pg;
 
-/// ` WHERE a AND b …` (top-level conjunctions flattened), or nothing.
-fn where_clause(filter: &[Pred]) -> Result<String, String> {
-    if filter.is_empty() {
-        return Ok(String::new());
+impl Dialect for Pg {
+    fn ident(&self, name: &str) -> String {
+        ident(name)
     }
-    fn flat<'p>(p: &'p Pred, out: &mut Vec<&'p Pred>) {
-        match p {
-            Pred::And(v) => v.iter().for_each(|p| flat(p, out)),
-            other => out.push(other),
-        }
-    }
-    let mut atoms = Vec::new();
-    filter.iter().for_each(|p| flat(p, &mut atoms));
-    let parts: Vec<String> = atoms.into_iter().map(predicate).collect::<Result<_, _>>()?;
-    Ok(format!(" WHERE {}", parts.join(" AND ")))
-}
 
-fn find<'c>(columns: &'c [RemoteColumn], n: &str) -> Result<&'c RemoteColumn, String> {
-    columns
-        .iter()
-        .find(|c| c.name == n)
-        .ok_or_else(|| format!("The column '{n}' of the table wasn't found."))
+    fn literal(&mut self, v: &Literal) -> Result<String, String> {
+        literal(v)
+    }
+
+    fn operand(&self, column: &str, value: &Literal) -> String {
+        operand(column, value)
+    }
 }
 
 /// `SELECT … FROM table [WHERE …] [ORDER BY …] [LIMIT n]` over `table` (a quoted name) whose
@@ -115,86 +112,15 @@ pub fn select(
     columns: &[RemoteColumn],
     joined: &[(String, Vec<RemoteColumn>)],
 ) -> Result<String, String> {
-    if joined.len() != q.joins.len() {
-        return Err("a joined table is missing".into());
-    }
-    let mut added: Vec<RemoteColumn> = Vec::new();
-    let mut from = table.to_string();
-    for (i, (j, (name, cols))) in q.joins.iter().zip(joined).enumerate() {
-        let mut items: Vec<String> = Vec::new();
-        for k in &j.keys {
-            items.push(format!(
-                "{} AS {}",
-                ident(&find(cols, &k.right)?.name),
-                ident(&k.alias)
-            ));
-        }
-        for (c, n) in &j.columns {
-            let mut col = find(cols, c)?.clone();
-            items.push(format!("{} AS {}", ident(&col.name), ident(n)));
-            col.name.clone_from(n);
-            added.push(col);
-        }
-        let on: Vec<String> = j
-            .keys
-            .iter()
-            .map(|k| format!("{} = {}", ident(&k.left), ident(&k.alias)))
-            .collect();
-        from.push_str(&format!(
-            " LEFT JOIN (SELECT {} FROM {name}{}) AS {} ON {}",
-            items.join(", "),
-            where_clause(&j.filter)?,
-            ident(&format!("bicraft_join{i}")),
-            on.join(" AND ")
-        ));
-    }
-    let all: Vec<RemoteColumn> = columns.iter().chain(&added).cloned().collect();
-    if let Some(g) = &q.group {
-        return grouped(q, g, &from, &all);
-    }
-    let mut list: Vec<String> = match &q.columns {
-        None => all.iter().map(|c| ident(&c.name)).collect(),
-        Some(names) if names.is_empty() => all.iter().map(|c| ident(&c.name)).collect(),
-        Some(names) => names
-            .iter()
-            .map(|n| find(&all, n).map(|c| ident(&c.name)))
-            .collect::<Result<_, _>>()?,
-    };
-    if q.columns.as_ref().is_some_and(|c| !c.is_empty()) && !q.joins.is_empty() {
-        list.extend(added.iter().map(|c| ident(&c.name)));
-    }
-    let mut sql = format!(
-        "SELECT {} FROM {from}",
-        if list.is_empty() {
-            "*".to_string()
-        } else {
-            list.join(", ")
-        }
-    );
-    sql.push_str(&where_clause(&q.filter)?);
-    if !q.sort.is_empty() {
-        let keys: Vec<String> = q
-            .sort
-            .iter()
-            .map(|k| {
-                format!(
-                    "{} {}",
-                    ident(&k.column),
-                    if k.descending {
-                        "DESC NULLS LAST"
-                    } else {
-                        "ASC NULLS FIRST"
-                    }
-                )
-            })
-            .collect();
-        sql.push_str(" ORDER BY ");
-        sql.push_str(&keys.join(", "));
-    }
-    if let Some(n) = q.limit {
-        sql.push_str(&format!(" LIMIT {n}"));
-    }
-    Ok(sql)
+    sql_text::select_limit(
+        &mut Pg,
+        q,
+        table,
+        columns,
+        joined,
+        ("ASC NULLS FIRST", "DESC NULLS LAST"),
+        |_, g, from, all| grouped(q, g, from, all),
+    )
 }
 
 /// `SELECT keys, aggregates FROM table [WHERE …] GROUP BY keys`: sums of whole numbers are cast
@@ -207,12 +133,12 @@ pub fn select(
 fn grouped(q: &RemoteQuery, g: &Grouping, table: &str, columns: &[RemoteColumn]) -> Result<String, String> {
     let mut items: Vec<String> = Vec::new();
     for k in &g.keys {
-        items.push(ident(&find(columns, k)?.name));
+        items.push(ident(&find_column(columns, k)?.name));
     }
     for a in &g.aggregates {
         let e = match &a.function {
             AggFn::Sum(c) => {
-                let c = find(columns, c)?;
+                let c = find_column(columns, c)?;
                 if matches!(
                     c.ty,
                     RemoteType::Int8 | RemoteType::Int16 | RemoteType::Int32 | RemoteType::Int64
@@ -222,9 +148,9 @@ fn grouped(q: &RemoteQuery, g: &Grouping, table: &str, columns: &[RemoteColumn])
                     format!("SUM({})", ident(&c.name))
                 }
             }
-            AggFn::Min(c) => format!("MIN({})", ident(&find(columns, c)?.name)),
-            AggFn::Max(c) => format!("MAX({})", ident(&find(columns, c)?.name)),
-            AggFn::Count(c) => format!("COUNT({})", ident(&find(columns, c)?.name)),
+            AggFn::Min(c) => format!("MIN({})", ident(&find_column(columns, c)?.name)),
+            AggFn::Max(c) => format!("MAX({})", ident(&find_column(columns, c)?.name)),
+            AggFn::Count(c) => format!("COUNT({})", ident(&find_column(columns, c)?.name)),
             AggFn::Rows => "COUNT(*)".to_string(),
             AggFn::Row(f, e) => {
                 let kind = e
@@ -237,11 +163,15 @@ fn grouped(q: &RemoteQuery, g: &Grouping, table: &str, columns: &[RemoteColumn])
                 };
                 let real = |x: f64| format!("CAST({x} AS double precision)");
                 let int = |n: i64| format!("CAST({n} AS bigint)");
+                let units = |e: &str| format!("CAST(CAST(({e}) * 10000 AS bigint) AS double precision)");
+                let whole = |e: &str| format!("CAST({e} AS bigint)");
                 let w = RowSql {
                     ident: &ident,
                     value: &value,
                     real: &real,
                     double_product: "",
+                    units: &units,
+                    whole: &whole,
                 };
                 let e = format!("{}({})", f.sql(), e.sql_typed(kind, columns, &w, &int)?);
                 if kind == RowKind::Whole && *f == ListFn::Sum {
@@ -253,18 +183,13 @@ fn grouped(q: &RemoteQuery, g: &Grouping, table: &str, columns: &[RemoteColumn])
         };
         items.push(format!("{e} AS {}", ident(&a.name)));
     }
-    if items.is_empty() {
-        items.push("COUNT(*)".to_string());
-    }
-    let mut sql = format!("SELECT {} FROM {table}", items.join(", "));
-    sql.push_str(&where_clause(&q.filter)?);
-    if g.keys.is_empty() {
-        sql.push_str(" HAVING COUNT(*) > 0");
-    } else {
-        let keys: Vec<String> = g.keys.iter().map(|k| ident(k)).collect();
-        sql.push_str(&format!(" GROUP BY {}", keys.join(", ")));
-    }
-    Ok(sql)
+    sql_text::grouped(&mut Pg, q, &g.keys, table, items, "COUNT(*)")
+}
+
+/// A native query as a derived table, so the steps that fold after it read from it: on lines of
+/// its own, so a comment ending the query does not swallow the closing parenthesis.
+pub fn derived(query: &str) -> String {
+    format!("(\n{query}\n) AS {}", ident("_"))
 }
 
 /// The columns of a table, without rows (only described, never run).
@@ -279,6 +204,20 @@ pub const OBJECTS: &str = "SELECT n.nspname, c.relname, c.relkind::text FROM pg_
      WHERE c.relkind IN ('r', 'p', 'f', 'v', 'm') AND NOT c.relispartition \
      AND n.nspname <> 'information_schema' AND n.nspname NOT LIKE 'pg\\_%' \
      AND has_table_privilege(c.oid, 'SELECT') ORDER BY 1, 2";
+
+/// Every foreign key of the database, a row per key column in key order: its name, the
+/// holding table's schema and name, the column, the referenced table's schema and name and the
+/// referenced column. A partition's copy of its parent's key is left out (`conparentid`).
+pub const FOREIGN_KEYS: &str = "SELECT c.conname, n.nspname, t.relname, a.attname, rn.nspname, rt.relname, ra.attname \
+     FROM pg_catalog.pg_constraint AS c \
+     CROSS JOIN LATERAL unnest(c.conkey, c.confkey) WITH ORDINALITY AS k(col, refcol, pos) \
+     JOIN pg_catalog.pg_class AS t ON t.oid = c.conrelid \
+     JOIN pg_catalog.pg_namespace AS n ON n.oid = t.relnamespace \
+     JOIN pg_catalog.pg_attribute AS a ON a.attrelid = c.conrelid AND a.attnum = k.col \
+     JOIN pg_catalog.pg_class AS rt ON rt.oid = c.confrelid \
+     JOIN pg_catalog.pg_namespace AS rn ON rn.oid = rt.relnamespace \
+     JOIN pg_catalog.pg_attribute AS ra ON ra.attrelid = c.confrelid AND ra.attnum = k.refcol \
+     WHERE c.contype = 'f' AND c.conparentid = 0 ORDER BY n.nspname, t.relname, c.conname, k.pos";
 
 #[cfg(test)]
 mod tests {

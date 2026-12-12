@@ -1016,7 +1016,12 @@ fn grid_ui(app: &mut App, ui: &mut Ui) {
         {
             clear = true;
         }
-        if dv.sel.is_some() && ui.button(l.t("Copy", "Copier")).on_hover_text("Ctrl+C").clicked() {
+        if dv.sel.is_some()
+            && ui
+                .button(l.t("Copy", "Copier"))
+                .on_hover_text(crate::chord_label::label("Ctrl+C", ui.ctx().os()))
+                .clicked()
+        {
             copy = true;
         }
     });
@@ -1083,7 +1088,7 @@ fn grid_ui(app: &mut App, ui: &mut Ui) {
                         select_column(app, &ctx, &name);
                     }
                     let n = app.cmd.data.rows().unwrap_or(0);
-                    app.cmd.data.sel = (n > 0).then_some(((0, c), (n - 1, c)));
+                    app.cmd.data.sel = n.checked_sub(1).map(|last| ((0, c), (last, c)));
                 }
             }
             Act::Menu(c, at) => {

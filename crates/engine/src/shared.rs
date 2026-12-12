@@ -40,6 +40,7 @@ const EXCLUSIVE_READS: &[(&str, &str)] = &[(
 static SHARED: &[Entry] = &[
     ("session.revision", crate::commands::session_revision, &[]),
     ("about.licenses", crate::about::about_licenses, &[]),
+    ("about.diagnostics", crate::about::about_diagnostics, &[]),
     ("recovery.list", crate::recovery::recovery_list, &[]),
     ("file.inspect", crate::commands::file_inspect, &[]),
     ("file.diff", crate::diff::file_diff, &[]),
@@ -98,6 +99,7 @@ static SHARED: &[Entry] = &[
     ("sources.list", crate::sources::sources_list, &[]),
     ("env.list", crate::envprofile::env_list, &[]),
     ("env.check", crate::envprofile::env_check, &[]),
+    ("parameter.list", crate::param_values::parameter_list, &[]),
     ("model.validate", crate::commands::model_validate, &[]),
     ("model.analyze", crate::analyze::model_analyze, &[]),
     ("model.usage", crate::usage::model_usage, &[]),

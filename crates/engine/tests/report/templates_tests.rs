@@ -210,3 +210,51 @@ fn a_new_report_shows_data_up_to_the_last_complete_month() {
         "{last}"
     );
 }
+
+/// The texts drawn on the energy template's "cost and carbon" page in `lang`, at the template's
+/// own date.
+fn energy_cost_texts(lang: &str) -> Vec<String> {
+    let mut s = Session::new();
+    let own = bicraft_templates::get("energy", bicraft_templates::Lang::En)
+        .unwrap()
+        .as_of;
+    run(
+        &mut s,
+        "template.new",
+        json!({"id": "energy", "lang": lang, "as_of": own}),
+    );
+    let r = run(
+        &mut s,
+        "report.render",
+        json!({"page": 1, "system_fonts": false, "text_dump": true}),
+    );
+    r["pages"][0]["texts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["t"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn a_french_template_draws_its_charts_numbers_and_dates_in_french() {
+    // the visuals format in the model culture: a French template's is French, so the date axes
+    // read "janv. 2025" and the data labels "95,2 %", as Desktop draws them in French
+    let fr = energy_cost_texts("fr");
+    let has = |texts: &[String], f: &dyn Fn(&str) -> bool| texts.iter().any(|t| f(t));
+    let decimal_percent = |sep: char| {
+        move |t: &str| {
+            t.ends_with('%')
+                && t.split_once(sep)
+                    .is_some_and(|(a, _)| !a.is_empty() && a.chars().all(|c| c.is_ascii_digit()))
+        }
+    };
+    assert!(has(&fr, &|t| t.starts_with("janv. ")), "{fr:?}");
+    assert!(!has(&fr, &|t| t.starts_with("Jan ")), "{fr:?}");
+    assert!(has(&fr, &decimal_percent(',')), "{fr:?}");
+    assert!(!has(&fr, &decimal_percent('.')), "{fr:?}");
+    // the English template keeps English forms
+    let en = energy_cost_texts("en");
+    assert!(has(&en, &|t| t.starts_with("Jan ")), "{en:?}");
+    assert!(has(&en, &decimal_percent('.')), "{en:?}");
+}

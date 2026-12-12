@@ -1,16 +1,20 @@
 //! The list of keyboard shortcuts (Shift+?, as Desktop's): the registry's declared shortcuts
 //! (each command's chord, the browser's where a browser keeps the registry's), then the window's
-//! own navigation keys, searchable by key or by text, in English and French. A dialog: Escape or
-//! Close closes it and the focus goes back where it was. Pure view state.
+//! own navigation keys, searchable by key or by text, in English and French, every key in the
+//! platform's names ([`crate::chord_label`]: `⇧⌘P` on macOS). A dialog: Escape or Close closes it
+//! and the focus goes back where it was. Pure view state.
 
+use egui::os::OperatingSystem;
 use egui::{Context, Key, RichText};
 
 use crate::App;
+use crate::chord_label;
 use crate::i18n::Lang;
 use crate::registry;
 use crate::theme::Tokens;
 
 /// The window's own keys (crate::keyboard, crate::key_tips, the palette): keys, English, French.
+/// `Ctrl` is egui's `command` (Cmd on macOS), `Control` the Control key (crate::chord_label).
 const NAVIGATION: &[(&str, &str, &str)] = &[
     ("Ctrl+Shift+P", "Command palette", "Palette de commandes"),
     ("Alt, F10", "Key tips on the ribbon", "Touches d'accès du ruban"),
@@ -102,7 +106,7 @@ const NAVIGATION: &[(&str, &str, &str)] = &[
         "Rechercher et remplacer dans la requête (vue de requête DAX)",
     ),
     ("Alt+F", "File view", "Mode Fichier"),
-    ("Ctrl+Tab", "Next open file", "Fichier ouvert suivant"),
+    ("Control+Tab", "Next open file", "Fichier ouvert suivant"),
 ];
 
 /// A row of the list: its keys, what they do.
@@ -114,21 +118,23 @@ pub struct List {
     pub query: String,
 }
 
-/// The rows the list shows for `query`: (keys, what they do), the registry's first. A row matches
-/// when its keys or its text hold the query (case ignored).
-pub fn rows(l: Lang, browser: bool, query: &str) -> (Vec<Row>, Vec<Row>) {
+/// The rows the list shows for `query`: (keys, what they do), the registry's first, the keys in
+/// `os`'s names. A row matches when its keys (as shown or as declared) or its text hold the query
+/// (case ignored).
+pub fn rows(l: Lang, browser: bool, query: &str, os: OperatingSystem) -> (Vec<Row>, Vec<Row>) {
     let q = query.trim().to_lowercase();
-    let keep =
-        |k: &str, t: &str| q.is_empty() || k.to_lowercase().contains(&q) || t.to_lowercase().contains(&q);
+    let has = |s: &str| s.to_lowercase().contains(&q);
+    let row = |k: &str, t: &str| -> Option<Row> {
+        let shown = (chord_label::label(k, os), chord_label::label(t, os));
+        (q.is_empty() || has(k) || has(&shown.0) || has(&shown.1)).then_some(shown)
+    };
     let commands = registry::COMMANDS
         .iter()
-        .filter_map(|c| Some((c.shortcut_for(browser)?.to_string(), c.text(l).to_string())))
-        .filter(|(k, t)| keep(k, t))
+        .filter_map(|c| row(c.shortcut_for(browser)?, c.text(l)))
         .collect();
     let navigation = NAVIGATION
         .iter()
-        .map(|(k, en, fr)| ((*k).to_string(), l.t(en, fr).to_string()))
-        .filter(|(k, t)| keep(k, t))
+        .filter_map(|(k, en, fr)| row(k, l.t(en, fr)))
         .collect();
     (commands, navigation)
 }
@@ -161,7 +167,7 @@ pub fn show(app: &mut App, ctx: &Context) {
     };
     let l = app.lang;
     let t = Tokens::of(app.prefs.theme);
-    let (commands, navigation) = rows(l, app.caps().reserved_keys, &list.query);
+    let (commands, navigation) = rows(l, app.caps().reserved_keys, &list.query, ctx.os());
     let mut open = true;
     let mut close = false;
     egui::Window::new(l.t("Keyboard shortcuts", "Raccourcis clavier"))
@@ -234,25 +240,49 @@ pub fn show(app: &mut App, ctx: &Context) {
 mod tests {
     use super::*;
 
+    const WIN: OperatingSystem = OperatingSystem::Windows;
+
     #[test]
     fn the_list_holds_the_registrys_shortcuts_and_filters() {
-        let (cmds, nav) = rows(Lang::En, false, "");
+        let (cmds, nav) = rows(Lang::En, false, "", WIN);
         let declared = registry::COMMANDS.iter().filter(|c| c.shortcut.is_some()).count();
         assert_eq!(cmds.len(), declared);
         assert!(cmds.iter().any(|(k, t)| k == "Ctrl+Z" && t == "Undo"), "{cmds:?}");
         assert!(nav.iter().any(|(k, _)| k == "Shift+F10"));
         assert!(nav.iter().any(|(k, _)| k == "Menu"));
         // collapse and expand all the tables
-        let (_, nav) = rows(Lang::En, false, "alt+shift+");
+        let (_, nav) = rows(Lang::En, false, "alt+shift+", WIN);
         assert_eq!(nav.len(), 2, "{nav:?}");
         // the browser's chord
-        let (cmds, _) = rows(Lang::En, true, "alt+n");
+        let (cmds, _) = rows(Lang::En, true, "alt+n", WIN);
         assert_eq!(cmds.len(), 1, "{cmds:?}");
         // French text, searched by text
-        let (cmds, nav) = rows(Lang::Fr, false, "annuler");
+        let (cmds, nav) = rows(Lang::Fr, false, "annuler", WIN);
         assert!(cmds.iter().any(|(k, _)| k == "Ctrl+Z"), "{cmds:?}");
         assert!(nav.is_empty());
-        let (cmds, nav) = rows(Lang::En, false, "zzzz");
+        let (cmds, nav) = rows(Lang::En, false, "zzzz", WIN);
         assert!(cmds.is_empty() && nav.is_empty());
+    }
+
+    /// On macOS every key of the list, and every hint in its text, reads in the system's names:
+    /// no row says `Ctrl`, `Control` or `Maj`, and the palette's chord is `⇧⌘P`.
+    #[test]
+    fn on_macos_no_row_says_ctrl() {
+        for (l, browser) in [(Lang::En, false), (Lang::Fr, false), (Lang::En, true)] {
+            let (cmds, nav) = rows(l, browser, "", OperatingSystem::Mac);
+            assert!(!cmds.is_empty() && !nav.is_empty());
+            for (k, t) in cmds.iter().chain(&nav) {
+                for word in ["Ctrl", "Control", "Maj+", "Shift+", "Alt+"] {
+                    assert!(!k.contains(word) && !t.contains(word), "{k} | {t}");
+                }
+            }
+            assert!(nav.iter().any(|(k, _)| k == "⇧⌘P"), "{nav:?}");
+            assert!(nav.iter().any(|(k, _)| k == "⌃Tab"), "{nav:?}");
+        }
+        let (cmds, _) = rows(Lang::En, false, "undo", OperatingSystem::Mac);
+        assert!(cmds.iter().any(|(k, _)| k == "⌘Z"), "{cmds:?}");
+        // searched by the declared chord too
+        let (cmds, _) = rows(Lang::En, false, "ctrl+z", OperatingSystem::Mac);
+        assert!(cmds.iter().any(|(k, _)| k == "⌘Z"), "{cmds:?}");
     }
 }

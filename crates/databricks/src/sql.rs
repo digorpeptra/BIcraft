@@ -5,8 +5,11 @@
 //! no value can change the statement.
 
 use bicraft_data::connect::{
-    AggFn, CmpOp, Grouping, Join, Literal, Pred, RemoteColumn, RemoteQuery, RemoteType, RowKind, RowSql,
+    AggFn, Arg, Grouping, Literal, RemoteColumn, RemoteQuery, RemoteType, RowKind, RowSql,
 };
+#[cfg(test)]
+use bicraft_data::connect::{CmpOp, Join, Pred};
+use bicraft_data::sql_text::{self, Dialect};
 use serde_json::{Value, json};
 
 /// A statement and its parameters (`{name, value, type}` as the API takes them).
@@ -14,6 +17,10 @@ use serde_json::{Value, json};
 pub struct Statement {
     pub sql: String,
     pub parameters: Vec<Value>,
+    /// The catalog and schema a native query runs in (the request's `catalog` and `schema`);
+    /// `None` for statements that name their tables in full.
+    pub catalog: Option<String>,
+    pub schema: Option<String>,
 }
 
 impl Statement {
@@ -21,7 +28,61 @@ impl Statement {
         Self {
             sql: sql.into(),
             parameters: Vec::new(),
+            catalog: None,
+            schema: None,
         }
+    }
+
+    /// `Value.NativeQuery`'s statement: the query as written, in the catalog (and schema) of
+    /// `path`, its parameters a record whose fields fill its `:name` markers (a number whole up
+    /// to 2^53 as `BIGINT`, another as `DOUBLE`, a text as `STRING`, a logical as `BOOLEAN`).
+    pub fn native(query: &str, path: &[String], parameters: &Arg) -> Result<Self, String> {
+        let (catalog, schema) = match path {
+            [c] => (c.clone(), None),
+            [c, s] => (c.clone(), Some(s.clone())),
+            _ => return Err("Value.NativeQuery: give a Databricks catalog or schema".into()),
+        };
+        let mut st = Self::plain(query);
+        st.catalog = Some(catalog);
+        st.schema = schema;
+        let fields: &[(String, Arg)] = match parameters {
+            Arg::Null => &[],
+            Arg::Record(f) => f,
+            Arg::List(l) if l.is_empty() => &[],
+            _ => {
+                return Err(
+                    "Value.NativeQuery: Databricks parameters are named (`:name`): give them as a record"
+                        .into(),
+                );
+            }
+        };
+        for (name, a) in fields {
+            let regular = name
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            if !regular {
+                return Err(format!(
+                    "Value.NativeQuery: the parameter name `{name}` is not a regular name"
+                ));
+            }
+            let (ty, v) = match a {
+                Arg::Number(x) if x.is_finite() && x.fract() == 0.0 && x.abs() <= 9_007_199_254_740_992.0 => {
+                    ("BIGINT", format!("{x:.0}"))
+                }
+                Arg::Number(x) if x.is_finite() => ("DOUBLE", format!("{x:?}")),
+                Arg::Text(t) => ("STRING", t.clone()),
+                Arg::Logical(b) => ("BOOLEAN", b.to_string()),
+                _ => {
+                    return Err(format!(
+                        "Value.NativeQuery: the parameter `{name}` must be a finite number, a text or a logical"
+                    ));
+                }
+            };
+            st.parameters.push(json!({"name": name, "value": v, "type": ty}));
+        }
+        Ok(st)
     }
 
     fn param(&mut self, value: String, ty: &str) -> String {
@@ -51,37 +112,13 @@ fn literal(st: &mut Statement, v: &Literal) -> String {
     }
 }
 
-/// A predicate in M semantics (`Pred`) as SQL: SQL `NULL` comparisons exclude the row, which
-/// matches M except for `<>`, where M keeps nulls.
-fn predicate(st: &mut Statement, p: &Pred) -> String {
-    match p {
-        Pred::IsNull(c) => format!("{} IS NULL", ident(c)),
-        Pred::NotNull(c) => format!("{} IS NOT NULL", ident(c)),
-        Pred::And(v) => {
-            let parts: Vec<String> = v.iter().map(|p| predicate(st, p)).collect();
-            format!("({})", parts.join(" AND "))
-        }
-        Pred::In { column, values } => {
-            let c = ident(column);
-            let vs: Vec<String> = values.iter().map(|v| literal(st, v)).collect();
-            if vs.is_empty() {
-                "FALSE".to_string()
-            } else {
-                format!("{c} IN ({})", vs.join(", "))
-            }
-        }
-        Pred::Compare { column, op, value } => {
-            let c = ident(column);
-            let v = literal(st, value);
-            match op {
-                CmpOp::Eq => format!("{c} = {v}"),
-                CmpOp::Ne => format!("({c} <> {v} OR {c} IS NULL)"),
-                CmpOp::Lt => format!("{c} < {v}"),
-                CmpOp::Le => format!("{c} <= {v}"),
-                CmpOp::Gt => format!("{c} > {v}"),
-                CmpOp::Ge => format!("{c} >= {v}"),
-            }
-        }
+impl Dialect for Statement {
+    fn ident(&self, name: &str) -> String {
+        ident(name)
+    }
+
+    fn literal(&mut self, v: &Literal) -> Result<String, String> {
+        Ok(literal(self, v))
     }
 }
 
@@ -89,80 +126,8 @@ fn predicate(st: &mut Statement, p: &Pred) -> String {
 /// row expressions may read ([`RemoteQuery::row_columns`]).
 pub fn select(q: &RemoteQuery, columns: &[RemoteColumn]) -> Result<Statement, String> {
     let mut st = Statement::plain("");
-    let cols = match (&q.group, &q.columns) {
-        (Some(g), _) => group_list(g, columns)?,
-        (None, None) => "*".to_string(),
-        (None, Some(c)) if c.is_empty() => "*".to_string(),
-        (None, Some(c)) => c.iter().map(|n| ident(n)).collect::<Vec<_>>().join(", "),
-    };
-    // a join's columns after the table's
-    let added: Vec<String> = q
-        .joins
-        .iter()
-        .flat_map(|j| j.columns.iter().map(|(_, n)| ident(n)))
-        .collect();
-    let cols = if q.group.is_none() && !added.is_empty() {
-        format!("{cols}, {}", added.join(", "))
-    } else {
-        cols
-    };
-    let mut sql = format!("SELECT {cols} FROM {}", path(&q.table));
-    for (i, j) in q.joins.iter().enumerate() {
-        sql.push_str(&join(&mut st, i, j));
-    }
-    if !q.filter.is_empty() {
-        // Top-level conjunctions are flattened into the WHERE list.
-        fn flat<'p>(p: &'p Pred, out: &mut Vec<&'p Pred>) {
-            match p {
-                Pred::And(v) => v.iter().for_each(|p| flat(p, out)),
-                other => out.push(other),
-            }
-        }
-        let mut atoms = Vec::new();
-        q.filter.iter().for_each(|p| flat(p, &mut atoms));
-        let parts: Vec<String> = atoms.iter().map(|p| predicate(&mut st, p)).collect();
-        sql.push_str(" WHERE ");
-        sql.push_str(&parts.join(" AND "));
-    }
-    if let Some(g) = &q.group {
-        sql.push_str(&group_tail(g));
-    } else if let Some(n) = q.limit {
-        sql.push_str(&format!(" LIMIT {n}"));
-    }
-    st.sql = sql;
+    st.sql = sql_text::select_bound(&mut st, q, |g| group_list(g, columns))?;
     Ok(st)
-}
-
-/// ` LEFT JOIN (SELECT key AS alias, …, column AS name, … FROM table WHERE …) AS j ON left =
-/// alias …`: the joined table's columns under their new names, its keys under names no other
-/// column has, so no reference is ambiguous.
-fn join(st: &mut Statement, i: usize, j: &Join) -> String {
-    let mut items: Vec<String> = j
-        .keys
-        .iter()
-        .map(|k| format!("{} AS {}", ident(&k.right), ident(&k.alias)))
-        .collect();
-    items.extend(
-        j.columns
-            .iter()
-            .map(|(c, n)| format!("{} AS {}", ident(c), ident(n))),
-    );
-    let mut inner = format!("SELECT {} FROM {}", items.join(", "), path(&j.table));
-    if !j.filter.is_empty() {
-        let parts: Vec<String> = j.filter.iter().map(|p| predicate(st, p)).collect();
-        inner.push_str(" WHERE ");
-        inner.push_str(&parts.join(" AND "));
-    }
-    let on: Vec<String> = j
-        .keys
-        .iter()
-        .map(|k| format!("{} = {}", ident(&k.left), ident(&k.alias)))
-        .collect();
-    format!(
-        " LEFT JOIN ({inner}) AS {} ON {}",
-        ident(&format!("bicraft_join{i}")),
-        on.join(" AND ")
-    )
 }
 
 /// The select list of a grouping: the keys, then each aggregate under its name. A row
@@ -190,11 +155,15 @@ fn group_list(g: &Grouping, columns: &[RemoteColumn]) -> Result<String, String> 
                 };
                 let real = |x: f64| format!("CAST({x:e} AS DOUBLE)");
                 let int = |n: i64| format!("CAST({n} AS DECIMAL(38,0))");
+                let units = |e: &str| format!("CAST(CAST(({e}) * 10000 AS BIGINT) AS DOUBLE)");
+                let whole = |e: &str| format!("CAST({e} AS BIGINT)");
                 let w = RowSql {
                     ident: &ident,
                     value: &value,
                     real: &real,
                     double_product: "",
+                    units: &units,
+                    whole: &whole,
                 };
                 format!("{}({})", f.sql(), e.sql_typed(kind, columns, &w, &int)?)
             }
@@ -206,16 +175,6 @@ fn group_list(g: &Grouping, columns: &[RemoteColumn]) -> Result<String, String> 
     } else {
         items.join(", ")
     })
-}
-
-/// `GROUP BY` the keys; without keys, no row for no rows (as M's `Table.Group`).
-fn group_tail(g: &Grouping) -> String {
-    if g.keys.is_empty() {
-        " HAVING COUNT(*) > 0".to_string()
-    } else {
-        let keys: Vec<String> = g.keys.iter().map(|k| ident(k)).collect();
-        format!(" GROUP BY {}", keys.join(", "))
-    }
 }
 
 /// A statement as View native query shows it: the SQL, then one comment line per parameter
@@ -266,6 +225,31 @@ pub(crate) fn show_tables(catalog: &str, schema: &str) -> Statement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_statements_name_their_parameters_in_their_catalog() {
+        let path = ["main".to_string(), "sales".to_string()];
+        let params = Arg::Record(vec![
+            ("n".into(), Arg::Number(7.0)),
+            ("x".into(), Arg::Number(0.25)),
+            ("s".into(), Arg::Text("o".into())),
+        ]);
+        let st = Statement::native("select :n, :x, :s", &path, &params).unwrap();
+        assert_eq!(st.catalog.as_deref(), Some("main"));
+        assert_eq!(st.schema.as_deref(), Some("sales"));
+        assert_eq!(
+            st.parameters,
+            vec![
+                json!({"name": "n", "value": "7", "type": "BIGINT"}),
+                json!({"name": "x", "value": "0.25", "type": "DOUBLE"}),
+                json!({"name": "s", "value": "o", "type": "STRING"}),
+            ]
+        );
+        assert!(Statement::native("q", &[], &Arg::Null).is_err());
+        assert!(Statement::native("q", &path, &Arg::List(vec![Arg::Number(1.0)])).is_err());
+        let odd = Arg::Record(vec![("a-b".into(), Arg::Number(1.0))]);
+        assert!(Statement::native("q", &path, &odd).is_err());
+    }
 
     /// [`select`] of a query without row expressions.
     pub(super) fn sel(q: &RemoteQuery) -> Statement {
@@ -464,5 +448,36 @@ mod join_tests {
             .filter_map(|p| p.get("value").and_then(Value::as_str))
             .collect();
         assert_eq!(values, ["O'Brien `q`", "x' OR 1=1 --", "2026-02-28"]);
+    }
+
+    #[test]
+    fn a_join_without_a_column_list_selects_each_joined_column_once() {
+        for columns in [None, Some(vec![])] {
+            let q = RemoteQuery {
+                table: vec!["main".into(), "sales".into(), "orders".into()],
+                columns,
+                joins: vec![Join {
+                    table: vec!["main".into(), "sales".into(), "customers".into()],
+                    filter: vec![Pred::NotNull("cid".into())],
+                    keys: vec![JoinKey {
+                        left: "cust".into(),
+                        right: "cid".into(),
+                        alias: "bicraft_join0_key0".into(),
+                    }],
+                    columns: vec![("name".into(), "cname".into())],
+                }],
+                ..Default::default()
+            };
+            let sql = sel(&q).sql;
+            let list = sql.split(" FROM ").next().unwrap();
+            // the table's own columns, then the joined one: no bare `*`, which would also list
+            // the join's key and column
+            assert!(list.contains("`bicraft_table`.*"), "{sql}");
+            assert_eq!(list.matches("`cname`").count(), 1, "{sql}");
+            assert!(
+                sql.contains("`main`.`sales`.`orders` AS `bicraft_table` LEFT JOIN"),
+                "{sql}"
+            );
+        }
     }
 }

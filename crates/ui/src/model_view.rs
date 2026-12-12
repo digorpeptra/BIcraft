@@ -962,7 +962,10 @@ impl ModelView {
             let center = self.canvas.center();
             if ui
                 .small_button("−")
-                .on_hover_text(l.t("Zoom out (Ctrl+wheel)", "Zoom arrière (Ctrl+molette)"))
+                .on_hover_text(crate::chord_label::label(
+                    l.t("Zoom out (Ctrl+wheel)", "Zoom arrière (Ctrl+molette)"),
+                    ui.ctx().os(),
+                ))
                 .clicked()
             {
                 self.zoom_about(center, 1.0 / 1.25);
@@ -970,7 +973,10 @@ impl ModelView {
             ui.label(RichText::new(format!("{:.0} %", self.zoom * 100.0)).small());
             if ui
                 .small_button("+")
-                .on_hover_text(l.t("Zoom in (Ctrl+wheel)", "Zoom avant (Ctrl+molette)"))
+                .on_hover_text(crate::chord_label::label(
+                    l.t("Zoom in (Ctrl+wheel)", "Zoom avant (Ctrl+molette)"),
+                    ui.ctx().os(),
+                ))
                 .clicked()
             {
                 self.zoom_about(center, 1.25);
@@ -2217,17 +2223,14 @@ fn multi_panel(
         Lang::En => format!("{n} objects selected"),
         Lang::Fr => format!("{n} objets sélectionnés"),
     };
-    header(
-        ui,
-        &title,
+    let sub = crate::chord_label::label(
         l.t(
             "Ctrl+click adds or removes one",
             "Ctrl+clic en ajoute ou en retire un",
         ),
-        pal,
-        go,
-        l,
+        ui.ctx().os(),
     );
+    header(ui, &title, &sub, pal, go, l);
     ui.add_space(4.0);
     for o in objs.iter().take(MAX_NAMED) {
         let text = match o.kind {

@@ -25,12 +25,14 @@ mod font_subset;
 mod geo_bundle;
 mod heavy;
 mod layers;
+mod load;
 mod oracles;
 mod parity;
 mod pkg_oracle;
 mod plan_check;
 mod profiles;
 mod rcmp;
+mod sbom;
 mod schema_watch;
 mod templates;
 mod uilang;
@@ -113,6 +115,10 @@ commands:
   concurrency-bench --bin BICRAFT --data FILE.pbix [--base-bin B] [--parallel N] [--rounds R]
                   N identical queries at once on one workspace of `bicraft-cli serve`, reads
                   serialized against side by side, answers compared (docs/benchmarks.md)
+  load --bin BICRAFT [--clients 1,8,32,128] [--duration SECS] [--mix KIND=W,...] [--json OUT]
+                  N clients with API tokens on one workspace of `bicraft-cli serve`: viewer reads
+                  and MCP calls; throughput, latency percentiles, errors, peak memory
+                  (docs/web-deployment.md, Load tests)
   render-compare DESKTOP_DIR OURS_DIR LAYOUT.json [--json] [--diff DIR]
                   [--min-sim X] [--floors FILE]
                   per-visual scores of `bicraft-cli render` against Power BI Desktop
@@ -150,6 +156,11 @@ commands:
                   Kubernetes packaging of `bicraft-cli serve`: static checks of deploy/, a
                   container-free smoke test, the kind/Helm flow, the workspace controller in
                   kind (docs/kubernetes.md)
+  sbom [--out FILE]
+                  CycloneDX 1.5 JSON bill of materials of bicraft and bicraft-cli: every crate of
+                  their graphs for the release targets, with licence, purl and Cargo.lock checksum;
+                  same bytes every run (a timestamp only from SOURCE_DATE_EPOCH); stdout by
+                  default (docs/ci.md)
   dist [--out DIR] [--only windows|linux] [--no-build] [--no-smoke]
                   release archives (zip, tar.gz, SHA256SUMS) of the bicraft-cli binary in a
                   folder outside the repo (default ~/bicraft-dist); Linux built in WSL;
@@ -178,6 +189,7 @@ fn main() -> ExitCode {
         Some("font-subset") => font_subset::cmd(args.get(1..).unwrap_or(&[])),
         Some("geo-bundle") => geo_bundle::cmd(args.get(1..).unwrap_or(&[])),
         Some("layers") => cmd_layers(),
+        Some("load") => load::cmd(args.get(1..).unwrap_or(&[])),
         Some("map") => codemap::cmd(args.get(1..).unwrap_or(&[])),
         Some("module-docs") => codemap::modules::cmd(args.get(1..).unwrap_or(&[])),
         Some("layout-oracle") => oracles::cmd_layout_oracle(args.get(1..).unwrap_or(&[])),
@@ -196,6 +208,7 @@ fn main() -> ExitCode {
         Some("commands-ui") => commands_ui::cmd(args.get(1..).unwrap_or(&[])),
         Some("pkg-oracle") => pkg_oracle::cmd(args.get(1..).unwrap_or(&[])),
         Some("render-compare") => rcmp::cmd(args.get(1..).unwrap_or(&[])),
+        Some("sbom") => sbom::cmd(args.get(1..).unwrap_or(&[])),
         Some("storage-compare") => oracles::cmd_storage_compare(args.get(1..).unwrap_or(&[])),
         Some("templates") => templates::cmd(args.get(1..).unwrap_or(&[])),
         Some("test") => cmd_test(),

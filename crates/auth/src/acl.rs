@@ -2,8 +2,8 @@
 //!
 //! A list of grants, each naming a subject, the workspaces it opens and an access level. With no
 //! matching grant, a workspace is closed (and answered as missing, so its existence is not
-//! revealed). Readers and editors are told apart by [`Access`]: the highest level among the
-//! matching grants wins (there are no deny rules). What a reader may run is declared by each engine
+//! revealed). Readers, editors and owners are told apart by [`Access`]: the highest level among
+//! the matching grants wins (there are no deny rules). What a reader may run is declared by each engine
 //! command (`bicraft_engine::Effect`, docs/auth.md "Roles").
 
 use serde_json::Value;
@@ -74,8 +74,9 @@ pub enum Access {
     Reader,
     /// Every command allowed in server mode.
     Editor,
-    // room for an owner or admin level above (workspace or ACL management): the order is the
-    // precedence
+    /// An editor who also manages the workspace's browser logins: ends every viewer login of the
+    /// workspace at once (docs/auth.md "Roles"). The order is the precedence.
+    Owner,
 }
 
 /// Which workspaces a grant opens.
@@ -103,9 +104,10 @@ pub struct Grant {
 
 fn parse_access(s: &str) -> Result<Access, String> {
     match s {
+        "owner" => Ok(Access::Owner),
         "editor" => Ok(Access::Editor),
         "reader" => Ok(Access::Reader),
-        other => Err(format!("unknown access `{other}` (reader, editor)")),
+        other => Err(format!("unknown access `{other}` (reader, editor, owner)")),
     }
 }
 

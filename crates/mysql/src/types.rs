@@ -7,10 +7,15 @@
 //! width of `TINYINT(1)`, the bits of `BIT(n)`). Text rows carry every value as its text form
 //! (MySQL Reference Manual, *Data Types*: `YYYY-MM-DD`, `YYYY-MM-DD hh:mm:ss[.fraction]`,
 //! `[-]hhh:mm:ss[.fraction]`, decimals as digits), except `BIT`, sent as its bytes, big-endian.
+//! Binary rows (a prepared statement's) carry numbers, dates and times in fixed fields (MySQL
+//! Source Code Documentation, *Binary Protocol Value*): each is written in the text form a text
+//! row would carry and read by the same decoder, so both protocols give the same values.
+
+use std::fmt::Write as _;
 
 use bicraft_data::connect::{RemoteColumn, RemoteType, RemoteValue, ValueWriter};
 
-use crate::proto::Column;
+use crate::proto::{Column, Rd};
 
 /// `enum_field_types`.
 pub mod field {
@@ -326,6 +331,157 @@ pub fn decode_into(k: Kind, bytes: &[u8], out: &mut dyn ValueWriter) -> Result<(
     Ok(())
 }
 
+/// A binary value's text form, on the stack: the longest (a `TIME` of 2^32 days, a double in
+/// exponent form) fits in 64 bytes.
+struct Text {
+    b: [u8; 64],
+    n: usize,
+}
+
+impl std::fmt::Write for Text {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let end = self
+            .n
+            .checked_add(s.len())
+            .filter(|e| *e <= self.b.len())
+            .ok_or(std::fmt::Error)?;
+        self.b
+            .get_mut(self.n..end)
+            .ok_or(std::fmt::Error)?
+            .copy_from_slice(s.as_bytes());
+        self.n = end;
+        Ok(())
+    }
+}
+
+impl Text {
+    fn bytes(&self) -> &[u8] {
+        self.b.get(..self.n).unwrap_or_default()
+    }
+}
+
+/// A little-endian integer of 1, 2, 4 or 8 bytes, signed unless `unsigned`.
+fn int_le(b: &[u8], unsigned: bool) -> Result<i128, String> {
+    if !matches!(b.len(), 1 | 2 | 4 | 8) {
+        return Err(format!("an integer of {} bytes", b.len()));
+    }
+    let negative = !unsigned && b.last().is_some_and(|x| x & 0x80 != 0);
+    let mut a = [if negative { 0xFF } else { 0 }; 8];
+    a.get_mut(..b.len())
+        .ok_or_else(|| "an integer out of range".to_string())?
+        .copy_from_slice(b);
+    Ok(if unsigned {
+        i128::from(u64::from_le_bytes(a))
+    } else {
+        i128::from(i64::from_le_bytes(a))
+    })
+}
+
+/// A binary `DATE`, `DATETIME` or `TIMESTAMP` (its fields after the length byte: none for a zero
+/// value, the date, then the time, then microseconds) as `YYYY-MM-DD[ hh:mm:ss[.ffffff]]`.
+fn date_text(b: &[u8], t: &mut Text) -> Result<(), String> {
+    let mut r = Rd(b);
+    let cut = |_| "a date cut short".to_string();
+    if !matches!(b.len(), 0 | 4 | 7 | 11) {
+        return Err(format!("a date of {} bytes", b.len()));
+    }
+    if b.is_empty() {
+        return write!(t, "0000-00-00").map_err(|_| "a date too long".to_string());
+    }
+    let (y, m, d) = (r.u16().map_err(cut)?, r.u8().map_err(cut)?, r.u8().map_err(cut)?);
+    write!(t, "{y:04}-{m:02}-{d:02}").map_err(|_| "a date too long".to_string())?;
+    if !r.is_empty() {
+        let (h, mi, s) = (r.u8().map_err(cut)?, r.u8().map_err(cut)?, r.u8().map_err(cut)?);
+        write!(t, " {h:02}:{mi:02}:{s:02}").map_err(|_| "a date too long".to_string())?;
+    }
+    if !r.is_empty() {
+        write!(t, ".{}", micros(&mut r)?).map_err(|_| "a date too long".to_string())?;
+    }
+    Ok(())
+}
+
+/// The microseconds of a binary date or time, as 6 digits.
+fn micros(r: &mut Rd<'_>) -> Result<String, String> {
+    let us = r.u32().map_err(|_| "a time cut short".to_string())?;
+    if us > 999_999 {
+        return Err(format!("{us} microseconds"));
+    }
+    Ok(format!("{us:06}"))
+}
+
+/// A binary `TIME` (none for zero, or the sign, days, hours, minutes, seconds, then
+/// microseconds) as `[-]h…h:mm:ss[.ffffff]`, the days counted in the hours.
+fn time_text(b: &[u8], t: &mut Text) -> Result<(), String> {
+    let mut r = Rd(b);
+    let cut = |_| "a time cut short".to_string();
+    if !matches!(b.len(), 0 | 8 | 12) {
+        return Err(format!("a time of {} bytes", b.len()));
+    }
+    if b.is_empty() {
+        return write!(t, "00:00:00").map_err(|_| "a time too long".to_string());
+    }
+    let sign = match r.u8().map_err(cut)? {
+        0 => "",
+        1 => "-",
+        n => return Err(format!("a time with the sign byte {n}")),
+    };
+    let days = u64::from(r.u32().map_err(cut)?);
+    let (h, m, s) = (r.u8().map_err(cut)?, r.u8().map_err(cut)?, r.u8().map_err(cut)?);
+    // at most 2^32 days of 24 hours: no overflow
+    let hours = days.saturating_mul(24).saturating_add(u64::from(h));
+    write!(t, "{sign}{hours:02}:{m:02}:{s:02}").map_err(|_| "a time too long".to_string())?;
+    if !r.is_empty() {
+        write!(t, ".{}", micros(&mut r)?).map_err(|_| "a time too long".to_string())?;
+    }
+    Ok(())
+}
+
+/// The value `bytes` of column `c` (of kind `k`) in a binary row, as [`parse_binary_row`] gives
+/// it.
+///
+/// [`parse_binary_row`]: crate::proto::parse_binary_row
+pub fn decode_binary(k: Kind, c: &Column, bytes: &[u8]) -> Result<RemoteValue, String> {
+    let mut out: Option<RemoteValue> = None;
+    decode_binary_into(k, c, bytes, &mut out)?;
+    out.ok_or_else(|| "a value was not decoded".to_string())
+}
+
+/// [`decode_binary`] written to `out`: a number, a date or a time written in its text-row form
+/// and read by [`decode_into`]; a string's content read by it as it is.
+pub fn decode_binary_into(
+    k: Kind,
+    c: &Column,
+    bytes: &[u8],
+    out: &mut dyn ValueWriter,
+) -> Result<(), String> {
+    use field::*;
+    let mut t = Text { b: [0; 64], n: 0 };
+    let long = |_| "a number too long".to_string();
+    match c.ty {
+        TINY | SHORT | YEAR | LONG | INT24 | LONGLONG => {
+            let n = int_le(bytes, c.flags & flag::UNSIGNED != 0)?;
+            write!(t, "{n}").map_err(long)?;
+        }
+        FLOAT => {
+            let a: [u8; 4] = bytes
+                .try_into()
+                .map_err(|_| format!("a FLOAT of {} bytes", bytes.len()))?;
+            // its shortest form, as a text row writes it, then read as a double
+            write!(t, "{:e}", f32::from_le_bytes(a)).map_err(long)?;
+        }
+        DOUBLE => {
+            let a: [u8; 8] = bytes
+                .try_into()
+                .map_err(|_| format!("a DOUBLE of {} bytes", bytes.len()))?;
+            write!(t, "{:e}", f64::from_le_bytes(a)).map_err(long)?;
+        }
+        DATE | NEWDATE | DATETIME | DATETIME2 | TIMESTAMP | TIMESTAMP2 => date_text(bytes, &mut t)?,
+        TIME | TIME2 => time_text(bytes, &mut t)?,
+        _ => return decode_into(k, bytes, out),
+    }
+    decode_into(k, t.bytes(), out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -378,6 +534,121 @@ mod tests {
             remote(Kind::Int(RemoteType::Int32)),
             (RemoteType::Int32, true, false)
         );
+    }
+
+    /// Each binary value decodes to the value of its text form in a text row.
+    #[test]
+    fn binary_values_decode_as_their_text() {
+        let o = ReadOptions::default();
+        let same = |c: Column, bin: &[u8], text: &str| {
+            let k = kind(&c, o);
+            let want = decode(k, text.as_bytes());
+            assert_eq!(decode_binary(k, &c, bin), want, "{} {text}", c.ty);
+            want.unwrap()
+        };
+        same(col(field::TINY, 0, 63, 1), &[0xFF], "-1");
+        same(col(field::TINY, 0, 63, 4), &[0xFE], "-2");
+        same(col(field::TINY, flag::UNSIGNED, 63, 3), &[0xFE], "254");
+        same(col(field::SHORT, 0, 63, 6), &[0x00, 0x80], "-32768");
+        same(col(field::YEAR, flag::UNSIGNED, 63, 4), &[0xEA, 0x07], "2026");
+        same(col(field::INT24, 0, 63, 9), &[0xFF, 0xFF, 0xFF, 0xFF], "-1");
+        same(col(field::LONG, flag::UNSIGNED, 63, 10), &[0xFF; 4], "4294967295");
+        same(
+            col(field::LONGLONG, 0, 63, 20),
+            &i64::MIN.to_le_bytes(),
+            &i64::MIN.to_string(),
+        );
+        same(
+            col(field::LONGLONG, flag::UNSIGNED, 63, 20),
+            &[0xFF; 8],
+            "18446744073709551615",
+        );
+        same(col(field::FLOAT, 0, 63, 12), &0.1f32.to_le_bytes(), "0.1");
+        same(
+            col(field::DOUBLE, 0, 63, 22),
+            &(-1e300f64).to_le_bytes(),
+            "-1e300",
+        );
+        same(col(field::NEWDECIMAL, 0, 63, 10), b"-12.50", "-12.50");
+        same(col(field::DATE, 0, 63, 10), &[0xEA, 0x07, 12, 2], "2026-12-02");
+        same(col(field::DATE, 0, 63, 10), &[], "0000-00-00");
+        same(
+            col(field::DATETIME, 0, 63, 26),
+            &[0xEA, 0x07, 12, 2, 13, 45, 30, 0x90, 0xD0, 0x03, 0],
+            "2026-12-02 13:45:30.250000",
+        );
+        same(
+            col(field::TIMESTAMP, 0, 63, 19),
+            &[0xEA, 0x07, 12, 2, 13, 45, 30],
+            "2026-12-02 13:45:30",
+        );
+        same(
+            col(field::DATETIME, 0, 63, 19),
+            &[0xEA, 0x07, 12, 2],
+            "2026-12-02",
+        );
+        same(col(field::DATETIME, 0, 63, 19), &[], "0000-00-00 00:00:00");
+        same(
+            col(field::TIME, 0, 63, 10),
+            &[0, 0, 0, 0, 0, 10, 20, 30],
+            "10:20:30",
+        );
+        same(
+            col(field::TIME, 0, 63, 10),
+            &[0, 0, 0, 0, 0, 10, 20, 30, 0x20, 0xA1, 0x07, 0],
+            "10:20:30.5",
+        );
+        same(col(field::TIME, 0, 63, 10), &[], "00:00:00");
+        // past a day, or negative: refused as in a text row
+        assert!(
+            decode_binary(
+                Kind::Time,
+                &col(field::TIME, 0, 63, 10),
+                &[0, 1, 0, 0, 0, 0, 0, 0]
+            )
+            .is_err()
+        );
+        assert!(
+            decode_binary(
+                Kind::Time,
+                &col(field::TIME, 0, 63, 10),
+                &[1, 0, 0, 0, 0, 1, 0, 0]
+            )
+            .is_err()
+        );
+        same(col(field::BIT, flag::UNSIGNED, 63, 12), &[1, 2], "\u{1}\u{2}");
+        same(col(field::VAR_STRING, 0, 45, 40), "héllo".as_bytes(), "héllo");
+        same(col(field::BLOB, flag::BINARY, 63, 255), &[0, 0x7F], "\0\u{7F}");
+    }
+
+    #[test]
+    fn hostile_binary_values_are_errors() {
+        let bad = |ty: u8, b: &[u8]| {
+            let c = col(ty, 0, 63, 11);
+            decode_binary(kind(&c, ReadOptions::default()), &c, b)
+        };
+        for (ty, b) in [
+            (field::LONG, &[1, 2, 3][..]),
+            (field::LONGLONG, &[1; 9][..]),
+            (field::FLOAT, &[0; 8][..]),
+            (field::DOUBLE, &[0; 4][..]),
+            (field::DOUBLE, &f64::NAN.to_le_bytes()[..]),
+            (field::DOUBLE, &f64::INFINITY.to_le_bytes()[..]),
+            (field::DATE, &[0xEA, 0x07, 13, 1][..]),
+            (field::DATE, &[0xEA, 0x07, 12][..]),
+            (field::DATETIME, &[0xEA, 0x07, 12, 2, 24, 0, 0][..]),
+            (
+                field::DATETIME,
+                &[0xEA, 0x07, 12, 2, 1, 2, 3, 0x40, 0x42, 0x0F, 0][..],
+            ),
+            (field::DATETIME, &[0xEA, 0x07, 12, 2, 1][..]),
+            (field::TIME, &[2, 0, 0, 0, 0, 1, 0, 0][..]),
+            (field::TIME, &[0, 0, 0, 0, 0, 1, 60, 0][..]),
+            (field::TIME, &[0xFF; 13][..]),
+            (field::TIME, &[0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF][..]),
+        ] {
+            assert!(bad(ty, b).is_err(), "{ty} {b:?}");
+        }
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! The packets of MySQL's client/server protocol (MySQL Source Code Documentation, *Client/Server
-//! Protocol*: *MySQL Packets*, *Basic Data Types*, *Connection Phase*, *Text Protocol*): the
-//! packets BIcraft sends, built here, and the packets it reads, framed by [`read_packet`] and
-//! parsed by the functions below.
+//! Protocol*: *MySQL Packets*, *Basic Data Types*, *Connection Phase*, *Text Protocol*, *Prepared
+//! Statements*, *Binary Protocol Resultset*): the packets BIcraft sends, built here, and the
+//! packets it reads, framed by [`read_packet`] and parsed by the functions below.
 //!
 //! Every packet is a 3-byte little-endian payload length, a sequence id, and the payload; a
 //! payload of 2^24 − 1 bytes continues in the next packet. The length is checked against a cap
@@ -12,6 +12,8 @@
 use std::io::Read;
 
 use bicraft_data::connect::{ConnectError, ConnectErrorKind};
+
+use crate::types::field;
 
 /// Capability flags (*Capabilities Flags*).
 pub mod cap {
@@ -43,19 +45,21 @@ pub const UTF8MB4: u8 = 45;
 pub const COM_QUIT: u8 = 0x01;
 pub const COM_QUERY: u8 = 0x03;
 pub const COM_PING: u8 = 0x0E;
+/// `COM_STMT_PREPARE`, `COM_STMT_EXECUTE` and `COM_STMT_CLOSE` (*Prepared Statements*).
+pub const COM_STMT_PREPARE: u8 = 0x16;
+pub const COM_STMT_EXECUTE: u8 = 0x17;
+pub const COM_STMT_CLOSE: u8 = 0x19;
+
+/// The connector's name in its errors.
+pub(crate) const PRODUCT: &str = "MySQL";
 
 /// A protocol error (a malformed or truncated packet): the connection is not reused.
 pub fn protocol(message: impl Into<String>) -> ConnectError {
-    ConnectError::new(ConnectErrorKind::Network, format!("MySQL: {}", message.into()))
+    bicraft_data::wire::protocol(PRODUCT, message)
 }
 
 pub fn io_error(e: &std::io::Error) -> ConnectError {
-    use std::io::ErrorKind;
-    match e.kind() {
-        ErrorKind::UnexpectedEof => protocol("the server's answer ended early"),
-        ErrorKind::TimedOut | ErrorKind::WouldBlock => protocol("the server did not answer in time"),
-        _ => protocol(format!("connection failed: {e}")),
-    }
+    bicraft_data::wire::io_error(PRODUCT, e)
 }
 
 fn unsupported(message: impl Into<String>) -> ConnectError {
@@ -370,6 +374,190 @@ pub fn query(sql: &str) -> Vec<u8> {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Prepared statements
+
+/// A value bound to a prepared statement's `?` (`COM_STMT_EXECUTE`), with the type it is sent as.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Param {
+    /// `MYSQL_TYPE_NULL`, its bit set in the null bitmap, no value.
+    Null,
+    /// `MYSQL_TYPE_TINY`: 1 or 0, as MySQL's `TRUE` and `FALSE`.
+    Logical(bool),
+    /// `MYSQL_TYPE_LONGLONG`, 8 bytes.
+    Int(i64),
+    /// `MYSQL_TYPE_DOUBLE`, 8 bytes.
+    Double(f64),
+    /// `MYSQL_TYPE_VAR_STRING`, length-encoded, in the connection's character set (utf8mb4).
+    Text(String),
+    /// `MYSQL_TYPE_BLOB`, length-encoded.
+    Binary(Vec<u8>),
+}
+
+impl Param {
+    /// The `enum_field_types` code it is sent as.
+    fn type_code(&self) -> u8 {
+        match self {
+            Param::Null => field::NULL,
+            Param::Logical(_) => field::TINY,
+            Param::Int(_) => field::LONGLONG,
+            Param::Double(_) => field::DOUBLE,
+            Param::Text(_) => field::VAR_STRING,
+            Param::Binary(_) => field::BLOB,
+        }
+    }
+}
+
+/// `COM_STMT_PREPARE` with the statement text.
+pub fn prepare(sql: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(sql.len() + 1);
+    out.push(COM_STMT_PREPARE);
+    out.extend_from_slice(sql.as_bytes());
+    out
+}
+
+/// A `COM_STMT_PREPARE_OK`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Prepared {
+    pub id: u32,
+    /// The column definitions that follow (then an EOF), and the parameter definitions before
+    /// them (then an EOF).
+    pub columns: u16,
+    pub params: u16,
+}
+
+/// Parses a `COM_STMT_PREPARE_OK` (its `0x00` included).
+pub fn parse_prepared(p: &[u8]) -> Result<Prepared, ConnectError> {
+    let mut r = Rd(p);
+    if r.u8()? != 0x00 {
+        return Err(protocol("not an answer to COM_STMT_PREPARE"));
+    }
+    let id = r.u32()?;
+    let columns = r.u16()?;
+    let params = r.u16()?;
+    Ok(Prepared { id, columns, params })
+}
+
+/// `COM_STMT_EXECUTE` of statement `id`, without a cursor, once, with `params` bound: the null
+/// bitmap, the types (sent with each execution), then the values that are not null.
+pub fn execute(id: u32, params: &[Param]) -> Result<Vec<u8>, ConnectError> {
+    let mut out = vec![COM_STMT_EXECUTE];
+    out.extend_from_slice(&id.to_le_bytes());
+    out.push(0);
+    out.extend_from_slice(&1u32.to_le_bytes());
+    if params.is_empty() {
+        return Ok(out);
+    }
+    if params.len() > usize::from(u16::MAX) {
+        return Err(unsupported("a statement takes at most 65,535 parameters"));
+    }
+    let mut nulls = vec![0u8; params.len().div_ceil(8)];
+    for (i, p) in params.iter().enumerate() {
+        if let (Param::Null, Some(b)) = (p, nulls.get_mut(i / 8)) {
+            *b |= 1 << (i % 8);
+        }
+    }
+    out.extend_from_slice(&nulls);
+    // the types follow
+    out.push(1);
+    for p in params {
+        out.extend_from_slice(&[p.type_code(), 0]);
+    }
+    for p in params {
+        match p {
+            Param::Null => {}
+            Param::Logical(b) => out.push(u8::from(*b)),
+            Param::Int(n) => out.extend_from_slice(&n.to_le_bytes()),
+            Param::Double(x) => out.extend_from_slice(&x.to_le_bytes()),
+            Param::Text(t) => {
+                put_lenenc(&mut out, t.len() as u64);
+                out.extend_from_slice(t.as_bytes());
+            }
+            Param::Binary(b) => {
+                put_lenenc(&mut out, b.len() as u64);
+                out.extend_from_slice(b);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// `COM_STMT_CLOSE` of statement `id` (the server does not answer it).
+pub fn close(id: u32) -> Vec<u8> {
+    let mut out = vec![COM_STMT_CLOSE];
+    out.extend_from_slice(&id.to_le_bytes());
+    out
+}
+
+/// How a value of a column type is laid out in a binary row (and in `COM_STMT_EXECUTE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Layout {
+    /// A little-endian number of this many bytes.
+    Fixed(usize),
+    /// A length byte (0, 4, 7 or 11 for a date, 0, 8 or 12 for a time), then the fields.
+    Temporal,
+    /// A length-encoded string: decimals as digits, text, bytes, `BIT` big-endian.
+    LenEnc,
+    /// `MYSQL_TYPE_NULL`: never a value.
+    Null,
+}
+
+/// The layout of `enum_field_types` `ty`; `None` for a type BIcraft does not know.
+pub fn layout(ty: u8) -> Option<Layout> {
+    use field::*;
+    Some(match ty {
+        TINY => Layout::Fixed(1),
+        SHORT | YEAR => Layout::Fixed(2),
+        LONG | INT24 | FLOAT => Layout::Fixed(4),
+        LONGLONG | DOUBLE => Layout::Fixed(8),
+        DATE | NEWDATE | DATETIME | DATETIME2 | TIMESTAMP | TIMESTAMP2 | TIME | TIME2 => Layout::Temporal,
+        DECIMAL | NEWDECIMAL | VARCHAR | BIT | VECTOR | JSON | ENUM | SET | TINY_BLOB | MEDIUM_BLOB
+        | LONG_BLOB | BLOB | VAR_STRING | STRING | GEOMETRY => Layout::LenEnc,
+        NULL => Layout::Null,
+        _ => return None,
+    })
+}
+
+/// The values of a binary row (`0x00`, a null bitmap whose bits start at 2, then each value that
+/// is not null in its column type's [`Layout`]), each as its bytes: a number's, a date's or a
+/// time's fields after their length byte, a string's content.
+pub fn parse_binary_row<'a>(p: &'a [u8], columns: &[Column]) -> Result<Vec<Option<&'a [u8]>>, ConnectError> {
+    let mut r = Rd(p);
+    if r.u8()? != 0x00 {
+        return Err(protocol("a binary row does not start with 0x00"));
+    }
+    let nulls = r.bytes(columns.len().saturating_add(9) / 8)?;
+    let mut out = Vec::with_capacity(columns.len().min(4096));
+    for (i, c) in columns.iter().enumerate() {
+        let bit = i.saturating_add(2);
+        if nulls.get(bit / 8).is_some_and(|b| b & (1 << (bit % 8)) != 0) {
+            out.push(None);
+            continue;
+        }
+        let v = match layout(c.ty) {
+            Some(Layout::Fixed(n)) => r.bytes(n)?,
+            Some(Layout::Temporal) => {
+                let n = usize::from(r.u8()?);
+                r.bytes(n)?
+            }
+            Some(Layout::LenEnc) => r
+                .lenenc_bytes()?
+                .ok_or_else(|| protocol("a binary row value with the length 0xFB"))?,
+            Some(Layout::Null) | None => {
+                return Err(protocol(format!(
+                    "a binary row has a value for column `{}` of type {}",
+                    c.name, c.ty
+                )));
+            }
+        };
+        out.push(Some(v));
+    }
+    if !r.is_empty() {
+        return Err(protocol("a binary row has more values than columns"));
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------------------------
 // Result sets
 
 /// A column definition (`Protocol::ColumnDefinition41`).
@@ -493,6 +681,93 @@ mod tests {
         assert_eq!(Rd(&[0xFB]).lenenc().unwrap(), None);
         assert!(Rd(&[0xFF]).lenenc().is_err());
         assert!(Rd(&[0xFE, 1]).lenenc().is_err());
+    }
+
+    #[test]
+    fn executions_carry_nulls_types_and_values() {
+        let e = execute(
+            7,
+            &[
+                Param::Int(-2),
+                Param::Null,
+                Param::Text("a'\\".into()),
+                Param::Logical(true),
+            ],
+        )
+        .unwrap();
+        let mut want = vec![COM_STMT_EXECUTE, 7, 0, 0, 0, 0, 1, 0, 0, 0];
+        // the second parameter null, the types bound, then the values but the null
+        want.extend_from_slice(&[0b10, 1, field::LONGLONG, 0, field::NULL, 0]);
+        want.extend_from_slice(&[field::VAR_STRING, 0, field::TINY, 0]);
+        want.extend_from_slice(&(-2i64).to_le_bytes());
+        want.extend_from_slice(&[3, b'a', b'\'', b'\\', 1]);
+        assert_eq!(e, want);
+        assert_eq!(execute(1, &[]).unwrap().len(), 10);
+        assert!(execute(1, &vec![Param::Null; 65_536]).is_err());
+    }
+
+    fn col(ty: u8) -> Column {
+        Column {
+            name: "c".into(),
+            charset: 63,
+            length: 11,
+            ty,
+            flags: 0,
+            decimals: 0,
+        }
+    }
+
+    #[test]
+    fn binary_rows_read_by_their_column_types() {
+        let cols = [
+            col(field::LONG),
+            col(field::VAR_STRING),
+            col(field::DATETIME),
+            col(field::TINY),
+        ];
+        // the second column null (bit 3)
+        let row = [0, 0b1000, 5, 0, 0, 0, 4, 0xE9, 0x07, 12, 2, 9];
+        let v = parse_binary_row(&row, &cols).unwrap();
+        assert_eq!(
+            v,
+            [
+                Some(&[5, 0, 0, 0][..]),
+                None,
+                Some(&[0xE9, 0x07, 12, 2][..]),
+                Some(&[9][..])
+            ]
+        );
+        // hostile rows are errors
+        for bad in [
+            &[1, 0b1000, 5, 0, 0, 0, 4, 0xE9, 0x07, 12, 2, 9][..],
+            &[0, 0b1000, 5, 0, 0][..],
+            &[0, 0b1000, 5, 0, 0, 0, 11, 0xE9, 0x07, 12, 2, 9][..],
+            &[0, 0b1000, 5, 0, 0, 0, 4, 0xE9, 0x07, 12, 2, 9, 0][..],
+            &[0][..],
+        ] {
+            assert!(parse_binary_row(bad, &cols).is_err(), "{bad:?}");
+        }
+        // a value of type NULL, or of a type without a known layout
+        assert!(parse_binary_row(&[0, 0, 1], &[col(field::NULL)]).is_err());
+        assert!(parse_binary_row(&[0, 0, 1], &[col(20)]).is_err());
+        assert_eq!(
+            parse_binary_row(&[0, 0b100], &[col(field::NULL)]).unwrap(),
+            [None]
+        );
+        // a string marked NULL by its length
+        assert!(parse_binary_row(&[0, 0, 0xFB], &[col(field::BLOB)]).is_err());
+        assert_eq!(
+            parse_prepared(&[0, 9, 0, 0, 0, 2, 0, 1, 0, 0, 0, 0]).unwrap(),
+            Prepared {
+                id: 9,
+                columns: 2,
+                params: 1
+            }
+        );
+        assert!(
+            parse_prepared(&[0, 9, 0, 0]).is_err()
+                && parse_prepared(&[0xFF, 0, 0, 0, 0, 0, 0, 0, 0]).is_err()
+        );
     }
 
     #[test]

@@ -43,7 +43,10 @@ pub const MAX_LIST_ROWS: usize = 500;
 const HOME_RECENT: usize = 8;
 
 /// The File tab's commands Info lists as task rows (the others have their own page or task).
-pub const INFO_COMMANDS: [&str; 3] = ["model.new", "objects.import", "about.licenses"];
+pub const INFO_COMMANDS: [&str; 4] = ["model.new", "objects.import", "about.licenses", DIAGNOSTICS];
+
+/// About's Copy diagnostics: the engine's lines, then the app's own, to the clipboard.
+pub const DIAGNOSTICS: &str = "about.diagnostics";
 
 /// Every engine command the File view runs (the registry's File tab; the coverage test reads it):
 /// Open and Recent, Save, Save As, New, Info, the Export tasks and [`INFO_COMMANDS`].
@@ -65,6 +68,7 @@ pub const IDS: &[&str] = &[
     "template.new",
     "objects.import",
     "about.licenses",
+    DIAGNOSTICS,
 ];
 
 /// A page of the File view.
@@ -1157,6 +1161,7 @@ fn open_page(app: &mut App, ui: &mut Ui, bs: &mut Backstage) {
                     "Ouvrir un fichier d'un dossier (Ctrl+O)",
                 )
             };
+            let browse_tip = crate::chord_label::label(browse_tip, ui.ctx().os());
             if (caps.open_files || workspace.is_some())
                 && place_row(
                     ui,
@@ -1521,6 +1526,53 @@ fn info(app: &mut App, ui: &mut Ui) {
             }
         });
     });
+}
+
+/// Copy diagnostics: runs `about.diagnostics`; its answer goes to the clipboard.
+pub fn copy_diagnostics(app: &mut App) {
+    app.run(
+        crate::actions::Call {
+            id: DIAGNOSTICS,
+            params: serde_json::json!({}),
+        },
+        Then::Diagnostics,
+    );
+}
+
+/// The lines the app adds to the engine's: which shell, the UI language, the theme.
+pub fn app_lines(app: &App) -> String {
+    let shell = if app.caps().reserved_keys {
+        "browser"
+    } else {
+        "desktop"
+    };
+    let lang = match app.lang {
+        Lang::En => "English",
+        Lang::Fr => "French",
+    };
+    format!(
+        "App: {shell} · UI language: {lang} · Theme: {}",
+        app.prefs.theme.name()
+    )
+}
+
+/// `about.diagnostics`' answer: its text and the app's lines to the clipboard, said in the
+/// status bar.
+pub fn diagnostics_answer(app: &mut App, r: Result<Value, String>) {
+    let l = app.lang;
+    match r {
+        Ok(v) => {
+            let engine = v.get("text").and_then(Value::as_str).unwrap_or_default();
+            app.copy_out = Some(format!("{engine}\n{}", app_lines(app)));
+            app.status = l
+                .t(
+                    "Diagnostics copied: paste them in your report.",
+                    "Diagnostics copiés : collez-les dans votre signalement.",
+                )
+                .to_string();
+        }
+        Err(e) => app.error = Some(e),
+    }
 }
 
 /// The target of an Export task: the Save dialog on the desktop; a workspace-relative name typed

@@ -123,7 +123,7 @@ public URL's host (added by the server itself) and auth.allowedHosts. */}}
 {{- if not (or $tokens $config $a.oidc.issuers $a.trustedProxy.cidrs) -}}
 {{- fail "bicraft listens on every interface of the pod and needs authentication: set auth.apiTokens, auth.oidc.issuers, auth.trustedProxy.cidrs or auth.config (docs/auth.md)" -}}
 {{- end -}}
-{{- if and (not $a.grants) (not $a.readerGrants) (not $config) -}}
+{{- if and (not $a.grants) (not $a.readerGrants) (not $a.ownerGrants) (not $config) -}}
 {{- fail "auth.grants and auth.readerGrants are empty: without a grant every workspace is closed (e.g. token:ci=*)" -}}
 {{- end -}}
 {{- if and .Values.databricks.enabled (not .Values.databricks.existingSecret) -}}

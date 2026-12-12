@@ -3,8 +3,9 @@
 //! - **Data** (the rightmost): a search box, a toggle for hidden objects, and the model's tables
 //!   with their columns, measures (the calculator glyph), hierarchies and levels, grouped by
 //!   display folder. Every field can be dragged; its box, with a visual selected, adds it to the
-//!   visual's default role (or removes it); its right-click menu has New measure, Rename and
-//!   Hide / Unhide.
+//!   visual's default role (or removes it); its right-click menu has New measure, Rename,
+//!   Delete from model and Hide / Unhide, a table's also New column, Mark as date table and (not
+//!   on a calculated table) Incremental refresh.
 //! - **Build** (Desktop's Visualizations pane) for the visual selected on the canvas, with
 //!   Desktop's two sub-tabs at its top: **Build visual**, its type (a picker over the snapshot's
 //!   `report.visual_types`) and one well per data role of the type (the snapshot's `roles`), each
@@ -76,6 +77,10 @@ pub const COMMANDS: &[&str] = &[
     "measure.set",
     "tmdl.script",
     "model.lineage",
+    "column.add",
+    "table.remove",
+    "column.remove",
+    "measure.remove",
 ];
 
 /// The panes' view state (pure UI: never sent anywhere).
@@ -1057,6 +1062,7 @@ fn data_pane(app: &mut App, ui: &mut Ui) {
                 let table = s(tv, "name").unwrap_or_default();
                 let hidden = tv.get("hidden").and_then(Value::as_bool) == Some(true);
                 let entered = tv.get("entered_data").and_then(Value::as_bool) == Some(true);
+                let calculated = tv.get("calculated").and_then(Value::as_bool) == Some(true);
                 if hidden && !show_hidden {
                     left_out += 1;
                     continue;
@@ -1081,7 +1087,12 @@ fn data_pane(app: &mut App, ui: &mut Ui) {
                     toggle(open, &key);
                 }
                 crate::keyboard::context_menu(&r, |ui| {
-                    table_menu(ui, &table, hidden, entered, &menu_states, cx.lang, &mut acts);
+                    let kind = TableKind {
+                        hidden,
+                        entered,
+                        calculated,
+                    };
+                    table_menu(ui, &table, kind, &menu_states, cx.lang, &mut acts);
                 });
                 if expanded {
                     nodes_ui(ui, &tree, 1, &table, &cx, open, &menu_states, &mut acts);
@@ -1337,10 +1348,16 @@ fn field_row(
     crate::keyboard::context_menu(&resp, |ui| {
         crate::formula::menu_entry(ui, kind, &f.table, &f.name);
         let base = json!({"table": f.table, "name": f.name});
-        let (rename, set) = if f.measure {
-            ("measure.rename", "measure.set")
+        let (rename, set, remove) = if f.measure {
+            ("measure.rename", "measure.set", "measure.remove")
         } else {
-            ("column.rename", "column.set")
+            ("column.rename", "column.set", "column.remove")
+        };
+        // measure.remove names the measure alone (measure names are the model's)
+        let remove_params = if f.measure {
+            json!({"name": f.name})
+        } else {
+            json!({"table": f.table, "name": f.name})
         };
         let mut rp = base.clone();
         rp["update_report"] = json!(true);
@@ -1359,6 +1376,7 @@ fn field_row(
                     Some(cx.lang.t("New quick measure", "Nouvelle mesure rapide")),
                 ),
                 (rename, rp, Some(cx.lang.t("Rename", "Renommer"))),
+                (remove, remove_params, Some(delete_text(cx.lang))),
                 (set, hp, Some(hide_text(hidden, cx.lang))),
                 (
                     crate::tmdl_view::SCRIPT,
@@ -1398,16 +1416,32 @@ fn field_row(
     });
 }
 
-/// A table's right-click menu.
+/// What a table's menu depends on.
+#[derive(Debug, Clone, Copy)]
+struct TableKind {
+    hidden: bool,
+    /// Typed in (Enter data).
+    entered: bool,
+    /// A calculated table (its rows come from DAX, not from Power Query).
+    calculated: bool,
+}
+
+/// A table's right-click menu: Edit formula of a calculated table, Edit data of an entered one,
+/// Refresh, New measure, New column, New quick measure, Rename, Delete from model, Hide, Mark as
+/// date table, Incremental refresh (not on a calculated table: it filters a query), Script TMDL.
 fn table_menu(
     ui: &mut Ui,
     table: &str,
-    hidden: bool,
-    entered: bool,
+    kind: TableKind,
     states: &[(&'static str, Result<(), String>)],
     l: Lang,
     acts: &mut Vec<Act>,
 ) {
+    let TableKind {
+        hidden,
+        entered,
+        calculated,
+    } = kind;
     crate::formula::menu_entry(ui, crate::formula::Kind::Table, table, table);
     // a table typed in (Enter data): Edit data opens its grid, as in Desktop
     if entered {
@@ -1431,6 +1465,7 @@ fn table_menu(
                 Some(crate::menus::refresh_text(l)),
             ),
             ("measure.add", json!({"table": table}), None),
+            ("column.add", json!({"table": table}), None),
             (
                 crate::quick_dialog::QUICK,
                 json!({"table": table}),
@@ -1441,23 +1476,49 @@ fn table_menu(
                 json!({"name": table, "update_report": true}),
                 Some(l.t("Rename", "Renommer")),
             ),
+            ("table.remove", json!({"name": table}), Some(delete_text(l))),
             (
                 "table.set",
                 json!({"name": table, "hidden": !hidden}),
                 Some(hide_text(hidden, l)),
             ),
+            // the form asks for the date column, as Modeling › Calendars does
             (
-                "table.set_refresh_policy",
-                json!({"table": table}),
-                Some(l.t("Incremental refresh", "Actualisation incrémentielle")),
-            ),
-            (
-                crate::tmdl_view::SCRIPT,
-                json!({"objects": [{"kind": "table", "name": table}]}),
-                None,
+                "table.set",
+                json!({"name": table, "data_category": "Time"}),
+                Some(l.t("Mark as date table", "Marquer comme table de dates")),
             ),
         ],
     );
+    if !calculated {
+        menu_rows(
+            ui,
+            l,
+            states,
+            acts,
+            &[(
+                "table.set_refresh_policy",
+                json!({"table": table}),
+                Some(l.t("Incremental refresh", "Actualisation incrémentielle")),
+            )],
+        );
+    }
+    menu_rows(
+        ui,
+        l,
+        states,
+        acts,
+        &[(
+            crate::tmdl_view::SCRIPT,
+            json!({"objects": [{"kind": "table", "name": table}]}),
+            None,
+        )],
+    );
+}
+
+/// Desktop's name for removing a table, column or measure from the Data pane.
+fn delete_text(l: Lang) -> &'static str {
+    l.t("Delete from model", "Supprimer du modèle")
 }
 
 /// Menu items (command, its parameters, a label other than the registry's); a click queues it.
@@ -1489,6 +1550,13 @@ fn menu_rows(
 fn menu_act(app: &mut App, id: &'static str, params: Value) {
     if params.get("hidden").is_some() {
         exec(app, id, params);
+    } else if params.get("data_category").is_some() {
+        // Mark as date table: the form, for the date column
+        crate::form::open(app, id, params);
+    } else if id == "column.add" {
+        // New column is written in the formula bar, as New measure is (Desktop)
+        let table = params.get("table").and_then(Value::as_str).map(str::to_string);
+        crate::formula::new_column(app, table);
     } else {
         ribbon::invoke(app, id, params);
     }

@@ -1717,13 +1717,13 @@ pub fn paste_in_app(app: &mut App) {
     match app.canvas.clip.clone() {
         Some(c) => paste(app, c),
         None => {
-            app.status = app
-                .lang
-                .t(
+            app.status = crate::chord_label::label(
+                app.lang.t(
                     "Nothing to paste: copy visuals first (Ctrl+C).",
                     "Rien à coller : copiez d'abord des visuels (Ctrl+C).",
-                )
-                .into();
+                ),
+                app.os,
+            );
         }
     }
 }

@@ -1071,3 +1071,77 @@ fn the_side_menu_is_wide_enough_for_its_longest_label() {
         }
     }
 }
+
+/// A page tab's Set as landing page runs `page.set_landing` on that page; the tab then says it is
+/// the landing page (its accessible name and tooltip), and its menu offers Clear landing page,
+/// which clears it (G129).
+#[test]
+fn a_page_tab_sets_and_clears_the_landing_page() {
+    let mut h = engine_app(3, (1280.0, 800.0));
+    let p2 = page_tab(&h, "P2").center();
+    right_click(&mut h, p2);
+    h.get_by_label("Set as landing page").click();
+    steps(&mut h, 4);
+    let c = h.state().sent.last().cloned().unwrap();
+    let p2_name = h.state().page_names()[1].0.clone();
+    assert_eq!(
+        (c.id, c.params.clone()),
+        ("page.set_landing", json!({"page": p2_name}))
+    );
+    let snap = h.state().loaded.clone().unwrap().snap;
+    assert_eq!(snap["report"]["landing_page"], json!(p2_name));
+    // the tab says so to assistive technologies, not only in a menu
+    let p2 = page_tab(&h, "P2 (landing page)").center();
+    right_click(&mut h, p2);
+    assert!(h.query_by_label("Set as landing page").is_none());
+    h.get_by_label("Clear landing page").click();
+    steps(&mut h, 4);
+    let c = h.state().sent.last().cloned().unwrap();
+    assert_eq!(
+        (c.id, c.params.clone()),
+        ("page.set_landing", json!({"clear": true}))
+    );
+    let snap = h.state().loaded.clone().unwrap().snap;
+    assert_eq!(snap["report"]["landing_page"], Value::Null);
+    h.get_by_label("P2");
+}
+
+/// About's Copy diagnostics on the Info page runs `about.diagnostics` and puts its text, with the
+/// app's own line, on the clipboard (G132).
+#[test]
+fn copy_diagnostics_puts_the_report_lines_on_the_clipboard() {
+    let mut h = engine_app(1, (1280.0, 900.0));
+    h.state_mut().backstage = Some(crate::backstage::Backstage::new(Page::Info));
+    steps(&mut h, 4);
+    h.get_all_by_label("Copy diagnostics").next().unwrap().click();
+    let mut copied = None;
+    for _ in 0..8 {
+        h.step();
+        copied = copied.or_else(|| {
+            h.output().platform_output.commands.iter().find_map(|c| match c {
+                egui::OutputCommand::CopyText(s) => Some(s.clone()),
+                _ => None,
+            })
+        });
+    }
+    assert!(last_ids(&h).contains(&"about.diagnostics"));
+    let text = copied.expect("the diagnostics were copied");
+    assert!(
+        text.contains(&format!("BIcraft {}", env!("CARGO_PKG_VERSION"))),
+        "{text}"
+    );
+    assert!(
+        text.contains("Engine system: ") && text.contains("Open file: "),
+        "{text}"
+    );
+    assert!(
+        text.contains("App: desktop · UI language: English · Theme: "),
+        "{text}"
+    );
+    assert!(!text.contains("r.pbip"), "no file name: {text}");
+    assert!(
+        h.state().status.contains("Diagnostics copied"),
+        "{}",
+        h.state().status
+    );
+}

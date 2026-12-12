@@ -205,7 +205,7 @@ fn median(mut v: Vec<f64>) -> f64 {
 }
 
 /// The server's peak memory (working set on Windows, VmHWM on Linux), in MiB.
-fn peak_mib(child: &Child) -> Option<f64> {
+pub(crate) fn peak_mib(child: &Child) -> Option<f64> {
     let pid = child.id();
     if cfg!(windows) {
         let out = Command::new("powershell")

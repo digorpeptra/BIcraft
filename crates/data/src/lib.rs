@@ -30,6 +30,7 @@
     clippy::unreachable
 )]
 
+pub mod arrow;
 mod chunk;
 pub mod connect;
 pub mod csv;
@@ -39,9 +40,13 @@ pub mod html;
 pub mod m;
 pub mod pool;
 pub mod privacy;
+pub mod remote_sql;
+pub mod sql_params;
+pub mod sql_text;
 pub mod stamp;
 pub mod store;
 mod value;
+pub mod wire;
 
 pub use bicraft_model::DataType;
 pub use bicraft_vertipaq::CellValue;

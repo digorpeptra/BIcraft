@@ -1,9 +1,9 @@
 //! L0: the hardened `std` HTTP/1.1 plumbing shared by the live viewer (`bicraft-view`) and the
 //! MCP Streamable HTTP endpoint (`bicraft-mcp`).
 //!
-//! No async runtime and no dependency: a non-blocking [`TcpListener`] polled by one accept thread
-//! ([`accept_loop`]), one short-lived thread per connection under a global and a per-IP cap
-//! ([`Connections`]), and bounded parsing:
+//! No async runtime and no dependency: one accept thread blocking on the [`TcpListener`], woken
+//! to stop by a connection of its own ([`accept_loop`]), one short-lived thread per connection
+//! under a global and a per-IP cap ([`Connections`]), and bounded parsing:
 //!
 //! - the request head (request line + headers) is capped in bytes, header count and target
 //!   length, and must arrive within a deadline ([`Limits`], [`read_request`]);
@@ -464,6 +464,12 @@ pub fn parse_head(head: &[u8], limits: &Limits, unique: &[&str]) -> Result<Head,
             return Err(ReadError::Respond(Status::LengthRequired));
         }
         let value = value.trim();
+        // RFC 9110 §5.5: CR, NUL and the other C0 controls (a tab aside) are refused, never
+        // passed on to a handler, a log or a proxied pod (DEL is left to the handlers: the MCP
+        // endpoint answers a malformed mirrored header with its JSON-RPC error)
+        if value.bytes().any(|b| b < b' ' && b != b'\t') {
+            return Err(bad);
+        }
         let once = name.eq_ignore_ascii_case("content-length")
             || unique.iter().any(|u| u.eq_ignore_ascii_case(name));
         if once && headers.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
@@ -704,6 +710,41 @@ pub fn random_token() -> String {
 /// Compares in time independent of where the strings differ.
 pub fn same_token(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// The request comes from the server's own page: `sent` is the page's `token`, and the client's
+/// `Origin` and `Sec-Fetch-Site`, when it sends them, pass [`check_origin`].
+pub fn same_origin(
+    sent: Option<&str>,
+    token: &str,
+    origin: Option<&str>,
+    fetch_site: Option<&str>,
+    origin_ok: impl Fn(&str) -> bool,
+) -> Result<(), &'static str> {
+    if !sent.is_some_and(|t| same_token(t, token)) {
+        return Err("missing or wrong token");
+    }
+    check_origin(origin, fetch_site, origin_ok)
+}
+
+/// An `Origin`, when sent, that `origin_ok` accepts, and a `Sec-Fetch-Site`, when sent, of
+/// `same-origin`.
+pub fn check_origin(
+    origin: Option<&str>,
+    fetch_site: Option<&str>,
+    origin_ok: impl Fn(&str) -> bool,
+) -> Result<(), &'static str> {
+    if let Some(origin) = origin
+        && !origin_ok(origin)
+    {
+        return Err("cross-origin request refused");
+    }
+    if let Some(site) = fetch_site
+        && !site.eq_ignore_ascii_case("same-origin")
+    {
+        return Err("cross-site request refused");
+    }
+    Ok(())
 }
 
 /// Writes a file only its owner may read (the UI control channel's token file): any old file at
@@ -980,8 +1021,10 @@ impl Connections {
         self.total.load(Ordering::SeqCst)
     }
 
-    /// Takes a slot for a connection from `ip`; `None` when a cap is reached.
+    /// Takes a slot for a connection from `ip` (counted under its [`peer_key`]); `None` when a
+    /// cap is reached.
     pub fn acquire(self: &Arc<Self>, ip: IpAddr) -> Option<ConnGuard> {
+        let ip = peer_key(ip);
         let slot = Slot::acquire(&self.total, self.max_total)?;
         if let Some(cap) = self.max_per_ip {
             let mut map = self.per_ip.lock().unwrap_or_else(|e| e.into_inner());
@@ -997,6 +1040,19 @@ impl Connections {
             conns: Arc::clone(self),
             ip,
         })
+    }
+}
+
+/// The key a client address is counted under by per-address caps: an IPv4 address (also when a
+/// dual-stack socket reports it as `::ffff:a.b.c.d`), or an IPv6 address's /64, which one host
+/// usually holds whole (rotating addresses inside it must not reset a cap).
+pub fn peer_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(Ipv6Addr::from(u128::from(v6) & !u128::from(u64::MAX))),
+        },
+        v4 => v4,
     }
 }
 
@@ -1022,7 +1078,8 @@ impl Drop for ConnGuard {
     }
 }
 
-/// How often the accept loop polls its non-blocking listener (and checks its stop flag).
+/// How often the accept loop's waker checks the stop flag, and how long the loop backs off after
+/// an accept error (or, without a waker, polls its non-blocking listener).
 pub const ACCEPT_POLL: Duration = Duration::from_millis(15);
 
 /// A connection handler: runs on the connection's own thread.
@@ -1030,7 +1087,13 @@ pub type Handler = Arc<dyn Fn(TcpStream, SocketAddr) + Send + Sync>;
 
 /// Accepts connections until `stop` is set. Each accepted connection gets a slot in `conns`
 /// (else a `503 busy` written from this thread without blocking it) and its own thread named
-/// `thread_name`, where `handler` runs. `listener` must be non-blocking.
+/// `thread_name`, where `handler` runs. `listener` may be blocking or not.
+///
+/// The accept is blocking, so a connection is taken as soon as it arrives: every request has a
+/// connection of its own, and polling a non-blocking listener added up to [`ACCEPT_POLL`] to each
+/// one. A waker thread checks `stop` every [`ACCEPT_POLL`] and, once it is set, connects to the
+/// listener to end the blocking accept. When the listener cannot be made blocking, its address is
+/// unknown or the waker cannot start, the loop polls as before.
 pub fn accept_loop(
     listener: TcpListener,
     stop: &AtomicBool,
@@ -1038,13 +1101,50 @@ pub fn accept_loop(
     thread_name: &str,
     handler: &Handler,
 ) {
-    while !stop.load(Ordering::SeqCst) {
-        match listener.accept() {
-            Ok((stream, peer)) => dispatch(stream, peer, conns, thread_name, handler),
-            // WouldBlock, or a transient error such as running out of descriptors: back off.
-            Err(_) => thread::sleep(ACCEPT_POLL),
+    let wake = listener.local_addr().ok().map(|a| {
+        // a listener on every address is reached on the loopback address of its family
+        let ip = match a.ip() {
+            IpAddr::V4(v4) if v4.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(v6) if v6.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+            ip => ip,
+        };
+        SocketAddr::new(ip, a.port())
+    });
+    let done_flag = AtomicBool::new(false);
+    let done = &done_flag;
+    thread::scope(|s| {
+        let waker = match wake {
+            Some(addr) if listener.set_nonblocking(false).is_ok() => thread::Builder::new()
+                .name("bicraft-accept-waker".into())
+                .spawn_scoped(s, move || {
+                    while !done.load(Ordering::SeqCst) {
+                        if stop.load(Ordering::SeqCst) {
+                            // the loop sees `stop` once this connection ends its accept
+                            let _ = TcpStream::connect_timeout(&addr, ACCEPT_POLL);
+                        }
+                        thread::sleep(ACCEPT_POLL);
+                    }
+                })
+                .is_ok(),
+            _ => false,
+        };
+        if !waker && listener.set_nonblocking(true).is_err() {
+            // neither blocking with a waker nor polled: nothing could ever stop the loop
+            done.store(true, Ordering::SeqCst);
+            return;
         }
-    }
+        while !stop.load(Ordering::SeqCst) {
+            match listener.accept() {
+                // the waker's connection, or a client's arriving with it: the server is stopping
+                Ok(_) if stop.load(Ordering::SeqCst) => break,
+                Ok((stream, peer)) => dispatch(stream, peer, conns, thread_name, handler),
+                // WouldBlock (polled), or a transient error such as running out of descriptors:
+                // back off.
+                Err(_) => thread::sleep(ACCEPT_POLL),
+            }
+        }
+        done.store(true, Ordering::SeqCst);
+    });
 }
 
 fn dispatch(stream: TcpStream, peer: SocketAddr, conns: &Arc<Connections>, name: &str, handler: &Handler) {

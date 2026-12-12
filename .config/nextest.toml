@@ -62,3 +62,14 @@ threads-required = "num-cpus"
 [[profile.heavy.overrides]]
 filter = 'package(bicraft-ui) & test(/speed_ui_tests::/)'
 threads-required = "num-cpus"
+
+# Tests whose limit is elapsed time (the export preview's work cap beside time intelligence, the
+# accept loop's latency): they run alone too, so the limit measures the code, not the load of
+# the tests around them.
+[[profile.default.overrides]]
+filter = '(package(bicraft-engine) & test(/^export_data::tests::.*beside_time_intelligence/)) | (package(bicraft-http) & test(=tests::sequential_connections_do_not_wait_for_an_accept_poll))'
+threads-required = "num-cpus"
+
+[[profile.ci.overrides]]
+filter = '(package(bicraft-engine) & test(/^export_data::tests::.*beside_time_intelligence/)) | (package(bicraft-http) & test(=tests::sequential_connections_do_not_wait_for_an_accept_poll))'
+threads-required = "num-cpus"

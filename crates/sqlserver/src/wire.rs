@@ -4,22 +4,20 @@
 
 use std::io::{self, Read};
 
-use bicraft_data::connect::{ConnectError, ConnectErrorKind};
+use bicraft_data::connect::ConnectError;
+
+/// The connector's name in its errors.
+pub(crate) const PRODUCT: &str = "SQL Server";
 
 /// A protocol error (a malformed or truncated stream): the connection is not reused.
 pub fn protocol(message: impl Into<String>) -> ConnectError {
-    ConnectError::new(
-        ConnectErrorKind::Network,
-        format!("SQL Server: {}", message.into()),
-    )
+    bicraft_data::wire::protocol(PRODUCT, message)
 }
 
 pub fn io_error(e: &io::Error) -> ConnectError {
     match e.kind() {
-        io::ErrorKind::UnexpectedEof => protocol("the server's answer ended early"),
-        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => protocol("the server did not answer in time"),
         io::ErrorKind::InvalidData => protocol(e.to_string()),
-        _ => protocol(format!("connection failed: {e}")),
+        _ => bicraft_data::wire::io_error(PRODUCT, e),
     }
 }
 
