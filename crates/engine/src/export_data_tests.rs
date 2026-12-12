@@ -2753,6 +2753,46 @@ fn an_export_reading_other_columns_values_in_its_groups_writes_the_rows_the_visu
     exports_like_the_visual(&mut s, None, cases, "by_group");
 }
 
+/// The shop with Sale(Date, Cust, T, Amount): 70,000 rows of `customers` customers over two
+/// years, a null amount every eleventh row; measures Amt, SaleYTD (`TOTALYTD` of Sale[Date])
+/// and OfC7 (`CALCULATE` on customer c7).
+fn ytd_shop(customers: u32) -> Session {
+    let mut s = shop();
+    let m = format!(
+        "let n = List.Numbers(0, 70000) in Table.FromColumns({{\
+         List.Transform(n, each Date.AddDays(#date(2023, 1, 1), Number.Mod(_ * 37, 700))), \
+         List.Transform(n, each \"c\" & Text.From(Number.Mod(_ * 7919, {customers}))), \
+         List.Transform(n, each \"t\" & Text.From(Number.Mod(_, 3))), \
+         List.Transform(n, each if Number.Mod(_, 11) = 0 then null else Number.Mod(_ * 13, 101))}}, \
+         {{\"Date\", \"Cust\", \"T\", \"Amount\"}})"
+    );
+    run(
+        &mut s,
+        "table.add",
+        json!({"name": "Sale", "partition": {"source_type": "m", "expression": m}}),
+    );
+    for (c, ty) in [
+        ("Date", "dateTime"),
+        ("Cust", "string"),
+        ("T", "string"),
+        ("Amount", "int64"),
+    ] {
+        run(
+            &mut s,
+            "column.add",
+            json!({"table": "Sale", "name": c, "data_type": ty}),
+        );
+    }
+    for (name, dax) in [
+        ("Amt", "SUM(Sale[Amount])"),
+        ("SaleYTD", "TOTALYTD([Amt], Sale[Date])"),
+        ("OfC7", "CALCULATE([Amt], Sale[Cust] = \"c7\")"),
+    ] {
+        add_measure(&mut s, "Sale", name, dax);
+    }
+    s
+}
+
 #[test]
 fn an_export_sorted_by_a_value_beside_time_intelligence_writes_the_rows_the_visual_shows() {
     // the bench's shape on a fact large enough for the storage engine (70,000 rows, 1,001
@@ -2761,42 +2801,6 @@ fn an_export_sorted_by_a_value_beside_time_intelligence_writes_the_rows_the_visu
     // are read by the customers asked for only (a measure reads one customer on every row; a
     // filter on another column leaves out some of each customer's rows); a session per case,
     // so that the viewer evaluates each visual cold within its work cap, also on a loaded machine
-    let ytd_shop = |customers: u32| {
-        let mut s = shop();
-        let m = format!(
-            "let n = List.Numbers(0, 70000) in Table.FromColumns({{\
-             List.Transform(n, each Date.AddDays(#date(2023, 1, 1), Number.Mod(_ * 37, 700))), \
-             List.Transform(n, each \"c\" & Text.From(Number.Mod(_ * 7919, {customers}))), \
-             List.Transform(n, each \"t\" & Text.From(Number.Mod(_, 3))), \
-             List.Transform(n, each if Number.Mod(_, 11) = 0 then null else Number.Mod(_ * 13, 101))}}, \
-             {{\"Date\", \"Cust\", \"T\", \"Amount\"}})"
-        );
-        run(
-            &mut s,
-            "table.add",
-            json!({"name": "Sale", "partition": {"source_type": "m", "expression": m}}),
-        );
-        for (c, ty) in [
-            ("Date", "dateTime"),
-            ("Cust", "string"),
-            ("T", "string"),
-            ("Amount", "int64"),
-        ] {
-            run(
-                &mut s,
-                "column.add",
-                json!({"table": "Sale", "name": c, "data_type": ty}),
-            );
-        }
-        for (name, dax) in [
-            ("Amt", "SUM(Sale[Amount])"),
-            ("SaleYTD", "TOTALYTD([Amt], Sale[Date])"),
-            ("OfC7", "CALCULATE([Amt], Sale[Cust] = \"c7\")"),
-        ] {
-            add_measure(&mut s, "Sale", name, dax);
-        }
-        s
-    };
     let field = |f: &str| json!({"role": "Values", "field": f});
     let cases: Vec<PastCap> = vec![
         (
@@ -2984,5 +2988,100 @@ fn an_export_stops_evaluating_its_groups_at_its_time_budget() {
     assert_eq!(csv.len() as u64, rows + 1);
     for (k, row) in csv[1..].iter().enumerate() {
         assert_eq!(row, &vec![k.to_string(), "1".to_string()]);
+    }
+}
+
+#[test]
+fn a_visual_filtered_beside_time_intelligence_counts_the_rows_dax_gives() {
+    // G160: a table of 3,001 customers and a year to date of the fact's own date, under a visual
+    // filter on the customer column: SUMMARIZECOLUMNS keeps the customers the filter keeps whose
+    // measures are not all blank (3,000 when it leaves out c7). The filter and each group's code
+    // are two filters on one column; the storage engine keeps them as one grouping key, so every
+    // customer's year to date reads one grouped scan and the visual is evaluated within the
+    // preview's work cap instead of being shown unfiltered. The viewer, the export and
+    // `dax.evaluate` give the same rows, with and without the filter, with a plain sum, another
+    // time-intelligence function, in a matrix and with a filter keeping one customer.
+    let field = |role: &str, f: &str| json!({"role": role, "field": f});
+    // (visual type, values, filter: (keeps the value, customer))
+    type Case<'a> = (&'a str, Vec<&'a str>, Option<(bool, &'a str)>);
+    let cases: Vec<Case> = vec![
+        ("tableEx", vec!["SaleYTD"], Some((false, "c7"))),
+        ("tableEx", vec!["SaleYTD"], None),
+        ("tableEx", vec!["Amt"], Some((false, "c7"))),
+        ("tableEx", vec!["Amt", "SaleYTD"], Some((false, "c7"))),
+        ("tableEx", vec!["SaleQTD"], Some((false, "c7"))),
+        ("pivotTable", vec!["SaleYTD"], Some((false, "c7"))),
+        ("tableEx", vec!["SaleYTD", "SaleQTD"], Some((true, "c7"))),
+    ];
+    for (i, (visual_type, values, filter)) in cases.into_iter().enumerate() {
+        // a session per case, so that the viewer evaluates each visual cold
+        let mut s = ytd_shop(3001);
+        add_measure(&mut s, "Sale", "SaleQTD", "TOTALQTD([Amt], Sale[Date])");
+        let group_role = if visual_type == "pivotTable" {
+            "Rows"
+        } else {
+            "Values"
+        };
+        let mut fields = vec![field(group_role, "Sale[Cust]")];
+        fields.extend(values.iter().map(|v| field("Values", &format!("[{v}]"))));
+        let v = add_visual(&mut s, visual_type, Value::Array(fields));
+        if let Some((keeps, cust)) = filter {
+            let op = if keeps { "in" } else { "not_in" };
+            run(
+                &mut s,
+                "visual.filter",
+                json!({"page": "Main", "visual": v, "field": "Sale[Cust]", op: [cust]}),
+            );
+        }
+        let d = shown(&s, &v);
+        assert_eq!(d["status"], "ok", "case {i}: {d}");
+        // every filter applied: no unfiltered data shown instead
+        assert!(
+            d.get("filters_ignored").is_none(),
+            "case {i}: {}",
+            d["filters_ignored_reason"]
+        );
+        let kept = match filter {
+            Some((keeps, cust)) => {
+                let op = if keeps { "=" } else { "<>" };
+                format!("FILTER(ALL(Sale[Cust]), Sale[Cust] {op} \"{cust}\"), ")
+            }
+            None => String::new(),
+        };
+        let items: Vec<String> = values
+            .iter()
+            .enumerate()
+            .map(|(k, name)| format!("\"v{k}\", [{name}]"))
+            .collect();
+        let q = format!(
+            "EVALUATE SUMMARIZECOLUMNS(Sale[Cust], {kept}{})",
+            items.join(", ")
+        );
+        let mut dax = dax_cells(&run(&mut s, "dax.evaluate", json!({"query": q})));
+        dax.sort();
+        assert!(!dax.is_empty(), "case {i}: {q}");
+        // the viewer counts dax's rows and shows some of them
+        assert_eq!(
+            d["total_rows"].as_u64(),
+            Some(dax.len() as u64),
+            "case {i}: the viewer, {q}"
+        );
+        for row in shown_rows(&d) {
+            assert!(
+                dax.binary_search(&row).is_ok(),
+                "case {i}: the viewer's {row:?}, {q}"
+            );
+        }
+        // the export writes dax's rows
+        let out = tmp(&format!("g160_{i}.csv"));
+        let r = run(
+            &mut s,
+            "visual.export_data",
+            json!({"visual": v, "out": out.display().to_string()}),
+        );
+        assert_eq!(r["total_rows"].as_u64(), Some(dax.len() as u64), "case {i}: {r}");
+        let mut rows = read_csv(&out)[1..].to_vec();
+        rows.sort();
+        assert!(rows == dax, "case {i}: the export's rows, {q}");
     }
 }

@@ -42,6 +42,9 @@ pub struct Target {
     pub ctrl: bool,
     pub bounds: (f32, f32, f32, f32),
     pub tip: Vec<(String, String)>,
+    /// The tooltip's head and each row's series colour (a line chart's, `Hit::tip_head`).
+    pub tip_head: Option<String>,
+    pub tip_marks: Vec<Option<[u8; 3]>>,
 }
 
 /// The distinct `select` actions of `visual` on the page shown (a point, not the background).
@@ -65,6 +68,8 @@ pub fn targets(app: &App, visual: &str) -> Vec<Target> {
             ctrl: *ctrl,
             bounds: h.shape.bounds(),
             tip: h.tip.clone(),
+            tip_head: h.tip_head.clone(),
+            tip_marks: h.tip_marks.clone(),
         });
         if out.len() >= MAX_TARGETS {
             break;
@@ -189,21 +194,21 @@ pub fn paint(app: &App, ui: &Ui, rect: Rect, zoom: f32) {
     if t.tip.is_empty() {
         return;
     }
-    egui::Area::new(Id::unique("bicraft-point-tip"))
-        .fixed_pos(r.right_bottom() + vec2(4.0, 4.0))
-        .order(egui::Order::Tooltip)
-        .interactable(false)
-        .show(ui.ctx(), |ui| {
-            egui::Frame::popup(ui.style()).show(ui, |ui| {
-                egui::Grid::new("bicraft-point-tip-grid")
-                    .num_columns(2)
-                    .show(ui, |ui| {
-                        for (k, v) in t.tip.iter().take(12) {
-                            ui.label(egui::RichText::new(k).weak());
-                            ui.label(v);
-                            ui.end_row();
-                        }
-                    });
-            });
-        });
+    let look = app
+        .loaded
+        .as_ref()
+        .map(|l| crate::data_tip::look(&l.snap))
+        .unwrap_or_default();
+    let tip = crate::data_tip::Tip {
+        head: t.tip_head.as_deref(),
+        rows: &t.tip,
+        marks: &t.tip_marks,
+    };
+    crate::data_tip::show_at(
+        ui.ctx(),
+        Id::unique("bicraft-point-tip"),
+        r.right_bottom() + vec2(4.0, 4.0),
+        &look,
+        tip,
+    );
 }

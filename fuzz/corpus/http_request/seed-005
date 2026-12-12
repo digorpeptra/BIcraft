@@ -1,0 +1,3 @@
+GET /.well-known/oauth-protected-resource/w/a/mcp HTTP/1.1
+Host: localhost
+

@@ -79,6 +79,10 @@ only): the same files plus an empty `portable` next to the programs, so they kee
 settings, journals and cache in a `data` folder beside them ([desktop.md](desktop.md#where-settings-live)).
 It is listed in `SHA256SUMS` with the other archives.
 
+**Bill of materials** (`bicraft-<version>.cdx.json`, built by `release.yml` only): the CycloneDX
+1.5 SBOM of `bicraft` and `bicraft-cli` that `cargo xtask sbom` writes from the tagged tree, dated
+by its commit ([ci.md](ci.md#assets-and-dependencies)); listed in `SHA256SUMS` too.
+
 **Linux** (`bicraft-<version>-linux-x64.tar.gz`), laid out as an installation prefix:
 
 | File | |

@@ -25,7 +25,7 @@ role:
 |---|---|
 | `path` | `File.Contents` |
 | `folder` | `Folder.Files`, `Folder.Contents` |
-| `server`, `database` | `Sql.Database`, `Sql.Databases`, `PostgreSQL.Database`, `MySQL.Database`, `Oracle.Database`, `Teradata.Database`, `Sybase.Database`, `SapHana.Database`, `AnalysisServices.Database(s)`, `Snowflake.Databases` (server, warehouse) |
+| `server`, `database` | `Sql.Database`, `Sql.Databases`, `PostgreSQL.Database`, `MySQL.Database`, `DB2.Database`, `Oracle.Database`, `Teradata.Database`, `Sybase.Database`, `SapHana.Database`, `AnalysisServices.Database(s)`, `Snowflake.Databases` (server, warehouse) |
 | `host`, `http_path` | `Databricks.Catalogs`, `Databricks.Contents`, `Databricks.Query`, `DatabricksMultiCloud.Catalogs` |
 | `url` | `Web.Contents`, `OData.Feed`, `SharePoint.Files/Contents/Tables`, `AzureStorage.DataLake`, `Hdfs.Files/Contents` |
 | `account` | `AzureStorage.Blobs`, `AzureStorage.Tables` |

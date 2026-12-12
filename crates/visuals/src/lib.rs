@@ -42,6 +42,7 @@ pub mod icons;
 mod roles_bb;
 mod themes;
 
+pub use check::is_hex_color;
 pub use themes::{BUILTIN_THEMES, BuiltinTheme, builtin_theme};
 
 use std::sync::OnceLock;

@@ -368,6 +368,13 @@ vectorize, so it brings ~10–20 % on the scans, mostly from unpacking.
   generic path reads it. A query variable bound to a `SUMMARIZECOLUMNS` (Desktop's `VAR
   __DS0Core = SUMMARIZECOLUMNS(…)`) is evaluated on first use, at the query's top level, so a
   `TOPN` over it takes the same path; any other use evaluates it once.
+  When the first key is an item and every item is a sum, an average or a row count (one number
+  per group in its scan), **no value is built per group** (2026-12-10, G31): one pass by shares
+  on the scan threads reads each group's values straight from the scans' sums and counts
+  (`VecPlan::quick`), counts the kept groups and keeps each share's `n` best keys (a top-k with
+  a threshold); their `n`-th bounds the candidates, which a second pass lists with their key
+  (`quick_top`). Only the candidates' values are built. Another aggregation, an overflow or a
+  NaN falls back to building every value, which reports what it reports.
 - **One group-by column without filter** (`combos_storage`): a compressed column without a blank
   row holds every code `1..` (codes are numbered from the distinct values its rows meet), so its
   groups are listed without counting the rows per code.
@@ -978,6 +985,33 @@ were not run under that load.
   2.4 ms (×3.4 faster), the key read 7.9 → 6.3 ms, the selection 15.2 → 9.1 ms (×1.7 faster),
   Q17 warm 44.1 → 35.2 ms (median, ×1.25 faster; rounds 44.1/55.0/39.0 → 33.3/44.2/35.2 ms).
   The 100 M tier was not run (the machine was shared).
+
+## One group per customer (2026-12-10, G31)
+
+Q17 (`TOPN 501` over one group per customer, 1 M customers at 10 M rows) was profiled with phase
+timers on the 10 M-row star of `storage_micro`: cold 122 ms = the grouped scan 83 ms, one value
+per group built and filtered 22–28 ms, the first key read 7–8 ms, its bound 3 ms, dropping the
+values 3 ms; warm 37 ms, almost all of it the values and the key (the scan is kept). Building the
+reply's 501 rows took 0.3–0.5 ms. Two changes:
+
+- **The top-k reads the scans** (`preview_eval_topn.rs`, "Requests" above): no value, kept list
+  or key array of a million entries; two passes over the groups' sums and counts. The key's
+  shares run on the scans' worker pool instead of threads started for each read
+  (`on_shares`, which `TopKey::read` and the bound use too).
+- **Sums of a value-encoded column by many groups** (`scan_groups_ids_within`, `IdSums`): over
+  65,536 groups a sum went through the radix-partitioned scan with the column's codes, each row
+  looking its data id up in the id → code table, then its code in a table of values. Such a
+  column's value is an affine function of its data id (as for `sum_by_id`), so the partitions
+  now receive the data ids as they are unpacked and sum them with their counts; the value is
+  `a × count + b × sum` per group, exactly the sum the codes gave. Ranges of groups under a
+  memory cap keep the codes.
+
+Tests: `topn_by_customer_read_from_the_scans_matches_the_generic_evaluator` (2,000 customers,
+shares forced small, ties at the boundary, Currency and whole-number sums, averages, row counts,
+customers a filter leaves blank, two grouping columns, clean and dirty data) and
+`id_sums_by_many_groups_match_a_naive_loop` (400,000 and 1,000 groups, routed in windows or at
+once, blank ids, a filter). Measured at 10 M rows (indicative, 3 rounds): Q17 warm 26.9 → 9.4 ms,
+cold 87.3 → 69.9 ms ([benchmarks.md](benchmarks.md#one-group-per-customer-2026-12-10)).
 
 ## Writing large tables (2026-12-01)
 

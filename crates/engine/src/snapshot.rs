@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use bicraft_model::{Column, Measure, Relationship, SemanticModel, Table};
@@ -80,7 +81,76 @@ impl Default for SnapshotLimits {
     }
 }
 
+/// A session's identity among the process's sessions: a new one for every session.
+#[derive(Debug)]
+pub(crate) struct Instance(u64);
+
+impl Default for Instance {
+    fn default() -> Self {
+        Instance(crate::next_seq())
+    }
+}
+
+/// The model and report validations a snapshot carries, kept for the next snapshot of the same
+/// session state: they read only the model, the report and the source, which change only
+/// through commands (each moves [`Session::revision`] or the last command's order).
+#[derive(Debug, Default)]
+pub(crate) struct ValidationCache(Mutex<Option<Validations>>);
+
+/// A validation's result, `None` when the session has nothing to validate.
+type Checked = Option<Result<Value, String>>;
+
+#[derive(Debug)]
+struct Validations {
+    /// The revision, the last command's order and whether the PBIR schemas were checked.
+    key: (u64, u64, bool),
+    model: Checked,
+    report: Checked,
+}
+
+/// What a snapshot of a session reads, besides the view state and the last command
+/// ([`Session::snapshot_stamp`]): two snapshots of the same view state with equal stamps are
+/// equal but for `last_command`. A server keeps a view's serialized snapshot and answers from it
+/// while the stamp holds (docs/web-deployment.md, "Load tests").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotStamp {
+    instance: u64,
+    revision: u64,
+    last_seq: u64,
+    /// The visuals' clock: the day (the `as_of` time when one is set), as the preview's result
+    /// cache keys it.
+    clock: u64,
+}
+
 impl Session {
+    /// The stamp of what [`Session::snapshot_view`] reads now, besides the view state and
+    /// [`Session::last_command_now`]. `None` when a snapshot must be built every time: the
+    /// Performance analyzer records the visuals it evaluates, a Refresh visuals waits to be taken,
+    /// a paused report shows whatever the result cache holds, or the call overrides the language,
+    /// the culture, the time or the key influencers (`report.render`). A snapshot whose visuals
+    /// still wait for their data (`watch::data_pending`) is not one to keep either.
+    pub fn snapshot_stamp(&self) -> Option<SnapshotStamp> {
+        if self.perf.recording()
+            || self.preview.refresh_requested()
+            || self.report.as_ref().is_some_and(crate::optimize::paused)
+            || crate::call_scope::overridden()
+        {
+            return None;
+        }
+        let now = preview::filters::clock(self);
+        let clock = if self.as_of_now().is_some() {
+            now.to_bits()
+        } else {
+            now.floor().to_bits()
+        };
+        Some(SnapshotStamp {
+            instance: self.instance.0,
+            revision: self.revision,
+            last_seq: self.last_seq,
+            clock,
+        })
+    }
+
     /// Work to run after a command's answer is sent, off the command's path: it starts the
     /// background jobs that build report-derived aggregations (`docs/storage-engine.md`,
     /// "Aggregations"). Cheap when there is nothing to do; servers call it after each answer.
@@ -129,15 +199,7 @@ impl Session {
 fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits) -> Value {
     // this view's View as (a viewer's own state on a server), for every evaluation below
     let _view_as = crate::call_scope::view_as(view.view_as().cloned());
-    let model_validation = s.model.as_ref().map(|_| model_validation(s));
-    let report_validation = s.report.as_ref().map(|r| {
-        let visuals = r
-            .pages
-            .iter()
-            .map(|p| p.visuals.len())
-            .fold(0usize, usize::saturating_add);
-        report_validation(s, visuals <= limits.schema_check_visuals)
-    });
+    let (model_validation, report_validation) = validations(s, limits);
 
     let model = s
         .model
@@ -289,6 +351,41 @@ fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits) -> Va
     snap
 }
 
+/// The model and report validations of the session as it is, from the last snapshot's when the
+/// session has not changed since (they are most of a snapshot's work on a small model).
+fn validations(s: &Session, limits: &SnapshotLimits) -> (Checked, Checked) {
+    let schemas = s.report.as_ref().is_some_and(|r| {
+        let visuals = r
+            .pages
+            .iter()
+            .map(|p| p.visuals.len())
+            .fold(0usize, usize::saturating_add);
+        visuals <= limits.schema_check_visuals
+    });
+    let key = (s.revision, s.last_seq, schemas);
+    {
+        let kept = s
+            .snapshot_validation
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(v) = kept.as_ref().filter(|v| v.key == key) {
+            return (v.model.clone(), v.report.clone());
+        }
+    }
+    let model = s.model.as_ref().map(|_| model_validation(s));
+    let report = s.report.as_ref().map(|_| report_validation(s, schemas));
+    *s.snapshot_validation
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Validations {
+        key,
+        model: model.clone(),
+        report: report.clone(),
+    });
+    (model, report)
+}
+
 /// The commands an editor cannot run now, and why ([`Session::command_enabled`]): the app greys
 /// their buttons with the reason as tooltip (ROADMAP M11). Read-only callers' refusals come on
 /// top in the app, from each command's effect.
@@ -310,7 +407,7 @@ fn display_captions(s: &Session) -> Option<crate::translations::Captions> {
     crate::translations::Captions::of(m, &c).ok()
 }
 
-fn source_json(s: &Session) -> Value {
+pub(crate) fn source_json(s: &Session) -> Value {
     let Some(source) = &s.source else {
         return json!({"path": null, "kind": "none", "format": null, "desktop": s.desktop_target().to_json()});
     };
@@ -1098,6 +1195,15 @@ fn report_json(
         .or_else(|| r.pages.first().map(|p| p.name.clone()));
     let mut o = Map::new();
     o.insert("active_page".into(), json!(active));
+    // the page tab's Set as landing page (`page.set_landing`); null when none
+    o.insert(
+        "landing_page".into(),
+        json!(
+            r.pages_extra
+                .get(crate::report::LANDING_PAGE)
+                .and_then(Value::as_str)
+        ),
+    );
     o.insert("theme".into(), theme::theme_json(extras.theme.as_ref()));
     o.insert("pages".into(), Value::Array(pages));
     // the forms' pickers: the report's own measures (names only)

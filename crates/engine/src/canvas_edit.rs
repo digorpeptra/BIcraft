@@ -76,9 +76,9 @@ fn lower(s: &str) -> String {
     s.to_lowercase()
 }
 
-/// The visual names of `visual` and `visuals` (a list of names), in order, without repeats, at
-/// least one.
-fn listed_names(p: &Value) -> Result<Vec<String>, String> {
+/// The visual names of `visual` and `visuals` (a list of at most `max` names), in order, without
+/// repeats, at least one.
+pub(crate) fn listed_names(p: &Value, max: usize) -> Result<Vec<String>, String> {
     let mut out: Vec<String> = Vec::new();
     if let Some(v) = opt_str(p, "visual")? {
         out.push(v.to_string());
@@ -86,8 +86,8 @@ fn listed_names(p: &Value) -> Result<Vec<String>, String> {
     match p.get("visuals") {
         None | Some(Value::Null) => {}
         Some(Value::Array(list)) => {
-            if list.len() > MAX_LIST {
-                return Err(format!("`visuals` lists more than {MAX_LIST} visuals"));
+            if list.len() > max {
+                return Err(format!("`visuals` lists more than {max} visual names"));
             }
             for x in list {
                 let n = x.as_str().ok_or("`visuals` must be a list of visual names")?;
@@ -380,7 +380,7 @@ fn paste_images(
 pub(crate) fn visual_copy(s: &Session, p: &Value) -> Result<Value, String> {
     allow(p, &["page", "visual", "visuals"])?;
     let key = str_param(p, "page")?;
-    let names = listed_names(p)?;
+    let names = listed_names(p, MAX_LIST)?;
     let r = report_ref(s)?;
     let pi = page_index(r, key)?;
     let page = r.pages.get(pi).ok_or("internal: page index out of range")?;
@@ -444,7 +444,7 @@ fn paste_on_phone(
 pub(crate) fn visual_cut(s: &mut Session, p: &Value) -> Result<Value, String> {
     allow(p, &["page", "visual", "visuals"])?;
     let copied = visual_copy(s, p)?;
-    let names = listed_names(p)?;
+    let names = listed_names(p, MAX_LIST)?;
     let (first, rest) = names.split_first().ok_or("no visual to cut")?;
     let page = copied.get("page").cloned().unwrap_or(Value::Null);
     let removed = crate::report::visual_remove(s, &json!({"page": page, "visual": first, "visuals": rest}))?;
@@ -765,7 +765,7 @@ pub(crate) fn visual_duplicate(s: &mut Session, p: &Value) -> Result<Value, Stri
     allow(p, &["page", "visual", "visuals", "mobile"])?;
     let key = str_param(p, "page")?;
     let mobile = crate::params::opt_bool(p, "mobile")?.unwrap_or(false);
-    let names = listed_names(p)?;
+    let names = listed_names(p, MAX_LIST)?;
     let r = report_ref(s)?;
     let pi = page_index(r, key)?;
     let page = r.pages.get(pi).ok_or("internal: page index out of range")?;
@@ -946,7 +946,7 @@ pub(crate) fn visual_move(s: &mut Session, p: &Value) -> Result<Value, String> {
 pub(crate) fn visual_align(s: &mut Session, p: &Value) -> Result<Value, String> {
     allow(p, &["page", "visual", "visuals", "to"])?;
     let key = str_param(p, "page")?;
-    let names = listed_names(p)?;
+    let names = listed_names(p, MAX_LIST)?;
     let to = str_param(p, "to")?;
     let to = ALIGN_TO
         .iter()
@@ -1031,7 +1031,7 @@ fn group_display(v: &Visual) -> Option<&str> {
 pub(crate) fn visual_group(s: &mut Session, p: &Value) -> Result<Value, String> {
     allow(p, &["page", "visual", "visuals", "display_name"])?;
     let key = str_param(p, "page")?;
-    let names = listed_names(p)?;
+    let names = listed_names(p, MAX_LIST)?;
     let display = opt_str(p, "display_name")?;
     if let Some(d) = display
         && (d.trim().is_empty() || d.chars().count() > MAX_NAME)

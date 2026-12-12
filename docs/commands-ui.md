@@ -10,8 +10,8 @@ Needs: `file` an open file; `saved_report_file` a PBIX, PBIT or PBIP file; `proj
 
 | Place | Groups | Commands |
 |---|---|---|
-| File | File, Info, Export, Compare, Import, About | 16 |
-| Home | Share, Queries, Data, Calculations, Clipboard, Undo | 16 |
+| File | File, Info, Export, Compare, Import, About | 17 |
+| Home | Share, Queries, Data, Calculations, Clipboard, Undo | 17 |
 | Insert | Visuals, Sparklines, Elements | 12 |
 | Report | Report, Visuals, Report measures, Spec, Pages, Filters | 15 |
 | Model | Properties, Value styles, Relationships, Calculations, Parameters, TMDL, Calculation groups, Layouts, Security, Translations | 28 |
@@ -19,15 +19,16 @@ Needs: `file` an open file; `saved_report_file` a PBIX, PBIT or PBIP file; `proj
 | Analyze | BIcraft deployment, Storage, Validate, Usage, DAX, Performance, Tests | 19 |
 | View | Language, Preview, Page view, Bookmarks, Mobile layout | 9 |
 | Optimize | Pause visuals, Optimization presets, Apply | 4 |
-| Visual (contextual) | Type, Arrange, Data, Interactions, Filters, Format, Analytics | 26 |
+| Format (contextual) | Arrange, Interactions | 13 |
+| Visual (contextual) | Type, Data, Filters, Format, Analytics | 13 |
 | Table (contextual) | Columns, Properties, Groups, Hierarchies | 8 |
 | Measure (contextual) | Properties, Structure | 2 |
-| Menu: Page tab |  | 5 |
+| Menu: Page tab |  | 6 |
 | Menu: Visual |  | 17 |
 | Menu: Model object |  | 34 |
 | Menu: Power Query editor |  | 16 |
-| Palette |  | 105 |
-| **All** | | **341** |
+| Palette |  | 106 |
+| **All** | | **345** |
 
 ## Shortcuts
 
@@ -70,10 +71,12 @@ Office and DeckCraft conventions (Ctrl on Windows, Linux and in the browser). Ea
 | File | Compare | `file.diff` | Compare files | `compare` |  |  |
 | File | Import | `objects.import` | Import from a file | `import` |  | model |
 | File | About | `about.licenses` | Licences | `info` |  |  |
+| File | About | `about.diagnostics` | Copy diagnostics | `copy` |  |  |
 | Home | Share | `file.open_in_desktop` | Open in Desktop | `open-in-desktop` |  | saved_report_file |
 | Home | Queries | `query.list` | Transform data | `edit` |  | model |
 | Home | Queries | `source.settings` | Data source settings | `lock` |  |  |
 | Home | Queries | `sources.rebase` | Change sources | `link` |  | model |
+| Home | Queries | `parameter.set` | Edit parameters | `edit` |  | model |
 | Home | Queries | `model.refresh` | Refresh | `reload` | F5 | refreshable |
 | Home | Queries | `model.refresh_schema` | Refresh schema | `column` |  | model |
 | Home | Data | `source.navigate` | Get data | `table` |  | model |
@@ -182,28 +185,28 @@ Office and DeckCraft conventions (Ctrl on Windows, Linux and in the browser). Ea
 | Optimize | Pause visuals | `report.refresh_visuals` | Refresh all visuals | `reload` |  | report |
 | Optimize | Optimization presets | `report.query_reduction` | Optimization presets | `settings` |  | report |
 | Optimize | Apply | `report.add_apply_all_slicers` | Apply all slicers | `check` |  | report |
+| Format (contextual) | Arrange | `visual.set_position` | Position and size | `fit-small` |  | report |
+| Format (contextual) | Arrange | `visual.place` | Snap to grid | `grid` |  | report |
+| Format (contextual) | Arrange | `visual.order` | Layer order | `layers` |  | report |
+| Format (contextual) | Arrange | `visual.set_hidden` | Show or hide | `eye` |  | report |
+| Format (contextual) | Arrange | `visual.tab_order` | Tab order | `sort` |  | report |
+| Format (contextual) | Arrange | `visual.align` | Align | `align` |  | report |
+| Format (contextual) | Arrange | `visual.group` | Group | `group` |  | report |
+| Format (contextual) | Arrange | `visual.ungroup` | Ungroup | `ungroup` |  | report |
+| Format (contextual) | Arrange | `visual.mobile` | Mobile layout | `mobile` |  | report |
+| Format (contextual) | Interactions | `visual.set_action` | Action | `link` |  | report |
+| Format (contextual) | Interactions | `page.interactions` | Edit interactions | `link` |  | report |
+| Format (contextual) | Interactions | `report.settings` | Interaction settings | `settings` |  | report |
+| Format (contextual) | Interactions | `visual.drill_filter` | Apply drill down filters to | `hierarchy` |  | report |
 | Visual (contextual) | Type | `visual.set_spec` | Chart spec | `chart` |  | report |
 | Visual (contextual) | Type | `visual.set_bicraft_visual` | BIcraft chart | `chart` |  | report |
 | Visual (contextual) | Type | `visual.set_type` | Change type | `chart` |  | report |
-| Visual (contextual) | Arrange | `visual.set_position` | Position and size | `fit-small` |  | report |
-| Visual (contextual) | Arrange | `visual.place` | Snap to grid | `grid` |  | report |
-| Visual (contextual) | Arrange | `visual.order` | Layer order | `layers` |  | report |
-| Visual (contextual) | Arrange | `visual.set_hidden` | Show or hide | `eye` |  | report |
-| Visual (contextual) | Arrange | `visual.tab_order` | Tab order | `sort` |  | report |
-| Visual (contextual) | Arrange | `visual.align` | Align | `align` |  | report |
-| Visual (contextual) | Arrange | `visual.group` | Group | `group` |  | report |
-| Visual (contextual) | Arrange | `visual.ungroup` | Ungroup | `ungroup` |  | report |
-| Visual (contextual) | Arrange | `visual.mobile` | Mobile layout | `mobile` |  | report |
 | Visual (contextual) | Data | `visual.bind` | Add field | `plus` |  | report |
 | Visual (contextual) | Data | `visual.unbind` | Remove field | `minus` |  | report |
 | Visual (contextual) | Data | `visual.move_field` | Move field | `sort` |  | report |
 | Visual (contextual) | Data | `visual.set_aggregation` | Summarize | `measure` |  | report |
 | Visual (contextual) | Data | `visual.set_data_format` | Data format | `format` |  | report |
 | Visual (contextual) | Data | `visual.small_multiples` | Small multiples | `grid` |  | report |
-| Visual (contextual) | Interactions | `visual.set_action` | Action | `link` |  | report |
-| Visual (contextual) | Interactions | `page.interactions` | Edit interactions | `link` |  | report |
-| Visual (contextual) | Interactions | `report.settings` | Interaction settings | `settings` |  | report |
-| Visual (contextual) | Interactions | `visual.drill_filter` | Apply drill down filters to | `hierarchy` |  | report |
 | Visual (contextual) | Filters | `visual.filter` | Filter | `filter` |  | report |
 | Visual (contextual) | Filters | `visual.clear_filters` | Clear filters | `close` |  | report |
 | Visual (contextual) | Format | `visual.format` | Format | `format` |  | report |
@@ -222,6 +225,7 @@ Office and DeckCraft conventions (Ctrl on Windows, Linux and in the browser). Ea
 | Menu: Page tab |  | `page.rename` | Rename page | `rename` |  | report |
 | Menu: Page tab |  | `page.move` | Move page | `chevron-right` |  | report |
 | Menu: Page tab |  | `page.set_active` | Open on this page | `pin` |  | report |
+| Menu: Page tab |  | `page.set_landing` | Set as landing page | `home` |  | report |
 | Menu: Page tab |  | `page.set_type` | Page type | `page` |  | report |
 | Menu: Visual |  | `visual.group_points` | Group data | `group` |  | model, report |
 | Menu: Visual |  | `visual.export_data` | Export data | `export` |  | report, model |
@@ -337,6 +341,7 @@ Office and DeckCraft conventions (Ctrl on Windows, Linux and in the browser). Ea
 | Palette |  | `tmdl.set_scripts` | Keep TMDL script tabs | `save` |  |  |
 | Palette |  | `sources.list` | Data sources | `server` |  | model |
 | Palette |  | `env.list` | Environment profiles | `list` |  | model |
+| Palette |  | `parameter.list` | Parameters | `list` |  | model |
 | Palette |  | `diagram.move` | Move table in diagram | `model` |  | model |
 | Palette |  | `role.check_filter` | Check role filter | `validate` |  | model |
 | Palette |  | `report.summary` | Report summary | `list` |  | report |
@@ -401,4 +406,4 @@ Office and DeckCraft conventions (Ctrl on Windows, Linux and in the browser). Ea
 
 The icon names the commands use (kebab-case, drawn in code by the UI; docs/design.md §6). A name the UI does not draw yet falls back to a generic icon until it is added.
 
-`align` (1), `button` (1), `calculator` (5), `calendar` (5), `chart` (16), `check` (8), `chevron-right` (1), `close` (5), `column` (3), `compare` (4), `copy` (1), `cut` (1), `delete` (28), `duplicate` (1), `edit` (22), `export` (14), `eye` (2), `eye-off` (2), `file` (2), `filter` (4), `fit-small` (1), `fit-width` (1), `folder` (6), `format` (10), `grid` (4), `group` (4), `help` (1), `hierarchy` (6), `icons` (2), `image` (3), `import` (5), `info` (8), `language` (3), `layers` (3), `link` (6), `list` (17), `lock` (8), `measure` (8), `minus` (2), `mobile` (2), `model` (4), `move` (1), `open-in-desktop` (1), `page` (6), `palette` (9), `paste` (1), `pin` (2), `play` (6), `plus` (11), `print` (1), `redo` (1), `relationship` (3), `reload` (10), `rename` (11), `save` (3), `save-as` (1), `search` (4), `server` (5), `settings` (12), `shapes` (1), `sort` (5), `table` (7), `text-box` (1), `undo` (1), `ungroup` (2), `validate` (6)
+`align` (1), `button` (1), `calculator` (5), `calendar` (5), `chart` (16), `check` (8), `chevron-right` (1), `close` (5), `column` (3), `compare` (4), `copy` (2), `cut` (1), `delete` (28), `duplicate` (1), `edit` (23), `export` (14), `eye` (2), `eye-off` (2), `file` (2), `filter` (4), `fit-small` (1), `fit-width` (1), `folder` (6), `format` (10), `grid` (4), `group` (4), `help` (1), `hierarchy` (6), `home` (1), `icons` (2), `image` (3), `import` (5), `info` (8), `language` (3), `layers` (3), `link` (6), `list` (18), `lock` (8), `measure` (8), `minus` (2), `mobile` (2), `model` (4), `move` (1), `open-in-desktop` (1), `page` (6), `palette` (9), `paste` (1), `pin` (2), `play` (6), `plus` (11), `print` (1), `redo` (1), `relationship` (3), `reload` (10), `rename` (11), `save` (3), `save-as` (1), `search` (4), `server` (5), `settings` (12), `shapes` (1), `sort` (5), `table` (7), `text-box` (1), `undo` (1), `ungroup` (2), `validate` (6)

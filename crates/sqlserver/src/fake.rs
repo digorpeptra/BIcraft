@@ -5,12 +5,10 @@
 //! builders of [`tok`]. No real SQL Server is involved.
 
 use std::io::{self, Read};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 
 use crate::login::{ENCRYPT_ON, unscramble};
@@ -113,41 +111,14 @@ fn other(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
 }
 
-fn config() -> io::Result<Arc<ServerConfig>> {
-    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(CERT_PEM)
-        .collect::<Result<_, _>>()
-        .map_err(|e| other(format!("{e:?}")))?;
-    let key = PrivateKeyDer::from_pem_slice(KEY_PEM).map_err(|e| other(format!("{e:?}")))?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    // SQL Server negotiates TLS 1.2 inside TDS 7.x
-    let c = ServerConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS12])
-        .map_err(other)?
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(other)?;
-    Ok(Arc::new(c))
-}
-
 /// Starts a server with `script` on an ephemeral port of 127.0.0.1.
 pub fn start(script: Script) -> io::Result<FakeServer> {
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    let port = listener.local_addr()?.port();
-    let tls = config()?;
-    let seen = Arc::new(Mutex::new(Seen::default()));
-    let s2 = Arc::clone(&seen);
-    let thread = std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let (script, tls, seen) = (script.clone(), Arc::clone(&tls), Arc::clone(&s2));
-            std::thread::spawn(move || {
-                let _ = serve(stream, &script, tls, &seen);
-            });
-        }
-    });
+    let tls = bicraft_data::wire::fake::server_config(CERT_PEM, KEY_PEM, true)?;
+    let l = bicraft_data::wire::fake::listen(script, tls, serve)?;
     Ok(FakeServer {
-        port,
-        seen,
-        _thread: thread,
+        port: l.port,
+        seen: l.seen,
+        _thread: l.thread,
     })
 }
 

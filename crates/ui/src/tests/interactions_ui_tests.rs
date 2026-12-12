@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 
 use super::backstage_tests::{engine_shell, steps};
 use super::panes_ui_tests::{select, visual_named};
+use super::ribbon_tests::tab_node;
 use super::{frame, harness};
 use crate::App;
 use crate::interactions::{self, Choice, Mode};
@@ -91,7 +92,11 @@ fn shop_session() -> Session {
 }
 
 fn open_in(caps: Caps, reader: bool) -> Harness<'static, App> {
-    let mut app = App::new("en-US", engine_shell(caps, shop_session)).with_sync_render();
+    open_lang(caps, reader, "en-US")
+}
+
+fn open_lang(caps: Caps, reader: bool, lang: &str) -> Harness<'static, App> {
+    let mut app = App::new(lang, engine_shell(caps, shop_session)).with_sync_render();
     app.open_path(Path::new("shop.pbip"));
     let mut h = harness(app, (1600.0, 900.0));
     steps(&mut h, 6);
@@ -150,9 +155,9 @@ fn pressed(h: &Harness<'_, App>, l: &str) -> bool {
     a.is_selected() == Some(true) || a.toggled() == Some(egui::accesskit::Toggled::True)
 }
 
-/// The Edit interactions button on the Visual tab.
+/// The Edit interactions button on the Format tab.
 fn toggle_button(h: &mut Harness<'_, App>) {
-    h.state_mut().select_ribbon_tab(RTab::Visual);
+    h.state_mut().select_ribbon_tab(RTab::Format);
     steps(h, 2);
     h.get_by_label("Edit interactions").click();
     steps(h, 3);
@@ -192,6 +197,42 @@ fn assert_marks_match_the_engine(h: &mut Harness<'_, App>, source: &str) {
             m => Some(m.word().to_string()),
         };
         assert_eq!(got, want, "{t}: the icons mark {:?}", c.current);
+    }
+}
+
+/// Desktop's place for the mode: a selected visual shows the contextual Format tab before Visual;
+/// its Edit interactions button turns the mode on, and the Visual tab has no such button.
+#[test]
+fn the_format_tab_holds_edit_interactions() {
+    for (lang, l) in [("en-US", crate::i18n::Lang::En), ("fr-FR", crate::i18n::Lang::Fr)] {
+        let mut h = open_lang(Caps::DESKTOP, false, lang);
+        let edit = crate::registry::find(interactions::COMMAND).unwrap().text(l);
+        let col = visual_named(&h, "clusteredColumnChart");
+        select(&mut h, &col);
+        assert_eq!(
+            crate::ribbon::contextual(h.state()),
+            vec![RTab::Format, RTab::Visual],
+            "{lang}"
+        );
+        tab_node(&h, RTab::Visual.caption(l)).click();
+        steps(&mut h, 3);
+        assert_eq!(h.state().ribbon_tab, RTab::Visual, "{lang}");
+        assert!(h.query_by_label(edit).is_none(), "{lang}: {edit} is on Visual");
+        tab_node(&h, RTab::Format.caption(l)).click();
+        steps(&mut h, 3);
+        assert_eq!(h.state().ribbon_tab, RTab::Format, "{lang}");
+        h.get_by_label(edit).click();
+        steps(&mut h, 3);
+        assert!(h.state().cmd.edit_interactions, "{lang}: the mode is on");
+        assert!(pressed(&h, edit), "{lang}");
+        // the mode keeps the Format tab without a selection; Escape leaves it
+        h.state_mut().cmd.visual = None;
+        steps(&mut h, 3);
+        assert_eq!(crate::ribbon::contextual(h.state()), vec![RTab::Format]);
+        assert_eq!(h.state().ribbon_tab, RTab::Format, "{lang}");
+        h.key_press(Key::Escape);
+        steps(&mut h, 3);
+        assert!(!h.state().cmd.edit_interactions, "{lang}: Escape leaves the mode");
     }
 }
 
@@ -362,7 +403,7 @@ fn a_reader_cannot_enter_the_mode() {
     let mut h = open_in(Caps::DESKTOP, true);
     let col = visual_named(&h, "clusteredColumnChart");
     select(&mut h, &col);
-    h.state_mut().select_ribbon_tab(RTab::Visual);
+    h.state_mut().select_ribbon_tab(RTab::Format);
     steps(&mut h, 2);
     // the button is greyed (or not drawn): a click does nothing
     if let Some(b) = h.query_by_label("Edit interactions") {

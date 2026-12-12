@@ -157,22 +157,26 @@ certified and not in Microsoft's store (by the maintainers' decision).
 
 A connector runs only when the caller allows its family (`allow_connectors`); naming any other
 source is an error that `try` cannot catch, and the query text is kept as written. Of about 211
-connectors in Desktop 2.160's Get data, 16 run (G21).
+connectors in Desktop 2.160's Get data, 17 run (G21).
 
 | Source | M functions | How it is tested |
 |---|---|---|
 | Text and CSV files, folders | `File.Contents`, `Csv.Document`, `Lines.*`, `Folder.Files`, `Folder.Contents` | Unit and fuzz tests; CSV streamed into coded columns; refreshed PBIX opened in Desktop (20 M rows) |
 | Excel workbooks (`.xlsx`) | `Excel.Workbook` | Unit tests; an Excel-sourced refresh opened in Desktop (G50). `.xls` and `.xlsb` are not read |
-| JSON, XML | `Json.Document`, `Xml.Tables`, `Xml.Document` | Unit and hostile-input tests (no DTD, no external entities); XML shapes are BIcraft's reading of the public reference |
+| JSON, XML | `Json.Document`, `Xml.Tables`, `Xml.Document` | Unit and hostile-input tests (no DTD, no external entities); XML shapes are BIcraft's reading of the public reference. Get data's XML entry lists the root element and each nested element path as a table (BIcraft's own Navigator queries, not compared with Desktop, G58) |
 | Web pages, web APIs | `Web.Contents`, `Web.Page`, `Html.Table` | `Web.Contents` against a local test server (`crates/webdata/tests/http_server.rs`), the HTML readers by unit tests; no real site compared with Desktop |
 | OData v2, v3, v4 | `OData.Feed` | A local test server; navigation, complex and collection columns not read (G69) |
 | SharePoint | `SharePoint.Files`, `SharePoint.Contents`, `SharePoint.Tables` | A local test server and a local sign-in provider; no real tenant (G69, [formats/sharepoint.md](formats/sharepoint.md)) |
 | SQL Server | `Sql.Database`, `Sql.Databases` | A fake TDS server (`crates/sqlserver/tests/fake_tds.rs`), SQL, Entra ID and NTLM logins; no real domain, no Kerberos (G68, [formats/tds.md](formats/tds.md)) |
 | PostgreSQL | `PostgreSQL.Database` | A fake server (`crates/postgres/tests/fake_pg.rs`), and one local test server when `BICRAFT_POSTGRESQL_TEST_SERVER` is set; no Kerberos or GSSAPI (G21) |
-| Snowflake | `Snowflake.Databases` | A fake account (`crates/snowflake/tests/sql_api.rs`), and one trial account when `BICRAFT_SNOWFLAKE_LIVE_DIR` is set; programmatic access token only (G21) |
-| Databricks | `Databricks.Catalogs`, `Databricks.Query` and the multi-cloud forms | A fake warehouse (`crates/databricks/tests/statement_api.rs`); **untested** against a real workspace (G21) |
+| Snowflake | `Snowflake.Databases` | A fake account (`crates/snowflake/tests/sql_api.rs`), and one trial account when `BICRAFT_SNOWFLAKE_LIVE_DIR` is set; programmatic access token only (G21). Get data's Snowflake entry (token entered for the host, Navigator) is tested against the fake only (G58) |
+| Databricks | `Databricks.Catalogs`, `Databricks.Query` and the multi-cloud forms | A fake warehouse (`crates/databricks/tests/statement_api.rs`); **untested** against a real workspace (G21). Get data's Databricks entry (token entered for the host, Navigator) is tested against the fake only (G58) |
 | MySQL | `MySQL.Database` | A fake server (`crates/mysql/tests/`), and MySQL 8.4 in WSL once by hand (TLS, both sign-in methods); not compared with Desktop's connector (G21, [formats/mysql.md](formats/mysql.md)) |
-| Parquet files | `Parquet.Document` | Unit, round-trip and fuzz tests over files of BIcraft's own test writer (every encoding, codec and page version); flat columns only, nested and repeated ones refused; not compared with Desktop (G21, [formats/parquet.md](formats/parquet.md)) |
+| IBM Db2 | `DB2.Database` | A fake DRDA server only (`crates/db2/tests/`); **untested** against a real Db2 server; TLS with a user id and password only; large objects, `XML` and `DECFLOAT` refused (G21, [formats/db2.md](formats/db2.md)) |
+| Parquet files | `Parquet.Document`, `Parquet.Metadata` | Unit, round-trip and fuzz tests over files of BIcraft's own test writer (every encoding, codec and page version); flat columns only, nested and repeated ones refused; `Parquet.Metadata` gives the footer named as the Parquet specification names it (no Microsoft page gives its shape), nested files included; not compared with Desktop (G21, [formats/parquet.md](formats/parquet.md)) |
+| Native queries | `Value.NativeQuery` on a database of SQL Server, PostgreSQL, MySQL, Snowflake or Databricks | The connector's own query path, with parameters (SQL Server records, PostgreSQL records or lists bound to placeholders, MySQL records or lists bound to a prepared statement, Snowflake lists, Databricks records) and `EnableFolding` (folds further for SQL Server, PostgreSQL and MySQL); tested over an in-memory connector, the statements written and the PostgreSQL and MySQL fake servers; not run against a real server, not compared with Desktop (G108, [formats/data-sources.md](formats/data-sources.md)) |
+| Foreign keys | `Tables.GetRelationships` over the tables of SQL Server, PostgreSQL or MySQL as navigated | The foreign keys among them from the source's catalog, multi-column keys in key order; other connectors' tables, changed tables and native queries refused with the reason; tested on each connector's fake server, not run against a real server, not compared with Desktop (G108, [formats/data-sources.md](formats/data-sources.md)) |
+| Arrow files | `Arrow.Document`, `Arrow.FromBinary`, `Arrow.ToBinary` | IPC files and streams, flat columns and dictionaries; tested on files BIcraft's tests assemble and on its own writer's streams, not on another implementation's (G108, [formats/arrow.md](formats/arrow.md)) |
 | PDF, Access, ODBC, Oracle and every other connector | named and type-checked | **Not run**: reported as external sources (G21) |
 
 Sign-in: SQL logins, Entra ID (browser with PKCE, or device code) and Windows NTLM, web
@@ -192,7 +196,7 @@ CSV are loaded whole in memory (G50).
   and `dax.evaluate`, over stored VertiPaq data or BIcraft's own columnar store, with row-level
   security, calculation groups, visual calculations and report-derived aggregations. Query
   results are compared with the engine's recorded answers on BIcraft's synthetic models (the
-  query, leftover and RLS corpora in [dax-oracle.md](dax-oracle.md)). Visual calculations are checked on tables and matrices only (G71).
+  query, leftover and RLS corpora in [dax-oracle.md](dax-oracle.md)). Visual calculations are checked on tables, matrices, charts with a legend and small multiples (G71).
 - **Query detail** (G149): `dax.evaluate {detail: true}` (CLI `dax-query --detail`, MCP
   `evaluate_dax_query {detail}`), the DAX query view's Query detail and each row of the
   Performance analyzer split a query's time between BIcraft's column-store requests and the rest

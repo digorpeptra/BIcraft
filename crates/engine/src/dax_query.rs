@@ -393,7 +393,20 @@ pub(crate) fn dax_evaluate(s: &Session, p: &Value) -> Result<Value, String> {
     }
     let max_rows = uint_param(p, "max_rows", DEFAULT_MAX_ROWS, MAX_ROWS)?;
     let max_rows = usize::try_from(max_rows).unwrap_or(usize::MAX);
-    let timeout_ms = uint_param(p, "timeout_ms", DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS)?;
+    let timeout_ms = match s.server_config().and_then(crate::ServerConfig::dax_timeout_cap) {
+        // a server's cap: over it is refused, never shortened in silence
+        Some(cap) => {
+            let asked = uint_param(p, "timeout_ms", DEFAULT_TIMEOUT_MS.min(cap), MAX_TIMEOUT_MS)?;
+            if asked > cap {
+                return Err(format!(
+                    "`timeout_ms` {asked} is over this server's cap of {cap} ms (bicraft-cli serve \
+                     --max-dax-timeout); ask for {cap} or less"
+                ));
+            }
+            asked
+        }
+        None => uint_param(p, "timeout_ms", DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS)?,
+    };
     let allow_abf = opt_bool(p, "allow_cache_abf")?.unwrap_or(true);
     let detail = opt_bool(p, "detail")?.unwrap_or(false);
     let as_of = opt_str(p, "as_of")?

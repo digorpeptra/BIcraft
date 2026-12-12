@@ -402,11 +402,11 @@ fn ribbon_screenshots() {
         wait(&mut h, "the first snapshot", ready);
         for tab in ribbon::TABS
             .into_iter()
-            .chain([RTab::Visual, RTab::Table, RTab::Measure])
+            .chain([RTab::Format, RTab::Visual, RTab::Table, RTab::Measure])
         {
             let st = h.state_mut();
             match tab {
-                RTab::Visual => {
+                RTab::Format | RTab::Visual => {
                     st.show_tab(Tab::Report);
                     let snap = st.loaded.as_ref().map(|l| l.snap.clone());
                     let name = |p: &str| {
@@ -1058,7 +1058,7 @@ fn interactions_screenshots() {
             visual: names.chart.clone(),
         });
         h.step();
-        h.state_mut().select_ribbon_tab(bicraft_ui::registry::Tab::Visual);
+        h.state_mut().select_ribbon_tab(bicraft_ui::registry::Tab::Format);
         bicraft_ui::interactions::toggle(h.state_mut());
         for _ in 0..20 {
             h.step();
@@ -1223,7 +1223,7 @@ fn canvas_screenshots() {
         }
         save(&mut h, &shots, &format!("canvas-{suffix}-band"));
         h.state_mut().canvas.gesture = None;
-        h.state_mut().ribbon_tab = RTab::Visual;
+        h.state_mut().ribbon_tab = RTab::Format;
         for _ in 0..4 {
             h.step();
         }
@@ -1392,7 +1392,7 @@ fn rich_content_screenshots() {
             .is_some_and(|l| l.snap.to_string().contains("\"actionButton\""))
     });
     wait(&mut h, "the page", ready);
-    tab(&mut h, "Visual");
+    tab(&mut h, "Format");
     h.get_by_label("Action").click();
     for _ in 0..4 {
         h.step();

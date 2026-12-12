@@ -195,9 +195,9 @@ fn acl_subjects_and_parsing() {
     let r = Grant::parse_json(&json!({"subject": "group:x", "workspaces": "*", "access": "reader"})).unwrap();
     assert_eq!(r.access, Access::Reader);
     assert!(
-        Grant::parse_json(&json!({"subject": "group:x", "workspaces": "*", "access": "owner"}))
+        Grant::parse_json(&json!({"subject": "group:x", "workspaces": "*", "access": "admin"}))
             .unwrap_err()
-            .contains("reader, editor")
+            .contains("reader, editor, owner")
     );
     // precedence: the highest access among the matching grants, whatever their order or kind
     let mut mixed = grants(&["role:editor=d"]);
@@ -382,5 +382,222 @@ fn configuration_file() {
     ] {
         let mut c = AuthConfig::default();
         assert!(c.merge_json(&bad, dir.path()).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn owner_grants_rank_above_editors() {
+    let owner =
+        Grant::parse_json(&json!({"subject": "group:leads", "workspaces": "*", "access": "owner"})).unwrap();
+    assert_eq!(owner.access, Access::Owner);
+    assert!(Access::Owner > Access::Editor && Access::Editor > Access::Reader);
+    let mut acl = grants(&["group:bi=*"]);
+    acl.grants.push(owner);
+    acl.grants
+        .push(Grant::parse_text_as("group:leads=sales", Access::Reader).unwrap());
+    let lead = Identity {
+        source: Source::Proxy,
+        subject: "lea".into(),
+        email: None,
+        groups: vec!["bi".into(), "leads".into()],
+        roles: Vec::new(),
+        scopes: Vec::new(),
+    };
+    // the highest matching grant wins, whatever the order
+    assert_eq!(acl.access(&lead, "sales"), Some(Access::Owner));
+}
+
+#[test]
+fn tokens_files_are_read_again_when_they_change() {
+    let dir = TempDir::new("auth-reload");
+    let file = dir.path().join("tokens.json");
+    let write = |entries: &[(&str, &str)]| {
+        let list: Vec<_> = entries
+            .iter()
+            .map(|(name, t)| entry_json(name, &tokens::hash_token(t).unwrap(), &[], &[]))
+            .collect();
+        std::fs::write(&file, json!({ "tokens": list }).to_string()).unwrap();
+    };
+    let (old, new, fixed) = (
+        tokens::generate().unwrap(),
+        tokens::generate().unwrap(),
+        tokens::generate().unwrap(),
+    );
+    write(&[("ci", &old)]);
+    let mut c = AuthConfig {
+        acl: grants(&["*=*"]),
+        ..AuthConfig::default()
+    };
+    // a token of the configuration itself stays whatever the file says
+    c.add_tokens(
+        tokens::parse(&json!([entry_json(
+            "fixed",
+            &tokens::hash_token(&fixed).unwrap(),
+            &[],
+            &[]
+        )]))
+        .unwrap(),
+    )
+    .unwrap();
+    c.add_tokens_file(&file).unwrap();
+    let a = Authenticator::new(c).unwrap();
+    assert!(a.has_tokens_files());
+    let who =
+        |t: &str| run(&a, "198.51.100.1", &[("Authorization", &format!("Bearer {t}"))]).map(|i| i.subject);
+    assert_eq!(who(&old).as_deref(), Ok("ci"));
+    assert_eq!(a.reload_tokens(), Ok(None), "nothing changed");
+    // rotation: the new entry replaces the old one without a restart
+    write(&[("ci-2", &new)]);
+    assert_eq!(a.reload_tokens(), Ok(Some(2)));
+    assert_eq!(who(&new).as_deref(), Ok("ci-2"));
+    assert_eq!(who(&old), Err(Denial::InvalidToken("unknown token")));
+    assert_eq!(who(&fixed).as_deref(), Ok("fixed"));
+    // a broken file keeps the tokens in use, and is reported once
+    std::fs::write(&file, "{\"tokens\": [").unwrap();
+    assert!(a.reload_tokens().unwrap_err().contains("not JSON"));
+    assert_eq!(a.reload_tokens(), Ok(None));
+    assert_eq!(who(&new).as_deref(), Ok("ci-2"));
+    write(&[("ci-2", &new), ("fixed", &old)]);
+    assert!(a.reload_tokens().unwrap_err().contains("twice"));
+    assert_eq!(who(&old), Err(Denial::InvalidToken("unknown token")));
+    std::fs::remove_file(&file).unwrap();
+    assert!(a.reload_tokens().is_err());
+    assert_eq!(a.reload_tokens(), Ok(None));
+    assert_eq!(who(&new).as_deref(), Ok("ci-2"));
+}
+
+/// A loopback introspection endpoint (RFC 7662): `good` is active, `gone` is not, `foreign` is
+/// active for another audience, anything else gets a 500. It records the Basic credentials and
+/// counts the calls.
+fn introspection_endpoint() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/introspect", listener.local_addr().unwrap());
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = std::sync::Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut conn) = conn else { continue };
+            let mut reader = BufReader::new(conn.try_clone().unwrap());
+            let (mut length, mut basic) = (0usize, String::new());
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                let lower = line.to_ascii_lowercase();
+                if let Some(v) = lower.strip_prefix("content-length:") {
+                    length = v.trim().parse().unwrap_or(0);
+                }
+                if lower.starts_with("authorization:") {
+                    basic = line["authorization:".len()..].trim().to_string();
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let body = String::from_utf8(body).unwrap();
+            log.lock().unwrap().push(basic);
+            let exp = tokens_now() + 600;
+            let (status, answer) = if body.contains("token=good&") {
+                (
+                    "200 OK",
+                    json!({"active": true, "sub": "u-1", "aud": "bicraft", "exp": exp,
+                                  "scope": "bicraft.use", "groups": ["bi"]}),
+                )
+            } else if body.contains("token=gone&") {
+                ("200 OK", json!({"active": false}))
+            } else if body.contains("token=foreign&") {
+                (
+                    "200 OK",
+                    json!({"active": true, "sub": "u-2", "aud": "someone-else", "exp": exp}),
+                )
+            } else {
+                ("500 Internal Server Error", json!({}))
+            };
+            let text = answer.to_string();
+            let _ = write!(
+                conn,
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                text.len()
+            );
+        }
+    });
+    (url, seen)
+}
+
+fn tokens_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
+#[test]
+fn opaque_tokens_are_introspected() {
+    let (endpoint, seen) = introspection_endpoint();
+    let dir = TempDir::new("auth-introspect");
+    std::fs::write(dir.path().join("client.secret"), "s3cr+t value\n").unwrap();
+    let issuer = "http://127.0.0.1:9/realms/bi";
+    let doc = json!({
+        "oidc": [{"issuer": issuer, "audiences": ["bicraft"], "required_scopes": ["bicraft.use"],
+                  "introspection": {"endpoint": endpoint, "client_id": "bicraft-rs",
+                                    "client_secret_file": "client.secret", "cache_secs": 30}}],
+        "acl": [{"subject": "group:bi", "workspaces": "*"}]
+    });
+    let path = dir.path().join("auth.json");
+    std::fs::write(&path, doc.to_string()).unwrap();
+    let c = AuthConfig::from_file(&path).unwrap();
+    assert!(
+        !format!("{c:?}").contains("s3cr+t"),
+        "the secret is never printed"
+    );
+    let a = Authenticator::new(c).unwrap();
+    assert!(
+        a.prefetch().is_empty(),
+        "an introspecting issuer needs no keys at start"
+    );
+    let bearer = |t: &str| run(&a, "198.51.100.1", &[("Authorization", &format!("Bearer {t}"))]);
+    let id = bearer("good").unwrap();
+    assert_eq!(
+        id.source,
+        Source::Oidc {
+            issuer: issuer.into()
+        }
+    );
+    assert_eq!(
+        (id.subject.as_str(), id.groups.as_slice()),
+        ("u-1", ["bi".to_string()].as_slice())
+    );
+    assert_eq!(a.access(&id, "sales"), Some(Access::Editor));
+    // client_secret_basic: id and secret form-encoded, then base64
+    let calls = seen.lock().unwrap().clone();
+    assert_eq!(calls, ["Basic YmljcmFmdC1yczpzM2NyJTJCdCUyMHZhbHVl"]);
+    // a second use within cache_secs asks nothing
+    assert_eq!(bearer("good").unwrap().subject, "u-1");
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    assert_eq!(bearer("gone"), Err(Denial::InvalidToken("token not active")));
+    assert_eq!(
+        bearer("foreign"),
+        Err(Denial::InvalidToken("token not issued for this resource"))
+    );
+    assert_eq!(
+        bearer("broken"),
+        Err(Denial::InvalidToken("token introspection failed"))
+    );
+    // a failed call is not cached: it is asked again
+    let before = seen.lock().unwrap().len();
+    assert!(bearer("broken").is_err());
+    assert_eq!(seen.lock().unwrap().len(), before + 1);
+    // the secret comes from a file or a variable only
+    for bad in [
+        json!({"endpoint": endpoint, "client_id": "x", "client_secret": "inline"}),
+        json!({"endpoint": endpoint, "client_id": "x"}),
+        json!({"endpoint": "http://idp.example.com/i", "client_id": "x", "client_secret_file": "client.secret"}),
+        json!({"endpoint": endpoint, "client_id": "x", "client_secret_file": "client.secret", "cache_secs": 3600}),
+    ] {
+        let doc = json!({"oidc": [{"issuer": issuer, "introspection": bad}], "acl": [{"subject": "*", "workspaces": "*"}]});
+        std::fs::write(&path, doc.to_string()).unwrap();
+        let r = AuthConfig::from_file(&path).and_then(Authenticator::new);
+        assert!(r.is_err(), "{bad}");
     }
 }

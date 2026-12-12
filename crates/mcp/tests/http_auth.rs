@@ -2,7 +2,8 @@
 //! challenge and the protected resource metadata (MCP authorization, RFC 9728, RFC 6750), OIDC
 //! bearer JWTs from a loopback identity provider, API tokens, the trusted identity header from
 //! trusted and untrusted peers, the workspace ACL (a closed workspace looks missing), duplicate
-//! credentials, non-loopback binding, and hostile `Authorization` headers.
+//! credentials, non-loopback binding, hostile `Authorization` headers, rate limits (429 with
+//! `Retry-After`) and the tokens file read again while the server runs.
 
 #[path = "../../../testsupport/tempdir.rs"]
 mod tempdir;
@@ -17,8 +18,8 @@ use std::time::Duration;
 
 use bicraft_auth::tokens::{self, entry_json};
 use bicraft_auth::{AuthConfig, Authenticator, Cidr, Grant, IssuerConfig, ProxyConfig};
-use bicraft_mcp::http::{HTTP_PROTOCOL_VERSION, UNAUTHORIZED, WORKSPACE_NOT_FOUND};
-use bicraft_mcp::{HostPolicy, HttpConfig, HttpServer};
+use bicraft_mcp::http::{HTTP_PROTOCOL_VERSION, RATE_LIMITED, UNAUTHORIZED, WORKSPACE_NOT_FOUND};
+use bicraft_mcp::{HostPolicy, HttpConfig, HttpServer, LogSink, RateLimit};
 use idp::{Idp, Key, now};
 use serde_json::{Value, json};
 use tempdir::TempDir;
@@ -29,13 +30,17 @@ struct Fixture {
 }
 
 fn fixture(name: &str, auth: AuthConfig) -> Fixture {
+    fixture_with(name, auth, HttpConfig::default())
+}
+
+fn fixture_with(name: &str, auth: AuthConfig, base: HttpConfig) -> Fixture {
     let dir = TempDir::new(name);
     for ws in ["a", "b"] {
         std::fs::create_dir_all(dir.path().join(ws)).unwrap();
     }
     let config = HttpConfig {
         auth: Some(Arc::new(Authenticator::new(auth).unwrap())),
-        ..HttpConfig::default()
+        ..base
     };
     let server = HttpServer::start("127.0.0.1:0".parse().unwrap(), dir.path(), config).unwrap();
     Fixture { _dir: dir, server }
@@ -471,5 +476,129 @@ fn hostile_authorization_headers_never_crash() {
     assert_eq!(
         list(addr, "a", &[("Authorization", &format!("Bearer {token}"))]).status,
         200
+    );
+}
+
+#[test]
+fn rate_limits_answer_429_with_retry_after() {
+    let (ci, other) = (tokens::generate().unwrap(), tokens::generate().unwrap());
+    let mut c = token_config(&ci, &["*=a"]);
+    let doc = json!([entry_json(
+        "other",
+        &tokens::hash_token(&other).unwrap(),
+        &[],
+        &[]
+    )]);
+    c.add_tokens(tokens::parse(&doc).unwrap()).unwrap();
+    let limits = HttpConfig {
+        rate_limit: Some(RateLimit {
+            per_minute: 6,
+            burst: 3,
+        }),
+        ..HttpConfig::default()
+    };
+    let f = fixture_with("mcpauth-rate", c, limits);
+    let addr = f.server.addr();
+    let (ci, other) = (format!("Bearer {ci}"), format!("Bearer {other}"));
+    for _ in 0..3 {
+        assert_eq!(list(addr, "a", &[("Authorization", &ci)]).status, 200);
+    }
+    // the identity's bucket is empty: 429, a JSON-RPC error and the seconds to wait
+    let r = list(addr, "a", &[("Authorization", &ci)]);
+    assert_eq!(r.status, 429, "{}", r.body);
+    assert_eq!(r.json()["error"]["code"], RATE_LIMITED);
+    let wait: u64 = r.header("Retry-After").unwrap().parse().unwrap();
+    assert!((1..=10).contains(&wait), "{wait}");
+    // the file routes and the viewer count against the same bucket
+    let files = raw(
+        addr,
+        format!("GET /w/a/files/ HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {ci}\r\n\r\n").as_bytes(),
+    );
+    assert_eq!(files.status, 429);
+    // another identity from the same address has its own
+    assert_eq!(list(addr, "a", &[("Authorization", &other)]).status, 200);
+
+    // failed authentications per address: spent before any credential is read
+    let token = tokens::generate().unwrap();
+    let limits = HttpConfig {
+        auth_failure_limit: Some(RateLimit {
+            per_minute: 6,
+            burst: 2,
+        }),
+        ..HttpConfig::default()
+    };
+    let f = fixture_with("mcpauth-failures", token_config(&token, &["*=a"]), limits);
+    let addr = f.server.addr();
+    let good = format!("Bearer {token}");
+    // successes spend nothing
+    for _ in 0..5 {
+        assert_eq!(list(addr, "a", &[("Authorization", &good)]).status, 200);
+    }
+    let wrong = "Bearer bct_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    for _ in 0..2 {
+        assert_eq!(list(addr, "a", &[("Authorization", wrong)]).status, 401);
+    }
+    for creds in [wrong, good.as_str()] {
+        let r = list(addr, "a", &[("Authorization", creds)]);
+        assert_eq!(r.status, 429, "{}", r.body);
+        assert!(r.header("Retry-After").is_some());
+    }
+    assert_eq!(list(addr, "a", &[]).status, 429, "no credentials either");
+}
+
+#[test]
+fn a_changed_tokens_file_applies_without_a_restart() {
+    let dir = TempDir::new("mcpauth-reload-file");
+    let file = dir.path().join("tokens.json");
+    let write = |name: &str, token: &str| {
+        let doc = json!({"tokens": [entry_json(name, &tokens::hash_token(token).unwrap(), &[], &[])]});
+        std::fs::write(&file, doc.to_string()).unwrap();
+    };
+    let (old, new) = (tokens::generate().unwrap(), tokens::generate().unwrap());
+    write("ci", &old);
+    let mut c = AuthConfig {
+        acl: grants(&["*=a"]),
+        ..AuthConfig::default()
+    };
+    c.add_tokens_file(&file).unwrap();
+    let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let sink = Arc::clone(&lines);
+    let base = HttpConfig {
+        tokens_poll: Some(Duration::from_millis(50)),
+        log_sink: Some(LogSink(Arc::new(move |l: &str| {
+            sink.lock().unwrap().push(l.to_string())
+        }))),
+        ..HttpConfig::default()
+    };
+    let f = fixture_with("mcpauth-reload", c, base);
+    let addr = f.server.addr();
+    let status = |t: &str| list(addr, "a", &[("Authorization", &format!("Bearer {t}"))]).status;
+    let until = |what: &str, ok: &dyn Fn() -> bool| {
+        for _ in 0..200 {
+            if ok() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!("{what}: {:?}", lines.lock().unwrap());
+    };
+    assert_eq!(status(&old), 200);
+    assert_eq!(status(&new), 401);
+    write("ci", &new);
+    until("the new token is accepted", &|| status(&new) == 200);
+    assert_eq!(status(&old), 401, "the old token is gone");
+    // a broken file keeps the tokens in use, and says so in the log
+    std::fs::write(&file, "{\"tokens\": [{").unwrap();
+    until("the bad file is logged", &|| {
+        lines.lock().unwrap().iter().any(|l| l.contains("not reloaded"))
+    });
+    assert_eq!(status(&new), 200);
+    assert!(
+        !lines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains(&new) || l.contains(&old)),
+        "no token in the log"
     );
 }

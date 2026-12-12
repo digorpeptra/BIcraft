@@ -1150,7 +1150,7 @@ fn toolbar(ui: &mut Ui, ed: &mut Editor, l: Lang, measures: &[String], done: &mu
             .on_hover_text(l.t("Font size", "Taille de police"));
         let toggle = |ui: &mut Ui, label: RichText, on: bool, tip: &str| {
             ui.add(egui::Button::selectable(on, label))
-                .on_hover_text(tip)
+                .on_hover_text(crate::chord_label::label(tip, ui.ctx().os()))
                 .clicked()
         };
         if toggle(

@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use super::*;
 use crate::connect::{
-    AggFn, Arg, CmpOp, ConnectError, ConnectErrorKind, Connector, Connectors, Grouping, Literal, NavEntry,
-    Pred, RemoteColumn, RemoteQuery, RemoteRows, RemoteType, RemoteValue, Source,
+    AggFn, Arg, CmpOp, ConnectError, ConnectErrorKind, Connector, Connectors, Grouping, Literal, NativeQuery,
+    NavEntry, Pred, RemoteColumn, RemoteQuery, RemoteRows, RemoteType, RemoteValue, Source,
 };
 use CellValue::{Bool, Decimal, Int, Null, Real, Text};
 
@@ -25,6 +25,8 @@ struct Log {
     queries: Vec<RemoteQuery>,
     /// The chunks [`FakeSource::fetch_chunked`] handed over.
     chunks: usize,
+    /// The native queries asked for, with the path of their target.
+    natives: Vec<(Vec<String>, NativeQuery)>,
 }
 
 struct Fake {
@@ -391,6 +393,82 @@ impl Source for FakeSource {
     }
     fn folds_join(&self) -> bool {
         true
+    }
+    /// A database's node runs a native query, which names one of its tables of `sales`.
+    fn native_query(
+        &mut self,
+        path: &[String],
+        query: &NativeQuery,
+    ) -> Result<Option<Box<dyn Source>>, ConnectError> {
+        self.log
+            .lock()
+            .unwrap()
+            .natives
+            .push((path.to_vec(), query.clone()));
+        if path.len() != 1 {
+            return Err(ConnectError::new(ConnectErrorKind::Unsupported, "not a database"));
+        }
+        Ok(Some(Box::new(FakeNative {
+            inner: FakeSource {
+                tables: self.tables.clone(),
+                log: Arc::clone(&self.log),
+                fail_with: self.fail_with,
+                by_column: false,
+            },
+            table: vec![path[0].clone(), "sales".into(), query.query.clone()],
+            fold: query.fold,
+        })))
+    }
+}
+
+/// A native query of the fake: the table it names, folding the later steps when asked to.
+struct FakeNative {
+    inner: FakeSource,
+    table: Vec<String>,
+    fold: bool,
+}
+
+impl FakeNative {
+    fn on_table(&self, q: &RemoteQuery) -> RemoteQuery {
+        assert!(q.table.is_empty(), "a native query's root is its only table");
+        RemoteQuery {
+            table: self.table.clone(),
+            ..q.clone()
+        }
+    }
+}
+
+impl Source for FakeNative {
+    fn lookup(&mut self, _: &[String], _: &str, _: Option<&str>) -> Result<Option<NavEntry>, ConnectError> {
+        Ok(None)
+    }
+    fn list(&mut self, _: &[String]) -> Result<Vec<NavEntry>, ConnectError> {
+        Err(ConnectError::new(ConnectErrorKind::Unsupported, "a table"))
+    }
+    fn columns(&mut self, path: &[String]) -> Result<Vec<RemoteColumn>, ConnectError> {
+        assert!(path.is_empty());
+        self.inner.columns(&self.table.clone())
+    }
+    fn fetch(&mut self, q: &RemoteQuery, max_rows: usize) -> Result<RemoteRows, ConnectError> {
+        assert!(
+            self.fold || NativeQuery::plain(q),
+            "folded into a native query that does not fold"
+        );
+        let q = self.on_table(q);
+        self.inner.fetch(&q, max_rows)
+    }
+    fn native(&mut self, q: &RemoteQuery) -> Result<Option<String>, ConnectError> {
+        let q = self.on_table(q);
+        self.inner.native(&q)
+    }
+    fn folds_sort(&self) -> bool {
+        true
+    }
+    fn root_is_table(&self) -> bool {
+        true
+    }
+    fn root_folds(&self) -> bool {
+        self.fold
     }
 }
 
@@ -1716,4 +1794,117 @@ fn values_written_by_column_load_as_rows_do() {
     }
     assert!(packed_chunks > 100, "{packed_chunks} chunks held a packed column");
     assert!(capped > 10, "{capped} loads met a text over the cap");
+}
+
+/// `Value.NativeQuery` over a database's node, in `steps` naming it `Db`.
+fn native(steps: &str) -> String {
+    format!(
+        "let\n    Source = Fake.Catalogs(\"host\", \"/p\"),\n    \
+         Db = Source{{[Name = \"main\", Kind = \"Database\"]}}[Data],\n    \
+         {steps}\nin\n    Result"
+    )
+}
+
+#[test]
+fn relationships_of_a_connectors_tables_are_refused() {
+    let (opts, _) = fake(None);
+    let r = load_m_with(
+        &native("Result = Tables.GetRelationships(Db{[Name = \"sales\", Kind = \"Schema\"]}[Data])"),
+        &opts,
+    );
+    assert!(
+        matches!(&r, Err(Error::UnsupportedSource(m)) if m.contains("foreign keys")),
+        "{r:?}"
+    );
+}
+
+#[test]
+fn native_queries_run_on_a_database_with_their_parameters() {
+    let (opts, log) = fake(None);
+    let t = load_m_with(
+        &native(
+            "Q = Value.NativeQuery(Db, \"orders\", [id = 2, who = \"x\"]),\n    \
+             Result = Table.SelectRows(Q, each [id] >= 2)",
+        ),
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(t.row_count(), 2);
+    let log = log.lock().unwrap();
+    let (path, q) = &log.natives[0];
+    assert_eq!(path, &["main".to_string()]);
+    assert_eq!(q.query, "orders");
+    assert_eq!(
+        q.parameters,
+        Arg::Record(vec![
+            ("id".into(), Arg::Number(2.0)),
+            ("who".into(), Arg::Text("x".into()))
+        ])
+    );
+    assert!(!q.fold);
+    // without EnableFolding the filter runs here, over the query's rows
+    assert_eq!(log.queries.len(), 1);
+    assert!(log.queries[0].filter.is_empty());
+}
+
+#[test]
+fn native_queries_fold_later_steps_only_with_enable_folding() {
+    let (opts, log) = fake(None);
+    let steps = |options: &str, after: &str| {
+        native(&format!(
+            "Q = Value.NativeQuery(Db, \"orders\", null, {options}),\n    Result = {after}"
+        ))
+    };
+    let filter = "Table.SelectRows(Q, each [status] = \"open\")";
+    let folded = load_m_with(&steps("[EnableFolding = true]", filter), &opts).unwrap();
+    let local = load_m_with(&steps("[EnableFolding = false]", filter), &opts).unwrap();
+    assert_eq!(folded, local);
+    assert_eq!(folded.row_count(), 1);
+    let queries = log.lock().unwrap().queries.clone();
+    assert!(!queries[0].filter.is_empty(), "EnableFolding: the filter folds");
+    assert!(queries[1].filter.is_empty());
+    // the folding indicator shows the query over the native one
+    let probe = folding::probe(&steps("[EnableFolding = true]", filter), &opts).unwrap();
+    assert_eq!(probe.folding, folding::Folding::Folded, "{probe:?}");
+}
+
+#[test]
+fn native_queries_need_a_database_of_a_connector() {
+    let (opts, _) = fake(None);
+    let caught = |e: &str| {
+        let t = load_m_with(
+            &format!("#table({{\"r\"}}, {{{{try {e} otherwise \"caught\"}}}})"),
+            &opts,
+        )
+        .unwrap();
+        t.columns()[0].values[0].clone()
+    };
+    // a local table, and a connector's table, are not databases: catchable errors
+    assert_eq!(
+        caught("Value.NativeQuery(#table({\"a\"}, {}), \"select 1\")"),
+        Text("caught".into())
+    );
+    let table = native(
+        "T = Db{[Name = \"sales\", Kind = \"Schema\"]}[Data]{[Name = \"orders\"]}[Data],\n    \
+         Result = #table({\"r\"}, {{try Value.NativeQuery(T, \"x\") otherwise \"caught\"}})",
+    );
+    let r = load_m_with(&table, &opts).unwrap();
+    assert_eq!(r.columns()[0].values[0], Text("caught".into()));
+    // the connector refuses another node, an option bicraft does not know is refused
+    let r = load_m_with(&native("Result = Value.NativeQuery(Source, \"orders\")"), &opts);
+    assert!(
+        matches!(&r, Err(Error::UnsupportedSource(m)) if m == "not a database"),
+        "{r:?}"
+    );
+    let r = load_m_with(
+        &native("Result = Value.NativeQuery(Db, \"orders\", null, [Timeout = 1])"),
+        &opts,
+    );
+    assert!(
+        matches!(&r, Err(Error::UnsupportedSource(m)) if m.contains("Timeout")),
+        "{r:?}"
+    );
+    // the query is text
+    let r = load_m_with(&native("Result = Value.NativeQuery(Db, 1)"), &opts);
+    assert!(matches!(&r, Err(Error::Evaluation { .. })), "{r:?}");
 }

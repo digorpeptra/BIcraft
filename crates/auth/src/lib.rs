@@ -9,7 +9,10 @@
 //!   optional required scopes and claims, claims mapped to groups and roles.
 //! - **Trusted identity header** ([`proxy`]) from an auth proxy, accepted only from configured
 //!   proxy addresses.
-//! - **Static API tokens** ([`tokens`]), stored as SHA-256, compared in constant time.
+//! - **Static API tokens** ([`tokens`]), stored as SHA-256, compared in constant time; the
+//!   tokens files are read again when they change ([`Authenticator::reload_tokens`]).
+//! - **Opaque access tokens** of an issuer with an introspection endpoint ([`introspect`],
+//!   RFC 7662).
 //!
 //! An authenticated [`Identity`] then needs a grant in the [`acl::Acl`] for the workspace.
 //! Nothing here logs or returns a token or a secret.
@@ -23,6 +26,7 @@
 
 pub mod acl;
 pub mod b64;
+pub mod introspect;
 pub mod jwk;
 pub mod jwt;
 pub mod oidc;
@@ -35,11 +39,13 @@ pub mod tokens;
 pub mod fake_provider;
 
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, RwLock};
 
 use serde_json::{Map, Value, json};
 
 pub use acl::{Access, Acl, Grant};
+pub use introspect::IntrospectionConfig;
 pub use jwk::Alg;
 pub use oidc::{Issuer, IssuerConfig};
 pub use proxy::{Cidr, ProxyConfig};
@@ -73,6 +79,58 @@ impl Identity {
             Source::Proxy => format!("proxy:{}", self.subject),
             Source::Token => format!("token:{}", self.subject),
         }
+    }
+
+    /// The identity as JSON, to keep it between runs (the viewer's persisted logins).
+    pub fn to_json(&self) -> Value {
+        let (mode, issuer) = match &self.source {
+            Source::Oidc { issuer } => ("oidc", Some(issuer.as_str())),
+            Source::Proxy => ("proxy", None),
+            Source::Token => ("token", None),
+        };
+        json!({
+            "mode": mode,
+            "issuer": issuer,
+            "subject": self.subject,
+            "email": self.email,
+            "groups": self.groups,
+            "roles": self.roles,
+            "scopes": self.scopes,
+        })
+    }
+
+    /// The identity [`Identity::to_json`] wrote; `None` for anything else.
+    pub fn from_json(v: &Value) -> Option<Identity> {
+        let o = v.as_object()?;
+        let text = |k: &str| o.get(k).and_then(Value::as_str);
+        let list = |k: &str| -> Option<Vec<String>> {
+            o.get(k)?
+                .as_array()?
+                .iter()
+                .take(1024)
+                .map(|x| x.as_str().map(str::to_string))
+                .collect()
+        };
+        let source = match text("mode")? {
+            "oidc" => Source::Oidc {
+                issuer: text("issuer")?.to_string(),
+            },
+            "proxy" => Source::Proxy,
+            "token" => Source::Token,
+            _ => return None,
+        };
+        let email = match o.get("email") {
+            None | Some(Value::Null) => None,
+            Some(e) => Some(e.as_str()?.to_string()),
+        };
+        Some(Identity {
+            source,
+            subject: text("subject")?.to_string(),
+            email,
+            groups: list("groups")?,
+            roles: list("roles")?,
+            scopes: list("scopes")?,
+        })
     }
 }
 
@@ -111,7 +169,11 @@ pub struct AuthConfig {
     /// Default: the issuers' required scopes.
     pub scopes_supported: Vec<String>,
     pub proxy: Option<ProxyConfig>,
+    /// Every token: the configuration file's own and the tokens files'.
     pub tokens: Vec<TokenEntry>,
+    /// The tokens files and the names of the tokens each gave ([`AuthConfig::add_tokens_file`]):
+    /// read again when they change ([`Authenticator::reload_tokens`]).
+    pub tokens_files: Vec<(PathBuf, Vec<String>)>,
     pub acl: Acl,
 }
 
@@ -169,7 +231,7 @@ impl AuthConfig {
         }
         if let Some(f) = o.get("tokens_file") {
             let path = base.join(as_str(f, "tokens_file")?);
-            self.add_tokens(load_tokens_file(&path)?)?;
+            self.add_tokens_file(&path)?;
         }
         if let Some(a) = o.get("acl") {
             let a = a.as_array().ok_or("`acl` is a list of grants")?;
@@ -177,6 +239,16 @@ impl AuthConfig {
                 self.acl.grants.push(Grant::parse_json(g)?);
             }
         }
+        Ok(())
+    }
+
+    /// Adds the tokens of a tokens file, and remembers the file so that a change to it is read
+    /// again while the server runs ([`Authenticator::reload_tokens`]).
+    pub fn add_tokens_file(&mut self, path: &Path) -> Result<(), String> {
+        let new = load_tokens_file(path)?;
+        let names = new.iter().map(|t| t.name.clone()).collect();
+        self.add_tokens(new)?;
+        self.tokens_files.push((path.to_path_buf(), names));
         Ok(())
     }
 
@@ -199,6 +271,25 @@ impl AuthConfig {
 /// Reads a tokens file (`{"tokens": [...]}`).
 pub fn load_tokens_file(path: &Path) -> Result<Vec<TokenEntry>, String> {
     tokens::parse(&read_json(path)?).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The SHA-256 of the tokens files' paths and contents (each read capped like [`read_json`]).
+fn tokens_fingerprint(files: &[PathBuf]) -> Result<[u8; 32], String> {
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    for f in files {
+        let meta = std::fs::metadata(f).map_err(|e| format!("{}: {e}", f.display()))?;
+        if meta.len() > 4 * 1024 * 1024 {
+            return Err(format!("{}: larger than 4 MiB", f.display()));
+        }
+        let bytes = std::fs::read(f).map_err(|e| format!("{}: {e}", f.display()))?;
+        ctx.update(f.to_string_lossy().as_bytes());
+        ctx.update(&[0]);
+        ctx.update(&u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_le_bytes());
+        ctx.update(&bytes);
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(ctx.finish().as_ref());
+    Ok(out)
 }
 
 fn read_json(path: &Path) -> Result<Value, String> {
@@ -259,6 +350,7 @@ fn issuer_from_json(v: &Value, base: &Path) -> Result<IssuerConfig, String> {
             "jwks_refresh_secs",
             "jwks_min_refetch_secs",
             "advertise",
+            "introspection",
             "comment",
         ],
         "OIDC issuer",
@@ -343,7 +435,60 @@ fn issuer_from_json(v: &Value, base: &Path) -> Result<IssuerConfig, String> {
     if let Some(a) = o.get("advertise") {
         c.advertise = a.as_bool().ok_or("`advertise` is true or false")?;
     }
+    if let Some(i) = o.get("introspection") {
+        c.introspection = Some(introspection_from_json(i, base)?);
+    }
     Ok(c)
+}
+
+/// `{"endpoint", "client_id", "client_secret_file" | "client_secret_env", "cache_secs"?}`: the
+/// secret is read from a file or a variable, never written in the configuration itself.
+fn introspection_from_json(v: &Value, base: &Path) -> Result<IntrospectionConfig, String> {
+    let o = v.as_object().ok_or("`introspection` is an object")?;
+    known(
+        o,
+        &[
+            "endpoint",
+            "client_id",
+            "client_secret_file",
+            "client_secret_env",
+            "cache_secs",
+            "comment",
+        ],
+        "introspection",
+    )?;
+    let endpoint = as_str(
+        o.get("endpoint").ok_or("introspection needs `endpoint`")?,
+        "endpoint",
+    )?;
+    let client_id = as_str(
+        o.get("client_id").ok_or("introspection needs `client_id`")?,
+        "client_id",
+    )?;
+    let secret = match (o.get("client_secret_file"), o.get("client_secret_env")) {
+        (Some(f), None) => {
+            let path = base.join(as_str(f, "client_secret_file")?);
+            let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            trim_ascii_end(&bytes).to_vec()
+        }
+        (None, Some(e)) => {
+            let name = as_str(e, "client_secret_env")?;
+            std::env::var(name)
+                .map_err(|_| format!("client_secret_env: `{name}` is not set"))?
+                .into_bytes()
+        }
+        _ => return Err("introspection needs client_secret_file or client_secret_env (one of them)".into()),
+    };
+    let cache_secs = match o.get("cache_secs") {
+        Some(n) => number(n, "cache_secs")?,
+        None => 60,
+    };
+    Ok(IntrospectionConfig {
+        endpoint: endpoint.to_string(),
+        client_id: client_id.to_string(),
+        client_secret: Secret(secret),
+        cache_secs,
+    })
 }
 
 fn trim_ascii_end(b: &[u8]) -> &[u8] {
@@ -410,7 +555,14 @@ pub struct Authenticator {
     issuers: Vec<Issuer>,
     scopes_supported: Vec<String>,
     proxy: Option<ProxyConfig>,
-    tokens: Vec<TokenEntry>,
+    /// The tokens in use: the fixed ones and the tokens files' (replaced by a reload).
+    tokens: RwLock<Vec<TokenEntry>>,
+    /// The tokens that come from no tokens file (the configuration file's own list).
+    fixed_tokens: Vec<TokenEntry>,
+    tokens_files: Vec<PathBuf>,
+    /// The fingerprint of the tokens files' contents last read (a reload reads them only when
+    /// it changed).
+    tokens_seen: Mutex<Option<[u8; 32]>>,
     acl: Acl,
 }
 
@@ -474,14 +626,77 @@ impl Authenticator {
         if let Some(bad) = scopes.iter().find(|s| !scope_token(s)) {
             return Err(format!("`{bad}` is not a valid scope name"));
         }
+        let from_files: Vec<&String> = config.tokens_files.iter().flat_map(|(_, n)| n).collect();
+        let fixed_tokens = config
+            .tokens
+            .iter()
+            .filter(|t| !from_files.contains(&&t.name))
+            .cloned()
+            .collect();
+        let tokens_files: Vec<PathBuf> = config.tokens_files.into_iter().map(|(p, _)| p).collect();
+        let seen = tokens_fingerprint(&tokens_files).ok();
         Ok(Self {
             public_url,
             issuers: config.issuers.into_iter().map(Issuer::new).collect(),
             scopes_supported: scopes,
             proxy: config.proxy,
-            tokens: config.tokens,
+            tokens: RwLock::new(config.tokens),
+            fixed_tokens,
+            tokens_files,
+            tokens_seen: Mutex::new(seen),
             acl: config.acl,
         })
+    }
+
+    /// Whether the API tokens come from files that [`Authenticator::reload_tokens`] watches.
+    pub fn has_tokens_files(&self) -> bool {
+        !self.tokens_files.is_empty()
+    }
+
+    /// Reads the tokens files again when their contents changed since they were last read:
+    /// `Ok(Some(n))` when the tokens were replaced (`n` tokens now), `Ok(None)` when nothing
+    /// changed. A file that cannot be read or is not a valid tokens file keeps the previous
+    /// tokens and gives `Err` (once per change: the same bad contents are not reported again).
+    pub fn reload_tokens(&self) -> Result<Option<usize>, String> {
+        if self.tokens_files.is_empty() {
+            return Ok(None);
+        }
+        // an unreadable file is fingerprinted by its error, so it is reported once, not on
+        // every poll
+        let read = tokens_fingerprint(&self.tokens_files);
+        let fingerprint = match &read {
+            Ok(f) => *f,
+            Err(e) => tokens::digest(&format!("error: {e}")),
+        };
+        {
+            let mut seen = self.tokens_seen.lock().unwrap_or_else(|e| e.into_inner());
+            if *seen == Some(fingerprint) {
+                return Ok(None);
+            }
+            *seen = Some(fingerprint);
+        }
+        read?;
+        let mut c = AuthConfig {
+            tokens: self.fixed_tokens.clone(),
+            ..AuthConfig::default()
+        };
+        for f in &self.tokens_files {
+            c.add_tokens_file(f)?;
+        }
+        let n = c.tokens.len();
+        *self.tokens.write().unwrap_or_else(|e| e.into_inner()) = c.tokens;
+        Ok(Some(n))
+    }
+
+    /// The API token configured under `name` now (`None`: no such token, or a reload of its file
+    /// removed it). A browser login made with a token checks it is still the same one.
+    pub fn token(&self, name: &str) -> Option<TokenEntry> {
+        self.tokens
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|t| t.name == name)
+            .cloned()
     }
 
     pub fn public_url(&self) -> Option<&str> {
@@ -515,8 +730,9 @@ impl Authenticator {
                 p.trusted.len()
             ));
         }
-        if !self.tokens.is_empty() {
-            parts.push(format!("{} API token(s)", self.tokens.len()));
+        let tokens = self.tokens.read().map_or(0, |t| t.len());
+        if tokens > 0 || !self.tokens_files.is_empty() {
+            parts.push(format!("{tokens} API token(s)"));
         }
         format!("{}; {} ACL grant(s)", parts.join(" + "), self.acl.grants.len())
     }
@@ -525,7 +741,9 @@ impl Authenticator {
     pub fn prefetch(&self) -> Vec<String> {
         self.issuers
             .iter()
-            .filter(|i| !i.config.algorithms.iter().all(|a| a.is_hmac()) && !i.prefetch())
+            .filter(|i| {
+                !i.config.algorithms.iter().all(|a| a.is_hmac()) && i.introspector.is_none() && !i.prefetch()
+            })
             .map(|i| i.config.issuer.clone())
             .collect()
     }
@@ -559,20 +777,31 @@ impl Authenticator {
                 return Err(Denial::InvalidRequest("malformed Authorization header"));
             }
         };
-        if let Some(e) = tokens::find(&self.tokens, token) {
-            return Ok(Identity {
-                source: Source::Token,
-                subject: e.name.clone(),
-                email: None,
-                groups: e.groups.clone(),
-                roles: e.roles.clone(),
-                scopes: Vec::new(),
-            });
+        {
+            let list = self.tokens.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(e) = tokens::find(&list, token) {
+                return Ok(Identity {
+                    source: Source::Token,
+                    subject: e.name.clone(),
+                    email: None,
+                    groups: e.groups.clone(),
+                    roles: e.roles.clone(),
+                    scopes: Vec::new(),
+                });
+            }
         }
         if self.issuers.is_empty() || token.starts_with(tokens::PREFIX) {
             return Err(Denial::InvalidToken("unknown token"));
         }
-        let parsed = jwt::parse(token).map_err(|e| Denial::InvalidToken(e.description()))?;
+        let mut audiences: Vec<String> = resources.to_vec();
+        if let Some(u) = &self.public_url {
+            audiences.push(u.clone());
+        }
+        let parsed = match jwt::parse(token) {
+            Ok(p) => p,
+            // not a JWT: an opaque token, for the issuers that introspect theirs
+            Err(e) => return self.introspect(token, &audiences, e),
+        };
         let iss = parsed.claims.get("iss").and_then(Value::as_str);
         let Some(issuer) = self
             .issuers
@@ -581,10 +810,6 @@ impl Authenticator {
         else {
             return Err(Denial::InvalidToken(jwt::JwtError::UnknownIssuer.description()));
         };
-        let mut audiences: Vec<String> = resources.to_vec();
-        if let Some(u) = &self.public_url {
-            audiences.push(u.clone());
-        }
         let id = issuer
             .validate(&parsed, &audiences)
             .map_err(|e| Denial::InvalidToken(e.description()))?;
@@ -593,6 +818,32 @@ impl Authenticator {
             return Err(Denial::InsufficientScope(required.clone()));
         }
         Ok(id)
+    }
+
+    /// An opaque token through the introspection endpoints, issuer by issuer: the first active
+    /// answer whose claims pass names the identity. Without an introspecting issuer, the token
+    /// is refused as malformed (`not_jwt`).
+    fn introspect(
+        &self,
+        token: &str,
+        audiences: &[String],
+        not_jwt: jwt::JwtError,
+    ) -> Result<Identity, Denial> {
+        let mut why = not_jwt;
+        for issuer in &self.issuers {
+            match issuer.introspect(token, audiences) {
+                None => {}
+                Some(Ok(id)) => {
+                    let required = &issuer.config.required_scopes;
+                    if !required.iter().all(|s| id.scopes.contains(s)) {
+                        return Err(Denial::InsufficientScope(required.clone()));
+                    }
+                    return Ok(id);
+                }
+                Some(Err(e)) => why = e,
+            }
+        }
+        Err(Denial::InvalidToken(why.description()))
     }
 
     /// The access `id` has on `workspace` (`None`: closed; answer as if it did not exist).
@@ -690,6 +941,15 @@ fn quote(s: &str) -> String {
         }
     }
     out
+}
+
+/// The SHA-256 of the bearer token an `Authorization` value carries (`None`: another scheme or a
+/// malformed value).
+pub fn bearer_hash(authorization: &str) -> Option<[u8; 32]> {
+    match bearer(authorization) {
+        Bearer::Token(t) => Some(tokens::digest(t)),
+        Bearer::OtherScheme | Bearer::Malformed => None,
+    }
 }
 
 enum Bearer<'a> {

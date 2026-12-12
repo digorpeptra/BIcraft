@@ -169,7 +169,10 @@ pub(crate) fn apply(
     let update_report = opt_bool(params, "update_report")?.unwrap_or(false);
     let current = model(s)?;
     let mut next = current.clone();
-    let edit = f(&mut next)?;
+    let mut edit = f(&mut next)?;
+    // With auto date/time on, a new date column gets its hidden date table (G106).
+    let auto_date = crate::auto_date::follow(current, &mut next);
+    edit.notes.extend(auto_date);
     // Translations of objects the edit removed go with them (M10.4).
     let translations_dropped = crate::translations::drop_dangling(&mut next);
     // So do their perspective memberships.
@@ -714,31 +717,22 @@ const SUMMARIZE_BY: &[&str] = &[
 ];
 
 fn parse_summarize_by(v: &str) -> Result<String, String> {
-    SUMMARIZE_BY
-        .iter()
-        .find(|s| s.eq_ignore_ascii_case(v))
-        .map(|s| (*s).to_string())
-        .ok_or_else(|| {
-            format!(
-                "unknown summarize_by `{v}` (expected {})",
-                SUMMARIZE_BY.join(", ")
-            )
-        })
+    one_of("summarize_by", v, SUMMARIZE_BY)
 }
 
 const MODEL_PERMISSIONS: &[&str] = &["none", "read", "readRefresh", "refresh", "administrator"];
 
 pub(crate) fn parse_model_permission(v: &str) -> Result<String, String> {
-    MODEL_PERMISSIONS
+    one_of("model_permission", v, MODEL_PERMISSIONS)
+}
+
+/// The entry of `allowed` that `v` names, ignoring case, in its listed spelling.
+fn one_of(key: &str, v: &str, allowed: &[&str]) -> Result<String, String> {
+    allowed
         .iter()
         .find(|s| s.eq_ignore_ascii_case(v))
         .map(|s| (*s).to_string())
-        .ok_or_else(|| {
-            format!(
-                "unknown model_permission `{v}` (expected {})",
-                MODEL_PERMISSIONS.join(", ")
-            )
-        })
+        .ok_or_else(|| format!("unknown {key} `{v}` (expected {})", allowed.join(", ")))
 }
 
 fn non_empty<'a>(key: &str, v: &'a str) -> Result<&'a str, String> {

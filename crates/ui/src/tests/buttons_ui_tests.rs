@@ -241,7 +241,7 @@ fn the_action_editor_writes_a_conditional_destination_the_reader_follows() {
     let at = on_canvas(h.state(), &bt);
     click(&mut h, at);
     until(&mut h, "the button selected", |a| a.cmd.visual.is_some());
-    h.get_all_by_label("Visual")
+    h.get_all_by_label("Format")
         .min_by(|a, b| a.rect().center().y.total_cmp(&b.rect().center().y))
         .unwrap()
         .click();

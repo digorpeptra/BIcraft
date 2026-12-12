@@ -589,6 +589,21 @@ scaled", vendored under `crates/pbir/schemas/page/`). No Desktop file was compar
   (`power-bi/create-reports/desktop-report-view`) shows the pages as tabs in the navigation area
   below the canvas, which the app's page tabs are.
 
+## Opening page and landing page (`pages.json`)
+
+Sources: the public pagesMetadata schemas 1.0.0 and 1.1.0 vendored under
+`crates/pbir/schemas/pagesMetadata/` (property descriptions of `activePageName` and
+`landingPageName`). No Desktop file was compared.
+
+- `activePageName` is the page the report opens on, the one it was saved on
+  (`page.set_active`, Open on this page); a legacy layout keeps it as `config.activeSectionIndex`.
+- `landingPageName` (pagesMetadata 1.1.0; 1.0.0 has no such property and allows no other) is
+  the page the report always opens on for every user, overriding `activePageName`; its value is
+  the page name, not the display name. `page.set_landing` writes it (a page tab's Set as landing
+  page) or removes it (`clear`); removing the page removes it too. A report read with a 1.0.0
+  `$schema` is written with the writer's default, 1.1.0, once a landing page is set. A legacy
+  layout has no known place for it, so `page.set_landing` refuses one.
+
 ## Filters pane formatting and card order
 
 Sources: the public page schema 2.1.0 (`PageFormattingObjects`: `outspacePane` → `OutspacePane`,

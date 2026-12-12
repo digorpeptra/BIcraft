@@ -124,6 +124,72 @@ fn navigate_lists_a_files_items_and_load_makes_their_tables_in_one_undo_step() {
 }
 
 #[test]
+fn navigate_lists_an_xml_documents_nested_tables_and_load_makes_one() {
+    let dir = samples();
+    let xml = dir.join("shop.xml");
+    std::fs::write(
+        &xml,
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<shop name="North">
+  <order id="1"><total>2.5</total><line><item>Pen</item><qty>2</qty></line><line><item>Ink</item><qty>1</qty></line></order>
+  <order id="2"><total>4</total><line><item>Pad</item><qty>3</qty></line></order>
+</shop>"#,
+    )
+    .unwrap();
+    let mut s = model(None);
+    let nav = run(
+        &mut s,
+        "source.navigate",
+        json!({"path": xml.display().to_string()}),
+    );
+    assert_eq!(nav["kind"], "xml");
+    let items = nav["items"].as_array().unwrap();
+    let names: Vec<&str> = items.iter().filter_map(|i| i["name"].as_str()).collect();
+    assert_eq!(names, ["shop", "shop/order", "shop/order/line"]);
+    for i in items {
+        assert!(i.get("error").is_none(), "{i}");
+        assert!(
+            i["m"].as_str().unwrap().contains("Xml.Tables(File.Contents("),
+            "{i}"
+        );
+    }
+    let lines = items[2]["m"].as_str().unwrap().to_string();
+    let p = run(
+        &mut s,
+        "query.preview",
+        json!({"expression": lines, "data_root": nav["data_root"]}),
+    );
+    assert_eq!(p["row_count"], 3);
+    let loaded = run(
+        &mut s,
+        "source.load",
+        json!({"tables": [{"name": "Lines", "m": lines}, {"name": "Orders", "m": items[1]["m"]}], "data_root": nav["data_root"]}),
+    );
+    assert_eq!(loaded["tables"][0]["rows"], 3);
+    assert_eq!(
+        loaded["tables"][0]["columns"][1],
+        json!({"name": "qty", "data_type": "int64"})
+    );
+    assert_eq!(rows(&mut s, "Lines"), json!([["Pen", 2], ["Ink", 1], ["Pad", 3]]));
+    // the order's own values, its nested lines left out
+    let orders = rows(&mut s, "Orders");
+    assert_eq!(orders.as_array().map(Vec::len), Some(2), "{orders}");
+    assert!(orders[0].as_array().is_some_and(|r| r.len() == 2), "{orders}");
+    // a document that declares entities is refused, not expanded
+    let bomb = dir.join("bomb.xml");
+    std::fs::write(
+        &bomb,
+        r#"<?xml version="1.0"?><!DOCTYPE a [<!ENTITY x "xxxxxxxxxx"><!ENTITY y "&x;&x;&x;&x;&x;&x;&x;&x;">]><a><b>&y;</b></a>"#,
+    )
+    .unwrap();
+    fails(
+        &mut s,
+        "source.navigate",
+        json!({"path": bomb.display().to_string()}),
+    );
+}
+
+#[test]
 fn load_is_all_or_nothing() {
     let dir = samples();
     let mut s = model(None);

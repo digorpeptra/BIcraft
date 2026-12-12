@@ -1245,6 +1245,56 @@ fn action_at(img: &PageImage, x: f32, y: f32, ctrl: bool) -> Option<Value> {
     hits::hit_at(&img.hits, x, y).and_then(|h| h.action_for(ctrl))
 }
 
+/// Desktop 2.160.1233.0's tooltip over a point of a line chart of measures: the category as a
+/// head, then every line's value there with its colour (docs/formats/tooltips.md); a column
+/// chart keeps its field and value rows.
+#[test]
+fn a_line_point_tooltip_lists_every_line_under_its_category() {
+    let two = data(
+        json!([{"name": "Region", "role": "Category", "kind": "column", "data_type": "string"},
+               {"name": "Total", "role": "Y", "kind": "measure"},
+               {"name": "Target", "role": "Y", "kind": "measure"}]),
+        json!([
+            ["North", 120.0, 100.0],
+            ["South", 80.0, 90.0],
+            ["East", 45.5, 60.0]
+        ]),
+    );
+    let s = snap(json!([
+        vis("l1", "lineChart", 10.0, 300.0, two.clone()),
+        vis("c1", "clusteredColumnChart", 320.0, 300.0, two),
+    ]));
+    let img = render_hits(&s);
+    let line: Vec<&hits::Hit> = img
+        .hits
+        .iter()
+        .filter(|h| h.visual == "l1" && !h.tip.is_empty())
+        .collect();
+    assert!(!line.is_empty());
+    let first = line
+        .iter()
+        .find(|h| h.tip_head.as_deref() == Some("North"))
+        .unwrap();
+    let labels: Vec<&str> = first.tip.iter().map(|r| r.0.as_str()).collect();
+    assert_eq!(labels, ["Total", "Target"]);
+    assert_eq!(first.tip_marks.len(), 2);
+    assert!(first.tip_marks.iter().all(Option::is_some));
+    assert_ne!(first.tip_marks[0], first.tip_marks[1], "each line its own colour");
+    // every point of a category gives the same tooltip, whichever line it is on
+    assert!(
+        line.iter()
+            .filter(|h| h.tip_head == first.tip_head)
+            .all(|h| h.tip == first.tip)
+    );
+    let col = img
+        .hits
+        .iter()
+        .find(|h| h.visual == "c1" && !h.tip.is_empty())
+        .unwrap();
+    assert!(col.tip_head.is_none() && col.tip_marks.is_empty());
+    assert_eq!(col.tip[0].0, "Region");
+}
+
 #[test]
 fn hit_maps_follow_the_drawing() {
     let slicer_data = data(

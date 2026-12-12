@@ -259,8 +259,9 @@ Stage 1, lot 2 (2026-10-26, branch `feat/mcphttp`):
   (the viewer's tests are unchanged and green): bounded head (`Limits`: bytes, header count,
   target length, deadline), headers declared unique refused when repeated, `Content-Length` only
   (`Transfer-Encoding` → 411), `read_body` with its own deadline, bounded drain on close,
-  loopback `Host` check, random tokens, a non-blocking accept loop with a global and a per-address
-  connection cap (`Connections`, 503 `busy` beyond), SSE helpers, `peer_closed` (peek without
+  loopback `Host` check, random tokens, an accept loop with a global and a per-address
+  connection cap (`Connections`, 503 `busy` beyond; blocking since the load tests, woken to stop by
+  a connection of its own: it used to poll every 15 ms), SSE helpers, `peer_closed` (peek without
   consuming).
 - **`crates/mcp/src/http.rs` (`HttpServer`)**: `/w/<workspace-id>/mcp`, the id being a subfolder
   of the server root (1–64 of `[A-Za-z0-9._-]`, not starting with `.`; anything else 404). Checks,
@@ -467,7 +468,10 @@ before it, so a 10 s DAX query blocked everyone, readers on the clean editor ses
   copy are reads. Everything else (`batch`, every editing command, `file.open`, a pending lazy
   reopen) is a **write**.
 - Up to `--max-concurrent-reads` reads (default 4; Helm `server.maxConcurrentReads`) run at once
-  on one session; more wait in the queue (`--queue`, 8 running + waiting, as before).
+  on one session; more wait in the queue (`--queue`, 8 running + waiting, as before). The queue
+  counts tool calls only: viewer reads wait at the session's lock without taking a place (before
+  the load tests, waiting viewer reads filled it and agents got 503 while one tool call ran;
+  [Load tests](#load-tests)).
 - A write waits for the running reads and then runs alone. **Writers do not starve**: a waiting
   write stops new reads from entering (writer-preferring gate, not the platform's lock, whose
   fairness is unspecified); the reads behind it see its change.
@@ -538,6 +542,124 @@ concurrency-bench`). On 10 M rows, a short read 20 ms after a 1.6 s query answer
 instead of 1.6 s. A separate fix removed a ~60 ms floor from every HTTP tool call: the
 request's connection watcher is no longer joined.
 
+### Load tests
+
+Added 2026-12-11 (`feat/serve-load`, stage 3). `cargo xtask load --bin BICRAFT [--clients
+1,8,32,128] [--duration SECS] [--mix KIND=W,…] [--server-arg ARG]… [--json OUT]`
+(`xtask/src/load.rs`) starts a fresh `bicraft-cli serve` for each client count, on a temporary
+root whose one workspace holds a copy of the layout oracle's `visuals` project (our own synthetic
+model and report, `crates/engine/tests/fixtures/layout-oracle/visuals/legacy`: two small tables,
+three pages of slicers, cards and charts). It makes one API token per client (`serve token
+create`, granted by role), opens the project, and runs N client threads for a fixed time after a
+warm-up. Each client opens a viewer page of its own, then cycles through a weighted mix (default
+`state=3,interact=1,visual=2,dax=2,list=1`): the viewer's snapshot (`GET …/view/api/state`, every
+visual of its page queried), a slicer toggle (`POST …/view/api/interact`), one visual's query
+(`run_command visual.export_data`), a DAX query (`evaluate_dax_query`) and `tools/list`. A 503 or
+429 is counted and the client waits as `Retry-After` says, at most 1 s, as a polite client would.
+It reports successful requests a second, latency percentiles of the successful requests (all, and
+per kind), errors by status (a 503 says which cap answered), the server's memory once the project
+is open and its peak (`VmHWM`), its peak thread count, and the cores the server and the generator
+used (from `/proc`, Linux).
+
+**Measured** on a 4-core test machine (Linux, 13 GB; the generator and the server on the same
+machine over loopback; release build, default caps; 30 s per tier after 3 s of warm-up). These
+are BIcraft's own numbers, measured; latencies are those of successful requests.
+
+| Clients | Build | OK requests/s | p50 | p95 | p99 | 503 | Server cores | Peak memory | Peak threads |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | before | 50.1 | 15.5 ms | 36.8 ms | 39.3 ms | 0 | not measured | 62 MiB | 7 |
+| 1 | after | 140.4 | 1.3 ms | 24.8 ms | 26.4 ms | 0 | 0.98 | 61 MiB | 10 |
+| 1 | after, rerun | 149.1 | 1.2 ms | 24.7 ms | 26.6 ms | 0 | 0.98 | 57 MiB | 8 |
+| 1 | snapshots kept | 559.4 | 0.7 ms | 7.6 ms | 14.8 ms | 0 | 0.93 | 61 MiB | 8 |
+| 8 | before | 339.8 | 17.9 ms | 51.4 ms | 68.1 ms | 0 | not measured | 85 MiB | 19 |
+| 8 | after | 524.8 | 9.4 ms | 39.5 ms | 50.9 ms | 0 | 3.45 | 88 MiB | 22 |
+| 8 | after, rerun | 533.7 | 9.0 ms | 38.9 ms | 48.2 ms | 0 | 3.52 | 86 MiB | 24 |
+| 8 | snapshots kept | 1,552.8 | 3.2 ms | 18.0 ms | 24.5 ms | 0 | 2.96 | 94 MiB | 24 |
+| 32 | before | 340.1 | 19.9 ms | 73.2 ms | 104.5 ms | 649 (queue) | not measured | 110 MiB | 26 |
+| 32 | after | 515.7 | 28.6 ms | 83.4 ms | 123.4 ms | 441 (queue) | 3.46 | 120 MiB | 41 |
+| 32 | after, rerun | 514.7 | 27.9 ms | 85.0 ms | 124.3 ms | 447 (queue) | 3.46 | 118 MiB | 40 |
+| 32 | snapshots kept | 1,619.6 | 7.2 ms | 29.7 ms | 42.7 ms | 456 (queue) | 3.06 | 128 MiB | 48 |
+| 128 | before | 395.3 | 26.4 ms | 98.5 ms | 171.9 ms | 3,371 (queue) | not measured | 126 MiB | 41 |
+| 128 | after | 426.4 | 43.4 ms | 170.6 ms | 264.9 ms | 2,707 (queue), 429 (connections) | 3.37 | 146 MiB | 51 |
+
+At one client, after the fixes: a snapshot 18.5 ms (p50), a slicer toggle 0.8 ms, a visual's
+query 1.0 ms, a DAX query 0.8 ms, `tools/list` 3.3 ms. From 32 clients on, the "after" latencies
+are higher than "before" because tool calls the old queue refused now wait and succeed (see 3).
+"Snapshots kept" (`perf/viewer-snapshot`, measured the same evening, with "after, rerun", the
+previous build run again for comparison; 128 clients not rerun): a snapshot 0.6 ms (p50) instead
+of 14.6 ms at one client, 3.5 ms instead of 29.6 ms at 8 clients, 10.6 ms instead of 43.5 ms at
+32; three times the requests a second from 8 clients on, the server below its 4 cores (see 2).
+
+What breaks or degrades first, in order:
+
+1. **Every request waited for the accept loop (fixed).** `bicraft_http::accept_loop` polled a
+   non-blocking listener and slept 15 ms when it found no connection. Every request has a
+   connection of its own, so each one waited up to 15 ms before it was read; a client sending one
+   request after another waited almost the whole 15 ms each time (`tools/list`, a 1 ms call, took
+   18 ms). The accept now blocks, and a waker thread ends it with a connection of its own when the
+   server stops. One client: 140 requests a second instead of 50, tool calls 1 ms instead of 15.
+   The viewer, the metrics listener and the controller's gateway share the loop. Test
+   `sequential_connections_do_not_wait_for_an_accept_poll` (`crates/http`).
+2. **CPU, from 8 clients: the viewer's snapshot (made cheaper).** The server used about 3.45 of
+   the 4 cores from 8 clients on; throughput stayed near 520 requests a second and latency grew
+   with the clients. The viewer's snapshot took most of it: at one client the snapshots (a third
+   of the requests) accounted for about 26 of the server's 29 CPU seconds (their count times
+   their latency, estimated). Timing spans in a build of the server (`perf` is not open to users
+   on the test machine), at one client, per snapshot (measured): the report's validation 5.4 ms
+   (the PBIR schema check writes and re-validates every document), the model's validation
+   1.3 ms, the report's JSON 3.1 ms, the visuals' data 0.7 ms (already from the result cache),
+   the rest of the snapshot 1.9 ms, path scrubbing and serialization 0.5 ms; 14.3 ms in all. Two
+   caches now, neither changing what a snapshot says:
+   - **The view's snapshot is kept** (`viewer.rs`, `KeptSnapshots`): serialized, by view, under
+     the session's [`snapshot_stamp`](../crates/engine/src/snapshot.rs) (which session, its
+     revision, the order of its last command, the day of the visuals' clock), the view's
+     interaction count and how the view reads the session. A request whose key holds is answered
+     from those bytes, with the session's last command put in fresh (the one part a read-only
+     call changes, so a DAX query beside the viewers does not discard their snapshots). Not kept:
+     a snapshot with visuals still waiting for their data, and none while the Performance
+     analyzer records, a Refresh visuals waits, the report is paused (it shows what the result
+     cache holds) or a render overrides the language, culture, time or key influencers. At most
+     16 MiB per workspace, least recently used first. `bicraft_viewer_snapshots_total{source}`
+     counts built and kept answers. Test `an_unchanged_view_is_answered_from_its_kept_snapshot`
+     (`crates/mcp`, `http_viewer.rs`).
+   - **The validations are kept** by the session for its revision and last command
+     (`snapshot.rs`, `validations`), so a snapshot built after a slicer click skips them. Test
+     `kept_validations_and_the_stamp_follow_every_change` (`crates/engine`).
+
+   The view's snapshot is still built after its own interactions (they change what it shows),
+   at about 7.5 ms here instead of 14.3 (estimated from the spans).
+3. **Waiting viewer reads filled the tool-call queue (fixed).** Viewer reads counted in the
+   workspace's queue (`--queue`, 8 tool calls running or waiting) without ever being refused by
+   it, so a few viewers waiting at the session's lock made tool calls fail with 503 while one tool
+   call ran. The queue now counts tool calls only; viewer reads still count for the idle close.
+   Test `waiting_viewer_reads_leave_the_tool_call_queue_to_tool_calls` (`crates/mcp`,
+   `http_viewer.rs`). At 32 clients, 441 refusals instead of 711 with the same build otherwise.
+4. **The workspace queue sheds tool calls under saturation.** With the CPU saturated, the queue
+   refuses 7 % of the tool calls at 32 clients and 43 % at 128 (503, `Retry-After: 1`). With
+   `--queue 64` the refusals go, but latency doubles (32 clients: p50 42.7 ms, p95 161.5 ms against
+   28.6 and 83.4 ms) for no more throughput (500 requests a second): **the default of 8 stays**.
+5. **The per-address connection cap (32).** Every client of the test comes from 127.0.0.1, as every
+   request does behind an ingress or the controller's gateway. At 128 clients the cap refuses
+   connections (503 `busy` from the accept thread, and a few clients still sending their body see
+   the connection closed); with viewer traffic only, 2,901 of 10,694 requests (27 %). Neither cap
+   could be set: `--max-connections` and `--max-connections-per-address` now can (defaults
+   unchanged, 128 and 32; [Flags](#flags)). Raising them trades refusals for waiting: the same
+   viewer run with both at 256 refuses nothing, but answers 214 requests a second instead of 257,
+   with p50 412 ms and p95 1.76 s instead of 87 ms and 0.33 s (139 threads). Behind a proxy, raise
+   the per-address cap only as far as the proxy itself limits the load, and keep the defaults
+   otherwise.
+6. **Memory and threads stay small at this size.** 56 MiB with the project open, 146 MiB at most
+   with 128 clients (about 0.7 MiB a client: its private view and its connection's thread), 51
+   threads at most (one per open connection, one watcher per running tool call). No lock held
+   across an evaluation showed: at 8 clients tool calls answer in 4.7 ms (p50) beside the
+   snapshots. A model this small says nothing about memory per session at 100 M rows.
+
+Left: load at 100 M rows per pod, memory-limit tuning and the allocator comparison (the stage 3
+item, [Staged plan](#staged-plan)); a run with the generator on another machine (here it used 0.2
+of a core, 0.56 with kept snapshots). The Helm chart sets the two connection flags
+(`server.maxConnections`, `server.maxConnectionsPerAddress`, docs/kubernetes.md; defaults
+unchanged).
+
 ### Flags
 
 | Flag | Default | Meaning |
@@ -551,6 +673,8 @@ request's connection watcher is no longer joined.
 | `--viewer-copies N` | 1 | read-only copies of saved files kept for readers (one per file) |
 | `--max-viewers N` | 256 | private browser views kept per workspace |
 | `--max-concurrent-reads N` | 4 | read-only calls and viewer reads running at once on one workspace (1: one at a time; added with `feat/concurrency`) |
+| `--max-connections N` | 128 | open connections at most; beyond, the accept thread answers 503 `busy` (added with `feat/serve-load`) |
+| `--max-connections-per-address N` | 32 | open connections per client address (an IPv6 client by its /64). Behind an ingress or the controller's gateway every request comes from the proxy, so this caps the whole server there; raising it trades 503s for waiting ([Load tests](#load-tests); added with `feat/serve-load`) |
 | `--max-views-per-user N` | 8 | document views (a browser tab on its own file, a session of its own) one identity holds at once, over the server (added with `feat/webui-parallel-views`; docs/mcp.md, "Document views") |
 | `--max-views N` | 32 | document views open on one workspace |
 | `--view-idle SECS` | 1800 | an unused document view closes (four times as long with unsaved edits) |
@@ -594,7 +718,7 @@ browser credentials and CSRF: `docs/auth.md`, "The viewer in a browser"; what re
 | Open in Desktop | `POST /api/open-in-desktop` launches the OS handler | no such route; the page downloads the saved file through `/w/<id>/files/` |
 | Workspace scope | one viewer per process | `/w/<id>/view/…`; the page uses relative URLs, so one page serves both |
 | Who sees what | one session, shared with the agent | editors: the editor session (their MCP session); readers: saved files only (the clean editor session, else one shared read-only copy per file); every page: a private view state (slicers, selections, page) |
-| Limits | bodies ≤ 64 KiB, 16 queued interactions, caps on connections and assets | bodies ≤ 64 KiB; `--max-viewers` views per workspace; event streams at most half the connection cap; `--viewer-copies` copies; per-identity rate limits stay at the ingress |
+| Limits | bodies ≤ 64 KiB, 16 queued interactions, caps on connections and assets | bodies ≤ 64 KiB; `--max-viewers` views per workspace; event streams at most half the connection cap; `--viewer-copies` copies; `--rate-limit` per identity and `--auth-failure-limit` per address (off by default, docs/auth.md "Rate limits") |
 
 **Decision: private views over shared sessions.** The two reader questions left by the roles lot:
 
@@ -899,20 +1023,84 @@ declared by hand per workspace.
 3. **Resource exhaustion**: upload size cap; PBIX decompression already caps allocations
    (never-crash rules) but the caps were set for a desktop machine; memory budget mandatory in
    server mode; DAX `timeout_ms` capped lower than 600 s per deployment; render size caps; batch
-   length cap (`batch`); per-identity rate limits.
+   length cap (`batch`); per-identity rate limits. **Done** (2026-12-11) for the memory limit
+   (always set in server mode), the DAX timeout and batch caps (`docs/server-mode.md`, "Caps") and
+   the rate limits per identity and per address (`docs/auth.md`, "Rate limits").
 4. **Hostile files**: inputs are already treated as hostile (fuzzing, `docs/fuzzing.md`); a server
    makes that the main attack surface. Keep the fuzz smoke in CI and add the HTTP parser to it.
+   **Done** (2026-12-11): the `http_request` and `zip_extract` targets and smoke tests (see
+   "Security review, 2026-12-11" below).
 5. **Authentication and ACL**: identity from the ingress, a workspace ACL (owner, readers,
    editors), viewer read-only for readers (`--read-only` exists for `bicraft-cli view`). **Done for
    MCP** (stage 1): `docs/auth.md` (three modes, ACL with editor grants); **readers done for MCP and
    files** (stage 2, `docs/auth.md` "Roles"); **the viewer for readers and editors done** (stage 2,
-   `feat/viewer`); an owner level remains.
+   `feat/viewer`); **the owner level done** (2026-12-11: an owner also ends every browser login of
+   the workspace; `docs/auth.md`, "Roles"), with a logout route, browser logins kept across
+   restarts on request, the tokens file reloaded without a restart and token introspection
+   (RFC 7662).
 6. **Origin and DNS rebinding**: MCP spec requires `Origin` validation; reuse the viewer's code.
 7. **Multi-tenancy**: one namespace per tenant or at least `NetworkPolicy` isolation; no shared
    volumes between workspaces.
 8. **Supply chain**: the release already generates `THIRD_PARTY_CRATES.md` from `cargo metadata
    --locked`; dependency licences, sources and advisories are checked by `cargo deny` on every
    push (`deny.toml`, docs/ci.md, M11.5); image scanning and a signed image remain.
+
+## Security review, 2026-12-11
+
+Scope: the HTTP surface of `bicraft-cli serve` (`bicraft-http`, `bicraft-auth`, `crates/mcp/src/http*`,
+`apps/bicraft-cli/src/serve_cmd.rs`) and the controller's gateway and admin API
+(`crates/controller/src/gateway.rs`). Method: a code review against [auth.md](auth.md),
+[server-mode.md](server-mode.md) and this note; two new cargo-fuzz targets with smoke tests
+(`http_request`, `zip_extract`, [fuzzing.md](fuzzing.md)); a black-box run from the network side
+against a Linux build on loopback with API tokens, a trusted header, the rate limits and persisted
+browser logins, driven with `curl` and raw sockets. Every fix landed with a test seen failing first.
+
+**Fixed.**
+
+| Area | What was wrong | Now |
+|---|---|---|
+| Header parsing | A header value could hold a bare CR, NUL or another control byte; the request was accepted and the value reached handlers, logs and, through the controller's gateway, a pod | The parser refuses a C0 control byte other than tab in a value with 400 (RFC 9110 §5.5) |
+| Per-address caps | The connection cap per address and `--auth-failure-limit` counted each IPv6 address apart, and a client usually holds a whole /64 | Both count an IPv6 client by its /64 and an IPv4-mapped address as IPv4 |
+| Browser logins | A viewer login made with an API token outlived the token: removing or rotating it (a tokens-file reload, or a restart with `--viewer-logins-dir`) left the cookie working, with the groups and roles of the old entry | A login made with a token is bound to that token's hash and takes its current groups and roles; it ends when the token is removed or rotated |
+| ZIP upload, directory size | The zip crate reads the whole central directory into memory before the entry count can be checked | The directory is read under a budget of 512 bytes per allowed entry (plus 1 MiB), refused with 413 past it |
+| ZIP upload, declared count | The zip crate reserves memory for the entry count a zip64 end record declares, bounded only by the file's size, before reading an entry: about 6 bytes of memory per byte uploaded | The declared count is checked before the archive is opened (413 past the entry cap). Measured on a 92 MB archive declaring a million entries: the server's peak memory stayed at 18 MB (231 MB before) |
+
+**Checked, holds.** Requests: one request per connection (no keep-alive, no pipelining), so a
+second request on a connection is never read; `Transfer-Encoding` refused (411), conflicting or
+list-valued `Content-Length` refused (400), duplicate `Host`, `Authorization`, cookie and identity
+headers refused (400), obs-fold, a space before the colon, absolute-form targets and `CONNECT`
+refused; heads capped (431), targets capped (414), head deadline 10 s (408), the MCP body read in
+60 s, bodies over the cap refused before reading (413), the connection caps answer 503. The
+gateway reads a head with the same parser and the pod serves one request per connection, so the
+two cannot disagree on where a request ends. Authentication: API tokens are compared as SHA-256
+digests in constant time and the login cookie is looked up by its digest; tokens are never accepted from a query string or
+Basic credentials; the identity header is accepted only from a trusted proxy address and refused
+(400) from anyone else; a non-granted workspace answers 404 with the same body as a missing one
+on MCP, files and the viewer; readers get 403 on every write. Browser side: the cookie is
+`HttpOnly`, `SameSite=Lax`, scoped to the workspace's path, `Secure` behind https, valid only for
+the viewer and file reads (never MCP or file writes); one-time login codes are single-use and live
+60 s; `POST` routes need the view's token and a same-origin `Origin`; MCP needs
+`application/json`, an `Mcp-Method` header and an allowed `Origin`; the `Host` allow-list blocks
+DNS rebinding. Files: percent-decoded `..`, backslashes, drive letters, NUL, overlong UTF-8,
+absolute paths, the reserved temp folder and paths through a symbolic link are refused (400, 403
+or 404) on read, write and delete; no route creates a link; the workspace root cannot be deleted.
+Archives: zip-slip, absolute and drive names, links, special files, encrypted entries, names that
+collide in ASCII case and expansion bombs are refused before a byte is written. Logs and metrics:
+the request log carries no path, token or query; no token value appeared in the logs, the metrics
+or the persisted logins (checked by value on the black-box run); the logins file is owner-only.
+
+**Accepted, with the reason.**
+
+| Item | Why it stays |
+|---|---|
+| Upload bodies may take up to 2 h, 30 s at most between two reads | Large projects over slow links; a slow sender holds one connection, within the per-address and global connection caps. Expose the server through an ingress with its own timeouts |
+| Lines ended by a bare LF are accepted | RFC 9112 §2.2 allows it; the gateway and the pod use the same parser |
+| Per-address limits see the ingress behind a proxy | Documented in [auth.md](auth.md), "Rate limits": size them for all clients or limit at the ingress |
+| A login link can be opened in someone else's browser | The link is the requester's own login (60 s, single use); it grants nothing the requester does not have |
+| Introspection is asked once per unknown opaque token | Answers are cached (4096 entries, 5 min at most); `--auth-failure-limit` bounds guessing |
+| Archive names that differ only in non-ASCII case | Writes use `create_new`, so the second name fails instead of replacing the first |
+| A link swapped into a workspace between check and use | Needs write access to the volume itself; the HTTP routes never create links |
+| The metrics listener has no authentication | By design on its own port, for the cluster's scraper only ([kubernetes.md](kubernetes.md)) |
 
 ## Engine and API changes
 
@@ -926,7 +1114,7 @@ declared by hand per workspace.
 | `bicraft-cli serve` subcommand: MCP + upload/download + probes + signal handling (done); viewer | `apps/bicraft-cli` | 1 |
 | Upload/download endpoints (streamed, capped) (done) | `mcp` `http/files.rs`, `opc` `extract.rs` | 1 |
 | Authentication (OIDC, trusted header, API tokens), workspace ACL with editor grants | `bicraft-auth` (L0), `mcp` `http.rs`, `serve` | 1, done (`docs/auth.md`) |
-| Reader access level (done, `docs/auth.md` "Roles"), per-identity rate limits | `bicraft-auth`, `engine`, `mcp` | 2 |
+| Reader and owner access levels, per-identity rate limits (done, `docs/auth.md` "Roles", "Rate limits") | `bicraft-auth`, `engine`, `mcp` | 2 |
 | Metrics endpoint, JSON logs, dashboard (done) | `mcp` `http/metrics.rs`, `http/reqlog.rs`, `deploy/grafana/` | 2 |
 | Parallel reads on one session, optimistic concurrency (`expected_revision`) (done) | `engine` `shared.rs`, `call_scope.rs`, `preview_fork.rs`; `mcp` `http/rwgate.rs`, `tools.rs` | 2 |
 | Progress notifications for open/save/render | `mcp`, `engine` | 2 |
@@ -970,11 +1158,21 @@ for each item (the server is Linux-first).
 **Stage 3: production hardening (~20–30 days).**
 
 - Security review and penetration test of the HTTP surface; fuzzing of the HTTP parser and the
-  upload path (5 d).
+  upload path (5 d). **Done** (2026-12-11) for the review, the fuzzing and a black-box run on
+  loopback ("Security review, 2026-12-11"); an outside penetration test remains.
 - Load tests at 100 M rows per pod, memory-limit tuning, musl vs glibc allocator measurement (5 d).
+  **Started** (2026-12-11): `cargo xtask load` and a first run on a small model, two fixes and
+  two connection flags (in the Helm chart too), the viewer's snapshot kept while nothing it shows
+  changed ("Load tests"); 100 M rows, memory-limit tuning and the allocator remain.
 - Shared pods for small models with a process-wide cap (5–8 d).
 - Persisted aggregations for cold start; read replicas for read-only reports (5–10 d).
-- Signed images, SBOM, backup and retention policies (2 d).
+- Signed images, SBOM, backup and retention policies (2 d). **SBOM done** (2026-12-11): `cargo
+  xtask sbom` writes a CycloneDX 1.5 bill of materials of the shipped binaries' crates, with
+  licences, purls and `Cargo.lock` checksums, the same bytes on every run
+  ([ci.md](ci.md#assets-and-dependencies)); release.yml does not attach it to releases yet.
+  Image signing is not done: it needs a signing key (or a keyless identity) that the operator
+  owns and a registry to push to, and no image is published today ([kubernetes.md](kubernetes.md),
+  "Not done yet"). Backup and retention policies remain.
 
 ## Open questions for the user
 

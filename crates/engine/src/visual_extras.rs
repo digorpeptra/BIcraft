@@ -47,12 +47,14 @@ use bicraft_visuals::PropType;
 use serde_json::{Map, Value, json};
 
 use crate::Session;
+use crate::canvas_edit::listed_names;
 use crate::params::{allow, opt_bool, opt_str, str_param};
 use crate::refs::{field_text, resolve_field, same_field};
 use crate::report::{
     KNOWN_VISUAL_TYPES, check_coordinate, check_size, opt_num, page_at_mut, page_index, parts, visual_index,
 };
 use crate::report_apply::stable_name;
+use crate::visual_props::{check_keys, insert_ordered, is_color};
 use crate::visual_series::Ctx;
 
 /// Most analytics lines one visual may be given.
@@ -269,29 +271,12 @@ fn describe(v: &Value) -> String {
     color_of(v).unwrap_or_else(|| "(expression)".into())
 }
 
-fn is_color(s: &str) -> bool {
-    s.strip_prefix('#')
-        .is_some_and(|h| matches!(h.len(), 3 | 6 | 8) && h.chars().all(|c| c.is_ascii_hexdigit()))
-}
-
 // ---------------------------------------------------------------------------------------------
 // Friendly parameter readers
 // ---------------------------------------------------------------------------------------------
 
 fn as_object<'a>(v: &'a Value, what: &str) -> Result<&'a Map<String, Value>, String> {
     v.as_object().ok_or_else(|| format!("`{what}` must be an object"))
-}
-
-fn check_keys(o: &Map<String, Value>, allowed: &[&str], what: &str) -> Result<(), String> {
-    for k in o.keys() {
-        if !allowed.contains(&k.as_str()) {
-            return Err(format!(
-                "unknown key `{k}` in {what} (expected: {})",
-                allowed.join(", ")
-            ));
-        }
-    }
-    Ok(())
 }
 
 fn get_bool(v: &Value, what: &str) -> Result<bool, String> {
@@ -357,28 +342,6 @@ impl Target {
         match self {
             Self::Visual => "objects",
             Self::Container => "visualContainerObjects",
-        }
-    }
-}
-
-/// Inserts `key` into `map` (in place when present), else before the first key ranked after it
-/// in `order`, else at the end.
-fn insert_ordered(map: &mut Map<String, Value>, key: &str, value: Value, order: &[&str]) {
-    if let Some(slot) = map.get_mut(key) {
-        *slot = value;
-        return;
-    }
-    let rank = order.iter().position(|k| *k == key);
-    let at = rank.and_then(|r| {
-        map.keys()
-            .position(|k| order.iter().position(|o| o == k).is_some_and(|kr| kr > r))
-    });
-    match at {
-        Some(i) => {
-            map.shift_insert(i, key.to_string(), value);
-        }
-        None => {
-            map.insert(key.to_string(), value);
         }
     }
 }
@@ -3115,40 +3078,13 @@ pub(crate) fn visual_order(s: &mut Session, p: &Value) -> Result<Value, String> 
 // Selection pane: show or hide visuals, rename a group, tab order
 // ---------------------------------------------------------------------------------------------
 
-/// The visual names of `visual` and `visuals`, without repeats, at least one.
-fn listed_visuals(p: &Value) -> Result<Vec<String>, String> {
-    let mut out: Vec<String> = Vec::new();
-    if let Some(v) = opt_str(p, "visual")? {
-        out.push(v.to_string());
-    }
-    match p.get("visuals") {
-        None | Some(Value::Null) => {}
-        Some(Value::Array(list)) => {
-            if list.len() > MAX_ORDER {
-                return Err(format!("`visuals` lists more than {MAX_ORDER} visual names"));
-            }
-            for x in list {
-                let n = x.as_str().ok_or("`visuals` must be a list of visual names")?;
-                if !out.iter().any(|o| o.eq_ignore_ascii_case(n)) {
-                    out.push(n.to_string());
-                }
-            }
-        }
-        Some(_) => return Err("`visuals` must be a list of visual names".into()),
-    }
-    if out.is_empty() {
-        return Err("name the visuals: `visual` or `visuals` (a list of names)".into());
-    }
-    Ok(out)
-}
-
 /// `visual.set_hidden` (the Selection pane's eye): whether the visuals of the page are shown.
 pub(crate) fn visual_set_hidden(s: &mut Session, p: &Value) -> Result<Value, String> {
     allow(p, &["page", "visual", "visuals", "hidden"])?;
     let key = str_param(p, "page")?;
     let hidden =
         opt_bool(p, "hidden")?.ok_or("missing `hidden`: true hides the visuals, false shows them")?;
-    let names = listed_visuals(p)?;
+    let names = listed_names(p, MAX_ORDER)?;
     let (_, r) = parts(s)?;
     let pi = page_index(r, key)?;
     let page = page_at_mut(r, pi)?;

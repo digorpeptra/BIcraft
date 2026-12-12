@@ -216,8 +216,9 @@ assets are listed in [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) and
 [ATTRIBUTION.md](../ATTRIBUTION.md).
 
 **What it does not do.** No code signing of the binaries (Windows SmartScreen may warn), no
-signed container image, no SBOM or image scanning yet ([kubernetes.md](kubernetes.md), "Not done
-yet"). `cargo deny` runs only where it is installed; with GitHub Actions off, the maintainers run
+signed container image or image scanning yet ([kubernetes.md](kubernetes.md), "Not done
+yet"). `cargo xtask sbom` writes a CycloneDX bill of materials of the binaries' crates
+([ci.md](ci.md#assets-and-dependencies)), not yet attached to releases. `cargo deny` runs only where it is installed; with GitHub Actions off, the maintainers run
 it locally.
 
 ## Out of scope and known limits

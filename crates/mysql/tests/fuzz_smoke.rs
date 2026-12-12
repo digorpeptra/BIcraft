@@ -2,9 +2,10 @@
 //! hang or an unbounded allocation. Mirrors the `mysql_packets` cargo-fuzz target
 //! (docs/fuzzing.md).
 
-use bicraft_mysql::fake::{Col, Out, err, greeting, ok, result_set};
+use bicraft_mysql::fake::{Col, Out, binary_result_set, err, greeting, ok, result_set};
 use bicraft_mysql::proto::{
-    Column, parse_column, parse_err, parse_handshake, parse_row, read_packet, status,
+    Column, parse_binary_row, parse_column, parse_err, parse_handshake, parse_prepared, parse_row,
+    read_packet, status,
 };
 use bicraft_mysql::types::{self, Kind, ReadOptions, field};
 
@@ -28,8 +29,9 @@ const KINDS: &[Kind] = &[
 ];
 
 /// Reads every packet of the stream (the sequence ids from the first one); the first is read as
-/// a handshake, each as an error, a column definition and a row of the columns read so far,
-/// whose values go through every decoder. Shared logic with the fuzz target.
+/// a handshake, each as an error, an answer to `COM_STMT_PREPARE`, a column definition, and a
+/// text row and a binary row of the columns read so far, whose values go through every decoder.
+/// Shared logic with the fuzz target.
 fn exercise(data: &[u8]) {
     let mut rd = data;
     let mut seq = data.get(3).copied().unwrap_or(0);
@@ -42,6 +44,7 @@ fn exercise(data: &[u8]) {
             let _ = parse_handshake(&p);
         }
         let _ = parse_err(&p);
+        let _ = parse_prepared(&p);
         let _ = status(&p);
         if let Ok(c) = parse_column(&p) {
             columns.push(c);
@@ -55,6 +58,16 @@ fn exercise(data: &[u8]) {
                     let _ = types::decode(types::kind(c, ReadOptions::default()), b);
                     for k in KINDS {
                         let _ = types::decode(*k, b);
+                    }
+                }
+            }
+        }
+        if let Ok(values) = parse_binary_row(&p, &columns) {
+            for (v, c) in values.iter().zip(&columns) {
+                if let Some(b) = v {
+                    let _ = types::decode_binary(types::kind(c, ReadOptions::default()), c, b);
+                    for k in KINDS {
+                        let _ = types::decode_binary(*k, c, b);
                     }
                 }
             }
@@ -83,7 +96,7 @@ fn cols() -> Vec<Col> {
 }
 
 /// Answers written with the fake server's builders: a handshake, a sign-in with a switch, a
-/// result set of every common type, an error.
+/// result set of every common type as text rows and as binary rows, an error.
 fn seeds() -> Vec<Vec<u8>> {
     let t = |s: &str| Some(s.as_bytes().to_vec());
     let mut out = Vec::new();
@@ -117,6 +130,9 @@ fn seeds() -> Vec<Vec<u8>> {
     ];
     result_set(&mut o, &cols(), &rows, 2);
     out.push(o.bytes);
+    let mut o = Out::new(1);
+    binary_result_set(&mut o, &cols(), &rows, 2);
+    out.push(o.bytes);
     out
 }
 
@@ -138,6 +154,29 @@ fn seeds_parse_and_decode() {
     let row = read_packet(&mut rd, &mut seq, 1 << 20).unwrap();
     for (v, c) in parse_row(&row, 15).unwrap().iter().zip(&columns) {
         types::decode(types::kind(c, ReadOptions::default()), v.unwrap()).unwrap();
+    }
+    // and as a binary row, to the same values
+    let s = &seeds()[2];
+    let mut rd = s.as_slice();
+    let mut seq = 1;
+    for _ in 0..17 {
+        read_packet(&mut rd, &mut seq, 1 << 20).unwrap();
+    }
+    let binary = read_packet(&mut rd, &mut seq, 1 << 20).unwrap();
+    let text = parse_row(&row, 15).unwrap();
+    for ((v, t), c) in parse_binary_row(&binary, &columns)
+        .unwrap()
+        .iter()
+        .zip(&text)
+        .zip(&columns)
+    {
+        let k = types::kind(c, ReadOptions::default());
+        assert_eq!(
+            types::decode_binary(k, c, v.unwrap()).unwrap(),
+            types::decode(k, t.unwrap()).unwrap(),
+            "{}",
+            c.name
+        );
     }
     let hs = parse_handshake(&read_packet(&mut seeds()[0].as_slice(), &mut 0, 1 << 20).unwrap()).unwrap();
     assert_eq!(

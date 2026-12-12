@@ -80,7 +80,8 @@ pub(crate) fn d3_increment(span: f64, m: f64) -> f64 {
 /// axis length (a vertical axis under 150 / 300 px, a horizontal one under 300 / 500 px); the
 /// ticks are [`d3_increment`] for 3 or 5 intervals of that domain, and [`d3_step`] for 2 (the
 /// short axes, refitted on Desktop 2.160's line axes). The axis' own start and end
-/// (`ax.min` / `ax.max`) replace the domain ends; log axes keep [`crate::charts::value_scale`].
+/// (`ax.min` / `ax.max`) replace the domain ends, and an axis with a start ends at the data's
+/// largest value, not made nice; log axes keep [`crate::charts::value_scale`].
 pub(crate) fn scale(lo: f64, hi: f64, len: f32, vertical: bool, _px: f32, ax: Option<&Axis>) -> Ticks {
     if let Some(a) = ax
         && a.log
@@ -134,7 +135,10 @@ pub(crate) fn scale(lo: f64, hi: f64, len: f32, vertical: bool, _px: f32, ax: Op
     } else {
         (lo / sd + 1e-9).floor() * sd
     };
-    let b = if ax.and_then(|a| a.max).is_some() {
+    // an axis whose start is set ends at the data's largest value, not made nice: Power BI
+    // Desktop 2.160.1233.0 ended line and column axes starting at 0 at 109, 132, 151, 161 and
+    // 677 (2026-12-10)
+    let b = if ax.is_some_and(|a| a.max.is_some() || a.min.is_some()) {
         hi
     } else {
         (hi / sd - 1e-9).ceil() * sd
@@ -843,6 +847,30 @@ mod tests {
         assert!(t.hi > t.lo && !t.ticks.is_empty());
         let t = scale(5.0, 5.0, 100.0, true, px, None);
         assert!(t.hi > t.lo);
+    }
+
+    #[test]
+    fn an_axis_with_a_start_ends_at_the_largest_value() {
+        // Desktop 2.160.1233.0, line and column charts 584 x 184 starting at 0 (2026-12-10): the
+        // axis ends at the data's largest value, with Desktop's ticks
+        let px = 32.0 / 3.0;
+        let start = Axis {
+            min: Some(0.0),
+            ..Axis::default()
+        };
+        for (top, ticks) in [
+            (161.0, vec![0.0, 100.0]),
+            (151.0, vec![0.0, 100.0]),
+            (132.0, vec![0.0, 50.0, 100.0]),
+            (109.0, vec![0.0, 50.0, 100.0]),
+            (677.0, vec![0.0, 500.0]),
+        ] {
+            let t = scale(0.0, top, 105.0, true, px, Some(&start));
+            assert_eq!((t.lo, t.hi), (0.0, top), "{top}");
+            assert_eq!(t.ticks, ticks, "{top}");
+            // without a start the axis is made nice past the data
+            assert!(scale(0.0, top, 105.0, true, px, None).hi > top, "{top}");
+        }
     }
 
     #[test]

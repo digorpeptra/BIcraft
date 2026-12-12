@@ -15,6 +15,7 @@
 //! | `GET …/api/download/<id>?v=<view>` | the file an export of this view made (the view's token) |
 //! | `POST /w/<id>/view/login` | with a bearer credential: a one-time login URL for a browser |
 //! | `GET /w/<id>/view/login/<code>` | sets the viewer's login cookie, then 303 to the page |
+//! | `POST …/api/logout?v=<view>` | ends the browser's login (cookie cleared); `{"all": true}`, an owner's: every login of the workspace |
 //!
 //! **Private views.** Each page load gets its own view state (slicers, selections, page), kept
 //! here and bound to the identity that loaded the page; snapshots are computed from a shared
@@ -38,7 +39,8 @@
 //! (an API token, an OIDC access token) asks `POST …/view/login` for a one-time URL (60 s, single
 //! use) and opens it in the browser: it sets an `HttpOnly`, `SameSite=Lax` cookie (`Secure` when
 //! the public URL is `https`) naming a server-side login (12 h at most, 2 h idle; lost at a
-//! restart), valid for that workspace's viewer and the `GET`/`HEAD` file routes only.
+//! restart unless `--viewer-logins-dir` keeps them, [`super::logins`]), valid for that
+//! workspace's viewer and the `GET`/`HEAD` file routes only. `POST …/api/logout` ends it.
 //!
 //! **CSRF.** `POST` routes need the page's interaction token in `X-Bicraft-Token`, and, when the
 //! browser sends them, `Origin` equal to the public origin and `Sec-Fetch-Site: same-origin`.
@@ -46,16 +48,18 @@
 use std::collections::HashMap;
 use std::io::Write;
 use std::net::{IpAddr, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use bicraft_auth::{Access, Denial, Identity};
-use bicraft_engine::{Interactions, Session, Source};
+use bicraft_auth::{Access, Authenticator, Denial, Identity};
+use bicraft_engine::watch::data_pending;
+use bicraft_engine::{Interactions, Session, SnapshotStamp, Source};
 use bicraft_http::{Head, Status};
 use serde_json::{Value, json};
 
+use super::logins::Login;
 use super::ops::Reopen;
 use super::readview::{Served, Target, ViewError, Views, identity_key};
 use super::{Done, Reject, State, Workspace, public_base, unauthorized};
@@ -70,6 +74,9 @@ const LOGIN_IDLE: Duration = Duration::from_secs(2 * 3600);
 /// Pending login codes and logins at most.
 const MAX_CODES: usize = 1024;
 const MAX_LOGINS: usize = 4096;
+/// Persisted logins: a login's newer idle deadline is written at most this often (a new or
+/// ended login is written at once).
+const LOGINS_SAVE_EVERY: Duration = Duration::from_secs(60);
 /// How often an event stream asks for a refetch while visuals still wait for their data.
 const PENDING_POLL: Duration = Duration::from_millis(250);
 /// How often an event stream checks for a stop.
@@ -77,8 +84,132 @@ const STREAM_TICK: Duration = Duration::from_millis(250);
 /// A view unused for this long may be dropped when the workspace has too many.
 const VIEW_IDLE_MS: u64 = 3_600_000;
 
+/// Most bytes of serialized snapshots kept per workspace ([`KeptSnapshots`]); the least
+/// recently used go first, and a snapshot over a quarter of it is not kept.
+const KEPT_BYTES: usize = 16 << 20;
+
 /// Images of a session's snapshot, by content hash.
 pub(super) type AssetMap = Arc<HashMap<String, (&'static str, Arc<[u8]>)>>;
+
+/// The views' last snapshots, serialized, by view id (docs/web-deployment.md, "Load tests"): a
+/// view asking again while its [`SnapKey`] holds is answered from it, with the session's last
+/// command put in fresh, instead of building the snapshot again.
+#[derive(Default)]
+pub(super) struct KeptSnapshots {
+    by_view: HashMap<String, Kept>,
+    bytes: usize,
+    tick: u64,
+}
+
+/// One view's kept snapshot.
+struct Kept {
+    key: SnapKey,
+    /// The JSON before and after the value of `last_command` (the only part a session's
+    /// read-only calls change).
+    head: Arc<[u8]>,
+    tail: Arc<[u8]>,
+    /// The assets of the session it was built on, and their key in `Views::assets`.
+    source: String,
+    assets: AssetMap,
+    used: u64,
+}
+
+/// What a view's snapshot was built from: the session's state, the view's own state (its
+/// interaction count) and how it reads the session.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SnapKey {
+    stamp: SnapshotStamp,
+    seq: u64,
+    served: &'static str,
+    editor: bool,
+    doc: bool,
+}
+
+/// A kept snapshot found for a view.
+struct Hit {
+    head: Arc<[u8]>,
+    tail: Arc<[u8]>,
+    source: String,
+    assets: AssetMap,
+}
+
+impl KeptSnapshots {
+    fn get(&mut self, vid: &str, key: &SnapKey) -> Option<Hit> {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let k = self.by_view.get_mut(vid).filter(|k| k.key == *key)?;
+        k.used = tick;
+        Some(Hit {
+            head: Arc::clone(&k.head),
+            tail: Arc::clone(&k.tail),
+            source: k.source.clone(),
+            assets: Arc::clone(&k.assets),
+        })
+    }
+
+    /// Keeps `kept` as `vid`'s snapshot (its previous one goes), within [`KEPT_BYTES`].
+    fn keep(&mut self, vid: &str, kept: Kept) {
+        self.drop_view(vid);
+        let size = kept.head.len().saturating_add(kept.tail.len());
+        if size > KEPT_BYTES / 4 {
+            return;
+        }
+        while self.bytes.saturating_add(size) > KEPT_BYTES {
+            let Some(oldest) = self
+                .by_view
+                .iter()
+                .min_by_key(|(_, k)| k.used)
+                .map(|(v, _)| v.clone())
+            else {
+                break;
+            };
+            self.drop_view(&oldest);
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.bytes = self.bytes.saturating_add(size);
+        self.by_view.insert(
+            vid.to_string(),
+            Kept {
+                used: self.tick,
+                ..kept
+            },
+        );
+    }
+
+    fn drop_view(&mut self, vid: &str) {
+        if let Some(k) = self.by_view.remove(vid) {
+            self.bytes = self
+                .bytes
+                .saturating_sub(k.head.len().saturating_add(k.tail.len()));
+        }
+    }
+}
+
+/// A snapshot's JSON cut around the value of its `last_command`: the bytes before it, the value,
+/// and the bytes after, which joined are `serde_json::to_vec(snap)`. `None` when it has none.
+fn split_snapshot(snap: &Value) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    let o = snap.as_object()?;
+    let mut head = b"{".to_vec();
+    let mut last = Vec::new();
+    let mut tail = Vec::new();
+    let mut found = false;
+    for (i, (k, v)) in o.iter().enumerate() {
+        let out = if found { &mut tail } else { &mut head };
+        if i > 0 {
+            out.push(b',');
+        }
+        serde_json::to_writer(&mut *out, k).ok()?;
+        out.push(b':');
+        if !found && k == "last_command" {
+            found = true;
+            serde_json::to_writer(&mut last, v).ok()?;
+        } else {
+            serde_json::to_writer(&mut *out, v).ok()?;
+        }
+    }
+    tail.push(b'}');
+    found.then_some((head, last, tail))
+}
 
 /// One browser page's private view.
 pub(super) struct Viewer {
@@ -122,25 +253,93 @@ pub(super) enum DocView {
 pub(super) struct Logins {
     codes: HashMap<[u8; 32], Pending>,
     sessions: HashMap<[u8; 32], Login>,
+    /// Where they are kept across restarts (`--viewer-logins-dir`), and when they were last
+    /// written there.
+    dir: Option<PathBuf>,
+    saved_at: Option<Instant>,
+    /// An idle deadline moved since the last write.
+    dirty: bool,
 }
 
 struct Pending {
     identity: Identity,
     workspace: String,
+    /// The SHA-256 of the API token a token identity asked with ([`current_identity`]).
+    credential: Option<[u8; 32]>,
     expires: Instant,
 }
 
-struct Login {
-    identity: Identity,
-    workspace: String,
-    expires: Instant,
-    idle_until: Instant,
+/// The identity a browser login stands for now; `None` when the credential it was made with is
+/// gone. A login made with an API token lasts only while that token (same name, same secret) is
+/// configured, and takes the token's current groups and roles; the other modes are checked when
+/// the login is made, and the ACL on every request.
+fn current_identity(
+    auth: &Authenticator,
+    identity: &Identity,
+    credential: Option<[u8; 32]>,
+) -> Option<Identity> {
+    if identity.source != bicraft_auth::Source::Token {
+        return Some(identity.clone());
+    }
+    let entry = auth.token(&identity.subject)?;
+    if credential != Some(entry.sha256) {
+        return None;
+    }
+    Some(Identity {
+        groups: entry.groups,
+        roles: entry.roles,
+        ..identity.clone()
+    })
 }
 
 impl Logins {
     fn purge(&mut self, now: Instant) {
         self.codes.retain(|_, p| p.expires > now);
         self.sessions.retain(|_, l| l.expires > now && l.idle_until > now);
+    }
+
+    /// The logins kept in `dir` (`--viewer-logins-dir`) by an earlier run, the expired ones
+    /// dropped; `Err` (and no login) when the file cannot be read.
+    pub(super) fn restore(dir: Option<PathBuf>) -> (Logins, Option<String>) {
+        let mut l = Logins {
+            dir,
+            ..Logins::default()
+        };
+        let mut error = None;
+        if let Some(d) = &l.dir {
+            match super::logins::load(d, MAX_LOGINS) {
+                Ok(list) => l.sessions.extend(list),
+                Err(e) => error = Some(e),
+            }
+        }
+        (l, error)
+    }
+
+    /// Writes the logins to their folder, when there is one: now with `force` (a login began or
+    /// ended), else only when an idle deadline moved and the last write is
+    /// [`LOGINS_SAVE_EVERY`] old. `Some(error)` when the write failed.
+    fn persist(&mut self, now: Instant, force: bool) -> Option<String> {
+        let dir = self.dir.as_ref()?;
+        let due = self
+            .saved_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= LOGINS_SAVE_EVERY);
+        if !force && !(self.dirty && due) {
+            return None;
+        }
+        self.saved_at = Some(now);
+        self.dirty = false;
+        super::logins::save(dir, self.sessions.iter()).err()
+    }
+}
+
+/// Writes the logins (see [`Logins::persist`]) and logs a failure: the logins stay in memory.
+fn persist_logins(state: &State, logins: &mut Logins, now: Instant, force: bool) {
+    if let Some(e) = logins.persist(now, force) {
+        state.log(
+            "warn",
+            "viewer",
+            &format!("bicraft serve: the viewer logins could not be kept on disk: {e}"),
+        );
     }
 }
 
@@ -180,7 +379,7 @@ fn view_error(state: &State, e: ViewError) -> Reject {
 }
 
 /// The value of the login cookie, when the request carries one.
-fn cookie(head: &Head) -> Option<&str> {
+pub(super) fn cookie(head: &Head) -> Option<&str> {
     head.headers_named("cookie")
         .flat_map(|v| v.split(';'))
         .find_map(|kv| kv.trim().strip_prefix(COOKIE)?.strip_prefix('='))
@@ -221,6 +420,7 @@ pub(super) fn authenticate(
     let resource = format!("{base}/w/{id}/mcp");
     super::reqlog::caller("unauthenticated");
     let not_found = || Reject::plain(Status::NotFound, super::WORKSPACE_NOT_FOUND, "no such workspace");
+    state.admit_peer(peer).map_err(Reject::for_files)?;
     let identity = match auth.authenticate(peer, |n| head.header(n), &[resource, base.clone()]) {
         Ok(identity) => {
             super::reqlog::caller(match identity.label().split(':').next() {
@@ -242,11 +442,20 @@ pub(super) fn authenticate(
                     if login.expires <= now || login.idle_until <= now || login.workspace != id {
                         return None;
                     }
+                    let Some(identity) = current_identity(auth, &login.identity, login.credential) else {
+                        // the token it was made with is gone, and so is the login
+                        logins.sessions.remove(&key);
+                        persist_logins(state, &mut logins, now, true);
+                        return None;
+                    };
                     login.idle_until = now.checked_add(LOGIN_IDLE).unwrap_or(now);
-                    Some(login.identity.clone())
+                    logins.dirty = true;
+                    persist_logins(state, &mut logins, now, false);
+                    Some(identity)
                 })
                 .flatten();
             let Some(identity) = found else {
+                state.auth_failed(peer);
                 return Err(unauthorized(
                     auth,
                     &Denial::Missing,
@@ -258,6 +467,7 @@ pub(super) fn authenticate(
             identity
         }
         Err(d) => {
+            state.auth_failed(peer);
             return Err(unauthorized(
                 auth,
                 &d,
@@ -266,11 +476,10 @@ pub(super) fn authenticate(
             .for_files());
         }
     };
+    let key = identity_key(&identity);
+    state.admit_identity(&key).map_err(Reject::for_files)?;
     let access = auth.access(&identity, id).ok_or_else(not_found)?;
-    Ok(Caller {
-        key: identity_key(&identity),
-        access,
-    })
+    Ok(Caller { key, access })
 }
 
 /// The origin the server's pages are served from: the public URL, else `http://<Host>`.
@@ -407,10 +616,10 @@ pub(super) fn serve(
             if let Some(r) = only(stream, "POST") {
                 return r;
             }
-            let access = if caller.access >= Access::Editor {
-                "editor"
-            } else {
-                "reader"
+            let access = match caller.access {
+                Access::Owner => "owner",
+                Access::Editor => "editor",
+                Access::Reader => "reader",
             };
             // with a body naming a file: a document view, a session of its own on that file
             let open = doc_params(state, stream, head, body, host)?;
@@ -441,6 +650,13 @@ pub(super) fn serve(
                 return r;
             }
             close_view(stream, state, &views, &caller, head, host)
+        }
+        "/api/logout" => {
+            super::reqlog::view("logout");
+            if let Some(r) = only(stream, "POST") {
+                return r;
+            }
+            logout(stream, state, &views, &caller, head, body, host, id)
         }
         "/api/state" => {
             super::reqlog::view("state");
@@ -566,6 +782,7 @@ fn view_of(views: &Views, caller: &Caller, head: &Head, now: u64) -> Result<Foun
     Ok(Found {
         vid: vid.to_string(),
         ix: v.ix.clone(),
+        seq: v.seq,
         token: v.token.clone(),
         doc: v.doc.clone(),
     })
@@ -575,6 +792,8 @@ fn view_of(views: &Views, caller: &Caller, head: &Head, now: u64) -> Result<Foun
 struct Found {
     vid: String,
     ix: Interactions,
+    /// The view's interaction count ([`Viewer::seq`]) with that state.
+    seq: u64,
     token: String,
     doc: Option<DocView>,
 }
@@ -603,6 +822,13 @@ fn target_of(views: &Views, caller: &Caller) -> Target {
         Some(spec) => Target::File(spec),
         None => Target::Follow,
     }
+}
+
+/// A view's snapshot: kept (with the session's last command now), or built (with the key to
+/// keep it under, `None` when it cannot be kept).
+enum Answer {
+    Kept(Hit, Value),
+    Built(Built, Option<SnapKey>),
 }
 
 /// The view's snapshot, computed on the session it reads; also the session's assets.
@@ -671,21 +897,6 @@ fn rewrite_source(s: &Session, snap: &mut Value) {
     }
 }
 
-/// Whether a visual with bound fields has no `data` yet (left by the snapshot's time budget).
-fn data_pending(snap: &Value) -> bool {
-    let pages = snap.pointer("/report/pages").and_then(Value::as_array);
-    pages.into_iter().flatten().any(|p| {
-        let visuals = p.get("visuals").and_then(Value::as_array);
-        visuals.into_iter().flatten().any(|v| {
-            let bound = v
-                .get("fields")
-                .and_then(Value::as_array)
-                .is_some_and(|f| !f.is_empty());
-            bound && v.get("data").is_none_or(Value::is_null)
-        })
-    })
-}
-
 fn source_key(served: &Served, snap: &Value) -> String {
     let path = snap
         .pointer("/source/path")
@@ -741,41 +952,106 @@ fn state_route(
     id: &str,
     dir: &Path,
 ) -> Result<Done, Reject> {
-    let Found { vid, ix, doc, .. } = view_of(views, caller, head, state.now_ms())?;
+    let Found {
+        vid, ix, seq, doc, ..
+    } = view_of(views, caller, head, state.now_ms())?;
     let editor = match &doc {
         Some(DocView::Edit(_)) => true,
         Some(DocView::Read(_)) => false,
         None => caller.access >= Access::Editor,
     };
-    let (mut built, served) = on_view(state, views, caller, id, dir, &doc, |s, served| {
-        build(s, &ix, served, editor, state, doc.is_some())
+    let prefixes = super::paths::workspace_prefixes(dir, &state.root);
+    // the view's kept snapshot while nothing it shows changed, with the last command now; else
+    // a new one
+    let (answer, served) = on_view(state, views, caller, id, dir, &doc, |s, served| {
+        let key = s.snapshot_stamp().map(|stamp| SnapKey {
+            stamp,
+            seq,
+            served: served.name(),
+            editor,
+            doc: doc.is_some(),
+        });
+        let hit = key
+            .as_ref()
+            .and_then(|k| views.kept.lock().unwrap_or_else(|e| e.into_inner()).get(&vid, k));
+        match hit {
+            Some(hit) => {
+                let mut last = json!(s.last_command_now());
+                super::paths::scrub(&mut last, &prefixes);
+                Answer::Kept(hit, last)
+            }
+            None => {
+                let built = build(s, &ix, served, editor, state, doc.is_some());
+                // kept only when nothing moved while it was built (a shared call starting the
+                // Performance analyzer, midnight)
+                let key = key.filter(|k| s.snapshot_stamp() == Some(k.stamp));
+                Answer::Built(built, key)
+            }
+        }
     })
     .map_err(|e| view_error(state, e))?;
-    // workspace-relative paths only, in messages too (paths.rs)
-    super::paths::scrub(
-        &mut built.snap,
-        &super::paths::workspace_prefixes(dir, &state.root),
-    );
-    // a document view's own session has assets of its own (its unsaved images)
-    let key = match &doc {
-        Some(DocView::Edit(_)) => format!("view:{vid}"),
-        _ => source_key(&served, &built.snap),
+    let (bytes, source, assets, pending) = match answer {
+        Answer::Kept(hit, last) => {
+            state
+                .metrics
+                .viewer_snapshots_kept
+                .fetch_add(1, Ordering::Relaxed);
+            let last = serde_json::to_vec(&last).unwrap_or_else(|_| b"null".to_vec());
+            let bytes = [&hit.head[..], &last, &hit.tail[..]].concat();
+            (bytes, hit.source, hit.assets, false)
+        }
+        Answer::Built(mut built, key) => {
+            state
+                .metrics
+                .viewer_snapshots_built
+                .fetch_add(1, Ordering::Relaxed);
+            // workspace-relative paths only, in messages too (paths.rs)
+            super::paths::scrub(&mut built.snap, &prefixes);
+            // a document view's own session has assets of its own (its unsaved images)
+            let source = match &doc {
+                Some(DocView::Edit(_)) => format!("view:{vid}"),
+                _ => source_key(&served, &built.snap),
+            };
+            let bytes = match split_snapshot(&built.snap) {
+                Some((before, last, after)) => {
+                    let bytes = [&before[..], &last, &after[..]].concat();
+                    // visuals still waiting for their data are asked for again
+                    if let Some(key) = key.filter(|_| !built.pending) {
+                        let kept = Kept {
+                            key,
+                            head: before.into(),
+                            tail: after.into(),
+                            source: source.clone(),
+                            assets: Arc::clone(&built.assets),
+                            used: 0,
+                        };
+                        views
+                            .kept
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .keep(&vid, kept);
+                    }
+                    bytes
+                }
+                None => serde_json::to_vec(&built.snap).unwrap_or_default(),
+            };
+            (bytes, source, built.assets, built.pending)
+        }
     };
     views
         .assets
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(key.clone(), built.assets);
+        .insert(source.clone(), assets);
     if let Some(v) = views
         .viewers
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get_mut(&vid)
     {
-        v.pending = built.pending;
-        v.source = key;
+        v.pending = pending;
+        v.source = source;
     }
-    let bytes = serde_json::to_vec(&built.snap).unwrap_or_default();
     let _ = bicraft_http::write_response(
         stream,
         Status::Ok,
@@ -911,14 +1187,13 @@ fn asset(
 /// The request comes from this server's page: the view's token, and, when the browser sends
 /// them, `Origin` equal to the public origin and `Sec-Fetch-Site: same-origin`.
 fn same_origin(state: &State, head: &Head, host: &str, token: &str) -> Result<(), &'static str> {
-    if !head
-        .header(bicraft_view::TOKEN_HEADER)
-        .is_some_and(|t| bicraft_http::same_token(t, token))
-    {
-        return Err("missing or wrong token");
-    }
-    origin_checks(state, head, host)?;
-    Ok(())
+    bicraft_http::same_origin(
+        head.header(bicraft_view::TOKEN_HEADER),
+        token,
+        head.header("origin"),
+        head.header("sec-fetch-site"),
+        |origin| page_origin(state, host, origin),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -948,6 +1223,7 @@ fn interact(
         mut ix,
         token,
         doc,
+        ..
     } = view_of(views, caller, head, state.now_ms())?;
     if let Err(why) = same_origin(state, head, host, &token) {
         super::reqlog::error("forbidden");
@@ -1192,20 +1468,15 @@ fn limits(state: &State) -> Value {
 
 /// `Origin` and `Sec-Fetch-Site`, when the browser sends them, say this server's page.
 fn origin_checks(state: &State, head: &Head, host: &str) -> Result<(), &'static str> {
-    if let Some(origin) = head.header("origin")
-        && !origin.trim().eq_ignore_ascii_case(&expected_origin(state, host))
-        // behind a gateway that rewrites `Host` (the workspace controller), the public origin
-        // is one of the endpoint's allowed origins
-        && !state.origin_ok(origin)
-    {
-        return Err("cross-origin request refused");
-    }
-    if let Some(site) = head.header("sec-fetch-site")
-        && !site.eq_ignore_ascii_case("same-origin")
-    {
-        return Err("cross-site request refused");
-    }
-    Ok(())
+    bicraft_http::check_origin(head.header("origin"), head.header("sec-fetch-site"), |origin| {
+        page_origin(state, host, origin)
+    })
+}
+
+/// `origin` is this server's public origin or, behind a gateway that rewrites `Host` (the
+/// workspace controller), one of the endpoint's allowed origins.
+fn page_origin(state: &State, host: &str, origin: &str) -> bool {
+    origin.trim().eq_ignore_ascii_case(&expected_origin(state, host)) || state.origin_ok(origin)
 }
 
 /// The `file.open` parameters of a `POST …/api/session` body (`{"file", "data_root",
@@ -1403,7 +1674,9 @@ fn new_doc_view(
         return Err(err(Status::InternalError, "the random generator failed"));
     };
     let doc = if caller.access >= Access::Editor {
-        let mut s = super::new_session(dir, state.config.allow_network)
+        let mut s = state
+            .config
+            .session(dir)
             .map_err(|e| err(Status::InternalError, &e))?;
         // revisions never repeat: an `expected_revision` of another session never matches
         s.revision = state.revision_floor(&format!("{id}/{vid}"));
@@ -1979,6 +2252,7 @@ fn login(
     };
     // credentials only (never the cookie: a login cannot extend itself)
     let base = public_base(auth, host);
+    state.admit_peer(peer).map_err(Reject::for_files)?;
     let identity = auth
         .authenticate(
             peer,
@@ -1986,6 +2260,7 @@ fn login(
             &[format!("{base}/w/{id}/mcp"), base.clone()],
         )
         .map_err(|d| {
+            state.auth_failed(peer);
             unauthorized(
                 auth,
                 &d,
@@ -1993,6 +2268,9 @@ fn login(
             )
             .for_files()
         })?;
+    state
+        .admit_identity(&identity_key(&identity))
+        .map_err(Reject::for_files)?;
     if auth.access(&identity, id).is_none() || state.workspace_dir(id).is_none() {
         return Err(Reject::plain(
             Status::NotFound,
@@ -2000,6 +2278,10 @@ fn login(
             "no such workspace",
         ));
     }
+    // a token identity's login is bound to the token's secret ([`current_identity`])
+    let credential = (identity.source == bicraft_auth::Source::Token)
+        .then(|| head.header("authorization").and_then(bicraft_auth::bearer_hash))
+        .flatten();
     let code = bicraft_auth::tokens::random_hex(32).map_err(|e| err(Status::InternalError, &e))?;
     {
         let now = Instant::now();
@@ -2013,6 +2295,7 @@ fn login(
             Pending {
                 identity,
                 workspace: id.to_string(),
+                credential,
                 expires: now.checked_add(CODE_TTL).unwrap_or(now),
             },
         );
@@ -2067,7 +2350,8 @@ fn redeem(
             .remove(&bicraft_auth::tokens::digest(code))
             .filter(|p| p.expires > now && p.workspace == id)
             .ok_or_else(invalid)?;
-        if auth.access(&pending.identity, id).is_none() {
+        let current = current_identity(auth, &pending.identity, pending.credential);
+        if current.is_none_or(|current| auth.access(&current, id).is_none()) {
             return Err(invalid());
         }
         logins.purge(now);
@@ -2079,10 +2363,12 @@ fn redeem(
             Login {
                 identity: pending.identity,
                 workspace: id.to_string(),
+                credential: pending.credential,
                 expires: now.checked_add(LOGIN_TTL).unwrap_or(now),
                 idle_until: now.checked_add(LOGIN_IDLE).unwrap_or(now),
             },
         );
+        persist_logins(state, &mut logins, now, true);
     }
     let secure = if expected_origin(state, host).starts_with("https://") {
         "; Secure"
@@ -2102,6 +2388,93 @@ fn redeem(
             ("Set-Cookie", cookie.as_str()),
             ("Cache-Control", "no-store"),
         ],
+    );
+    Ok(Done::Answered)
+}
+
+/// `POST …/api/logout?v=<view>` (the view's token, same-origin checks): ends the login this
+/// browser's cookie names and clears the cookie. With `{"all": true}`, an owner ends every
+/// browser login of the workspace (403 for anyone else). Answers `{"ok": true, "ended": n}`:
+/// `ended` is 0 when the caller signed in another way (an auth proxy's headers, a bearer
+/// token), whose session belongs to that provider.
+#[allow(clippy::too_many_arguments)]
+fn logout(
+    stream: &mut TcpStream,
+    state: &State,
+    views: &Views,
+    caller: &Caller,
+    head: &Head,
+    rest: Vec<u8>,
+    host: &str,
+    id: &str,
+) -> Result<Done, Reject> {
+    let found = view_of(views, caller, head, state.now_ms())?;
+    if let Err(why) = same_origin(state, head, host, &found.token) {
+        super::reqlog::error("forbidden");
+        return Err(err(Status::Forbidden, why));
+    }
+    let length = head.content_length.unwrap_or(0);
+    if length > MAX_SESSION_BODY {
+        return Err(err(Status::PayloadTooLarge, "the body is too large"));
+    }
+    let all = if length == 0 {
+        false
+    } else {
+        let body = bicraft_http::read_body(stream, rest, length, state.config.body_deadline)
+            .map_err(|status| err(status, status.line()))?;
+        match serde_json::from_slice::<Value>(&body) {
+            Ok(Value::Object(o)) => match o.get("all") {
+                None | Some(Value::Bool(false)) => false,
+                Some(Value::Bool(true)) => true,
+                Some(_) => return Err(err(Status::BadRequest, "`all` is true or false")),
+            },
+            _ => return Err(err(Status::BadRequest, "the body must be a JSON object")),
+        }
+    };
+    if all && caller.access < Access::Owner {
+        return Err(err(
+            Status::Forbidden,
+            "ending every login of a workspace is for its owners",
+        ));
+    }
+    let now = Instant::now();
+    let ended = {
+        let mut logins = state.logins.lock().unwrap_or_else(|e| e.into_inner());
+        let before = logins.sessions.len();
+        if all {
+            logins.sessions.retain(|_, l| l.workspace != id);
+        } else if let Some(value) = cookie(head).filter(|v| hex64(v)) {
+            let key = bicraft_auth::tokens::digest(value);
+            if logins.sessions.get(&key).is_some_and(|l| l.workspace == id) {
+                logins.sessions.remove(&key);
+            }
+        }
+        let ended = before.saturating_sub(logins.sessions.len());
+        if ended > 0 {
+            persist_logins(state, &mut logins, now, true);
+        }
+        ended
+    };
+    // the page's own view goes too (its session outside the lock)
+    let gone = views
+        .viewers
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&found.vid);
+    drop(gone);
+    views.wake();
+    let secure = if expected_origin(state, host).starts_with("https://") {
+        "; Secure"
+    } else {
+        ""
+    };
+    let clear = format!("{COOKIE}=; Path=/w/{id}/; Max-Age=0; HttpOnly; SameSite=Lax{secure}");
+    let _ = bicraft_http::write_response(
+        stream,
+        Status::Ok,
+        "application/json; charset=utf-8",
+        &[("Cache-Control", "no-store"), ("Set-Cookie", clear.as_str())],
+        json!({"ok": true, "ended": ended}).to_string().as_bytes(),
     );
     Ok(Done::Answered)
 }
@@ -2177,6 +2550,19 @@ mod tests {
         .unwrap();
         assert_eq!(cookie(&head), Some("abc"));
         assert!(hex64(&"a".repeat(64)) && !hex64(&"A".repeat(64)) && !hex64("ab"));
+    }
+
+    #[test]
+    fn a_split_snapshot_joins_to_its_json() {
+        let snap = json!({"version": 1, "a\"b": [1, "x\n"], "last_command": {"id": "x", "error": "é\\"},
+                          "z": {"k": null}});
+        let (before, last, after) = split_snapshot(&snap).unwrap();
+        assert_eq!(
+            [&before[..], &last, &after[..]].concat(),
+            serde_json::to_vec(&snap).unwrap()
+        );
+        assert_eq!(last, serde_json::to_vec(&snap["last_command"]).unwrap());
+        assert!(split_snapshot(&json!({"version": 1})).is_none());
     }
 
     #[test]

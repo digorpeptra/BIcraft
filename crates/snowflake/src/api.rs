@@ -209,34 +209,7 @@ fn collect_rows(
 
 /// The rows of `a` as M values, one per column.
 pub(crate) fn typed_rows(a: Answer) -> Result<RemoteRows, ConnectError> {
-    let width = a.columns.len();
-    let mut rows = Vec::with_capacity(a.rows.len());
-    for (ri, r) in a.rows.into_iter().enumerate() {
-        if r.len() != width {
-            return Err(ConnectError::new(
-                ConnectErrorKind::Network,
-                format!(
-                    "Snowflake: row {} has {} values for {width} columns",
-                    ri + 1,
-                    r.len()
-                ),
-            ));
-        }
-        let mut out = Vec::with_capacity(width);
-        for (v, c) in r.iter().zip(&a.columns) {
-            out.push(types::value(v, c.ty).map_err(|e| {
-                ConnectError::new(
-                    ConnectErrorKind::DataSource,
-                    format!("Snowflake: column `{}`, row {}: {e}", c.name, ri + 1),
-                )
-            })?);
-        }
-        rows.push(out);
-    }
-    Ok(RemoteRows {
-        columns: a.columns,
-        rows,
-    })
+    bicraft_data::remote_sql::typed_rows("Snowflake", a.columns, a.rows, types::value)
 }
 
 /// Reads a statement's answer from response bodies, as a query reads it but with no network:
@@ -316,15 +289,13 @@ impl Client {
     }
 
     fn token(&self) -> Result<Token, ConnectError> {
-        self.token.get()
+        self.token.get(&self.host)
     }
 
     /// `text` with the token, should it ever appear, replaced.
     fn redact(&self, text: String) -> String {
-        match self.token.peek() {
-            Some(t) if t.0.len() >= 4 && text.contains(&*t.0) => text.replace(&*t.0, "[REDACTED]"),
-            _ => text,
-        }
+        let token = self.token.peek(&self.host);
+        bicraft_data::remote_sql::redact(text, token.as_ref().map(|t| &*t.0))
     }
 
     /// One API call with retries (HTTP 429/5xx, transport errors). HTTP 200, 202 and 422 are
@@ -425,7 +396,7 @@ impl Client {
                         ConnectErrorKind::Credentials,
                         format!(
                             "Snowflake {} refused the credentials (HTTP 401{}); check the programmatic \
-                             access token in {} or {}",
+                             access token entered for this host (source.credentials), else in {} or {}",
                             self.host,
                             api_message(),
                             crate::TOKEN_ENV,
@@ -486,6 +457,12 @@ impl Client {
         });
         if let Some(r) = &self.role {
             body["role"] = json!(r);
+        }
+        if let Some(d) = &st.database {
+            body["database"] = json!(d);
+        }
+        if let Some(s) = &st.schema {
+            body["schema"] = json!(s);
         }
         if !st.bindings.is_empty() {
             body["bindings"] = st.bindings_json();

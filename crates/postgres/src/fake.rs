@@ -7,12 +7,10 @@
 //! when the client asks for it. No real PostgreSQL is involved.
 
 use std::io::{self, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 
 use crate::auth::{md5_password, server as scram};
@@ -98,6 +96,10 @@ pub struct Seen {
     pub empty_queries: usize,
     /// Statements parsed by extended queries, in order.
     pub prepared: Vec<String>,
+    /// The parameter types each `Parse` declared.
+    pub param_types: Vec<Vec<u32>>,
+    /// The parameter values each `Bind` sent (text format; `None`: NULL).
+    pub bound: Vec<Vec<Option<String>>>,
     /// The result formats each `Bind` asked for.
     pub formats: Vec<Vec<i16>>,
     /// The `Execute` row limits.
@@ -132,40 +134,14 @@ fn other(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
 }
 
-fn config() -> io::Result<Arc<ServerConfig>> {
-    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(CERT_PEM)
-        .collect::<Result<_, _>>()
-        .map_err(|e| other(format!("{e:?}")))?;
-    let key = PrivateKeyDer::from_pem_slice(KEY_PEM).map_err(|e| other(format!("{e:?}")))?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let c = ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(other)?
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(other)?;
-    Ok(Arc::new(c))
-}
-
 /// Starts a server with `script` on an ephemeral port of 127.0.0.1.
 pub fn start(script: Script) -> io::Result<FakeServer> {
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    let port = listener.local_addr()?.port();
-    let tls = config()?;
-    let seen = Arc::new(Mutex::new(Seen::default()));
-    let s2 = Arc::clone(&seen);
-    let thread = std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let (script, tls, seen) = (script.clone(), Arc::clone(&tls), Arc::clone(&s2));
-            std::thread::spawn(move || {
-                let _ = serve(stream, &script, tls, &seen);
-            });
-        }
-    });
+    let tls = bicraft_data::wire::fake::server_config(CERT_PEM, KEY_PEM, false)?;
+    let l = bicraft_data::wire::fake::listen(script, tls, serve)?;
     Ok(FakeServer {
-        port,
-        seen,
-        _thread: thread,
+        port: l.port,
+        seen: l.seen,
+        _thread: l.thread,
     })
 }
 
@@ -367,6 +343,7 @@ fn serve(mut tcp: TcpStream, script: &Script, tls: Arc<ServerConfig>, seen: &Mut
 #[derive(Default)]
 struct Portal {
     sql: String,
+    param_types: Vec<u32>,
     formats: Vec<i16>,
     failed: bool,
 }
@@ -417,7 +394,19 @@ fn session(io: &mut dyn Io, script: &Script, seen: &Mutex<Seen>) -> io::Result<(
             b'P' => {
                 let parts = cstrs(&body);
                 p.sql = parts.get(1).cloned().unwrap_or_default();
-                note(seen, |s| s.prepared.push(p.sql.clone()));
+                // statement name, query, then the count of parameter types and the types
+                let at = 1 + p.sql.len() + 1;
+                let n = i16::from_be_bytes([body[at], body[at + 1]]) as usize;
+                p.param_types = (0..n)
+                    .map(|i| {
+                        let o = at + 2 + 4 * i;
+                        u32::from_be_bytes([body[o], body[o + 1], body[o + 2], body[o + 3]])
+                    })
+                    .collect();
+                note(seen, |s| {
+                    s.prepared.push(p.sql.clone());
+                    s.param_types.push(p.param_types.clone());
+                });
                 io.write_all(&msg(b'1', &[]))?;
             }
             b'D' => match (script.answer)(&p.sql) {
@@ -427,15 +416,36 @@ fn session(io: &mut dyn Io, script: &Script, seen: &Mutex<Seen>) -> io::Result<(
                     p.failed = true;
                 }
                 Reply::Rows { columns, .. } => {
-                    let mut out = msg(b't', &[0, 0]);
+                    let mut types = (p.param_types.len() as i16).to_be_bytes().to_vec();
+                    for t in &p.param_types {
+                        types.extend_from_slice(&t.to_be_bytes());
+                    }
+                    let mut out = msg(b't', &types);
                     out.extend(row_description(&columns, &[]));
                     io.write_all(&out)?;
                 }
             },
             b'B' => {
-                // portal, statement, 0 parameter formats, 0 parameters, then the result formats
+                // portal, statement, parameter formats (all text), parameters, result formats
                 let at = body.iter().position(|c| *c == 0).unwrap_or(0) + 1;
-                let at = at + body[at..].iter().position(|c| *c == 0).unwrap_or(0) + 1 + 4;
+                let mut at = at + body[at..].iter().position(|c| *c == 0).unwrap_or(0) + 1;
+                let i16_at = |at: usize| i16::from_be_bytes([body[at], body[at + 1]]);
+                at += 2 + 2 * i16_at(at) as usize;
+                let n = i16_at(at) as usize;
+                at += 2;
+                let mut values = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let len = i32::from_be_bytes([body[at], body[at + 1], body[at + 2], body[at + 3]]);
+                    at += 4;
+                    if len < 0 {
+                        values.push(None);
+                    } else {
+                        let v = &body[at..at + len as usize];
+                        values.push(Some(String::from_utf8_lossy(v).into_owned()));
+                        at += len as usize;
+                    }
+                }
+                note(seen, |s| s.bound.push(values));
                 let n = i16::from_be_bytes([body[at], body[at + 1]]) as usize;
                 p.formats = (0..n)
                     .map(|i| i16::from_be_bytes([body[at + 2 + 2 * i], body[at + 3 + 2 * i]]))

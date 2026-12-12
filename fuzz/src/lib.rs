@@ -539,11 +539,15 @@ pub fn pg_messages(data: &[u8]) {
 }
 
 /// MySQL server packets: each framed (sequence ids from the first) and read as a handshake (the
-/// first), an error, a column definition and a text row of the columns read so far, whose values
-/// go through every decoder (as `crates/mysql/tests/fuzz_smoke.rs`).
+/// first), an error, an answer to `COM_STMT_PREPARE`, a column definition, and a text row and a
+/// binary row of the columns read so far, whose values go through every decoder (as
+/// `crates/mysql/tests/fuzz_smoke.rs`).
 pub fn mysql_packets(data: &[u8]) {
     use bicraft_data::connect::RemoteType;
-    use bicraft_mysql::proto::{parse_column, parse_err, parse_handshake, parse_row, read_packet, status};
+    use bicraft_mysql::proto::{
+        parse_binary_row, parse_column, parse_err, parse_handshake, parse_prepared, parse_row, read_packet,
+        status,
+    };
     use bicraft_mysql::types::{self, Kind, ReadOptions};
     const KINDS: &[Kind] = &[
         Kind::TinyLogical,
@@ -573,6 +577,7 @@ pub fn mysql_packets(data: &[u8]) {
             let _ = parse_handshake(&p);
         }
         let _ = parse_err(&p);
+        let _ = parse_prepared(&p);
         let _ = status(&p);
         if let Ok(c) = parse_column(&p) {
             columns.push(c);
@@ -588,6 +593,85 @@ pub fn mysql_packets(data: &[u8]) {
                         let _ = types::decode(*k, b);
                     }
                 }
+            }
+        }
+        if let Ok(values) = parse_binary_row(&p, &columns) {
+            for (v, c) in values.iter().zip(&columns) {
+                if let Some(b) = v {
+                    let _ = types::decode_binary(types::kind(c, ReadOptions::default()), c, b);
+                    for k in KINDS {
+                        let _ = types::decode_binary(*k, c, b);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// DRDA reply streams of a Db2 server: every data stream structure and its objects; SQLCAs,
+/// descriptions (`SQLDARD`) and descriptors (`QRYDSC`) read in three representations, and query
+/// data (`QRYDTA`) as rows of the columns described so far, through every value decoder (as
+/// `crates/db2/tests/fuzz_smoke.rs`).
+pub fn db2_replies(data: &[u8]) {
+    use bicraft_db2::ddm::{self, cp};
+    use bicraft_db2::types::{self, Described, Fd, Rep, Row, Slot, Wire};
+    let reps: Vec<Rep> = ["QTDSQLASC", "QTDSQLX86", "QTDSQL370"]
+        .iter()
+        .filter_map(|t| Rep::new(t, None, None, None).ok())
+        .collect();
+    let mut rd = data;
+    let mut described: Vec<Described> = Vec::new();
+    let mut wires: Vec<Wire> = Vec::new();
+    for _ in 0..10_000 {
+        let Ok(d) = ddm::read_dss(&mut rd, 1 << 20) else {
+            break;
+        };
+        let Ok(objects) = ddm::objects(&d.data) else {
+            continue;
+        };
+        for (code, body) in objects {
+            let _ = ddm::param(body, cp::SVRCOD);
+            let _ = ddm::param_u16(body, cp::SECCHKCD);
+            match code {
+                cp::SQLCARD => {
+                    for rep in &reps {
+                        let _ = types::sqlca(&mut Fd::new(body, *rep));
+                    }
+                }
+                cp::SQLDARD => {
+                    for rep in &reps {
+                        if let Ok((_, cols)) = types::sqldard(&mut Fd::new(body, *rep)) {
+                            described = cols;
+                        }
+                    }
+                }
+                cp::QRYDSC => {
+                    if let Ok(w) = types::qrydsc(body) {
+                        wires = w;
+                    }
+                }
+                cp::QRYDTA => {
+                    for rep in &reps {
+                        let slots: Vec<Slot> = wires
+                            .iter()
+                            .zip(&described)
+                            .filter_map(|(w, d)| {
+                                Some(Slot {
+                                    kind: types::kind(*w, d, *rep).ok()?,
+                                    nullable: w.nullable,
+                                })
+                            })
+                            .collect();
+                        let mut fd = Fd::new(body, *rep);
+                        for _ in 0..10_000 {
+                            match types::row(&mut fd, &slots, 1 << 20) {
+                                Ok(Row::Values(_) | Row::Skip) if fd.rest() > 0 => {}
+                                _ => break,
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -687,4 +771,68 @@ pub fn snowflake_answers(data: &[u8]) {
 /// them (the statement's answer, then each chunk and external link's file), at most 10 000 rows.
 pub fn databricks_answers(data: &[u8]) {
     let _ = bicraft_databricks::read_answer(&frames(data, 4), 10_000);
+}
+
+// ------------------------------------------------------------------------------------------------
+// bicraft-cli serve
+
+/// A request head through the HTTP endpoint's parsing, routing and authentication
+/// (`bicraft_mcp::http::fuzz_request`): a head that parses has a rooted path, at most the
+/// server's header count, and no control byte (a tab aside) in any header value.
+pub fn http_request(data: &[u8]) {
+    if let Some(head) = bicraft_mcp::http::fuzz_request(data) {
+        assert!(head.path.starts_with('/'), "{head:?}");
+        assert!(head.headers.len() <= 64, "{head:?}");
+        for (name, value) in &head.headers {
+            assert!(
+                !value.bytes().any(|b| b < b' ' && b != b'\t'),
+                "a control byte passed in {name}: {value:?}"
+            );
+        }
+    }
+}
+
+/// The caps of a fuzzed extraction: small, but an entry can pass 1 MiB (the expansion check).
+const ZIP_LIMITS: bicraft_opc::ZipLimits = bicraft_opc::ZipLimits {
+    max_entries: 1000,
+    max_entry_bytes: 4 << 20,
+    max_total_bytes: 8 << 20,
+    max_ratio: 1000,
+};
+
+/// The workspace sandbox the extracted names resolve in: an empty folder made once.
+fn zip_root() -> Option<&'static bicraft_engine::ServerConfig> {
+    static ROOT: OnceLock<Option<bicraft_engine::ServerConfig>> = OnceLock::new();
+    ROOT.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("bicraft-fuzz-zip-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).ok()?;
+        bicraft_engine::ServerConfig::new(&dir).ok()
+    })
+    .as_ref()
+}
+
+/// An uploaded archive as `bicraft-cli serve` extracts it (`POST /w/<id>/files/` with
+/// `application/zip`): `for_each_zip_entry` under small caps, every entry read to its end, every
+/// name plain, relative and resolved by the workspace sandbox inside its folder.
+pub fn zip_extract(data: &[u8]) {
+    let root = zip_root();
+    let _ = bicraft_opc::for_each_zip_entry(std::io::Cursor::new(data), &ZIP_LIMITS, |entry, r| {
+        let name = entry.name.as_str();
+        assert!(
+            !name.is_empty() && !name.starts_with(['/', '\\']) && !name.contains('\0'),
+            "{name:?}"
+        );
+        assert!(
+            name.split(['/', '\\'])
+                .all(|p| !p.is_empty() && p != "." && p != ".." && !p.contains(':')),
+            "{name:?}"
+        );
+        if let Some(root) = root
+            && let Ok(p) = root.resolve(name)
+        {
+            assert!(p.starts_with(root.root()), "{name:?} resolved to {}", p.display());
+        }
+        std::io::copy(r, &mut std::io::sink()).map_err(|e| e.to_string())?;
+        Ok(())
+    });
 }

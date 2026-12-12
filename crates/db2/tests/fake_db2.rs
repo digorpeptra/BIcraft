@@ -1,0 +1,647 @@
+//! The Db2 connector end to end against the scripted fake DRDA server (src/fake.rs): TLS, the
+//! exchange of attributes and the sign-in, navigation, folding into the SELECT sent, the types in
+//! both byte orders, native statements, SQL errors as M errors, rows spread over query blocks,
+//! hostile answers. No real Db2 server is involved.
+
+use std::sync::Arc;
+
+use bicraft_data::connect::{Arg, ConnectErrorKind, Connector, RemoteQuery, RemoteType, RemoteValue, Source};
+use bicraft_data::m::load_m_with;
+use bicraft_data::{CellValue, DataType, Error, SourceOptions, TableData};
+use bicraft_db2::ddm::{self, Ddm, cp, dss};
+use bicraft_db2::fake::{self, Col, FakeServer, Reply, Script};
+use bicraft_db2::types::sqltype;
+use bicraft_db2::{Credential, Db2Connector, Password, Settings, sql, tls};
+
+const USER: &str = "db2inst1";
+const PASSWORD: &str = "s3cret!";
+const DATABASE: &str = "SAMPLE";
+const ORDERS: &str = "\"SHOP\".\"ORDERS\"";
+
+fn orders_columns() -> Vec<Col> {
+    vec![
+        Col::new("ID", sqltype::INTEGER).not_null(),
+        Col::new("DAY", sqltype::DATE),
+        Col::new("QTY", sqltype::SMALL),
+        Col::decimal("AMOUNT", 9, 2),
+        Col::new("CITY", sqltype::VARCHAR),
+        Col::new("STAMP", sqltype::TIMESTAMP),
+        Col::new("FLAG", sqltype::BOOLEAN),
+        Col::new("BIG", sqltype::BIGINT),
+        Col::new("RAW", sqltype::VARCHAR).ccsid(0),
+        Col::new("RATIO", sqltype::FLOAT),
+        Col::new("TM", sqltype::TIME),
+        Col::new("CODE", sqltype::CHAR).length(4),
+        Col::new("NOTE", sqltype::VARGRAPH),
+    ]
+}
+
+fn orders_rows() -> Vec<Vec<Option<String>>> {
+    let t = |s: &str| Some(s.to_string());
+    vec![
+        vec![
+            t("1"),
+            t("2026-01-05"),
+            t("3"),
+            t("12.50"),
+            t("Paris"),
+            t("2026-12-02-13.45.30.250000"),
+            t("true"),
+            t("-9000000000"),
+            t("00ff"),
+            t("0.5"),
+            t("10.20.30"),
+            t("ab"),
+            t("Zoë"),
+        ],
+        vec![
+            t("2"),
+            t("1999-12-31"),
+            t("1"),
+            t("-3.25"),
+            None,
+            None,
+            t("false"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ],
+    ]
+}
+
+/// `ORDERS` with only the columns named.
+fn orders_of(names: &[&str]) -> Reply {
+    let cols = orders_columns();
+    let idx: Vec<usize> = names
+        .iter()
+        .map(|n| cols.iter().position(|c| c.name == *n).unwrap())
+        .collect();
+    Reply::Rows {
+        columns: idx.iter().map(|i| cols[*i].clone()).collect(),
+        rows: orders_rows()
+            .into_iter()
+            .map(|r| idx.iter().map(|i| r[*i].clone()).collect())
+            .collect(),
+    }
+}
+
+fn objects() -> Reply {
+    let c = |n: &str| Col::new(n, sqltype::VARCHAR).not_null();
+    Reply::rows(
+        &[
+            c("TABSCHEMA"),
+            c("TABNAME"),
+            Col::new("TYPE", sqltype::CHAR).length(1).not_null(),
+        ],
+        &[
+            &[Some("SHOP"), Some("ORDERS"), Some("T")],
+            &[Some("SHOP"), Some("RECENT"), Some("V")],
+            &[Some("STOCK"), Some("ITEMS"), Some("T")],
+        ],
+    )
+}
+
+fn names() -> Vec<String> {
+    orders_columns().iter().map(|c| c.name.clone()).collect()
+}
+
+fn select_of(names: &[String]) -> String {
+    let cols: Vec<String> = names.iter().map(|n| format!("\"{n}\"")).collect();
+    format!("SELECT {} FROM {ORDERS}", cols.join(", "))
+}
+
+fn without_raw() -> Vec<String> {
+    names().into_iter().filter(|n| n != "RAW").collect()
+}
+
+const FOLDED: &str = "SELECT \"ID\", \"QTY\" FROM \"SHOP\".\"ORDERS\" WHERE \"QTY\" >= 2 AND \"DAY\" >= DATE('2026-01-01') \
+     AND (\"ID\" <> 5 OR \"ID\" IS NULL) ORDER BY \"QTY\" DESC NULLS LAST, \"ID\" ASC NULLS FIRST FETCH FIRST 2 ROWS ONLY";
+
+const NATIVE: &str = "SELECT 42 AS N, 'é' AS T FROM SYSIBM.SYSDUMMY1";
+
+/// Many rows: more than one query block.
+const MANY: &str = "SELECT N FROM MANY";
+const MANY_ROWS: usize = 3000;
+
+/// The answers of the fake `SAMPLE` database.
+fn answer(q: &str) -> Reply {
+    let all = names();
+    let all: Vec<&str> = all.iter().map(String::as_str).collect();
+    match q {
+        s if s == sql::OBJECTS_LUW => objects(),
+        s if s == sql::columns(ORDERS) => match orders_of(&all) {
+            Reply::Rows { columns, .. } => Reply::Rows {
+                columns,
+                rows: vec![],
+            },
+            other => other,
+        },
+        s if s == select_of(&names()) => orders_of(&all),
+        s if s == select_of(&without_raw()) => {
+            let without: Vec<&str> = all.iter().copied().filter(|n| *n != "RAW").collect();
+            orders_of(&without)
+        }
+        FOLDED => Reply::rows(
+            &[
+                Col::new("ID", sqltype::INTEGER).not_null(),
+                Col::new("QTY", sqltype::SMALL),
+            ],
+            &[&[Some("1"), Some("3")]],
+        ),
+        NATIVE => Reply::rows(
+            &[
+                Col::new("N", sqltype::INTEGER).not_null(),
+                Col::new("T", sqltype::VARCHAR).not_null(),
+            ],
+            &[&[Some("42"), Some("é")]],
+        ),
+        MANY => Reply::Rows {
+            columns: vec![Col::new("N", sqltype::VARCHAR).length(100)],
+            rows: (0..MANY_ROWS)
+                .map(|i| vec![Some(format!("row {i:0>60}"))])
+                .collect(),
+        },
+        "SELECT LOB" => Reply::rows(&[Col::new("DOC", sqltype::BLOB)], &[]),
+        "SELECT BAD" => Reply::error(-104, "42601", "BAD;SELECT;<select_list>"),
+        _ => Reply::error(-204, "42704", "SHOP.NOTHERE"),
+    }
+}
+
+fn script() -> Script {
+    Script::new(USER, PASSWORD, DATABASE, Arc::new(answer))
+}
+
+fn start() -> FakeServer {
+    fake::start(script()).unwrap()
+}
+
+fn connector_with(user: &str, password: &str, settings: Settings) -> Arc<Db2Connector> {
+    let (u, p) = (user.to_string(), password.to_string());
+    Arc::new(Db2Connector::new(
+        Arc::new(move |_| {
+            Ok(Credential {
+                user: u.clone(),
+                password: Password::new(&p),
+            })
+        }),
+        settings,
+    ))
+}
+
+fn trusted() -> Settings {
+    Settings {
+        extra_roots: tls::pem_certificates(fake::CA_PEM).unwrap(),
+        ..Settings::default()
+    }
+}
+
+fn connector(user: &str, password: &str) -> Arc<Db2Connector> {
+    connector_with(user, password, trusted())
+}
+
+fn options(c: &Arc<Db2Connector>) -> SourceOptions {
+    let mut connectors = bicraft_data::connect::Connectors::new();
+    connectors.push(c.clone());
+    SourceOptions {
+        connectors,
+        ..SourceOptions::default()
+    }
+}
+
+/// Desktop's navigation query of `SHOP.ORDERS`, then `body`.
+fn load(srv: &FakeServer, body: &str) -> Result<TableData, Error> {
+    let m = format!(
+        "let\n    Source = DB2.Database(\"{}\", \"sample\"),\n    SHOP_ORDERS = Source{{[Schema=\"SHOP\",Item=\"ORDERS\"]}}[Data]{body}",
+        srv.server()
+    );
+    load_m_with(&m, &options(&connector(USER, PASSWORD)))
+}
+
+fn col<'t>(t: &'t TableData, name: &str) -> &'t [CellValue] {
+    &t.column(name).unwrap().values
+}
+
+/// A source of the fake database, outside the evaluator.
+fn source(srv: &FakeServer, query: Option<&str>) -> Box<dyn Source> {
+    let mut args = vec![Arg::Text(srv.server()), Arg::Text(DATABASE.into())];
+    if let Some(q) = query {
+        args.push(Arg::Record(vec![("Query".into(), Arg::Text(q.into()))]));
+    }
+    connector(USER, PASSWORD).open("DB2.Database", &args).unwrap()
+}
+
+fn orders_query() -> RemoteQuery {
+    RemoteQuery {
+        table: vec!["SHOP.ORDERS".into()],
+        ..RemoteQuery::default()
+    }
+}
+
+#[test]
+fn desktop_navigation_query_loads_every_type() {
+    let srv = start();
+    // a binary column does not load into a model table: it is removed (folded)
+    let t = load(
+        &srv,
+        ",\n    NoRaw = Table.RemoveColumns(SHOP_ORDERS, {\"RAW\"})\nin\n    NoRaw",
+    )
+    .unwrap();
+    assert_eq!(t.row_count(), 2);
+    assert_eq!(col(&t, "ID"), [CellValue::Int(1), CellValue::Int(2)]);
+    assert_eq!(col(&t, "QTY"), [CellValue::Int(3), CellValue::Int(1)]);
+    assert_eq!(col(&t, "BIG"), [CellValue::Int(-9_000_000_000), CellValue::Null]);
+    assert_eq!(col(&t, "AMOUNT"), [CellValue::Real(12.5), CellValue::Real(-3.25)]);
+    // 2026-01-05 is OLE day 46027, 1999-12-31 is 36525
+    assert_eq!(t.column("DAY").unwrap().data_type, DataType::DateTime);
+    assert_eq!(
+        col(&t, "DAY"),
+        [CellValue::DateTime(46_027.0), CellValue::DateTime(36_525.0)]
+    );
+    assert_eq!(col(&t, "FLAG"), [CellValue::Bool(true), CellValue::Bool(false)]);
+    assert_eq!(
+        col(&t, "CITY"),
+        [CellValue::Text("Paris".into()), CellValue::Null]
+    );
+    assert_eq!(col(&t, "NOTE")[0], CellValue::Text("Zoë".into()));
+    assert_eq!(col(&t, "RATIO")[0], CellValue::Real(0.5));
+    assert_ne!(col(&t, "STAMP")[0], CellValue::Null);
+    assert_ne!(col(&t, "TM")[0], CellValue::Null);
+    let seen = srv.seen();
+    assert_eq!(seen.logins, [(USER.to_string(), DATABASE.to_string())]);
+    assert_eq!(seen.auth, ["ok"]);
+    assert!(seen.collections.iter().all(|c| c == "NULLID"));
+    // one connection: the listing, the columns (described only), the rows
+    assert_eq!(
+        seen.queries,
+        [
+            sql::OBJECTS_LUW.to_string(),
+            sql::columns(ORDERS),
+            select_of(&without_raw())
+        ]
+    );
+    assert!(seen.commits >= 2);
+}
+
+#[test]
+fn every_value_reads_at_the_source_in_both_byte_orders() {
+    for (little, unicode) in [(true, true), (false, false), (false, true)] {
+        let srv = fake::start(Script {
+            little,
+            unicode,
+            ..script()
+        })
+        .unwrap();
+        let r = source(&srv, None).fetch(&orders_query(), 10).unwrap();
+        let ty: Vec<_> = r.columns.iter().map(|c| (c.name.as_str(), c.ty)).collect();
+        use RemoteType as T;
+        assert_eq!(
+            ty,
+            [
+                ("ID", T::Int32),
+                ("DAY", T::Date),
+                ("QTY", T::Int16),
+                ("AMOUNT", T::Decimal),
+                ("CITY", T::Text),
+                ("STAMP", T::DateTime),
+                ("FLAG", T::Logical),
+                ("BIG", T::Int64),
+                ("RAW", T::Binary),
+                ("RATIO", T::Double),
+                ("TM", T::Time),
+                ("CODE", T::Text),
+                ("NOTE", T::Text),
+            ]
+        );
+        let row = &r.rows[0];
+        assert_eq!(row[3], RemoteValue::Decimal("12.50".into()), "{little}");
+        assert_eq!(r.rows[1][3], RemoteValue::Decimal("-3.25".into()));
+        assert_eq!(row[7], RemoteValue::Int(-9_000_000_000));
+        assert_eq!(row[8], RemoteValue::Binary(vec![0, 0xFF]));
+        assert_eq!(row[9], RemoteValue::Double(0.5));
+        assert_eq!(
+            row[5],
+            RemoteValue::DateTime {
+                year: 2026,
+                month: 12,
+                day: 2,
+                millis: 49_530_250
+            }
+        );
+        assert_eq!(row[10], RemoteValue::Time { millis: 37_230_000 });
+        // CHAR keeps its padding at the source
+        assert_eq!(row[11], RemoteValue::Text("ab  ".into()));
+        assert_eq!(row[12], RemoteValue::Text("Zoë".into()));
+        assert_eq!(r.rows[1][4], RemoteValue::Null);
+        // text is never compared at the source (collations differ)
+        assert!(!r.columns[4].comparable && r.columns[0].comparable);
+        assert_eq!(srv.seen().auth, ["ok"]);
+    }
+}
+
+#[test]
+fn common_steps_fold_into_one_select() {
+    let srv = start();
+    let t = load(
+        &srv,
+        ",\n    Rows = Table.SelectRows(SHOP_ORDERS, each [QTY] >= 2 and [DAY] >= #date(2026, 1, 1) and [ID] <> 5),\n    \
+         Cols = Table.SelectColumns(Rows, {\"ID\", \"QTY\"}),\n    \
+         Sorted = Table.Sort(Cols, {{\"ID\", Order.Ascending}}),\n    \
+         Resorted = Table.Sort(Sorted, {\"QTY\", Order.Descending}),\n    \
+         Top = Table.FirstN(Resorted, 2)\nin\n    Top",
+    )
+    .unwrap();
+    assert_eq!(col(&t, "ID"), [CellValue::Int(1)]);
+    assert_eq!(srv.seen().queries.last().unwrap(), FOLDED);
+}
+
+#[test]
+fn navigation_table_and_native_query() {
+    let srv = start();
+    let c = connector(USER, PASSWORD);
+    let m = format!(
+        "Table.RemoveColumns(DB2.Database(\"{}\", \"sample\"), {{\"Data\"}})",
+        srv.server()
+    );
+    let t = load_m_with(&m, &options(&c)).unwrap();
+    let names: Vec<&str> = t.columns().iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["Name", "Schema", "Item", "Kind"]);
+    assert_eq!(
+        col(&t, "Name"),
+        [
+            CellValue::Text("SHOP.ORDERS".into()),
+            CellValue::Text("SHOP.RECENT".into()),
+            CellValue::Text("STOCK.ITEMS".into())
+        ]
+    );
+    assert_eq!(
+        col(&t, "Kind"),
+        [
+            CellValue::Text("Table".into()),
+            CellValue::Text("View".into()),
+            CellValue::Text("Table".into())
+        ]
+    );
+    // a native query: sent as written, the filter local
+    let m = format!(
+        "Table.SelectRows(DB2.Database(\"{}\", \"sample\", [Query=\"{NATIVE}\"]), each [N] > 0)",
+        srv.server()
+    );
+    let t = load_m_with(&m, &options(&c)).unwrap();
+    assert_eq!(col(&t, "N"), [CellValue::Int(42)]);
+    assert_eq!(col(&t, "T"), [CellValue::Text("é".into())]);
+    assert_eq!(srv.seen().queries.last().unwrap(), NATIVE);
+    // another package collection is used for the statements
+    let m = format!(
+        "DB2.Database(\"{}\", \"sample\", [Query=\"{NATIVE}\", PackageCollection=\"mycoll\"])",
+        srv.server()
+    );
+    load_m_with(&m, &options(&c)).unwrap();
+    assert_eq!(srv.seen().collections.last().unwrap(), "MYCOLL");
+}
+
+#[test]
+fn rows_spread_over_query_blocks_and_explicit_closes() {
+    for implicit_close in [true, false] {
+        let srv = fake::start(Script {
+            // a block shorter than a row: every row spans blocks
+            block: 50,
+            implicit_close,
+            ..script()
+        })
+        .unwrap();
+        let r = source(&srv, Some(MANY))
+            .fetch(&RemoteQuery::default(), MANY_ROWS)
+            .unwrap();
+        assert_eq!(r.rows.len(), MANY_ROWS);
+        assert_eq!(
+            r.rows[MANY_ROWS - 1][0],
+            RemoteValue::Text(format!("row {:0>60}", MANY_ROWS - 1))
+        );
+        let seen = srv.seen();
+        assert!(seen.continues > MANY_ROWS, "{}", seen.continues);
+        assert_eq!(seen.closes, usize::from(!implicit_close));
+        // rows in chunks: the same rows
+        let mut got = Vec::new();
+        source(&srv, Some(MANY))
+            .fetch_chunked(&RemoteQuery::default(), MANY_ROWS, &mut |c| {
+                got.extend(c.rows);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(got, r.rows);
+    }
+    // more rows than asked for
+    let srv = start();
+    let e = source(&srv, Some(MANY))
+        .fetch(&RemoteQuery::default(), 10)
+        .unwrap_err();
+    assert_eq!(e.kind, ConnectErrorKind::Limit);
+}
+
+#[test]
+fn refused_sign_ins_and_connections() {
+    let q = |srv: &FakeServer| {
+        format!(
+            "DB2.Database(\"{}\", \"sample\", [Query=\"{NATIVE}\"])",
+            srv.server()
+        )
+    };
+    // a wrong password: a credentials error `try` does not catch, without the password
+    let srv = start();
+    let e = load_m_with(
+        &format!("try Table.RowCount({}) otherwise null", q(&srv)),
+        &options(&connector(USER, "wrong-pw")),
+    )
+    .unwrap_err();
+    let text = e.to_string();
+    assert!(matches!(e, Error::Connector(_)), "{text}");
+    assert!(text.contains("password is not valid"), "{text}");
+    assert!(!text.contains("wrong-pw"));
+    let e = source(&srv, Some(NATIVE))
+        .fetch(&RemoteQuery::default(), 10)
+        .err();
+    assert!(e.is_none(), "the right password signs in: {e:?}");
+    let wrong = connector(USER, "wrong-pw")
+        .open(
+            "DB2.Database",
+            &[Arg::Text(srv.server()), Arg::Text(DATABASE.into())],
+        )
+        .unwrap()
+        .fetch(&orders_query(), 10)
+        .unwrap_err();
+    assert_eq!(wrong.kind, ConnectErrorKind::Credentials, "{}", wrong.message);
+    assert_eq!(srv.seen().auth, ["refused", "ok", "refused"]);
+    // a server without the user id and password mechanism
+    let srv = fake::start(Script {
+        mechanisms: vec![9],
+        ..script()
+    })
+    .unwrap();
+    let e = load_m_with(&q(&srv), &options(&connector(USER, PASSWORD))).unwrap_err();
+    assert!(srv.seen().logins.is_empty(), "{e}");
+    // a server below SQL application manager level 7
+    let srv = fake::start(Script { sqlam: 6, ..script() }).unwrap();
+    assert!(load_m_with(&q(&srv), &options(&connector(USER, PASSWORD))).is_err());
+    assert!(srv.seen().logins.is_empty());
+    // a database the server does not have
+    let srv = start();
+    let m = format!(
+        "DB2.Database(\"{}\", \"other\", [Query=\"{NATIVE}\"])",
+        srv.server()
+    );
+    let e = load_m_with(&m, &options(&connector(USER, PASSWORD))).unwrap_err();
+    assert!(e.to_string().contains("RDBNFNRM"), "{e}");
+    // a certificate of an unknown CA
+    let srv = start();
+    let e = load_m_with(
+        &q(&srv),
+        &options(&connector_with(USER, PASSWORD, Settings::default())),
+    )
+    .unwrap_err();
+    assert!(e.to_string().contains("TLS"), "{e}");
+    assert!(srv.seen().logins.is_empty());
+    // ... accepted when the certificate is trusted on purpose
+    let any = Settings {
+        trust_server_certificate: true,
+        ..Settings::default()
+    };
+    let t = load_m_with(&q(&srv), &options(&connector_with(USER, PASSWORD, any))).unwrap();
+    assert_eq!(t.row_count(), 1);
+    // no credentials
+    let none = Arc::new(Db2Connector::new(
+        Arc::new(|_| Err("no credentials for this server".into())),
+        trusted(),
+    ));
+    let e = load_m_with(&q(&srv), &options(&none)).unwrap_err();
+    assert!(e.to_string().contains("no credentials"), "{e}");
+    // a closed port
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let q3 = format!("DB2.Database(\"127.0.0.1:{port}\", \"sample\", [Query=\"{NATIVE}\"])");
+    assert!(load_m_with(&q3, &options(&connector(USER, PASSWORD))).is_err());
+}
+
+#[test]
+fn server_errors_are_catchable_m_errors() {
+    let srv = start();
+    let c = connector(USER, PASSWORD);
+    let m = format!(
+        "let r = try Table.RowCount(DB2.Database(\"{}\", \"sample\", [Query=\"SELECT BAD\"])) in #table({{\"reason\", \"message\"}}, {{{{r[Error][Reason], r[Error][Message]}}}})",
+        srv.server()
+    );
+    let t = load_m_with(&m, &options(&c)).unwrap();
+    assert_eq!(col(&t, "reason"), [CellValue::Text("DataSource.Error".into())]);
+    let CellValue::Text(message) = &col(&t, "message")[0] else {
+        panic!("no message");
+    };
+    assert!(
+        message.contains("SQLCODE -104") && message.contains("42601"),
+        "{message}"
+    );
+    // a table that is not in the catalog
+    let mut s = source(&srv, None);
+    let e = s
+        .fetch(
+            &RemoteQuery {
+                table: vec!["SHOP.NOTHERE".into()],
+                ..RemoteQuery::default()
+            },
+            10,
+        )
+        .unwrap_err();
+    assert_eq!(e.kind, ConnectErrorKind::DataSource);
+    // the view is listed but its columns cannot be described: an SQL error, and the source
+    // signs in again for the next query
+    let view = RemoteQuery {
+        table: vec!["SHOP.RECENT".into()],
+        ..RemoteQuery::default()
+    };
+    let e = s.fetch(&view, 10).unwrap_err();
+    assert!(e.message.contains("SQLCODE -204"), "{}", e.message);
+    assert_eq!(s.fetch(&orders_query(), 10).unwrap().rows.len(), 2);
+    // a large-object column: refused with advice, not misread
+    let e = source(&srv, Some("SELECT LOB"))
+        .fetch(&RemoteQuery::default(), 10)
+        .unwrap_err();
+    assert!(e.message.contains("CAST"), "{}", e.message);
+}
+
+/// One DSS of `kind` with `data`, as a hostile server's answer.
+fn frame(kind: u8, data: &[u8]) -> Vec<u8> {
+    ddm::frame(kind, 0, 1, data)
+}
+
+fn object(code: u16, data: Vec<u8>) -> Vec<u8> {
+    Ddm { cp: code, data }.encode()
+}
+
+#[test]
+fn hostile_answers_are_errors() {
+    let hostile: Vec<(&str, Vec<u8>)> = vec![
+        // no 0xD0 marker
+        ("SELECT MARK", vec![0, 10, 0xAA, 2, 0, 1, 0, 4, 0x24, 0x11]),
+        // a segment announcing a continuation that never comes
+        ("SELECT CONT", {
+            let mut b = frame(dss::OBJECT, &object(cp::SQLDARD, vec![0xFF, 0xFF, 0, 0]));
+            b[0] |= 0x80;
+            b
+        }),
+        // an object longer than its structure
+        ("SELECT LONG", frame(dss::OBJECT, &[0x7F, 0xFF, 0x24, 0x11, 0, 0])),
+        // an extended length of a nonsense size
+        (
+            "SELECT EXT",
+            frame(dss::OBJECT, &[0x80, 0x05, 0x24, 0x11, 1, 0, 0, 0, 0]),
+        ),
+        // a description announcing 65 535 columns
+        (
+            "SELECT WIDE",
+            frame(dss::OBJECT, &object(cp::SQLDARD, vec![0xFF, 0xFF, 0xFF, 0xFF])),
+        ),
+        // a description cut in the middle of a column
+        ("SELECT CUT", {
+            let mut d = fake::sqldard(true, &[Col::new("A", sqltype::INTEGER)]);
+            d.truncate(d.len() - 5);
+            frame(dss::OBJECT, &object(cp::SQLDARD, d))
+        }),
+        // a reply without any description
+        ("SELECT NONE", frame(dss::REPLY, &object(cp::ENDUOWRM, vec![]))),
+    ];
+    let answers: Vec<(String, Vec<u8>)> = hostile.iter().map(|(q, b)| (q.to_string(), b.clone())).collect();
+    let srv = fake::start(Script {
+        answer: Arc::new(move |q: &str| match answers.iter().find(|(a, _)| a == q) {
+            Some((_, b)) => Reply::Framed(b.clone()),
+            None => answer(q),
+        }),
+        ..script()
+    })
+    .unwrap();
+    let want = [
+        "0xD0 marker",
+        "ended early",
+        "message ended early",
+        "invalid extended length",
+        "65535 columns",
+        "message ended early",
+        "no description",
+    ];
+    for ((q, _), want) in hostile.iter().zip(want) {
+        let e = source(&srv, Some(q))
+            .fetch(&RemoteQuery::default(), 10)
+            .unwrap_err();
+        assert!(e.message.contains(want), "{q}: {}", e.message);
+    }
+    // the server still answers good queries
+    assert_eq!(
+        source(&srv, Some(NATIVE))
+            .fetch(&RemoteQuery::default(), 10)
+            .unwrap()
+            .rows
+            .len(),
+        1
+    );
+}

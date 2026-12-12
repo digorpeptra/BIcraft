@@ -3,7 +3,10 @@
 //! The archive is hostile. [`for_each_entry`] walks its entries and hands each plain file's
 //! decompressed bytes to the caller as a stream, never as a whole buffer, after these checks:
 //!
-//! - at most [`ZipLimits::max_entries`] entries;
+//! - at most [`ZipLimits::max_entries`] entries, and a central directory of at most 512 bytes per
+//!   allowed entry (plus 1 MiB to find its end records), refused while it is read: the zip crate
+//!   holds the whole directory in memory before the entries can be counted, and reserves room
+//!   for the count a zip64 end record declares, so that count is checked before it opens;
 //! - only plain files and folders: symbolic links and every other special entry (devices, FIFOs,
 //!   sockets, by their Unix mode) are refused, and so are encrypted entries;
 //! - names: relative, no `..`, no root or drive, no NUL, no empty component (the zip crate's
@@ -129,6 +132,121 @@ impl<R: Read> Read for Counted<'_, R> {
     }
 }
 
+/// Bytes the archive's central directory may take, per allowed entry, while the archive is
+/// opened (a project file's directory record is ~100–200 bytes), plus [`DIRECTORY_SEARCH`] for
+/// finding the end records (a comment can be 64 KiB).
+const DIRECTORY_BYTES_PER_ENTRY: u64 = 512;
+const DIRECTORY_SEARCH: u64 = 1 << 20;
+
+/// While the archive is opened, the zip crate keeps what it reads of the central directory in
+/// memory, before the entry count can be checked; this reader fails past `budget` bytes, until
+/// the budget is lifted (`u64::MAX`) for the entries' streams.
+struct Budgeted<R> {
+    inner: R,
+    left: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    tripped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl<R: Read> Read for Budgeted<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        use std::sync::atomic::Ordering;
+        let left = self.left.load(Ordering::SeqCst);
+        if left == u64::MAX {
+            return self.inner.read(buf);
+        }
+        let want = usize::try_from(left).unwrap_or(usize::MAX).min(buf.len());
+        if want == 0 && !buf.is_empty() {
+            self.tripped.store(true, Ordering::SeqCst);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the archive's directory is too large",
+            ));
+        }
+        let n = self.inner.read(buf.get_mut(..want).unwrap_or_default())?;
+        self.left.store(
+            left.saturating_sub(u64::try_from(n).unwrap_or(u64::MAX)),
+            Ordering::SeqCst,
+        );
+        Ok(n)
+    }
+}
+
+impl<R: Seek> Seek for Budgeted<R> {
+    fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+/// The little-endian `u64` at `at`, if `b` holds it.
+fn le64(b: &[u8], at: usize) -> Option<u64> {
+    let bytes = b.get(at..at.checked_add(8)?)?;
+    Some(u64::from_le_bytes(bytes.try_into().ok()?))
+}
+
+/// Reads `len` bytes at `start`.
+fn read_at<R: Read + Seek>(reader: &mut R, start: u64, len: u64) -> io::Result<Vec<u8>> {
+    reader.seek(io::SeekFrom::Start(start))?;
+    let mut buf = Vec::new();
+    reader.by_ref().take(len).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+/// The largest entry count declared by a zip64 end record the zip crate could pick: for each
+/// end-of-directory record of the archive's last 64 KiB with a zip64 locator just before it, each
+/// zip64 record between the locator's offset and the locator that ends at the locator. The crate
+/// reserves memory for that count before it reads an entry (bounded only by the file's size);
+/// a zip32 count is at most 65 535 and needs no check. Leaves the reader at the start.
+fn declared_zip64_entries<R: Read + Seek>(reader: &mut R) -> io::Result<u64> {
+    const EOCD: &[u8] = b"PK\x05\x06";
+    const LOCATOR: &[u8] = b"PK\x06\x07";
+    const EOCD64: &[u8] = b"PK\x06\x06";
+    /// Bytes of a zip64 end record up to its entry counts (they are at +24 and +32).
+    const COUNTS_END: usize = 40;
+    const CHUNK: u64 = 1 << 20;
+    let len = reader.seek(io::SeekFrom::End(0))?;
+    let tail_start = len.saturating_sub(22 + 0xffff + 20);
+    let tail = read_at(reader, tail_start, len - tail_start)?;
+    let mut most = 0u64;
+    for e in 20..tail.len() {
+        if tail.get(e..e + 4) != Some(EOCD) || tail.get(e - 20..e - 16) != Some(LOCATOR) {
+            continue;
+        }
+        let Some(offset) = le64(&tail, e - 20 + 8) else {
+            continue;
+        };
+        let locator = tail_start.saturating_add(u64::try_from(e - 20).unwrap_or(u64::MAX));
+        let mut start = offset;
+        while start < locator {
+            let end = start.saturating_add(CHUNK).min(locator);
+            let chunk = read_at(
+                reader,
+                start,
+                end.saturating_add(COUNTS_END as u64).min(locator) - start,
+            )?;
+            let candidates = usize::try_from(end - start)
+                .unwrap_or(usize::MAX)
+                .min(chunk.len());
+            for i in 0..candidates {
+                if chunk.get(i..i + 4) != Some(EOCD64) {
+                    continue;
+                }
+                let at = start.saturating_add(u64::try_from(i).unwrap_or(u64::MAX));
+                let ends_at_locator = le64(&chunk, i + 4)
+                    .and_then(|size| size.checked_add(12))
+                    .is_some_and(|size| Some(size) == locator.checked_sub(at));
+                if ends_at_locator {
+                    for field in [i + 24, i + 32] {
+                        most = most.max(le64(&chunk, field).unwrap_or(0));
+                    }
+                }
+            }
+            start = end;
+        }
+    }
+    reader.seek(io::SeekFrom::Start(0))?;
+    Ok(most)
+}
+
 /// Checks an entry name (see the module docs); returns it without a trailing `/`.
 fn clean_name(raw: &str) -> Result<String, String> {
     let trimmed = raw.strip_suffix('/').unwrap_or(raw);
@@ -152,7 +270,39 @@ where
     R: Read + Seek,
     F: FnMut(&Entry, &mut dyn Read) -> Result<(), String>,
 {
-    let mut archive = ZipArchive::new(reader).map_err(|e| ExtractError::Invalid(e.to_string()))?;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    let mut reader = reader;
+    let declared = declared_zip64_entries(&mut reader).map_err(|e| ExtractError::Invalid(e.to_string()))?;
+    if declared > u64::try_from(limits.max_entries).unwrap_or(u64::MAX) {
+        return Err(ExtractError::TooLarge(format!(
+            "the archive declares {declared} entries, more than the {} allowed",
+            limits.max_entries
+        )));
+    }
+    let budget = u64::try_from(limits.max_entries)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(DIRECTORY_BYTES_PER_ENTRY)
+        .saturating_add(DIRECTORY_SEARCH)
+        .min(u64::MAX - 1);
+    let left = std::sync::Arc::new(AtomicU64::new(budget));
+    let tripped = std::sync::Arc::new(AtomicBool::new(false));
+    let reader = Budgeted {
+        inner: reader,
+        left: std::sync::Arc::clone(&left),
+        tripped: std::sync::Arc::clone(&tripped),
+    };
+    let mut archive = ZipArchive::new(reader).map_err(|e| {
+        if tripped.load(Ordering::SeqCst) {
+            ExtractError::TooLarge(format!(
+                "the archive's directory is larger than {budget} bytes (for at most {} entries)",
+                limits.max_entries
+            ))
+        } else {
+            ExtractError::Invalid(e.to_string())
+        }
+    })?;
+    // the directory is read: the entries stream without a budget (their own caps apply)
+    left.store(u64::MAX, Ordering::SeqCst);
     let count = archive.len();
     if count > limits.max_entries {
         return Err(ExtractError::TooLarge(format!(
@@ -340,6 +490,72 @@ mod tests {
             ..loose
         };
         assert!(walk(&z2, &few).unwrap_err().to_string().contains("entries"));
+    }
+
+    #[test]
+    fn a_huge_directory_is_refused_before_it_is_read_whole() {
+        // within the entry cap, but names so long that the directory alone is megabytes: the zip
+        // crate would hold all of it in memory before any entry is checked (folders of 200
+        // characters, a name every platform takes)
+        let folders = vec!["x".repeat(200); 299].join("/");
+        let long: Vec<String> = (0..20).map(|i| format!("{i}/{folders}")).collect();
+        let entries: Vec<(&str, &[u8])> = long.iter().map(|n| (n.as_str(), &b"1"[..])).collect();
+        let z = zip_of(&entries);
+        let limits = ZipLimits {
+            max_entries: 30,
+            ..ZipLimits::default()
+        };
+        let e = walk(&z, &limits).unwrap_err();
+        assert!(matches!(e, ExtractError::TooLarge(_)), "{e:?}");
+        assert!(e.to_string().contains("directory"), "{e}");
+        // the same names fit when the cap allows that many entries' worth of directory
+        let roomy = ZipLimits {
+            max_entries: 30_000,
+            ..ZipLimits::default()
+        };
+        assert_eq!(walk(&z, &roomy).unwrap().len(), 20);
+    }
+
+    /// Junk, then a zip64 directory end declaring `count` entries of a directory that starts
+    /// with one real header record, its locator and the classic end record.
+    fn zip64_declaring(count: u64) -> Vec<u8> {
+        let mut z = vec![0u8; 64];
+        let cd = z.len() as u64;
+        z.extend_from_slice(b"PK\x01\x02");
+        z.resize(z.len() + 42 + 46 * count as usize, 0);
+        let eocd64 = z.len() as u64;
+        z.extend_from_slice(b"PK\x06\x06");
+        z.extend_from_slice(&44u64.to_le_bytes());
+        z.extend_from_slice(&[45, 0, 45, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        z.extend_from_slice(&count.to_le_bytes());
+        z.extend_from_slice(&count.to_le_bytes());
+        z.extend_from_slice(&(eocd64 - cd).to_le_bytes());
+        z.extend_from_slice(&cd.to_le_bytes());
+        z.extend_from_slice(b"PK\x06\x07");
+        z.extend_from_slice(&0u32.to_le_bytes());
+        z.extend_from_slice(&eocd64.to_le_bytes());
+        z.extend_from_slice(&1u32.to_le_bytes());
+        z.extend_from_slice(b"PK\x05\x06");
+        z.extend_from_slice(&[0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]);
+        z.extend_from_slice(&[0xff; 8]);
+        z.extend_from_slice(&[0, 0]);
+        z
+    }
+
+    #[test]
+    fn a_declared_count_past_the_cap_is_refused_before_the_archive_is_opened() {
+        // the zip crate reserves memory for every entry a zip64 end record declares (bounded
+        // only by the file's size) before it reads one: the count is checked first
+        let limits = ZipLimits {
+            max_entries: 10,
+            ..ZipLimits::default()
+        };
+        let e = walk(&zip64_declaring(100), &limits).unwrap_err();
+        assert!(matches!(e, ExtractError::TooLarge(_)), "{e:?}");
+        assert!(e.to_string().contains("declares 100 entries"), "{e}");
+        // within the cap, the same damaged archive is merely invalid
+        let e = walk(&zip64_declaring(5), &limits).unwrap_err();
+        assert!(matches!(e, ExtractError::Invalid(_)), "{e:?}");
     }
 
     #[test]

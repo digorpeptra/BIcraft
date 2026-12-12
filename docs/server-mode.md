@@ -187,8 +187,9 @@ images (read from the open package or project only; `image.add`, `image.set` and
 
 ## Wired into `bicraft-cli serve` (2026-10-26)
 
-`bicraft_mcp::http::new_session(dir, allow_network)` builds each workspace's session with
-`Session::server(ServerConfig::new(dir)?.allow_network(..))`: the workspace folder is the root,
+`HttpConfig::session(dir)` (`crates/mcp/src/http.rs`) builds each workspace's session with
+`Session::server(ServerConfig::new(dir)?.allow_network(..))` and the caps below: the workspace
+folder is the root,
 so tool paths are relative to it and two workspaces cannot reach each other's files. A
 workspace folder must really be the server root's direct child named exactly as the id
 (canonicalized: a link or junction named like a workspace that points to another workspace or
@@ -265,6 +266,27 @@ exports by writing into the workspace (`out`), so its exports are an editor's; D
 per-visual switch that turns Export data off is not documented in the public PBIR schemas or
 `docs/formats/`, so it is neither read nor written (the report-level `exportDataMode` is).
 
+## Caps (2026-12-11)
+
+`bicraft-cli serve` refuses work over three limits, each with an error that names the cap and the
+flag (security item 3 of `docs/web-deployment.md`):
+
+| Cap | Default | Flag | Over it |
+|---|---|---|---|
+| Memory: the process-wide limit of what BIcraft reserves (`bicraft_mem::set_limit`, docs/beyond-ram.md) | `BICRAFT_MEMORY_LIMIT` when set; else three quarters of the memory the system gives the process (the cgroup's `memory.max` in a container, else the machine's); else 4 GiB | `--memory-limit SIZE` (`6G`, `512M`) | a reservation past it fails as on any memory-limited run; `none` or `unlimited` are refused: a server always has a limit |
+| DAX query timeout: the longest `timeout_ms` of `dax.evaluate` (and the tools over it) | 120 s | `--max-dax-timeout SECS` (1 to 600) | ``"`timeout_ms` 600000 is over this server's cap of 120000 ms (bicraft-cli serve --max-dax-timeout); ask for 120000 or less"``; without `timeout_ms` a query gets the engine's default or the cap, whichever is shorter |
+| Batch length: the commands of one `batch` tool call | 500 | `--max-batch N` | the whole batch is refused before any step runs (`nothing ran: split it`) |
+
+The startup log says the three values and where the memory limit came from. The caps live in the
+session's `ServerConfig` (`max_dax_timeout_ms`, `max_batch_steps`; `ServerConfig::dax_timeout_cap`,
+`batch_cap`), so a local session (the CLI, stdio MCP) has none. The library's
+`HttpConfig::default()` caps DAX at the command's own maximum (600 s); `bicraft-cli serve` always
+sets its cap, 120 s unless `--max-dax-timeout` says otherwise. Tests:
+`server_caps_on_dax_timeouts_and_batches` (`crates/mcp/tests/http_viewer.rs`, over real sockets) and
+`server_caps_and_limits` (`apps/bicraft-cli/src/serve_cmd.rs`: flags, the memory limit's sources and
+refusals).
+
 ## Left for later lots
-- A memory budget mandatory in server mode, caps on DAX `timeout_ms` and batch length (security
-  item 3) are separate.
+
+- A per-identity share of the memory limit (today one caller's query can use the whole limit; the
+  query memory budget, `dax.memory`, bounds each query).

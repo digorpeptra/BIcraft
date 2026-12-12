@@ -21,6 +21,7 @@
 mod about;
 mod aggs_derive;
 mod analyze;
+mod auto_date;
 mod bookmarks;
 mod bound_values;
 mod builtin_visuals;
@@ -38,6 +39,7 @@ mod citest_rules;
 mod citest_spec;
 mod citest_yaml;
 mod clock;
+mod cloud_tokens;
 mod command_ui;
 mod commands;
 mod convert;
@@ -49,6 +51,7 @@ mod date_table_gen;
 mod dax_define;
 mod dax_queries;
 mod dax_rename;
+mod db2;
 mod desktop_defaults;
 mod desktop_open;
 mod diagram_layout;
@@ -85,6 +88,7 @@ mod mquery;
 mod mysql;
 mod obs;
 mod optimize;
+mod param_values;
 mod parameters;
 mod params;
 mod partition;
@@ -198,6 +202,7 @@ use serde_json::Value;
 
 pub use about::licenses_text;
 pub use bicraft_databricks::Token as DatabricksToken;
+pub use bicraft_db2::{Credential as Db2Credential, Password as Db2Password, Settings as Db2Settings};
 pub use bicraft_mysql::{
     Credential as MySqlCredential, Password as MySqlPassword, Settings as MySqlSettings,
 };
@@ -207,8 +212,10 @@ pub use bicraft_report::Report;
 pub use bicraft_snowflake::{Token as SnowflakeToken, token_from_env as snowflake_token_from_env};
 pub use bicraft_sqlserver::{Credential as SqlCredential, Password as SqlPassword, Settings as SqlSettings};
 pub use clock::{LocalClock, MAX_OFFSET_MINUTES, OffsetFn, local_clock, set_local_clock};
+pub use cloud_tokens::CloudTokens;
 pub use command_ui::{At, Caller, Kind, Menu, Need, Obj, Param, Place, Tab, UI_SHORTCUTS};
 pub use commands::COMMANDS;
+pub use db2::Db2Credentials;
 pub use desktop_open::{DESKTOP_EXTENSIONS, DesktopTarget, ExternalOpener, Opener, open_with_default_app};
 pub use export_data::{
     MAX_EXPORT_RETURN_BYTES, VIEW_EXPORTS, ViewExport, is_view_export, view_export_request,
@@ -229,7 +236,7 @@ pub use sandbox::{
     ServerPolicy, server_policy,
 };
 pub use shared::{SharedFn, runs_shared, shared_fn};
-pub use snapshot::{SNAPSHOT_VERSION, SnapshotLimits};
+pub use snapshot::{SNAPSHOT_VERSION, SnapshotLimits, SnapshotStamp};
 pub use source_settings::{PrivacyLevel, UserPrivacy};
 pub use sqlserver::SqlCredentials;
 pub use ui_lang::{SUPPORTED_LANGUAGES, UiLanguage};
@@ -313,6 +320,10 @@ pub struct Session {
     /// (`refresh.rs`). `None` (the default): `BICRAFT_SNOWFLAKE_TOKEN`, else the file
     /// `BICRAFT_SNOWFLAKE_TOKEN_FILE` names. Read once per refresh, at the first request; never stored.
     pub snowflake_token_source: Option<SnowflakeTokenSource>,
+    /// Snowflake and Databricks tokens by host for this session (`source.credentials {kind:
+    /// snowflake | databricks}`, `cloud_tokens.rs`), asked before `token_source` and
+    /// `snowflake_token_source`: in memory only, never saved, journaled or returned.
+    pub cloud_tokens: CloudTokens,
     /// Credentials of SQL Server sources for this session (`source.credentials`, `sqlserver.rs`):
     /// in memory only, never saved, journaled or returned.
     pub sql_credentials: SqlCredentials,
@@ -352,14 +363,20 @@ pub struct Session {
     /// Idle MySQL connections the session's connectors hand to each other
     /// (`bicraft_data::pool`), so the evaluations of one visual sign in once.
     pub(crate) mysql_pool: bicraft_mysql::Pool,
+    /// Credentials of IBM Db2 sources for this session (`source.credentials {kind: db2}`,
+    /// `db2.rs`): in memory only, never saved, journaled or returned.
+    pub db2_credentials: Db2Credentials,
+    /// How the Db2 connector connects; `None` (the default): [`Db2Settings::from_env`]
+    /// (`BICRAFT_DB2_CA_FILE`, `_TRUST_SERVER_CERTIFICATE`).
+    pub db2_settings: Option<Db2Settings>,
     /// Which DirectQuery tables' sources the session queries live (`view.set_direct_query`,
     /// `direct_query.rs`): in memory only, never saved or journaled.
     pub(crate) direct_query: direct_query::Settings,
     /// Tests: a fake Databricks warehouse the connector talks to instead of the real host.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fake-endpoints"))]
     pub(crate) test_endpoint: Option<refresh::TestEndpoint>,
     /// Tests: a fake Snowflake account (host, loopback base, settings).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fake-endpoints"))]
     pub(crate) snowflake_test_endpoint: Option<(String, String, bicraft_snowflake::Settings)>,
     /// The files `file.open` opened in this session, oldest first (cross-report drillthrough
     /// looks for target pages in them, `interact_cross.rs`).
@@ -398,6 +415,11 @@ pub struct Session {
     last_seq: u64,
     /// The last shared run ([`Session::execute_shared`]) and its order.
     last_shared: std::sync::Mutex<Option<(u64, LastCommand)>>,
+    /// This session among the process's sessions ([`Session::snapshot_stamp`]).
+    instance: snapshot::Instance,
+    /// The validations the last snapshot computed, for the state they were computed on
+    /// (`snapshot.rs`).
+    snapshot_validation: snapshot::ValidationCache,
 }
 
 /// What [`Session::execute`] ran last.
@@ -515,10 +537,12 @@ pub const READ_ONLY_COMMANDS: &[&str] = &[
     // CI gates: reads the open file, or opens `path` in a private session
     "project.test",
     "about.licenses",
+    "about.diagnostics",
     // data sources and environment profiles: listings and checks
     "sources.list",
     "env.list",
     "env.check",
+    "parameter.list",
     // auto-recovery: the listing of recoverable journals
     "recovery.list",
     // the Performance analyzer's recording is diagnostics, not the model, the report or the

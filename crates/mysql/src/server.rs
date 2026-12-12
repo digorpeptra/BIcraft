@@ -12,56 +12,15 @@ pub struct Server {
     pub port: u16,
 }
 
-fn host_ok(h: &str) -> bool {
-    !h.is_empty()
-        && h.len() <= 253
-        && h.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
-}
-
 /// Parses the server text.
 pub fn parse(text: &str) -> Result<Server, String> {
-    let t = text.trim();
-    let bad = || {
-        format!(
-            "`{}` is not a MySQL server (host or host:port)",
-            t.chars().take(80).collect::<String>()
-        )
-    };
-    let (host, port) = if let Some(rest) = t.strip_prefix('[') {
-        let (h, after) = rest.split_once(']').ok_or_else(bad)?;
-        match after {
-            "" => (h, None),
-            p => (h, Some(p.strip_prefix(':').ok_or_else(bad)?)),
-        }
-    } else if t.matches(':').count() > 1 {
-        (t, None)
-    } else {
-        match t.split_once(':') {
-            Some((h, p)) => (h, Some(p)),
-            None => (t, None),
-        }
-    };
-    if !host_ok(host) {
-        return Err(bad());
-    }
-    let port = match port {
-        None => DEFAULT_PORT,
-        Some(p) => p.trim().parse::<u16>().ok().filter(|p| *p > 0).ok_or_else(bad)?,
-    };
-    Ok(Server {
-        host: host.to_ascii_lowercase(),
-        port,
-    })
+    let (host, port) = bicraft_data::wire::host_port(text, "MySQL", DEFAULT_PORT)?;
+    Ok(Server { host, port })
 }
 
 /// The name credentials and privacy levels key a server by: `host:port`, lower case.
 pub fn key(text: &str) -> String {
-    match parse(text) {
-        Ok(s) if s.host.contains(':') => format!("[{}]:{}", s.host, s.port),
-        Ok(s) => format!("{}:{}", s.host, s.port),
-        Err(_) => text.trim().to_ascii_lowercase(),
-    }
+    bicraft_data::wire::host_key(text, DEFAULT_PORT)
 }
 
 #[cfg(test)]

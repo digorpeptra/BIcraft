@@ -263,6 +263,10 @@ pub struct ServerConfig {
     /// The same folder in plain form, for joining and messages.
     root: PathBuf,
     allow_network: bool,
+    /// The longest `timeout_ms` a DAX query may ask for (`None`: the command's own maximum).
+    max_dax_timeout_ms: Option<u64>,
+    /// The most commands a `batch` may hold (`None`: no cap).
+    max_batch_steps: Option<usize>,
 }
 
 impl ServerConfig {
@@ -281,7 +285,34 @@ impl ServerConfig {
             root: plain(&canonical),
             canonical,
             allow_network: false,
+            max_dax_timeout_ms: None,
+            max_batch_steps: None,
         })
+    }
+
+    /// Caps the `timeout_ms` of DAX queries (`dax.evaluate`): a longer one is refused, and the
+    /// default timeout is never above the cap (docs/server-mode.md, "Caps").
+    #[must_use]
+    pub fn max_dax_timeout_ms(mut self, ms: u64) -> Self {
+        self.max_dax_timeout_ms = Some(ms.max(1));
+        self
+    }
+
+    /// Caps the number of commands of one `batch` (the MCP tool refuses a longer one).
+    #[must_use]
+    pub fn max_batch_steps(mut self, n: usize) -> Self {
+        self.max_batch_steps = Some(n.max(1));
+        self
+    }
+
+    /// The cap on DAX `timeout_ms` ([`ServerConfig::max_dax_timeout_ms`]).
+    pub fn dax_timeout_cap(&self) -> Option<u64> {
+        self.max_dax_timeout_ms
+    }
+
+    /// The cap on a `batch`'s length ([`ServerConfig::max_batch_steps`]).
+    pub fn batch_cap(&self) -> Option<usize> {
+        self.max_batch_steps
     }
 
     /// Allows (or not) network access: the Databricks connector of `model.refresh`.

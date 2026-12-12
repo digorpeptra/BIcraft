@@ -194,7 +194,7 @@ pub fn ribbon_button(app: &mut App, ui: &mut Ui, cmds: &[&'static Cmd]) {
             let st = crate::ribbon::state(app, c.id);
             let b = ui
                 .add_enabled(st.is_ok(), egui::Button::new(c.text(l)))
-                .on_hover_text(c.tooltip(l, &st, app.caps().reserved_keys));
+                .on_hover_text(c.tooltip(l, &st, app.caps().reserved_keys, ui.ctx().os()));
             if b.clicked() {
                 picked = Some(c);
                 ui.close();

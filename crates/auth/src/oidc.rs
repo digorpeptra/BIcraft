@@ -7,6 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value};
 
+use crate::introspect::{Answer, IntrospectionConfig, Introspector};
 use crate::jwk::{self, Alg, Jwk};
 use crate::jwt::{self, JwtError, Parsed};
 use crate::{Identity, Secret, Source};
@@ -51,6 +52,8 @@ pub struct IssuerConfig {
     pub jwks_min_refetch_secs: u64,
     /// Listed in the protected resource metadata's `authorization_servers` (default true).
     pub advertise: bool,
+    /// Token introspection (RFC 7662) for this issuer's opaque access tokens (default none).
+    pub introspection: Option<IntrospectionConfig>,
 }
 
 impl IssuerConfig {
@@ -73,6 +76,7 @@ impl IssuerConfig {
             jwks_refresh_secs: 3600,
             jwks_min_refetch_secs: 30,
             advertise: true,
+            introspection: None,
         }
     }
 
@@ -110,6 +114,9 @@ impl IssuerConfig {
         }
         if self.leeway_secs > 300 {
             return Err(format!("OIDC issuer `{who}`: leeway_secs is at most 300"));
+        }
+        if let Some(i) = &self.introspection {
+            i.check(who)?;
         }
         Ok(())
     }
@@ -176,6 +183,8 @@ pub struct Issuer {
     cache: Mutex<KeyCache>,
     https: ureq::Agent,
     loopback: ureq::Agent,
+    /// The introspection client and its cache, when configured.
+    pub introspector: Option<Introspector>,
 }
 
 fn agent(https_only: bool) -> ureq::Agent {
@@ -197,6 +206,7 @@ impl Issuer {
                 jwks_uri: config.jwks_uri.clone(),
                 ..KeyCache::default()
             }),
+            introspector: config.introspection.clone().map(Introspector::new),
             config,
             https: agent(true),
             loopback: agent(false),
@@ -346,6 +356,40 @@ impl Issuer {
         }
         let leeway = i64::try_from(c.leeway_secs).unwrap_or(300);
         jwt::check_times(claims, now_secs(), leeway)?;
+        self.check_claims(claims, audiences)
+    }
+
+    /// An opaque token's identity through the issuer's introspection endpoint (RFC 7662): `None`
+    /// when the issuer has none. An active token's answer is checked like a JWT's claims: `iss`
+    /// when present, the times when `exp` is present, the audience and the required claims.
+    pub fn introspect(&self, token: &str, audiences: &[String]) -> Option<Result<Identity, JwtError>> {
+        let i = self.introspector.as_ref()?;
+        Some(match i.introspect(token) {
+            None => Err(JwtError::IntrospectionFailed),
+            Some(Answer::Inactive) => Err(JwtError::Inactive),
+            Some(Answer::Active(claims)) => {
+                let c = &self.config;
+                if claims
+                    .get("iss")
+                    .is_some_and(|v| v.as_str() != Some(c.issuer.as_str()))
+                {
+                    return Some(Err(JwtError::UnknownIssuer));
+                }
+                let leeway = i64::try_from(c.leeway_secs).unwrap_or(300);
+                if claims.contains_key("exp")
+                    && let Err(e) = jwt::check_times(&claims, now_secs(), leeway)
+                {
+                    return Some(Err(e));
+                }
+                self.check_claims(&claims, audiences)
+            }
+        })
+    }
+
+    /// The audience (one of `audiences`, or of the issuer's own list) and the required claims of
+    /// validated claims, then the identity they name.
+    fn check_claims(&self, claims: &Map<String, Value>, audiences: &[String]) -> Result<Identity, JwtError> {
+        let c = &self.config;
         let aud = jwt::audiences(claims);
         let accepted =
             |a: &str| c.audiences.iter().any(|x| x == a) || audiences.iter().any(|x| same_resource(x, a));

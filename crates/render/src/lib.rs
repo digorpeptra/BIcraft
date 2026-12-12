@@ -1517,6 +1517,8 @@ fn background_hit(cv: &mut Canvas, ctx: &Ctx<'_>, v: &Value, w: f32, h: f32) {
         shape: hits::HitShape::Rect { x: 0.0, y: 0.0, w, h },
         action,
         tip: Vec::new(),
+        tip_head: None,
+        tip_marks: Vec::new(),
         item: None,
     }));
 }

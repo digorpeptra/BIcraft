@@ -36,6 +36,7 @@ bicraft-mcp = { path = "../crates/mcp" }
 bicraft-sqlserver = { path = "../crates/sqlserver" }
 bicraft-postgres = { path = "../crates/postgres" }
 bicraft-mysql = { path = "../crates/mysql" }
+bicraft-db2 = { path = "../crates/db2" }
 bicraft-webdata = { path = "../crates/webdata" }
 bicraft-data = { path = "../crates/data" }
 bicraft-engine = { path = "../crates/engine" }
@@ -228,6 +229,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "db2_replies"
+path = "fuzz_targets/db2_replies.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "odata_payloads"
 path = "fuzz_targets/odata_payloads.rs"
 test = false
@@ -279,6 +287,20 @@ bench = false
 [[bin]]
 name = "databricks_answers"
 path = "fuzz_targets/databricks_answers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http_request"
+path = "fuzz_targets/http_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "zip_extract"
+path = "fuzz_targets/zip_extract.rs"
 test = false
 doc = false
 bench = false

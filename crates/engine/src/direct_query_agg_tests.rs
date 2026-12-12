@@ -1110,8 +1110,12 @@ mod postgres {
             );
         }
         for (name, expr) in [
-            // an `IF` per row is not sent to the source as a grouping (a bare `SUMX` of a column is)
-            ("Iterated", "SUMX(Orders, IF(Orders[QTY] >= 0, Orders[QTY]))"),
+            // an `ISBLANK` per row is not sent to the source as a grouping (a bare `SUMX` of a
+            // column is, and an `IF` of a comparison since 2026-12-09)
+            (
+                "Iterated",
+                "SUMX(Orders, IF(NOT ISBLANK(Orders[QTY]), Orders[QTY]))",
+            ),
             ("Distinct rows", "COUNTROWS(DISTINCT(Orders))"),
         ] {
             run(

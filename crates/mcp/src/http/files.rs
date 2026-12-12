@@ -47,7 +47,7 @@ use bicraft_http::{CopyError, Head, Status};
 use serde_json::{Value, json};
 
 use super::ops::{Reopen, TEMP_DIR, open_paths, touches_open};
-use super::{Done, Queued, Reject, State, new_session, valid_workspace_id, write_json};
+use super::{Done, Queued, Reject, State, valid_workspace_id, write_json};
 
 /// Error codes of the file routes (outside the JSON-RPC reserved range, like the endpoint's).
 pub const FILE_ERROR: i64 = -31010;
@@ -79,7 +79,7 @@ fn err(status: Status, message: impl AsRef<str>) -> Reject {
 
 /// Decodes `%XX` escapes; `None` for a broken escape, bytes that are not UTF-8, or control
 /// characters.
-fn percent_decode(raw: &str) -> Option<String> {
+pub(super) fn percent_decode(raw: &str) -> Option<String> {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0usize;
@@ -102,7 +102,7 @@ fn percent_decode(raw: &str) -> Option<String> {
 /// `/`-joined. `None` when it names the reserved temp folder. A rooted path (`/…`, `\…`) is kept
 /// as is, and `..` and the other refused classes stay in: the sandbox refuses them with its
 /// message.
-fn normalize(decoded: &str) -> Option<String> {
+pub(super) fn normalize(decoded: &str) -> Option<String> {
     if decoded.starts_with(['/', '\\']) {
         return Some(decoded.to_string());
     }
@@ -558,7 +558,10 @@ fn before_act(
     // the old session goes now (its file handles close before the rename)
     let revision = session.revision;
     let journal = session.recovery_config().cloned();
-    *session = new_session(ws, state.config.allow_network).map_err(|e| err(Status::InternalError, e))?;
+    *session = state
+        .config
+        .session(ws)
+        .map_err(|e| err(Status::InternalError, e))?;
     session.set_recovery(journal);
     // revisions keep going up: an `expected_revision` of the old session never matches
     session.revision = revision.saturating_add(1);
@@ -595,7 +598,7 @@ fn merge_into(
     let Some(reopen) = Reopen::of(session) else {
         return fail("the open file is not a workspace file".into());
     };
-    let mut fresh = match new_session(ws, state.config.allow_network) {
+    let mut fresh = match state.config.session(ws) {
         Ok(s) => s,
         Err(e) => return fail(e),
     };

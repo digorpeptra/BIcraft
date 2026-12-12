@@ -25,7 +25,7 @@ use crate::params::{allow, force as force_param, opt_bool, opt_str};
 use crate::refs::{check_field, field_text, same_field};
 use crate::report::{
     DISPLAY_OPTIONS, KNOWN_VISUAL_TYPES, MAX_FIELDS, MAX_SIZE, MAX_VISUAL_TYPE, check_coordinate, check_role,
-    check_size, opt_num, page_index, parts, report_ref, resolve_for_binding,
+    check_size, mentions, opt_num, page_index, parts, report_ref, resolve_for_binding,
 };
 
 /// Most pages one spec lists.
@@ -1271,19 +1271,6 @@ fn plan_fields(
         plan.warning(at, w);
     }
     Some(out)
-}
-
-/// Whether a JSON document mentions `text` as a string value anywhere (bounded depth).
-fn mentions(v: &Value, text: &str, depth: usize) -> bool {
-    if depth > 128 {
-        return false;
-    }
-    match v {
-        Value::String(s) => s == text,
-        Value::Array(a) => a.iter().any(|x| mentions(x, text, depth.saturating_add(1))),
-        Value::Object(o) => o.values().any(|x| mentions(x, text, depth.saturating_add(1))),
-        _ => false,
-    }
 }
 
 // ---------------------------------------------------------------------------------------------

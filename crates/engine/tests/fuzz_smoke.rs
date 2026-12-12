@@ -2,7 +2,9 @@
 //! M text, `.pqt`, the CDM `model.json` and a Dataflow's `queryMetadata.json` with its
 //! `mashup.pq` (`bicraft_engine::readers`), and the `import_readers` cargo-fuzz target's
 //! framing (docs/fuzzing.md). Seeds are the synthetic fixtures under
-//! `tests/fixtures/import-sources/` and ZIPs built here.
+//! `tests/fixtures/import-sources/` and ZIPs built here. Also the `zip_extract` target: an
+//! uploaded archive as `bicraft-cli serve` extracts it (the extractor under small caps, every
+//! name through the workspace sandbox).
 
 use bicraft_engine::readers::{Kind, read_bytes};
 
@@ -73,6 +75,97 @@ fn import_readers() {
         pick(5, &fixture("dataflow/queryMetadata.json"), &mashup),
     ];
     smoke::run("import_readers", &seeds, smoke::JSON_DICT, 3000, exercise);
+}
+
+/// The caps of a fuzzed extraction: small, but an entry can pass 1 MiB (the expansion check).
+const ZIP_LIMITS: bicraft_opc::ZipLimits = bicraft_opc::ZipLimits {
+    max_entries: 1000,
+    max_entry_bytes: 4 << 20,
+    max_total_bytes: 8 << 20,
+    max_ratio: 1000,
+};
+
+/// An uploaded archive as `bicraft-cli serve` extracts it (shared logic with the `zip_extract`
+/// cargo-fuzz target): every entry read to its end, every name plain, relative and resolved by
+/// the workspace sandbox inside `root`.
+fn extract(data: &[u8], root: &bicraft_engine::ServerConfig) {
+    let _ = bicraft_opc::for_each_zip_entry(std::io::Cursor::new(data), &ZIP_LIMITS, |entry, r| {
+        let name = entry.name.as_str();
+        assert!(
+            !name.is_empty() && !name.starts_with(['/', '\\']) && !name.contains('\0'),
+            "{name:?}"
+        );
+        assert!(
+            name.split(['/', '\\'])
+                .all(|p| !p.is_empty() && p != "." && p != ".." && !p.contains(':')),
+            "{name:?}"
+        );
+        if let Ok(p) = root.resolve(name) {
+            assert!(p.starts_with(root.root()), "{name:?} resolved to {}", p.display());
+        }
+        std::io::copy(r, &mut std::io::sink()).map_err(|e| e.to_string())?;
+        Ok(())
+    });
+}
+
+/// A damaged archive whose zip64 end record declares `count` entries (more than [`ZIP_LIMITS`]
+/// allows): the zip crate would reserve room for them all before reading one.
+fn zip64_declaring(count: u64) -> Vec<u8> {
+    let mut z = vec![0u8; 64];
+    let cd = z.len() as u64;
+    z.extend_from_slice(b"PK\x01\x02");
+    z.resize(z.len() + 42 + 46 * count as usize, 0);
+    let eocd64 = z.len() as u64;
+    z.extend_from_slice(b"PK\x06\x06");
+    z.extend_from_slice(&44u64.to_le_bytes());
+    z.extend_from_slice(&[45, 0, 45, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    z.extend_from_slice(&count.to_le_bytes());
+    z.extend_from_slice(&count.to_le_bytes());
+    z.extend_from_slice(&(eocd64 - cd).to_le_bytes());
+    z.extend_from_slice(&cd.to_le_bytes());
+    z.extend_from_slice(b"PK\x06\x07");
+    z.extend_from_slice(&0u32.to_le_bytes());
+    z.extend_from_slice(&eocd64.to_le_bytes());
+    z.extend_from_slice(&1u32.to_le_bytes());
+    z.extend_from_slice(b"PK\x05\x06");
+    z.extend_from_slice(&[0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]);
+    z.extend_from_slice(&[0xff; 8]);
+    z.extend_from_slice(&[0, 0]);
+    z
+}
+
+#[test]
+fn zip_extract() {
+    let dir = std::env::temp_dir().join(format!("bicraft-fuzz-smoke-zip-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = bicraft_engine::ServerConfig::new(&dir).unwrap();
+    let big: Vec<u8> = vec![b'x'; (1 << 20) + 4096];
+    let seeds = vec![
+        zip(&[
+            ("Sales.pbip", b"{\"version\":\"1.0\"}"),
+            ("Sales.Report/definition.pbir", b"{}"),
+            ("Sales.SemanticModel/definition/tables/T.tmdl", b"table T\n"),
+        ]),
+        zip(&[("big.bin", &big)]),
+        zip(&[("a/b/c.json", b"[]"), ("A/B/d.json", b"[]")]),
+        zip(&[]),
+        zip64_declaring(2000),
+    ];
+    let dict: &[&[u8]] = &[
+        b"PK\x03\x04",
+        b"PK\x01\x02",
+        b"PK\x05\x06",
+        b"PK\x06\x06",
+        b"PK\x06\x07",
+        b"../",
+        b"/",
+        b"\\",
+        b"C:",
+        b"\0",
+        b"\xff\xff\xff\xff",
+    ];
+    smoke::run("zip_extract", &seeds, dict, 3000, |data| extract(data, &root));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ------------------------------------------------------------------------------------------------

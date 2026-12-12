@@ -92,6 +92,10 @@ type ValuesKey = (ColId, Vec<u64>, RelKey, bool);
 /// [`Wanted`] grouping's fingerprint or 0).
 type ByGroupKey = (ColId, ColId, Vec<u64>, RelKey, u64);
 
+/// A grouping key of an aggregation ([`Engine::aggregate_storage`]): the column, the codes its
+/// filters allow, its grouping, and those filters.
+type AggKey = (ColId, Vec<u32>, Arc<Lut>, Vec<Filter>);
+
 /// Most bytes of one grouped distinct-values bitmap ([`Engine::values_by_group`]).
 const MAX_BY_GROUP_ENTRY: usize = 64 << 20;
 /// Most bytes of the grouped distinct-values bitmaps kept before they are emptied.
@@ -386,6 +390,90 @@ pub(super) struct VecPlan {
     entry: Arc<Entry>,
     /// Positions of the grouping columns the scan is keyed by.
     pos: Vec<usize>,
+}
+
+/// A group's value read from a held scan's sums and counts without building it
+/// ([`VecPlan::quick`]).
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Quick {
+    Blank,
+    /// Currency units (1/10 000).
+    Cur(i64),
+    Num(f64),
+}
+
+impl VecPlan {
+    /// The group of a combination of the grouping's codes (by position), as
+    /// [`Engine::vector_fill`] finds it; `None`: a code the columns do not hold (blank).
+    pub(super) fn group_of(&self, combo: &[u32]) -> Option<usize> {
+        let mut g = 0usize;
+        for (card, p) in self.entry.cards.iter().zip(&self.pos) {
+            let c = *combo.get(*p)? as usize;
+            if c >= (*card).max(1) {
+                return None;
+            }
+            g = g.checked_mul((*card).max(1))?.checked_add(c)?;
+        }
+        Some(g)
+    }
+
+    /// Whether its values are Currency ([`Quick::Cur`]).
+    pub(super) fn is_cur(&self) -> bool {
+        matches!(self.entry.acc, Acc::Cur { .. })
+    }
+
+    /// The value of group `g` (`None`: blank) as [`Engine::value_of`] gives it, when the scan
+    /// holds one number per group (sums, averages, row counts). `None` for any other
+    /// aggregation, an overflow or a NaN: the caller then builds the values with
+    /// [`Engine::vector_fill`], which reports what `value_of` reports.
+    pub(super) fn quick(&self, g: Option<usize>) -> Option<Quick> {
+        let Some(g) = g else {
+            return Some(Quick::Blank);
+        };
+        let at = |v: &[u64]| v.get(g).copied().unwrap_or(0);
+        match &self.entry.acc {
+            Acc::Rows(v) => Some(match at(v) {
+                0 => Quick::Blank,
+                n => Quick::Num(n as f64),
+            }),
+            Acc::Cur { sums, counts } => {
+                let count = at(counts);
+                if count == 0 {
+                    return Some(Quick::Blank);
+                }
+                let total = sums.get(g).copied().unwrap_or(0);
+                match self.agg {
+                    Agg::Avg => currency::div_round(total, i128::from(count)),
+                    _ => i64::try_from(total).ok(),
+                }
+                .map(Quick::Cur)
+            }
+            Acc::Int { sums, counts } => {
+                let count = at(counts);
+                if count == 0 {
+                    return Some(Quick::Blank);
+                }
+                let total = sums.get(g).copied().unwrap_or(0) as f64;
+                Some(Quick::Num(match self.agg {
+                    Agg::Avg => total / count as f64,
+                    _ => total,
+                }))
+            }
+            Acc::Float { sums, counts } => {
+                let count = at(counts);
+                if count == 0 {
+                    return Some(Quick::Blank);
+                }
+                let total = sums.get(g).copied().unwrap_or(0.0);
+                let x = match self.agg {
+                    Agg::Avg => total / count as f64,
+                    _ => total,
+                };
+                (!x.is_nan()).then_some(Quick::Num(x))
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -1615,17 +1703,19 @@ impl Engine<'_, '_> {
         let d = self.col(c)?;
         let reach = self.reach(fc, t)?;
         // the filters that become grouping columns (one code, or a set of codes of a column with
-        // few values: time intelligence, slicers), each with its filter; the rest is the base
-        let mut keys: Vec<(ColId, Vec<u32>, Arc<Lut>, Filter)> = Vec::new();
+        // few values: time intelligence, slicers), each with its filters; the rest is the base.
+        // Several such filters on one column (a visual filter on a grouping column, then a
+        // group's code) are one key of the codes they all allow: the filters are a conjunction,
+        // so the key is exact, and the group's code stays out of the base, which keeps one
+        // grouped scan for every group (G160)
+        let mut sets: Vec<(ColId, Vec<u32>, Vec<Filter>)> = Vec::new();
         let mut base: Vec<Filter> = Vec::new();
         for f in &fc.filters {
             if !reach.get(f.table).copied().unwrap_or(true) {
                 // a filter that does not reach the table changes nothing
                 continue;
             }
-            if let [g] = f.cols.as_slice()
-                && !keys.iter().any(|(k, _, _, _)| k == g)
-            {
+            if let [g] = f.cols.as_slice() {
                 let set: Option<Vec<u32>> = match &f.kind {
                     FKind::Code(x) => Some(vec![*x]),
                     FKind::Codes(a) if a.len() <= MAX_SET_CARD => Some(
@@ -1637,15 +1727,29 @@ impl Engine<'_, '_> {
                     ),
                     _ => None,
                 };
-                if let Some(set) = set
-                    && let Some(l) = self.group_lut(fc, t, *g)?
-                {
-                    let (l, set) = self.wanted_lut(*g, l, set);
-                    keys.push((*g, set, l, f.clone()));
+                if let Some(set) = set {
+                    match sets.iter_mut().find(|(k, _, _)| k == g) {
+                        Some((_, kept, fs)) => {
+                            // both ascending
+                            kept.retain(|code| set.binary_search(code).is_ok());
+                            fs.push(f.clone());
+                        }
+                        None => sets.push((*g, set, vec![f.clone()])),
+                    }
                     continue;
                 }
             }
             base.push(f.clone());
+        }
+        let mut keys: Vec<AggKey> = Vec::new();
+        for (g, set, fs) in sets {
+            match self.group_lut(fc, t, g)? {
+                Some(l) => {
+                    let (l, set) = self.wanted_lut(g, l, set);
+                    keys.push((g, set, l, fs));
+                }
+                None => base.extend(fs),
+            }
         }
         // a grouping too large for one scan, or too many groups to fold: its largest columns
         // go back to the base
@@ -1675,8 +1779,8 @@ impl Engine<'_, '_> {
             else {
                 return Ok(None);
             };
-            let (_, _, _, f) = keys.remove(i);
-            base.push(f);
+            let (_, _, _, fs) = keys.remove(i);
+            base.extend(fs);
         }
         let sets: Vec<Vec<u32>> = keys.iter().map(|(_, s, _, _)| s.clone()).collect();
         let luts: Vec<(ColId, Arc<Lut>)> = keys.into_iter().map(|(g, _, l, _)| (g, l)).collect();
@@ -2508,6 +2612,14 @@ impl Engine<'_, '_> {
             });
         }
         Ok(out)
+    }
+
+    /// The value of group `g` of `plan` (`None`: blank), as [`Engine::vector_fill`] gives it.
+    pub(super) fn plan_value(&mut self, plan: &VecPlan, g: Option<usize>) -> Result<V, Fail> {
+        match g {
+            None => Ok(V::Blank),
+            Some(g) => self.value_of(plan.agg, plan.c, &plan.d, &plan.entry, g),
+        }
     }
 
     /// [`Engine::vector_plan`] without its scan: what [`Engine::range_entry`] needs to compute it
@@ -4618,6 +4730,41 @@ impl Engine<'_, '_> {
                             Acc::Cur { sums, counts }
                         } else {
                             Acc::Int { sums, counts }
+                        }
+                    }
+                    // a value-encoded column by many groups: the sums of its data ids, routed
+                    // through the radix partitions (no id → code or value table per row)
+                    (Some((is_cur, _)), _, None, None)
+                        if range.is_none()
+                            && let Some((packed, a, b)) = d.codes.affine() =>
+                    {
+                        let (_states, routed) =
+                            self.grouped_scan_charge_in(&label, n, groups, 24, max_states)?;
+                        let first = bicraft_vertipaq::FIRST_DATA_ID;
+                        let r = scan::scan_groups_ids_within(&sel, &key, packed, 24, routed, |len| {
+                            scan::IdSums::new(len, scan::IdValues::Affine { first })
+                        })
+                        .ok_or_else(failed)?;
+                        let sums: Vec<i128> = r
+                            .sums
+                            .iter()
+                            .zip(&r.counts)
+                            .map(|(s, n)| {
+                                i128::from(a)
+                                    .saturating_mul(i128::from(*n))
+                                    .saturating_add(i128::from(b).saturating_mul(*s))
+                            })
+                            .collect();
+                        if *is_cur {
+                            Acc::Cur {
+                                sums,
+                                counts: r.counts,
+                            }
+                        } else {
+                            Acc::Int {
+                                sums,
+                                counts: r.counts,
+                            }
                         }
                     }
                     (Some((is_cur, per_code)), _, _, _) => {

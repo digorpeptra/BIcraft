@@ -431,6 +431,10 @@ pub struct File {
     pub page_rows: usize,
     /// A nested group (with one `INT32` child) written after the columns, to test the refusal.
     pub nested_group: Option<String>,
+    /// `created_by`, written when set.
+    pub created_by: Option<String>,
+    /// `key_value_metadata`, written when not empty.
+    pub key_value: Vec<(String, Option<String>)>,
 }
 
 impl Default for File {
@@ -448,6 +452,8 @@ impl File {
             group_rows: 1 << 20,
             page_rows: 1 << 20,
             nested_group: None,
+            created_by: None,
+            key_value: Vec::new(),
         }
     }
 
@@ -478,6 +484,16 @@ impl File {
 
     pub fn nested_group(mut self, name: &str) -> Self {
         self.nested_group = Some(name.into());
+        self
+    }
+
+    pub fn created_by(mut self, s: &str) -> Self {
+        self.created_by = Some(s.into());
+        self
+    }
+
+    pub fn key_value(mut self, key: &str, value: Option<&str>) -> Self {
+        self.key_value.push((key.into(), value.map(Into::into)));
         self
     }
 
@@ -772,6 +788,20 @@ impl File {
             w.i64(2, 0);
             w.i64(3, *n as i64);
             w.end();
+        }
+        if !self.key_value.is_empty() {
+            w.list(5, ty::STRUCT, self.key_value.len());
+            for (k, v) in &self.key_value {
+                w.begin();
+                w.bin(1, k.as_bytes());
+                if let Some(v) = v {
+                    w.bin(2, v.as_bytes());
+                }
+                w.end();
+            }
+        }
+        if let Some(s) = &self.created_by {
+            w.bin(6, s.as_bytes());
         }
         w.end();
         let meta = w.out;

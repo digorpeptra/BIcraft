@@ -38,8 +38,11 @@ egui_kittest = "0.38"
 # The speed tests' memory figures on Linux (speed_ui_tests.rs).
 bicraft-mem.workspace = true
 # Tests build real snapshots with an engine session (never a normal dependency: the crate builds
-# for wasm32; xtask/src/layers.rs enforces it).
-bicraft-engine.workspace = true
+# for wasm32; xtask/src/layers.rs enforces it). fake-endpoints: the Snowflake and Databricks
+# source tests talk to the fakes of testsupport/ (get_data_cloud_ui_tests.rs).
+bicraft-engine = { workspace = true, features = ["fake-endpoints"] }
+# gzip partitions of the fake Snowflake account (testsupport/fake_snowflake.rs; already in the tree)
+flate2.workspace = true
 # Builds the tests' own tiny `.pbiviz` packages (custom_visuals_ui_tests.rs).
 bicraft-opc.workspace = true
 # The local OAuth 2.0 provider of the sign-in tests (signin_ui_tests.rs).
@@ -50,6 +53,8 @@ bicraft-sqlserver = { workspace = true, features = ["fake-server"] }
 bicraft-postgres = { workspace = true, features = ["fake-server"] }
 # The scripted fake MySQL server of the MySQL source test (get_data_ui_tests.rs).
 bicraft-mysql = { workspace = true, features = ["fake-server"] }
+# The scripted fake DRDA server of the IBM Db2 source test (get_data_ui_tests.rs).
+bicraft-db2 = { workspace = true, features = ["fake-server"] }
 # The test HTTP server of the Web and OData source tests (get_data_ui_tests.rs).
 bicraft-webdata = { workspace = true, features = ["fake-server"] }
 # Reads the cmaps of the app's fonts (every character of the UI has a glyph).

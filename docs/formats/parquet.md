@@ -1,7 +1,8 @@
-# Parquet files (`Parquet.Document`, `crates/parquet`)
+# Parquet files (`Parquet.Document`, `Parquet.Metadata`, `crates/parquet`)
 
 Status (G21, 2026-12-02; large files G135, 2026-12-03): `Parquet.Document` runs over `bicraft-parquet`, BIcraft's reader of
-the flat subset described below. What it refuses is listed under *Refused*; nothing here has
+the flat subset described below. What it refuses is listed under *Refused*; `Parquet.Metadata` (G108,
+2026-12-12) gives the footer's metadata (*Metadata*); nothing here has
 been compared with Desktop yet (no Desktop round read a Parquet file).
 
 **Sources.** The Apache Parquet format specification (parquet.apache.org, *File Format*,
@@ -14,6 +15,9 @@ files, Azure Blob Storage and Azure Data Lake Storage Gen2; a streamed binary ma
 `Binary.Buffer`). Learn's M function reference has no `Parquet.Document` page (checked
 2026-12-02): it documents neither the options nor the M types of the columns, so the type table
 below is BIcraft's own choice, not yet compared with Desktop.
+Nor has it a `Parquet.Metadata` page (checked 2026-12-12: no page, and the *Accessing data*
+function list does not name it): Desktop's library gives only its arity (one argument,
+`m_signatures.json`), so the record's shape below follows the specification's `FileMetaData`.
 
 ## Reader choice
 
@@ -91,6 +95,31 @@ A date or timestamp outside years 1–9999 becomes an error in its cell; a time 
   `Parquet.Document(File.Contents(path))`, with no type step (the file types its columns).
 - Folding: none (a file).
 
+## Metadata
+
+`Parquet.Metadata(binary)` reads only the footer (`bicraft_parquet::metadata`), so a file whose
+columns `Parquet.Document` refuses (nested groups, repeated fields) still gives its metadata; a
+damaged footer is a catchable `DataFormat.Error`, an encrypted one an unsupported-source error.
+No Microsoft source names a field, so every name is the specification's (`FileMetaData` and its
+parts in `parquet.thrift`), our choice:
+
+| Field | Value |
+|---|---|
+| `version` | number |
+| `schema` | table of the schema's elements, depth first, the root first: `name`, `type` (null for a group), `type_length`, `repetition_type`, `num_children`, `converted_type`, `scale`, `precision`, `logical_type` |
+| `num_rows` | number |
+| `row_groups` | table: `columns` (a table of the group's column chunks: `file_path`, `type`, `encodings` and `path_in_schema` as lists of text, `codec`, `num_values`, `total_uncompressed_size`, `total_compressed_size`, `data_page_offset`, `dictionary_page_offset`), `total_byte_size`, `num_rows` |
+| `key_value_metadata` | table `key`, `value` (null for a key without a value) |
+| `created_by` | text, or null |
+
+An absent optional field is null. Enumerations are the specification's names (`INT64`,
+`OPTIONAL`, `UTF8`, `SNAPPY`, `PLAIN`); a value it does not name is its number as text. The
+`LogicalType` union is a record of its one member, whose value holds the member's fields
+(`[STRING = []]`, `[DECIMAL = [scale = 2, precision = 9]]`,
+`[TIMESTAMP = [isAdjustedToUTC = true, unit = "MILLIS"]]`): the `TimeUnit` union is given by its
+member's name. Fields the reader skips (statistics, page indexes, sort orders, column orders,
+encryption, bloom filters) are not given. Not compared with Desktop.
+
 ## Large files
 
 Since 2026-12-03 (G135, G136) a Parquet file is never read whole into memory:
@@ -150,7 +179,6 @@ Since 2026-12-03 (G135, G136) a Parquet file is never read whole into memory:
   a refresh (`load_m_chunked`, the column profile, the editor).
 - Folders: no combine of a folder's `.parquet` files in Get data (`Table.Combine` over
   `Parquet.Document(_)` written by hand runs).
-- `Parquet.Metadata` stays named and type-checked only.
 - The type mapping, the error texts and the options are BIcraft's; a Desktop round should
   compare them.
 
@@ -162,6 +190,6 @@ make test files: every type, encoding, codec and page version read back to the s
 (`every_encoding_codec_and_page_version_decodes_to_the_same_typed_columns`), the hostile-input
 sweep (`crates/parquet/tests/fuzz_smoke.rs`)
 and the `parquet_read` fuzz target ([fuzzing.md](../fuzzing.md)); the M side in
-`crates/data/src/m/tests_parquet.rs`, the fast path's values against the evaluator's and its row
+`crates/data/src/m/tests_parquet.rs`, `Parquet.Metadata` in `crates/data/src/m/tests_library_lot8.rs`, the fast path's values against the evaluator's and its row
 order across row groups in `crates/data/src/m/tests_large.rs`. No third-party Parquet file is in
 the repository.

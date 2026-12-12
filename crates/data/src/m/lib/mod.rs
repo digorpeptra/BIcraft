@@ -9,6 +9,7 @@ use std::rc::Rc;
 use super::eval::{Interp, title, whole};
 use super::value::{Facet, Func, Kind, MType, Native, Num, Record, Res, Table, Value, expr_err};
 
+pub(crate) mod arrow;
 pub(crate) mod binfmt;
 pub(crate) mod clock;
 pub(crate) mod cube;
@@ -23,8 +24,10 @@ pub(crate) mod list;
 pub(crate) mod list_more;
 pub(crate) mod misc;
 pub(crate) mod misc_more;
+pub(crate) mod native_query;
 pub(crate) mod number;
 pub(crate) mod parquet;
+pub(crate) mod parquet_meta;
 pub(crate) mod partition;
 pub(crate) mod profile;
 pub(crate) mod random;
@@ -98,6 +101,9 @@ pub(crate) fn table() -> HashMap<&'static str, &'static Builtin> {
         infer::FUNCS,
         webpage::FUNCS,
         parquet::FUNCS,
+        parquet_meta::FUNCS,
+        native_query::FUNCS,
+        arrow::FUNCS,
     ] {
         for f in group {
             m.insert(f.name, f);

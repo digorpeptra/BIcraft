@@ -11,10 +11,10 @@ exclude.workspace = true
 
 [features]
 # A scripted MySQL server on 127.0.0.1 for the tests of this crate and of the engine (src/fake.rs).
-fake-server = []
+fake-server = ["bicraft-data/fake-server"]
 
 [dependencies]
-bicraft-data.workspace = true
+bicraft-data = { workspace = true, features = ["tls"] }
 bicraft-env.workspace = true
 # TLS without an async runtime and without OpenSSL, configured as crates/postgres does: rustls
 # with ring and the bundled Mozilla roots. ring also gives the sign-in its SHA-1 and SHA-256.
@@ -22,7 +22,6 @@ bicraft-env.workspace = true
 # (webpki-roots); THIRD_PARTY_NOTICES.md.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 ring = "0.17"
-webpki-roots = "1"
 
 [dev-dependencies]
 bicraft-mysql = { path = ".", features = ["fake-server"] }

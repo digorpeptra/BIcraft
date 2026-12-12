@@ -1061,9 +1061,12 @@ fn tool_bar(app: &mut App, ui: &mut Ui, lenses: usize, act: &mut Act) {
                 .to_string(),
         };
         let r = widgets::primary(ui, l.t("Run", "Exécuter"), run_ok.is_ok() && !empty, &why);
-        if r.on_hover_text(l.t(
-            "Run the query (Ctrl+Enter, F5)",
-            "Exécuter la requête (Ctrl+Entrée, F5)",
+        if r.on_hover_text(crate::chord_label::label(
+            l.t(
+                "Run the query (Ctrl+Enter, F5)",
+                "Exécuter la requête (Ctrl+Entrée, F5)",
+            ),
+            ui.ctx().os(),
         ))
         .clicked()
         {
@@ -1389,9 +1392,12 @@ fn results_ui(app: &mut App, ui: &mut Ui, rect: Rect) {
     let Some(outcome) = tab.outcome.as_mut() else {
         if !tab.running {
             ui.label(
-                RichText::new(l.t(
-                    "Run the query to see its results here (Ctrl+Enter or F5).",
-                    "Exécutez la requête pour voir ses résultats ici (Ctrl+Entrée ou F5).",
+                RichText::new(crate::chord_label::label(
+                    l.t(
+                        "Run the query to see its results here (Ctrl+Enter or F5).",
+                        "Exécutez la requête pour voir ses résultats ici (Ctrl+Entrée ou F5).",
+                    ),
+                    ui.ctx().os(),
                 ))
                 .color(t.text_dim),
             );

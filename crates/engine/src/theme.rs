@@ -765,20 +765,24 @@ pub(crate) fn visual_format(v: &Visual, theme: Option<&Theme>) -> Value {
             o.insert(key.into(), x);
         }
     }
-    // Axis label sizes come from the visual only: Desktop 2.158 ignores a theme's axis
-    // `fontSize` (`*` and per-type `visualStyles` alike, docs/render.md).
-    for (key, object, props) in objects {
-        if !key.ends_with("_axis") {
-            continue;
-        }
-        let own = object_json(v, None, object, props).and_then(|x| x.get("font_size").cloned());
-        if let Some(Value::Object(ax)) = o.get_mut(key) {
-            match own {
-                Some(size) => {
-                    ax.insert("font_size".into(), size);
-                }
-                None => {
-                    ax.remove("font_size");
+    // Axis label sizes under a base theme come from the visual only: Desktop 2.158 ignored a
+    // theme's axis `fontSize` there (`*` and per-type `visualStyles` alike, docs/render.md).
+    // A custom theme without a base theme sets them: Desktop 2.160.1233.0 drew `*` categoryAxis
+    // and valueAxis sizes of 14 and 6 pt (2026-12-10, docs/formats/chart-labels.md).
+    if !theme.is_some_and(|t| t.classic) {
+        for (key, object, props) in objects {
+            if !key.ends_with("_axis") {
+                continue;
+            }
+            let own = object_json(v, None, object, props).and_then(|x| x.get("font_size").cloned());
+            if let Some(Value::Object(ax)) = o.get_mut(key) {
+                match own {
+                    Some(size) => {
+                        ax.insert("font_size".into(), size);
+                    }
+                    None => {
+                        ax.remove("font_size");
+                    }
                 }
             }
         }

@@ -11,7 +11,8 @@
 # README says how to pass Gatekeeper), each with the README, the MCP reference, BIcraft's Power BI
 # visuals, the licences and the notices. bicraft-<version>-windows-x64-portable.zip is the Windows
 # archive plus an empty `portable` file next to the programs (portable mode, docs/desktop.md).
-# SHA256SUMS lists every archive.
+# bicraft-<version>.cdx.json is the CycloneDX bill of materials of the two programs (`cargo xtask
+# sbom`). SHA256SUMS lists every archive and the bill of materials.
 name: Release
 
 on:
@@ -130,15 +131,30 @@ jobs:
     permissions:
       contents: write
     steps:
+      # the tree, for the bill of materials (checked out first: a checkout cleans the folder)
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TAG }}
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch, 2026-11-05
+        with:
+          toolchain: stable
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           merge-multiple: true
 
+      # CycloneDX bill of materials of the shipped binaries (docs/ci.md), dated by the tagged commit
+      - name: SBOM
+        run: |
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) \
+            cargo xtask sbom --out "dist/bicraft-${TAG#v}.cdx.json"
+
       - name: SHA256SUMS
         working-directory: dist
         run: |
-          sha256sum *.zip *.tar.gz | sort -k2 > SHA256SUMS
+          sha256sum *.zip *.tar.gz *.cdx.json | sort -k2 > SHA256SUMS
           cat SHA256SUMS
 
       - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
@@ -152,4 +168,5 @@ jobs:
           files: |
             dist/*.zip
             dist/*.tar.gz
+            dist/*.cdx.json
             dist/SHA256SUMS

@@ -13,7 +13,9 @@ integers and strings), *Connection Phase* (`Protocol::HandshakeV10`, `Protocol::
 *Authentication Methods* (`mysql_native_password`, `caching_sha2_password` and its *Caching_sha2
 authentication exchanges*), *Capabilities Flags*, *OK_Packet* (its status flags), *ERR_Packet*, *EOF_Packet*, `COM_PING`,
 *Text Protocol* (`COM_QUERY`, *Text Resultset*, `Protocol::ColumnDefinition41`, *Text Resultset
-Row*), `enum_field_types` and the column definition flags); the MySQL Reference Manual's *Data
+Row*), *Prepared Statements* (`COM_STMT_PREPARE` and its `COM_STMT_PREPARE_OK`, `COM_STMT_EXECUTE`,
+`COM_STMT_CLOSE`), *Binary Protocol Resultset* and *Binary Protocol Value*, `enum_field_types` and
+the column definition flags); the MySQL Reference Manual's *Data
 Types* chapter (the text form of each type), `INFORMATION_SCHEMA.TABLES`, identifier quoting,
 hexadecimal literals and character set introducers; Microsoft Learn's *Power Query MySQL
 database connector* page and the Power Query M reference page `MySQL.Database` (the function,
@@ -71,6 +73,7 @@ which is not installed on the test machine).
 | Collation | `utf8mb4_general_ci` (id 45): results come in UTF-8 |
 | Sign-in | the method the handshake names, then any `AuthSwitchRequest`: `mysql_native_password` (`SHA1(password) XOR SHA1(nonce + SHA1(SHA1(password)))`), `caching_sha2_password` (fast path `SHA256(password) XOR SHA256(SHA256(SHA256(password)) + nonce)`; after `0x01 0x04`, the full path, the password itself, sent only inside TLS), `sha256_password` and `mysql_clear_password` (the password, inside TLS only). Without TLS, the full path is refused with an explanation (the RSA exchange that protects it on plain connections is not implemented); other methods (Kerberos, LDAP SASL, PAM, …) are refused |
 | Queries | `COM_QUERY` (text protocol); the answer is read to its end: `OK_Packet`s, result sets (column count, `ColumnDefinition41`s, EOF, text rows, EOF) chained by `SERVER_MORE_RESULTS_EXISTS`, or an `ERR_Packet` |
+| Bound values | only a `Value.NativeQuery` with parameters, and the statements folded over it (since 2026-12-12): `COM_STMT_PREPARE` with the `?` text; its `COM_STMT_PREPARE_OK` (statement id, column and parameter counts, then their definitions, each list ending with an EOF) must count as many parameters as BIcraft binds, else the statement is closed and the query refused; `COM_STMT_EXECUTE` (no cursor, one iteration, the null bitmap, the types sent with the values: null `MYSQL_TYPE_NULL`, logical `TINY` 1 or 0, whole number up to 2^53 `LONGLONG`, other number `DOUBLE`, text `VAR_STRING` in utf8mb4, binary `BLOB`); the answer as above with binary rows; `COM_STMT_CLOSE` once the answer was read to its end (a server error included). A prepared statement holds one statement: a multi-statement query with parameters is the server's error |
 | Reuse | `COM_PING` before a connection of the session's pool is used again ([data-sources.md](data-sources.md) "MySQL", *Connections*) |
 | End | `COM_QUIT` when the connection is dropped |
 
@@ -83,13 +86,29 @@ holds the whole answer; a chunk the receiver refuses ends the read and the conne
 For a refresh each value is decoded from the packet into its column (`Source::fetch_columns`),
 one reused packet buffer for the whole answer.
 
+**Binary rows** (an execution's answer): `0x00`, a null bitmap of (columns + 9) / 8 bytes whose
+bits start at 2, then each value that is not null by its column type: `TINY` 1 byte, `SHORT` and
+`YEAR` 2, `LONG`, `INT24` and `FLOAT` 4, `LONGLONG` and `DOUBLE` 8 (little-endian, signed unless
+`UNSIGNED`); `DATE`, `DATETIME` and `TIMESTAMP` a length byte (0, 4, 7 or 11) then year (2
+bytes), month, day, hour, minute, second, microseconds (4 bytes); `TIME` a length byte (0, 8 or
+12) then the sign, days (4 bytes), hours, minutes, seconds, microseconds; every other known type a
+length-encoded string (decimals as digits, text, bytes, `BIT` big-endian). Each number, date and
+time is written in the text form a text row carries (a `FLOAT` in its shortest single-precision
+form, so `0.1` reads as the text row's `0.1`; the days of a `TIME` counted in its hours) and read
+by the text decoder, so both protocols give the same values and refuse the same ones. A column
+type without a known binary layout (one the text path would read as text) is refused with its
+code before any row is read; a value for a `NULL` column, a value cut short, a date or time of
+another length, more than 999,999 microseconds, a sign byte other than 0 or 1, or bytes after the
+last value are errors, and the connection is dropped.
+
 **Hostile answers.** A payload (its 16 MiB packets joined) is at most 512 MiB and a value
 256 MiB; every length and every sequence id is checked before it is used, and buffers grow only
 with bytes that arrived; a result over the evaluator's `max_rows` is an error; an answer out of
 order, cut short, a row with more values than columns, a column count outside 1–4096 or an
 invalid length-encoded integer is an error and the connection is dropped, never reused. The
-fuzz smoke test `mysql_packets` ([fuzzing.md](../fuzzing.md)) runs mutated handshakes, sign-ins
-and result sets through the parsers and every decoder.
+fuzz smoke test `mysql_packets` ([fuzzing.md](../fuzzing.md)) runs mutated handshakes, sign-ins,
+`COM_STMT_PREPARE_OK`s and result sets (text and binary rows) through the parsers and every
+decoder.
 
 ## Types
 
@@ -135,7 +154,10 @@ descending, M's order, so sorts carry no null clause. Identifiers are in backtic
 inside); constants are written so they read the same under any `sql_mode` (`ANSI_QUOTES`,
 `NO_BACKSLASH_ESCAPES`): numbers, `TRUE`/`FALSE`, `DATE 'YYYY-MM-DD'` (years 1–9999; another
 year is an error), text as `_utf8mb4 X'…'` (its UTF-8 bytes in hexadecimal). View native query
-shows that `SELECT`, or the `[Query=…]` text as written. `Value.NativeQuery` is not supported.
+shows that `SELECT`, or the `[Query=…]` text as written. `Value.NativeQuery` runs on the database;
+its parameters' markers become `?` and their values are bound to a prepared statement, never
+written into the text (2026-12-12; *Connection*, "Bound values"), so View native query shows the
+`?` ([data-sources.md](data-sources.md), *Native queries*).
 Desktop offers MySQL for import only (Learn's supported capabilities); BIcraft's DirectQuery (`view.set_direct_query
 {allow_connectors: ["mysql"]}`) runs on it too: visuals answered from folded groups give the values
 of the rows (an engine test against the fake server).
@@ -159,8 +181,11 @@ against the fake server (Desktop's navigation step loaded with every type, the v
 types at the source, one folded `SELECT` for the common steps, the listing, `ReturnSingleDatabase`
 and a multi-statement `[Query=…]`, every sign-in method with and without TLS and with
 authentication switches both ways, refused sign-ins and connections, server errors as M errors,
-row caps and hostile answers, since 2026-12-08 `sources_sharing_a_pool_sign_in_once`), the fuzz
-smoke test, 5 engine tests (credentials, Navigator,
+row caps and hostile answers, since 2026-12-08 `sources_sharing_a_pool_sign_in_once`; since
+2026-12-12 `native_query_parameters_are_bound_to_a_prepared_statement`,
+`binary_rows_decode_as_text_rows`, a table of every type read as text rows and as binary rows to
+the same values, and `hostile_binary_answers_are_errors`, with unit tests of the execution packet,
+binary rows and every binary value form), the fuzz smoke test, 5 engine tests (credentials, Navigator,
 preview, load, refresh, folding indicators, native query, privacy, refusals, DirectQuery groups,
 `mysql_visual_evaluations_sign_in_once`) and one Get data UI
 test. Seen failing first: asking for `LOCAL_FILES`, or sending the full-path password without
@@ -183,6 +208,9 @@ designed.
 
 The RSA public-key exchange of `caching_sha2_password` and `sha256_password` on unencrypted
 connections; `OldGuids` and `HierarchicalNavigation`; stored functions in the navigation table;
-text folding (it would need a collation the column's comparisons match); `Value.NativeQuery`;
+text folding (it would need a collation the column's comparisons match); prepared statements
+against a real server (the bound values, the binary rows and how a server reads a `BLOB`-typed
+value as bytes are tested against the fake server only); cursors and `COM_STMT_SEND_LONG_DATA`
+(a value goes in the execution's packets);
 MariaDB-specific sign-in methods (`ed25519`, `parsec`) and a test against MariaDB; compression;
 the error texts, the navigation shape and the type mapping against Desktop's connector.

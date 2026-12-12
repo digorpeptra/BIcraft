@@ -28,7 +28,7 @@ use std::sync::OnceLock;
 
 use bicraft_pbir::JsonSchema;
 use bicraft_report::{Report, Resource};
-use bicraft_visuals::PropType;
+use bicraft_visuals::{PropType, is_hex_color as is_color};
 use serde_json::{Map, Value, json};
 
 use crate::params::{allow, force, opt_bool, opt_str, str_param};
@@ -751,12 +751,6 @@ fn edit(
 // ---------------------------------------------------------------------------------------------
 // Parameter checks
 // ---------------------------------------------------------------------------------------------
-
-/// `#RGB`, `#RRGGBB` or `#RRGGBBAA` (the theme schema's color pattern).
-fn is_color(s: &str) -> bool {
-    s.strip_prefix('#')
-        .is_some_and(|h| matches!(h.len(), 3 | 6 | 8) && h.bytes().all(|b| b.is_ascii_hexdigit()))
-}
 
 const COLOR_HINT: &str = "a color such as \"#118DFF\" (#RGB, #RRGGBB or #RRGGBBAA)";
 

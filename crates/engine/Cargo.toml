@@ -11,6 +11,11 @@ exclude.workspace = true
 keywords = ["power-bi", "pbix", "pbip", "tmdl", "dax"]
 categories = ["parser-implementations", "development-tools"]
 
+[features]
+# Tests of other crates (the UI's): Session::fake_snowflake_endpoint and fake_databricks_endpoint
+# send a connector's requests for one host to a local fake (a loopback address only).
+fake-endpoints = []
+
 [dependencies]
 bicraft-env.workspace = true
 bicraft-mem.workspace = true
@@ -23,6 +28,7 @@ bicraft-databricks.workspace = true
 bicraft-snowflake.workspace = true
 bicraft-postgres.workspace = true
 bicraft-mysql.workspace = true
+bicraft-db2.workspace = true
 bicraft-sqlserver.workspace = true
 bicraft-webdata.workspace = true
 # the OAuth 2.0 sign-in of the connectors and where sign-ins are remembered (signin.rs)
@@ -75,6 +81,8 @@ bicraft-sqlserver = { workspace = true, features = ["fake-server"] }
 bicraft-postgres = { workspace = true, features = ["fake-server"] }
 # the scripted MySQL server of the MySQL connector tests
 bicraft-mysql = { workspace = true, features = ["fake-server"] }
+# the scripted DRDA server of the IBM Db2 connector tests
+bicraft-db2 = { workspace = true, features = ["fake-server"] }
 # the test HTTP server of the Web and OData connector tests
 bicraft-webdata = { workspace = true, features = ["fake-server"] }
 # the local OAuth 2.0 provider of the sign-in tests

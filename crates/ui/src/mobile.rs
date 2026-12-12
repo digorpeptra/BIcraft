@@ -447,9 +447,12 @@ fn menu(app: &mut App, ui: &mut Ui) {
     // the clipboard: a copy stays on its page, pasted or duplicated onto the phone canvas too
     let clip = app.canvas.clip.is_some() || app.shell.read_clipboard.is_some();
     let select_first = l.t("select a visual first", "sélectionnez d'abord un visuel");
-    let copy_first = l.t(
-        "copy visuals first (Ctrl+C)",
-        "copiez d'abord des visuels (Ctrl+C)",
+    let copy_first = crate::chord_label::label(
+        l.t(
+            "copy visuals first (Ctrl+C)",
+            "copiez d'abord des visuels (Ctrl+C)",
+        ),
+        ui.ctx().os(),
     );
     for (id, label, need) in [
         (
@@ -460,7 +463,7 @@ fn menu(app: &mut App, ui: &mut Ui) {
         (
             "visual.paste",
             l.t("Paste", "Coller"),
-            (!clip).then_some(copy_first),
+            (!clip).then_some(copy_first.as_str()),
         ),
         (
             "visual.duplicate",

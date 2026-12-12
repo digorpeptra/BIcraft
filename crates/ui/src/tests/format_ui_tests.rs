@@ -657,7 +657,12 @@ fn the_ribbon_format_button_opens_the_format_tab() {
             "{gone} is no ribbon button any more"
         );
     }
-    h.get_by_label("Format").click();
+    // the Visual tab's Format button, below the tab row's Format tab
+    h.get_all_by_label("Format")
+        .filter(|n| n.accesskit_node().role() == Role::Button)
+        .max_by(|a, b| a.rect().center().y.total_cmp(&b.rect().center().y))
+        .unwrap()
+        .click();
     steps(&mut h, 3);
     assert!(h.state().prefs.panes.build, "the Build pane opens");
     assert_eq!(h.state().panes.format.tab, Tab::Format);

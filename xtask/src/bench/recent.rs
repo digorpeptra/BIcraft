@@ -840,10 +840,11 @@ fn star_model(s: &mut Session, ctx: &Ctx, source: &str, magasin: bool) -> Result
         ("Total", "SUM(Ventes[Montant])"),
         ("Qte", "SUM(Ventes[Quantite])"),
         ("Lignes", "COUNTROWS(Ventes)"),
-        // not sent to the source (an `IF` per row): the fact's rows are read back
+        // not sent to the source (an `ISBLANK` per row; an `IF` of a comparison is sent since
+        // 2026-12-09): the fact's rows are read back
         (
             "Total rows",
-            "SUMX(Ventes, IF(Ventes[Quantite] >= 0, Ventes[Montant]))",
+            "SUMX(Ventes, IF(NOT ISBLANK(Ventes[Quantite]), Ventes[Montant]))",
         ),
         // sent as `SUM(Quantite * Montant)` in the `GROUP BY` (G141)
         ("Total SUMX", "SUMX(Ventes, Ventes[Quantite] * Ventes[Montant])"),
@@ -1018,8 +1019,8 @@ fn refresh(ctx: &Ctx, src: &str, runs: usize) -> Result<Value, String> {
 
 /// A DirectQuery table visual (`Produit[Categorie]`, a sum of `Ventes[Montant]`, a visual filter
 /// `Ventes[Quantite] >= 3`) read live from PostgreSQL: `grouped` with `[Total]` (`SUM`, sent to
-/// the server as a `GROUP BY`), `rows` with `[Total rows]` (the same value through an `IF` per row,
-/// which is not sent, so the fact's rows are read back and summed in BIcraft), `sumx` with
+/// the server as a `GROUP BY`), `rows` with `[Total rows]` (the same value through an `ISBLANK`
+/// per row, which is not sent, so the fact's rows are read back and summed in BIcraft), `sumx` with
 /// `[Total SUMX]` (`SUMX` of `Quantite * Montant`, sent as a `GROUP BY` since G141).
 fn direct_query(ctx: &Ctx, path: &str, runs: usize) -> Result<Value, String> {
     let measure = match path {

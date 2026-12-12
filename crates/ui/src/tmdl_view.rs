@@ -919,9 +919,12 @@ fn tool_bar(app: &mut App, ui: &mut Ui, act: &mut Act) {
                 .to_string(),
         };
         let r = widgets::primary(ui, l.t("Apply", "Appliquer"), apply_ok.is_ok() && !empty, &why);
-        if r.on_hover_text(l.t(
-            "Create or replace the script's objects in the model, in one step (Ctrl+Enter)",
-            "Créer ou remplacer les objets du script dans le modèle, en une étape (Ctrl+Entrée)",
+        if r.on_hover_text(crate::chord_label::label(
+            l.t(
+                "Create or replace the script's objects in the model, in one step (Ctrl+Enter)",
+                "Créer ou remplacer les objets du script dans le modèle, en une étape (Ctrl+Entrée)",
+            ),
+            ui.ctx().os(),
         ))
         .clicked()
         {

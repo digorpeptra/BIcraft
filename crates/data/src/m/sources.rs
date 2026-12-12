@@ -87,6 +87,7 @@ const FUNCTIONS: &[(&str, &[Role])] = &[
     ("Sql.Databases", &[Role::Server]),
     ("PostgreSQL.Database", &[Role::Server, Role::Database]),
     ("MySQL.Database", &[Role::Server, Role::Database]),
+    ("DB2.Database", &[Role::Server, Role::Database]),
     ("Oracle.Database", &[Role::Server]),
     ("Teradata.Database", &[Role::Server]),
     ("Sybase.Database", &[Role::Server, Role::Database]),

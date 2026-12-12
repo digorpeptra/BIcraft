@@ -11,10 +11,10 @@ exclude.workspace = true
 
 [features]
 # A scripted PostgreSQL server on 127.0.0.1 for the tests of this crate and of the engine (src/fake.rs).
-fake-server = []
+fake-server = ["bicraft-data/fake-server"]
 
 [dependencies]
-bicraft-data.workspace = true
+bicraft-data = { workspace = true, features = ["tls"] }
 bicraft-env.workspace = true
 bicraft-locale.workspace = true
 # TLS without an async runtime and without OpenSSL, configured as crates/sqlserver does: rustls
@@ -23,7 +23,6 @@ bicraft-locale.workspace = true
 # CDLA-Permissive-2.0 (webpki-roots); THIRD_PARTY_NOTICES.md.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 ring = "0.17"
-webpki-roots = "1"
 # SCRAM's base64 and the md5 password exchange; both already in the build (ureq, winauth).
 # MIT OR Apache-2.0; THIRD_PARTY_NOTICES.md.
 base64 = "0.22"

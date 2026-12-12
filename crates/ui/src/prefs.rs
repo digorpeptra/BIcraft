@@ -53,7 +53,16 @@ pub struct PrivacyLevel {
 
 impl PrivacyLevel {
     const LEVELS: [&'static str; 4] = ["none", "public", "organizational", "private"];
-    const KINDS: [&'static str; 5] = ["web", "sqlserver", "postgresql", "mysql", "file"];
+    const KINDS: [&'static str; 8] = [
+        "web",
+        "sqlserver",
+        "postgresql",
+        "mysql",
+        "db2",
+        "snowflake",
+        "databricks",
+        "file",
+    ];
 
     fn from_json(v: &Value) -> Option<PrivacyLevel> {
         let kind = v.get("kind")?.as_str()?;

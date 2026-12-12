@@ -2,7 +2,8 @@
 //! New calculation opens it without sending anything, a template fills the formula bar, Apply
 //! adds the calculation (its values in the window's visual matrix), a field's switch hides it,
 //! a calculation clicked is edited and Delete removes it; the palette's Edit visual
-//! calculation opens it on the calculation named.
+//! calculation opens it on the calculation named; a field of the list dragged onto the formula
+//! bar, or clicked, goes into the formula.
 
 use std::path::Path;
 
@@ -13,7 +14,7 @@ use serde_json::{Value, json};
 
 use super::backstage_tests::{engine_shell, steps};
 use super::harness;
-use super::panes_ui_tests::{select, visual_named};
+use super::panes_ui_tests::{center, drag, select, visual_named};
 use crate::App;
 use crate::ribbon::VisualSel;
 use crate::shell::Caps;
@@ -325,4 +326,39 @@ fn typing_previews_the_calculation_without_applying_it() {
     assert_eq!(sent(&h).len(), 1, "{:?}", sent(&h));
     let (_, values) = column(&table(&h, &sel), "Calculation");
     assert_eq!(values, vec![json!(50.0), json!(200.0), json!(500.0)]);
+}
+
+#[test]
+fn a_field_dragged_onto_the_formula_or_clicked_is_inserted() {
+    let mut h = open("en-US");
+    new_calculation(&mut h);
+    let expression = |h: &Harness<'_, App>| h.state().cmd.viscalc.clone().unwrap().expression;
+    h.state_mut().cmd.viscalc.as_mut().unwrap().expression = "RUNNINGSUM()".into();
+    steps(&mut h, 2);
+    // dropped before the text's first character: inserted there (the window recentres as the
+    // preview's note comes and goes: positions are read before each drag)
+    let spots = |h: &Harness<'_, App>| {
+        (
+            center(h, "Insert into the formula: Total"),
+            h.get_by_label("Formula").rect(),
+        )
+    };
+    let (field, bar) = spots(&h);
+    drag(&mut h, field, bar.left_top() + egui::vec2(3.0, 6.0));
+    assert_eq!(expression(&h), "[Total]RUNNINGSUM()");
+    // dropped past the end of the text: appended
+    let (field, bar) = spots(&h);
+    drag(&mut h, field, bar.right_center() - egui::vec2(10.0, 0.0));
+    assert_eq!(expression(&h), "[Total]RUNNINGSUM()[Total]");
+    // clicked: inserted at the formula's cursor, after the last insertion; by keyboard, Enter
+    // on the focused field does the same
+    click(&mut h, "Insert into the formula: Product");
+    assert_eq!(expression(&h), "[Total]RUNNINGSUM()[Total][Product]");
+    h.get_by_label("Insert into the formula: Total").focus();
+    steps(&mut h, 1);
+    h.key_press(egui::Key::Enter);
+    steps(&mut h, 2);
+    assert_eq!(expression(&h), "[Total]RUNNINGSUM()[Total][Product][Total]");
+    // only the text changed: no command but the live previews
+    assert_eq!(sent(&h), vec![]);
 }

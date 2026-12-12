@@ -187,6 +187,36 @@ target column and, in a row context of the base table only, follows the relation
 keep `variations` in the column's `extra`; PBIX metadata maps `Variation` rows to the same shape
 (see metadata-sqlitedb.md).
 
+### Auto date/time applied (G106)
+
+Sources: Microsoft Learn, "Auto date/time in Power BI Desktop" (which columns get a table, the
+table's columns, range and hierarchy, the option on and off); the table shape above; Power BI
+Desktop 2.160.1233.0 as a black box (2026-12-10, below).
+
+`model.set {auto_date_time}` sets the model annotation `__PBI_TimeIntelligenceEnabled` (`1` or
+`0`) and applies it in the same edit (`crates/engine/src/auto_date.rs`):
+
+| Rule | BIcraft |
+|---|---|
+| Columns | a `dateTime` column (not one annotated `UnderlyingDateTimeDataType = Time`) of a table whose partitions are all import (a partition without a mode takes the model's `defaultMode`), not the many side of a relationship other than one to an auto date table, without a variation yet; auto date tables and `DateTableTemplate_…` tables get none |
+| Table | `LocalDateTable_<guid>`, hidden, `showAsVariationsOnly`, annotation `__PBI_LocalDateTable = true`; partition `calculated`, `CALENDAR(DATE(YEAR(MIN('T'[C])), 1, 1), DATE(YEAR(MAX('T'[C])), 12, 31))`; columns `Date` (`calculatedTableColumn`, `PaddedDateTableDates`), `Year` (`YEAR([Date])`), `MonthNo`, `Month` (`FORMAT([Date], "MMMM")`, sorted by `MonthNo`), `QuarterNo` (`INT(([MonthNo] + 2) / 3)`), `Quarter` (`"Qtr " & [QuarterNo]`, sorted by `QuarterNo`), `Day`, all hidden, `summarizeBy: none`, with the data categories of the table above; hierarchy `Date Hierarchy` (Year, Quarter, Month, Day) |
+| Link | a relationship named by a GUID from the column to the table's `Date`, `joinOnDateBehavior: datePartOnly`; the column's variation `Variation`, `isDefault`, pointing to it and to `Date Hierarchy` |
+| On | every column the rules pick gets its table; while the option stays on, any later model edit or `table.import` that makes a column one the rules pick (a table loaded, a column added or retyped) adds its table in the same edit, as Desktop does when data loads |
+| Off | every auto date table, its relationships and the variations that point to one are removed (Learn: turning the option off removes them); refused while DAX uses one unless `force`, and visuals bound to them are reported as broken |
+
+Seen in Desktop 2.160.1233.0 (2026-12-10, `tools/packaging-oracle`): a PBIX and a PBIP (TMDL,
+with BIcraft's data snapshot) that BIcraft wrote from an Enter data table of three dates in 2023
+and 2024, auto date/time turned on with `model.set`, opened, and a card over the measure
+`MAX('Sales'[Order Date].[Day]) * 10 + MAX('Sales'[Order Date].[QuarterNo]) +
+COUNTROWS(VALUES('Sales'[Order Date].[Year])) * 100` showed 514 in both, the value BIcraft
+computes: Desktop's engine loaded the generated table and resolved the variation.
+
+Not done: Desktop's hidden `DateTableTemplate_<guid>` (the table the first-save check saw beside
+the local tables, docs/formats/tmdl.md) is not written: the local tables load without it. A column
+that leaves the rules after it got its table (made the many side of a relationship, retyped) keeps
+it; the table of a table marked as a date table is not removed. `model.refresh` does not add tables
+for columns a schema refresh retypes; a later edit or `model.set` does.
+
 ## Currency arithmetic
 
 Currency (`Fixed Decimal Number`, TMSL `decimal`) is a 64-bit integer of 1/10 000 units. Engine of

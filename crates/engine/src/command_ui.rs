@@ -24,8 +24,8 @@ use crate::sandbox::{Access, Effect};
 use crate::{Session, Source};
 
 /// A ribbon tab, in the order the tab row shows them. `File` is the backstage (Power BI
-/// Desktop's File menu); `Visual`, `Table` and `Measure` are contextual tabs that appear with a
-/// selection.
+/// Desktop's File menu); `Format`, `Visual`, `Table` and `Measure` are contextual tabs that appear
+/// with a selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Tab {
     File,
@@ -40,13 +40,15 @@ pub enum Tab {
     /// Desktop's Optimize tab: pausing visual queries, refreshing them, the query reduction
     /// presets (G60).
     Optimize,
+    /// Desktop's contextual Format tab: a visual's interactions and its arrangement on the page.
+    Format,
     Visual,
     Table,
     Measure,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 12] = [
+    pub const ALL: [Tab; 13] = [
         Tab::File,
         Tab::Home,
         Tab::Insert,
@@ -56,6 +58,7 @@ impl Tab {
         Tab::Analyze,
         Tab::View,
         Tab::Optimize,
+        Tab::Format,
         Tab::Visual,
         Tab::Table,
         Tab::Measure,
@@ -73,6 +76,7 @@ impl Tab {
             Tab::Analyze => "analyze",
             Tab::View => "view",
             Tab::Optimize => "optimize",
+            Tab::Format => "format",
             Tab::Visual => "visual",
             Tab::Table => "table",
             Tab::Measure => "measure",
@@ -91,6 +95,7 @@ impl Tab {
             Tab::Analyze => "Analyze",
             Tab::View => "View",
             Tab::Optimize => "Optimize",
+            Tab::Format => "Format",
             Tab::Visual => "Visual",
             Tab::Table => "Table",
             Tab::Measure => "Measure",
@@ -99,7 +104,7 @@ impl Tab {
 
     /// Whether the tab appears only with a selection (a visual, a table or column, a measure).
     pub fn contextual(self) -> bool {
-        matches!(self, Tab::Visual | Tab::Table | Tab::Measure)
+        matches!(self, Tab::Format | Tab::Visual | Tab::Table | Tab::Measure)
     }
 }
 

@@ -394,3 +394,84 @@ fn topn_variable_form_and_ties() {
     .unwrap();
     assert!(rows_of(&ties) > 2, "{ties}");
 }
+
+/// One group per customer (2,000 customers) read straight from the grouped scans, by shares on
+/// several threads, against the generic evaluator: Currency sums and averages, whole-number sums
+/// and row counts with many ties at the boundary (kept whole without a tie-breaker), customers a
+/// filter leaves blank (dropped), blank amounts and customers of dirty data, two grouping columns.
+#[test]
+fn topn_by_customer_read_from_the_scans_matches_the_generic_evaluator() {
+    let sc = |items: &str| format!("SUMMARIZECOLUMNS(Ventes[ClientKey], {items})");
+    let q = "\"Q\", SUM(Ventes[Quantite])";
+    let year = "TREATAS({2022}, Calendrier[Annee])";
+    let queries = [
+        format!(
+            "EVALUATE TOPN(501, {}, [CA], DESC, Ventes[ClientKey], ASC) ORDER BY [CA] DESC, Ventes[ClientKey]",
+            sc("\"CA\", [CA]")
+        ),
+        format!(
+            "EVALUATE TOPN(40, {}, [Q], DESC) ORDER BY [Q] DESC, Ventes[ClientKey]",
+            sc(q)
+        ),
+        format!(
+            "EVALUATE TOPN(40, {}, [Q], ASC, Ventes[ClientKey], DESC) ORDER BY [Q], Ventes[ClientKey] DESC",
+            sc(&format!("{q}, \"CA\", [CA]"))
+        ),
+        format!(
+            "EVALUATE TOPN(25, {}, [N], DESC) ORDER BY [N] DESC, Ventes[ClientKey]",
+            sc("\"N\", COUNTROWS(Ventes)")
+        ),
+        format!(
+            "EVALUATE TOPN(30, {}, [A], ASC, Ventes[ClientKey], ASC) ORDER BY [A], Ventes[ClientKey]",
+            sc("\"A\", AVERAGE(Ventes[Montant]), \"Moy\", AVERAGE(Ventes[Quantite])")
+        ),
+        format!(
+            "EVALUATE TOPN(30, {}, [Moy], DESC) ORDER BY [Moy] DESC, Ventes[ClientKey]",
+            sc("\"Moy\", AVERAGE(Ventes[Quantite])")
+        ),
+        // customers without a sale in 2022 are not in the grouping, in either direction
+        format!(
+            "EVALUATE TOPN(20, {}, [Q], ASC) ORDER BY [Q], Ventes[ClientKey]",
+            sc(&format!("{year}, {q}"))
+        ),
+        format!(
+            "EVALUATE TOPN(20, {}, [CA], DESC) ORDER BY [CA] DESC, Ventes[ClientKey]",
+            sc(&format!("{year}, \"CA\", [CA], {q}"))
+        ),
+        format!(
+            "EVALUATE TOPN(60, SUMMARIZECOLUMNS(Ventes[ClientKey], Magasin[Region], {q}), [Q], DESC, \
+             Magasin[Region], ASC) ORDER BY [Q] DESC, Magasin[Region], Ventes[ClientKey]"
+        ),
+    ];
+    bicraft_scan::set_threads(Some(8));
+    super::topn::TEST_PAR_ROWS.with(|c| c.set(Some(97)));
+    let quick = || super::topn::QUICK_TOPS.with(std::cell::Cell::get);
+    let n0 = quick();
+    let mut failures = Vec::new();
+    for dirty in [false, true] {
+        let mut s = star_with(20_000, dirty, true);
+        for q in &queries {
+            let reference = evaluate(&mut s, q, false);
+            for run in 0..2 {
+                let got = evaluate(&mut s, q, true);
+                match (&reference, &got) {
+                    (Ok(r), Ok(g)) if same(r, g) => {}
+                    (Err(a), Err(b)) if a == b => {}
+                    _ => failures.push(format!(
+                        "dirty {dirty}, {q} (run {run}):\n  reference {reference:?}\n  storage {got:?}"
+                    )),
+                }
+            }
+        }
+    }
+    super::topn::TEST_PAR_ROWS.with(|c| c.set(None));
+    bicraft_scan::set_threads(None);
+    assert!(
+        failures.is_empty(),
+        "{} differences:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+    // every query read its values from the scans (2 data sets, 2 runs each)
+    assert_eq!(quick() - n0, 2 * 2 * queries.len());
+}

@@ -137,6 +137,14 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value) -> Result<Value, St
     if opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case("mysql")) {
         return crate::mysql::source_credentials(s, p);
     }
+    if opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case("db2")) {
+        return crate::db2::source_credentials(s, p);
+    }
+    for kind in ["snowflake", "databricks"] {
+        if opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case(kind)) {
+            return crate::cloud_tokens::source_credentials(s, p, kind);
+        }
+    }
     allow(
         p,
         &["kind", "server", "authentication", "user", "password", "clear"],
@@ -145,7 +153,7 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value) -> Result<Value, St
         k if k.eq_ignore_ascii_case("sqlserver") => {}
         k => {
             return Err(format!(
-                "unknown `kind` `{k}` (expected sqlserver, postgresql, mysql, web, odata or sharepoint)"
+                "unknown `kind` `{k}` (expected sqlserver, postgresql, mysql, db2, snowflake, databricks, web, odata or sharepoint)"
             ));
         }
     }

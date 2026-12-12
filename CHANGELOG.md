@@ -10,6 +10,85 @@ files.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-12
+
+Sixth public release: viewer, editor and owner access on the server with browser sign-in, a
+security review and load tests; an IBM Db2 connector; native database queries and more of the
+Power Query library; visual calculations checked against the engine on charts and matrices;
+auto date/time applied. Archives for Windows x64 (installed and portable), Linux x64 and macOS
+(Apple silicon and Intel, unsigned and not notarized), with `SHA256SUMS` and, new, a CycloneDX
+bill of materials. Figures are BIcraft's own, on its own test machines, indicative.
+
+### Added
+
+- **Server access levels and sign-in**: `bicraft-cli serve` grants each workspace reader, editor
+  or owner access; the viewer has a browser sign-in with logout, and an owner can end every
+  login of the workspace. Viewer logins can be kept across restarts (`--viewer-logins-dir`), the
+  tokens file is reloaded while the server runs, opaque tokens can be checked by token
+  introspection (RFC 7662), and rate limits answer 429 with `Retry-After`
+  ([docs/auth.md](docs/auth.md), [docs/server-mode.md](docs/server-mode.md)).
+- **Server caps and load tests**: a mandatory memory limit, caps on DAX query time and batch
+  size, `--max-connections` and `--max-connections-per-address` (Helm values too), and
+  `cargo xtask load`, which runs N clients against a server and reports throughput, latency
+  percentiles, refusals by cap and peak memory ([docs/web-deployment.md](docs/web-deployment.md#load-tests)).
+- **IBM Db2 connector**: `DB2.Database(server, database, options)` over DRDA with TLS and a user
+  id and password, query folding to Db2's SQL and the table listing for Linux/UNIX/Windows, z/OS
+  and i; tested against a fake Db2 server of BIcraft's own only (G21, [docs/formats/db2.md](docs/formats/db2.md)).
+- **Native queries**: `Value.NativeQuery` runs native SQL on SQL Server, PostgreSQL, MySQL,
+  Snowflake and Databricks, with parameters bound (SQL Server as declared variables, PostgreSQL
+  and MySQL through prepared statements, Snowflake and Databricks as bound parameters) and
+  `EnableFolding` on SQL Server, PostgreSQL and MySQL (G108).
+- **More of the Power Query library**: `Arrow.Document`, `Arrow.FromBinary` and `Arrow.ToBinary`
+  (Arrow IPC files and streams), `Parquet.Metadata`, `Tables.GetRelationships` with the foreign
+  keys of SQL Server, PostgreSQL and MySQL tables, and clear refusals for `Excel.CurrentWorkbook`,
+  `Table.FilterWithDataTable` and `SqlExpression.*`; 347 library functions are still missing by
+  name (G108).
+- **Get data**: Snowflake, Databricks and XML entries, the token of a cloud source kept for the
+  session by host (G58).
+- **Edit parameters** (Home › Transform data's menu, `parameter.list`, `parameter.set`); the
+  Data pane's menus delete from the model, add a column and mark a date table; a page can be set
+  as the report's landing page (`page.set_landing`); File › Info copies diagnostics without paths
+  or names (`about.diagnostics`) (G127, G129, G132).
+- **A contextual Format tab** before Visual when a visual is selected, with its Interactions and
+  Arrange groups.
+- **Bill of materials**: `cargo xtask sbom` writes a CycloneDX 1.5 SBOM of `bicraft` and
+  `bicraft-cli`; each release attaches it ([docs/ci.md](docs/ci.md)).
+- **Fuzzing of the server**: `http_request` and `zip_extract` cargo-fuzz targets with smoke tests
+  ([docs/fuzzing.md](docs/fuzzing.md)).
+
+### Changed
+
+- **Auto date/time is applied**, not only written: `model.set {auto_date_time}` adds a hidden
+  date table for each qualifying date column and follows edits, as the option does in Desktop
+  (G106).
+- **Visual calculations agree with the engine** on tables, matrices (subtotal and total rows
+  included), column and line charts, legends and small multiples: 1,348 recorded cells; a reset
+  combined with `ORDERBY` or `PARTITIONBY` is refused with a reason, as documented (G71).
+- **DirectQuery iterators** with `||`, `NOT`, `IF` and `SWITCH` bodies, `DIVIDE`, division by a
+  column and Currency arithmetic are computed by PostgreSQL, MySQL, Snowflake, SQL Server and
+  Databricks in the visual's grouped query (G141).
+- **Faster server**: the viewer answers an unchanged view from its kept snapshot (at 8 clients,
+  1,553 requests/s against 534, measured on a 4-core test machine), and connections no longer
+  wait for a 15 ms accept poll.
+- **Faster ranking and filters**: a `TOPN` over `SUMMARIZECOLUMNS` ranked by a sum, an average or
+  a row count builds only its candidates' values (G31); every filter on one column becomes one
+  grouping key, so a filtered visual no longer scans an aggregation once per group (G160).
+- **French templates** write a `fr-FR` model; template axes and labels follow Desktop more
+  closely (G146, G156).
+- **macOS shortcut labels** read ⌘, ⌥, ⇧ and ⌃ in tooltips, the command palette and the shortcut
+  list (G133).
+
+### Fixed
+
+- **Server hardening** (security review of 2026-12-11): header values with control characters are
+  refused; per-address caps count an IPv6 client by its /64; a browser login made with an API
+  token ends with that token; a ZIP upload's directory and declared entry count are checked
+  before the archive is opened, so a crafted upload can no longer use far more memory than its
+  size; viewer reads no longer take the tool-call queue's places.
+- **Joins without a column list**: a folded SQL Server, Snowflake or Databricks query with joins
+  and no column list selects each joined column once (G10).
+- **Data view**: clicking a column header of an empty table selects nothing instead of failing.
+
 ## [0.5.0] - 2026-12-09
 
 Fifth public release: faster loads from Parquet files and databases, DirectQuery visuals
@@ -438,7 +517,8 @@ Archives for Windows x64 and Linux x64 (glibc 2.35 or newer) with `SHA256SUMS`.
 - Many details still to be compared with Power BI Desktop ([docs/gaps.md](docs/gaps.md)).
 - The binaries are not code-signed.
 
-[Unreleased]: https://github.com/digorpeptra/BIcraft/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/digorpeptra/BIcraft/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.6.0
 [0.5.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.5.0
 [0.4.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.4.0
 [0.3.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.3.0

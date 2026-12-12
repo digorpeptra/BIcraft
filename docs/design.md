@@ -217,9 +217,10 @@ under the OS title bar, as DeckCraft on Windows and Linux):
 - **Tab row** (DeckCraft `ribbon::show`): the tabs of the engine's command registry
   ([commands-ui.md](commands-ui.md), ROADMAP M11): File (the Backstage), Home, Insert, Report, Model,
   Design, Analyze, View, Optimize, then contextual tabs in `contextual` colour that appear with a selection (a
-  visual selected on the canvas → **Visual**; a table or column in the Model view → **Table**; a
+  visual selected on the canvas → **Format** (Interactions, Arrange) then **Visual**, Desktop's
+  order of its Format and Data/Drill tabs; a table or column in the Model view → **Table**; a
   measure → **Measure**; a table in the Data view → **Table**, its Table tools, with the Column
-  tools when a column is selected). Insert, Report, Design and Visual show the Report view, Measure
+  tools when a column is selected). Insert, Report, Design, Format and Visual show the Report view, Measure
   the Model view (Table keeps the view it appeared in); the Validation view is Analyze's; Home,
   Modeling, Analyze, View and Optimize keep the view shown; the view rail shows the Data view (G127).
   The active tab is semibold with a 3 px `accent` underline (width − 20); hover is a rounded
@@ -420,10 +421,10 @@ Pill states (header and status bar):
 
 ### Edit interactions (M11.15)
 
-Desktop's "Edit interactions" is on its Format tab; here it is on the contextual **Visual** tab,
-Interactions group, next to **Interaction settings** (`report.settings`). The button is a toggle:
+"Edit interactions" is on the contextual **Format** tab, as in Desktop, Interactions group, next
+to **Interaction settings** (`report.settings`). The button is a toggle:
 kept pressed (`selected` fill, `toggled` in the accessibility tree) while the mode is on. The
-Visual tab stays shown while the mode is on, even with nothing selected, so the button can turn
+Format tab stays shown while the mode is on, even with nothing selected, so the button can turn
 it off; Escape turns it off too (the source stays selected). Readers get the button greyed with
 the reason. The palette's `page.interactions` still opens the generic form.
 
@@ -523,7 +524,7 @@ Built in `crates/ui` and used by both shells, identically:
 | `format_pane.rs` | the Build pane's sub-tabs (30 × 26 icon tabs, `chart` and `format`, a 3 px `accent` underline on the shown one) and its **Format visual** tab: Visual / General group tabs (12 pt, 2 px `accent` underline), the search box, cards in a 1 px `card_border` frame with radius 6 (the pane section header, a 36 × 18 switch on `accent` when on, `field_bg` when off), 12 pt semibold sub-headers with their switch, property rows (11 pt name, the control right-aligned), colour swatches 40 × 20 with a popup grid of 18 px theme swatches and a hex box, Reset to default in small `accent` text; the Visual group's cards and rows are built from the `bicraft_visuals` catalog for the selected type (`ObjSpec`/`Row`), each row an object property written by `visual.format` |
 | `panes.rs` | the Report view's right task panes: **Build** (the visual type gallery and one well per data role) and **Data** (search, hidden toggle, the model's tables, columns, measures with the `calculator` icon, hierarchies with their levels, display folders); drag and drop between them and onto the canvas |
 | `filters_pane.rs` | the Report view's **Filters** pane (left of Build): filters on this visual, on this page and on all pages; basic, advanced and top N cards; drop a field on a section to add a card |
-| `interactions.rs` | the Edit interactions mode: the Visual tab's toggle, Escape, an icon strip (Filter, Highlight, None) over every target of the selected source, the marked mode (rule or default), one `page.interactions` rule per click |
+| `interactions.rs` | the Edit interactions mode: the Format tab's toggle, Escape, an icon strip (Filter, Highlight, None) over every target of the selected source, the marked mode (rule or default), one `page.interactions` rule per click |
 | `formula.rs`, `dax_text.rs` | the DAX formula bar under the ribbon: `Name = <DAX>` with the `syn_*` colours, ✗ and ✓, the home table and format, the chevron; autocomplete, signature help, the live check's underline and message |
 | `canvas.rs` | canvas editing: the selection of one or several visuals (`ring` outlines), the eight 8 pt resize handles of their rectangle (`handle_fill`, `handle_stroke`), a drag's ghost outlines (`ring` at 14 % over the page, 1.5 px `ring`), dashed 1 px smart guides in `guide`, the rubber band (the same fill, 1 px `ring`), the 8 px grid's dots in `border` with View › Gridlines (drawn by the renderer under the visuals), the position and size in the status bar in `text`; the Arrange menus (Align, Layer order), View › Page view and the View tab's Page options (Gridlines, Snap to grid, Smart guides, Lock objects); the clipboard |
 | `data_view.rs` | the Data view (Desktop's table view): the grid (22 px rows on `card`, the report surface, without stripes, a 1 px `separator` line under each row and between columns, the 28 px header on `chrome` with the type tag in `text_dim` 10.5, the name in semibold 12, the menu arrow, the sort triangle or the `filter` icon in `accent_text`, a selected column on `selected`, selected cells on `accent_soft`, numbers right-aligned in `text`, `…` in `text_faint` for rows not read yet); the 240 px Data pane on `chrome` (tables, the shown table's columns, queries; 22 px rows with their icon); the header's menu (a popup frame: sort, clear, the values' checklist, OK / Cancel); the Column tools on the Table tab (labelled pickers 150 px, New column and New measure big buttons) |

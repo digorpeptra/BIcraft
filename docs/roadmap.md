@@ -52,10 +52,10 @@ proposal for the maintainers, who decide what a release holds. Ranked:
 | 3 | Connectors on real servers: SQL Server with a real domain and Kerberos, Web, OData and SharePoint on a real tenant, the privacy firewall compared, Databricks on a real workspace | G68, G69 (P1), G21 | 20–60 | Data sources and refresh | accounts on real servers |
 | 4 | DirectQuery compared with Desktop; more visual shapes grouped at the source | G10 (P1) | 3–10 | DAX and M engine; Data sources | a Desktop session |
 | 5 | Reader states observed in Desktop: drill mode, header icons, matrix expansion, saved drill state; highlights compared | G51 (P1), G29 | 15–45 | Features (viewer) | a Desktop session |
-| 6 | Options that change results: auto date/time, privacy levels, relationships on load applied | G106 | 3–10 | DAX and M engine; File formats | |
+| 6 | Options that change results: relationships on load applied (auto date/time and privacy levels are) | G106 | 3–10 | DAX and M engine; File formats | |
 | 7 | Power Query interoperability: the generated M and the group order opened in Desktop's editor; schema-only, data-only and per-query refresh | G67, G130 | 20–60 | Data sources; File formats | a Desktop session |
 | 8 | More connectors by weight: MySQL, Oracle, ODBC, Parquet and PDF files first | G21 | 30–60 | Data sources and refresh | test servers |
-| 9 | DAX leftovers: visual calculations beyond tables and matrices, several roles' blank rows | G71, G65 | 25–70 | DAX and M engine | |
+| 9 | DAX leftovers: visual calculations compared with Desktop's drawing, several roles' blank rows | G71, G65 | 20–55 | DAX and M engine | |
 | 10 | Model and page authoring left: field parameter and group forms Desktop writes, page duplicate compared | G64, G75, G129 | 10–40 | Features | a Desktop session |
 | 11 | The current Desktop release checked for written files | G17 | 3–10 | File formats and round trip | a Desktop session |
 | 12 | macOS built and tested on GitHub's runners (AGENTS.md §5); the Linux desktop app in a full session | — | 5–15 | Platforms | |

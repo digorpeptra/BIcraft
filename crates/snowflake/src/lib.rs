@@ -37,8 +37,10 @@ use std::time::Duration;
 
 pub use api::{Executed, read_answer};
 use bicraft_data::connect::{
-    Arg, ConnectError, ConnectErrorKind, Connector, NavEntry, RemoteColumn, RemoteQuery, RemoteRows, Source,
+    Arg, ConnectError, ConnectErrorKind, Connector, NativeQuery, NavEntry, RemoteColumn, RemoteQuery,
+    RemoteRows, Source,
 };
+use bicraft_data::remote_sql::{self, TestEndpoint};
 
 /// The environment variable the engine reads the token from.
 pub const TOKEN_ENV: &str = "BICRAFT_SNOWFLAKE_TOKEN";
@@ -96,34 +98,12 @@ pub fn token_from_env() -> Result<Token, String> {
 /// console prompt, … (`Err`: why there is none, shown to the user).
 pub type TokenProvider = Arc<dyn Fn() -> Result<Token, String> + Send + Sync>;
 
+/// Tokens kept for one account host (the session's `source.credentials`), asked at each request
+/// before the [`TokenProvider`]: `None` for a host without one.
+pub type HostTokens = bicraft_data::remote_sql::HostTokens<Token>;
+
 /// The token, fetched once from its provider and shared by every client of a connector.
-#[derive(Clone)]
-pub(crate) struct TokenCell {
-    provider: TokenProvider,
-    value: Arc<Mutex<Option<Result<Token, String>>>>,
-}
-
-impl TokenCell {
-    fn get(&self) -> Result<Token, ConnectError> {
-        let mut slot = self
-            .value
-            .lock()
-            .map_err(|_| ConnectError::new(ConnectErrorKind::Credentials, "the token store is unusable"))?;
-        if slot.is_none() {
-            *slot = Some((self.provider)());
-        }
-        match slot.as_ref() {
-            Some(Ok(t)) => Ok(t.clone()),
-            Some(Err(why)) => Err(ConnectError::new(ConnectErrorKind::Credentials, why.clone())),
-            None => Err(ConnectError::new(ConnectErrorKind::Credentials, "no token")),
-        }
-    }
-
-    /// The token if it was already read (for redaction).
-    fn peek(&self) -> Option<Token> {
-        self.value.lock().ok()?.as_ref()?.as_ref().ok().cloned()
-    }
-}
+pub(crate) type TokenCell = bicraft_data::remote_sql::TokenCell<Token>;
 
 /// How the connector talks to the API.
 #[derive(Debug, Clone)]
@@ -156,14 +136,6 @@ impl Default for Settings {
     }
 }
 
-/// A test endpoint: requests for account host `host` go to `base` (plain HTTP on a loopback
-/// address only).
-#[derive(Debug, Clone)]
-struct Endpoint {
-    host: String,
-    base: String,
-}
-
 /// Column lists by (host, table path), shared by the tables of one refresh.
 type ColumnCache = Arc<Mutex<HashMap<(String, Vec<String>), Vec<RemoteColumn>>>>;
 
@@ -174,7 +146,7 @@ type Clients = Mutex<HashMap<(String, String, Option<String>), Arc<api::Client>>
 pub struct SnowflakeConnector {
     token: TokenCell,
     settings: Settings,
-    endpoint: Option<Endpoint>,
+    endpoint: Option<TestEndpoint>,
     log: Arc<Mutex<Vec<Executed>>>,
     clients: Clients,
     columns: ColumnCache,
@@ -183,10 +155,7 @@ pub struct SnowflakeConnector {
 impl SnowflakeConnector {
     pub fn new(token: TokenProvider, settings: Settings) -> Self {
         Self {
-            token: TokenCell {
-                provider: token,
-                value: Arc::new(Mutex::new(None)),
-            },
+            token: TokenCell::new(token),
             settings,
             endpoint: None,
             log: Arc::new(Mutex::new(Vec::new())),
@@ -195,21 +164,16 @@ impl SnowflakeConnector {
         }
     }
 
+    /// Asks `tokens` for an account host's token at each request, before the provider.
+    pub fn with_host_tokens(mut self, tokens: HostTokens) -> Self {
+        self.token.set_hosts(tokens);
+        self
+    }
+
     /// Sends the requests for account host `host` to `base` instead (`http://127.0.0.1:<port>`
     /// or `http://localhost:<port>`): for tests against a local fake server only.
     pub fn with_test_endpoint(mut self, host: &str, base: &str) -> Result<Self, String> {
-        let b = base.trim_end_matches('/').to_ascii_lowercase();
-        let rest = b
-            .strip_prefix("http://127.0.0.1:")
-            .or_else(|| b.strip_prefix("http://localhost:"))
-            .ok_or("a test endpoint must be http://127.0.0.1:<port> or http://localhost:<port>")?;
-        if rest.is_empty() || !rest.bytes().all(|c| c.is_ascii_digit()) {
-            return Err("a test endpoint must be http://127.0.0.1:<port> or http://localhost:<port>".into());
-        }
-        self.endpoint = Some(Endpoint {
-            host: host.to_ascii_lowercase(),
-            base: b,
-        });
+        self.endpoint = Some(TestEndpoint::new(host, base)?);
         Ok(self)
     }
 
@@ -230,10 +194,7 @@ impl SnowflakeConnector {
         if let Some(c) = clients.get(&key) {
             return Arc::clone(c);
         }
-        let (base, loopback) = match &self.endpoint {
-            Some(e) if e.host == host => (e.base.clone(), true),
-            _ => (format!("https://{host}"), false),
-        };
+        let (base, loopback) = remote_sql::base_url(self.endpoint.as_ref(), host);
         let c = Arc::new(api::Client::new(
             host.to_string(),
             base,
@@ -323,6 +284,7 @@ impl Connector for SnowflakeConnector {
             client: self.client(&host, &warehouse, role),
             columns: Arc::clone(&self.columns),
             listings: HashMap::new(),
+            native: None,
         }))
     }
 }
@@ -332,6 +294,8 @@ struct SfSource {
     client: Arc<api::Client>,
     columns: ColumnCache,
     listings: HashMap<Vec<String>, Vec<NavEntry>>,
+    /// `Value.NativeQuery`: the root is this statement's answer, and nothing folds into it.
+    native: Option<sql::Statement>,
 }
 
 fn entry(name: String, kind: &str, leaf: bool) -> NavEntry {
@@ -441,6 +405,9 @@ impl Source for SfSource {
     }
 
     fn fetch(&mut self, q: &RemoteQuery, max_rows: usize) -> Result<RemoteRows, ConnectError> {
+        if let (Some(st), []) = (&self.native, q.table.as_slice()) {
+            return api::typed_rows(self.client.run(st, max_rows)?);
+        }
         if q.table.len() != 3 {
             return Err(unsupported("a Snowflake table is database.schema.table"));
         }
@@ -449,6 +416,9 @@ impl Source for SfSource {
     }
 
     fn native(&mut self, q: &RemoteQuery) -> Result<Option<String>, ConnectError> {
+        if let (Some(st), []) = (&self.native, q.table.as_slice()) {
+            return Ok(Some(sql::native_text(st)));
+        }
         if q.table.len() != 3 {
             return Ok(None);
         }
@@ -465,6 +435,31 @@ impl Source for SfSource {
 
     fn folds_join(&self) -> bool {
         true
+    }
+
+    fn root_is_table(&self) -> bool {
+        self.native.is_some()
+    }
+
+    /// A database's or a schema's node runs the query there; `EnableFolding` is accepted, and
+    /// the later steps run in the evaluator over the answer.
+    fn native_query(
+        &mut self,
+        path: &[String],
+        native: &NativeQuery,
+    ) -> Result<Option<Box<dyn Source>>, ConnectError> {
+        if self.native.is_some() || native.query.trim().is_empty() {
+            return Err(unsupported(
+                "Value.NativeQuery: the query is empty or its target is a native query",
+            ));
+        }
+        let st = sql::Statement::native(&native.query, path, &native.parameters).map_err(unsupported)?;
+        Ok(Some(Box::new(SfSource {
+            client: Arc::clone(&self.client),
+            columns: Arc::clone(&self.columns),
+            listings: HashMap::new(),
+            native: Some(st),
+        })))
     }
 }
 

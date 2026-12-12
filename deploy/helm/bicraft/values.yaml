@@ -42,7 +42,8 @@ persistence:
 # Model size: an admin setting per workspace (docs/beyond-ram.md, docs/kubernetes.md "Sizing").
 model:
   # BICRAFT_MEMORY_LIMIT, in MiB: the process-wide ceiling of what BIcraft reserves. The pod's
-  # memory limit is this plus 64 MiB (the measured base margin). 0: no limit (not recommended).
+  # memory limit is this plus 64 MiB (the measured base margin). 0: the server takes three quarters
+  # of the memory the pod gets (a server always has a limit; docs/server-mode.md, "Caps").
   memoryLimitMiB: 1984
   # BICRAFT_MEMORY_BUDGET in MiB (decoded columns kept; spill beyond). 0: half of the limit.
   memoryBudgetMiB: 0
@@ -81,6 +82,14 @@ server:
   # (docs/web-deployment.md, "Concurrency"). Each running query has its own query memory budget: size
   # model.memoryLimitMiB for them. 0: the server's default (4); 1: one at a time.
   maxConcurrentReads: 0
+  # --max-connections: connections served at once (one thread each); beyond, the accept thread answers
+  # 503 `busy`. 0: the server's default (128).
+  maxConnections: 0
+  # --max-connections-per-address: connections from one client address at once. Behind an ingress or the
+  # controller's gateway every request comes from the proxy's address, so this caps the whole server:
+  # raise it only as far as the proxy itself limits the load; raising it trades 503s for waiting
+  # (docs/web-deployment.md, "Load tests"). 0: the server's default (32).
+  maxConnectionsPerAddress: 0
   # --idle-timeout in seconds: close the workspace session after this long without a call (the file
   # is reopened on the next call). 0: off.
   idleTimeoutSeconds: 0
@@ -92,6 +101,18 @@ server:
   # "CET-1CEST,M3.5.0,M10.5.0/3": the image has no zone files). Empty: UTC, as in the Power BI
   # service (docs/formats/data-sources.md, "Clock").
   localOffset: ""
+  # --max-dax-timeout in seconds: the longest DAX query timeout a caller may ask for (1 to 600);
+  # a longer `timeout_ms` is refused (docs/server-mode.md, "Caps"). 0: the server's default (120).
+  maxDaxTimeoutSeconds: 0
+  # --max-batch: the most commands one `batch` call holds; a longer batch is refused whole.
+  # 0: the server's default (500).
+  maxBatch: 0
+  # --rate-limit PER_MINUTE[:BURST]: requests per authenticated identity (docs/auth.md, "Rate
+  # limits"); over it, 429 with Retry-After. Empty: off.
+  rateLimit: ""
+  # --auth-failure-limit PER_MINUTE[:BURST]: failed sign-ins per client address before
+  # authentication is even tried (the ingress' address unless it keeps the client's). Empty: off.
+  authFailureLimit: ""
   # --allow-origin: browser origins allowed to call the endpoint (agents send none).
   allowedOrigins: []
   # More `bicraft-cli serve` arguments, appended as given.
@@ -194,6 +215,9 @@ auth:
   # BICRAFT_AUTH_READER_GRANTS: reader grants, same form (read-only commands, file downloads and
   # listings; docs/auth.md "Roles"). An identity matching both kinds is an editor.
   readerGrants: []
+  # BICRAFT_AUTH_OWNER_GRANTS: owner grants, same form: editors who may also end every browser
+  # login of the workspace (docs/auth.md "Roles").
+  ownerGrants: []
   # Static API tokens for agents and CI. The tokens file holds SHA-256 hashes only (create entries
   # with `bicraft-cli serve token create --name NAME --role agent`).
   apiTokens:

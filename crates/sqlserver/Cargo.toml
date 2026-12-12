@@ -11,17 +11,16 @@ exclude.workspace = true
 
 [features]
 # A scripted TDS server on 127.0.0.1 for the tests of this crate and of the engine (src/fake.rs).
-fake-server = []
+fake-server = ["bicraft-data/fake-server"]
 
 [dependencies]
-bicraft-data.workspace = true
+bicraft-data = { workspace = true, features = ["tls"] }
 bicraft-env.workspace = true
 # TLS without an async runtime and without OpenSSL: rustls with ring and the bundled Mozilla
 # roots, the configuration bicraft-databricks already uses through ureq. Licences:
 # Apache-2.0/ISC/MIT (rustls), Apache-2.0 AND ISC (ring), CDLA-Permissive-2.0 (webpki-roots);
 # THIRD_PARTY_NOTICES.md.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-webpki-roots = "1"
 # Windows authentication (NTLM): Windows' own SSPI for the signed-in user (safe wrappers over
 # winapi's secur32, so the workspace keeps `unsafe_code = "forbid"`), and an NTLMv2 client in Rust
 # for a domain account's name and password on any OS. MIT/Apache-2.0; THIRD_PARTY_NOTICES.md.

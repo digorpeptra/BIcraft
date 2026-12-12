@@ -79,10 +79,12 @@ const READ: &[&str] = &[
     "slicer.sync_list",
     "project.test",
     "about.licenses",
+    "about.diagnostics",
     "sources.list",
     "source.settings",
     "env.list",
     "env.check",
+    "parameter.list",
 ];
 
 /// Commands a reader may run without the listed parameters.
@@ -121,7 +123,7 @@ const MUTATING: &[&str] = &[
     "column.set_annotation", "measure.set_annotation", "column.remove_variation", "model.remove_unused",
     "model.export_vpax", "table.add", "table.import", "table.add_refresh_info", "parameter.what_if", "parameter.fields", "table.set_data", "table.remove",
     "table.rename", "table.set", "table.set_storage_mode", "table.set_refresh_policy", "table.remove_refresh_policy", "partition.set", "table.set_partition", "partition.add",
-    "partition.remove", "sources.rebase", "env.apply", "expression.add", "expression.set", "expression.rename",
+    "partition.remove", "sources.rebase", "env.apply", "parameter.set", "expression.add", "expression.set", "expression.rename",
     "expression.remove", "function.add", "function.set", "function.rename", "function.remove", "tmdl.apply", "tmdl.set_scripts",
     "column.add", "column.group", "column.set", "column.rename", "column.remove",
     "measure.add", "measure.quick", "measure.from_template", "model.replace_dax", "model.add_date_table", "dax.apply_define", "measure.set", "measure.rename", "measure.remove", "measure.move",
@@ -132,7 +134,7 @@ const MUTATING: &[&str] = &[
     "report.new", "view.set_language", "view.set_culture", "view.set_as_of", "view.interact",
     "culture.add", "culture.remove", "translation.set", "translations.import", "column.set_value_styles", "model.apply_value_styles", "report.repair", "report_measure.add",
     "report_measure.set", "report_measure.remove", "report.apply", "page.add", "page.remove",
-    "page.rename", "page.move", "page.set_active", "page.set_display_option", "visual.add", "visual.set_position",
+    "page.rename", "page.move", "page.set_active", "page.set_landing", "page.set_display_option", "visual.add", "visual.set_position",
     "visual.place", "page.arrange", "visual.bind", "visual.unbind", "visual.move_field",
     "visual.set_aggregation", "visual.set_type", "visual.remove",
     "visual.set_title", "visual.set_sort", "visual.filter", "visual.clear_filters",

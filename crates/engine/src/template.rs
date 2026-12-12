@@ -10,7 +10,9 @@
 //! (clipped to the target month's length), date tables are rebuilt over the moved range, and
 //! the columns derived from a date (year, quarter, month and weekday names and numbers, week
 //! numbers, month and week starts) are computed again, in the template's language. The measures
-//! read the data's last date, so the report's periods, texts and targets follow.
+//! read the data's last date, so the report's periods, texts and targets follow. The model's
+//! culture is the template language's (`fr-FR` for French), so the visuals write numbers and
+//! dates in that language.
 //!
 //! Role: create report model (locale)
 
@@ -133,10 +135,12 @@ pub(crate) fn template_new(s: &mut Session, p: &Value) -> Result<Value, String> 
         let mut params = step.get("params").cloned().unwrap_or_else(|| json!({}));
         if let Some(o) = params.as_object_mut() {
             embed_images(id, &cmd, o)?;
-            if cmd == "model.new"
-                && let Some(n) = name
-            {
-                o.insert("name".into(), json!(n.trim()));
+            if cmd == "model.new" {
+                if let Some(n) = name {
+                    o.insert("name".into(), json!(n.trim()));
+                }
+                // the visuals draw numbers and dates in the model culture: the template's language
+                o.insert("culture".into(), json!(lang.culture()));
             }
             if cmd == "table.enter_data" && months != 0 {
                 shift_table(o, months);

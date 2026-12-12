@@ -2549,9 +2549,21 @@ pub fn line_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, 
                                 cy: p.1,
                                 r: 7.0,
                             };
-                            let tip = hits::cd_tip(&cd, p.2, *j, ctx);
                             let m = cd.series.get(*j).and_then(|se| se.src);
-                            cv.hit(ctx.ix.hit(shape, ctx.ix.select_value(&pt, m), tip));
+                            let action = ctx.ix.select_value(&pt, m);
+                            // lines of measures (no legend, no columns, not stacked): Desktop's
+                            // tooltip heads with the category and lists every line
+                            if cd.li.is_none() && col_s.is_empty() && !o.stacked {
+                                let (head, tip, marks) = hits::line_tip(&cd, p.2, ctx);
+                                cv.hit(ctx.ix.hit(shape, action, tip).map(|mut h| {
+                                    h.tip_head = head;
+                                    h.tip_marks = marks;
+                                    h
+                                }));
+                            } else {
+                                let tip = hits::cd_tip(&cd, p.2, *j, ctx);
+                                cv.hit(ctx.ix.hit(shape, action, tip));
+                            }
                         }
                     }
                 }

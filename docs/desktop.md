@@ -75,7 +75,10 @@ Light by default; dark from the title row's moon (or Home > Dark), kept in the s
   View native query on its **Tools** tab (and a step's menu), Format next to the formula and in the
   Advanced editor, New query, rename, groups, Move to group and Enable load in the queries list
   and its menu. Transform data, Data source settings, Change sources and Refresh stay on Home ›
-  Queries. The **Design** tab holds the themes and the page format (size, background, wallpaper).
+  Queries; the arrow next to Transform data opens its menu (Transform data, Data source settings,
+  **Edit parameters**: a dialog of the model's parameters, each box labelled with its name, a list
+  of allowed values or true/false as a drop-down; OK runs `parameter.set` with the values changed,
+  one undo step, and a refusal stays in the dialog). The **Design** tab holds the themes and the page format (size, background, wallpaper).
   New, Edit and Delete partition are on a table's menu (Data pane, model diagram; BIcraft's own,
   Desktop shows no partitions). BIcraft's own stored data file and environment profiles are the
   Analyze tab's last group, **BIcraft deployment**. The commands the UI already runs by an
@@ -146,8 +149,10 @@ Light by default; dark from the title row's moon (or Home > Dark), kept in the s
   the date last opened, Pin, Remove from Recent. **Open**: Recent, Browse (the Open dialog),
   Servers (the remembered ones, Connect). **Info**: format, size (a package's parts), revision,
   tables, columns, measures, pages, visuals, the validation summary and the unsaved state, with
-  Check the file and Save, then New model, Import from a file and Licences (the registry's other
-  File commands). **Save** (Ctrl+S; a file never saved goes to Save As), **Save As**,
+  Check the file and Save, then New model, Import from a file, Licences and **Copy diagnostics**
+  (the registry's other File commands; Copy diagnostics puts `about.diagnostics`' lines, BIcraft's
+  version and build, the system, the kind of file open but never its path or names, and the app's
+  shell, language and theme on the clipboard for a bug report). **Save** (Ctrl+S; a file never saved goes to Save As), **Save As**,
   **Export**: Save a copy as, Convert to PBIX / PBIT / PBIP (the saved file; the open one is not
   touched), Render the page to PNG, Compare with another file (the diff as text), each with the
   Save or Open dialog and its output (what was written, warnings). **Close** asks first when the
@@ -175,7 +180,11 @@ Light by default; dark from the title row's moon (or Home > Dark), kept in the s
 - **Build and Data panes** at the right of the Report view, as Desktop's Visualizations and Data
   panes (`crates/ui/src/panes.rs`). **Data** lists the model's tables with their columns,
   measures (calculator icon), hierarchies and their levels, grouped by display folder; a search
-  box filters it, the eye toggle shows hidden objects (dimmed). **Build** shows, as Desktop's
+  box filters it, the eye toggle shows hidden objects (dimmed). A right-click on a measure or a
+  column: New measure, New quick measure, Rename, **Delete from model** (`measure.remove`,
+  `column.remove`; refused while DAX uses it), Hide / Unhide; on a table also New column (in the
+  formula bar), Delete from model (`table.remove`), Mark as date table (the form, for the date
+  column) and, except on a calculated table, Incremental refresh. **Build** shows, as Desktop's
   Visualizations pane, the gallery of built-in types (fixed 30 × 28 cells, as many a row as the pane holds, each a small picture of
   the visual with its type's name as the tooltip, the common types first, scrolling above the
   wells): a click sets the
@@ -389,7 +398,7 @@ Light by default; dark from the title row's moon (or Home > Dark), kept in the s
   step) and the outlines stay until the next snapshot draws the moved visuals. The selection
   stays on the page and at least 10 px wide and high. **Arrow keys** nudge the selection 1 px
   (Shift: 10 px), one `visual.move` per press. **Delete** removes the selection in one
-  `visual.remove {visual, visuals}`. The Visual tab's **Arrange** group has **Align** (left,
+  `visual.remove {visual, visuals}`. The Format tab's **Arrange** group has **Align** (left,
   centre, right, top, middle, bottom, distribute horizontally and vertically: `visual.align`; one
   visual aligns to the page), **Layer order** (bring to front, forward, backward, to back:
   `visual.order {visuals, to}`), **Group** and **Ungroup** (`visual.group`, `visual.ungroup`).
@@ -411,7 +420,10 @@ Light by default; dark from the title row's moon (or Home > Dark), kept in the s
   a new page (shown at once). Right-click: Rename (inline; Enter keeps, Escape cancels),
   Duplicate (`report.extract` then `report.apply` as a new page `Name (2)`: positions, types,
   fields and properties of the spec), Delete (asks first; the last page cannot go), Hide / Show
-  page, Page type (normal, tooltip, drillthrough: `page.set_type`), Move left / right. Drag a tab
+  page, Page type (normal, tooltip, drillthrough: `page.set_type`), Move left / right, Open on
+  this page (`page.set_active`), Set as landing page (`page.set_landing`: the report always opens
+  on it; the tab's tooltip and accessible name then say "landing page", and its menu offers Clear
+  landing page). Drag a tab
   to reorder (`page.move`). Keyboard: Tab to a tab, Enter or Space shows it, F2 renames, Delete
   deletes, Alt+Shift+← / → moves.
 - **Model** (the view rail's Model button): the viewer's model diagram, painted with egui (see "The
@@ -544,7 +556,9 @@ of the buttons a key tip presses, as their click does.
 - **Shift+?** (`crates/ui/src/shortcuts_list.rs`, a `?` typed outside a text field) opens
   Keyboard shortcuts: every shortcut the registry declares (the browser's chord in a browser),
   then the window's navigation keys, with a search box (keys or text), in English and French; a
-  dialog like the others.
+  dialog like the others. On macOS (the platform egui reports, the browser's too) this list, the
+  palette and every tooltip write the keys with the system's symbols, `⇧⌘P` for Ctrl+Shift+P
+  (`crates/ui/src/chord_label.rs`); the chords themselves take Cmd.
 - **Shift+F10 or the Menu key** opens the menu of the focused control, the one its right click
   opens (a Data pane table, column or measure, a page tab, a Build pane well field, a Model view
   row or layout tab, a Data view table, a Power Query step…; `keyboard::context_menu` replaces
@@ -676,7 +690,7 @@ engine command, so Undo takes it back and the page re-renders; a reader's button
   stores it as a report resource (docs/formats/pbir.md, "Text boxes, images, buttons and page
   format"). The Format visual tab's **Image** card (Visual) sets the scaling (normal, fit,
   fill) or replaces the picture (`image.set`; the palette's Change image too).
-- **Action** (the Visual tab, a button, image or shape selected): type (none, back, bookmark,
+- **Action** (the Format tab's Interactions group, a button, image or shape selected): type (none, back, bookmark,
   drill through, page navigation, Q&A, web URL, apply all slicers, clear all slicers), the
   destination page (drill through: the drillthrough pages only), the bookmark, the web URL, the
   tooltip (`visual.set_action`). For a button, **Button style** edits a state (default, on hover,
@@ -841,7 +855,7 @@ the target, the bookmark round trip, the viewer's drawing).
 ### Edit interactions (M11.15)
 
 Desktop's mode for setting how a selection in one visual reaches the others. **Edit
-interactions** on the contextual Visual tab (Interactions group) turns it on and off; Escape
+interactions** on the contextual Format tab (Interactions group, as in Desktop) turns it on and off; Escape
 turns it off; readers cannot enter it (the button is greyed, and a session that becomes
 read-only leaves the mode). While it is on, the visual selected on the canvas is the source and
 every other visual with fields shows an icon strip at its top-right corner: **Filter**,

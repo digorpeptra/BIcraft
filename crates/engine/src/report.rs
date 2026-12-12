@@ -368,7 +368,7 @@ pub(crate) fn binding_matches(b: &FieldRef, parsed: &ParsedField) -> bool {
 }
 
 /// Whether a JSON document mentions `text` as a string value anywhere (bounded depth).
-fn mentions(v: &Value, text: &str, depth: usize) -> bool {
+pub(crate) fn mentions(v: &Value, text: &str, depth: usize) -> bool {
     if depth > 128 {
         return false;
     }
@@ -832,6 +832,10 @@ pub(crate) fn page_remove(s: &mut Session, p: &Value) -> Result<Value, String> {
     {
         r.active_page = r.pages.first().map(|p| p.name.clone());
     }
+    // a landing page that is gone opens nothing: the setting goes with the page
+    if r.pages_extra.get(LANDING_PAGE).and_then(Value::as_str) == Some(page.name.as_str()) {
+        r.pages_extra.shift_remove(LANDING_PAGE);
+    }
     let out = json!({
         "removed": page.name,
         "display_name": page.display_name,
@@ -889,6 +893,68 @@ pub(crate) fn page_set_active(s: &mut Session, p: &Value) -> Result<Value, Strin
     r.active_page = Some(name.clone());
     s.report_dirty = true;
     Ok(json!({"active_page": name, "display_name": display}))
+}
+
+/// `pages.json`'s landing page: the page the report always opens on, for every reader.
+pub(crate) const LANDING_PAGE: &str = "landingPageName";
+
+/// A page tab's Set as landing page: `pages.json` `landingPageName` (PBIR pagesMetadata 1.1.0,
+/// docs/formats/pbir.md), which wins over the active page; `clear` removes it.
+pub(crate) fn page_set_landing(s: &mut Session, p: &Value) -> Result<Value, String> {
+    allow(p, &["page", "clear"])?;
+    let clear = opt_bool(p, "clear")?.unwrap_or(false);
+    let key = opt_str(p, "page")?;
+    if clear == key.is_some() {
+        return Err("give `page` (the landing page to set) or `clear: true` (none)".into());
+    }
+    if crate::convert::source_is_legacy(s) {
+        return Err(
+            "the report is a legacy layout (Report/Layout), which has no landing page: convert it \
+             first (file.save_as with report_format: pbir)"
+                .into(),
+        );
+    }
+    let (_, r) = parts(s)?;
+    let target = match key {
+        Some(k) => {
+            let page = page_at(r, page_index(r, k)?)?;
+            Some((page.name.clone(), page.display_name.clone()))
+        }
+        None => None,
+    };
+    let previous = r
+        .pages_extra
+        .get(LANDING_PAGE)
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let name = target.as_ref().map(|(n, _)| n.clone());
+    let changed = previous != name;
+    if changed {
+        match &name {
+            Some(n) => {
+                r.pages_extra.insert(LANDING_PAGE.into(), json!(n));
+                // pagesMetadata 1.0.0 has no landing page: such a file is written with the
+                // writer's own version (1.1.0)
+                if r.schemas
+                    .get("pages")
+                    .and_then(Value::as_str)
+                    .is_some_and(|u| u.contains("/pagesMetadata/1.0.0/"))
+                {
+                    r.schemas.shift_remove("pages");
+                }
+            }
+            None => {
+                r.pages_extra.shift_remove(LANDING_PAGE);
+            }
+        }
+        s.report_dirty = true;
+    }
+    Ok(json!({
+        "landing_page": name,
+        "display_name": target.map(|(_, d)| d),
+        "previous": previous,
+        "changed": changed,
+    }))
 }
 
 /// View › Page view: how the page is scaled (its `displayOption`, kept with the page).

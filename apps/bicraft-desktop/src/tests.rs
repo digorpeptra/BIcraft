@@ -680,6 +680,8 @@ mod themes_shots;
 #[cfg(feature = "gpu-tests")]
 mod tmdl_shots;
 #[cfg(feature = "gpu-tests")]
+mod ui_left_shots;
+#[cfg(feature = "gpu-tests")]
 mod view_as_shots;
 #[cfg(feature = "gpu-tests")]
 mod view_options_shots;

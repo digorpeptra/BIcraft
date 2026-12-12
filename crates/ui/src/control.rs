@@ -1181,6 +1181,7 @@ pub fn tab_name(t: RTab) -> &'static str {
         RTab::Analyze => "analyze",
         RTab::View => "view",
         RTab::Optimize => "optimize",
+        RTab::Format => "format",
         RTab::Visual => "visual",
         RTab::Table => "table",
         RTab::Measure => "measure",

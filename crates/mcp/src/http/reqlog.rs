@@ -261,6 +261,7 @@ pub(super) fn error_kind(code: i64) -> &'static str {
         super::WORKSPACE_NOT_FOUND => "not_found",
         super::UNAUTHORIZED => "unauthorized",
         super::SHUTTING_DOWN => "shutting_down",
+        super::RATE_LIMITED => "rate_limited",
         _ => "other",
     }
 }

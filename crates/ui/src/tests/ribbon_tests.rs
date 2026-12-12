@@ -152,7 +152,7 @@ fn select_for(h: &mut Harness<'_, App>, tab: RTab) {
         })
         .unwrap();
     match tab {
-        RTab::Visual => {
+        RTab::Format | RTab::Visual => {
             h.state_mut().show_tab(Tab::Report);
             h.state_mut().cmd.visual = Some(VisualSel { page, visual: card });
         }
@@ -270,7 +270,7 @@ fn every_ribbon_button_is_drawn() {
         let mut h = rich_app(lang);
         for tab in ribbon::TABS
             .into_iter()
-            .chain([RTab::Visual, RTab::Table, RTab::Measure])
+            .chain([RTab::Format, RTab::Visual, RTab::Table, RTab::Measure])
         {
             if tab.contextual() {
                 select_for(&mut h, tab);
@@ -300,6 +300,12 @@ fn every_ribbon_button_is_drawn() {
                     h.get_by_label(new).click();
                     steps(&mut h, 3);
                 }
+                // Home › Queries: Edit parameters is in Transform data's menu
+                if tab == RTab::Home && g == "Queries" {
+                    let arrow = l.t("Transform data options", "Options de Transformer les données");
+                    h.get_by_label(arrow).click();
+                    steps(&mut h, 3);
+                }
                 for c in cmds {
                     assert!(
                         h.query_all_by_label(c.text(l)).count() >= 1,
@@ -322,25 +328,29 @@ fn every_ribbon_button_is_drawn() {
     }
 }
 
-/// The contextual tabs follow the selection: a click on a visual shows Visual, a click on
-/// nothing or Escape hides it; a table or a measure selected in the Model view shows Table or
-/// Measure.
+/// The contextual tabs follow the selection: a click on a visual shows Format and Visual, a
+/// click on nothing or Escape hides them; a table or a measure selected in the Model view shows
+/// Table or Measure.
 #[test]
 fn contextual_tabs_follow_the_selection() {
     let mut h = rich_app("en-US");
     assert!(h.query_by_label("Visual").is_none());
+    assert!(h.query_by_label("Format").is_none());
     let pos = on_page(h.state(), 200.0, 200.0);
     click_at(&mut h, pos);
     assert!(h.state().cmd.visual.is_some(), "the card is selected");
+    assert_eq!(ribbon::contextual(h.state()), vec![RTab::Format, RTab::Visual]);
     h.get_by_label("Visual").click();
     steps(&mut h, 2);
     assert_eq!(h.state().ribbon_tab, RTab::Visual);
-    h.get_by_label("Format");
+    // the Format tab, and the Visual tab's Format button below it
+    assert_eq!(h.query_all_by_label("Format").count(), 2);
     let empty = on_page(h.state(), 1000.0, 600.0);
     click_at(&mut h, empty);
     assert!(h.state().cmd.visual.is_none());
     steps(&mut h, 2);
     assert!(h.query_by_label("Visual").is_none());
+    assert!(h.query_by_label("Format").is_none());
     assert_eq!(h.state().ribbon_tab, RTab::Report, "back to the view's tab");
     click_at(&mut h, pos);
     press(&mut h, Key::Escape, Modifiers::NONE);
@@ -517,6 +527,7 @@ fn the_ribbon_tabs_draw_the_same_frames_in_both_shells() {
             RTab::Design,
             RTab::Analyze,
             RTab::View,
+            RTab::Format,
             RTab::Visual,
             RTab::Table,
             RTab::Measure,
@@ -526,7 +537,7 @@ fn the_ribbon_tabs_draw_the_same_frames_in_both_shells() {
                     h.state_mut().set_theme(crate::theme::Brightness::Dark);
                 }
                 match tab {
-                    RTab::Visual => {
+                    RTab::Format | RTab::Visual => {
                         h.state_mut().show_tab(Tab::Report);
                         h.state_mut().cmd.visual = Some(VisualSel {
                             page: page.clone(),
@@ -563,6 +574,7 @@ fn the_ribbon_tabs_draw_the_same_frames_in_both_shells() {
 fn the_ribbon_follows_the_view() {
     assert_eq!(ribbon::tab_of(Tab::Validation), RTab::Analyze);
     assert_eq!(ribbon::view_of(RTab::Visual), Some(Tab::Report));
+    assert_eq!(ribbon::view_of(RTab::Format), Some(Tab::Report));
     // the Design tab shows the Report view (themes, the page); the view rail shows the Data view;
     // Analyze keeps the view shown
     assert_eq!(ribbon::view_of(RTab::Design), Some(Tab::Report));
@@ -588,7 +600,7 @@ fn the_ribbon_follows_the_view() {
 }
 
 /// The tab row's tab `caption` (the topmost node of that name: a pane may have one too).
-fn tab_node<'a>(h: &'a Harness<'_, App>, caption: &'a str) -> egui_kittest::Node<'a> {
+pub(super) fn tab_node<'a>(h: &'a Harness<'_, App>, caption: &'a str) -> egui_kittest::Node<'a> {
     h.get_all_by_label(caption)
         .min_by(|a, b| a.rect().center().y.total_cmp(&b.rect().center().y))
         .unwrap()

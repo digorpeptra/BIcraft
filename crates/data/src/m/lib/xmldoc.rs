@@ -19,7 +19,7 @@ pub(crate) static FUNCS: &[Builtin] = &[
 ];
 
 /// How deeply elements may nest in the values built from a document.
-const MAX_DEPTH: usize = 256;
+pub(crate) const MAX_DEPTH: usize = 256;
 
 /// The column of an element's own text in `Xml.Tables`.
 const TEXT_COLUMN: &str = "Element:Text";

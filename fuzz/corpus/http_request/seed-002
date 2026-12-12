@@ -1,0 +1,5 @@
+GET /w/a/view/api/state?v=0123456789abcdef0123456789abcdef HTTP/1.1
+Host: localhost
+Cookie: theme=dark; bicraft_view=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+Sec-Fetch-Site: same-origin
+

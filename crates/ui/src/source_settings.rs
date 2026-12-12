@@ -2,8 +2,8 @@
 //! levels in Power Query*): the button runs `source.settings`; the dialog lists the model's data
 //! sources and those the session holds a setting for, each with its credential kind and privacy
 //! level, both as an icon and a word. Edit Permissions opens a source's credential (web sources:
-//! anonymous, basic, Web API key, bearer token; SQL Server: a login or Windows authentication; PostgreSQL: a user and password) and
-//! privacy level; OK runs `source.credentials` and `source.privacy`, Clear Permissions runs
+//! anonymous, basic, Web API key, bearer token; SQL Server: a login or Windows authentication; PostgreSQL: a user and password;
+//! Snowflake and Databricks: an access token) and privacy level; OK runs `source.credentials` and `source.privacy`, Clear Permissions runs
 //! `source.credentials {clear}` (or `source.sign_out`) and `source.privacy {clear}`, then the list is
 //! read again. Sign in… signs a web or SQL Server source in with an organizational account
 //! (`source.sign_in`: the browser opens on the answer's page, or the device code is shown), the
@@ -103,6 +103,8 @@ pub struct Edit {
     /// A SQL Server login, or a Windows account (DOMAIN\user).
     pub sql_user: String,
     pub sql_password: Secret,
+    /// A Snowflake or Databricks access token.
+    pub token: Secret,
     /// The level picked (`None`: not set).
     pub privacy: Option<&'static str>,
 }
@@ -260,7 +262,7 @@ pub fn credential_text(c: Option<&str>, l: Lang) -> &'static str {
         Some("anonymous") => l.t("Anonymous", "Anonyme"),
         Some("basic") => l.t("Basic", "De base"),
         Some("key") => l.t("Web API key", "Clé d'API web"),
-        Some("bearer") => l.t("Access token", "Jeton d'accès"),
+        Some("bearer") | Some("token") => l.t("Access token", "Jeton d'accès"),
         Some("database") => l.t("Database", "Base de données"),
         Some("windows") => "Windows",
         Some("organizational") => l.t("Organizational account", "Compte professionnel"),
@@ -286,6 +288,9 @@ fn kind_text(kind: &str, l: Lang) -> &'static str {
         "sqlserver" => "SQL Server",
         "postgresql" => "PostgreSQL",
         "mysql" => "MySQL",
+        "db2" => "Db2",
+        "snowflake" => "Snowflake",
+        "databricks" => "Databricks",
         _ => l.t("File", "Fichier"),
     }
 }
@@ -294,7 +299,7 @@ fn kind_icon(kind: &str) -> Icon {
     match kind {
         "web" => Icon::Language,
         "sqlserver" => Icon::Server,
-        "postgresql" | "mysql" => Icon::Server,
+        "postgresql" | "mysql" | "db2" | "snowflake" | "databricks" => Icon::Server,
         _ => Icon::File,
     }
 }
@@ -800,8 +805,38 @@ fn edit_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens, acts: &mut V
                 .color(t.text_dim),
             );
         }
-        "postgresql" | "mysql" => {
+        "snowflake" | "databricks" => {
+            ui.horizontal(|ui| {
+                let lb = ui.add_sized(
+                    [110.0, 20.0],
+                    egui::Label::new(l.t("Access token", "Jeton d'accès")),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut e.token.0)
+                        .password(true)
+                        .char_limit(16 * 1024)
+                        .desired_width(330.0),
+                )
+                .labelled_by(lb.id);
+            });
+            ui.label(
+                RichText::new(if r.kind == "snowflake" {
+                    l.t(
+                        "A Snowflake programmatic access token. Empty: the credential stays as it is.",
+                        "Un jeton d'accès programmatique Snowflake. Vide : l'identifiant reste tel quel.",
+                    )
+                } else {
+                    l.t(
+                        "A Databricks personal access token. Empty: the credential stays as it is.",
+                        "Un jeton d'accès personnel Databricks. Vide : l'identifiant reste tel quel.",
+                    )
+                })
+                .color(t.text_dim),
+            );
+        }
+        "postgresql" | "mysql" | "db2" => {
             let my = r.kind == "mysql";
+            let db2 = r.kind == "db2";
             ui.horizontal(|ui| {
                 let lb = ui.add_sized(
                     [110.0, 20.0],
@@ -809,7 +844,13 @@ fn edit_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens, acts: &mut V
                 );
                 ui.add(
                     egui::TextEdit::singleline(&mut e.sql_user)
-                        .char_limit(if my { 80 } else { 63 })
+                        .char_limit(if db2 {
+                            255
+                        } else if my {
+                            80
+                        } else {
+                            63
+                        })
                         .desired_width(330.0),
                 )
                 .labelled_by(lb.id);
@@ -825,7 +866,12 @@ fn edit_ui(ui: &mut Ui, e: &mut Edit, r: &Row, l: Lang, t: &Tokens, acts: &mut V
                 .labelled_by(lb.id);
             });
             ui.label(
-                RichText::new(if my {
+                RichText::new(if db2 {
+                    l.t(
+                        "A Db2 user id and password. Empty: the credential stays as it is.",
+                        "Un identifiant et un mot de passe Db2. Vide : l'identifiant reste tel quel.",
+                    )
+                } else if my {
                     l.t(
                         "A MySQL user and password. Empty: the credential stays as it is.",
                         "Un utilisateur et un mot de passe MySQL. Vide : l'identifiant reste tel quel.",
@@ -910,7 +956,7 @@ fn start_edit(app: &mut App, i: usize) {
 /// The `kind` the commands take for a row.
 fn command_kind(kind: &str) -> &str {
     match kind {
-        "web" | "sqlserver" | "postgresql" | "mysql" => kind,
+        "web" | "sqlserver" | "postgresql" | "mysql" | "db2" | "snowflake" | "databricks" => kind,
         _ => "file",
     }
 }
@@ -944,7 +990,14 @@ fn save(app: &mut App) {
                 calls.push((CREDENTIALS, e.auth.take_params(&r.source)));
             }
         }
-        "postgresql" | "mysql" if !e.sql_user.trim().is_empty() => {
+        "snowflake" | "databricks" if !e.token.is_empty() => {
+            let token = std::mem::take(&mut e.token).0;
+            calls.push((
+                CREDENTIALS,
+                json!({"kind": r.kind, "server": r.source, "token": token.trim()}),
+            ));
+        }
+        "postgresql" | "mysql" | "db2" if !e.sql_user.trim().is_empty() => {
             calls.push((
                 CREDENTIALS,
                 json!({
@@ -1029,6 +1082,8 @@ fn clear(app: &mut App, i: usize) {
             "sqlserver" => json!({"kind": "sqlserver", "server": r.source, "clear": true}),
             "postgresql" => json!({"kind": "postgresql", "server": r.source, "clear": true}),
             "mysql" => json!({"kind": "mysql", "server": r.source, "clear": true}),
+            "db2" => json!({"kind": "db2", "server": r.source, "clear": true}),
+            "snowflake" | "databricks" => json!({"kind": r.kind, "server": r.source, "clear": true}),
             _ => json!({"kind": "web", "url": r.source, "clear": true}),
         };
         send(app, CREDENTIALS, p);

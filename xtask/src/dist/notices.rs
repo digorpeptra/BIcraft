@@ -23,49 +23,69 @@ pub struct Krate {
     pub files: Vec<(String, String)>,
 }
 
-/// The third-party crates reachable from `root_name` in a full `cargo metadata` document.
-pub fn crates(meta: &Value, root_name: &str) -> Result<Vec<Krate>, String> {
-    let packages = meta
-        .get("packages")
-        .and_then(Value::as_array)
-        .ok_or("cargo metadata: no packages")?;
-    let by_id: HashMap<&str, &Value> = packages
-        .iter()
-        .filter_map(|p| Some((p.get("id")?.as_str()?, p)))
-        .collect();
-    let root = packages
+/// The package ids reachable from `root_name` in a full `cargo metadata` document, the root
+/// included, over normal and build edges (no dev edges).
+pub fn reachable<'a>(meta: &'a Value, root_name: &str) -> Result<BTreeSet<&'a str>, String> {
+    let root = packages(meta)?
         .iter()
         .find(|p| p.get("name").and_then(Value::as_str) == Some(root_name))
         .and_then(|p| p.get("id")?.as_str())
         .ok_or_else(|| format!("cargo metadata: no package {root_name}"))?;
-    let nodes: HashMap<&str, &Value> = meta
-        .pointer("/resolve/nodes")
-        .and_then(Value::as_array)
-        .ok_or("cargo metadata: no resolve graph (ran with --no-deps?)")?
-        .iter()
-        .filter_map(|n| Some((n.get("id")?.as_str()?, n)))
-        .collect();
-
+    let nodes = nodes(meta)?;
     let mut seen = BTreeSet::new();
     let mut stack = vec![root];
     while let Some(id) = stack.pop() {
         if !seen.insert(id) {
             continue;
         }
-        let deps = nodes
-            .get(id)
-            .and_then(|n| n.get("deps"))
-            .and_then(Value::as_array);
-        for d in deps.into_iter().flatten() {
-            let shipped = d.get("dep_kinds").and_then(Value::as_array).is_some_and(|ks| {
-                ks.iter()
-                    .any(|k| k.get("kind").and_then(Value::as_str) != Some("dev"))
-            });
-            if let (true, Some(pkg)) = (shipped, d.get("pkg").and_then(Value::as_str)) {
-                stack.push(pkg);
-            }
+        if let Some(n) = nodes.get(id) {
+            stack.extend(shipped_deps(n));
         }
     }
+    Ok(seen)
+}
+
+/// The `packages` of a `cargo metadata` document.
+pub fn packages(meta: &Value) -> Result<&Vec<Value>, String> {
+    meta.get("packages")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "cargo metadata: no packages".to_owned())
+}
+
+/// The resolve graph's nodes of a `cargo metadata` document, by package id.
+pub fn nodes(meta: &Value) -> Result<HashMap<&str, &Value>, String> {
+    Ok(meta
+        .pointer("/resolve/nodes")
+        .and_then(Value::as_array)
+        .ok_or("cargo metadata: no resolve graph (ran with --no-deps?)")?
+        .iter()
+        .filter_map(|n| Some((n.get("id")?.as_str()?, n)))
+        .collect())
+}
+
+/// The package ids a resolve node depends on through a normal or build edge.
+pub fn shipped_deps(node: &Value) -> impl Iterator<Item = &str> {
+    let deps = node.get("deps").and_then(Value::as_array);
+    deps.into_iter().flatten().filter_map(|d| {
+        let shipped = d.get("dep_kinds").and_then(Value::as_array).is_some_and(|ks| {
+            ks.iter()
+                .any(|k| k.get("kind").and_then(Value::as_str) != Some("dev"))
+        });
+        if shipped {
+            d.get("pkg").and_then(Value::as_str)
+        } else {
+            None
+        }
+    })
+}
+
+/// The third-party crates reachable from `root_name` in a full `cargo metadata` document.
+pub fn crates(meta: &Value, root_name: &str) -> Result<Vec<Krate>, String> {
+    let by_id: HashMap<&str, &Value> = packages(meta)?
+        .iter()
+        .filter_map(|p| Some((p.get("id")?.as_str()?, p)))
+        .collect();
+    let seen = reachable(meta, root_name)?;
 
     let mut out = Vec::new();
     for id in seen {

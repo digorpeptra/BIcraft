@@ -791,7 +791,9 @@ rows statement the visual sent before, `SELECT "ProduitKey", "Quantite", "Montan
 `SUM("Montant")`, 1.11–1.29 s (`dq.pg.grouped`'s statement, 1.58 s in all). The bench now has
 `dq.pg.sumx` (the product) and keeps `dq.pg.rows` on a measure that is still not sent
 (`SUMX(Ventes, IF(Ventes[Quantite] >= 0, Ventes[Montant]))`); neither has been run through
-BIcraft yet.
+BIcraft yet. Since 2026-12-09 an `IF` of a comparison is sent too, so `dq.pg.rows` uses
+`SUMX(Ventes, IF(NOT ISBLANK(Ventes[Quantite]), Ventes[Montant]))`, the same value under the
+visual's `Quantite >= 3` filter, still read from the rows (not run since).
 
 **After G141, row expressions sent (2026-12-08).** An iterator over a sum, difference,
 negation or constant of the fact's columns, a `RELATED` column of a many-to-one dimension of the
@@ -1474,6 +1476,38 @@ rounds; 22/22 identical in both modes.
   reading back its rows. A probe reading the reply line only (no parse) measured 3.7–5.5 ms
   against 5.0–7.1 ms before.
 - Queries returning few rows do not change (the median moved within the noise).
+
+### One group per customer (2026-12-10)
+
+Measured at 10 M rows (the engine bench's `bench.pbix`), the release build of `perf/g31-q17`
+against its base (`228ac267`), three alternating rounds (base, change, base, change, …;
+`engine-bench rounds --rounds 1 --modes without`), on the machine above. Another agent's builds
+ran between the rounds: each round started only once the processor's load was at most 20 %
+(it was 0–8 % at each start). 22 of 22 queries returned the reference answers in every round, and
+`engine-bench check` found 22 of 22 the same for both builds. Indicative; the 100 M tier was not
+run.
+
+| 10 M rows, without aggregations, ms (median of 3 rounds) | Base | Now |
+|---|---|---|
+| Q17 cold (`TOPN 501` over 1 M customers) | 87.3 (79.9–104.8) | 69.9 (66.5–71.9) |
+| Q17 warm | 26.9 (25.4–33.8) | 9.4 (9.4–11.5) |
+| Q17 first run in a fresh session | 93.9 | 68.1 |
+| Cold median of the 22 queries | 3.10 | 3.00 |
+| Warm median of the 22 queries | 0.24 | 0.21 |
+| Start median (launch, open, first query) | 119.6 | 136.1 |
+| Q05 warm, reply of 2,000 rows (wall / engine `elapsed_ms`) | 5.15 / 1 | 4.68 / 1 |
+| Peak working set | 0.48 GB | 0.48 GB |
+
+- Q17 warm is about 2.9 times as fast: the top-k reads each customer's sum from the kept scan
+  instead of building a million values ([storage-engine.md](storage-engine.md#one-group-per-customer-2026-12-10-g31)).
+  Cold, the grouped scan of the value-encoded `Montant` by a million customers sums data ids
+  instead of looking each row's value up through two tables.
+- The start median moved from 118–123 ms to 121–138 ms over the rounds while the first queries'
+  own times stayed within a few milliseconds either way (Q16 and Q20 started sooner, Q08 later):
+  process launch and `file.open` vary from one launch to the next, and no code they run changed.
+- Replies: Q05's 2,000 rows cost about 3–4 ms between the engine's answer and the client's parsed
+  reply (2 ms per 1,000 rows, building the rows included in the engine's 1 ms), down from 4 ms
+  per 1,000 before the compact replies; the rows stay objects keyed by column name.
 
 ### Big dimension and skewed data (2026-10-26)
 

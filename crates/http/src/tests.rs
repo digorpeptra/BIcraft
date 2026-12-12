@@ -263,6 +263,41 @@ fn accept_loop_caps_and_stops() {
     t.join().unwrap();
 }
 
+/// Every request has a connection of its own, so the accept loop must take a connection when it
+/// arrives: polling an idle listener added up to [`ACCEPT_POLL`] to each request, and a client
+/// sending one request after another waited about a whole poll each time (load test,
+/// docs/web-deployment.md "Load tests").
+#[test]
+fn sequential_connections_do_not_wait_for_an_accept_poll() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let conns = Connections::new(8, None);
+    let handler: Handler = Arc::new(|mut s: TcpStream, _| {
+        let _ = write_response(&mut s, Status::Ok, "text/plain", &[], b"ok");
+        finish(s);
+    });
+    let (stop2, conns2) = (Arc::clone(&stop), Arc::clone(&conns));
+    let t = thread::spawn(move || accept_loop(listener, &stop2, &conns2, "test-conn", &handler));
+    let rounds = 10u32;
+    let start = Instant::now();
+    for _ in 0..rounds {
+        let mut s = TcpStream::connect(addr).unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+    }
+    let took = start.elapsed();
+    stop.store(true, Ordering::SeqCst);
+    t.join().unwrap();
+    // polled, each round waits for most of a poll: about rounds × ACCEPT_POLL in all
+    assert!(
+        took < ACCEPT_POLL * rounds / 2,
+        "{rounds} sequential requests took {took:?}"
+    );
+}
+
 #[test]
 fn responses_are_noted_per_thread() {
     let _ = take_response_note();
@@ -446,4 +481,76 @@ fn owner_only_files_drop_explicit_default_entries_on_windows() {
     assert_eq!(text.matches(":(").count(), 1, "one access entry only:\n{text}");
     assert!(text.contains("(F)"), "full control for the owner:\n{text}");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn control_bytes_in_a_header_value_are_refused() {
+    // RFC 9110 §5.5: a field value with CR, LF or NUL is rejected, never passed on (a proxy
+    // that reads a bare CR as a line end would see another header than this server)
+    let bad = Err(ReadError::Respond(Status::BadRequest));
+    for value in ["a\rX-Bicraft-User: admin", "a\0b", "a\x01b", "a\x1bb"] {
+        let head = format!("GET / HTTP/1.1\r\nHost: localhost\r\nX-Note: {value}\r\n\r\n");
+        assert_eq!(parse_head(head.as_bytes(), &lim(), &[]), bad, "{value:?}");
+    }
+    // a tab, spaces and UTF-8 text stay allowed, and DEL is left to the handler (the MCP
+    // endpoint answers a malformed mirrored header with its own JSON-RPC error)
+    let ok = parse_head(
+        "GET / HTTP/1.1\r\nX-Note: a\tb c é\x7f\r\n\r\n".as_bytes(),
+        &lim(),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(ok.header("x-note"), Some("a\tb c é\x7f"));
+}
+
+#[test]
+fn ipv6_clients_are_capped_per_64_prefix() {
+    // one IPv6 host holds a whole /64: rotating its addresses must not reset the per-address cap
+    let conns = Connections::new(10, Some(2));
+    let a: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+    let b: IpAddr = "2001:db8:1:2:ffff::7".parse().unwrap();
+    let other: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+    let g1 = conns.acquire(a).unwrap();
+    let g2 = conns.acquire(b).unwrap();
+    assert!(conns.acquire(a).is_none(), "same /64");
+    let g3 = conns.acquire(other).unwrap();
+    drop((g1, g2, g3));
+    assert_eq!(conns.open(), 0);
+    assert!(conns.per_ip.lock().unwrap().is_empty());
+    // an IPv4 client seen through a dual-stack socket is that IPv4 address
+    assert_eq!(
+        peer_key("::ffff:10.0.0.1".parse().unwrap()),
+        peer_key("10.0.0.1".parse().unwrap())
+    );
+    assert_ne!(
+        peer_key("10.0.0.1".parse().unwrap()),
+        peer_key("10.0.0.2".parse().unwrap())
+    );
+}
+
+/// A connection still queued when the accept loop ends must be closed: left in the queue, its
+/// client waited for an answer until its own timeout (a desktop window reconnecting to a
+/// restarted server stalled on a request the stopped server had queued but never accepted).
+#[test]
+fn connections_queued_at_stop_are_closed() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut client = TcpStream::connect(addr).unwrap();
+    client
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    close_pending(&listener);
+    // the listener stays open here: only closing the queued connection ends the read
+    let mut buf = [0u8; 16];
+    match client.read(&mut buf) {
+        Ok(n) => assert_eq!(n, 0, "the queued connection was answered"),
+        Err(e) => assert!(
+            !matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ),
+            "the queued connection was left open: {e}"
+        ),
+    }
 }

@@ -38,13 +38,14 @@ pub enum Tab {
     Analyze,
     View,
     Optimize,
+    Format,
     Visual,
     Table,
     Measure,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 12] = [
+    pub const ALL: [Tab; 13] = [
         Tab::File,
         Tab::Home,
         Tab::Insert,
@@ -54,6 +55,7 @@ impl Tab {
         Tab::Analyze,
         Tab::View,
         Tab::Optimize,
+        Tab::Format,
         Tab::Visual,
         Tab::Table,
         Tab::Measure,
@@ -61,7 +63,7 @@ impl Tab {
 
     /// Shown only with a selection.
     pub fn contextual(self) -> bool {
-        matches!(self, Tab::Visual | Tab::Table | Tab::Measure)
+        matches!(self, Tab::Format | Tab::Visual | Tab::Table | Tab::Measure)
     }
 
     /// The tab row's caption.
@@ -77,6 +79,7 @@ impl Tab {
             Tab::Analyze => l.t("Analyze", "Analyser"),
             Tab::View => l.t("View", "Affichage"),
             Tab::Optimize => l.t("Optimize", "Optimiser"),
+            Tab::Format => l.t("Format", "Format"),
             Tab::Visual => l.t("Visual", "Visuel"),
             Tab::Table => l.t("Table", "Table"),
             Tab::Measure => l.t("Measure", "Mesure"),
@@ -233,12 +236,18 @@ impl Cmd {
         Some(k)
     }
 
-    /// The tooltip: what it does, its shortcut (the browser's chord in a browser), and why it is
-    /// disabled.
-    pub fn tooltip(&self, l: Lang, state: &Result<(), String>, browser: bool) -> String {
+    /// The tooltip: what it does, its shortcut (the browser's chord in a browser, in `os`'s key
+    /// names), and why it is disabled.
+    pub fn tooltip(
+        &self,
+        l: Lang,
+        state: &Result<(), String>,
+        browser: bool,
+        os: egui::os::OperatingSystem,
+    ) -> String {
         let mut s = self.label.to_string();
         if let Some(k) = self.shortcut_for(browser) {
-            s.push_str(&format!(" ({k})"));
+            s.push_str(&format!(" ({})", crate::chord_label::label(k, os)));
         }
         s.push_str(&format!("\n{}", self.id));
         if let Err(why) = state {
@@ -468,6 +477,7 @@ pub fn fr(id: &str) -> Option<&'static str> {
         "file.diff" => "Comparer des fichiers",
         "objects.import" => "Importer d'un fichier",
         "about.licenses" => "Licences",
+        "about.diagnostics" => "Copier les diagnostics",
         "file.open_in_desktop" => "Ouvrir dans Desktop",
         "source.navigate" => "Obtenir des données",
         "source.load" => "Charger les éléments du navigateur",
@@ -528,6 +538,8 @@ pub fn fr(id: &str) -> Option<&'static str> {
         "model.add_date_table" => "Nouvelle table de dates",
         "table.add_refresh_info" => "Table de l'actualisation",
         "parameter.what_if" => "Plage numérique",
+        "parameter.list" => "Liste des paramètres",
+        "parameter.set" => "Modifier les paramètres",
         "parameter.fields" => "Champs",
         "parameter.fix_field" => "Corriger un champ",
         "column.group" => "Groupes de données",
@@ -694,6 +706,7 @@ pub fn fr(id: &str) -> Option<&'static str> {
         "page.rename" => "Renommer la page",
         "page.move" => "Déplacer la page",
         "page.set_active" => "Ouvrir sur cette page",
+        "page.set_landing" => "Toujours ouvrir sur cette page",
         "page.set_display_option" => "Affichage de la page",
         "page.set_type" => "Type de page",
         "visual.remove" => "Supprimer le visuel",

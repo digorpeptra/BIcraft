@@ -160,6 +160,7 @@ pub fn button(app: &mut App, ui: &mut Ui, c: &'static Cmd) {
         l,
         &st,
         app.caps().reserved_keys,
+        ui.ctx().os(),
     ));
     let tipped = crate::key_tips::button(app, ui, c.id, &r);
     if st.is_err() {

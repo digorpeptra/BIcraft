@@ -1,6 +1,6 @@
 //! The Navigator of Get data: what a local source holds (the sheets and tables of a workbook, a
-//! text file, the lists of a JSON file, a Parquet file, the files of a folder) and the M query that loads each
-//! item, in the shapes Power BI Desktop writes for them (docs/formats/data-sources.md,
+//! text file, the lists of a JSON file, the tables of an XML document, a Parquet file, the files of
+//! a folder) and the M query that loads each item, in the shapes Power BI Desktop writes for them (docs/formats/data-sources.md,
 //! *Navigator*).
 //!
 //! Each query reads the source with the file functions of the evaluator (so only under
@@ -10,11 +10,13 @@
 //! query does not load (a nested JSON value, a cell the evaluator cannot read) keeps its query
 //! and says why in [`NavItem::error`].
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::rc::Rc;
 
 use super::entered::{self, EnteredType, m_field, m_literal};
 use super::eval::Interp;
-use super::value::{Flow, Value};
+use super::value::{Flow, Table, Value};
 use crate::value::{self as cv, Culture};
 use crate::{Error, SourceOptions, TableData};
 
@@ -36,18 +38,21 @@ pub enum NavKind {
     Folder,
     /// A Parquet file (its columns are typed by the file).
     Parquet,
+    /// An XML document (its tables as `Xml.Tables` reads them).
+    Xml,
 }
 
 impl NavKind {
-    pub const ALL: [NavKind; 5] = [
+    pub const ALL: [NavKind; 6] = [
         NavKind::Excel,
         NavKind::Csv,
         NavKind::Json,
         NavKind::Folder,
         NavKind::Parquet,
+        NavKind::Xml,
     ];
 
-    /// The name in commands (`excel`, `csv`, `json`, `folder`, `parquet`).
+    /// The name in commands (`excel`, `csv`, `json`, `folder`, `parquet`, `xml`).
     pub fn name(self) -> &'static str {
         match self {
             NavKind::Excel => "excel",
@@ -55,6 +60,7 @@ impl NavKind {
             NavKind::Json => "json",
             NavKind::Folder => "folder",
             NavKind::Parquet => "parquet",
+            NavKind::Xml => "xml",
         }
     }
 
@@ -65,6 +71,7 @@ impl NavKind {
             "json" => NavKind::Json,
             "folder" => NavKind::Folder,
             "parquet" => NavKind::Parquet,
+            "xml" => NavKind::Xml,
             _ => return None,
         })
     }
@@ -77,6 +84,7 @@ impl NavKind {
             "csv" | "tsv" | "txt" | "prn" => NavKind::Csv,
             "json" => NavKind::Json,
             "parquet" => NavKind::Parquet,
+            "xml" => NavKind::Xml,
             _ => return None,
         })
     }
@@ -98,7 +106,7 @@ pub struct NavItem {
     /// The item's name, also the table name Desktop gives it.
     pub name: String,
     /// `Sheet`, `Table`, `DefinedName` (a workbook), `File` (a text file), `List`, `Record` (JSON),
-    /// `Folder`, `Combined` (a folder's text files appended).
+    /// `Table` (an XML element path), `Folder`, `Combined` (a folder's text files appended).
     pub kind: String,
     /// The M query that loads it.
     pub m: String,
@@ -134,6 +142,7 @@ fn run(kind: NavKind, path: &str, opts: &SourceOptions, nav: &NavOptions) -> Res
         NavKind::Csv => vec![csv(path, opts, nav)?],
         NavKind::Json => json(path, opts)?,
         NavKind::Folder => folder(path, opts, nav)?,
+        NavKind::Xml => xml(path, opts)?,
         NavKind::Parquet => {
             // the file types its columns: no detected-type step
             let draft = Draft {
@@ -538,6 +547,124 @@ fn json_drafts(binary: &str, name: String, opts: &SourceOptions) -> Result<Vec<D
     Ok(out)
 }
 
+/// The tables of an XML document (docs/formats/data-sources.md, *Navigator*): `Xml.Tables` of
+/// the file, then one item per element path that holds a table: the root element's (named after
+/// it), then each child element name whose cells hold tables, named `root/child/…`, its tables
+/// appended (`Table.Combine(List.Select(parent[child], each _ is table))`). Columns that hold
+/// nested tables are removed from an item, so each loads; an element path with no other column
+/// is not listed. The step names are BIcraft's own.
+fn xml(path: &str, opts: &SourceOptions) -> Result<Vec<Draft>, Error> {
+    let source = format!("Xml.Tables({})", contents(path));
+    let (_, v) = value_of(&source, opts)?;
+    let Value::Table(root) = v else {
+        return Err(Error::UnsupportedSource(
+            "the XML document did not read as a table".into(),
+        ));
+    };
+    let name = xml_root_name(path, opts).unwrap_or_else(|| stem(path));
+    let mut out = Vec::new();
+    xml_items(&[&root], name, vec![("Source".to_string(), source)], &mut out, 0);
+    Ok(out)
+}
+
+/// The local name of a document's root element, read from the start of its bytes (`None` when
+/// it is not there, e.g. a UTF-16 document).
+fn xml_root_name(path: &str, opts: &SourceOptions) -> Option<String> {
+    let head = head_bytes(path, opts).ok()?;
+    let text = String::from_utf8_lossy(head.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&head)).into_owned();
+    let mut lex = super::xml::Lexer::piece(&text, false);
+    while let Some(tok) = lex.next_tok() {
+        if let super::xml::Tok::Start(name, _, _) = tok {
+            return (!name.is_empty()).then(|| name.to_string());
+        }
+    }
+    None
+}
+
+/// The items of the tables at one element path (`tables`, appended by the item's `steps`) and of
+/// the element paths under it, depth first.
+fn xml_items(
+    tables: &[&Table],
+    name: String,
+    steps: Vec<(String, String)>,
+    out: &mut Vec<Draft>,
+    depth: usize,
+) {
+    if depth >= super::lib::xmldoc::MAX_DEPTH || out.len() >= MAX_ITEMS {
+        return;
+    }
+    // the appended columns, in order of first appearance; nested: one of its cells is a table
+    let mut columns: Vec<(Rc<str>, bool)> = Vec::new();
+    let mut at: HashMap<Rc<str>, usize> = HashMap::new();
+    for t in tables {
+        for (i, c) in t.columns.iter().enumerate() {
+            let nested = t.rows.iter().any(|r| matches!(r.get(i), Some(Value::Table(_))));
+            match at.get(&c.name).and_then(|&k| columns.get_mut(k)) {
+                Some(e) => e.1 |= nested,
+                None => {
+                    at.insert(c.name.clone(), columns.len());
+                    columns.push((c.name.clone(), nested));
+                }
+            }
+        }
+    }
+    let last = steps.last().map(|(n, _)| n.clone()).unwrap_or_default();
+    let nested: Vec<&str> = columns.iter().filter(|(_, n)| *n).map(|(c, _)| &**c).collect();
+    if columns.len() > nested.len() {
+        let mut item = steps.clone();
+        if !nested.is_empty() {
+            let list: Vec<String> = nested.iter().map(|c| m_literal(c)).collect();
+            item.push((
+                "#\"Removed Nested Tables\"".into(),
+                format!("Table.RemoveColumns({last},{{{}}})", list.join(", ")),
+            ));
+        }
+        out.push(Draft {
+            name: name.clone(),
+            kind: "Table",
+            steps: item,
+            hidden: false,
+        });
+    }
+    for col in nested {
+        if out.len() >= MAX_ITEMS {
+            return;
+        }
+        let children: Vec<&Table> = tables
+            .iter()
+            .flat_map(|t| {
+                let i = t.index(col);
+                t.rows.iter().filter_map(move |r| match i.and_then(|i| r.get(i)) {
+                    Some(Value::Table(x)) => Some(&**x),
+                    _ => None,
+                })
+            })
+            .collect();
+        let mut next = steps.clone();
+        next.push((
+            unique_step(&steps, col),
+            format!(
+                "Table.Combine(List.Select({last}[{}], each _ is table))",
+                m_field(col)
+            ),
+        ));
+        xml_items(&children, format!("{name}/{col}"), next, out, depth + 1);
+    }
+}
+
+/// A step name for `name` that no step of `steps` (nor the head step of [`finish`]) has.
+fn unique_step(steps: &[(String, String)], name: &str) -> String {
+    let taken = |s: &str| s == "__bicraft_head" || steps.iter().any(|(n, _)| n == s);
+    let first = m_field(name);
+    if !taken(&first) {
+        return first;
+    }
+    (2..=steps.len().saturating_add(2))
+        .map(|n| m_field(&format!("{name} ({n})")))
+        .find(|s| !taken(s))
+        .unwrap_or(first)
+}
+
 /// The columns of a folder's file list that load (its `Content` and `Attributes` do not).
 const FOLDER_COLUMNS: &str =
     "{\"Name\", \"Extension\", \"Date accessed\", \"Date modified\", \"Date created\", \"Folder Path\"}";
@@ -715,6 +842,187 @@ pub fn mysql(
     opts: &SourceOptions,
 ) -> Result<Vec<NavItem>, Error> {
     database_items(mysql_source(server, database, query), query.is_some(), opts)
+}
+
+/// The source call of an IBM Db2 database: `DB2.Database(server, database[, [Query = …]])`.
+pub fn db2_source(server: &str, database: &str, query: Option<&str>) -> String {
+    match query {
+        Some(q) => format!(
+            "DB2.Database({}, {}, [Query={}])",
+            m_literal(server),
+            m_literal(database),
+            m_literal(q)
+        ),
+        None => format!("DB2.Database({}, {})", m_literal(server), m_literal(database)),
+    }
+}
+
+/// The Navigator of an IBM Db2 database (docs/formats/db2.md): as [`sql_server`]'s, over
+/// `DB2.Database`. The listing runs through the connector `opts.connectors` holds (it must
+/// handle `DB2.Database`).
+pub fn db2(
+    server: &str,
+    database: &str,
+    query: Option<&str>,
+    opts: &SourceOptions,
+) -> Result<Vec<NavItem>, Error> {
+    database_items(db2_source(server, database, query), query.is_some(), opts)
+}
+
+/// The source call of a Snowflake account: `Snowflake.Databases(server, warehouse, [Role = …,
+/// Implementation = "2.0"])`, the role only when one is given.
+pub fn snowflake_source(server: &str, warehouse: &str, role: Option<&str>) -> String {
+    let role = role.map_or(String::new(), |r| format!("Role={}, ", m_literal(r)));
+    format!(
+        "Snowflake.Databases({}, {}, [{role}Implementation=\"2.0\"])",
+        m_literal(server),
+        m_literal(warehouse)
+    )
+}
+
+/// The source call of a Databricks SQL warehouse: `Databricks.Catalogs(host, httpPath, options)`
+/// for an Azure Databricks workspace (`*.azuredatabricks.net`), `DatabricksMultiCloud.Catalogs`
+/// for the others, with the options record Desktop writes (none of them set).
+pub fn databricks_source(host: &str, http_path: &str) -> String {
+    let h = host.trim().trim_end_matches('/').to_ascii_lowercase();
+    let h = h.split(':').next().unwrap_or(&h);
+    let function = if h.ends_with(".azuredatabricks.net") {
+        "Databricks.Catalogs"
+    } else {
+        "DatabricksMultiCloud.Catalogs"
+    };
+    format!(
+        "{function}({}, {}, [Catalog=null, Database=null, EnableAutomaticProxyDiscovery=null])",
+        m_literal(host),
+        m_literal(http_path)
+    )
+}
+
+/// Most listings (one statement each) a Snowflake or Databricks Navigator runs.
+const MAX_LISTINGS: usize = 200;
+
+/// The Navigator of a Snowflake account (docs/formats/data-sources.md, *Snowflake*): the tables
+/// and views of each database's schemas (only `database`'s when given), named
+/// `database.schema.table`, each with the navigation query Desktop writes (`Source =
+/// Snowflake.Databases(…)`, then `<db>_Database`, `<schema>_Schema` and `<table>_Table` (or
+/// `_View`) steps). `INFORMATION_SCHEMA` is left out. The listings run through the connector
+/// `opts.connectors` holds (it must handle `Snowflake.Databases`); nothing is previewed here.
+/// The flag says the listing stopped at [`MAX_ITEMS`] items or [`MAX_LISTINGS`] listings.
+pub fn snowflake(
+    server: &str,
+    warehouse: &str,
+    role: Option<&str>,
+    database: Option<&str>,
+    opts: &SourceOptions,
+) -> Result<(Vec<NavItem>, bool), Error> {
+    catalog_items(snowflake_source(server, warehouse, role), database, opts)
+}
+
+/// The Navigator of a Databricks SQL warehouse (docs/formats/data-sources.md, *Databricks*): as
+/// [`snowflake`]'s, over the catalogs (only `catalog` when given) of `Databricks.Catalogs` or
+/// `DatabricksMultiCloud.Catalogs` ([`databricks_source`]).
+pub fn databricks(
+    host: &str,
+    http_path: &str,
+    catalog: Option<&str>,
+    opts: &SourceOptions,
+) -> Result<(Vec<NavItem>, bool), Error> {
+    catalog_items(databricks_source(host, http_path), catalog, opts)
+}
+
+/// The `(Name, Kind)` rows of the navigation table `expr` evaluates to.
+fn nav_rows(expr: &str, opts: &SourceOptions) -> Result<Vec<(String, String)>, Error> {
+    let t = super::load_m_with(
+        &format!("Table.SelectColumns({expr}, {{\"Name\", \"Kind\"}})"),
+        opts,
+    )?;
+    let text = |name: &str, i: usize| -> String {
+        match t.column(name).and_then(|c| c.values.get(i)) {
+            Some(crate::CellValue::Text(s)) => s.clone(),
+            _ => String::new(),
+        }
+    };
+    Ok((0..t.row_count())
+        .map(|i| (text("Name", i), text("Kind", i)))
+        .collect())
+}
+
+/// The key lookup `{[Name = name, Kind = kind]}[Data]` on `of`.
+fn nav_step(of: &str, name: &str, kind: &str) -> String {
+    format!(
+        "{of}{{[Name={},Kind={}]}}[Data]",
+        m_literal(name),
+        m_literal(kind)
+    )
+}
+
+/// The tables and views of a three-level source (database or catalog, schema, table), each with
+/// its navigation query; see [`snowflake`].
+fn catalog_items(
+    source: String,
+    only: Option<&str>,
+    opts: &SourceOptions,
+) -> Result<(Vec<NavItem>, bool), Error> {
+    let mut listings = 0usize;
+    let mut list = |expr: &str| -> Result<Option<Vec<(String, String)>>, Error> {
+        if listings >= MAX_LISTINGS {
+            return Ok(None);
+        }
+        listings += 1;
+        nav_rows(expr, opts).map(Some)
+    };
+    let databases: Vec<String> = match only {
+        Some(d) => vec![d.to_string()],
+        None => match list(&source)? {
+            Some(rows) => rows
+                .into_iter()
+                .filter(|(_, k)| k == "Database")
+                .map(|(n, _)| n)
+                .collect(),
+            None => Vec::new(),
+        },
+    };
+    let mut out = Vec::new();
+    for db in &databases {
+        let db_expr = nav_step(&source, db, "Database");
+        let Some(schemas) = list(&db_expr)? else {
+            return Ok((out, true));
+        };
+        for (schema, kind) in schemas {
+            if kind != "Schema" || schema.eq_ignore_ascii_case("information_schema") {
+                continue;
+            }
+            let schema_expr = nav_step(&db_expr, &schema, "Schema");
+            let Some(tables) = list(&schema_expr)? else {
+                return Ok((out, true));
+            };
+            for (table, kind) in tables {
+                if kind != "Table" && kind != "View" {
+                    continue;
+                }
+                if out.len() >= MAX_ITEMS {
+                    return Ok((out, true));
+                }
+                let db_step = m_field(&format!("{db}_Database"));
+                let schema_step = m_field(&format!("{schema}_Schema"));
+                let table_step = m_field(&format!("{table}_{kind}"));
+                let steps = vec![
+                    ("Source".to_string(), source.clone()),
+                    (db_step.clone(), nav_step("Source", db, "Database")),
+                    (schema_step.clone(), nav_step(&db_step, &schema, "Schema")),
+                    (table_step.clone(), nav_step(&schema_step, &table, &kind)),
+                ];
+                out.push(NavItem {
+                    name: format!("{db}.{schema}.{table}"),
+                    kind,
+                    m: let_text(&steps, &table_step),
+                    hidden: false,
+                    error: None,
+                });
+            }
+        }
+    }
+    Ok((out, false))
 }
 
 /// The items of the database a source call opens: its tables and views (`Schema`, `Item`), or

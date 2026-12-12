@@ -117,12 +117,96 @@ pub trait Source {
     fn root_is_table(&self) -> bool {
         false
     }
+    /// Whether a source whose root is a table ([`Source::root_is_table`]) still folds the steps
+    /// after it: a native query run with `EnableFolding = true` ([`Source::native_query`]), whose
+    /// later steps become a query over it. Its rows are then [`Source::fetch`] of an empty
+    /// `table` path, which [`Source::columns`] of the empty path also describes.
+    fn root_folds(&self) -> bool {
+        false
+    }
+    /// `Value.NativeQuery(target, …)` where `target` is the navigation node at `path`: a source
+    /// whose root is the query's answer ([`Source::root_is_table`]). `Ok(None)`: this connector
+    /// runs no native query; an error: it does, but not at this node or with these parameters.
+    fn native_query(
+        &mut self,
+        path: &[String],
+        query: &NativeQuery,
+    ) -> Result<Option<Box<dyn Source>>, ConnectError> {
+        let _ = (path, query);
+        Ok(None)
+    }
     /// The text [`Source::fetch`] would send for `query` (a SQL statement, a URL), without
     /// running it: Power Query's *View native query*. Looking a table up may still read the
     /// source's metadata. `Ok(None)`: the connector cannot show it.
     fn native(&mut self, query: &RemoteQuery) -> Result<Option<String>, ConnectError> {
         let _ = query;
         Ok(None)
+    }
+    /// The foreign keys held by the tables at `tables` (navigation paths from the root), read
+    /// from the source's catalog (`Tables.GetRelationships`). It may also give keys of other
+    /// tables, which the evaluator drops. `Ok(None)`: this connector reads no foreign keys.
+    fn foreign_keys(&mut self, tables: &[Vec<String>]) -> Result<Option<Vec<ForeignKey>>, ConnectError> {
+        let _ = tables;
+        Ok(None)
+    }
+}
+
+/// A foreign key of a source's table ([`Source::foreign_keys`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignKey {
+    /// The navigation path of the table holding the key.
+    pub table: Vec<String>,
+    /// Its columns, in key order.
+    pub columns: Vec<String>,
+    /// The navigation path of the table it references.
+    pub to_table: Vec<String>,
+    /// The referenced columns, in the same order.
+    pub to_columns: Vec<String>,
+}
+
+impl ForeignKey {
+    /// The keys in the rows of a catalog query, one row per key column, whose text cells are
+    /// the key's name, the holding table's schema and name, the column, the referenced table's
+    /// schema and name and the referenced column; the rows of one key are consecutive, in key
+    /// order. `path` gives a table's navigation path from its schema and name. A row with a
+    /// missing or non-text cell is skipped.
+    pub fn from_rows(rows: &[Vec<RemoteValue>], path: impl Fn(&str, &str) -> Vec<String>) -> Vec<ForeignKey> {
+        let mut out: Vec<ForeignKey> = Vec::new();
+        let mut last: Option<[String; 5]> = None;
+        for row in rows {
+            let Some(
+                [
+                    RemoteValue::Text(name),
+                    RemoteValue::Text(schema),
+                    RemoteValue::Text(table),
+                    RemoteValue::Text(column),
+                    RemoteValue::Text(to_schema),
+                    RemoteValue::Text(to_table),
+                    RemoteValue::Text(to_column),
+                ],
+            ) = row.get(..7)
+            else {
+                continue;
+            };
+            let id = [name, schema, table, to_schema, to_table].map(String::clone);
+            let (column, to_column) = (column.clone(), to_column.clone());
+            match out.last_mut() {
+                Some(k) if last.as_ref() == Some(&id) => {
+                    k.columns.push(column);
+                    k.to_columns.push(to_column);
+                }
+                _ => {
+                    out.push(ForeignKey {
+                        table: path(&id[1], &id[2]),
+                        columns: vec![column],
+                        to_table: path(&id[3], &id[4]),
+                        to_columns: vec![to_column],
+                    });
+                    last = Some(id);
+                }
+            }
+        }
+        out
     }
 }
 
@@ -182,6 +266,40 @@ pub enum Arg {
     List(Vec<Arg>),
     /// Any other value, by its M type name.
     Other(&'static str),
+}
+
+/// A query in the source's own language, `Value.NativeQuery(target, query, parameters,
+/// options)` ([`Source::native_query`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NativeQuery {
+    /// The text, sent as written.
+    pub query: String,
+    /// [`Arg::Null`], a record (named parameters) or a list (positional ones).
+    pub parameters: Arg,
+    /// `EnableFolding = true`: the steps after it may fold into a query over it.
+    pub fold: bool,
+}
+
+impl NativeQuery {
+    /// Whether `q`, a query of the native query's root, asks for its rows as they are, so the
+    /// native query runs alone even when it folds.
+    pub fn plain(q: &RemoteQuery) -> bool {
+        *q == RemoteQuery::default()
+    }
+
+    /// The parameters as `(name, value)` pairs: a record's fields, or nothing; an error naming
+    /// `connector` for a list, which it does not bind.
+    pub fn named(&self, connector: &str) -> Result<Vec<(String, Arg)>, ConnectError> {
+        match &self.parameters {
+            Arg::Null => Ok(Vec::new()),
+            Arg::Record(fields) => Ok(fields.clone()),
+            Arg::List(l) if l.is_empty() => Ok(Vec::new()),
+            _ => Err(ConnectError::new(
+                ConnectErrorKind::Unsupported,
+                format!("Value.NativeQuery: {connector} parameters are named: give them as a record"),
+            )),
+        }
+    }
 }
 
 /// One row of a navigation table: the `Name` and `Kind` columns and whether `Data` is a table of
@@ -569,17 +687,36 @@ pub enum RowExpr {
     Coalesce(Box<RowExpr>, Box<RowExpr>),
     /// `if c then e else null`.
     Where(Box<RowCond>, Box<RowExpr>),
+    /// `if c then a else b`.
+    If(Box<RowCond>, Box<RowExpr>, Box<RowExpr>),
+    /// `a / b` that is null when either side is null or `b` is 0 (M: `a / (if b = 0 then null
+    /// else b)`, or `a / n` for a constant `n` other than 0, which never gives an infinity); a
+    /// double, of whole numbers and doubles only.
+    Div(Box<RowExpr>, Box<RowExpr>),
+    /// The decimal `e` in ten-thousandths, as a double (M: `Double.From(e * 10000)`): exact while
+    /// it is below 2^53, the caller's guard keeping larger values off the source.
+    Units(Box<RowExpr>),
+    /// The double `e` of ten-thousandths rounded half away from zero to a whole number, as the
+    /// exact decimal of that many ten-thousandths (M: `Currency.From(Number.RoundAwayFromZero(e)
+    /// / 10000)`): DAX's Currency result of a product or quotient, `e` holding no other `Round`.
+    Round(Box<RowExpr>),
 }
 
-/// A condition of a [`RowExpr::Where`], in M semantics; it is never null.
+/// A condition of a [`RowExpr::Where`] or [`RowExpr::If`], in M semantics; it is never null.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RowCond {
     /// `a and b and …`.
     And(Vec<RowCond>),
+    /// `a or b or …`.
+    Or(Vec<RowCond>),
+    /// `not c`.
+    Not(Box<RowCond>),
     /// `a op b`, neither side ever null (a constant, a `x ?? constant`, or made of them).
     Compare(RowExpr, CmpOp, RowExpr),
     /// `List.Contains({n1, n2, …}, e)` of whole-number constants: false for a null `e`.
     In(RowExpr, Vec<i64>),
+    /// `e <> null`.
+    NotNull(RowExpr),
 }
 
 /// The numbers a [`RowExpr`] computes with.
@@ -617,6 +754,18 @@ impl RowKind {
         }
     }
 
+    /// The kind of the branches `a` and `b` of an [`RowExpr::If`]: one kind, or whole numbers with
+    /// doubles; `None` for a decimal beside another kind (each row keeps its branch's type in
+    /// DAX, whose average of decimal and whole values is a double).
+    fn either(a: RowKind, b: RowKind) -> Option<RowKind> {
+        use RowKind::*;
+        match (a, b) {
+            _ if a == b => Some(a),
+            (Whole, Double) | (Double, Whole) => Some(Double),
+            _ => None,
+        }
+    }
+
     /// The kind of a product of `a` and `b`; `None` for a decimal by a double or by a decimal.
     fn times(a: RowKind, b: RowKind) -> Option<RowKind> {
         use RowKind::*;
@@ -638,6 +787,11 @@ pub struct RowSql<'a> {
     pub real: &'a dyn Fn(f64) -> String,
     /// What starts a product of kind [`RowKind::Double`] (MySQL's `1e0 * `), else empty.
     pub double_product: &'a str,
+    /// An exact decimal expression in ten-thousandths as an exact double ([`RowExpr::Units`]): its
+    /// value times 10 000 cast to the 64-bit integer, then to the double.
+    pub units: &'a dyn Fn(&str) -> String,
+    /// A double holding a whole number cast to the 64-bit integer ([`RowExpr::Round`]).
+    pub whole: &'a dyn Fn(&str) -> String,
 }
 
 impl RowExpr {
@@ -649,13 +803,32 @@ impl RowExpr {
             RowExpr::Mul(a, b) | RowExpr::Coalesce(a, b) => 1 + a.nodes() + b.nodes(),
             RowExpr::Sum(v) => 1 + v.iter().map(RowExpr::nodes).sum::<usize>(),
             RowExpr::Where(c, e) => 1 + c.nodes() + e.nodes(),
+            RowExpr::If(c, a, b) => 1 + c.nodes() + a.nodes() + b.nodes(),
+            RowExpr::Div(a, b) => 1 + a.nodes() + b.nodes(),
+            RowExpr::Units(e) | RowExpr::Round(e) => 1 + e.nodes(),
+        }
+    }
+
+    /// Whether a [`RowExpr::Round`] is among the parts (its SQL writes its operand four times, so
+    /// one is never nested in another).
+    fn rounds(&self) -> bool {
+        match self {
+            RowExpr::Column(_) | RowExpr::Int(_) | RowExpr::Real(_) => false,
+            RowExpr::Round(_) => true,
+            RowExpr::Neg(e) | RowExpr::Units(e) => e.rounds(),
+            RowExpr::Mul(a, b) | RowExpr::Coalesce(a, b) | RowExpr::Div(a, b) => a.rounds() || b.rounds(),
+            RowExpr::Sum(v) => v.iter().any(RowExpr::rounds),
+            RowExpr::Where(c, e) => c.rounds() || e.rounds(),
+            RowExpr::If(c, a, b) => c.rounds() || a.rounds() || b.rounds(),
         }
     }
 
     /// The kind of the value, `None` when the expression is not one the source computes as the
     /// model does: a column that is not a number (`ty` gives the columns' types), a decimal with
-    /// a double (DAX rounds a decimal by a double to 4 places), two decimals multiplied (a double
-    /// in DAX), an invalid condition, or more than [`MAX_ROW_NODES`] nodes.
+    /// a double (DAX rounds a decimal by a double to 4 places: [`RowExpr::Round`] of
+    /// [`RowExpr::Units`] instead), two decimals multiplied (a double in DAX), a division with a
+    /// decimal, a `Round` within a `Round`, an invalid condition, or more than [`MAX_ROW_NODES`]
+    /// nodes.
     pub fn kind(&self, ty: &dyn Fn(&str) -> Option<RemoteType>) -> Option<RowKind> {
         if self.nodes() > MAX_ROW_NODES {
             return None;
@@ -682,6 +855,33 @@ impl RowExpr {
                 c.valid(ty)?;
                 e.kind_of(ty)
             }
+            RowExpr::If(c, a, b) => {
+                c.valid(ty)?;
+                RowKind::either(a.kind_of(ty)?, b.kind_of(ty)?)
+            }
+            RowExpr::Div(a, b) => {
+                for k in [a.kind_of(ty)?, b.kind_of(ty)?] {
+                    if k == RowKind::Decimal {
+                        return None;
+                    }
+                }
+                Some(RowKind::Double)
+            }
+            RowExpr::Units(e) => (e.kind_of(ty)? == RowKind::Decimal).then_some(RowKind::Double),
+            RowExpr::Round(e) => {
+                (e.kind_of(ty)? == RowKind::Double && !e.rounds()).then_some(RowKind::Decimal)
+            }
+        }
+    }
+
+    /// Whether the value is a constant other than 0 (`2`, `-0.5`): a divisor that needs no
+    /// `NULLIF`.
+    pub(crate) fn nonzero_constant(&self) -> bool {
+        match self {
+            RowExpr::Int(n) => *n != 0,
+            RowExpr::Real(x) => f64::from_bits(*x) != 0.0,
+            RowExpr::Neg(e) => e.nonzero_constant(),
+            _ => false,
         }
     }
 
@@ -689,18 +889,25 @@ impl RowExpr {
     fn never_null(&self) -> bool {
         match self {
             RowExpr::Int(_) | RowExpr::Real(_) => true,
-            RowExpr::Neg(e) => e.never_null(),
+            RowExpr::Neg(e) | RowExpr::Units(e) | RowExpr::Round(e) => e.never_null(),
             RowExpr::Coalesce(a, b) => a.never_null() || b.never_null(),
             RowExpr::Mul(a, b) => a.never_null() && b.never_null(),
             RowExpr::Sum(v) => v.iter().any(RowExpr::never_null),
-            RowExpr::Column(_) | RowExpr::Where(..) => false,
+            RowExpr::If(_, a, b) => a.never_null() && b.never_null(),
+            RowExpr::Column(_) | RowExpr::Where(..) | RowExpr::Div(..) => false,
         }
     }
 
     /// The SQL of the value, of kind `kind` ([`RowExpr::kind`]), over `columns`: a sum is
     /// `CASE WHEN every term IS NULL THEN NULL ELSE COALESCE(term, 0) + … END`, a condition
-    /// `CASE WHEN … THEN e END`, a product of doubles starts with `double_product`. Whole
-    /// constants are written as they are and a condition's columns without casts.
+    /// `CASE WHEN … THEN e [ELSE f] END`, a product of doubles starts with `double_product`, a
+    /// division `(1.0 * a / NULLIF(b, 0))` with the double 1.0 first (so no source divides
+    /// whole numbers or decimals) and the `NULLIF` left out for a constant divisor, a
+    /// [`RowExpr::Units`] `w.units` of its decimal and a [`RowExpr::Round`] of `q`
+    /// `(w.whole(SIGN(q) * (FLOOR(ABS(q)) + CASE WHEN ABS(q) - FLOOR(ABS(q)) >= 0.5 THEN 1 ELSE 0
+    /// END)) * 0.0001)`, half away from zero in exact steps (the fraction of a double is exact; no source's `ROUND`
+    /// of a double rounds half away from zero on every platform). Whole constants are written as
+    /// they are and a condition's columns without casts.
     pub fn sql(&self, kind: RowKind, columns: &[RemoteColumn], w: &RowSql<'_>) -> Result<String, String> {
         self.write(kind, columns, w, None)
     }
@@ -783,9 +990,38 @@ impl RowExpr {
             ),
             RowExpr::Where(c, e) => format!(
                 "CASE WHEN {} THEN {} END",
-                c.sql(columns, w, int)?,
+                c.sql(columns, w, int, false)?,
                 e.write(kind, columns, w, int)?
             ),
+            RowExpr::If(c, a, b) => format!(
+                "CASE WHEN {} THEN {} ELSE {} END",
+                c.sql(columns, w, int, false)?,
+                a.write(kind, columns, w, int)?,
+                b.write(kind, columns, w, int)?
+            ),
+            RowExpr::Div(a, b) => {
+                let divisor = b.write(kind, columns, w, int)?;
+                let divisor = if b.nonzero_constant() {
+                    divisor
+                } else {
+                    format!("NULLIF({divisor}, 0)")
+                };
+                format!(
+                    "({} * ({}) / {divisor})",
+                    (w.real)(1.0),
+                    a.write(kind, columns, w, int)?
+                )
+            }
+            RowExpr::Units(e) => (w.units)(&e.write(RowKind::Decimal, columns, w, int)?),
+            RowExpr::Round(e) => {
+                let q = e.write(RowKind::Double, columns, w, int)?;
+                let rounded = format!(
+                    "SIGN({q}) * (FLOOR(ABS({q})) + CASE WHEN ABS({q}) - FLOOR(ABS({q})) >= {} THEN 1 ELSE 0 \
+                     END)",
+                    (w.real)(0.5)
+                );
+                format!("({} * 0.0001)", (w.whole)(&rounded))
+            }
         })
     }
 }
@@ -793,21 +1029,33 @@ impl RowExpr {
 impl RowCond {
     fn nodes(&self) -> usize {
         match self {
-            RowCond::And(v) => 1 + v.iter().map(RowCond::nodes).sum::<usize>(),
+            RowCond::And(v) | RowCond::Or(v) => 1 + v.iter().map(RowCond::nodes).sum::<usize>(),
+            RowCond::Not(c) => 1 + c.nodes(),
             RowCond::Compare(a, _, b) => 1 + a.nodes() + b.nodes(),
             RowCond::In(e, v) => 1 + e.nodes() + v.len(),
+            RowCond::NotNull(e) => 1 + e.nodes(),
+        }
+    }
+
+    fn rounds(&self) -> bool {
+        match self {
+            RowCond::And(v) | RowCond::Or(v) => v.iter().any(RowCond::rounds),
+            RowCond::Not(c) => c.rounds(),
+            RowCond::Compare(a, _, b) => a.rounds() || b.rounds(),
+            RowCond::In(e, _) | RowCond::NotNull(e) => e.rounds(),
         }
     }
 
     /// `Some` when every comparison is of numbers never null and every list is of whole numbers.
     fn valid(&self, ty: &dyn Fn(&str) -> Option<RemoteType>) -> Option<()> {
         match self {
-            RowCond::And(v) => {
+            RowCond::And(v) | RowCond::Or(v) => {
                 for c in v {
                     c.valid(ty)?;
                 }
                 (!v.is_empty()).then_some(())
             }
+            RowCond::Not(c) => c.valid(ty),
             RowCond::Compare(a, _, b) => {
                 a.kind_of(ty)?;
                 b.kind_of(ty)?;
@@ -817,17 +1065,21 @@ impl RowCond {
                 e.kind_of(ty)?;
                 (!v.is_empty()).then_some(())
             }
+            RowCond::NotNull(e) => e.kind_of(ty).map(|_| ()),
         }
     }
 
     /// The SQL of the condition, each side of a comparison never null: its columns as they are
     /// (a comparison of numbers needs no cast), or, with `int` ([`RowExpr::sql_typed`]), cast
-    /// as in a value of the side's kind.
+    /// as in a value of the side's kind. Under a `NOT` (`negated`), a list is never NULL:
+    /// `x IS NOT NULL AND x IN (…)`, so `NOT` of a NULL value's list is true, as in M (SQL's
+    /// `NOT (NULL IN (…))` is NULL, which `CASE WHEN` takes as false).
     fn sql(
         &self,
         columns: &[RemoteColumn],
         w: &RowSql<'_>,
         int: Option<&dyn Fn(i64) -> String>,
+        negated: bool,
     ) -> Result<String, String> {
         let raw = |c: &str, _: RemoteType, _: RowKind| (w.ident)(c);
         let plain = RowSql { value: &raw, ..*w };
@@ -839,13 +1091,19 @@ impl RowCond {
             e.write(kind, columns, cols, int)
         };
         Ok(match self {
-            RowCond::And(v) => {
+            RowCond::And(v) | RowCond::Or(v) => {
                 let parts: Vec<String> = v
                     .iter()
-                    .map(|c| c.sql(columns, w, int))
+                    .map(|c| c.sql(columns, w, int, negated))
                     .collect::<Result<_, _>>()?;
-                format!("({})", parts.join(" AND "))
+                let op = if matches!(self, RowCond::And(_)) {
+                    " AND "
+                } else {
+                    " OR "
+                };
+                format!("({})", parts.join(op))
             }
+            RowCond::Not(c) => format!("(NOT {})", c.sql(columns, w, int, true)?),
             RowCond::Compare(a, op, b) => {
                 let op = match op {
                     CmpOp::Eq => "=",
@@ -859,8 +1117,14 @@ impl RowCond {
             }
             RowCond::In(e, v) => {
                 let list: Vec<String> = v.iter().map(i64::to_string).collect();
-                format!("{} IN ({})", side(e)?, list.join(", "))
+                let x = side(e)?;
+                if negated {
+                    format!("({x} IS NOT NULL AND {x} IN ({}))", list.join(", "))
+                } else {
+                    format!("{x} IN ({})", list.join(", "))
+                }
             }
+            RowCond::NotNull(e) => format!("{} IS NOT NULL", side(e)?),
         })
     }
 }
@@ -929,3 +1193,132 @@ impl fmt::Display for ConnectError {
 }
 
 impl std::error::Error for ConnectError {}
+
+#[cfg(test)]
+mod row_tests {
+    use super::*;
+
+    /// `q` a whole number, `p` a double, `a` a decimal.
+    fn ty(c: &str) -> Option<RemoteType> {
+        match c {
+            "q" => Some(RemoteType::Int64),
+            "p" => Some(RemoteType::Double),
+            "a" => Some(RemoteType::Decimal),
+            _ => None,
+        }
+    }
+
+    fn c(n: &str) -> RowExpr {
+        RowExpr::Column(n.into())
+    }
+
+    fn div(a: RowExpr, b: RowExpr) -> RowExpr {
+        RowExpr::Div(Box::new(a), Box::new(b))
+    }
+
+    /// `if (q ?? 0) > 0 then a else b`.
+    fn branches(a: RowExpr, b: RowExpr) -> RowExpr {
+        let positive = RowCond::Compare(
+            RowExpr::Coalesce(Box::new(c("q")), Box::new(RowExpr::Int(0))),
+            CmpOp::Gt,
+            RowExpr::Int(0),
+        );
+        RowExpr::If(Box::new(positive), Box::new(a), Box::new(b))
+    }
+
+    #[test]
+    fn quotients_and_branches_keep_dax_types() {
+        assert_eq!(div(c("q"), RowExpr::Int(2)).kind(&ty), Some(RowKind::Double));
+        assert_eq!(branches(c("q"), c("p")).kind(&ty), Some(RowKind::Double));
+        assert_eq!(branches(c("a"), c("a")).kind(&ty), Some(RowKind::Decimal));
+        // a Currency quotient or product by a double: the rounded ten-thousandths of a double
+        let units = |e: RowExpr| RowExpr::Units(Box::new(e));
+        let round = |e: RowExpr| RowExpr::Round(Box::new(e));
+        let quotient = round(div(units(c("a")), c("q")));
+        assert_eq!(quotient.kind(&ty), Some(RowKind::Decimal));
+        assert_eq!(units(c("a")).kind(&ty), Some(RowKind::Double));
+        // a decimal quotient (DAX rounds a Currency quotient to 4 places), a decimal beside a whole
+        // number or a double in branches (DAX's average of such values is a double), the units of
+        // a double, a rounded decimal, a rounding within a rounding (its SQL would grow fourfold
+        // at each level)
+        let folded: Vec<RowExpr> = [
+            div(c("a"), RowExpr::Int(2)),
+            div(c("q"), c("a")),
+            branches(c("a"), RowExpr::Int(0)),
+            branches(c("a"), c("p")),
+            units(c("p")),
+            round(c("a")),
+            round(div(units(quotient.clone()), RowExpr::Int(2))),
+        ]
+        .into_iter()
+        .filter(|e| e.kind(&ty).is_some())
+        .collect();
+        assert!(folded.is_empty(), "{folded:?}");
+    }
+
+    #[test]
+    fn lists_under_not_are_never_null_and_divisions_by_values_are_null_for_0() {
+        let columns: Vec<RemoteColumn> = ["q", "p", "a"]
+            .iter()
+            .filter_map(|n| {
+                Some(RemoteColumn {
+                    name: (*n).into(),
+                    ty: ty(n)?,
+                    comparable: true,
+                    padded_text: false,
+                })
+            })
+            .collect();
+        let ident = |c: &str| format!("\"{c}\"");
+        let value = |c: &str, _: RemoteType, _: RowKind| format!("\"{c}\"");
+        let real = |x: f64| format!("{x:e}");
+        let units = |e: &str| format!("UNITS({e})");
+        let whole = |e: &str| format!("WHOLE({e})");
+        let w = RowSql {
+            ident: &ident,
+            value: &value,
+            real: &real,
+            double_product: "",
+            units: &units,
+            whole: &whole,
+        };
+        let not_listed = RowCond::Not(Box::new(RowCond::In(c("q"), vec![1, 2])));
+        let e = RowExpr::Where(
+            Box::new(not_listed),
+            Box::new(RowExpr::Sum(vec![
+                div(c("p"), c("q")),
+                div(c("p"), RowExpr::Neg(Box::new(RowExpr::Int(4)))),
+            ])),
+        );
+        let kind = e.kind(&ty);
+        assert_eq!(kind, Some(RowKind::Double));
+        let sql = e.sql(RowKind::Double, &columns, &w).unwrap();
+        for want in [
+            // SQL's `NOT (NULL IN (1, 2))` is NULL, which `CASE WHEN` takes as false
+            "CASE WHEN (NOT (\"q\" IS NOT NULL AND \"q\" IN (1, 2))) THEN ",
+            // a NULL for 0, never a division by 0; a constant divisor as it is
+            "(1e0 * (\"p\") / NULLIF(\"q\", 0))",
+            "(1e0 * (\"p\") / (-(4)))",
+        ] {
+            assert!(sql.contains(want), "{want}\n{sql}");
+        }
+        // a Currency quotient rounds the double of ten-thousandths half away from zero in exact
+        // steps; a guard tests a value for null
+        let rounded = RowExpr::Round(Box::new(div(RowExpr::Units(Box::new(c("a"))), c("q"))));
+        assert_eq!(rounded.kind(&ty), Some(RowKind::Decimal));
+        let q = "(1e0 * (UNITS(\"a\")) / NULLIF(\"q\", 0))";
+        assert_eq!(
+            rounded.sql(RowKind::Decimal, &columns, &w).unwrap(),
+            format!(
+                "(WHOLE(SIGN({q}) * (FLOOR(ABS({q})) + CASE WHEN ABS({q}) - FLOOR(ABS({q})) >= 5e-1 THEN 1 \
+                 ELSE 0 END)) * 0.0001)"
+            )
+        );
+        let guard = RowExpr::Where(Box::new(RowCond::NotNull(c("p"))), Box::new(RowExpr::Int(1)));
+        assert_eq!(guard.kind(&ty), Some(RowKind::Whole));
+        assert_eq!(
+            guard.sql(RowKind::Whole, &columns, &w).unwrap(),
+            "CASE WHEN \"p\" IS NOT NULL THEN (1) END"
+        );
+    }
+}

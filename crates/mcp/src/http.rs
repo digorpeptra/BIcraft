@@ -18,7 +18,7 @@
 //! `server/discover`, `tools/list` and `tools/call`, with the stdio server's tools unchanged.
 //!
 //! BIcraft is stateful, so the workspace is named by the URL: each workspace (a subfolder of the
-//! server root) has one engine [`Session`] in server mode rooted at that folder ([`new_session`],
+//! server root) has one engine [`Session`] in server mode rooted at that folder ([`HttpConfig::session`],
 //! `docs/server-mode.md`: tool paths are relative to the workspace and cannot leave it, commands
 //! denied on a server are hidden from `tools/list` and `list_commands` and refused, network
 //! access only with [`HttpConfig::allow_network`]), and its tool calls run one at a time behind a mutex,
@@ -36,15 +36,18 @@
 //! ([`HttpConfig::idle_timeout`]) live in the child modules.
 
 mod files;
+mod logins;
 mod metrics;
 mod ops;
 mod paths;
+mod ratelimit;
 mod readview;
 mod reqlog;
 mod rwgate;
 mod viewer;
 
 pub use ops::{DrainReport, ShutdownSignal};
+pub use ratelimit::RateLimit;
 pub use reqlog::{LogFormat, LogSink, log_event};
 pub use viewer::CONTROL_HEADER as VIEWER_CONTROL_HEADER;
 pub use viewer::COOKIE as VIEWER_COOKIE;
@@ -84,6 +87,9 @@ pub const WORKSPACE_NOT_FOUND: i64 = -31002;
 pub const UNAUTHORIZED: i64 = -31003;
 /// The server is shutting down (HTTP 503 with `Retry-After`).
 pub const SHUTTING_DOWN: i64 = -31004;
+/// Too many requests from one identity, or too many failed authentications from one address
+/// (HTTP 429 with `Retry-After`).
+pub const RATE_LIMITED: i64 = -31005;
 
 /// The protected resource metadata path (RFC 9728 §3), at the root or followed by the endpoint
 /// path.
@@ -209,6 +215,24 @@ pub struct HttpConfig {
     /// (`--viewer-control`, [`viewer`]): agents with an editor identity and this token drive and
     /// screenshot their own app pages. `None`, the default: off, the routes answer 404.
     pub viewer_control: Option<ControlToken>,
+    /// Requests per authenticated identity (`--rate-limit`, [`ratelimit`]): beyond, 429 with
+    /// `Retry-After`. `None`, the default: no limit.
+    pub rate_limit: Option<RateLimit>,
+    /// Failed authentications per client address (`--auth-failure-limit`): once spent, the
+    /// address gets 429 before its credentials are even read. `None`, the default: no limit.
+    pub auth_failure_limit: Option<RateLimit>,
+    /// How often the API tokens files are checked for a change and read again
+    /// ([`bicraft_auth::Authenticator::reload_tokens`]). Default 5 s; `None`: never.
+    pub tokens_poll: Option<Duration>,
+    /// The folder where the viewer's browser logins are kept across restarts (`--viewer-logins-dir`,
+    /// [`logins`]): hashed, in an owner-only file. `None`, the default: in memory only.
+    pub logins_dir: Option<PathBuf>,
+    /// The longest DAX `timeout_ms` a session accepts (`--max-dax-timeout`). Default: the
+    /// command's own maximum (600 s); `bicraft-cli serve` always sets its own cap (120 s unless
+    /// told otherwise).
+    pub max_dax_timeout_ms: u64,
+    /// The most commands of one `batch` (`--max-batch`; default 500).
+    pub max_batch_steps: usize,
 }
 
 /// The control token of [`HttpConfig::viewer_control`]: never printed (`Debug` hides it).
@@ -286,7 +310,28 @@ impl Default for HttpConfig {
             recovery_dir: None,
             allow_autosave: false,
             viewer_control: None,
+            rate_limit: None,
+            auth_failure_limit: None,
+            tokens_poll: Some(Duration::from_secs(5)),
+            logins_dir: None,
+            max_dax_timeout_ms: 600_000,
+            max_batch_steps: 500,
         }
+    }
+}
+
+impl HttpConfig {
+    /// A fresh server-mode session rooted at the workspace folder `dir` (`docs/server-mode.md`):
+    /// every path parameter is resolved inside `dir` (absolute paths, `..` and links leaving it
+    /// are refused), commands denied in server mode are refused, network access follows
+    /// [`HttpConfig::allow_network`], and the caps on DAX timeouts and batches apply.
+    pub fn session(&self, dir: &Path) -> Result<Session, String> {
+        Ok(Session::server(
+            ServerConfig::new(dir)?
+                .allow_network(self.allow_network)
+                .max_dax_timeout_ms(self.max_dax_timeout_ms)
+                .max_batch_steps(self.max_batch_steps),
+        ))
     }
 }
 
@@ -305,13 +350,17 @@ const UNIQUE_HEADERS: &[&str] = &[
     H_NAME,
 ];
 
-/// One workspace: its session, and how many tool calls (and file commits) run or wait for it.
+/// One workspace: its session, and how many requests (tool calls, viewer reads, file commits) and
+/// how many tool calls run or wait for it.
 struct Workspace {
     /// Read-only calls share it, the others run alone (`rwgate.rs`).
     session: rwgate::SessionLock<Session>,
     /// Incremented under the workspace map's lock ([`State::checkout`]), so the idle reaper,
     /// which checks it under the same lock, never closes a workspace someone is about to use.
     pending: AtomicUsize,
+    /// Tool calls running or waiting: their places in the queue (`queue_per_workspace`). Viewer
+    /// reads and file commits count in `pending` only, so they never take a tool call's place.
+    calls: AtomicUsize,
     /// Milliseconds since [`State::epoch`] at the last tool call's start or end.
     last_used: AtomicU64,
     /// The file to reopen before the next tool call (after an idle close, or after an upload
@@ -330,6 +379,7 @@ impl Workspace {
         Self {
             session: rwgate::SessionLock::new(session, max_readers),
             pending: AtomicUsize::new(0),
+            calls: AtomicUsize::new(0),
             last_used: AtomicU64::new(now_ms),
             reopen: Mutex::new(None),
             warned: AtomicBool::new(false),
@@ -375,6 +425,13 @@ struct State {
     viewer_streams: AtomicUsize,
     /// The last revision of each workspace's closed sessions ([`State::revision_floor`]).
     last_revisions: Mutex<HashMap<String, u64>>,
+    /// The last first revision given to a new session, of any workspace or view
+    /// ([`State::revision_floor`]).
+    last_floor: AtomicU64,
+    /// Requests per identity ([`HttpConfig::rate_limit`]).
+    rate: Option<ratelimit::Buckets<String>>,
+    /// Failed authentications per client address ([`HttpConfig::auth_failure_limit`]).
+    failures: Option<ratelimit::Buckets<IpAddr>>,
 }
 
 /// A running MCP HTTP endpoint. Dropping it stops accepting connections.
@@ -387,6 +444,9 @@ pub struct HttpServer {
     /// The metrics listener's address and accept loop, when [`HttpConfig::metrics_listen`] is set.
     metrics_addr: Option<SocketAddr>,
     metrics_accept: Option<JoinHandle<()>>,
+    /// The thread that reads the API tokens files again when they change
+    /// ([`HttpConfig::tokens_poll`]).
+    tokens_watch: Option<JoinHandle<()>>,
 }
 
 impl HttpServer {
@@ -450,13 +510,17 @@ impl HttpServer {
         // upload leftovers of an earlier run that did not shut down cleanly
         ops::remove_temp_dirs(&root);
         let metrics = metrics::Metrics::new(config.metrics_workspace_label);
+        let (logins, logins_error) = viewer::Logins::restore(config.logins_dir.clone());
         let state = Arc::new(State {
             metrics,
             metrics_stop: AtomicBool::new(false),
             views: Mutex::new(HashMap::new()),
-            logins: Mutex::new(viewer::Logins::default()),
+            logins: Mutex::new(logins),
+            rate: config.rate_limit.map(ratelimit::Buckets::new),
+            failures: config.auth_failure_limit.map(ratelimit::Buckets::new),
             viewer_streams: AtomicUsize::new(0),
             last_revisions: Mutex::new(HashMap::new()),
+            last_floor: AtomicU64::new(0),
             conns: Connections::new(config.max_connections, config.max_connections_per_ip),
             unique,
             config,
@@ -472,6 +536,24 @@ impl HttpServer {
             commit: Mutex::new(()),
             epoch: Instant::now(),
         });
+        if let Some(e) = logins_error {
+            state.log(
+                "warn",
+                "viewer",
+                &format!("bicraft serve: the kept viewer logins could not be read (starting with none): {e}"),
+            );
+        }
+        let tokens_watch = match (&state.config.auth, state.config.tokens_poll) {
+            (Some(a), Some(every)) if a.has_tokens_files() => {
+                let watch_state = Arc::clone(&state);
+                Some(
+                    thread::Builder::new()
+                        .name("bicraft-tokens".into())
+                        .spawn(move || watch_tokens(&watch_state, every))?,
+                )
+            }
+            _ => None,
+        };
         let reaper = match state.config.idle_timeout {
             Some(timeout) => {
                 let reaper_state = Arc::clone(&state);
@@ -530,6 +612,7 @@ impl HttpServer {
             reaper,
             metrics_addr,
             metrics_accept,
+            tokens_watch,
         })
     }
 
@@ -616,6 +699,43 @@ impl Drop for HttpServer {
         if let Some(m) = self.metrics_accept.take() {
             let _ = m.join();
         }
+        if let Some(t) = self.tokens_watch.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Reads the API tokens files again whenever they change, every `every`, until the server
+/// stops: a good file replaces the tokens at once (no restart), a bad one keeps the previous
+/// tokens and is logged (docs/auth.md, "API tokens").
+fn watch_tokens(state: &State, every: Duration) {
+    let Some(auth) = state.config.auth.as_ref() else {
+        return;
+    };
+    let tick = every.min(Duration::from_millis(200));
+    let mut waited = Duration::ZERO;
+    while !state.stop.load(Ordering::SeqCst) {
+        thread::sleep(tick);
+        waited = waited.saturating_add(tick);
+        if waited < every {
+            continue;
+        }
+        waited = Duration::ZERO;
+        match auth.reload_tokens() {
+            Ok(None) => {}
+            Ok(Some(n)) => state.log(
+                "info",
+                "auth",
+                &format!("bicraft serve: API tokens file changed: {n} API token(s) now"),
+            ),
+            Err(e) => state.log(
+                "warn",
+                "auth",
+                &format!(
+                    "bicraft serve: the API tokens file was not reloaded (the previous tokens stay): {e}"
+                ),
+            ),
+        }
     }
 }
 
@@ -666,6 +786,19 @@ fn unauthorized(auth: &Authenticator, denial: &Denial, metadata_url: &str) -> Re
     };
     let mut r = Reject::new(status, None, UNAUTHORIZED, message);
     r.extra.push(("WWW-Authenticate", challenge));
+    r
+}
+
+/// The answer once a rate limit is reached: 429 with `Retry-After`.
+fn rate_limited(wait: Duration, what: &str) -> Reject {
+    let after = ratelimit::retry_after(wait);
+    let mut r = Reject::new(
+        Status::TooManyRequests,
+        None,
+        RATE_LIMITED,
+        &format!("too many {what}: retry after {after} s"),
+    );
+    r.extra.push(("Retry-After", after));
     r
 }
 
@@ -748,25 +881,54 @@ impl State {
         );
     }
 
+    /// Before authentication: a client address that spent its failed authentications
+    /// ([`HttpConfig::auth_failure_limit`]) gets 429, before its credentials are read. Addresses
+    /// count under their [`bicraft_http::peer_key`] (an IPv6 client by its /64).
+    fn admit_peer(&self, peer: IpAddr) -> Result<(), Reject> {
+        match &self.failures {
+            Some(b) => b
+                .check(&bicraft_http::peer_key(peer), Instant::now())
+                .map_err(|wait| rate_limited(wait, "authentication failures")),
+            None => Ok(()),
+        }
+    }
+
+    /// A failed authentication from `peer` spends its bucket.
+    fn auth_failed(&self, peer: IpAddr) {
+        if let Some(b) = &self.failures {
+            let _ = b.take(&bicraft_http::peer_key(peer), Instant::now());
+        }
+    }
+
+    /// An authenticated request spends its identity's bucket ([`HttpConfig::rate_limit`]): 429
+    /// once empty.
+    fn admit_identity(&self, key: &str) -> Result<(), Reject> {
+        match &self.rate {
+            Some(b) => b
+                .take(&key.to_string(), Instant::now())
+                .map_err(|wait| rate_limited(wait, "requests")),
+            None => Ok(()),
+        }
+    }
+
     /// Milliseconds since the server started.
     fn now_ms(&self) -> u64 {
         u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
     /// The workspace's session, created on first use (with the file an idle close left to
-    /// reopen), and its queue place: the number of calls that held one before. The place is
-    /// taken under the map's lock (see [`Workspace::pending`]); the caller releases it with
-    /// [`Queued`].
-    fn checkout(&self, id: &str, dir: &Path) -> Result<(Arc<Workspace>, usize), WorkspaceError> {
+    /// reopen), counted in its `pending` under the map's lock (see [`Workspace::pending`]); the
+    /// caller releases it with [`Queued`].
+    fn checkout(&self, id: &str, dir: &Path) -> Result<Arc<Workspace>, WorkspaceError> {
         let mut map = self.workspaces.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(w) = map.get(id) {
-            let place = w.pending.fetch_add(1, Ordering::SeqCst);
-            return Ok((Arc::clone(w), place));
+            w.pending.fetch_add(1, Ordering::SeqCst);
+            return Ok(Arc::clone(w));
         }
         if map.len() >= self.config.max_workspaces {
             return Err(WorkspaceError::TooMany);
         }
-        let mut session = new_session(dir, self.config.allow_network).map_err(WorkspaceError::Session)?;
+        let mut session = self.config.session(dir).map_err(WorkspaceError::Session)?;
         session.set_recovery(self.recovery_config(id, None));
         // revisions never repeat for a workspace: an `expected_revision` read from an older
         // session (before an idle close, or before a restart) never matches this one
@@ -777,12 +939,14 @@ impl State {
         *w.reopen.lock().unwrap_or_else(|e| e.into_inner()) = reopen;
         let w = Arc::new(w);
         map.insert(id.to_string(), Arc::clone(&w));
-        Ok((w, 0))
+        Ok(w)
     }
 
     /// The first revision of a new session of workspace `id`: above every revision its earlier
     /// sessions in this process reached, and above the wall clock in milliseconds (above what
     /// an earlier process can have reached, unless it ran more than one command per millisecond).
+    /// Two sessions never start at the same revision, even when opened in the same millisecond
+    /// ([`next_floor`]).
     fn revision_floor(&self, id: &str) -> u64 {
         let clock = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -794,7 +958,7 @@ impl State {
             .get(id)
             .copied()
             .unwrap_or(0);
-        clock.max(last.saturating_add(1))
+        next_floor(&self.last_floor, clock.max(last.saturating_add(1)))
     }
 
     /// The journal settings of an editor session of workspace `id` (`owner`: a document view's
@@ -831,16 +995,6 @@ enum WorkspaceError {
     TooMany,
     /// The folder cannot be a server root (it vanished, or cannot be read).
     Session(String),
-}
-
-/// A fresh server-mode session rooted at the workspace folder `dir` (`docs/server-mode.md`):
-/// every path parameter is resolved inside `dir` (absolute paths, `..` and links leaving it are
-/// refused), commands denied in server mode are refused, and network access follows
-/// `allow_network`.
-pub fn new_session(dir: &Path, allow_network: bool) -> Result<Session, String> {
-    Ok(Session::server(
-        ServerConfig::new(dir)?.allow_network(allow_network),
-    ))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1278,9 +1432,13 @@ fn authorize(
     let base = public_base(auth, host);
     let resource = format!("{base}/w/{id}/mcp");
     reqlog::caller("unauthenticated");
+    state.admit_peer(peer)?;
     let identity = auth
         .authenticate(peer, |n| head.header(n), &[resource, base.clone()])
-        .map_err(|d| unauthorized(auth, &d, &format!("{base}{RESOURCE_METADATA_PATH}/w/{id}/mcp")))?;
+        .map_err(|d| {
+            state.auth_failed(peer);
+            unauthorized(auth, &d, &format!("{base}{RESOURCE_METADATA_PATH}/w/{id}/mcp"))
+        })?;
     // the mode only (the label's prefix): never the subject
     reqlog::caller(match identity.label().split(':').next() {
         Some("oidc") => "oidc",
@@ -1288,8 +1446,10 @@ fn authorize(
         Some("token") => "token",
         _ => "other",
     });
+    let key = readview::identity_key(&identity);
+    state.admit_identity(&key)?;
     auth.access(&identity, id)
-        .map(|a| Some((a, readview::identity_key(&identity))))
+        .map(|a| Some((a, key)))
         .ok_or_else(|| Reject::new(Status::NotFound, None, WORKSPACE_NOT_FOUND, "no such workspace"))
 }
 
@@ -1551,7 +1711,7 @@ fn call(
     let reader = role == tools::Role::Reader && state.config.auth.is_some();
     // a document view's endpoint runs on that view's own session (docs/mcp.md, "Document views")
     let mut bound: Option<&str> = None;
-    let (workspace, place) = if let Some((vid, token)) = view {
+    let workspace = if let Some((vid, token)) = view {
         let views = state.views(id);
         viewer::purge_doc_views(state, id, &views);
         let key = if who.is_empty() { "local" } else { who };
@@ -1590,8 +1750,8 @@ fn call(
             }
             Ok(viewer::DocView::Edit(w)) => {
                 bound = Some(vid);
-                let place = w.pending.fetch_add(1, Ordering::SeqCst);
-                (w, place)
+                w.pending.fetch_add(1, Ordering::SeqCst);
+                w
             }
         }
     } else {
@@ -1610,6 +1770,9 @@ fn call(
         })?
     };
     let _queued = Queued(&workspace.pending);
+    // the queue's places are the tool calls' own: waiting viewer reads never fill it
+    let place = workspace.calls.fetch_add(1, Ordering::SeqCst);
+    let _call = Queued(&workspace.calls);
     if place >= state.config.queue_per_workspace {
         return Err(busy("the workspace's queue is full; try again"));
     }
@@ -2082,9 +2245,113 @@ fn watch(stream: TcpStream, cancel: &AtomicBool, finished: &Mutex<bool>, keepali
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Fuzzing
+
+/// The authenticator of [`fuzz_request`]: an API token, a trusted proxy (`10.0.0.0/8`) and an
+/// HMAC issuer, so that nothing goes to the network; every identity may open every workspace.
+fn fuzz_authenticator() -> Option<&'static Authenticator> {
+    static AUTH: std::sync::OnceLock<Option<Authenticator>> = std::sync::OnceLock::new();
+    AUTH.get_or_init(|| {
+        let mut c = bicraft_auth::AuthConfig::default();
+        let hash = bicraft_auth::tokens::hash_token(FUZZ_TOKEN).ok()?;
+        let doc = json!([bicraft_auth::tokens::entry_json("fuzz", &hash, &[], &[])]);
+        c.add_tokens(bicraft_auth::tokens::parse(&doc).ok()?).ok()?;
+        c.proxy = Some(bicraft_auth::ProxyConfig::new(vec![
+            bicraft_auth::Cidr::parse("10.0.0.0/8").ok()?,
+        ]));
+        let mut issuer = bicraft_auth::IssuerConfig::new("https://issuer.example");
+        issuer.algorithms = vec![bicraft_auth::Alg::parse("HS256")?];
+        issuer.hmac_secret = Some(bicraft_auth::Secret(b"fuzz-hmac-secret".to_vec()));
+        issuer.audiences = vec!["https://bicraft.example".into()];
+        c.issuers.push(issuer);
+        c.acl
+            .grants
+            .push(bicraft_auth::Grant::parse_text_as("*=*", Access::Editor).ok()?);
+        Authenticator::new(c).ok()
+    })
+    .as_ref()
+}
+
+/// The API token [`fuzz_request`]'s authenticator knows (a fuzz input may carry it).
+#[doc(hidden)]
+pub const FUZZ_TOKEN: &str = "bct_fuzz-token-0123456789abcdefghijklmnopqrstuv";
+
+/// The fuzz targets' entry point (docs/fuzzing.md, `http_request`): a request head through the
+/// endpoint's own parsing, routing and authentication, without a socket. `parse_head` under the
+/// server's default limits and unique headers, every route parser on the path, the file routes'
+/// path decoding, the login cookie, `Accept`, the mirrored MCP headers against a `tools/call`
+/// body, then the authenticator of [`fuzz_authenticator`] from a trusted and an untrusted peer and
+/// the ACL. Returns the parsed head, for the caller's own checks.
+#[doc(hidden)]
+pub fn fuzz_request(data: &[u8]) -> Option<Head> {
+    let auth = fuzz_authenticator();
+    let mut unique: Vec<String> = UNIQUE_HEADERS.iter().map(|h| h.to_string()).collect();
+    if let Some(a) = auth {
+        unique.extend(a.unique_headers());
+    }
+    let unique: Vec<&str> = unique.iter().map(String::as_str).collect();
+    let end = bicraft_http::head_end(data).unwrap_or(data.len());
+    let head =
+        bicraft_http::parse_head(data.get(..end)?, &HttpConfig::default().head_limits, &unique).ok()?;
+    let path = head.path.as_str();
+    let id = route(path)
+        .or_else(|| view_route(path).map(|(id, _)| id))
+        .or_else(|| viewer::route(path).map(|(id, _)| id));
+    if let Some((_, raw)) = files::route(path) {
+        let _ = files::percent_decode(raw).and_then(|d| files::normalize(&d));
+    }
+    let _ = viewer::cookie(&head);
+    let _ = Accept::of(&head);
+    let rid = json!(1);
+    let name = head
+        .header(H_NAME)
+        .and_then(decode_header_value)
+        .unwrap_or_default();
+    let params = json!({"name": name, "_meta": {
+        META_PROTOCOL_VERSION: head.header(H_PROTOCOL_VERSION).unwrap_or_default(),
+        META_CLIENT_CAPABILITIES: {}}});
+    let _ = check_headers(&head, &rid, "tools/call", &params);
+    let _ = check_meta(&head, &rid, &params);
+    if let Some(auth) = auth {
+        let resources = ["https://bicraft.example/w/a/mcp".to_string()];
+        for peer in [IpAddr::from([10, 1, 2, 3]), IpAddr::from([192, 0, 2, 1])] {
+            if let Ok(identity) = auth.authenticate(peer, |n| head.header(n), &resources) {
+                let _ = auth.access(&identity, id.unwrap_or("a"));
+                let _ = readview::identity_key(&identity);
+            }
+        }
+    }
+    Some(head)
+}
+
+/// The first revision of a new session, at least `candidate` and above every first revision
+/// given before (`last`, updated): sessions opened in the same millisecond with the same number
+/// of commands never show the same revision.
+fn next_floor(last: &AtomicU64, candidate: u64) -> u64 {
+    let mut prev = last.load(Ordering::SeqCst);
+    loop {
+        let floor = candidate.max(prev.saturating_add(1));
+        match last.compare_exchange_weak(prev, floor, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return floor,
+            Err(actual) => prev = actual,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sessions_opened_at_once_start_at_different_revisions() {
+        let last = AtomicU64::new(0);
+        let a = next_floor(&last, 1_000);
+        let b = next_floor(&last, 1_000);
+        let c = next_floor(&last, 5_000);
+        assert!(a >= 1_000 && b > a, "{a} {b}");
+        assert!(c >= 5_000 && c > b, "{b} {c}");
+    }
 
     #[test]
     fn workspace_ids_and_routes() {

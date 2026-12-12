@@ -672,3 +672,107 @@ fn actual_size_shows_the_page_at_one_hundred_percent() {
     assert_eq!(h.state().view_zoom, Some(ViewZoom::FitPage));
     assert!((h.state().placed.unwrap().zoom - fitted).abs() < 1e-3);
 }
+
+/// Runs `id` on the session and waits for its snapshot.
+fn run_and_wait(h: &mut Harness<'_, App>, id: &'static str, params: Value) {
+    h.state_mut()
+        .run(crate::actions::Call { id, params }, crate::app::Then::Nothing);
+    for _ in 0..200 {
+        h.step();
+        if h.state().calls_pending() == 0 {
+            break;
+        }
+    }
+    steps(h, 3);
+}
+
+/// The open menu's Delete from model: the form of `id` opens (it asks first), prefilled with the
+/// object of row `row`; running it sends the command, whose params come back.
+fn delete_from_model(h: &mut Harness<'_, App>, row: &str, id: &str) -> Value {
+    h.get_by_label("Delete from model").click();
+    steps(h, 3);
+    let form = h.state().form.as_ref().expect("Delete from model opens the form");
+    assert_eq!(form.id, id);
+    assert_eq!(form.prefill.get("name"), Some(&json!(row)));
+    crate::form::run(h.state_mut());
+    for _ in 0..200 {
+        h.step();
+        if h.state().calls_pending() == 0 {
+            break;
+        }
+    }
+    // the form keeps its answer on screen: closed, the pane is read alone
+    h.state_mut().form = None;
+    steps(h, 3);
+    let c = h.state().sent.iter().rev().find(|c| c.id == id).cloned();
+    c.map(|c| c.params)
+        .unwrap_or_else(|| panic!("`{id}` was not sent"))
+}
+
+/// A right click on the Data pane's row `row`, its menu's items then read.
+fn data_menu(h: &mut Harness<'_, App>, row: &str) {
+    let at = h
+        .get_all_by_label(row)
+        .map(|n| n.rect())
+        .max_by(|a, b| a.min.x.total_cmp(&b.min.x))
+        .unwrap_or_else(|| panic!("no row `{row}`"));
+    super::backstage_tests::right_click(h, at.center());
+    steps(h, 2);
+}
+
+/// The Data pane's menus (G127): a measure's and a column's Delete from model run their
+/// `*.remove`; a table's menu adds New column and Mark as date table (the form, with the date
+/// category set), and a calculated table's leaves out Incremental refresh, which filters a query.
+#[test]
+fn the_data_pane_menus_delete_add_columns_and_mark_date_tables() {
+    let mut h = open(false);
+    run_and_wait(
+        &mut h,
+        "measure.add",
+        json!({"table": "Sales", "name": "Spare", "expression": "1"}),
+    );
+    run_and_wait(
+        &mut h,
+        "table.add",
+        json!({"name": "Calc", "partition": {"source_type": "calculated", "expression": "ROW(\"X\", 1)"}}),
+    );
+    expand_sales(&mut h);
+    // a measure: Delete from model
+    data_menu(&mut h, "Spare");
+    let sent = delete_from_model(&mut h, "Spare", "measure.remove");
+    assert_eq!(sent.get("name"), Some(&json!("Spare")));
+    assert!(sent.get("table").is_none(), "a measure is named alone");
+    assert!(h.query_by_label("Spare").is_none(), "the measure is gone");
+    // a table of Power Query: Incremental refresh is offered, with New column and Mark as date table
+    data_menu(&mut h, "Sales");
+    for item in [
+        "New column",
+        "Delete from model",
+        "Mark as date table",
+        "Incremental refresh",
+    ] {
+        assert!(h.query_by_label(item).is_some(), "Sales' menu: {item}");
+    }
+    h.get_by_label("Mark as date table").click();
+    steps(&mut h, 4);
+    let form = h
+        .state()
+        .form
+        .as_ref()
+        .expect("Mark as date table opens the form");
+    assert_eq!(form.id, "table.set");
+    h.state_mut().form = None;
+    h.key_press(Key::Escape);
+    steps(&mut h, 3);
+    // a calculated table: no Incremental refresh
+    data_menu(&mut h, "Calc");
+    assert!(h.query_by_label("New column").is_some());
+    assert!(h.query_by_label("Delete from model").is_some());
+    assert!(
+        h.query_by_label("Incremental refresh").is_none(),
+        "not on a calculated table"
+    );
+    let sent = delete_from_model(&mut h, "Calc", "table.remove");
+    assert_eq!(sent.get("name"), Some(&json!("Calc")));
+    assert!(h.query_by_label("Calc").is_none(), "the table is gone");
+}

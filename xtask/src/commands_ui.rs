@@ -22,6 +22,7 @@ const TABS: &[(&str, bool)] = &[
     ("Analyze", false),
     ("View", false),
     ("Optimize", false),
+    ("Format", true),
     ("Visual", true),
     ("Table", true),
     ("Measure", true),

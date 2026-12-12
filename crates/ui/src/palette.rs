@@ -363,7 +363,7 @@ fn row(ui: &mut egui::Ui, r: &Row, selected: bool, t: &Tokens, l: Lang) -> egui:
         p.text(
             top.right_center(),
             Align2::RIGHT_CENTER,
-            s,
+            crate::chord_label::label(s, ui.ctx().os()),
             theme::font(11.0),
             t.text_faint,
         );

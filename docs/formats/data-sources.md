@@ -390,7 +390,8 @@ addressable range clamp.
 Each function follows its Microsoft Learn reference page (same URL scheme as above); the tests
 (`crates/data/src/m/tests_library_more.rs`, `tests_library_types.rs` for the 2026-11-30 lot,
 `tests_library_lot3.rs` for the third lot, also of 2026-11-30, `tests_library_lot4.rs` for the
-fourth lot, of 2026-12-01, and `tests_library_lot5.rs` for the fifth lot, of 2026-12-02) evaluate
+fourth lot, of 2026-12-01, `tests_library_lot5.rs` for the fifth lot, of 2026-12-02, and
+`tests_library_lot6.rs` for the sixth lot, of 2026-12-11) evaluate
 the pages' examples and the edge cases below.
 Their parameter counts are those Desktop 2.159.1231.0 listed for them in `#shared` (the
 `library_only` list of `crates/mlang/tests/oracle/m_signatures.json`); their parameter names and
@@ -430,6 +431,9 @@ compared with Desktop.
 | Well-Known Text (fifth lot) | `Geography.FromWellKnownText`, `Geometry.FromWellKnownText` read OGC Well-Known Text (shape names and `EMPTY` in any case, an optional `Z`, `M` or `ZM` tag, without a tag a third number is `Z` and a fourth `M`; an optional `SRID=n;` prefix becomes a last `SRID` field) into records: `Kind` (`POINT`, `LINESTRING`, `POLYGON`, `MULTIPOINT`, `MULTILINESTRING`, `MULTIPOLYGON`, `GEOMETRYCOLLECTION`), a point's `Longitude`/`Latitude` (geography) or `X`/`Y` (geometry) then `Z`, `M`; `Points` (a line string), `Rings` (a polygon, each ring a line string), `Components` (the others; a multipoint's points written with or without parentheses). `ToWellKnownText(record, omitSRID)` writes them back (`POINT (1 2)`, `POLYGON ((…), (…))`, `MULTIPOINT ((1 2), (3 4))`, an `M` tag when the first point has `M` but no `Z`, `SRID=n;` first when the record has `SRID` and `omitSRID` is not true; coordinates in their shortest form). `GeographyPoint.From(longitude, latitude, z, m, srid)` and `GeometryPoint.From(x, y, z, m, srid)` build a point (`Z`, `M`, `SRID` only when given). Null gives null; a malformed text is a `DataFormat.Error`; non-finite coordinates, an `SRID` that is not a whole number, a record without its fields and collections nested over 64 levels are errors. Spacing, the `SRID` prefix and the fields' order are our reading |
 | Inference (fifth lot) | `Text.InferNumberType(text, culture)`: `Percentage.Type` for a trailing `%`, `Int64.Type` for a whole number written without the culture's decimal separator or an exponent that fits 64 bits, else `Double.Type`; text that is not a number in the culture is a `DataFormat.Error`. `Binary.InferContentType(binary)`: `[Content.Type]` from the first 64 KB: the leading bytes of PDF, the Open Packaging packages (spreadsheet, document, presentation, else `application/zip`), compound files (`application/x-ole-storage`), PNG, JPEG, GIF, gzip, Parquet and SQLite; else text (a UTF-8 or UTF-16 byte order mark, or valid UTF-8 without NUL) with `Content.Encoding` (65001, 1200, 1201): `text/html` (a doctype or `<html` first), `text/xml` (another `<` first), `application/json` (an object or list that parses), `text/csv` when the first 50 non-empty lines all split into the same number of fields (at least two) at a comma, semicolon, tab or vertical bar (double quotes enclose fields), with `Csv.PotentialDelimiter` (a table of `PotentialDelimiter` and `ColumnCount`, most columns first), else `text/plain`; other bytes are `application/octet-stream`. The rules, the table's columns and the MIME names are BIcraft's own; fixed-width text (`Csv.PotentialPositionalDelimiter`) is not detected |
 | Functions, host (fifth lot) | `Function.ScalarVector(scalarFunctionType, vectorFunction)`: a function of the scalar type (`Value.Type` gives it, its argument count is checked) that passes the vector function a one-row table of its arguments (a column per parameter, named and typed as the type says) and gives the one item of the list it returns (another count or a non-list is an error). BIcraft never batches the calls of a column, which gives the same results when the vector function gives each row its own result, as the reference requires. `Function.IsDataSource(function)`: true for `File.Contents`, `Folder.Contents`, `Folder.Files`, an allowed connector's function and the connector namespaces BIcraft never opens, false otherwise. The reference marks the next ones for internal use and describes no result: `Function.InvokeWithErrorContext(function, context)` calls the function without arguments, `Action.WithErrorContext(action, context)` gives the action, `Table.WithErrorContext(table, context)` and `Table.ReplaceRelationshipIdentity(table, identity)` give the table (BIcraft keeps no error context or relationship identity), `Value.Versions(value)` an empty table and `Module.Versions()` an empty record (no versions, no extension module). `Diagnostics.ActivityId()` and `Diagnostics.CorrelationId()`: two different GUID-shaped texts of BIcraft's own, the same for every call of an evaluation, drawn from the caller's clock; null without it. `Comparer.Ordinal` and `Comparer.OrdinalIgnoreCase` are catalogue functions now (two parameters, a number back), as `#shared` lists them, and behave as before. The context and identity parameters are typed `any`, our reading |
+| Native queries, Arrow, workbook (sixth lot, 2026-12-11) | `Value.NativeQuery(target, query, parameters, options)` runs a query in the source's own language on a database's node of an allowed SQL connector (*Native queries* under *Connectors* below); on any other value it is an `Expression.Error`. `Arrow.Document`, `Arrow.FromBinary` and `Arrow.ToBinary` read Arrow IPC files and streams and write streams ([arrow.md](arrow.md)). `Excel.CurrentWorkbook()` reads the workbook a query runs in, which only Excel hosts: refused with that reason. Left, with the reason: `Pdf.Tables` (no PDF reader in the tree: decoding content streams, fonts and text positions, then finding tables in the layout, is a reader of its own), `Access.Database` (not attempted: it needs a description of the Access file format under a permissive licence; mdbtools is GPL and is not read), `RData.FromBinary` (not attempted: R's serialization format still needs a source BIcraft may learn from), `Tables.GetRelationships` and `Table.FilterWithDataTable` (the reference describes no result; BIcraft's tables carry no foreign keys to relate; both added by the seventh lot, below) |
+| Parquet metadata, SQL expressions (eighth lot, 2026-12-12) | `Parquet.Metadata(binary)`: Microsoft Learn has no page for it and Desktop's library gives only its arity, so the record follows the Apache Parquet specification's `FileMetaData`: `version`, `schema`, `num_rows`, `row_groups` (each with its column chunks), `key_value_metadata`, `created_by`, enumerations by the specification's names, read from the footer only (a nested file gives its metadata too); fields and shapes in [parquet.md](parquet.md) *Metadata*. `SqlExpression.SchemaFrom(schema)` and `SqlExpression.ToExpression(sql, environment)`: the reference marks both for internal use; the first describes no behaviour, the second converts SQL to M code without naming the SQL dialect read or the M written, so both are refused with that reason (their arguments checked against the catalogue first). None was compared with Desktop |
+| Relationships, internal filter (seventh lot, 2026-12-11) | `Tables.GetRelationships(tables, dataColumn)` follows its reference page: the relationships among the tables in the column `dataColumn` (`Data` when null) of a table shaped like a navigation table. The page gives no result shape; BIcraft answers a table of columns `FromTable` (text), `FromColumns` (list), `ToTable` (text), `ToColumns` (list), our own. A table built in M carries no relationship. A connector's tables as navigated carry their source's foreign keys (2026-12-12): a row per key whose two tables are both in the column, `FromColumns` and `ToColumns` in key order, a table named by its row's `Name`, read in one catalog query per source (per database for `Sql.Databases`): SQL Server's `sys.foreign_keys` and `sys.foreign_key_columns`, PostgreSQL's `pg_constraint` (a partition's copy of its parent's key left out), MySQL's `information_schema.KEY_COLUMN_USAGE` (the databases the navigation lists). Another connector's table, a table a step changed and a native query's table are refused with that reason rather than answered as unrelated. The catalog queries were tried on each connector's fake server only; a missing column or a cell that is neither a table nor null is an `Expression.Error`. `Table.FilterWithDataTable(table, dataTableIdentifier)`: the reference marks it for internal use and describes no behaviour, so it is refused with that reason. Neither was compared with Desktop |
 | Web pages (G69, 2026-12-01) | `Web.Page(html)` and `Html.Table(html, columnNameSelectorPairs, options)` read a text or a binary value (UTF-8 unless a byte order mark says otherwise) with BIcraft's own tolerant HTML reader (`crates/data/src/html.rs`, written from the public HTML and CSS Selectors standards: not a conforming HTML5 parser). It closes what pages leave open (paragraphs, list items, table sections, rows and cells; a row straight in a table goes into an implied `tbody`, as browsers do), skips comments, `script` and `style` content, and decodes numeric character references and the common named ones (markup, spaces and punctuation, Latin-1; an unknown name stays as written). `Web.Page` gives one row per `table` element in page order (nested tables too), columns `Caption` (the `caption` text, null when none), `Source` (`Table`), `ClassName` and `Id` (the attributes, null when absent), `Data` (the table), then one row `Document` (`Caption` and `Source` both `Document`) whose `Data` is the page as a tree: rows `Kind`, `Name`, `Children`, `Text`, an element's attributes first (`Attribute`, its name, its value in `Text`), then its child elements (`Element`, the upper-case tag name, their own rows in `Children`) and texts (`Text`; text that is only white space left out). A table's rows are its header section, its bodies and loose rows, then its footer, as a page shows them; `rowspan` and `colspan` repeat the cell's text in every place it covers (a `rowspan` stops at the end of its section, `0` reaches it; `colspan` at most 1000); the header rows are the `thead`'s, else the leading rows made only of `th` cells; a column is named by its header texts joined with a space (repeats from spans once), `Column<n>` when none, `_1`, `_2`… added to a repeated name; a cell's text has its white space runs made one space and a `br` a line break; a row shorter than the table ends with nulls. `Html.Table`: a column per `{name, selector}` or `{name, selector, transform}`; a column's value is the matched element's text, or what `transform` gives for the record `[TextContent, Attributes]` (`Attributes` a record of the element's attributes). With the option `RowSelector`, a row per element it matches, each column taking its first match from that element up to the next row's start (so the public reference's example, a name in the row element and a title just after it, reads as the reference shows); without it, each column lists its matches in page order and shorter columns end with nulls. Selectors: type (case-insensitive), `*`, `#id`, `.class`, `[attr]`, `[attr=v]`, `~=`, `^=`, `$=`, `*=`, `|=`, `:nth-child()`, `:nth-last-child()`, `:nth-of-type()`, `:nth-last-of-type()` (`an+b`, `odd`, `even`), `:first-child`, `:last-child`, `:only-child`, `:first-of-type`, `:last-of-type`, comma lists, and the descendant, `>`, `+`, `~` combinators; anything else is an `Expression.Error`. The reference's two examples are tests. Bounds of ours: 16 nodes per allowed row (at most 4 million), elements nested at most 256 deep (deeper ones kept flat), a table's grid at most 16 million cells and the evaluation's column cap, a cell's text cut at the cell size cap, and the work of texts, tables and selector matching counted against the evaluation's steps (a cap error beyond). `Web.BrowserContents` (a page run as a browser would, scripts included) is not provided |
 
 ### Desktop's "Enter data"
@@ -478,6 +482,7 @@ follow Power Query's usual English names, not checked against a Desktop capture)
 | Excel (`.xlsx`, `.xlsm`) | each sheet, table and defined name | `Excel.Workbook(File.Contents(p), null, true)`, `Source{[Item=…,Kind=…]}[Data]` |
 | Text/CSV (`.csv`, `.tsv`, `.txt`, `.prn`) | the file | `Csv.Document(File.Contents(p),[Delimiter=…, Encoding=65001 or 1252, QuoteStyle=QuoteStyle.Csv])` |
 | JSON | a list: the file; a record: the record and each list or record field | `Json.Document(File.Contents(p))`, then `Table.FromRecords` (records) or `Table.FromList` (other values), `Record.ToTable` |
+| XML | the root element (named after it) and each element path whose cells hold tables (`root/child/…`), depth first; a path whose tables hold only nested tables is not listed | `Xml.Tables(File.Contents(p))`, then per path segment a step named after the element, `Table.Combine(List.Select(<previous>[<element>], each _ is table))` (each parent's tables appended), then `#"Removed Nested Tables" = Table.RemoveColumns(…)` when columns hold tables, so the item loads. BIcraft's own steps over its own `Xml.Tables` shape (*Added in G108* above), not Desktop's: Desktop's XML Navigator was not observed. A child element that is a single text element in one parent and a table in another keeps only its tables |
 | Folder | the file list, and `<folder> (combined)` when it holds CSV files | `Folder.Files(p)` then `Table.SelectColumns` (without `Content`); the combined item `Table.Combine` of the `.csv` files read as the first one |
 | SQL Server database (`server`, `database`, `query?`) | each user table and view, or the SQL statement's result | `Sql.Database(server, database)`, `Source{[Schema=…,Item=…]}[Data]`; with a statement `Sql.Database(server, database, [Query=…])` ([tds.md](tds.md)) |
 | PostgreSQL database (`server`, `database`, `query?`) | each table, view, materialized view and foreign table the user may read, or the SQL statement's result | `PostgreSQL.Database(server, database)`, `Source{[Schema=…,Item=…]}[Data]`; with a statement `PostgreSQL.Database(server, database, [Query=…])` (*PostgreSQL* below) |
@@ -1001,7 +1006,8 @@ Status: implemented 2026-10-23 (G21). Six families: **Databricks**, **SQL Server
 with the web credentials and privacy levels), and **Snowflake** (`Snowflake.Databases`,
 2026-11-30: `crates/snowflake`, *Snowflake* below), and **PostgreSQL** (`PostgreSQL.Database`,
 2026-12-02: `crates/postgres`, *PostgreSQL* below), and **MySQL** (`MySQL.Database`, 2026-12-02:
-`crates/mysql`, [mysql.md](mysql.md)). A connector function may return a binary value instead of a navigation
+`crates/mysql`, [mysql.md](mysql.md)), and **IBM Db2** (`DB2.Database`, 2026-12-11: `crates/db2`,
+[db2.md](db2.md)). A connector function may return a binary value instead of a navigation
 root (`Connector::returns_binary` and `contents`: `Web.Contents`), which the evaluator's own
 readers then read.
 
@@ -1029,9 +1035,9 @@ so only for `model.refresh {allow_connectors: ["databricks"]}` (CLI `bicraft-cli
   for the session ([model-objects.md](model-objects.md) "DirectQuery evaluation");
 - without registration a connector function is `Error::ExternalSource`;
 - registering one family does not enable another (`Sql.Database` needs `"sqlserver"`,
-  `Snowflake.Databases` needs `"snowflake"`, `PostgreSQL.Database` needs `"postgresql"`, `MySQL.Database` needs `"mysql"`).
+  `Snowflake.Databases` needs `"snowflake"`, `PostgreSQL.Database` needs `"postgresql"`, `MySQL.Database` needs `"mysql"`, `DB2.Database` needs `"db2"`).
 
-`query.preview`, `source.navigate` (SQL Server, PostgreSQL, MySQL, Web, OData), `source.load` and `table.import` take the same
+`query.preview`, `source.navigate` (SQL Server, PostgreSQL, MySQL, Db2, Web, OData), `source.load` and `table.import` take the same
 `allow_connectors` list since lot 11; `table.import` and `source.load` then read only the
 columns (`Table.FirstN(query, 0)`), the rows come with `model.refresh`.
 
@@ -1048,7 +1054,7 @@ data (`Arg`).
 | `columns(path)` | A table's columns (`RemoteColumn {name, ty, comparable}`) |
 | `fetch(RemoteQuery, max_rows)` | Rows of `{table, columns?, filter: [Pred], sort: [SortKey], limit?}` |
 | `fetch_chunked(RemoteQuery, max_rows, chunk)` | The same rows handed over in chunks as they arrive (at least one chunk, the first with the columns; an error from `chunk` stops the read). The default sends `fetch`'s rows as one chunk; PostgreSQL and MySQL send chunks of 65,536 rows (`connect::CHUNK_ROWS`) |
-| `fetch_columns(RemoteQuery, max_rows, out)` | The same rows written value by value into `out` (`connect::ColumnChunks`), which hands them over by column in chunks of 65,536 rows: a text or decimal as the bytes it arrived in, no per-value `RemoteValue` for them. The default hands `fetch_chunked`'s rows over as they are; PostgreSQL (text and binary formats) and MySQL (text protocol) decode each value from the message buffer into its column |
+| `fetch_columns(RemoteQuery, max_rows, out)` | The same rows written value by value into `out` (`connect::ColumnChunks`), which hands them over by column in chunks of 65,536 rows: a text or decimal as the bytes it arrived in, no per-value `RemoteValue` for them. The default hands `fetch_chunked`'s rows over as they are; PostgreSQL (text and binary formats) and MySQL (text and binary rows) decode each value from the message buffer into its column |
 | `folds_sort()` | The source orders rows as M does for the columns it marks comparable (default false) |
 | `root_is_table()` | The call itself is a table that nothing folds into (a native query; default false) |
 
@@ -1092,8 +1098,8 @@ are compared). While a remote table has not been fetched:
 | `Table.FirstN(t, n)` | `LIMIT n` | `n` a whole number (not a condition) |
 | `Table.SelectRows(t, each …)` | the filter | no limit before it; the function has one parameter and its body is a conjunction (`and`) of comparisons and lists below |
 | `Table.Sort(t, keys)` | the sort (`RemoteQuery::sort`; a later sort's keys first) | only for a source whose `folds_sort` is true (SQL Server, PostgreSQL, MySQL, OData), no limit before it, every key a visible column the source compares as M does, and not text |
-| `Table.Group(t, keys, {{name, each F}, …})` | the grouping (`RemoteQuery::group`: `SELECT keys, aggregates … GROUP BY keys`; without keys `HAVING COUNT(*) > 0`, so no row for no rows, as M) | only for a source whose `folds_group` is true (Snowflake, Databricks, SQL Server, PostgreSQL, MySQL; added 2026-12-01), no sort or limit before it, `GroupKind.Global` and no comparer; every key a visible column the source compares as M does (text of a binary collation, logical, numbers, date); each aggregate a two-item `{name, each F}` (no type) where `F` is the library's `List.Sum([c])` (numbers), `List.Min([c])` / `List.Max([c])` (numbers, dates; comparable), `List.NonNullCount([c])` or `Table.RowCount(_)`, or, for PostgreSQL and MySQL (`folds_products`, 2026-12-03 for products, 2026-12-08 for the rest) and Snowflake, SQL Server and Databricks (2026-12-08), one of the four list functions of `Table.TransformRows(_, each e)` where `e` is a row expression of at most 32 parts (`AggFn::Row`, `RowExpr`): fields, number constants, `-x`, `a * b`, `a ?? b`, `List.Sum({a, b, …})` and `if c then e else null`, `c` an `and` of comparisons whose sides are never null (constants, `x ?? constant`) and of `List.Contains({whole numbers}, x)`; numbers that are whole with doubles, or whole with decimals (a decimal with a double and two decimals multiplied are not taken). The SQL keeps M's meaning: `List.Sum({a, b})` is `CASE WHEN a IS NULL AND b IS NULL THEN NULL ELSE COALESCE(a, 0) + COALESCE(b, 0) END`, `??` is `COALESCE`, `if` is `CASE WHEN c THEN e END` (M's comparisons of values never null agree with SQL's, and `List.Contains` of a null is false as SQL's `IN` is not true); PostgreSQL casts whole columns and constants to `bigint` (its `integer` overflows at 2^31), the columns of a condition too (2026-12-08), or every column to `double precision` when the value has a double, MySQL to `SIGNED` and starts a product of doubles from `1e0`; Snowflake computes in its exact `NUMBER` and casts every column to `DOUBLE` when the value has a double; SQL Server casts whole columns and constants to `bigint` (its `int` overflows at 2^31), the columns of a condition too, or every column to `float`, and counts with `COUNT_BIG`; Databricks casts whole columns and constants to `DECIMAL(38,0)` (Spark's integers wrap past their width without ANSI mode), the columns of a condition too, or every column to `DOUBLE`; a double constant is `CAST(5e-1 AS DOUBLE)` (`float` for SQL Server); decimals stay exact ([model-objects.md](model-objects.md) "Iterators sent to the source" says what each source computes). Unlike M, which computes in double precision, a value of whole numbers is the source's exact 64-bit one (a row past it fails the query) and one with a decimal the source's exact decimal. Nothing folds after it. The aggregates take the source's types (M gives them none) and a sum of fractions the source's order of additions; the groups come in the source's order. SQL Server sums `tinyint`/`smallint`/`int` as `bigint` and counts with `COUNT_BIG` |
-| `Table.NestedJoin(l, lkeys, r, rkeys, name, JoinKind.LeftOuter)` then `Table.ExpandTableColumn(…, name, columns, newNames)` | a left join (`RemoteQuery::joins`: `LEFT JOIN (SELECT rkey AS alias, column AS newName … FROM r WHERE …) AS bicraft_joinN ON lkey = alias`) | only for a source whose `folds_join` is true (Snowflake, Databricks, SQL Server, PostgreSQL, MySQL; added 2026-12-01); `r` a remote table of the same connection (the same connector function with the same arguments) only selected and filtered, its filter holding `[key] <> null` for each right key (M's join matches two nulls, SQL's does not); no sort or limit on either side; each key pair a group key (above) of the same type or both numbers. After the join only filters and a grouping fold. A nested join that is not expanded, or any other kind, runs locally (the right table fetched on its own) |
+| `Table.Group(t, keys, {{name, each F}, …})` | the grouping (`RemoteQuery::group`: `SELECT keys, aggregates … GROUP BY keys`; without keys `HAVING COUNT(*) > 0`, so no row for no rows, as M) | only for a source whose `folds_group` is true (Snowflake, Databricks, SQL Server, PostgreSQL, MySQL; added 2026-12-01), no sort or limit before it, `GroupKind.Global` and no comparer; every key a visible column the source compares as M does (text of a binary collation, logical, numbers, date); each aggregate a two-item `{name, each F}` (no type) where `F` is the library's `List.Sum([c])` (numbers), `List.Min([c])` / `List.Max([c])` (numbers, dates; comparable), `List.NonNullCount([c])` or `Table.RowCount(_)`, or, for PostgreSQL and MySQL (`folds_products`, 2026-12-03 for products, 2026-12-08 for the rest) and Snowflake, SQL Server and Databricks (2026-12-08), one of the four list functions of `Table.TransformRows(_, each e)` where `e` is a row expression of at most 32 parts (`AggFn::Row`, `RowExpr`): fields, number constants, `-x`, `a * b`, `a ?? b`, `List.Sum({a, b, …})`, `if c then e else null`, `if c then a else b` (2026-12-09; branches of one kind, or whole with double) and `a / (if b = 0 then null else b)` or `a / n` by a constant other than 0 (2026-12-09; whole numbers and doubles only, a double), `c` an `and`, `or` or `not` (`or`, `not` 2026-12-09) of comparisons whose sides are never null (constants, `x ?? constant`) and of `List.Contains({whole numbers}, x)`; numbers that are whole with doubles, or whole with decimals (a decimal with a double, two decimals multiplied, a decimal in a division and a decimal branch beside another kind are not taken). The SQL keeps M's meaning: `List.Sum({a, b})` is `CASE WHEN a IS NULL AND b IS NULL THEN NULL ELSE COALESCE(a, 0) + COALESCE(b, 0) END`, `??` is `COALESCE`, `if` is `CASE WHEN c THEN e [ELSE f] END` (M's comparisons of values never null agree with SQL's, and `List.Contains` of a null is false as SQL's `IN` is not true; under a `not` it is `x IS NOT NULL AND x IN (…)`, so the `NOT` of a null's list is true as in M), a division `(1.0 * a / NULLIF(b, 0))` with the source's double 1.0 first (no source divides whole numbers or decimals; the `NULLIF` left out for a constant divisor); PostgreSQL casts whole columns and constants to `bigint` (its `integer` overflows at 2^31), the columns of a condition too (2026-12-08), or every column to `double precision` when the value has a double, MySQL to `SIGNED` and starts a product of doubles from `1e0`; Snowflake computes in its exact `NUMBER` and casts every column to `DOUBLE` when the value has a double; SQL Server casts whole columns and constants to `bigint` (its `int` overflows at 2^31), the columns of a condition too, or every column to `float`, and counts with `COUNT_BIG`; Databricks casts whole columns and constants to `DECIMAL(38,0)` (Spark's integers wrap past their width without ANSI mode), the columns of a condition too, or every column to `DOUBLE`; a double constant is `CAST(5e-1 AS DOUBLE)` (`float` for SQL Server); decimals stay exact ([model-objects.md](model-objects.md) "Iterators sent to the source" says what each source computes). Unlike M, which computes in double precision, a value of whole numbers is the source's exact 64-bit one (a row past it fails the query) and one with a decimal the source's exact decimal. Nothing folds after it. The aggregates take the source's types (M gives them none) and a sum of fractions the source's order of additions; the groups come in the source's order. SQL Server sums `tinyint`/`smallint`/`int` as `bigint` and counts with `COUNT_BIG` |
+| `Table.NestedJoin(l, lkeys, r, rkeys, name, JoinKind.LeftOuter)` then `Table.ExpandTableColumn(…, name, columns, newNames)` | a left join (`RemoteQuery::joins`: `LEFT JOIN (SELECT rkey AS alias, column AS newName … FROM r WHERE …) AS bicraft_joinN ON lkey = alias`), whose rows list the table's kept columns, then each join's columns once (with no column list, every column of the table: SQL Server, PostgreSQL and MySQL name them, Snowflake and Databricks write `bicraft_table.*` over `FROM table AS bicraft_table`, since a bare `*` would also list the joins' keys and columns; 2026-12-10) | only for a source whose `folds_join` is true (Snowflake, Databricks, SQL Server, PostgreSQL, MySQL; added 2026-12-01); `r` a remote table of the same connection (the same connector function with the same arguments) only selected and filtered, its filter holding `[key] <> null` for each right key (M's join matches two nulls, SQL's does not); no sort or limit on either side; each key pair a group key (above) of the same type or both numbers. After the join only filters and a grouping fold. A nested join that is not expanded, or any other kind, runs locally (the right table fetched on its own) |
 
 The first rows of a query (`Table.FirstN` with a literal count: the editor's preview, a Keep top
 rows step) also reach the source through the steps that keep their input's rows in order:
@@ -1168,6 +1174,36 @@ its `$select`, `$filter`, `$orderby` and `$top`.
 **Query diagnostics.** `bicraft_data::m::folding::diagnose` evaluates a query as a refresh does
 and keeps each request sent to a source (`list` of a navigation node, `query` of a table: its
 native text, rows returned and BIcraft's own time in milliseconds).
+
+### Native queries (`Value.NativeQuery`, G108, 2026-12-11)
+
+`Value.NativeQuery(target, query, parameters, options)` runs `query`, written in the source's own
+language, against `target`, following the function's Microsoft Learn reference page (parameters a
+record or a list "as appropriate" to the target, options target-specific, `EnableFolding` the
+documented option that lets later steps fold). `target` must be a database's node of an allowed
+connector: the root of `Sql.Database`, `PostgreSQL.Database` or `MySQL.Database`, a database of
+`Sql.Databases`, a database or schema of `Snowflake.Databases`, a catalog or schema of
+`Databricks.Catalogs` / `DatabricksMultiCloud.Catalogs`. The result is a table of the same source
+and connection rules as the connector's own tables (privacy firewall included: the parameters
+are data the step sends); a navigation node of another connector is refused with that reason, a
+table or a local value is a catchable `Expression.Error`, an option other than `EnableFolding` is
+refused.
+
+| Connector | Runs in | Parameters | `EnableFolding = true` |
+|---|---|---|---|
+| SQL Server | the database named | a record: each field a `DECLARE @name type = literal;` line sent before the query in the same batch (null `sql_variant`, logical `bit`, whole number up to 2^53 `bigint`, other number `float`, text `nvarchar(max)`, binary `varbinary(max)`); a regular name (letter or `_`, then letters, digits, `_`), each once | later steps fold into `SELECT … FROM (<query>) AS [_]` (the query on lines of its own, so a final comment does not swallow the parenthesis) |
+| PostgreSQL | the connection's database | a record, each field naming `@name` (ASCII case ignored; an `@` name that is no field stays as written), or a list naming the positional markers `$1`, `$2`…; markers inside quotes, quoted names, dollar-quoted text and comments are left alone. The markers become placeholders `$1`, `$2`… numbered by each parameter's first use (a parameter no marker names is not sent), and the query runs as an extended query whose `Bind` carries the values in text format, never in the query's text: null and text of no declared type (the server infers it from where the placeholder stands, as for a quoted constant), logical `boolean`, whole number up to 2^53 `integer` or `bigint`, other number `double precision`, binary `bytea`; text holding a NUL character is refused. A regular name (letter or `_`, then letters, digits, `_`), each once (2026-12-11; bound since the same day's follow-up, written into the text before) | as SQL Server, `AS "_"`, the folded steps sent with the same values bound |
+| MySQL | the connection's database | a record, each field naming `@name` (ASCII case ignored; an `@` name that is no field stays as written, so user variables still work), or a list naming the `?` markers in order, as many as items; markers inside quotes, quoted names and comments are left alone. Each marker becomes a `?` bound to its value (a field named twice is bound twice), and the query runs as a prepared statement (`COM_STMT_PREPARE`, `COM_STMT_EXECUTE`, `COM_STMT_CLOSE`), never with the values in its text: null `NULL`, logical `TINYINT` 1 or 0, whole number up to 2^53 `BIGINT`, other number `DOUBLE`, text in utf8mb4, binary `BLOB`; its answer comes in binary rows, read to the values the text protocol gives ([mysql.md](mysql.md) "Connection"). One statement only: a multi-statement query with parameters is the server's error (2026-12-11, seventh lot; bound since 2026-12-12, written into the text before) | as SQL Server, ``AS `_` ``, the folded steps and their column query prepared with the same values bound |
+| Snowflake | the request's `database` (and `schema`) | a list, bound in order to the `?` markers (whole number `FIXED`, other `REAL`, text `TEXT`, logical `BOOLEAN`) | accepted; later steps run in BIcraft over the query's rows |
+| Databricks | the request's `catalog` (and `schema`) | a record, each field a named parameter `:name` (`BIGINT`, `DOUBLE`, `STRING`, `BOOLEAN`) | accepted; later steps run in BIcraft over the query's rows |
+
+Without `EnableFolding` nothing folds into a native query, as with `[Query = "…"]`; a join never
+folds into one. A native query runs on a connection of its own, never returned to the pool (it
+may change the session). View native query shows the declarations and the query, or the query
+over it. Folding changes only where the work is done: the rows are the same either way. The type
+names of the parameters, the PostgreSQL and MySQL marker forms (both bound, so View native query
+shows their placeholders) and the derived-table form are BIcraft's; none was compared with
+Desktop's connectors.
 
 ### Databricks
 
@@ -1264,7 +1300,8 @@ A value that does not parse as its type is a `DataSource.Error` naming the colum
   access token, or any bearer token). The CLI adds a masked prompt on an interactive console when
   the variable is unset. The MCP server reads the variable of its own process: the user sets it
   where the server is started. A command-line option for the token does not exist (`--token` is
-  refused with a message), and no command parameter accepts one.
+  refused with a message); the only command parameter that takes one is `source.credentials`
+  `{kind: databricks, token}` (G58, below).
 - The token is sent only as `Authorization: Bearer …` to the workspace host. It is never written
   (not in the snapshot, the model, a log), never in a result, an error or `Debug` output (`Token`
   prints `Token(***)`); any server message is scrubbed of it. Errors name the host and the
@@ -1275,6 +1312,20 @@ A value that does not parse as its type is a `DataSource.Error` naming the colum
   and a loopback redirect, the access token kept in memory only and fed through the same token
   provider (so nothing else changes); refresh tokens would need an OS keychain, hence not stored.
   M2M (service principal client credentials) fits the same provider.
+- **Get data (G58, 2026-12-10).** Home › Get data › Databricks takes the server hostname, the
+  HTTP path, an optional catalog and a token. A token typed there is kept by
+  `source.credentials {kind: databricks, server, token}` for that workspace host, in the
+  session's memory only, and asked at each request **before** `BICRAFT_DATABRICKS_TOKEN`
+  (`HostTokens`); Data source settings lists the host, takes a new token and clears it.
+  `source.navigate {kind: databricks}` lists the catalogs' schemas and their tables and views
+  (only the catalog named, when one is; `information_schema` left out; at most 200 listings),
+  each named `catalog.schema.table`, with the navigation query
+  `Source = DatabricksMultiCloud.Catalogs(host, httpPath, [Catalog=null, Database=null,
+  EnableAutomaticProxyDiscovery=null])` (`Databricks.Catalogs` for an `*.azuredatabricks.net`
+  host), then `<catalog>_Database`, `<schema>_Schema` and `<table>_Table` (or `_View`) steps
+  `{[Name=…,Kind=…]}[Data]`, the shape the connector reads (above). The step names follow the
+  Snowflake navigation; they were not compared with a query Desktop's Databricks Navigator wrote.
+  Tested against the fake warehouse only.
 
 ### Snowflake
 
@@ -1307,8 +1358,8 @@ conjunctions, `FirstN`; no sort): `SELECT <columns or *> FROM "db"."schema"."tab
 [LIMIT n]`, identifiers in double quotes (doubled inside, so names keep their case). Text and
 whole numbers are bind variables (`?`, `bindings: {"1": {"type": "TEXT"|"FIXED", "value"}}`); a
 date is a `TEXT` binding read by `TO_DATE(?, 'YYYY-MM-DD')`; a logical is `TRUE`/`FALSE`. View
-native query lists the bindings as `-- ?1 = value (TYPE)` lines. `Value.NativeQuery` is not
-supported (the evaluator has no native-query function for any connector yet).
+native query lists the bindings as `-- ?1 = value (TYPE)` lines. `Value.NativeQuery` runs in a
+database or schema (*Native queries* above).
 
 **API flow.** `POST /api/v2/statements` with `statement`, `timeout` (900 s), `warehouse`,
 `role`, `bindings` and `parameters: {multi_statement_count: "1", binary_output_format: "HEX"}`,
@@ -1353,6 +1404,35 @@ handled as the Databricks one (never written, logged, returned or shown in `Debu
 messages are scrubbed of it). Not implemented: key-pair (JWT) authentication (the RSA crate it
 needs carries an open advisory), OAuth, username and password.
 
+**Get data (G58, 2026-12-10).** Home › Get data › Snowflake takes the server (account host),
+the warehouse, an optional role and database, and a token. A token typed there is kept by
+`source.credentials {kind: snowflake, server, token}` for that account host, in the session's
+memory only, and the connector asks for it at each request **before** the environment's token
+(`HostTokens`, `with_host_tokens`); without one it falls back to `BICRAFT_SNOWFLAKE_TOKEN` as
+before. Data source settings lists the host (credential kind `token`), takes a new token and
+clears it. `source.navigate {kind: snowflake}` lists each database's schemas and their tables and
+views (`SHOW DATABASES`, `SHOW SCHEMAS IN DATABASE`, the `INFORMATION_SCHEMA.TABLES` listing; only
+the database named, when one is; `INFORMATION_SCHEMA` left out; at most 200 listings, then
+`truncated`), each item named `database.schema.table` and loaded by the navigation query Desktop
+writes for Snowflake (the shape `crates/snowflake/tests/sql_api.rs` loads as Desktop's navigation;
+spacing inside the steps is BIcraft's):
+
+```
+let
+    Source = Snowflake.Databases("<host>", "<warehouse>", [Role="<role>", Implementation="2.0"]),
+    SALES_Database = Source{[Name="SALES",Kind="Database"]}[Data],
+    PUBLIC_Schema = SALES_Database{[Name="PUBLIC",Kind="Schema"]}[Data],
+    ORDERS_Table = PUBLIC_Schema{[Name="ORDERS",Kind="Table"]}[Data]
+in
+    ORDERS_Table
+```
+
+`Role` is written only when one is typed. The database typed narrows the listing only: it is not
+written into the query (Desktop's own use of a database option was not observed, and the
+connector does not read one). A view's last step is `<name>_View` with `Kind="View"`. Not
+compared with a query Desktop's Navigator wrote; tested against the fake account only, never a
+live account.
+
 **Tested.** 9 unit tests (types, SQL, parsers, gzip, the fuzz smoke), 9 tests against the fake
 (Desktop's navigation shape, polling, gzip partitions, listings, folded bound filters, every
 type, SQL errors, credentials, throttling, cancel, host checks, row cap), 2 engine tests
@@ -1364,7 +1444,8 @@ column types above, a listing and two folded filters with bindings.
 **Not tested or not done.** Key pair and OAuth sign-in; proxies; private link hosts (accepted by
 the host check, never tried); multi-partition and gzip answers from a real account (only the
 fake); `timestamp_*`, `time`, `binary` and semi-structured values from a real account; the type
-mapping against Desktop's connector; `Value.NativeQuery`; sort folding.
+mapping against Desktop's connector; `Value.NativeQuery` against a real account (only its
+statement checked); sort folding.
 
 ### PostgreSQL
 
@@ -1406,7 +1487,8 @@ server's signature is checked; at most 10 000 000 iterations), md5, and a cleart
 over TLS. Kerberos, GSSAPI, SSPI and certificate sign-in are not supported. Navigation and
 `[Query=…]` statements run as simple queries (text values, the first result set); folded
 `SELECT`s as extended queries (`Parse`, `Describe`, then `Bind` asking for the binary form of
-every type below except `interval` and unknown types, `Execute` asking for every row). A server error
+every type below except `interval` and unknown types, `Execute` asking for every row), and so
+does a `Value.NativeQuery` with parameters, its values bound in text format (*Native queries*). A server error
 is the M error `PostgreSQL: <SQLSTATE>: <message>` (a `DataSource.Error`; class `28` is a
 credentials error), catchable with `try`.
 
@@ -1467,7 +1549,7 @@ Identifiers are in double quotes (doubled inside); constants are literals: text 
 `E'…'` when it holds a backslash, so the text is the same whatever
 `standard_conforming_strings` says; a NUL character is refused), `TRUE`/`FALSE`, whole numbers,
 `make_date`. View native query shows that `SELECT`, or the `[Query=…]` text as written.
-`Value.NativeQuery` is not supported. A text column with a non-deterministic collation would
+`Value.NativeQuery` runs on the database (*Native queries* above). A text column with a non-deterministic collation would
 group and join by that collation (only filters force `COLLATE "C"`); such collations must be
 created on purpose and were not tried.
 
@@ -1497,7 +1579,7 @@ integer, a non-ASCII text and a date, passed.
 
 **Not tested or not done.** SASLprep of passwords (a non-ASCII password the server normalises
 may not match), channel binding (`SCRAM-SHA-256-PLUS`), Kerberos, GSSAPI, certificate sign-in,
-connection options beyond the variables above, `Value.NativeQuery`, `PostgreSQL.Database`
+connection options beyond the variables above, `Value.NativeQuery` parameters, `PostgreSQL.Database`
 without a database, error texts and the type mapping against Desktop's connector, navigation on
 servers older than PostgreSQL 10.
 
@@ -1520,6 +1602,14 @@ closed and another one opens.
 A DirectQuery visual's evaluations (the query's columns, a dimension's key check, whether the
 grouping folds, the grouped query) used to open a connection each, about ten; they now sign in
 once. SQL Server does the same ([tds.md](tds.md) "Connection").
+
+### IBM Db2
+
+Status: implemented 2026-12-11 (G21), `crates/db2` (layer L3), allowed by
+`allow_connectors: ["db2"]` (CLI `--allow-connector db2`). `DB2.Database(server, database
+[, options])` over DRDA with TLS: its options, navigation, connection flows, type mapping,
+folding, credentials and tests are in [db2.md](db2.md). No real Db2 server has been reached yet:
+it is tested against a scripted DRDA server of our own only.
 
 ## Refresh by BIcraft (`model.refresh`, `crates/engine/src/refresh.rs`)
 
@@ -1664,7 +1754,8 @@ data falls back as if it were absent).
 
 ### Limits
 
-- Databricks only; one SQL warehouse per query; no `Value.NativeQuery`, no `Databricks.Query`.
+- Databricks only; one SQL warehouse per query; no `Databricks.Query` (`Value.NativeQuery` runs,
+  *Native queries* above).
 - No Arrow (`ARROW_STREAM`) results; inline results capped at 25 MiB per statement by the API
   (use `external_links`).
 - Folding covers selections, simple filters and limits; joins, groupings and renames run locally

@@ -352,8 +352,8 @@ fn buttons_their_action_and_ctrl_click_navigation() {
         )
     );
     steps(&mut h, 3);
-    // the Visual tab's Action button opens the editor
-    tab(&mut h, "Visual");
+    // the Format tab's Action button opens the editor
+    tab(&mut h, "Format");
     h.get_by_label("Action").click();
     steps(&mut h, 3);
     assert!(h.state().cmd.rich.action.is_some());

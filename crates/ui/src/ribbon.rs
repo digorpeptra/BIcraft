@@ -18,7 +18,7 @@ use crate::app::{App, Tab as View, Then};
 use crate::backstage::{self, Backstage};
 use crate::i18n::Lang;
 use crate::model_view::{Item, Sel};
-use crate::registry::{self, At, Cmd, Context, Effect, Kind, Obj, Tab};
+use crate::registry::{self, Cmd, Context, Effect, Kind, Obj, Tab};
 use crate::widgets;
 
 /// The fixed tabs after File, in tab-row order.
@@ -104,6 +104,8 @@ pub struct DocUi {
     pub view_as: Option<crate::view_as::Dialog>,
     /// The Autodetect relationships dialog, while it is open ([`crate::autodetect`]).
     pub autodetect: Option<crate::autodetect::Dialog>,
+    /// The Edit parameters dialog, while it is open ([`crate::param_edit`]).
+    pub param_edit: Option<crate::param_edit::Dialog>,
     /// The Manage relationships list, while it is open ([`crate::relationships_dialog`]).
     pub rels: Option<crate::relationships_dialog::Manage>,
     /// The Create / Edit relationship window, while it is open.
@@ -147,8 +149,10 @@ pub fn tabs(app: &App) -> Vec<Tab> {
 /// The contextual tabs of the selection.
 pub fn contextual(app: &App) -> Vec<Tab> {
     match app.tab {
-        // the mode keeps its tab (and its button) without a selection
-        View::Report if app.cmd.visual.is_some() || app.cmd.edit_interactions => vec![Tab::Visual],
+        // Desktop's order: Format, then the visual's own tab; the Edit interactions mode keeps the
+        // Format tab (and its button) without a selection
+        View::Report if app.cmd.visual.is_some() => vec![Tab::Format, Tab::Visual],
+        View::Report if app.cmd.edit_interactions => vec![Tab::Format],
         // the Data view's Table tools, with the Column tools when a column is selected
         View::Data if app.cmd.data.table.is_some() && app.cmd.data.stat.is_none() => vec![Tab::Table],
         View::Model => match app.model_view.sel {
@@ -163,7 +167,7 @@ pub fn contextual(app: &App) -> Vec<Tab> {
 /// The view a ribbon tab shows (none: the tab keeps the current view).
 pub fn view_of(tab: Tab) -> Option<View> {
     match tab {
-        Tab::Report | Tab::Insert | Tab::Design | Tab::Visual => Some(View::Report),
+        Tab::Report | Tab::Insert | Tab::Design | Tab::Format | Tab::Visual => Some(View::Report),
         // the Measure tab goes with a measure of the Model view; the Modeling tab (`Tab::Model`)
         // holds commands for every view and keeps the view shown: the view rail shows the Model
         // view (`crate::view_rail`)
@@ -263,12 +267,21 @@ pub fn show(app: &mut App, ui: &mut Ui, tab: Tab) {
         crate::view_as::ribbon(app, ui);
         return;
     }
+    if tab == Tab::Format {
+        // Desktop's order: Interactions, then Arrange
+        command_groups_where(app, ui, tab, |g| g == INTERACTIONS);
+        command_groups_where(app, ui, tab, |g| g != INTERACTIONS);
+        return;
+    }
     command_groups(app, ui, tab);
     // Optimize: the Performance analyzer, as Desktop's Optimize tab repeats it
     if tab == Tab::Optimize {
         crate::optimize_ui::performance_group(app, ui);
     }
 }
+
+/// The Format tab's group drawn first.
+const INTERACTIONS: &str = "Interactions";
 
 /// The Modeling tab's groups drawn before Calendars.
 const MODEL_FIRST: [&str; 3] = ["Properties", "Relationships", "Calculations"];
@@ -329,6 +342,8 @@ fn command_groups_where(app: &mut App, ui: &mut Ui, tab: Tab, keep: impl Fn(&str
             // Model › Parameters: one New parameter button with a menu, as in Desktop
             if tab == Tab::Model && group == crate::param_dialog::GROUP {
                 crate::param_dialog::ribbon_button(app, ui, &cmds);
+            } else if tab == Tab::Home && group == QUERIES {
+                queries_group(app, ui, &cmds);
             } else if tab == Tab::Home && group == "Data" {
                 // Home › Data: Get data and Enter data big, as in Desktop; the others small
                 let (big, small): (Vec<_>, Vec<_>) = cmds
@@ -373,6 +388,58 @@ fn command_groups_where(app: &mut App, ui: &mut Ui, tab: Tab, keep: impl Fn(&str
     }
 }
 
+/// Home's group of the Power Query commands.
+const QUERIES: &str = "Queries";
+
+/// The commands of Transform data's menu, in Desktop's order: Transform data, Data source
+/// settings, Edit parameters (G127).
+pub const TRANSFORM_MENU: [&str; 3] = [
+    crate::pq_editor::LIST,
+    crate::source_settings::LIST,
+    crate::param_edit::SET,
+];
+
+/// Home › Queries: the group's small buttons, Transform data followed by the arrow of its menu
+/// ([`TRANSFORM_MENU`]); Edit parameters is in that menu only.
+fn queries_group(app: &mut App, ui: &mut Ui, cmds: &[&'static Cmd]) {
+    let shown: Vec<&'static Cmd> = cmds
+        .iter()
+        .copied()
+        .filter(|c| c.id != crate::param_edit::SET)
+        .collect();
+    for chunk in shown.chunks(3) {
+        widgets::rows(ui, |ui| {
+            for c in chunk {
+                if c.id == crate::pq_editor::LIST {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        button(app, ui, c, false);
+                        transform_menu(app, ui);
+                    });
+                } else {
+                    button(app, ui, c, false);
+                }
+            }
+        });
+    }
+}
+
+/// The arrow next to Transform data: its menu runs each command of [`TRANSFORM_MENU`] as its
+/// button does, greyed with the reason when it cannot run.
+fn transform_menu(app: &mut App, ui: &mut Ui) {
+    let l = app.lang;
+    let label = l.t("Transform data options", "Options de Transformer les données");
+    let r = widgets::icon_toggle(ui, crate::icons::Icon::ChevronDown, label, true, false);
+    let picked = egui::Popup::menu(&r)
+        .show(|ui| crate::menus::items(app, ui, &TRANSFORM_MENU))
+        .and_then(|r| r.inner)
+        .and_then(registry::find);
+    if let Some(c) = picked {
+        let p = prefill(app, c, None);
+        invoke(app, c.id, p);
+    }
+}
+
 /// One command's button: its label and icon, greyed with the reason when it cannot run.
 fn button(app: &mut App, ui: &mut Ui, c: &'static Cmd, big: bool) {
     // the Optimize group's toggle and menu (Pause visuals, Optimization presets)
@@ -387,7 +454,7 @@ fn button(app: &mut App, ui: &mut Ui, c: &'static Cmd, big: bool) {
         let on = crate::interactions::on(app);
         let r = widgets::toggle_button(ui, c.icon(), label, st.is_ok() || on, on, big);
         let tipped = crate::key_tips::button(app, ui, c.id, &r);
-        if r.on_hover_text(c.tooltip(app.lang, &st, app.caps().reserved_keys))
+        if r.on_hover_text(c.tooltip(app.lang, &st, app.caps().reserved_keys, ui.ctx().os()))
             .clicked()
             || (tipped && (st.is_ok() || on))
         {
@@ -410,7 +477,7 @@ fn button(app: &mut App, ui: &mut Ui, c: &'static Cmd, big: bool) {
                 )
                 .to_string()
         } else {
-            c.tooltip(app.lang, &st, app.caps().reserved_keys)
+            c.tooltip(app.lang, &st, app.caps().reserved_keys, ui.ctx().os())
         };
         if r.on_hover_text(tip).clicked() || (tipped && ready) {
             crate::canvas::painter_toggle(app);
@@ -432,7 +499,7 @@ fn button(app: &mut App, ui: &mut Ui, c: &'static Cmd, big: bool) {
     }
     // Insert › Shapes opens the menu of shapes, as Desktop's dropdown
     if c.id == "shape.add" {
-        let r = r.on_hover_text(c.tooltip(app.lang, &st, app.caps().reserved_keys));
+        let r = r.on_hover_text(c.tooltip(app.lang, &st, app.caps().reserved_keys, ui.ctx().os()));
         if st.is_ok() {
             let mut picked = None;
             crate::key_tips::menu(app, &r, tipped).show(|ui| {
@@ -453,7 +520,7 @@ fn button(app: &mut App, ui: &mut Ui, c: &'static Cmd, big: bool) {
     }
     // Align and Layer order open a menu of their `to` values (Desktop's Arrange dropdowns)
     if crate::canvas::MENU_BUTTONS.contains(&c.id) {
-        let r = r.on_hover_text(c.tooltip(app.lang, &st, app.caps().reserved_keys));
+        let r = r.on_hover_text(c.tooltip(app.lang, &st, app.caps().reserved_keys, ui.ctx().os()));
         if st.is_ok() {
             let mut picked = None;
             crate::key_tips::menu(app, &r, tipped).show(|ui| {
@@ -470,7 +537,7 @@ fn button(app: &mut App, ui: &mut Ui, c: &'static Cmd, big: bool) {
         }
         return;
     }
-    if r.on_hover_text(c.tooltip(app.lang, &st, app.caps().reserved_keys))
+    if r.on_hover_text(c.tooltip(app.lang, &st, app.caps().reserved_keys, ui.ctx().os()))
         .clicked()
         || tipped
     {
@@ -657,6 +724,7 @@ pub fn invoke(app: &mut App, id: &str, params: Value) {
             return;
         }
         "file.save_as" if app.has_doc() => return export(app, backstage::Task::SaveAs),
+        backstage::DIAGNOSTICS if app.has_doc() => return backstage::copy_diagnostics(app),
         "file.convert" if app.has_doc() => return export(app, backstage::Task::Convert),
         "file.redact" if app.has_doc() => return export(app, backstage::Task::Redact),
         "model.document" if app.has_doc() => return export(app, backstage::Task::Document),
@@ -712,6 +780,7 @@ pub fn invoke(app: &mut App, id: &str, params: Value) {
         || crate::date_table_dialog::intercept(app, c.id, &params)
         || crate::icon_gallery::intercept(app, c.id, &params)
         || crate::autodetect::intercept(app, c.id, &params)
+        || crate::param_edit::intercept(app, c.id, &params)
         || crate::relationships_dialog::intercept(app, c.id, &params)
         || crate::roles_dialog::intercept(app, c.id, &params)
         || crate::perspective_dialog::intercept(app, c.id, &params)
@@ -983,15 +1052,10 @@ pub fn result_ui(app: &mut App, ctx: &egui::Context) {
 /// groups each tab of [`TABS`] and the contextual tabs draws.
 pub fn ribbon_ids() -> Vec<&'static str> {
     TABS.iter()
-        .chain([Tab::Visual, Tab::Table, Tab::Measure].iter())
+        .chain([Tab::Format, Tab::Visual, Tab::Table, Tab::Measure].iter())
         .flat_map(|t| registry::ribbon_groups(*t))
         .flat_map(|(_, cmds)| cmds.into_iter().map(|c| c.id))
         .collect()
-}
-
-/// Whether a command is placed on a ribbon tab the UI draws (File is the Backstage's).
-pub fn on_a_drawn_tab(c: &Cmd) -> bool {
-    matches!(c.at, At::Ribbon { tab, .. } if tab != Tab::File)
 }
 
 /// The line above a refresh's per-table grid: tables refreshed, kept, time, where.

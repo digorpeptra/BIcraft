@@ -253,6 +253,34 @@ fn the_navigator_ticks_and_previews_items_and_goes_back() {
 }
 
 #[test]
+fn the_gallery_reads_an_xml_file_and_lists_its_nested_tables() {
+    let dir = sources("xml");
+    std::fs::write(
+        dir.join("shop.xml"),
+        r#"<shop name="North"><order id="1"><qty>2</qty></order><order id="2"><qty>5</qty></order></shop>"#,
+    )
+    .unwrap();
+    let mut h = app("en-US");
+    click(&mut h, "Get data");
+    click(&mut h, "XML");
+    type_into(&mut h, "File path", &dir.join("shop.xml").display().to_string());
+    click(&mut h, "Connect");
+    until(&mut h, "the items", |a| listed(a, 2));
+    let sent = last_sent(&h, "source.navigate").unwrap();
+    assert_eq!(sent["kind"], "xml", "{sent}");
+    let n = h
+        .state()
+        .cmd
+        .get_data
+        .as_ref()
+        .and_then(|d| d.nav.clone())
+        .unwrap();
+    let names: Vec<&str> = n.items.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(names, ["shop", "shop/order"]);
+    h.get_by_label("Load shop/order");
+}
+
+#[test]
 fn enter_data_takes_a_paste_and_a_type_and_loads_one_table() {
     let mut h = app("en-US");
     click(&mut h, "Enter data");
@@ -738,6 +766,87 @@ fn get_data_mysql_signs_in_lists_and_previews() {
             .logins
             .iter()
             .all(|(u, d, tls, _)| u == "reader" && d == "shop" && *tls)
+    );
+}
+
+/// The answers of the fake `SAMPLE` database of the Db2 test.
+fn db2_answer(q: &str) -> bicraft_db2::fake::Reply {
+    use bicraft_db2::fake::{Col, Reply};
+    use bicraft_db2::types::sqltype;
+    if q == bicraft_db2::sql::OBJECTS_LUW {
+        let c = |n: &str| Col::new(n, sqltype::VARCHAR).not_null();
+        return Reply::rows(
+            &[c("TABSCHEMA"), c("TABNAME"), c("TYPE")],
+            &[
+                &[Some("SHOP"), Some("ORDERS"), Some("T")],
+                &[Some("SHOP"), Some("RECENT"), Some("V")],
+            ],
+        );
+    }
+    let cols = [Col::new("ID", sqltype::INTEGER), Col::new("QTY", sqltype::BIGINT)];
+    if q.contains("FROM \"SHOP\".\"ORDERS\"") {
+        return Reply::rows(&cols, &[&[Some("1"), Some("3")], &[Some("2"), Some("5")]]);
+    }
+    Reply::error(-204, "42704", "SHOP.NOTHERE")
+}
+
+#[test]
+fn get_data_db2_signs_in_lists_and_previews() {
+    use bicraft_db2::fake;
+    let srv = fake::start(fake::Script::new(
+        "db2inst1",
+        "s3cret!",
+        "SAMPLE",
+        std::sync::Arc::new(db2_answer),
+    ))
+    .unwrap();
+    let make = || {
+        let mut s = session();
+        s.db2_settings = Some(bicraft_engine::Db2Settings {
+            extra_roots: bicraft_db2::tls::pem_certificates(fake::CA_PEM).unwrap(),
+            ..bicraft_engine::Db2Settings::default()
+        });
+        s
+    };
+    let mut app = App::new("en-US", engine_shell(Caps::DESKTOP, make)).with_sync_render();
+    app.open_path(Path::new("shop.pbip"));
+    let mut h = harness(app, (1400.0, 900.0));
+    for _ in 0..200 {
+        h.step();
+        if h.state().shown.is_some() && h.state().loaded.is_some() {
+            break;
+        }
+    }
+    steps(&mut h, 2);
+    h.state_mut().ribbon_tab = RTab::Home;
+    steps(&mut h, 3);
+    click(&mut h, "Get data");
+    click(&mut h, "IBM Db2 database");
+    h.get_by_label("Db2 user");
+    type_into(&mut h, "Server", &srv.server());
+    type_into(&mut h, "Database", "sample");
+    type_into(&mut h, "User name", "db2inst1");
+    type_into(&mut h, "Password", "s3cret!");
+    click(&mut h, "Connect");
+    let c = last_sent(&h, "source.credentials").expect("Connect stores the user");
+    assert_eq!(c["kind"], "db2", "{c}");
+    assert_eq!(c["password"], Value::Null, "the history keeps no password: {c}");
+    until(&mut h, "the items", |a| listed(a, 2));
+    let p = last_sent(&h, "source.navigate").unwrap();
+    assert_eq!(p["kind"], "db2", "{p}");
+    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("SHOP.RECENT  (view)"));
+    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("SHOP.ORDERS  (table)"))
+        .click();
+    steps(&mut h, 3);
+    let p = last_sent(&h, "query.preview").unwrap();
+    assert_eq!(p["allow_connectors"], json!(["db2"]), "{p}");
+    until(&mut h, "the preview", previewed);
+    h.get_by_label("QTY");
+    assert!(
+        srv.seen()
+            .logins
+            .iter()
+            .all(|(u, d)| u == "db2inst1" && d == "SAMPLE")
     );
 }
 

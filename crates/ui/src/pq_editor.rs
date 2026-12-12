@@ -5205,9 +5205,12 @@ fn preview_ui(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, acts: &mut Vec<A
                                         )
                                         .on_hover_text(format!(
                                             "{ty} · {}",
-                                            l.t(
-                                                "click to pick, Ctrl+click to add",
-                                                "cliquez pour choisir, Ctrl+clic pour ajouter"
+                                            crate::chord_label::label(
+                                                l.t(
+                                                    "click to pick, Ctrl+click to add",
+                                                    "cliquez pour choisir, Ctrl+clic pour ajouter"
+                                                ),
+                                                ui.ctx().os(),
                                             )
                                         ));
                                     if r.clicked() {

@@ -24,7 +24,8 @@
 //!   dates too for the last two), `List.NonNullCount([c])` or `Table.RowCount(_)`, the library
 //!   functions themselves; with [`Source::folds_products`], also one of the four list functions
 //!   of `Table.TransformRows(_, each e)`, `e` made of fields, numbers, `-`, `*`, `??`,
-//!   `List.Sum({…})` and `if … then … else null` ([`crate::connect::AggFn::Row`]).
+//!   `List.Sum({…})`, `if … then … else …` (conditions of comparisons, lists, `and`, `or`,
+//!   `not`) and divisions by a value that is null for 0 ([`crate::connect::AggFn::Row`]).
 //!   Nothing folds after it. The aggregates' types are the source's (the
 //!   local evaluator gives them none). A sum of fractional numbers is the source's, whose last
 //!   digits may differ from the evaluator's own order of additions.
@@ -58,8 +59,8 @@ use super::value::{
 use crate::Error;
 use crate::connect::{
     AggFn, Aggregate, Arg, CmpOp, ColumnChunks, ConnectError, ConnectErrorKind, Grouping, Handed, Join,
-    JoinKey, ListFn, Literal, MAX_ROW_NODES, NavEntry, Pred, RemoteColumn, RemoteQuery, RemoteRows,
-    RemoteType, RemoteValue, RowCond, RowExpr, SortKey, Source,
+    JoinKey, ListFn, Literal, MAX_ROW_NODES, NativeQuery, NavEntry, Pred, RemoteColumn, RemoteQuery,
+    RemoteRows, RemoteType, RemoteValue, RowCond, RowExpr, SortKey, Source,
 };
 
 /// Largest whole number a folded comparison uses (exact in a double).
@@ -271,7 +272,7 @@ pub(crate) fn open(interp: &mut Interp, name: &str, args: &[Value]) -> Res<Value
     let source = connector.open(name, &checked).map_err(flow)?;
     let node = if source.root_is_table() {
         Node::Table(Plan {
-            fixed: true,
+            fixed: !source.root_folds(),
             ..Plan::default()
         })
     } else {
@@ -289,6 +290,92 @@ pub(crate) fn open(interp: &mut Interp, name: &str, args: &[Value]) -> Res<Value
         }),
         target,
         carried,
+    })))
+}
+
+/// `Value.NativeQuery(target, query, parameters, options)` on a connector's navigation node
+/// (`docs/formats/data-sources.md`, *Native queries*): a table of the same source whose rows are
+/// the query's answer. It folds nothing, unless `EnableFolding = true` and the connector writes
+/// the later steps as a query over it ([`Source::root_folds`]).
+fn native_query(interp: &mut Interp, r: &Remote, args: &[Value]) -> Res<Value> {
+    if !matches!(r.node, Node::Nav) {
+        return super::value::expr_err(
+            "Value.NativeQuery: the target is a table; give the database (navigation node) to run the query in",
+        );
+    }
+    let query = match args.get(1) {
+        Some(Value::Text(t)) => t.to_string(),
+        Some(v) => return super::lib::conv_err(v, "Text"),
+        None => return super::lib::conv_err(&Value::Null, "Text"),
+    };
+    let parameters = match args.get(2).map(|v| v.clone().check()).transpose()? {
+        None | Some(Value::Null) => Arg::Null,
+        Some(v @ (Value::Record(_) | Value::List(_))) => to_arg(&v)?,
+        Some(v) => return super::lib::conv_err(&v, "Record"),
+    };
+    let mut fold = false;
+    match args.get(3).map(|v| v.clone().check()).transpose()? {
+        None | Some(Value::Null) => {}
+        Some(Value::Record(rec)) => {
+            for (n, v) in rec.names.iter().zip(rec.values.iter()) {
+                match (&**n, v.clone().check()?) {
+                    ("EnableFolding", Value::Logical(b)) => fold = b,
+                    ("EnableFolding", Value::Null) => {}
+                    (n, _) => {
+                        return fatal(Error::UnsupportedSource(format!(
+                            "Value.NativeQuery: option `{n}` is not supported by bicraft"
+                        )));
+                    }
+                }
+            }
+        }
+        Some(v) => return super::lib::conv_err(&v, "Record"),
+    }
+    interp.tick(1)?;
+    let native = NativeQuery {
+        query,
+        parameters,
+        fold,
+    };
+    let made = r
+        .source
+        .borrow_mut()
+        .native_query(&r.path, &native)
+        .map_err(flow)?;
+    let Some(source) = made else {
+        return fatal(Error::UnsupportedSource(format!(
+            "Value.NativeQuery: the {} connector runs no native query",
+            r.connector
+        )));
+    };
+    let fixed = !(source.root_is_table() && source.root_folds());
+    let NativeQuery {
+        query, parameters, ..
+    } = native;
+    Ok(Value::Remote(Rc::new(Remote {
+        source: Rc::new(RefCell::new(source)),
+        connector: r.connector,
+        path: Vec::new(),
+        node: Node::Table(Plan {
+            fixed,
+            ..Plan::default()
+        }),
+        forced: RefCell::new(None),
+        // never the call of another table: a join folds only within one native query's source
+        origin: Rc::new(Origin {
+            function: "Value.NativeQuery".into(),
+            args: vec![
+                Arg::Text(r.origin.function.clone()),
+                Arg::List(r.origin.args.clone()),
+                Arg::List(r.path.iter().cloned().map(Arg::Text).collect()),
+                Arg::Text(query),
+                parameters,
+                Arg::Logical(fold),
+            ],
+        }),
+        target: r.target.clone(),
+        // the parameters are data the step holds, sent to the source
+        carried: r.carried | interp.fw_carried(),
     })))
 }
 
@@ -423,6 +510,102 @@ pub(crate) fn force(interp: &mut Interp, r: &Remote) -> Res<Rc<Table>> {
     let t = Rc::new(t);
     *r.forced.borrow_mut() = Some(Rc::clone(&t));
     Ok(t)
+}
+
+/// A foreign key among the tables given to [`foreign_keys`]: the index of the table holding
+/// it, its columns, the index of the table it references and the referenced columns.
+pub(crate) type KeyAmong = (usize, Vec<String>, usize, Vec<String>);
+
+/// The foreign keys among `tables`, connector tables as navigated (`Tables.GetRelationships`),
+/// read from their sources' catalogs: keys whose two tables are both in `tables`, source by
+/// source in the order the sources give them. A table changed by a step, a native query's
+/// table, or a table of a connector that reads no foreign keys is refused.
+pub(crate) fn foreign_keys(interp: &mut Interp, tables: &[Rc<Remote>]) -> Res<Vec<KeyAmong>> {
+    let mut out = Vec::new();
+    let mut done = vec![false; tables.len()];
+    for (first, r) in tables.iter().enumerate() {
+        if done.get(first).copied().unwrap_or(true) {
+            continue;
+        }
+        // the tables of this source, by index
+        let group: Vec<usize> = (first..tables.len())
+            .filter(|&i| tables.get(i).is_some_and(|t| Rc::ptr_eq(&t.source, &r.source)))
+            .collect();
+        for &i in &group {
+            if let Some(d) = done.get_mut(i) {
+                *d = true;
+            }
+        }
+        let mut paths = Vec::with_capacity(group.len());
+        let mut carried = 0;
+        for &i in &group {
+            let Some(t) = tables.get(i) else { continue };
+            let as_navigated = match &t.node {
+                Node::Table(p) => {
+                    p.columns.is_none()
+                        && p.filter.is_empty()
+                        && p.sort.is_empty()
+                        && p.limit.is_none()
+                        && p.group.is_none()
+                        && p.joins.is_empty()
+                        && p.pending.is_none()
+                        && !p.fixed
+                }
+                Node::Nav => false,
+            };
+            if !as_navigated || t.path.is_empty() {
+                return fatal(Error::UnsupportedSource(
+                    "`Tables.GetRelationships`: BIcraft reads the foreign keys of a connector's tables as \
+                     navigated, not of a table a step changed or of a native query"
+                        .into(),
+                ));
+            }
+            carried |= t.carried;
+            paths.push(t.path.clone());
+        }
+        interp.tick(1)?;
+        interp.fw_request(r.target.as_ref(), carried)?;
+        let started = interp.requests.is_some().then(std::time::Instant::now);
+        let keys = r.source.borrow_mut().foreign_keys(&paths).map_err(flow)?;
+        let Some(keys) = keys else {
+            return fatal(Error::UnsupportedSource(format!(
+                "`Tables.GetRelationships`: the {} connector reads no foreign keys, so BIcraft cannot \
+                 give its tables' relationships",
+                r.connector
+            )));
+        };
+        if let Some(log) = interp.requests.as_mut() {
+            log.push(SourceRequest::new(
+                r.connector,
+                "keys",
+                format!("{} tables", paths.len()),
+                keys.len(),
+                started,
+            ));
+        }
+        interp.check_rows(keys.len())?;
+        interp.tick(keys.len() as u64)?;
+        let index = |path: &[String]| {
+            paths
+                .iter()
+                .position(|p| p.as_slice() == path)
+                .and_then(|at| group.get(at).copied())
+        };
+        for k in keys {
+            if k.columns.is_empty() || k.columns.len() != k.to_columns.len() {
+                continue;
+            }
+            if let (Some(from), Some(to)) = (index(&k.table), index(&k.to_table)) {
+                out.push((from, k.columns, to, k.to_columns));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The name of a connector table: the last name of its navigation path.
+pub(crate) fn table_name(r: &Remote) -> &str {
+    r.path.last().map_or("", String::as_str)
 }
 
 /// `Name`, `Data`, the entries' own fields, `Kind`.
@@ -896,6 +1079,9 @@ pub(crate) fn fold(interp: &mut Interp, name: &str, args: &[Value]) -> Res<Optio
     let Some(Value::Remote(r)) = args.first() else {
         return Ok(None);
     };
+    if name == "Value.NativeQuery" {
+        return native_query(interp, r, args).map(Some);
+    }
     let Node::Table(plan) = &r.node else {
         return Ok(None);
     };
@@ -1331,8 +1517,10 @@ fn fold_group(interp: &mut Interp, r: &Remote, plan: &Plan, args: &[Value]) -> R
 }
 
 /// The value `e` (the body of `each …`, row parameter `param`) stands for, when every part of it
-/// is a [`RowExpr`]: fields, number constants, `-`, `*`, `??`, `List.Sum({…})` and
-/// `if … then … else null` (the library functions themselves).
+/// is a [`RowExpr`]: fields, number constants, `-`, `*`, `??`, `List.Sum({…})`, `if … then …
+/// else …`, the divisions that never divide by 0: `a / (if b = 0 then null else b)` and `a /
+/// n` by a constant other than 0, `Double.From(e * 10000)` and `Currency.From(
+/// Number.RoundAwayFromZero(e) / 10000)` (the library functions themselves).
 fn row_of(
     interp: &mut Interp,
     e: &Expr,
@@ -1368,6 +1556,64 @@ fn row_of(
             Box::new(cond_of(interp, c, param, env, columns)?),
             Box::new(row_of(interp, t, param, env, columns)?),
         ),
+        Expr::If(c, t, f) => RowExpr::If(
+            Box::new(cond_of(interp, c, param, env, columns)?),
+            Box::new(row_of(interp, t, param, env, columns)?),
+            Box::new(row_of(interp, f, param, env, columns)?),
+        ),
+        Expr::Binary(BinOp::Div, a, b) => {
+            let a = row_of(interp, a, param, env, columns)?;
+            let b = match &**b {
+                // `if y = 0 then null else y`: null for 0, as `NULLIF(y, 0)`
+                Expr::If(c, t, f) if matches!(&**t, Expr::Const(Value::Null)) => {
+                    let Expr::Binary(BinOp::Eq, y, zero) = &**c else {
+                        return None;
+                    };
+                    let y = row_of(interp, y, param, env, columns)?;
+                    if row_of(interp, zero, param, env, columns)? != RowExpr::Int(0)
+                        || row_of(interp, f, param, env, columns)? != y
+                    {
+                        return None;
+                    }
+                    y
+                }
+                // a constant other than 0 (M divides by 0 into an infinity, SQL fails)
+                b => {
+                    let b = row_of(interp, b, param, env, columns)?;
+                    b.nonzero_constant().then_some(b)?
+                }
+            };
+            RowExpr::Div(Box::new(a), Box::new(b))
+        }
+        // `Double.From(e * 10000)`: a decimal's ten-thousandths as a double
+        Expr::Call(callee, args) if builtin(interp, callee, param, env) == Some("Double.From") => {
+            let [Expr::Binary(BinOp::Mul, e, scale)] = args.as_slice() else {
+                return None;
+            };
+            if row_of(interp, scale, param, env, columns)? != RowExpr::Int(10_000) {
+                return None;
+            }
+            RowExpr::Units(Box::new(row_of(interp, e, param, env, columns)?))
+        }
+        // `Currency.From(Number.RoundAwayFromZero(e) / 10000)`: ten-thousandths rounded half away
+        // from zero, as a Currency
+        Expr::Call(callee, args) if builtin(interp, callee, param, env) == Some("Currency.From") => {
+            let [Expr::Binary(BinOp::Div, rounded, scale)] = args.as_slice() else {
+                return None;
+            };
+            let Expr::Call(round, inner) = &**rounded else {
+                return None;
+            };
+            let [e] = inner.as_slice() else {
+                return None;
+            };
+            if builtin(interp, round, param, env) != Some("Number.RoundAwayFromZero")
+                || row_of(interp, scale, param, env, columns)? != RowExpr::Int(10_000)
+            {
+                return None;
+            }
+            RowExpr::Round(Box::new(row_of(interp, e, param, env, columns)?))
+        }
         Expr::Call(callee, args) if builtin(interp, callee, param, env) == Some("List.Sum") => {
             let [Expr::List(items)] = args.as_slice() else {
                 return None;
@@ -1388,8 +1634,8 @@ fn row_of(
     })
 }
 
-/// The condition `e` stands for: `and`, comparisons and `List.Contains({whole numbers}, x)`
-/// ([`RowCond`]).
+/// The condition `e` stands for: `and`, `or`, `not`, comparisons, `x <> null` and
+/// `List.Contains({whole numbers}, x)` ([`RowCond`]).
 fn cond_of(
     interp: &mut Interp,
     e: &Expr,
@@ -1407,6 +1653,20 @@ fn cond_of(
                 }
             }
             Some(RowCond::And(parts))
+        }
+        Expr::Binary(BinOp::Or, a, b) => {
+            let mut parts = Vec::new();
+            for x in [a, b] {
+                match cond_of(interp, x, param, env, columns)? {
+                    RowCond::Or(v) => parts.extend(v),
+                    c => parts.push(c),
+                }
+            }
+            Some(RowCond::Or(parts))
+        }
+        Expr::Unary(UnOp::Not, x) => Some(RowCond::Not(Box::new(cond_of(interp, x, param, env, columns)?))),
+        Expr::Binary(BinOp::Ne, x, null) if matches!(&**null, Expr::Const(Value::Null)) => {
+            Some(RowCond::NotNull(row_of(interp, x, param, env, columns)?))
         }
         Expr::Binary(op, a, b) => Some(RowCond::Compare(
             row_of(interp, a, param, env, columns)?,

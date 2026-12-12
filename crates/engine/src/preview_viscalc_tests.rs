@@ -3,8 +3,8 @@
 //! round trips and hostile parameters.
 //!
 //! The expected values are computed by hand from the semantics Microsoft Learn documents
-//! ("Visual calculations overview" and the function pages); they are not checked against the
-//! engine (docs/gaps.md).
+//! ("Visual calculations overview" and the function pages), except `calculations_match_the_engine`,
+//! which reads the engine's recorded answers (docs/dax-oracle.md).
 
 use serde_json::{Value, json};
 
@@ -1000,19 +1000,14 @@ fn window_arguments_out_of_reach_give_reasons() {
 }
 
 #[test]
-fn matchby_and_lookup_inferred_follow_the_matrix() {
+fn matchby_is_refused_and_lookup_inferred_follows_the_matrix() {
     let mut s = shop();
     let m = matrix(&mut s);
     for (name, expr) in [
-        // the product singles out each cell of a column: the same as without MATCHBY
+        // the engine refuses MATCHBY of the visual's fields on any axis (tests/visual_calculations)
         (
             "Row by product",
             "ROWNUMBER(ROWS, ORDERBY([Product]), MATCHBY([Product]))",
-        ),
-        // the category does not: Wheels holds Bike and Car in each column (densified)
-        (
-            "Row by category",
-            "ROWNUMBER(ROWS, ORDERBY([Product]), MATCHBY([Category]))",
         ),
         (
             "Rank matched",
@@ -1045,22 +1040,84 @@ fn matchby_and_lookup_inferred_follow_the_matrix() {
         let pairs: Vec<(&str, Option<f64>)> = keys.iter().copied().zip(w).collect();
         assert_cells(&cells(&d["rows"], 3, col(&d, name)), &pairs, name);
     };
-    // densified: each column holds Ball, Bike and Car (the engine, 2026-12-02)
-    want("Row by product", [Some(1.0), Some(2.0), Some(2.0), Some(3.0)]);
-    want("Row by category", [Some(1.0), None, None, None]);
-    want("Rank matched", [Some(1.0), Some(2.0), Some(1.0), Some(1.0)]);
+    for name in ["Row by product", "Rank matched"] {
+        want(name, [None; 4]);
+        let why = d["columns"][col(&d, name)]["reason"].as_str().unwrap_or_default();
+        assert!(why.contains("MATCHBY"), "{name}: {why}");
+    }
     want("Bike explicit", [None, Some(100.0), Some(50.0), Some(100.0)]);
     want(
         "Bike inferred",
         [Some(50.0), Some(100.0), Some(50.0), Some(100.0)],
     );
     want("Bike in Toys", [None; 4]);
-    for name in ["Row by category", "Bike inferred"] {
+    for name in ["Bike explicit", "Bike inferred", "Bike in Toys"] {
         assert!(
             d["columns"][col(&d, name)].get("reason").is_none(),
             "{name}: {}",
             d["columns"]
         );
+    }
+}
+
+/// RANK and ROWNUMBER with a reset, at the leaves, the subtotals and the totals of a matrix
+/// (Learn's RANK and ROWNUMBER pages: an absolute reset evaluated at or above its level resets
+/// for each element; a reset goes with neither ORDERBY nor PARTITIONBY). The engine's ranks
+/// without a reset at every level are in `calculations_match_the_engine`.
+#[test]
+fn rank_and_rownumber_reset_at_the_subtotals() {
+    let mut s = shop();
+    let m = matrix(&mut s);
+    for (name, expr) in [
+        ("RowNo HP", "ROWNUMBER(ROWS, HIGHESTPARENT)"),
+        ("Rank field", "RANK(SKIP, ROWS, [Category])"),
+        (
+            "Reset and order",
+            "RANK(DENSE, ROWS, ORDERBY([Sum of Amount], DESC), DEFAULT, , , HIGHESTPARENT)",
+        ),
+        (
+            "Reset and partition",
+            "ROWNUMBER(ROWS, , , PARTITIONBY([Category]), , LOWESTPARENT)",
+        ),
+    ] {
+        calc(&mut s, &m, name, expr);
+    }
+    let d = data(&s, &m);
+    // the leaves: by product within each category and region (Wheels North: Bike, Car)
+    for name in ["RowNo HP", "Rank field"] {
+        assert_cells(
+            &cells(&d["rows"], 3, col(&d, name)),
+            &[
+                ("Toys/Ball/South", Some(1.0)),
+                ("Wheels/Bike/North", Some(1.0)),
+                ("Wheels/Bike/South", Some(1.0)),
+                ("Wheels/Car/North", Some(2.0)),
+            ],
+            name,
+        );
+        // the category level is the reset's level: every subtotal restarts, and so do the totals
+        let mut seen = 0usize;
+        for sub in d["subtotals"].as_array().into_iter().flatten() {
+            for (k, v) in cells(&sub["data"], 3, col(&d, name)) {
+                assert!(approx(&v, 1.0), "{name} at {k} ({sub}): {v}");
+                seen += 1;
+            }
+        }
+        assert!(seen >= 6, "{name}: {seen} subtotal cells");
+    }
+    for name in ["Reset and order", "Reset and partition"] {
+        assert_cells(
+            &cells(&d["rows"], 3, col(&d, name)),
+            &[
+                ("Toys/Ball/South", None),
+                ("Wheels/Bike/North", None),
+                ("Wheels/Bike/South", None),
+                ("Wheels/Car/North", None),
+            ],
+            name,
+        );
+        let why = d["columns"][col(&d, name)]["reason"].as_str().unwrap_or_default();
+        assert!(why.contains("reset"), "{name}: {why}");
     }
 }
 
@@ -1116,22 +1173,32 @@ fn a_preview_evaluates_the_calculation_without_changing_the_report() {
     );
 }
 
-/// The engine's values for the calculations of a table and a matrix (`tests/visual_calculations`,
-/// Power BI Desktop 2.160.1151.0, docs/dax-oracle.md "Visual calculations"): every cell the
-/// visual shows (rows, subtotals, total) agrees with the engine's row of the same members. The
-/// engine also returns its densified cells (member combinations without data) and the levels a
-/// collapsed matrix does not show; the visual has no cell there.
+/// The engine's values for the calculations of tables, matrices and charts with a legend and
+/// small multiples (`tests/visual_calculations`, Power BI Desktop 2.160.1151.0 and 2.160.1233.0,
+/// docs/dax-oracle.md "Visual calculations"): every cell the visual shows (rows, subtotals,
+/// total) agrees with the engine's row of the same members, and a calculation the engine refuses
+/// has no value and a reason. The engine also returns its densified cells (member combinations
+/// without data) and the levels a collapsed matrix or a chart does not show; the visual has no
+/// cell there.
 #[test]
 fn calculations_match_the_engine() {
     let doc: Value = serde_json::from_str(include_str!("../tests/visual_calculations/expected.json"))
         .unwrap_or_else(|e| panic!("expected.json: {e}"));
     let dir = crate::tempdir::TempDir::new("engine-viscalc-oracle");
-    let path = dir.path().join("shop.bim");
-    std::fs::write(&path, include_str!("../tests/visual_calculations/shop.bim")).unwrap();
+    let models = [
+        ("shop", include_str!("../tests/visual_calculations/shop.bim")),
+        ("trend", include_str!("../tests/visual_calculations/trend.bim")),
+    ];
+    for (name, text) in models {
+        std::fs::write(dir.path().join(format!("{name}.bim")), text).unwrap();
+    }
     let mut wrong = Vec::new();
     let (mut agree, mut hidden) = (0usize, 0usize);
     for q in doc["queries"].as_array().into_iter().flatten() {
         let id = q["id"].as_str().unwrap_or_default();
+        let model = q["model"].as_str().unwrap_or_default();
+        assert!(models.iter().any(|(n, _)| *n == model), "{id}: model {model}");
+        let path = dir.path().join(format!("{model}.bim"));
         let mut s = Session::new();
         run(&mut s, "file.open", json!({ "path": path }));
         run(&mut s, "report.new", json!({}));
@@ -1155,19 +1222,62 @@ fn calculations_match_the_engine() {
         for (n, e) in &calcs {
             calc(&mut s, &v, n, e);
         }
+        // a matrix expanded to its leaves, so that the leaf rows' cells under the column total
+        // (and every subtotal level the engine recorded) are drawn and compared
+        if q["visual_type"] == "pivotTable" {
+            for role in ["Rows", "Columns"] {
+                let n = q["fields"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|f| f["role"] == role)
+                    .count();
+                if n > 1 {
+                    run(
+                        &mut s,
+                        "visual.expand",
+                        json!({"page": "Main", "visual": v, "role": role, "all": true}),
+                    );
+                }
+            }
+        }
+        for h in q["hidden"].as_array().into_iter().flatten() {
+            run(
+                &mut s,
+                "visual.calculation.set",
+                json!({"page": "Main", "visual": v, "name": h, "hidden": true}),
+            );
+        }
         let d = data(&s, &v);
+        // the engine refused the query: the calculation has no value, and says why
+        if q["error"] == true {
+            for (n, _) in &calcs {
+                let c = &d["columns"][col(&d, n)];
+                if c["reason"].as_str().is_none_or(str::is_empty) {
+                    wrong.push(format!("{id} {n}: a value, the engine refuses it"));
+                } else {
+                    agree += 1;
+                }
+            }
+            continue;
+        }
         let keys: Vec<String> = q["keys"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|k| k.as_str().map(str::to_string))
             .collect();
-        // our cells by member key: the leaf rows, every subtotal level, the total row
+        // our cells by member key: the leaf rows, every subtotal level, the total row (a key
+        // field is blank at the levels without it, as in the engine's rows)
+        let at: Vec<usize> = keys.iter().map(|k| col(&d, k)).collect();
         let mut ours: std::collections::HashMap<String, Vec<Value>> = Default::default();
         let mut add = |rows: &Value| {
             for r in rows.as_array().into_iter().flatten() {
                 let a = r.as_array().cloned().unwrap_or_default();
-                let k: Vec<Value> = a.iter().take(keys.len()).cloned().collect();
+                let k: Vec<Value> = at
+                    .iter()
+                    .map(|i| a.get(*i).cloned().unwrap_or(Value::Null))
+                    .collect();
                 ours.insert(serde_json::to_string(&k).unwrap_or_default(), a);
             }
         };

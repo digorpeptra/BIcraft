@@ -27,7 +27,8 @@ use std::time::Duration;
 use bicraft_auth::{Access, AuthConfig, Authenticator, Cidr, Grant, IssuerConfig, ProxyConfig, tokens};
 use bicraft_engine::ServerConfig;
 use bicraft_mcp::{
-    ControlToken, DrainReport, HostPolicy, HttpConfig, HttpServer, LogFormat, ShutdownSignal, log_event,
+    ControlToken, DrainReport, HostPolicy, HttpConfig, HttpServer, LogFormat, RateLimit, ShutdownSignal,
+    log_event,
 };
 
 use super::{Failure, OK, USAGE_ERROR, usage, value};
@@ -38,6 +39,12 @@ const DEFAULT_LISTEN: &str = "127.0.0.1:7878";
 const DEFAULT_GRACE_SECS: u64 = 30;
 /// Exit code of a shutdown that cancelled requests or discarded unsaved changes.
 const SHUTDOWN_LOST: u8 = 3;
+/// The memory limit of a server whose system says nothing of its memory (Windows, macOS) and
+/// that was given none (docs/server-mode.md, "Caps").
+const FALLBACK_MEMORY_LIMIT: u64 = 4 << 30;
+/// The longest DAX `timeout_ms` a server accepts without `--max-dax-timeout` (docs/server-mode.md,
+/// "Caps").
+const DEFAULT_MAX_DAX_TIMEOUT_SECS: u64 = 120;
 
 /// Authentication settings from flags (the environment and the configuration file are merged in
 /// [`auth_config`]).
@@ -57,6 +64,8 @@ pub(crate) struct AuthFlags {
     pub grants: Vec<String>,
     /// `--reader-grant`: read-only grants (docs/auth.md "Roles").
     pub reader_grants: Vec<String>,
+    /// `--owner-grant`: editors who also manage the workspace's browser logins.
+    pub owner_grants: Vec<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -66,6 +75,12 @@ pub(crate) struct ServeOptions {
     pub allowed_origins: Vec<String>,
     pub max_body_bytes: Option<usize>,
     pub queue: Option<usize>,
+    /// `--max-connections N`: open connections at most (default 128).
+    pub max_connections: Option<usize>,
+    /// `--max-connections-per-address N`: open connections per client address (default 32).
+    /// Behind an ingress or the controller's gateway every request comes from the proxy, so this
+    /// caps the whole server (docs/web-deployment.md, "Load tests").
+    pub max_connections_per_address: Option<usize>,
     /// `--allow-network`; `false` leaves the decision to `BICRAFT_SERVER_NETWORK`.
     pub allow_network: bool,
     pub max_upload_bytes: Option<u64>,
@@ -109,6 +124,19 @@ pub(crate) struct ServeOptions {
     /// `--local-offset OFFSET`: M's local clock (`DateTime.LocalNow()`): `±HH:MM`, minutes, `UTC`
     /// or `machine` (`None`: UTC, or the machine's zone when `TZ` is set; docs/formats/data-sources.md).
     pub local_offset: Option<String>,
+    /// `--rate-limit PER_MINUTE[:BURST]`: requests per identity (docs/auth.md, "Rate limits").
+    pub rate_limit: Option<RateLimit>,
+    /// `--auth-failure-limit PER_MINUTE[:BURST]`: failed authentications per client address.
+    pub auth_failure_limit: Option<RateLimit>,
+    /// `--viewer-logins-dir DIR`: the viewer's browser logins kept across restarts.
+    pub viewer_logins_dir: Option<PathBuf>,
+    /// `--max-dax-timeout SECS`: the longest DAX `timeout_ms` (default 120 s).
+    pub max_dax_timeout_secs: Option<u64>,
+    /// `--max-batch N`: the most commands of one `batch` (default 500).
+    pub max_batch: Option<usize>,
+    /// `--memory-limit SIZE`: the process' memory limit (else `BICRAFT_MEMORY_LIMIT`, else a
+    /// default from the system's memory).
+    pub memory_limit: Option<u64>,
     pub auth: AuthFlags,
 }
 
@@ -120,12 +148,15 @@ pub(crate) fn parse(args: &[String]) -> Result<ServeOptions, Failure> {
     let (mut metrics_listen, mut metrics_workspace_label, mut log_format) = (None, false, None);
     let mut allowed_origins = Vec::new();
     let (mut max_body_bytes, mut queue) = (None, None);
+    let (mut max_connections, mut max_connections_per_address) = (None, None);
     let (mut no_viewer, mut viewer_copies, mut max_viewers) = (false, None, None);
     let mut max_concurrent_reads = None;
     let (mut max_views_per_user, mut max_views, mut view_idle_secs) = (None, None, None);
     let (mut recovery_dir, mut allow_autosave) = (None, false);
     let (mut viewer_control, mut viewer_control_file) = (false, None);
     let mut local_offset = None;
+    let (mut rate_limit, mut auth_failure_limit, mut viewer_logins_dir) = (None, None, None);
+    let (mut max_dax_timeout_secs, mut max_batch, mut memory_limit) = (None, None, None);
     let (mut max_upload_bytes, mut grace_secs, mut idle_timeout_secs, mut ready_memory_percent) =
         (None, None, None, None);
     let mut auth = AuthFlags::default();
@@ -134,6 +165,9 @@ pub(crate) fn parse(args: &[String]) -> Result<ServeOptions, Failure> {
             .ok()
             .filter(|n| *n > 0)
             .ok_or_else(|| usage(format!("{flag} needs a positive integer, not `{v}`")))
+    };
+    let rate = |flag: &str, v: &str| -> Result<RateLimit, Failure> {
+        RateLimit::parse(v).map_err(|e| usage(format!("{flag} {e}")))
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -159,6 +193,10 @@ pub(crate) fn parse(args: &[String]) -> Result<ServeOptions, Failure> {
             "--allow-origin" => allowed_origins.push(value(&mut it, flag)?.to_string()),
             "--max-body-bytes" => max_body_bytes = Some(number(a, value(&mut it, a)?)?),
             "--queue" => queue = Some(number(a, value(&mut it, a)?)?),
+            "--max-connections" => max_connections = Some(number(a, value(&mut it, a)?)?),
+            "--max-connections-per-address" => {
+                max_connections_per_address = Some(number(a, value(&mut it, a)?)?);
+            }
             "--no-viewer" => no_viewer = true,
             "--viewer-control" => viewer_control = true,
             "--viewer-control-file" => viewer_control_file = Some(PathBuf::from(value(&mut it, a)?)),
@@ -168,6 +206,29 @@ pub(crate) fn parse(args: &[String]) -> Result<ServeOptions, Failure> {
             "--max-views" => max_views = Some(number(a, value(&mut it, a)?)?),
             "--recovery-dir" => recovery_dir = Some(PathBuf::from(value(&mut it, a)?)),
             "--allow-autosave" => allow_autosave = true,
+            "--rate-limit" => rate_limit = Some(rate(a, value(&mut it, a)?)?),
+            "--auth-failure-limit" => auth_failure_limit = Some(rate(a, value(&mut it, a)?)?),
+            "--viewer-logins-dir" => viewer_logins_dir = Some(PathBuf::from(value(&mut it, a)?)),
+            "--max-dax-timeout" => {
+                let v = value(&mut it, a)?;
+                max_dax_timeout_secs = Some(
+                    v.parse::<u64>()
+                        .ok()
+                        .filter(|n| (1..=600).contains(n))
+                        .ok_or_else(|| {
+                            usage(format!("--max-dax-timeout needs seconds (1 to 600), not `{v}`"))
+                        })?,
+                );
+            }
+            "--max-batch" => max_batch = Some(number(a, value(&mut it, a)?)?),
+            "--memory-limit" => {
+                let v = value(&mut it, a)?;
+                memory_limit = Some(bicraft_mem::parse_bytes(v).ok().flatten().ok_or_else(|| {
+                    usage(format!(
+                        "--memory-limit needs a size such as 6G (a server always has one), not `{v}`"
+                    ))
+                })?);
+            }
             "--local-offset" => {
                 let v = value(&mut it, a)?;
                 bicraft_engine::LocalClock::parse(v, Some(machine_offset()))
@@ -234,6 +295,8 @@ pub(crate) fn parse(args: &[String]) -> Result<ServeOptions, Failure> {
         allowed_origins,
         max_body_bytes,
         queue,
+        max_connections,
+        max_connections_per_address,
         allow_network,
         max_upload_bytes,
         grace_secs,
@@ -255,7 +318,46 @@ pub(crate) fn parse(args: &[String]) -> Result<ServeOptions, Failure> {
         viewer_control,
         viewer_control_file,
         local_offset,
+        rate_limit,
+        auth_failure_limit,
+        viewer_logins_dir,
+        max_dax_timeout_secs,
+        max_batch,
+        memory_limit,
         auth,
+    })
+}
+
+/// The process' memory limit in server mode, and where it comes from: `--memory-limit`, else
+/// `BICRAFT_MEMORY_LIMIT`, else three quarters of the memory the system gives the process
+/// (`system`: a container's limit or the machine's memory), else 4 GiB. A server always has
+/// one (docs/server-mode.md, "Caps"); a variable saying `none` is refused.
+pub(crate) fn memory_limit(
+    flag: Option<u64>,
+    env: Option<&str>,
+    system: Option<u64>,
+) -> Result<(u64, &'static str), String> {
+    if let Some(b) = flag {
+        return Ok((b, "--memory-limit"));
+    }
+    if let Some(v) = env.filter(|v| !v.trim().is_empty()) {
+        return match bicraft_mem::parse_bytes(v) {
+            Ok(Some(b)) => Ok((b, "BICRAFT_MEMORY_LIMIT")),
+            Ok(None) => Err(format!(
+                "BICRAFT_MEMORY_LIMIT `{v}`: a server always has a memory limit (give a size such as 6G)"
+            )),
+            Err(e) => Err(format!("BICRAFT_MEMORY_LIMIT {e}")),
+        };
+    }
+    Ok(match system {
+        Some(total) => (
+            (total / 4).saturating_mul(3),
+            "three quarters of the system's memory",
+        ),
+        None => (
+            FALLBACK_MEMORY_LIMIT,
+            "the default (the system's memory is unknown)",
+        ),
     })
 }
 
@@ -299,6 +401,7 @@ pub(crate) fn auth_flag<'a>(
         "--proxy-groups-header" => auth.proxy_groups_header = Some(value(it, flag)?.to_string()),
         "--grant" => auth.grants.push(value(it, flag)?.to_string()),
         "--reader-grant" => auth.reader_grants.push(value(it, flag)?.to_string()),
+        "--owner-grant" => auth.owner_grants.push(value(it, flag)?.to_string()),
         _ => return Ok(false),
     }
     Ok(true)
@@ -360,7 +463,7 @@ pub(crate) fn auth_config(
             .map(PathBuf::from)
     });
     if let Some(f) = tokens_file {
-        c.add_tokens(bicraft_auth::load_tokens_file(&f)?)?;
+        c.add_tokens_file(&f)?;
     }
     let mut proxies = env_list(env, "BICRAFT_TRUSTED_PROXIES");
     proxies.extend(flags.trusted_proxies.iter().cloned());
@@ -397,6 +500,7 @@ pub(crate) fn auth_config(
     for (var, from_flags, access) in [
         ("BICRAFT_AUTH_GRANTS", &flags.grants, Access::Editor),
         ("BICRAFT_AUTH_READER_GRANTS", &flags.reader_grants, Access::Reader),
+        ("BICRAFT_AUTH_OWNER_GRANTS", &flags.owner_grants, Access::Owner),
     ] {
         let mut grants: Vec<String> = env(var)
             .map(|v| {
@@ -489,18 +593,61 @@ pub(crate) fn serve(args: &[String]) -> Result<u8, Failure> {
             ));
         }
     }
+    // a server always has a memory limit (docs/server-mode.md, "Caps")
+    let (memory, memory_source) = memory_limit(
+        o.memory_limit,
+        env_var("BICRAFT_MEMORY_LIMIT").as_deref(),
+        bicraft_mem::system_memory_bytes(),
+    )
+    .map_err(|e| usage(format!("serve: {e}")))?;
+    bicraft_mem::set_limit(Some(usize::try_from(memory).unwrap_or(usize::MAX)));
+    if let Some(d) = &o.viewer_logins_dir {
+        logins_dir_check(d, &o.root).map_err(|e| usage(format!("serve: --viewer-logins-dir {e}")))?;
+    }
     let mut config = HttpConfig {
         allowed_origins: o.allowed_origins,
         allow_network,
         hosts,
         auth: auth.clone(),
+        rate_limit: o.rate_limit,
+        auth_failure_limit: o.auth_failure_limit,
+        logins_dir: o.viewer_logins_dir.clone(),
         ..HttpConfig::default()
     };
+    config.max_dax_timeout_ms = o
+        .max_dax_timeout_secs
+        .unwrap_or(DEFAULT_MAX_DAX_TIMEOUT_SECS)
+        .saturating_mul(1000);
+    if let Some(n) = o.max_batch {
+        config.max_batch_steps = n;
+    }
+    let caps_line = format!(
+        "bicraft serve: memory limit {} ({memory_source}); DAX queries {} s at most; batches of {} commands at most{}",
+        bicraft_mem::size_text(usize::try_from(memory).unwrap_or(usize::MAX)),
+        config.max_dax_timeout_ms / 1000,
+        config.max_batch_steps,
+        match (&config.rate_limit, &config.auth_failure_limit) {
+            (None, None) => String::new(),
+            (r, f) => format!(
+                "; rate limits:{}{}",
+                r.map(|r| format!(" {} requests/min per identity (burst {})", r.per_minute, r.burst))
+                    .unwrap_or_default(),
+                f.map(|f| format!(" {} failed sign-ins/min per address", f.per_minute))
+                    .unwrap_or_default()
+            ),
+        }
+    );
     if let Some(n) = o.max_body_bytes {
         config.max_body_bytes = n;
     }
     if let Some(n) = o.queue {
         config.queue_per_workspace = n;
+    }
+    if let Some(n) = o.max_connections {
+        config.max_connections = n;
+    }
+    if let Some(n) = o.max_connections_per_address {
+        config.max_connections_per_ip = Some(n);
     }
     if let Some(n) = o.max_upload_bytes {
         config.max_upload_bytes = n;
@@ -630,6 +777,18 @@ pub(crate) fn serve(args: &[String]) -> Result<u8, Failure> {
         grace.as_secs()
     );
     say(format, "info", "start", &line);
+    say(format, "info", "start", &caps_line);
+    if let Some(d) = &o.viewer_logins_dir {
+        say(
+            format,
+            "info",
+            "start",
+            &format!(
+                "bicraft serve: viewer logins kept across restarts in {} (hashed, owner-only)",
+                d.display()
+            ),
+        );
+    }
     if clock_line != "UTC" {
         say(
             format,
@@ -724,6 +883,22 @@ pub(crate) fn serve(args: &[String]) -> Result<u8, Failure> {
         &format!("bicraft serve: {}", drain_summary(&report)),
     );
     Ok(if report.clean() { OK } else { SHUTDOWN_LOST })
+}
+
+/// The viewer's logins folder must not be inside the workspace root (the file routes would serve
+/// it): created when missing, then compared with the root, both canonical.
+fn logins_dir_check(dir: &std::path::Path, root: &std::path::Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let d = std::fs::canonicalize(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    if let Ok(r) = std::fs::canonicalize(root)
+        && d.starts_with(&r)
+    {
+        return Err(format!(
+            "{}: inside the workspace root; keep the logins elsewhere",
+            dir.display()
+        ));
+    }
+    Ok(())
 }
 
 /// One line on standard error, ignoring a write error: a server whose log pipe was closed (a
@@ -960,6 +1135,28 @@ mod tests {
     }
 
     #[test]
+    fn connection_caps_are_flags() {
+        let o = parse(&args(&[
+            "--root",
+            "r",
+            "--max-connections",
+            "512",
+            "--max-connections-per-address",
+            "256",
+        ]))
+        .unwrap();
+        assert_eq!(
+            (o.max_connections, o.max_connections_per_address),
+            (Some(512), Some(256))
+        );
+        let o = parse(&args(&["--root", "r"])).unwrap();
+        assert_eq!((o.max_connections, o.max_connections_per_address), (None, None));
+        for flag in ["--max-connections", "--max-connections-per-address"] {
+            assert!(parse(&args(&["--root", "r", flag, "0"])).is_err(), "{flag}");
+        }
+    }
+
+    #[test]
     fn serve_needs_a_root() {
         let e = parse(&args(&["--listen", "127.0.0.1:0"])).unwrap_err();
         assert!(e.1.contains("--root"), "{}", e.1);
@@ -1056,6 +1253,85 @@ mod tests {
             let e = auth_config(&o.auth, &none).unwrap_err();
             assert!(e.contains(why), "{e}");
         }
+    }
+
+    #[test]
+    fn server_caps_and_limits() {
+        // a server always has a memory limit: the flag, the variable, the system's, a default
+        let gib = 1u64 << 30;
+        assert_eq!(
+            memory_limit(Some(2 * gib), Some("8G"), Some(16 * gib)).unwrap().0,
+            2 * gib
+        );
+        assert_eq!(memory_limit(None, Some("8G"), Some(16 * gib)).unwrap().0, 8 * gib);
+        assert_eq!(memory_limit(None, None, Some(16 * gib)).unwrap().0, 12 * gib);
+        assert_eq!(
+            memory_limit(None, Some(" "), None).unwrap().0,
+            FALLBACK_MEMORY_LIMIT
+        );
+        for off in ["none", "unlimited", "0", "lots"] {
+            assert!(memory_limit(None, Some(off), Some(16 * gib)).is_err(), "{off}");
+        }
+        assert!(parse(&args(&["--root", "r", "--memory-limit", "none"])).is_err());
+        let o = parse(&args(&[
+            "--root",
+            "r",
+            "--memory-limit",
+            "6G",
+            "--max-dax-timeout",
+            "45",
+            "--max-batch",
+            "50",
+            "--rate-limit",
+            "600:60",
+            "--auth-failure-limit",
+            "20",
+            "--viewer-logins-dir",
+            "logins",
+            "--owner-grant",
+            "group:leads=*",
+        ]))
+        .unwrap();
+        assert_eq!(o.memory_limit, Some(6 * gib));
+        assert_eq!((o.max_dax_timeout_secs, o.max_batch), (Some(45), Some(50)));
+        assert_eq!(
+            o.rate_limit,
+            Some(RateLimit {
+                per_minute: 600,
+                burst: 60
+            })
+        );
+        assert_eq!(o.auth_failure_limit.map(|r| r.burst), Some(20));
+        assert_eq!(o.viewer_logins_dir, Some(PathBuf::from("logins")));
+        for (flag, v) in [
+            ("--max-dax-timeout", "0"),
+            ("--max-dax-timeout", "601"),
+            ("--max-batch", "0"),
+            ("--rate-limit", "fast"),
+        ] {
+            assert!(parse(&args(&["--root", "r", flag, v])).is_err(), "{flag} {v}");
+        }
+        // owner grants from the flag and the variable
+        let env = env_of(&[
+            ("BICRAFT_AUTH_OWNER_GRANTS", "email:ana@example.com=sales"),
+            ("BICRAFT_API_TOKENS_FILE", ""),
+        ]);
+        let mut flags = o.auth;
+        flags.trusted_proxies.push("10.0.0.0/8".into());
+        let c = auth_config(&flags, &env).unwrap().unwrap();
+        assert_eq!(
+            c.acl.grants.iter().filter(|g| g.access == Access::Owner).count(),
+            2
+        );
+        // the logins never go inside the workspace root
+        let root = std::env::temp_dir().join(format!("bicraft-logins-check-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("ws")).unwrap();
+        assert!(logins_dir_check(&root.join("ws/.logins"), &root).is_err());
+        assert!(logins_dir_check(&root.join(".logins"), &root).is_err());
+        let outside = std::env::temp_dir().join(format!("bicraft-logins-out-{}", std::process::id()));
+        assert!(logins_dir_check(&outside, &root).is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 
     #[test]

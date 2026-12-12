@@ -1,21 +1,24 @@
 //! One connection (MySQL Source Code Documentation, *Connection Phase* and *Command Phase*):
 //! TCP, the server's handshake, `SSLRequest` and the TLS handshake, the handshake response and
 //! the sign-in exchange (authentication switches and `caching_sha2_password`'s fast and full
-//! paths), then `COM_QUERY` statements answered as text result sets.
+//! paths), then `COM_QUERY` statements answered as text result sets, or, for a statement with
+//! values bound to its `?`, a prepared statement (`COM_STMT_PREPARE`, `COM_STMT_EXECUTE`,
+//! `COM_STMT_CLOSE`) answered as binary result sets.
 
 use std::io::{BufReader, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bicraft_data::connect::{
     ColumnChunks, ConnectError, ConnectErrorKind, RemoteColumn, RemoteValue, ValueWriter,
 };
-use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
 
 use crate::auth;
-use crate::proto::{self, Column, ServerError, cap, io_error, protocol};
+use bicraft_data::wire::{self, network};
+
+use crate::proto::{self, Column, PRODUCT, Param, ServerError, cap, io_error, protocol};
 use crate::types::{self, Kind, ReadOptions};
 
 /// What [`open`] needs.
@@ -123,10 +126,6 @@ impl Rows<'_, '_> {
     }
 }
 
-fn network(message: impl Into<String>) -> ConnectError {
-    ConnectError::new(ConnectErrorKind::Network, message.into())
-}
-
 /// A server error as the M error Power Query shows (`DataSource.Error`, "MySQL: …"); a refused
 /// sign-in (SQLSTATE class 28, error 1045) is a credentials error.
 pub fn server_error(e: &ServerError) -> ConnectError {
@@ -138,47 +137,10 @@ pub fn server_error(e: &ServerError) -> ConnectError {
     ConnectError::new(kind, format!("MySQL: {} ({}): {}", e.code, e.state, e.message))
 }
 
-fn tcp(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, ConnectError> {
-    let addrs: Vec<_> = (host, port)
-        .to_socket_addrs()
-        .map_err(|e| network(format!("MySQL: cannot resolve `{host}` ({e})")))?
-        .take(16)
-        .collect();
-    let mut last = None;
-    for a in &addrs {
-        match TcpStream::connect_timeout(a, timeout) {
-            Ok(s) => return Ok(s),
-            Err(e) => last = Some(e),
-        }
-    }
-    Err(network(match last {
-        Some(e) => format!("MySQL: cannot connect to {host}:{port} ({e})"),
-        None => format!("MySQL: `{host}` has no address"),
-    }))
-}
-
 /// The TLS handshake on the bare stream, after `SSLRequest` was sent.
 fn start_tls(tcp: TcpStream, config: Arc<ClientConfig>, host: &str) -> Result<Inner, ConnectError> {
-    let name = ServerName::try_from(host.to_string()).map_err(|_| {
-        ConnectError::new(
-            ConnectErrorKind::Unsupported,
-            format!("MySQL: `{host}` is not a host name"),
-        )
-    })?;
-    let conn = ClientConnection::new(config, name).map_err(|e| crate::tls::tls_error(&e))?;
-    let mut stream = StreamOwned::new(conn, tcp);
-    for _ in 0..64 {
-        if !stream.conn.is_handshaking() {
-            return Ok(Inner::Tls(Box::new(stream)));
-        }
-        stream.conn.complete_io(&mut stream.sock).map_err(|e| {
-            match e.get_ref().and_then(|i| i.downcast_ref::<rustls::Error>()) {
-                Some(t) => crate::tls::tls_error(t),
-                None => io_error(&e),
-            }
-        })?;
-    }
-    Err(protocol("the TLS handshake did not finish"))
+    let stream = crate::tls::TLS.handshake(tcp, config, host)?;
+    Ok(Inner::Tls(Box::new(stream)))
 }
 
 /// The capabilities BIcraft asks for, among the server's. `LOCAL_FILES` is never asked for: the
@@ -196,7 +158,7 @@ const WANTED: u32 = cap::LONG_PASSWORD
 
 /// Connects and authenticates.
 pub fn open(t: &Target<'_>) -> Result<Conn, ConnectError> {
-    let tcp = tcp(t.host, t.port, t.connect_timeout)?;
+    let tcp = wire::tcp(PRODUCT, t.host, t.port, t.connect_timeout)?;
     let _ = tcp.set_nodelay(true);
     tcp.set_read_timeout(Some(t.connect_timeout))
         .and_then(|()| tcp.set_write_timeout(Some(t.connect_timeout)))
@@ -347,10 +309,17 @@ impl Conn {
 
     /// Runs `sql` (one statement or several): the first result set, at most `max_rows` rows (more
     /// is [`ConnectErrorKind::Limit`]; the connection is then not reused). A statement without
-    /// a result set is skipped; an error ends the answer.
-    pub fn query(&mut self, sql: &str, max_rows: usize, o: ReadOptions) -> Result<ResultSet, ConnectError> {
+    /// a result set is skipped; an error ends the answer. With `params`, `sql` is one statement
+    /// prepared, run with them bound to its `?`, then closed.
+    pub fn query(
+        &mut self,
+        sql: &str,
+        params: &[Param],
+        max_rows: usize,
+        o: ReadOptions,
+    ) -> Result<ResultSet, ConnectError> {
         let mut rows = Vec::new();
-        let columns = self.query_each(sql, max_rows, o, &mut |_, row| {
+        let columns = self.query_each(sql, params, max_rows, o, &mut |_, row| {
             rows.push(row);
             Ok(())
         })?;
@@ -391,11 +360,12 @@ impl Conn {
     pub fn query_each(
         &mut self,
         sql: &str,
+        params: &[Param],
         max_rows: usize,
         o: ReadOptions,
         sink: RowSink<'_>,
     ) -> Result<Vec<RemoteColumn>, ConnectError> {
-        self.query_rows(sql, max_rows, o, Rows::Each(sink))
+        self.query_rows(sql, params, max_rows, o, Rows::Each(sink))
     }
 
     /// [`Conn::query`] writing each value of the first result set into its column as it
@@ -403,22 +373,105 @@ impl Conn {
     pub fn query_columns(
         &mut self,
         sql: &str,
+        params: &[Param],
         max_rows: usize,
         o: ReadOptions,
         out: &mut ColumnChunks<'_>,
     ) -> Result<Vec<RemoteColumn>, ConnectError> {
-        self.query_rows(sql, max_rows, o, Rows::Columns(out))
+        self.query_rows(sql, params, max_rows, o, Rows::Columns(out))
     }
 
     fn query_rows(
         &mut self,
         sql: &str,
+        params: &[Param],
         max_rows: usize,
         o: ReadOptions,
         mut rows: Rows<'_, '_>,
     ) -> Result<Vec<RemoteColumn>, ConnectError> {
+        if params.is_empty() {
+            self.seq = 0;
+            self.send(&proto::query(sql))?;
+            return self.answer(max_rows, o, false, &mut rows);
+        }
+        let id = self.prepare(sql, params.len())?;
+        let execute = match proto::execute(id, params) {
+            Ok(e) => e,
+            Err(e) => {
+                self.close_statement(id)?;
+                return Err(e);
+            }
+        };
         self.seq = 0;
-        self.send(&proto::query(sql))?;
+        self.send(&execute)?;
+        let read = self.answer(max_rows, o, true, &mut rows);
+        // closed once its answer was read to the end (a server error or a value that does not
+        // decode ends it too); otherwise the connection is not reused, and goes with it
+        if read
+            .as_ref()
+            .is_err_and(|e| e.kind != ConnectErrorKind::DataSource)
+        {
+            return read;
+        }
+        let closed = self.close_statement(id);
+        read.and_then(|columns| closed.map(|()| columns))
+    }
+
+    /// `COM_STMT_PREPARE`: the statement's id, after its parameter and column definitions
+    /// (unused: the execution's answer has the columns). A server that counts other than `count`
+    /// placeholders gets the statement closed, and the query is refused.
+    fn prepare(&mut self, sql: &str, count: usize) -> Result<u32, ConnectError> {
+        self.seq = 0;
+        self.send(&proto::prepare(sql))?;
+        let p = self.read()?;
+        if p.first() == Some(&0xFF) {
+            return Err(server_error(&proto::parse_err(&p)?));
+        }
+        let prepared = proto::parse_prepared(&p)?;
+        for n in [prepared.params, prepared.columns] {
+            if n == 0 {
+                continue;
+            }
+            for _ in 0..n {
+                proto::parse_column(&self.read()?)?;
+            }
+            if !proto::is_eof(&self.read()?) {
+                return Err(protocol(
+                    "the definitions of a prepared statement do not end with an EOF packet",
+                ));
+            }
+        }
+        if usize::from(prepared.params) != count {
+            self.close_statement(prepared.id)?;
+            return Err(ConnectError::new(
+                ConnectErrorKind::DataSource,
+                format!(
+                    "MySQL: the server counts {} parameters in the query, bicraft binds {count}",
+                    prepared.params
+                ),
+            ));
+        }
+        Ok(prepared.id)
+    }
+
+    /// `COM_STMT_CLOSE` of statement `id`, which the server does not answer: the connection stays
+    /// as idle as it was.
+    fn close_statement(&mut self, id: u32) -> Result<(), ConnectError> {
+        let idle = self.idle;
+        self.seq = 0;
+        self.send(&proto::close(id))?;
+        self.idle = idle;
+        Ok(())
+    }
+
+    /// The answer to a statement, its rows in the binary format when `binary` (an execution's).
+    fn answer(
+        &mut self,
+        max_rows: usize,
+        o: ReadOptions,
+        binary: bool,
+        rows: &mut Rows<'_, '_>,
+    ) -> Result<Vec<RemoteColumn>, ConnectError> {
         let mut out: Option<Vec<RemoteColumn>> = None;
         let mut error: Option<ConnectError> = None;
         // each result: an OK, an error, or a result set; SERVER_MORE_RESULTS_EXISTS chains them
@@ -447,7 +500,7 @@ impl Conn {
                         .filter(|n| (1..=4096).contains(n))
                         .ok_or_else(|| protocol("a result set with an invalid column count"))?;
                     let keep = out.is_none() && error.is_none();
-                    let (r, s) = self.result_set(count, max_rows, keep, o, &mut rows)?;
+                    let (r, s) = self.result_set(count, max_rows, keep, o, binary, rows)?;
                     status = s;
                     match r {
                         Ok(set) => {
@@ -480,15 +533,16 @@ impl Conn {
         Err(protocol("the server sent too many results"))
     }
 
-    /// One result set after its column count: the column definitions, an EOF, the rows, the
-    /// closing EOF (or an error). Returns the set (or the error that ended it) and the status
-    /// flags of the closing EOF (0 after an error).
+    /// One result set after its column count: the column definitions, an EOF, the rows (binary
+    /// when `binary`), the closing EOF (or an error). Returns the set (or the error that ended it)
+    /// and the status flags of the closing EOF (0 after an error).
     fn result_set(
         &mut self,
         count: usize,
         max_rows: usize,
         keep: bool,
         o: ReadOptions,
+        binary: bool,
         rows: &mut Rows<'_, '_>,
     ) -> Result<(Result<Vec<RemoteColumn>, ConnectError>, u16), ConnectError> {
         let mut columns = Vec::with_capacity(count);
@@ -498,6 +552,16 @@ impl Conn {
         let eof = self.read()?;
         if !proto::is_eof(&eof) {
             return Err(protocol("the column definitions do not end with an EOF packet"));
+        }
+        // a binary row's values are laid out by their column types: an unknown one is refused
+        if binary && let Some(c) = columns.iter().find(|c| proto::layout(c.ty).is_none()) {
+            return Err(ConnectError::new(
+                ConnectErrorKind::Unsupported,
+                format!(
+                    "MySQL: the column `{}` has the type {}, whose binary values bicraft does not read",
+                    c.name, c.ty
+                ),
+            ));
         }
         let kinds: Vec<Kind> = columns.iter().map(|c| types::kind(c, o)).collect();
         let set: Vec<RemoteColumn> = columns.iter().map(|c| types::column(c, o)).collect();
@@ -518,7 +582,7 @@ impl Conn {
                 break proto::parse_err(&p).map(|e| (Err(error.unwrap_or(server_error(&e))), 0));
             }
             if !keep || error.is_some() {
-                if let Err(e) = proto::parse_row(&p, count) {
+                if let Err(e) = row_values(binary, &p, &columns) {
                     break Err(e);
                 }
                 continue;
@@ -529,7 +593,7 @@ impl Conn {
                     format!("MySQL: the query returned more than {max_rows} rows"),
                 ));
             }
-            let decoded = match decode_row(self.max_value, &columns, &kinds, &p, rows) {
+            let decoded = match decode_row(self.max_value, &columns, &kinds, binary, &p, rows) {
                 Ok(d) => d,
                 Err(e) => break Err(e),
             };
@@ -552,6 +616,19 @@ impl Conn {
     }
 }
 
+/// The values of a row packet, text or binary.
+fn row_values<'p>(
+    binary: bool,
+    p: &'p [u8],
+    columns: &[Column],
+) -> Result<Vec<Option<&'p [u8]>>, ConnectError> {
+    if binary {
+        proto::parse_binary_row(p, columns)
+    } else {
+        proto::parse_row(p, columns.len())
+    }
+}
+
 /// A row's values decoded for `rows`, each in order (the first value over the cap or that does
 /// not decode is the row's error), after the whole row is read: the packet's framing error,
 /// else the row's own error or its values when `rows` keeps them.
@@ -559,10 +636,11 @@ fn decode_row(
     max_value: usize,
     columns: &[Column],
     kinds: &[Kind],
+    binary: bool,
     p: &[u8],
     rows: &mut Rows<'_, '_>,
 ) -> Result<Result<Option<Vec<RemoteValue>>, ConnectError>, ConnectError> {
-    let values = proto::parse_row(p, columns.len())?;
+    let values = row_values(binary, p, columns)?;
     let mut kept = Vec::new();
     let out: &mut dyn ValueWriter = match rows {
         Rows::Each(_) => {
@@ -581,7 +659,12 @@ fn decode_row(
                 ConnectErrorKind::Limit,
                 format!("MySQL: a value of column `{}` is larger than the cap", c.name),
             )),
-            Some(b) => types::decode_into(*k, b, out).map_err(|e| {
+            Some(b) => if binary {
+                types::decode_binary_into(*k, c, b, out)
+            } else {
+                types::decode_into(*k, b, out)
+            }
+            .map_err(|e| {
                 ConnectError::new(
                     ConnectErrorKind::DataSource,
                     format!("MySQL: {e} (column `{}`)", c.name),

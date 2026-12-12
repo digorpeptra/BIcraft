@@ -183,6 +183,11 @@ pub struct Hit {
     pub action: HitAction,
     /// Tooltip rows (label, value).
     pub tip: Vec<(String, String)>,
+    /// A bold line over the tooltip rows (a line chart's category, as Desktop heads it).
+    pub tip_head: Option<String>,
+    /// Each tooltip row's series colour, drawn as a dot before it (a line chart's rows); empty
+    /// when the rows have none.
+    pub tip_marks: Vec<Option<[u8; 3]>>,
     /// The navigator button it is (a page or bookmark name): the front end draws that button in
     /// its hover or press state (`crate::states::Pointer::item`).
     pub item: Option<String>,
@@ -434,6 +439,8 @@ impl Ix {
             shape,
             action,
             tip,
+            tip_head: None,
+            tip_marks: Vec::new(),
             item: None,
         })
     }
@@ -518,6 +525,29 @@ pub fn cd_tip(cd: &ChartData, i: usize, j: usize, ctx: &Ctx<'_>) -> Vec<(String,
         rows.push((word.to_string(), fmt(h)));
     }
     rows
+}
+
+/// The tooltip of category `i` of a line chart whose lines are its measures (no legend), as Power
+/// BI Desktop 2.160.1233.0 shows it (docs/formats/tooltips.md): the category as a bold head, then
+/// each line's value there, in series order, with the line's colour. Returns the head, the rows
+/// and each row's colour.
+pub fn line_tip(
+    cd: &ChartData,
+    i: usize,
+    ctx: &Ctx<'_>,
+) -> (Option<String>, Vec<(String, String)>, Vec<Option<[u8; 3]>>) {
+    let head = cd.ci.and_then(|_| cd.cats.get(i).cloned());
+    let mut rows = Vec::new();
+    let mut marks = Vec::new();
+    for se in &cd.series {
+        let value = match se.vals.get(i).copied().flatten() {
+            None => ctx.blank(),
+            Some(x) => cell(&json!(x), &se.col, ctx),
+        };
+        rows.push((se.name.clone(), value));
+        marks.push(Some([se.color.0, se.color.1, se.color.2]));
+    }
+    (head, rows, marks)
 }
 
 /// A cell as the viewer's `fmtCell` writes it.
@@ -678,6 +708,8 @@ mod tests {
                 ctrl: true,
             },
             tip: vec![("K".into(), "a".into())],
+            tip_head: None,
+            tip_marks: Vec::new(),
             item: None,
         };
         let j = h.to_json().unwrap();

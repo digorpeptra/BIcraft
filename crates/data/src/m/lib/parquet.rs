@@ -40,7 +40,7 @@ pub(crate) fn m_type(t: ColumnType) -> MType {
 }
 
 /// A date or datetime outside years 1–9999 becomes an error in its cell.
-fn ranged(v: Value) -> Res<Value> {
+pub(crate) fn ranged(v: Value) -> Res<Value> {
     match in_range(v) {
         Ok(v) => Ok(v),
         Err(Flow::Err(e)) => Ok(Value::Error(e)),
@@ -132,8 +132,8 @@ impl bicraft_parquet::Source for Source {
     }
 }
 
-/// Opens the Parquet file of a binary value.
-pub(crate) fn open(interp: &Interp, v: &Value) -> Res<bicraft_parquet::Reader<Source>> {
+/// The bytes of a binary value: a file read range by range, or the bytes in memory.
+pub(crate) fn source(v: &Value) -> Res<Source> {
     let Value::Binary(bin) = v else {
         return conv_err(v, "Binary");
     };
@@ -149,7 +149,12 @@ pub(crate) fn open(interp: &Interp, v: &Value) -> Res<bicraft_parquet::Reader<So
         },
         None => Source::Memory(binary(v)?),
     };
-    match bicraft_parquet::Reader::open(src, &caps(&interp.limits)) {
+    Ok(src)
+}
+
+/// Opens the Parquet file of a binary value.
+pub(crate) fn open(interp: &Interp, v: &Value) -> Res<bicraft_parquet::Reader<Source>> {
+    match bicraft_parquet::Reader::open(source(v)?, &caps(&interp.limits)) {
         Ok(r) => Ok(r),
         Err(e) => pq_err(e),
     }

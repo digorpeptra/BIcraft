@@ -506,12 +506,22 @@ fn the_browser_shows_its_own_chord_for_new() {
     assert_eq!(c.shortcut_for(false), Some("Ctrl+N"));
     assert_eq!(c.shortcut_for(true), Some("Alt+N"));
     assert!(
-        c.tooltip(crate::i18n::Lang::En, &Ok(()), true)
-            .contains("(Alt+N)")
+        c.tooltip(
+            crate::i18n::Lang::En,
+            &Ok(()),
+            true,
+            egui::os::OperatingSystem::Windows
+        )
+        .contains("(Alt+N)")
     );
     assert!(
-        c.tooltip(crate::i18n::Lang::En, &Ok(()), false)
-            .contains("(Ctrl+N)")
+        c.tooltip(
+            crate::i18n::Lang::En,
+            &Ok(()),
+            false,
+            egui::os::OperatingSystem::Windows
+        )
+        .contains("(Ctrl+N)")
     );
     let f5 = registry::find("model.refresh").unwrap();
     assert_eq!(

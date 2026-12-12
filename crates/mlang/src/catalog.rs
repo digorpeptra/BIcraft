@@ -19,6 +19,9 @@ pub(crate) const FUNCTIONS: &str = "\
 #table(columns as any, rows as any) as any | Builds a table from its column names (or a table type) and a list of rows, each row a list of values.
 #time(hour as number, minute as number, second as number) as time | Builds a time of day from its hour, minute and second.
 Action.WithErrorContext(action as any, context as any) as any | The action as it is; BIcraft keeps no error context.
+Arrow.Document(binary as binary, optional options as nullable record) as table | Reads an Arrow IPC file or stream as a table of its flat columns, typed by the file.
+Arrow.FromBinary(binary as binary, optional options as nullable record) as table | Reads an Arrow IPC file or stream as a table, as Arrow.Document does.
+Arrow.ToBinary(table as table, optional options as nullable record) as binary | Writes a table as an Arrow IPC stream of flat columns.
 Binary.ApproximateLength(binary as nullable binary) as nullable number | The length of a binary value in bytes, which may be an estimate.
 Binary.Buffer(binary as nullable binary) as nullable binary | Reads a binary value into memory once, so later steps reuse it.
 Binary.Combine(binaries as list) as binary | Joins a list of binary values end to end.
@@ -203,6 +206,7 @@ Duration.TotalHours(duration as nullable duration) as nullable number | The whol
 Duration.TotalMinutes(duration as nullable duration) as nullable number | The whole duration counted in minutes.
 Duration.TotalSeconds(duration as nullable duration) as nullable number | The whole duration counted in seconds.
 Error.Record(reason as text, optional message as nullable text, optional detail as any, optional parameters as nullable list, optional errorCode as nullable text) as record | An error record to raise with error, with optional message parameters and an error code.
+Excel.CurrentWorkbook() as table | The tables of the Excel workbook the query runs in; refused, as BIcraft runs queries outside Excel.
 Excel.Workbook(workbook as binary, optional useHeaders as any, optional delayTypes as nullable logical) as table | The sheets, tables and named ranges of an Excel workbook's bytes, as a table.
 Expression.Constant(value as any) as text | A primitive value written as M source text.
 Expression.Evaluate(document as text, optional environment as nullable record) as any | Evaluates M text, with the names of a record in scope.
@@ -352,6 +356,7 @@ Number.Tan(number as nullable number) as nullable number | The tangent of an ang
 Number.Tanh(number as nullable number) as nullable number | The hyperbolic tangent.
 Number.ToText(number as nullable number, optional format as nullable text, optional culture as nullable text) as nullable text | Writes a number as text, in a format and culture.
 Parquet.Document(binary as binary, optional options as nullable record) as table | Reads a flat Parquet file's bytes as a table, typed by the file; nested and repeated columns are refused.
+Parquet.Metadata(binary as binary) as record | The footer metadata of a Parquet file's bytes as a record named as the Parquet format specification names it: schema, row groups and their column chunks, key-value pairs.
 Percentage.From(value as any, optional culture as nullable text) as nullable number | Converts a value to a number; text such as \"15%\" reads as 0.15.
 Record.AddField(record as record, fieldName as text, value as any, optional delayed as nullable logical) as record | The record with one more field.
 Record.Combine(records as list) as record | Merges a list of records; a later field wins over an earlier one of the same name.
@@ -385,6 +390,8 @@ Splitter.SplitTextByPositions(positions as list, optional startAtEnd as nullable
 Splitter.SplitTextByRanges(ranges as list, optional startAtEnd as nullable logical) as function | A splitter that takes {offset, length} ranges of the text.
 Splitter.SplitTextByRepeatedLengths(length as number, optional startAtEnd as nullable logical) as function | A splitter that cuts text into pieces of one length.
 Splitter.SplitTextByWhitespace(optional quoteStyle as nullable number) as function | A splitter that cuts text at runs of white space.
+SqlExpression.SchemaFrom(schema as any) as any | Internal to Power Query, with no described behaviour; refused.
+SqlExpression.ToExpression(sql as text, environment as record) as text | M code for a SQL query; internal to Power Query, with neither the SQL read nor the M written described; refused.
 Table.AddColumn(table as table, newColumnName as text, columnGenerator as function, optional columnType as nullable type) as table | Adds a column whose value the generator works out from each row.
 Table.AddFuzzyClusterColumn(table as table, columnName as text, newColumnName as text, optional options as nullable record) as table | Adds a column with the representative of each value's cluster of similar texts.
 Table.AddIndexColumn(table as table, newColumnName as text, optional initialValue as nullable number, optional increment as nullable number, optional columnType as nullable type) as table | Adds a column that numbers the rows (from 0 by default).
@@ -413,6 +420,7 @@ Table.ExpandRecordColumn(table as table, column as text, fieldNames as list, opt
 Table.ExpandTableColumn(table as table, column as text, columnNames as list, optional newColumnNames as nullable list) as table | Turns columns of a column of nested tables into columns, one row per nested row.
 Table.FillDown(table as table, columns as list) as table | Fills nulls in some columns with the value above.
 Table.FillUp(table as table, columns as list) as table | Fills nulls in some columns with the value below.
+Table.FilterWithDataTable(table as table, dataTableIdentifier as text) as any | Internal to Power Query, with no described behaviour; refused.
 Table.FindText(table as table, text as text) as table | The rows where any value contains the text.
 Table.First(table as table, optional default as any) as any | The first row as a record, or the default when the table is empty.
 Table.FirstN(table as table, countOrCondition as any) as table | The first count rows, or the leading rows that meet a condition.
@@ -496,6 +504,7 @@ Table.View(table as nullable table, handlers as record) as table | A table whose
 Table.ViewError(errorRecord as record) as record | The error record marked so that a view's handler raising it does not fall back.
 Table.ViewFunction(function as function) as function | A function a view may handle in its own way; BIcraft always applies it.
 Table.WithErrorContext(value as any, context as any) as any | The table as it is; BIcraft keeps no error context.
+Tables.GetRelationships(tables as table, optional dataColumn as nullable text) as table | The relationships among the tables of a navigation table's data column; none for tables built in M, refused for a connector's tables.
 Text.AfterDelimiter(text as nullable text, delimiter as text, optional index as any) as any | The part of the text after a delimiter (the first one by default).
 Text.At(text as nullable text, index as number) as nullable text | The character at a position (from 0).
 Text.BeforeDelimiter(text as nullable text, delimiter as text, optional index as any) as any | The part of the text before a delimiter (the first one by default).
@@ -585,6 +594,7 @@ Value.Is(value as any, type as type) as logical | Whether the value is of the ty
 Value.Lineage(value as any) as any | The lineage of a value; null, BIcraft keeps none.
 Value.Metadata(value as any) as any | The value's metadata record.
 Value.Multiply(value1 as any, value2 as any, optional precision as nullable number) as any | value1 * value2.
+Value.NativeQuery(target as any, query as text, optional parameters as any, optional options as nullable record) as any | Runs a query in the source's own language (SQL) against a database of an allowed connector; EnableFolding lets later steps fold over it where the connector can.
 Value.NullableEquals(value1 as any, value2 as any, optional precision as nullable number) as nullable logical | Whether the values are equal; null when either is null.
 Value.Optimize(value as any) as any | The value itself; a hint for engines that fold queries.
 Value.RemoveMetadata(value as any, optional metaValue as any) as any | The value without its metadata (or some fields of it).

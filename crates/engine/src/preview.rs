@@ -292,6 +292,17 @@ impl PreviewCache {
         self.refresh.store(true, Ordering::Release);
     }
 
+    /// Whether a Refresh visuals or a visual's Refresh waits for the next snapshot (without
+    /// taking it).
+    pub(crate) fn refresh_requested(&self) -> bool {
+        self.refresh.load(Ordering::Acquire)
+            || !self
+                .refresh_one
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+    }
+
     /// Whether a refresh was asked for since the last call (and takes it).
     pub(crate) fn take_refresh(&self) -> bool {
         self.refresh.swap(false, Ordering::AcqRel)

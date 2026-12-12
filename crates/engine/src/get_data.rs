@@ -87,6 +87,9 @@ pub(crate) fn source_navigate(s: &Session, p: &Value) -> Result<Value, String> {
             "query",
             "url",
             "connection",
+            "warehouse",
+            "role",
+            "http_path",
         ],
     )?;
     let kind = opt_str(p, "kind")?.map(str::to_ascii_lowercase);
@@ -105,11 +108,30 @@ pub(crate) fn source_navigate(s: &Session, p: &Value) -> Result<Value, String> {
     if p.get("connection").is_some() {
         return Err("`connection` picks a connection of a .pbids file".into());
     }
+    if let Some(k @ ("snowflake" | "databricks")) = kind.as_deref() {
+        return navigate_cloud(
+            s,
+            p,
+            if k == "snowflake" {
+                "snowflake"
+            } else {
+                "databricks"
+            },
+        );
+    }
+    for k in ["warehouse", "role", "http_path"] {
+        if p.get(k).is_some() {
+            return Err(format!("`{k}` is taken by kind snowflake or databricks"));
+        }
+    }
     if kind.as_deref() == Some("postgresql") {
         return navigate_sql(s, p, "postgresql");
     }
     if kind.as_deref() == Some("mysql") {
         return navigate_sql(s, p, "mysql");
+    }
+    if kind.as_deref() == Some("db2") {
+        return navigate_sql(s, p, "db2");
     }
     let sql = kind.as_deref() == Some("sqlserver");
     if sql || p.get("server").is_some() {
@@ -131,11 +153,14 @@ pub(crate) fn source_navigate(s: &Session, p: &Value) -> Result<Value, String> {
     let path = std::path::absolute(text).map_err(|e| format!("path `{text}`: {e}"))?;
     let meta = std::fs::metadata(&path).map_err(|e| format!("path `{text}`: {e}"))?;
     let kind = match opt_str(p, "kind")? {
-        Some(k) => NavKind::from_name(k)
-            .ok_or_else(|| format!("unknown `kind` `{k}` (expected excel, csv, json, parquet or folder)"))?,
+        Some(k) => NavKind::from_name(k).ok_or_else(|| {
+            format!("unknown `kind` `{k}` (expected excel, csv, json, xml, parquet or folder)")
+        })?,
         None if meta.is_dir() => NavKind::Folder,
         None => NavKind::from_extension(text).ok_or_else(|| {
-            format!("`{text}`: pass `kind` (excel, csv, json, parquet or folder); the extension does not say")
+            format!(
+                "`{text}`: pass `kind` (excel, csv, json, xml, parquet or folder); the extension does not say"
+            )
         })?,
     };
     if (kind == NavKind::Folder) != meta.is_dir() {
@@ -277,13 +302,14 @@ fn navigate_pbids(s: &Session, p: &Value, path: &Path) -> Result<Value, String> 
 /// Longest native query `source.navigate` takes, in bytes.
 const MAX_NATIVE_QUERY: usize = 256 << 10;
 
-/// `source.navigate {kind: sqlserver | postgresql | mysql}`: the tables and views of a SQL Server,
-/// PostgreSQL or MySQL database through its connector (network access to the server named; the
+/// `source.navigate {kind: sqlserver | postgresql | mysql | db2}`: the tables and views of a SQL
+/// Server, PostgreSQL, MySQL or IBM Db2 database through its connector (network access to the server named; the
 /// credentials of the session's `source.credentials`, else of the environment).
 fn navigate_sql(s: &Session, p: &Value, kind: &'static str) -> Result<Value, String> {
     let what = match kind {
         "postgresql" => "PostgreSQL",
         "mysql" => "MySQL",
+        "db2" => "Db2",
         _ => "SQL Server",
     };
     if p.get("path").is_some() || p.get("delimiter").is_some() {
@@ -312,6 +338,7 @@ fn navigate_sql(s: &Session, p: &Value, kind: &'static str) -> Result<Value, Str
     let items = match kind {
         "postgresql" => bicraft_data::m::navigate::postgresql(server, database, query, &opts),
         "mysql" => bicraft_data::m::navigate::mysql(server, database, query, &opts),
+        "db2" => bicraft_data::m::navigate::db2(server, database, query, &opts),
         _ => bicraft_data::m::navigate::sql_server(server, database, query, &opts),
     }
     .map_err(|e| crate::datasrc::describe(&e, None))?;
@@ -328,6 +355,83 @@ fn navigate_sql(s: &Session, p: &Value, kind: &'static str) -> Result<Value, Str
         "truncated": truncated,
         "allow_connectors": [kind],
     }))
+}
+
+/// `source.navigate {kind: snowflake | databricks}`: the tables and views of a Snowflake account
+/// (`server`, `warehouse`, `role?`) or a Databricks SQL warehouse (`server`, `http_path`), every
+/// database or catalog's or only `database`'s, through its connector (network access to the host
+/// named; the token of the session's `source.credentials`, else of the environment).
+fn navigate_cloud(s: &Session, p: &Value, kind: &'static str) -> Result<Value, String> {
+    let snow = kind == "snowflake";
+    let (what, needs, refused): (&str, &str, &[&str]) = if snow {
+        (
+            "Snowflake",
+            "warehouse",
+            &["path", "delimiter", "url", "query", "http_path"],
+        )
+    } else {
+        (
+            "Databricks",
+            "http_path",
+            &["path", "delimiter", "url", "query", "warehouse", "role"],
+        )
+    };
+    for k in refused {
+        if p.get(*k).is_some() {
+            return Err(format!("a {what} source takes `server` and `{needs}`, not `{k}`"));
+        }
+    }
+    let server = str_param(p, "server")?.trim();
+    let second = str_param(p, needs)?.trim();
+    let database = opt_str(p, "database")?.map(str::trim).filter(|d| !d.is_empty());
+    let role = opt_str(p, "role")?.map(str::trim).filter(|r| !r.is_empty());
+    for (name, v) in [("database", database), ("role", role), (needs, Some(second))] {
+        if v.is_some_and(|v| v.chars().count() > 255 || v.chars().any(char::is_control)) {
+            return Err(format!("`{name}` must be a name of at most 255 characters"));
+        }
+    }
+    // the connector's own checks, before any request
+    if snow {
+        bicraft_snowflake::parse_host(server)?;
+        if second.is_empty() {
+            return Err("`warehouse` must name a Snowflake warehouse".into());
+        }
+    } else {
+        bicraft_databricks::parse_host(server)?;
+        bicraft_databricks::parse_warehouse(second)?;
+    }
+    let (connectors, _) = crate::refresh::connectors(s, &[kind.to_string()], false)?;
+    let opts = SourceOptions {
+        limits: Limits::default(),
+        culture: Some(culture_name(s)),
+        connectors,
+        ..SourceOptions::default()
+    };
+    let (items, stopped) = if snow {
+        bicraft_data::m::navigate::snowflake(server, second, role, database, &opts)
+    } else {
+        bicraft_data::m::navigate::databricks(server, second, database, &opts)
+    }
+    .map_err(|e| crate::datasrc::describe(&e, None))?;
+    let items: Vec<Value> = items
+        .into_iter()
+        .map(|i| json!({"name": i.name, "kind": i.kind, "m": i.m, "hidden": i.hidden}))
+        .collect();
+    let mut out = json!({
+        "kind": kind,
+        "server": server,
+        "items": items,
+        "truncated": stopped,
+        "allow_connectors": [kind],
+    });
+    out[needs] = json!(second);
+    if let Some(d) = database {
+        out["database"] = json!(d);
+    }
+    if let Some(r) = role {
+        out["role"] = json!(r);
+    }
+    Ok(out)
 }
 
 /// Longest URL `source.navigate` takes, in bytes.
@@ -637,3 +741,7 @@ pub(crate) fn is_entered_table(t: &bicraft_model::Table) -> bool {
         _ => false,
     }
 }
+
+#[cfg(test)]
+#[path = "get_data_cloud_tests.rs"]
+mod cloud_tests;

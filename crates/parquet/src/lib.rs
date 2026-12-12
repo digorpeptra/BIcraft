@@ -37,6 +37,7 @@ mod codec;
 mod column;
 mod encoding;
 mod meta;
+pub mod metadata;
 mod thrift;
 mod typed;
 pub mod write;
@@ -692,4 +693,5 @@ pub fn fuzz(data: &[u8]) {
         max_chunk_bytes: 8 << 20,
     };
     let _ = read(data, &caps);
+    let _ = metadata::read(&mut &data[..], &caps);
 }

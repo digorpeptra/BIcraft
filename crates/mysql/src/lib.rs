@@ -13,6 +13,8 @@
 //! - the folded query of a table ([`bicraft_data::connect::RemoteQuery`]: columns, row filter,
 //!   sort, row limit, grouping, left joins) as one `SELECT` ([`sql`]); `[Query = "…"]` runs the
 //!   native statement as given, and nothing folds into it;
+//! - the foreign keys among the navigated tables (`Tables.GetRelationships`), read from
+//!   `information_schema.KEY_COLUMN_USAGE` ([`sql::FOREIGN_KEYS`]);
 //! - MySQL types mapped to M types ([`types`]); server errors become catchable
 //!   `DataSource.Error`s ("MySQL: 1146 (42S02): …"), a refused sign-in a credentials error.
 //!
@@ -45,12 +47,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bicraft_data::connect::{
-    Arg, Chunks, ColumnChunks, ConnectError, ConnectErrorKind, Connector, NavEntry, RemoteColumn,
-    RemoteQuery, RemoteRows, RemoteValue, Source,
+    Arg, Chunks, ColumnChunks, ConnectError, ConnectErrorKind, Connector, ForeignKey, NativeQuery, NavEntry,
+    RemoteColumn, RemoteQuery, RemoteRows, RemoteValue, Source,
 };
+use bicraft_data::sql_params::{Lexis, placeholders};
 use rustls::ClientConfig;
 
 use crate::conn::{Conn, ResultSet};
+use crate::proto::Param;
 use crate::types::ReadOptions;
 
 /// Idle MySQL connections shared by the connectors of one session (`bicraft_data::pool`):
@@ -161,14 +165,6 @@ impl Default for Settings {
     }
 }
 
-fn flag(v: &str) -> Option<bool> {
-    match v.trim().to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" => Some(true),
-        "0" | "false" | "no" => Some(false),
-        _ => None,
-    }
-}
-
 impl Settings {
     /// The defaults with `BICRAFT_MYSQL_CA_FILE` (a PEM file of CA certificates),
     /// `BICRAFT_MYSQL_TRUST_SERVER_CERTIFICATE` (`1`/`true`) and `BICRAFT_MYSQL_ENCRYPT`
@@ -176,10 +172,11 @@ impl Settings {
     pub fn from_env() -> Result<Self, String> {
         let mut s = Self::default();
         if let Ok(v) = bicraft_env::var(TRUST_ENV) {
-            s.trust_server_certificate = flag(&v).unwrap_or(false);
+            s.trust_server_certificate = bicraft_data::wire::flag(&v).unwrap_or(false);
         }
         if let Ok(v) = bicraft_env::var(ENCRYPT_ENV) {
-            s.encrypt = flag(&v).ok_or_else(|| format!("{ENCRYPT_ENV}: expected 1 or 0"))?;
+            s.encrypt =
+                bicraft_data::wire::flag(&v).ok_or_else(|| format!("{ENCRYPT_ENV}: expected 1 or 0"))?;
         }
         if let Some(path) = bicraft_env::var_os(CA_FILE_ENV).filter(|p| !p.is_empty()) {
             let text = std::fs::read(&path).map_err(|e| format!("{CA_FILE_ENV}: {e}"))?;
@@ -219,16 +216,13 @@ impl MySqlConnector {
         if !self.settings.encrypt {
             return Ok(None);
         }
-        let mut slot = match self.tls.lock() {
-            Ok(s) => s,
-            Err(p) => p.into_inner(),
-        };
-        if let Some(c) = slot.as_ref() {
-            return Ok(Some(Arc::clone(c)));
-        }
-        let c = tls::config(&self.settings.extra_roots, self.settings.trust_server_certificate)?;
-        *slot = Some(Arc::clone(&c));
-        Ok(Some(c))
+        tls::TLS
+            .cached_config(
+                &self.tls,
+                &self.settings.extra_roots,
+                self.settings.trust_server_certificate,
+            )
+            .map(Some)
     }
 }
 
@@ -242,17 +236,6 @@ const IGNORED_OPTIONS: &[&str] = &["CreateNavigationProperties", "NavigationProp
 
 /// The code page of `TextEncoding.Utf8`, the only `Encoding` bicraft sends statements in.
 const UTF8_CODE_PAGE: f64 = 65001.0;
-
-/// A duration option, bounded to 1 s – 24 h.
-fn duration(name: &str, v: &Arg) -> Result<Duration, ConnectError> {
-    match v {
-        Arg::Duration(ms) if *ms >= 1000 && *ms <= 86_400_000 => Ok(Duration::from_millis(ms.unsigned_abs())),
-        Arg::Duration(_) => Err(unsupported(format!(
-            "{FUNCTION}: {name} must be between 1 second and 24 hours"
-        ))),
-        _ => Err(unsupported(format!("{FUNCTION}: {name} must be a duration"))),
-    }
-}
 
 fn logical(name: &str, v: &Arg) -> Result<Option<bool>, ConnectError> {
     match v {
@@ -298,8 +281,12 @@ impl Connector for MySqlConnector {
                     match (name.as_str(), v) {
                         ("Query", Arg::Text(q)) => query = Some(q.clone()),
                         ("Query", Arg::Null) => {}
-                        ("CommandTimeout", v) => settings.command_timeout = duration(name, v)?,
-                        ("ConnectionTimeout", v) => settings.connect_timeout = duration(name, v)?,
+                        ("CommandTimeout", v) => {
+                            settings.command_timeout = bicraft_data::wire::duration(FUNCTION, name, v)?
+                        }
+                        ("ConnectionTimeout", v) => {
+                            settings.connect_timeout = bicraft_data::wire::duration(FUNCTION, name, v)?
+                        }
                         ("TreatTinyAsBoolean", v) => {
                             read.tiny_as_logical = logical(name, v)?.unwrap_or(true);
                         }
@@ -337,6 +324,8 @@ impl Connector for MySqlConnector {
             server_text,
             database,
             query,
+            params: Vec::new(),
+            fold: false,
             read,
             single,
             settings,
@@ -365,6 +354,11 @@ struct MySqlSource {
     server_text: String,
     database: String,
     query: Option<String>,
+    /// The values bound to the `?` of `query` (`Value.NativeQuery`); with some, every statement
+    /// built on the query is a prepared statement.
+    params: Vec<Param>,
+    /// `Value.NativeQuery` with `EnableFolding = true`: later steps fold over the query.
+    fold: bool,
     read: ReadOptions,
     /// `ReturnSingleDatabase`: list only the connection's database.
     single: bool,
@@ -435,10 +429,12 @@ impl MySqlSource {
             .ok_or_else(|| ConnectError::new(ConnectErrorKind::Network, "MySQL: no connection"))
     }
 
-    /// Runs `sql` on the connection; a failure other than a server error drops it.
-    fn run(&mut self, sql: &str, max_rows: usize) -> Result<ResultSet, ConnectError> {
+    /// Runs `sql` on the connection, with the native query's values bound when it is built on
+    /// the query (`bound`); a failure other than a server error drops the connection.
+    fn run(&mut self, sql: &str, bound: bool, max_rows: usize) -> Result<ResultSet, ConnectError> {
         let read = self.read;
-        let r = self.connect()?.query(sql, max_rows, read);
+        let params = if bound { self.params.clone() } else { Vec::new() };
+        let r = self.connect()?.query(sql, &params, max_rows, read);
         if let Err(e) = &r
             && e.kind != ConnectErrorKind::DataSource
         {
@@ -456,7 +452,7 @@ impl MySqlSource {
         } else {
             sql::OBJECTS
         };
-        let r = self.run(text, MAX_LISTING)?;
+        let r = self.run(text, false, MAX_LISTING)?;
         let list: Vec<Object> = r
             .rows
             .iter()
@@ -472,8 +468,12 @@ impl MySqlSource {
         Ok(list)
     }
 
-    /// The quoted name of the table at `path`.
+    /// The quoted name of the table at `path`; a folding native query's root is the query as a
+    /// derived table.
     fn table(&mut self, path: &[String]) -> Result<String, ConnectError> {
+        if let (true, [], Some(q)) = (self.fold, path, &self.query) {
+            return Ok(sql::derived(q));
+        }
         let [name] = path else {
             return Err(unsupported("this MySQL navigation path is not a table"));
         };
@@ -494,14 +494,15 @@ impl MySqlSource {
         if let Some(c) = self.tables.get(name) {
             return Ok(c.clone());
         }
-        let cols = self.run(&sql::columns(name), 0)?.columns;
+        let bound = self.query.as_ref().is_some_and(|q| sql::derived(q) == name);
+        let cols = self.run(&sql::columns(name), bound, 0)?.columns;
         self.tables.insert(name.to_string(), cols.clone());
         Ok(cols)
     }
 
     /// The statement that reads `q`'s rows: the native query, or the folded one.
     fn statement(&mut self, q: &RemoteQuery) -> Result<String, ConnectError> {
-        if q.table.is_empty() {
+        if q.table.is_empty() && !(self.fold && !NativeQuery::plain(q)) {
             return self
                 .query
                 .clone()
@@ -527,11 +528,7 @@ impl MySqlSource {
 impl Drop for MySqlSource {
     /// The connection goes back to the pool when it waits for a statement.
     fn drop(&mut self) {
-        if let (Some(conn), Some(key)) = (self.conn.take(), self.key)
-            && !std::thread::panicking()
-        {
-            self.pool.0.put(key, conn);
-        }
+        self.pool.0.give_back(self.key, self.conn.take());
     }
 }
 
@@ -577,14 +574,14 @@ impl Source for MySqlSource {
     }
 
     fn fetch(&mut self, q: &RemoteQuery, max_rows: usize) -> Result<RemoteRows, ConnectError> {
-        if q.table.is_empty() {
+        if q.table.is_empty() && !(self.fold && !NativeQuery::plain(q)) {
             let Some(native) = self.query.clone() else {
                 return Err(unsupported("a MySQL navigation table has no rows"));
             };
-            return self.run(&native, max_rows).map(rows);
+            return self.run(&native, true, max_rows).map(rows);
         }
         let text = self.select(q)?;
-        self.run(&text, max_rows).map(rows)
+        self.run(&text, true, max_rows).map(rows)
     }
 
     fn fetch_chunked(
@@ -595,10 +592,13 @@ impl Source for MySqlSource {
     ) -> Result<(), ConnectError> {
         let text = self.statement(q)?;
         let read = self.read;
+        let params = self.params.clone();
         let mut chunks = Chunks::new(chunk);
         let r = self
             .connect()?
-            .query_each(&text, max_rows, read, &mut |cols, row| chunks.row(cols, row));
+            .query_each(&text, &params, max_rows, read, &mut |cols, row| {
+                chunks.row(cols, row)
+            });
         if chunks.failed() || r.as_ref().is_err_and(|e| e.kind != ConnectErrorKind::DataSource) {
             // a failure other than a server error, or stopped in the middle of an answer: the
             // connection is not reused
@@ -616,7 +616,8 @@ impl Source for MySqlSource {
     ) -> Result<(), ConnectError> {
         let text = self.statement(q)?;
         let read = self.read;
-        let r = self.connect()?.query_columns(&text, max_rows, read, out);
+        let params = self.params.clone();
+        let r = self.connect()?.query_columns(&text, &params, max_rows, read, out);
         if out.failed() || r.as_ref().is_err_and(|e| e.kind != ConnectErrorKind::DataSource) {
             // a failure other than a server error, or stopped in the middle of an answer: the
             // connection is not reused
@@ -626,7 +627,7 @@ impl Source for MySqlSource {
     }
 
     fn native(&mut self, q: &RemoteQuery) -> Result<Option<String>, ConnectError> {
-        if q.table.is_empty() {
+        if q.table.is_empty() && !(self.fold && !NativeQuery::plain(q)) {
             return Ok(self.query.clone());
         }
         self.select(q).map(Some)
@@ -645,17 +646,111 @@ impl Source for MySqlSource {
     }
 
     fn folds_join(&self) -> bool {
-        true
+        self.query.is_none()
     }
 
     fn root_is_table(&self) -> bool {
         self.query.is_some()
+    }
+
+    fn root_folds(&self) -> bool {
+        self.fold
+    }
+
+    /// The foreign keys of the databases the navigation lists, from
+    /// `information_schema.KEY_COLUMN_USAGE` (the evaluator keeps those among `tables`); the
+    /// tables are named `database.item`, as navigated.
+    fn foreign_keys(&mut self, _tables: &[Vec<String>]) -> Result<Option<Vec<ForeignKey>>, ConnectError> {
+        let text = if self.single {
+            sql::FOREIGN_KEYS_ONE
+        } else {
+            sql::FOREIGN_KEYS
+        };
+        let r = self.run(text, false, MAX_LISTING)?;
+        Ok(Some(ForeignKey::from_rows(&r.rows, |schema, item| {
+            vec![format!("{schema}.{item}")]
+        })))
+    }
+
+    /// The database's node (the connector call's root) runs the query in that database: without
+    /// parameters as written; with some, its markers turned into `?` and the query (and every
+    /// statement folded over it) run as a prepared statement with the values bound
+    /// (`bicraft_data::sql_params::placeholders`).
+    fn native_query(
+        &mut self,
+        path: &[String],
+        native: &NativeQuery,
+    ) -> Result<Option<Box<dyn Source>>, ConnectError> {
+        if !path.is_empty() || self.query.is_some() {
+            return Err(unsupported(
+                "Value.NativeQuery: give the MySQL database (MySQL.Database)",
+            ));
+        }
+        if native.query.trim().is_empty() {
+            return Err(unsupported("Value.NativeQuery: the query is empty"));
+        }
+        let bound = placeholders(&native.query, Lexis::MySql, &native.parameters, &sql::parameter)
+            .map_err(unsupported)?;
+        Ok(Some(Box::new(MySqlSource {
+            server: self.server.clone(),
+            server_text: self.server_text.clone(),
+            database: self.database.clone(),
+            query: Some(bound.query),
+            params: bound.values,
+            fold: native.fold,
+            read: self.read,
+            single: self.single,
+            settings: self.settings.clone(),
+            credentials: Arc::clone(&self.credentials),
+            tls: self.tls.clone(),
+            conn: None,
+            pool: self.pool.clone(),
+            key: None,
+            listing: None,
+            tables: HashMap::new(),
+        })))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_queries_run_on_the_database_with_their_parameters() {
+        let c = MySqlConnector::new(Arc::new(|_| Err("none".into())), Settings::default());
+        let mut db = c
+            .open(FUNCTION, &[Arg::Text("srv".into()), Arg::Text("db".into())])
+            .unwrap();
+        let q = |parameters: Arg| NativeQuery {
+            query: "select 1 as n".into(),
+            parameters,
+            fold: true,
+        };
+        let mut native = db.native_query(&[], &q(Arg::Null)).unwrap().unwrap();
+        assert!(native.root_is_table() && native.root_folds() && !native.folds_join());
+        assert_eq!(
+            native.native(&RemoteQuery::default()).unwrap().as_deref(),
+            Some("select 1 as n")
+        );
+        // a record's fields bound to the `?` that replace `@name`, a parameter it cannot send
+        // refused
+        let named = NativeQuery {
+            query: "select @a as n".into(),
+            ..q(Arg::Record(vec![("a".into(), Arg::Text("x".into()))]))
+        };
+        let mut native = db.native_query(&[], &named).unwrap().unwrap();
+        assert_eq!(
+            native.native(&RemoteQuery::default()).unwrap().as_deref(),
+            Some("select ? as n")
+        );
+        assert!(
+            db.native_query(&[], &q(Arg::Record(vec![("a".into(), Arg::Other("Date"))])))
+                .is_err()
+        );
+        assert!(db.native_query(&["public.t".into()], &q(Arg::Null)).is_err());
+        assert!(sql::derived("select 1 -- c").ends_with("-- c\n) AS `_`"));
+    }
 
     #[test]
     fn options_are_checked() {

@@ -46,8 +46,10 @@ fn loaded(snap: Value) -> Loaded {
     }
 }
 
+/// The app in a test window. Its platform is Windows whatever the host's, so the labels the tests
+/// read name their keys the same on every runner (crate::chord_label); a test sets another.
 fn harness(app: App, size: (f32, f32)) -> Harness<'static, App> {
-    Harness::builder()
+    let h = Harness::builder()
         .with_size(egui::vec2(size.0, size.1))
         .build_ui_state(
             |ui, app: &mut App| {
@@ -55,7 +57,9 @@ fn harness(app: App, size: (f32, f32)) -> Harness<'static, App> {
                 app.ui(ui);
             },
             app,
-        )
+        );
+    h.ctx.set_os(egui::os::OperatingSystem::Windows);
+    h
 }
 
 /// A left click at `pos`.
@@ -277,6 +281,7 @@ fn every_character_the_ui_uses_has_a_glyph() {
         include_str!("palette.rs"),
         include_str!("panes.rs"),
         include_str!("answer.rs"),
+        include_str!("chord_label.rs"),
     ];
     let mut chars: Vec<char> = sources
         .iter()
@@ -712,6 +717,7 @@ mod buttons_ui_tests;
 mod canvas_ui_tests;
 mod control_ui_tests;
 mod custom_visuals_ui_tests;
+mod data_tip_ui_tests;
 mod data_view_tests;
 mod date_table_ui_tests;
 mod dax_query_ui_tests;
@@ -725,6 +731,7 @@ mod focus_ui_tests;
 mod format_ui_tests;
 mod formula_ui_tests;
 mod gantt_ui_tests;
+mod get_data_cloud_ui_tests;
 mod get_data_ui_tests;
 mod group_ui_tests;
 mod icon_gallery_ui_tests;
@@ -741,6 +748,7 @@ mod optimize_ui_tests;
 mod own_visuals_ui_tests;
 mod palette_ui_tests;
 mod panes_ui_tests;
+mod param_edit_ui_tests;
 mod param_ui_tests;
 mod perf_ui_tests;
 mod pq_editor_ui_tests;
@@ -759,6 +767,7 @@ mod rich_ui_tests;
 mod roles_ui_tests;
 mod selection_ui_tests;
 mod sharepoint_ui_tests;
+mod sign_out_ui_tests;
 mod signin_ui_tests;
 mod speed_ui_tests;
 mod storage_ui_tests;
