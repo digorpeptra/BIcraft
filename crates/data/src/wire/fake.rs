@@ -1,14 +1,17 @@
 //! What the scripted test servers of the wire-protocol SQL connectors share (feature
 //! `fake-server`): the server side of TLS with a test certificate, and the listener on an
-//! ephemeral port of 127.0.0.1 that serves each connection on a thread of its own. Each crate
-//! keeps its protocol and its script; no real database server is involved.
+//! ephemeral port of 127.0.0.1 that serves each connection on a thread of its own, and a proxy
+//! that turns a server slow ([`drip_proxy`]). Each crate keeps its protocol and its script; no
+//! real database server is involved.
 //!
 //! Role: serve connector (test)
 
-use std::io;
-use std::net::{TcpListener, TcpStream};
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use rustls::ServerConfig;
 use rustls::pki_types::pem::PemObject;
@@ -73,4 +76,57 @@ where
         }
     });
     Ok(Listener { port, seen, thread })
+}
+
+/// A proxy on an ephemeral port of 127.0.0.1 in front of the server on `upstream_port`, for the
+/// tests of a client's statement deadline: it passes each connection's bytes on both ways, and
+/// once the client has sent more than `after` bytes (a statement padded past what the sign-in
+/// sends), it passes the server's bytes on one at a time, `gap` apart, until either side closes.
+/// TLS goes through it untouched. Returns its port.
+pub fn drip_proxy(upstream_port: u16, after: usize, gap: Duration) -> io::Result<u16> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    std::thread::spawn(move || {
+        for client in listener.incoming().flatten() {
+            let Ok(server) = TcpStream::connect(("127.0.0.1", upstream_port)) else {
+                continue;
+            };
+            let sent = Arc::new(AtomicUsize::new(0));
+            let (Ok(mut c_in), Ok(mut s_out)) = (client.try_clone(), server.try_clone()) else {
+                continue;
+            };
+            let counted = Arc::clone(&sent);
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 16 << 10];
+                while let Ok(n @ 1..) = c_in.read(&mut buf) {
+                    counted.fetch_add(n, Ordering::SeqCst);
+                    if buf.get(..n).is_none_or(|b| s_out.write_all(b).is_err()) {
+                        break;
+                    }
+                }
+                let _ = s_out.shutdown(Shutdown::Both);
+            });
+            let (mut s_in, mut c_out) = (server, client);
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 16 << 10];
+                'copy: while let Ok(n @ 1..) = s_in.read(&mut buf) {
+                    let Some(bytes) = buf.get(..n) else { break };
+                    if sent.load(Ordering::SeqCst) <= after {
+                        if c_out.write_all(bytes).is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    for b in bytes {
+                        std::thread::sleep(gap);
+                        if c_out.write_all(std::slice::from_ref(b)).is_err() {
+                            break 'copy;
+                        }
+                    }
+                }
+                let _ = c_out.shutdown(Shutdown::Both);
+            });
+        }
+    });
+    Ok(port)
 }

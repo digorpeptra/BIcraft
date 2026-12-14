@@ -77,6 +77,14 @@ struct Phrases {
     median: &'static str,
     std_dev: &'static str,
     variance: &'static str,
+    /// A visual whose query fails as a whole (BIcraft's own wording; `data.error`).
+    visual_error: &'static str,
+    /// The visual calculation `{0}` fails in a cell.
+    visual_error_calculation: &'static str,
+    /// A chart with a legend and more than one value.
+    visual_error_legend: &'static str,
+    /// A calculation group applied to sparklines as a whole.
+    visual_error_sparkline_group: &'static str,
 }
 
 const EN: Phrases = Phrases {
@@ -110,6 +118,10 @@ const EN: Phrases = Phrases {
     median: "Median of {0}",
     std_dev: "Standard deviation of {0}",
     variance: "Variance of {0}",
+    visual_error: "This visual can't show its data",
+    visual_error_calculation: "The visual calculation {0} has an error.",
+    visual_error_legend: "With a legend, this chart takes a single value: remove the other values or the legend.",
+    visual_error_sparkline_group: "A calculation group applies to these sparklines as a whole: apply it to each point instead.",
 };
 
 const FR: Phrases = Phrases {
@@ -143,11 +155,16 @@ const FR: Phrases = Phrases {
     median: "Médiane de {0}",
     std_dev: "Écart type de {0}",
     variance: "Variance de {0}",
+    visual_error: "Ce visuel ne peut pas afficher ses données",
+    visual_error_calculation: "Le calcul visuel {0} contient une erreur.",
+    visual_error_legend: "Avec une légende, ce graphique ne prend qu'une valeur : retirez les autres valeurs ou la légende.",
+    visual_error_sparkline_group: "Un groupe de calcul s'applique à ces graphiques sparkline dans leur ensemble : appliquez-le à chaque point.",
 };
 
 // The six tables below are BIcraft's own translations, made from the meaning of the English
 // table; they were not compared with Desktop. Implicit-measure names put the aggregation after
-// the column ("Amount (Summe)"), BIcraft's own form.
+// the column ("Amount (Summe)"), BIcraft's own form. The visual error phrases show in English
+// until they are translated.
 
 const DE: Phrases = Phrases {
     title_by: "{v} nach {c}",
@@ -180,6 +197,10 @@ const DE: Phrases = Phrases {
     median: "{0} (Median)",
     std_dev: "{0} (Standardabweichung)",
     variance: "{0} (Varianz)",
+    visual_error: EN.visual_error,
+    visual_error_calculation: EN.visual_error_calculation,
+    visual_error_legend: EN.visual_error_legend,
+    visual_error_sparkline_group: EN.visual_error_sparkline_group,
 };
 
 const ES: Phrases = Phrases {
@@ -213,6 +234,10 @@ const ES: Phrases = Phrases {
     median: "{0} (mediana)",
     std_dev: "{0} (desviación típica)",
     variance: "{0} (varianza)",
+    visual_error: EN.visual_error,
+    visual_error_calculation: EN.visual_error_calculation,
+    visual_error_legend: EN.visual_error_legend,
+    visual_error_sparkline_group: EN.visual_error_sparkline_group,
 };
 
 const IT: Phrases = Phrases {
@@ -246,6 +271,10 @@ const IT: Phrases = Phrases {
     median: "{0} (mediana)",
     std_dev: "{0} (scarto quadratico medio)",
     variance: "{0} (varianza)",
+    visual_error: EN.visual_error,
+    visual_error_calculation: EN.visual_error_calculation,
+    visual_error_legend: EN.visual_error_legend,
+    visual_error_sparkline_group: EN.visual_error_sparkline_group,
 };
 
 const NL: Phrases = Phrases {
@@ -279,6 +308,10 @@ const NL: Phrases = Phrases {
     median: "{0} (mediaan)",
     std_dev: "{0} (standaarddeviatie)",
     variance: "{0} (variantie)",
+    visual_error: EN.visual_error,
+    visual_error_calculation: EN.visual_error_calculation,
+    visual_error_legend: EN.visual_error_legend,
+    visual_error_sparkline_group: EN.visual_error_sparkline_group,
 };
 
 const PT: Phrases = Phrases {
@@ -312,6 +345,10 @@ const PT: Phrases = Phrases {
     median: "{0} (mediana)",
     std_dev: "{0} (desvio-padrão)",
     variance: "{0} (variância)",
+    visual_error: EN.visual_error,
+    visual_error_calculation: EN.visual_error_calculation,
+    visual_error_legend: EN.visual_error_legend,
+    visual_error_sparkline_group: EN.visual_error_sparkline_group,
 };
 
 const JA: Phrases = Phrases {
@@ -345,6 +382,10 @@ const JA: Phrases = Phrases {
     median: "{0} (中央値)",
     std_dev: "{0} (標準偏差)",
     variance: "{0} (分散)",
+    visual_error: EN.visual_error,
+    visual_error_calculation: EN.visual_error_calculation,
+    visual_error_legend: EN.visual_error_legend,
+    visual_error_sparkline_group: EN.visual_error_sparkline_group,
 };
 
 impl Lang {
@@ -504,6 +545,10 @@ impl UiLanguage {
                 "month": p.month,
                 "day": p.day,
                 "today": p.today,
+                "visual_error": p.visual_error,
+                "visual_error_calculation": p.visual_error_calculation,
+                "visual_error_legend": p.visual_error_legend,
+                "visual_error_sparkline_group": p.visual_error_sparkline_group,
                 "aggregations": {
                     "sum": p.sum,
                     "avg": p.average,

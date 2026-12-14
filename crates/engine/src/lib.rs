@@ -38,6 +38,7 @@ mod citest_out;
 mod citest_rules;
 mod citest_spec;
 mod citest_yaml;
+mod clickhouse;
 mod clock;
 mod cloud_tokens;
 mod command_ui;
@@ -58,7 +59,9 @@ mod diagram_layout;
 mod diff;
 mod direct_query;
 mod edit;
+mod editor_settings;
 mod envprofile;
+mod exasol;
 mod export_data;
 mod export_pdf;
 mod field_param_queries;
@@ -68,9 +71,11 @@ mod filter_relative;
 mod format_painter;
 mod get_data;
 mod groups;
+mod hana;
 mod hierarchy;
 mod hierarchy_set;
 mod history;
+mod hive;
 mod icons;
 mod images;
 mod import;
@@ -120,6 +125,7 @@ mod redact;
 mod refresh;
 mod refresh_cache;
 mod refresh_info;
+mod refresh_parallel;
 mod refresh_pbix;
 mod refresh_policy;
 mod refresh_scope;
@@ -128,6 +134,7 @@ mod refs;
 mod relationship_autodetect;
 mod relationship_review;
 mod relationship_set;
+mod relationship_source;
 mod rename_inferred;
 mod rename_refs;
 mod render;
@@ -142,10 +149,12 @@ mod report_repair;
 mod report_settings;
 mod rich;
 mod role_manage;
+mod role_metadata;
 mod role_permission;
 mod roles;
 mod sandbox;
 mod save;
+mod scripting;
 mod see_records;
 mod set_properties;
 mod shape_maps;
@@ -201,8 +210,16 @@ use serde::Serialize;
 use serde_json::Value;
 
 pub use about::licenses_text;
+pub use bicraft_clickhouse::{
+    Credential as ClickHouseCredential, Password as ClickHousePassword, Settings as ClickHouseSettings,
+};
 pub use bicraft_databricks::Token as DatabricksToken;
 pub use bicraft_db2::{Credential as Db2Credential, Password as Db2Password, Settings as Db2Settings};
+pub use bicraft_exasol::{
+    Credential as ExasolCredential, Password as ExasolPassword, Settings as ExasolSettings,
+};
+pub use bicraft_hana::{Credential as HanaCredential, Password as HanaPassword, Settings as HanaSettings};
+pub use bicraft_hive::{Credential as HiveCredential, Password as HivePassword, Settings as HiveSettings};
 pub use bicraft_mysql::{
     Credential as MySqlCredential, Password as MySqlPassword, Settings as MySqlSettings,
 };
@@ -211,21 +228,27 @@ pub use bicraft_report;
 pub use bicraft_report::Report;
 pub use bicraft_snowflake::{Token as SnowflakeToken, token_from_env as snowflake_token_from_env};
 pub use bicraft_sqlserver::{Credential as SqlCredential, Password as SqlPassword, Settings as SqlSettings};
+pub use call_scope::{ServedRoles, ServedScope, served_now, served_roles};
+pub use clickhouse::ClickHouseCredentials;
 pub use clock::{LocalClock, MAX_OFFSET_MINUTES, OffsetFn, local_clock, set_local_clock};
 pub use cloud_tokens::CloudTokens;
 pub use command_ui::{At, Caller, Kind, Menu, Need, Obj, Param, Place, Tab, UI_SHORTCUTS};
 pub use commands::COMMANDS;
 pub use db2::Db2Credentials;
 pub use desktop_open::{DESKTOP_EXTENSIONS, DesktopTarget, ExternalOpener, Opener, open_with_default_app};
+pub use exasol::ExasolCredentials;
 pub use export_data::{
-    MAX_EXPORT_RETURN_BYTES, VIEW_EXPORTS, ViewExport, is_view_export, view_export_request,
+    MAX_EXPORT_RETURN_BYTES, ROLES_HIDE_EXPORT, VIEW_CONVERT, VIEW_EXPORTS, VIEW_REDACT, ViewExport,
+    is_view_export, view_export_request,
 };
+pub use hana::HanaCredentials;
 pub use history::{DEFAULT_MAX_BYTES, DEFAULT_MAX_STEPS, HistoryLimits};
+pub use hive::HiveCredentials;
 pub use images::SnapshotAsset;
 pub use interact::{Interactions, ViewAs};
 pub use mysql::MySqlCredentials;
-pub use obs::{EngineGauges, engine_gauges};
-pub use postgres::PgCredentials;
+pub use obs::{EngineGauges, SecuredGauge, engine_gauges};
+pub use postgres::{PgCredentials, VerticaCredentials};
 pub use recovery::{
     DEFAULT_MAX_JOURNAL_BYTES, PendingEdits, RECOVERY_DIR_ENV, RecoveryConfig, Replay, recovery_held,
     recovery_offers,
@@ -275,6 +298,16 @@ pub struct Session {
     /// `file.open`, as edited by `diagram.move`; `None`: no layout (`diagram_layout.rs`). Undone
     /// with the model; an edit makes the model dirty (the layout is saved with it).
     pub diagram_layout: Option<String>,
+    /// The model's editor settings (a PBIP's `.pbi/editorSettings.json` text, as read by
+    /// `file.open` and edited by `model.set`'s relationship options; `editor_settings.rs`). Undone
+    /// with the model; an edit makes the model dirty. A PBIX keeps them in its `Settings` part.
+    pub editor_settings: Option<String>,
+    /// `Some(r)`: at [`Session::revision`] `r` the unsaved edits are only Data load options
+    /// (`model.set`'s relationship options and parallel loading), which a PBIX refresh applies
+    /// without refusing them as unsaved edits; they stay unsaved until a save. Any later change
+    /// moves the revision on, so the edits count as model edits again
+    /// (`model_props::unsaved_options_only`).
+    pub options_only: Option<u64>,
     /// Bumped by one after every successful command that may have changed the session (model,
     /// report, source, dirty flags); read-only commands leave it alone. Watchers (the live viewer)
     /// compare it to know when to refresh.
@@ -363,12 +396,53 @@ pub struct Session {
     /// Idle MySQL connections the session's connectors hand to each other
     /// (`bicraft_data::pool`), so the evaluations of one visual sign in once.
     pub(crate) mysql_pool: bicraft_mysql::Pool,
+    /// Credentials of MariaDB sources for this session (`source.credentials {kind: mariadb}`,
+    /// `mysql.rs`; MariaDB runs over the MySQL connector's client, its `mysql_settings` and
+    /// `mysql_pool`): in memory only, never saved, journaled or returned.
+    pub mariadb_credentials: MySqlCredentials,
+    /// Credentials of Vertica sources for this session (`source.credentials {kind: vertica}`,
+    /// `postgres.rs`; Vertica runs over the PostgreSQL connector's client, its `pg_settings` and
+    /// `pg_pool`): in memory only, never saved, journaled or returned.
+    pub vertica_credentials: VerticaCredentials,
     /// Credentials of IBM Db2 sources for this session (`source.credentials {kind: db2}`,
     /// `db2.rs`): in memory only, never saved, journaled or returned.
     pub db2_credentials: Db2Credentials,
     /// How the Db2 connector connects; `None` (the default): [`Db2Settings::from_env`]
     /// (`BICRAFT_DB2_CA_FILE`, `_TRUST_SERVER_CERTIFICATE`).
     pub db2_settings: Option<Db2Settings>,
+    /// Credentials of IBM Informix sources for this session (`source.credentials {kind:
+    /// informix}`, `db2.rs`; Informix runs over the Db2 connector's DRDA client and its
+    /// `db2_settings`): in memory only, never saved, journaled or returned.
+    pub informix_credentials: Db2Credentials,
+    /// Credentials of SAP HANA sources for this session (`source.credentials {kind: saphana}`,
+    /// `hana.rs`): in memory only, never saved, journaled or returned.
+    pub hana_credentials: HanaCredentials,
+    /// How the SAP HANA connector connects; `None` (the default): [`HanaSettings::from_env`]
+    /// (`BICRAFT_SAPHANA_CA_FILE`, `_TRUST_SERVER_CERTIFICATE`, `_ENCRYPT`).
+    pub hana_settings: Option<HanaSettings>,
+    /// Credentials of ClickHouse sources for this session (`source.credentials {kind:
+    /// clickhouse}`, `clickhouse.rs`), by host: in memory only, never saved, journaled or
+    /// returned.
+    pub clickhouse_credentials: ClickHouseCredentials,
+    /// How the ClickHouse connector connects; `None` (the default):
+    /// [`ClickHouseSettings::from_env`] (`BICRAFT_CLICKHOUSE_CA_FILE`, `_TRUST_SERVER_CERTIFICATE`,
+    /// `_ENCRYPT`).
+    pub clickhouse_settings: Option<ClickHouseSettings>,
+    /// Credentials of Exasol sources for this session (`source.credentials {kind: exasol}`,
+    /// `exasol.rs`): in memory only, never saved, journaled or returned.
+    pub exasol_credentials: ExasolCredentials,
+    /// How the Exasol connector connects; `None` (the default): [`ExasolSettings::from_env`]
+    /// (`BICRAFT_EXASOL_CA_FILE`, `_TRUST_SERVER_CERTIFICATE`).
+    pub exasol_settings: Option<ExasolSettings>,
+    /// Credentials of Spark, Impala and Hive LLAP sources for this session (`source.credentials
+    /// {kind: spark | impala | hivellap | azurehivellap}`, `hive.rs`): in memory only, never saved,
+    /// journaled or returned.
+    pub hive_credentials: HiveCredentials,
+    /// How the Spark, Impala and Hive LLAP connectors connect; `None` (the default):
+    /// [`HiveSettings::from_env`] (`BICRAFT_SPARK_*`, `BICRAFT_IMPALA_*`, `BICRAFT_HIVELLAP_*` or
+    /// `BICRAFT_AZUREHIVELLAP_*`: `_CA_FILE`,
+    /// `_TRUST_SERVER_CERTIFICATE`, `_ENCRYPT`).
+    pub hive_settings: Option<HiveSettings>,
     /// Which DirectQuery tables' sources the session queries live (`view.set_direct_query`,
     /// `direct_query.rs`): in memory only, never saved or journaled.
     pub(crate) direct_query: direct_query::Settings,

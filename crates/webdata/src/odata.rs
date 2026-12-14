@@ -444,11 +444,19 @@ pub fn filter_for(p: &Pred, legacy: bool) -> String {
                 .collect();
             format!("({})", any.join(" or "))
         }
+        // never built for OData: its columns carry no binary collation
+        Pred::Collated { pred, .. } => filter_for(pred, legacy),
         Pred::And(parts) => parts
             .iter()
             .map(|p| format!("({})", filter_for(p, legacy)))
             .collect::<Vec<_>>()
             .join(" and "),
+        // OData's comparisons never match a null, so its `or` keeps the rows M's does
+        Pred::Or(parts) => parts
+            .iter()
+            .map(|p| format!("({})", filter_for(p, legacy)))
+            .collect::<Vec<_>>()
+            .join(" or "),
     }
 }
 
@@ -511,6 +519,7 @@ fn column(p: &Property) -> RemoteColumn {
                 | RemoteType::Table
         ),
         padded_text: false,
+        binary_collation: None,
     }
 }
 

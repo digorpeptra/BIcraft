@@ -5,6 +5,11 @@
 //! answers simple and extended queries with the rows its script returns, written by hand from
 //! the protocol's message formats. Values come from the script as text and are sent in binary
 //! when the client asks for it. No real PostgreSQL is involved.
+//!
+//! Its Vertica mode ([`Script::vertica`]) reads Vertica's startup message (the protocol version
+//! it asks for), signs users in with Vertica's SHA-512 or MD5 hash too, answers the protocol
+//! version it runs, and describes rows in Vertica's layout with Vertica's type ids, written from
+//! vertica-python's message formats (Apache-2.0). No real Vertica is involved either.
 
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
@@ -13,8 +18,8 @@ use std::thread::JoinHandle;
 
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 
-use crate::auth::{md5_password, server as scram};
-use crate::proto::SSL_REQUEST;
+use crate::auth::{md5_password, server as scram, sha512_password};
+use crate::proto::{SSL_REQUEST, VERTICA_HASH_MD5, VERTICA_HASH_SHA512, VERTICA_PROTOCOL};
 use crate::types::oid;
 
 /// The test CA that signed the fake server's certificate.
@@ -29,6 +34,10 @@ pub enum Method {
     Cleartext,
     Md5,
     Scram,
+    /// Vertica's SHA-512 hash (code 66048, a salt and a 16-byte user salt).
+    Sha512,
+    /// Vertica's MD5 hash (code 65541), PostgreSQL's md5 answer.
+    HashMd5,
 }
 
 /// The answer to a statement.
@@ -71,6 +80,10 @@ pub struct Script {
     /// Never answer a liveness check: the connection stays open and silent, as a server that
     /// stopped answering without closing it.
     pub silent_checks: bool,
+    /// A Vertica server: Vertica's startup message and row descriptions (the columns' PostgreSQL
+    /// types written as Vertica's type ids), the protocol version it runs (3.16 at most) answered
+    /// as a parameter.
+    pub vertica: bool,
     pub answer: Answer,
 }
 
@@ -82,6 +95,7 @@ impl Script {
             method: Method::Scram,
             tls: true,
             silent_checks: false,
+            vertica: false,
             answer,
         }
     }
@@ -110,6 +124,19 @@ pub struct Seen {
     pub auth: Vec<String>,
     /// The passwords received in clear text.
     pub cleartext: Vec<String>,
+    /// Vertica's startups, in order.
+    pub vertica_startups: Vec<VerticaStartup>,
+}
+
+/// A Vertica startup the fake server read.
+#[derive(Debug, Default, Clone)]
+pub struct VerticaStartup {
+    /// The fixed protocol version of the message.
+    pub fixed: u32,
+    /// The version the `protocol_version` parameter asked for.
+    pub asked: u32,
+    /// The other parameters (name, value), in order.
+    pub params: Vec<(String, String)>,
 }
 
 /// A running fake server; it stops with the test process.
@@ -199,6 +226,48 @@ pub fn row_description(columns: &[(String, u32)], formats: &[i16]) -> Vec<u8> {
     msg(b'T', &b)
 }
 
+/// Vertica's type id of the PostgreSQL type `type_oid` (`VARCHAR` for any other).
+pub fn vertica_type(type_oid: u32) -> u32 {
+    match type_oid {
+        oid::BOOL => 5,
+        oid::INT2 | oid::INT4 | oid::INT8 => 6,
+        oid::FLOAT4 | oid::FLOAT8 => 7,
+        oid::BPCHAR => 8,
+        oid::DATE => 10,
+        oid::TIME => 11,
+        oid::TIMESTAMP => 12,
+        oid::TIMESTAMPTZ => 13,
+        oid::INTERVAL => 14,
+        oid::NUMERIC => 16,
+        oid::BYTEA => 17,
+        oid::UUID => 20,
+        _ => 9,
+    }
+}
+
+/// A Vertica `RowDescription` (no type pool, no table, no parent attribute), every column in
+/// text format.
+pub fn vertica_row_description(columns: &[(String, u32)]) -> Vec<u8> {
+    let mut b = (columns.len() as u16).to_be_bytes().to_vec();
+    if !columns.is_empty() {
+        b.extend_from_slice(&0u32.to_be_bytes());
+    }
+    for (i, (name, type_oid)) in columns.iter().enumerate() {
+        b.extend_from_slice(name.as_bytes());
+        b.push(0);
+        b.extend_from_slice(&0u64.to_be_bytes());
+        b.extend_from_slice(&(i as u16 + 1).to_be_bytes());
+        b.push(0);
+        b.extend_from_slice(&vertica_type(*type_oid).to_be_bytes());
+        b.extend_from_slice(&(-1i16).to_be_bytes());
+        b.extend_from_slice(&1u16.to_be_bytes());
+        b.extend_from_slice(&0u16.to_be_bytes());
+        b.extend_from_slice(&(-1i32).to_be_bytes());
+        b.extend_from_slice(&0u16.to_be_bytes());
+    }
+    msg(b'T', &b)
+}
+
 /// A `DataRow` of encoded values.
 pub fn data_row(values: &[Option<Vec<u8>>]) -> Vec<u8> {
     let mut b = (values.len() as i16).to_be_bytes().to_vec();
@@ -268,7 +337,33 @@ fn serve(mut tcp: TcpStream, script: &Script, tls: Arc<ServerConfig>, seen: &Mut
         b.extend(read_exact_vec(&mut *io, len as usize - 8)?);
         b
     };
-    let params = cstrs(&startup[4..]);
+    let mut rest = &startup[4..];
+    let mut asked_version = 0;
+    if script.vertica {
+        // `protocol_version`, then the version asked for as four bytes between NULs
+        let fixed = u32::from_be_bytes([startup[0], startup[1], startup[2], startup[3]]);
+        let asked = rest
+            .strip_prefix(b"protocol_version\0")
+            .and_then(|r| r.get(..5))
+            .ok_or_else(|| other("no protocol_version"))?;
+        let asked = u32::from_be_bytes([asked[0], asked[1], asked[2], asked[3]]);
+        asked_version = asked;
+        rest = &rest[22..];
+        let named = cstrs(rest);
+        let pairs = named
+            .chunks(2)
+            .filter(|p| p.len() == 2 && !p[0].is_empty())
+            .map(|p| (p[0].clone(), p[1].clone()))
+            .collect();
+        note(seen, |s| {
+            s.vertica_startups.push(VerticaStartup {
+                fixed,
+                asked,
+                params: pairs,
+            })
+        });
+    }
+    let params = cstrs(rest);
     let param = |k: &str| {
         params
             .chunks(2)
@@ -305,6 +400,22 @@ fn serve(mut tcp: TcpStream, script: &Script, tls: Arc<ServerConfig>, seen: &Mut
             let (_, b) = read_tagged(&mut *io)?;
             cstrs(&b).first().cloned() == Some(md5_password(&user, &script.password, salt))
         }
+        Method::Sha512 => {
+            let salt = [4, 3, 2, 1];
+            let user_salt = b"fake-user-salt16";
+            let mut b = salt.to_vec();
+            b.extend_from_slice(&16u32.to_be_bytes());
+            b.extend_from_slice(user_salt);
+            io.write_all(&auth(VERTICA_HASH_SHA512, &b))?;
+            let (_, b) = read_tagged(&mut *io)?;
+            cstrs(&b).first().cloned() == Some(sha512_password(&script.password, user_salt, salt))
+        }
+        Method::HashMd5 => {
+            let salt = [9, 8, 7, 6];
+            io.write_all(&auth(VERTICA_HASH_MD5, &salt))?;
+            let (_, b) = read_tagged(&mut *io)?;
+            cstrs(&b).first().cloned() == Some(md5_password(&user, &script.password, salt))
+        }
         Method::Scram => {
             io.write_all(&auth(10, b"SCRAM-SHA-256-PLUS\0SCRAM-SHA-256\0\0"))?;
             let (_, b) = read_tagged(&mut *io)?;
@@ -333,6 +444,13 @@ fn serve(mut tcp: TcpStream, script: &Script, tls: Arc<ServerConfig>, seen: &Mut
     let mut hello = auth(0, &[]);
     hello.extend(msg(b'S', b"client_encoding\0UTF8\0"));
     hello.extend(msg(b'S', b"server_version\0fake\0"));
+    if script.vertica {
+        let version = asked_version.min(VERTICA_PROTOCOL).to_string();
+        let mut b = b"protocol_version\0".to_vec();
+        b.extend_from_slice(version.as_bytes());
+        b.push(0);
+        hello.extend(msg(b'S', &b));
+    }
     hello.extend(msg(b'K', &[0, 0, 0, 1, 0, 0, 0, 2]));
     hello.extend(ready());
     io.write_all(&hello)?;
@@ -377,7 +495,11 @@ fn session(io: &mut dyn Io, script: &Script, seen: &Mutex<Seen>) -> io::Result<(
                     }
                     Reply::Error(code, m) => error("ERROR", &code, &m),
                     Reply::Rows { columns, rows } => {
-                        let mut out = row_description(&columns, &[]);
+                        let mut out = if script.vertica {
+                            vertica_row_description(&columns)
+                        } else {
+                            row_description(&columns, &[])
+                        };
                         for r in &rows {
                             let vals: Vec<Option<Vec<u8>>> =
                                 r.iter().map(|c| c.clone().map(String::into_bytes)).collect();

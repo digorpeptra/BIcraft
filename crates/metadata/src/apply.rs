@@ -646,7 +646,11 @@ impl<'a> Differ<'a> {
         // given new data comes back as a new row).
         let added = self.new_measures(model)?;
         // Model scalars `model.set` changes (M9.1): plain columns of the Model row.
-        let scalars = ["discourageImplicitMeasures", "sourceQueryCulture"];
+        let scalars = [
+            "discourageImplicitMeasures",
+            "sourceQueryCulture",
+            "maxParallelismPerRefresh",
+        ];
         for key in scalars {
             let (old, new) = (orig.extra.get(key), model.extra.get(key));
             if old == new {
@@ -654,20 +658,29 @@ impl<'a> Differ<'a> {
             }
             let value = match (key, new) {
                 ("discourageImplicitMeasures", v) => Some(flag(v.and_then(Value::as_bool).unwrap_or(false))),
+                // absent is the column's default, -1 (as build.rs reads it)
+                ("maxParallelismPerRefresh", None) => Some(MetaValue::Integer(-1)),
+                ("maxParallelismPerRefresh", Some(v)) => v.as_i64().map(MetaValue::Integer),
                 (_, None) => Some(MetaValue::Null),
                 (_, Some(Value::String(s))) => Some(MetaValue::Text(s.clone())),
                 _ => None,
             };
+            let column = match key {
+                "sourceQueryCulture" => "SourceQueryCulture",
+                "maxParallelismPerRefresh" => "MaxParallelismPerRefresh",
+                _ => "DiscourageImplicitMeasures",
+            };
+            // a file older than the column cannot hold the property
+            let present = key != "maxParallelismPerRefresh"
+                || self
+                    .ed
+                    .base
+                    .rows("Model")
+                    .get(ix.model.pos)
+                    .is_some_and(|row| column_key(row, column).is_some());
             match value {
-                Some(v) => {
-                    let column = if key == "sourceQueryCulture" {
-                        "SourceQueryCulture"
-                    } else {
-                        "DiscourageImplicitMeasures"
-                    };
-                    self.ed.set("Model", ix.model.pos, column, v)?;
-                }
-                None => self.unsupported("model", format!("property `{key}` changed")),
+                Some(v) if present => self.ed.set("Model", ix.model.pos, column, v)?,
+                _ => self.unsupported("model", format!("property `{key}` changed")),
             }
         }
         if self.extra_split(spec::MODEL_CHILDREN, &orig.extra, &model.extra, "model", &scalars) {

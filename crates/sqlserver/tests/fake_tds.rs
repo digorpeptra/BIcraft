@@ -375,6 +375,44 @@ fn relationships_are_the_foreign_keys_among_the_navigated_tables() {
     assert!(batches.contains(&sql::foreign_keys(Some("Sales"))), "{batches:?}");
 }
 
+/// A server that sends its answer one byte at a time, each well within the read timeout, is
+/// stopped by the statement's command timeout instead of holding the query.
+#[test]
+fn a_slow_drip_answer_stops_at_the_command_timeout() {
+    let srv = fake::start(Script::new(
+        USER,
+        PASSWORD,
+        Arc::new(|q| answer(q.split(" /*").next().unwrap_or(q))),
+    ))
+    .unwrap();
+    let port = bicraft_data::wire::fake::drip_proxy(srv.port, 16 << 10, Duration::from_millis(20)).unwrap();
+    let c = SqlServerConnector::new(
+        Arc::new(|_| {
+            Ok(Credential::Sql {
+                user: USER.into(),
+                password: Password::new(PASSWORD),
+            })
+        }),
+        Settings {
+            extra_roots: tls::pem_certificates(fake::CA_PEM).unwrap(),
+            command_timeout: Duration::from_secs(1),
+            ..Settings::default()
+        },
+    );
+    let padded = format!("SELECT 42 AS n, N'é' AS t /* {} */", "x".repeat(32 << 10));
+    let args = [
+        Arg::Text(format!("127.0.0.1,{port}")),
+        Arg::Text("Sales".into()),
+        Arg::Record(vec![("Query".into(), Arg::Text(padded))]),
+    ];
+    let e = c
+        .open("Sql.Database", &args)
+        .unwrap()
+        .fetch(&RemoteQuery::default(), 10)
+        .unwrap_err();
+    assert!(e.message.contains("the statement did not finish within"), "{e:?}");
+}
+
 #[test]
 fn server_errors_are_catchable_m_errors() {
     let srv = server();

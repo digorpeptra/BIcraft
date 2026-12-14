@@ -695,6 +695,8 @@ fn a_custom_theme_without_base_sets_the_axis_label_sizes() {
     // 6 pt) when the report has no base theme; a visual's own size still wins
     let mut s = model_session();
     run(&mut s, "report.new", json!({}));
+    // no base theme (report.new names one)
+    s.report.as_mut().unwrap().theme_collection = Some(json!({}));
     run(
         &mut s,
         "theme.customize",

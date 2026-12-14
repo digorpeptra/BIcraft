@@ -9,8 +9,7 @@
 //! certificate) while still checking the handshake's signatures. The configuration is the wire
 //! connectors' shared one ([`bicraft_data::wire::tls`]).
 
-use std::io::Read;
-use std::net::TcpStream;
+use std::io::{Read, Write};
 use std::sync::Arc;
 
 use bicraft_data::connect::{ConnectError, ConnectErrorKind};
@@ -39,8 +38,8 @@ pub fn config(extra_roots: &[Vec<u8>], trust_any: bool) -> Result<Arc<ClientConf
 }
 
 /// The TLS handshake inside `PRELOGIN` packets; then the stream is TLS.
-pub fn handshake(
-    tcp: &mut TcpStream,
+pub fn handshake<S: Read + Write>(
+    tcp: &mut S,
     config: Arc<ClientConfig>,
     host: &str,
 ) -> Result<ClientConnection, ConnectError> {

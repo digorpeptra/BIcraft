@@ -66,6 +66,7 @@ HdInsight: Containers Contents Files
 Html: Table
 Identity: From IsMemberOf
 IdentityProvider: Default
+Informix: Database
 Int16: From
 Int32: From
 Int64: From
@@ -125,6 +126,7 @@ const ENUMS: &[&str] = &[
     "Day",
     "ExtraValues",
     "GroupKind",
+    "HiveProtocol",
     "JoinAlgorithm",
     "JoinKind",
     "JoinSide",
@@ -142,6 +144,7 @@ const ENUMS: &[&str] = &[
     "SapBusinessWarehouseExecutionMode",
     "SapHanaDistribution",
     "SapHanaRangeOperator",
+    "SparkProtocol",
     "TextEncoding",
     "TraceLevel",
     "WebMethod",

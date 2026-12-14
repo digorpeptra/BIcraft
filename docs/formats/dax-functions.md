@@ -199,10 +199,12 @@ Desktop 2.160.1233.0 as a black box (2026-12-10, below).
 | Rule | BIcraft |
 |---|---|
 | Columns | a `dateTime` column (not one annotated `UnderlyingDateTimeDataType = Time`) of a table whose partitions are all import (a partition without a mode takes the model's `defaultMode`), not the many side of a relationship other than one to an auto date table, without a variation yet; auto date tables and `DateTableTemplate_…` tables get none |
-| Table | `LocalDateTable_<guid>`, hidden, `showAsVariationsOnly`, annotation `__PBI_LocalDateTable = true`; partition `calculated`, `CALENDAR(DATE(YEAR(MIN('T'[C])), 1, 1), DATE(YEAR(MAX('T'[C])), 12, 31))`; columns `Date` (`calculatedTableColumn`, `PaddedDateTableDates`), `Year` (`YEAR([Date])`), `MonthNo`, `Month` (`FORMAT([Date], "MMMM")`, sorted by `MonthNo`), `QuarterNo` (`INT(([MonthNo] + 2) / 3)`), `Quarter` (`"Qtr " & [QuarterNo]`, sorted by `QuarterNo`), `Day`, all hidden, `summarizeBy: none`, with the data categories of the table above; hierarchy `Date Hierarchy` (Year, Quarter, Month, Day) |
+| Table | `LocalDateTable_<guid>`, hidden, `showAsVariationsOnly`, annotation `__PBI_LocalDateTable = true`; partition `calculated`, `Calendar(Date(Year(MIN('T'[C])), 1, 1), Date(Year(MAX('T'[C])), 12, 31))` (Desktop's text); the columns and hierarchy below |
+| Columns | `Date` (`calculatedTableColumn`, `dateTime`, format `General Date`, `PaddedDateTableDates`, `isNameInferred`, source `[Date]`), `Year` (`YEAR([Date])`, `int64`, format `0`, `Years`), `MonthNo` (`MONTH([Date])`, `int64`, `0`, `MonthOfYear`), `Month` (`FORMAT([Date], "MMMM")`, `string`, no format, `Months`, sorted by `MonthNo`), `QuarterNo` (`INT(([MonthNo] + 2) / 3)`, `int64`, `0`, `QuarterOfYear`), `Quarter` (`"Qtr " & [QuarterNo]`, `string`, `Quarters`, sorted by `QuarterNo`), `Day` (`DAY([Date])`, `int64`, `0`, `DayOfMonth`); all hidden, `summarizeBy: none`, annotation `SummarizationSetBy = User`, and each calculated column `TemplateId` = `Year`, `MonthNumber`, `Month`, `QuarterNumber`, `Quarter`, `Day`; hierarchy `Date Hierarchy` (Year, Quarter, Month, Day) with annotation `TemplateId = DateHierarchy` |
+| Template | once per model, with the first local table: `DateTableTemplate_<guid>`, hidden, `isPrivate`, annotations `__PBI_TemplateDateTable = true` and `DefaultItem = DateHierarchy`, the same columns and hierarchy, partition `Calendar(Date(2015,1,1), Date(2015,1,1))` in import mode, no relationship, no `showAsVariationsOnly` |
 | Link | a relationship named by a GUID from the column to the table's `Date`, `joinOnDateBehavior: datePartOnly`; the column's variation `Variation`, `isDefault`, pointing to it and to `Date Hierarchy` |
 | On | every column the rules pick gets its table; while the option stays on, any later model edit or `table.import` that makes a column one the rules pick (a table loaded, a column added or retyped) adds its table in the same edit, as Desktop does when data loads |
-| Off | every auto date table, its relationships and the variations that point to one are removed (Learn: turning the option off removes them); refused while DAX uses one unless `force`, and visuals bound to them are reported as broken |
+| Off | every auto date table and the template, their relationships and the variations that point to one are removed (Learn: turning the option off removes them); refused while DAX uses one unless `force`, and visuals bound to them are reported as broken |
 
 Seen in Desktop 2.160.1233.0 (2026-12-10, `tools/packaging-oracle`): a PBIX and a PBIP (TMDL,
 with BIcraft's data snapshot) that BIcraft wrote from an Enter data table of three dates in 2023
@@ -211,9 +213,11 @@ and 2024, auto date/time turned on with `model.set`, opened, and a card over the
 COUNTROWS(VALUES('Sales'[Order Date].[Year])) * 100` showed 514 in both, the value BIcraft
 computes: Desktop's engine loaded the generated table and resolved the variation.
 
-Not done: Desktop's hidden `DateTableTemplate_<guid>` (the table the first-save check saw beside
-the local tables, docs/formats/tmdl.md) is not written: the local tables load without it. A column
-that leaves the rules after it got its table (made the many side of a relationship, retyped) keeps
+The tables' shape was read on 2026-12-13 from the TMDL and TMSL of a synthetic project Power BI
+Desktop 2.160.1233.0 (Store) saved with auto date/time on (a table of order dates), and turning the
+option off there removed the template and the local tables together.
+
+Not done: a column that leaves the rules after it got its table (made the many side of a relationship, retyped) keeps
 it; the table of a table marked as a date table is not removed. `model.refresh` does not add tables
 for columns a schema refresh retypes; a later edit or `model.set` does.
 

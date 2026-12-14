@@ -1251,6 +1251,89 @@ pub(crate) fn file_redact(s: &mut Session, p: &Value) -> Result<Value, String> {
     }))
 }
 
+/// A viewer's Redact a copy (`{action: "redact", data?}`, [`crate::Session::export_view`]): the
+/// saved file of `s` redacted by [`file_redact`] in a session of its own that writes under the
+/// temporary folder; the copy is read back (a project as a ZIP of its folder) and the folder
+/// removed, so nothing is written in the workspace. The answer is `file.redact`'s without `from`
+/// and `out`: what was replaced and the check of the written bytes, never a path or an original
+/// value.
+pub(crate) fn redact_on(s: &Session, p: &Value) -> Result<crate::export_data::ViewExport, String> {
+    allow(p, &["data"])?;
+    let data = opt_bool(p, "data")?.unwrap_or(false);
+    let from = match &s.source {
+        Some(Source::Package { path, .. } | Source::Project { path, .. }) => path.clone(),
+        Some(Source::Bim { .. }) => {
+            return Err("a redacted copy is made of a .pbix, .pbit or .pbip file, not a .bim".into());
+        }
+        None => return Err("the file is not saved yet: save it, then redact a copy".into()),
+    };
+    let ext = match ext(&from).as_deref() {
+        Some(e @ ("pbix" | "pbit")) => e.to_string(),
+        _ => "pbip".to_string(),
+    };
+    let stem = from
+        .file_stem()
+        .and_then(|x| x.to_str())
+        .map(|n| format!("{n}-redacted"))
+        .filter(|n| bicraft_pbip::validate_project_name(n).is_ok())
+        .unwrap_or_else(|| "report-redacted".into());
+    let dir = crate::convert::scratch_dir()?;
+    let shown = dir.display().to_string();
+    let source = from.display().to_string();
+    let hide = |e: &str| {
+        e.replace(&shown, "(a temporary folder)")
+            .replace(&source, "(the saved file)")
+    };
+    let run = || -> Result<crate::export_data::ViewExport, String> {
+        let to = dir.join(format!("{stem}.{ext}"));
+        let mut private = Session::default();
+        let done = private.execute(
+            "file.redact",
+            &json!({"path": source, "out": to.display().to_string(), "data": data}),
+        )?;
+        let (name, bytes) = if ext == "pbip" {
+            (format!("{stem}.zip"), crate::convert::zip_folder(&dir)?)
+        } else {
+            (
+                format!("{stem}.{ext}"),
+                crate::convert::read_capped(&to, "redacted")?,
+            )
+        };
+        let mut result = Map::new();
+        for k in [
+            "redacted",
+            "kinds",
+            "placeholders",
+            "data",
+            "data_values",
+            "removed_parts",
+            "verified",
+        ] {
+            if let Some(v) = done.get(k) {
+                result.insert(k.into(), v.clone());
+            }
+        }
+        let notes: Vec<Value> = done
+            .get("notes")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|n| json!(hide(n)))
+            .collect();
+        result.insert("notes".into(), json!(notes));
+        result.insert("bytes".into(), json!(bytes.len()));
+        Ok(crate::export_data::ViewExport {
+            result: Value::Object(result),
+            name,
+            bytes,
+        })
+    };
+    let r = run().map_err(|e| hide(&e));
+    let _ = std::fs::remove_dir_all(&dir);
+    r
+}
+
 fn is_data_model(name: &str) -> bool {
     name.eq_ignore_ascii_case(bicraft_pbix::DATA_MODEL)
 }

@@ -819,6 +819,31 @@ impl App {
         self.tag.saturating_add(1)
     }
 
+    /// Sends a viewer export of the active document's view to its source (`action`:
+    /// `{action: "export_data" | "export_pdf", …}`, [`Request::Export`], the browser on a server,
+    /// [`crate::shell::Shell::view_exports`]); the answer, the export command `id`'s result once
+    /// the browser has the file, is kept as `task`'s output ([`Then::Output`]). False when no
+    /// document is open.
+    pub fn export_view(&mut self, id: &'static str, action: Value, task: &'static str) -> bool {
+        let Some(w) = &self.worker else {
+            self.error = Some(
+                self.lang
+                    .t("Open a file first.", "Ouvrez d'abord un fichier.")
+                    .to_string(),
+            );
+            return false;
+        };
+        self.tag = self.tag.saturating_add(1);
+        let tag = self.tag;
+        w.send(Request::Export { tag, action });
+        self.output = Some((task, None));
+        if self.calls.len() >= 256 {
+            self.calls.remove(0);
+        }
+        self.calls.push((tag, id, Then::Output(task)));
+        true
+    }
+
     /// Runs an engine command on the active document's source; `then` says what to do with the
     /// answer. False when no document is open.
     pub fn run(&mut self, c: Call, then: Then) -> bool {
@@ -1479,6 +1504,7 @@ impl App {
             return;
         }
         self.ribbon(ui);
+        crate::view_as::served_banner(self, ui);
         crate::view_as::banner(self, ui);
         crate::optimize_ui::banner(self, ui);
         // the status bar spans the window; the view rail stands above it, left of the rest

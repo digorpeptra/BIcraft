@@ -1,0 +1,16 @@
+{
+  "source": "Power BI Desktop 2.160.1233.0 (Store), 2026-12-13: Record.FieldNames(#shared) and Type.FunctionParameters of the connector functions, evaluated by Desktop's refresh of the synthetic project of `cargo xtask oracle-gen settle` (tables Consts and Params) and read from its table visuals. Names and numbers only.",
+  "constants": {
+    "HiveProtocol.Standard": 1,
+    "HiveProtocol.HTTP": 2,
+    "SparkProtocol.Standard": 0,
+    "SparkProtocol.Azure": 1,
+    "SparkProtocol.HTTP": 2
+  },
+  "allowed_values": {
+    "ApacheHiveLLAP.Database thriftTransport": [1, 2],
+    "ApacheSpark.Tables protocol": [0, 2],
+    "Spark.Tables protocol": [0, 1, 2]
+  },
+  "types": ["HiveProtocol.Type", "SparkProtocol.Type"]
+}

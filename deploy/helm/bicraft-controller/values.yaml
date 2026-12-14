@@ -67,6 +67,13 @@ auth:
     userHeader: ""
     emailHeader: ""
     groupsHeader: ""
+    # --proxy-cert-header: the header in which the proxy names the verified client certificate's
+    # SHA-256, read from the cidrs above only (docs/auth.md "Certificate-bound tokens"). Empty:
+    # X-Client-Cert-S256.
+    certHeader: ""
+  # --require-bound-tokens: refuse OIDC access tokens without a certificate binding (`cnf`). Needs
+  # oidc.issuers and trustedProxy.cidrs (the gateway has no TLS of its own: TLS ends at the ingress).
+  requireBoundTokens: false
   config:
     existingSecret: ""
     key: auth.json

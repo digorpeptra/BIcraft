@@ -495,6 +495,12 @@ pub(crate) fn dax_evaluate(s: &Session, p: &Value) -> Result<Value, String> {
         utc_offset,
     };
     let blocked = !allow_abf && matches!(s.source, Some(Source::Project { .. }));
+    // the private state below has no row filters: never under View as or a server's model roles
+    if blocked && s.security_now().is_some() {
+        return Err(
+            "allow_cache_abf: false cannot be combined with View as or the server's model roles".into(),
+        );
+    }
     let mut private;
     let mut guard;
     let st: &mut State = if blocked {

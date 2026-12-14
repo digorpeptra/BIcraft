@@ -53,12 +53,22 @@ pub struct PrivacyLevel {
 
 impl PrivacyLevel {
     const LEVELS: [&'static str; 4] = ["none", "public", "organizational", "private"];
-    const KINDS: [&'static str; 8] = [
+    const KINDS: [&'static str; 18] = [
         "web",
         "sqlserver",
         "postgresql",
         "mysql",
+        "mariadb",
+        "vertica",
         "db2",
+        "informix",
+        "saphana",
+        "clickhouse",
+        "exasol",
+        "spark",
+        "impala",
+        "hivellap",
+        "azurehivellap",
         "snowflake",
         "databricks",
         "file",

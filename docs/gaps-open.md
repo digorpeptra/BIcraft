@@ -87,7 +87,10 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     model stores as the same value) satisfies the condition, and sends them as an exact list, so
     the source's own collation never decides (Snowflake, Databricks: binary; SQL Server: only
     `BIN`/`BIN2` columns, which compare up to trailing spaces as the model stores them; a
-    case- or accent-insensitive SQL Server column keeps the visual on the rows). A visual whose
+    case- or accent-insensitive SQL Server column keeps the visual on the rows; since
+    2026-12-13, G141, such a column, and a case-insensitive MySQL, Snowflake or Databricks one,
+    is read and filtered under an explicit binary collation, the list holding every source
+    variant of the model's values). A visual whose
     columns belong to tables related to the fact many-to-one, single direction, on whole
     numbers, DirectQuery or Dual tables of the same connection, sends one query: the dimension
     selects are `LEFT JOIN`ed on their non-null keys (`Table.NestedJoin` +
@@ -458,6 +461,171 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     server was available**: tested only against an in-process fake DRDA server (every type,
     rows across query blocks, refusals, SQL errors, hostile answers, a fuzz smoke test and the
     `db2_replies` fuzz target) ([formats/db2.md](formats/db2.md)).
+  - **SAP HANA (2026-12-13):** `SapHana.Database(server [, options])` runs over SAP HANA's SQL
+    Command Network Protocol (`crates/hana`, written from SAP's protocol reference): TLS (never
+    turned off for a `*.hanacloud.ondemand.com` host), the initialization request,
+    `AUTHENTICATE`/`CONNECT` with `SCRAMPBKDF2SHA256` or `SCRAMSHA256`, `EXECUTEDIRECT`,
+    `FETCHNEXT` and `CLOSERESULTSET`, every integer, `DECIMAL`, `REAL`/`DOUBLE`, text, binary,
+    date and time (`DATE`/`TIME`/`TIMESTAMP`, `LONGDATE`/`SECONDDATE`/`DAYDATE`/`SECONDTIME`) and
+    `BOOLEAN` value mapped to M types, large objects and spatial values refused by column, SQL
+    errors as `DataSource` errors; the `Query`, `CommandTimeout`, `ConnectionTimeout`,
+    `Implementation` and `EnableColumnBinding` options (`Distribution` accepted, ignored);
+    `Schema`/`Item` navigation over `SYS.TABLES` and `SYS.VIEWS`, the folding of selections,
+    filters, limits (`LIMIT`), sorts, groups and left joins into one `SELECT` (DirectQuery
+    visuals' grouped query too; text kept local), user and password through
+    `source.credentials {kind: "saphana"}` (memory only) or `BICRAFT_SAPHANA_USER` and
+    `_PASSWORD`, privacy levels of kind `saphana`, Get data's SAP HANA database entry and
+    Navigator. **No real SAP HANA server was available**: tested only against an in-process fake
+    server (both sign-in methods, every type, rows across fetches, refusals, SQL errors, hostile
+    answers, a fuzz smoke test) ([formats/hana.md](formats/hana.md)). Hardened 2026-12-13: after
+    a `SCRAMPBKDF2SHA256` sign-in the server's own proof in the connect reply is checked, and a
+    missing or wrong one stops the connection before any statement; the client proof's field
+    count and the field length indicators follow SAP's own Apache-2.0 client (node-hdb), read
+    because SAP's reference still could not be fetched; a decimal's exponent is bounded (no more
+    thousands of digits from 16 bytes); a cargo-fuzz target `hana_replies` with its seeds.
+  - **Spark and Impala (2026-12-13, client):** `crates/hive` (`bicraft-hive`) speaks HiveServer2's
+    `TCLIService` from Apache Hive's Thrift IDL (Apache-2.0, read as a specification): Thrift's
+    binary protocol (bounded decoder: size budget per reply, nesting cap), SASL `PLAIN` frames or
+    bare messages (`NOSASL`, Impala's anonymous access) on TCP with TLS by default, or Thrift over
+    HTTP with basic authentication; `OpenSession` (V10 asked, V6 or later required),
+    `ExecuteStatement` run asynchronously and polled, `GetResultSetMetadata`, `FetchResults`
+    until an empty row set (Hive's `hasMoreRows` is not trusted), `GetSchemas`/`GetTables`
+    navigation, `CloseOperation`/`CloseSession`; every `TTypeId` mapped to an M type; the
+    connectors `spark` (`ApacheSpark.Tables(server, protocol [, options])`, Standard and HTTP
+    protocols, `BatchSize`, `HierarchicalNavigation`, `Implementation`) and `impala`
+    (`Impala.Database(server [, options])`, port 21050), folding into one backtick-quoted
+    `SELECT` (filters, limits, sorts, groups, left joins; text kept local) and
+    `Value.NativeQuery` at the root. **No real cluster was available**: tested only against an
+    in-process fake HiveServer2 server on every transport (`crates/hive/tests/fake_hive.rs`) and
+    a fuzz smoke test of the reply parsers ([formats/hiveserver2.md](formats/hiveserver2.md)).
+    Wired into the engine and the app the same day: `allow_connectors` `spark` and `impala` for
+    previews, loads, refresh and DirectQuery (the grouped query sent in HiveServer2's SQL),
+    credentials of kinds `spark` and `impala` in memory or from `BICRAFT_SPARK_USER` /
+    `_PASSWORD` and `BICRAFT_IMPALA_USER` / `_PASSWORD` (Impala also anonymous), privacy levels
+    and Data source settings, `source.navigate {kind: spark, protocol?}` (the flat
+    `Schema`/`Item` list over `ApacheSpark.Tables(server, SparkProtocol.Standard | HTTP)`) and
+    `{kind: impala}` (database then table steps over `Impala.Database(server,
+    [Implementation="2.0"])`), `Value.NativeQuery`, the evaluator's `SparkProtocol.Standard` (0)
+    and `SparkProtocol.HTTP` (2), and Get data's Spark and Impala entries; tested against the
+    fake server only (`hive_tests.rs`, `direct_query_fold_tests::hive`,
+    `get_data_spark_over_http_signs_in_lists_and_previews`,
+    `get_data_impala_anonymous_lists_and_previews`).
+  - **Hive LLAP (2026-12-13):** `ApacheHiveLLAP.Database(server, database, thriftTransport [,
+    options])` and `AzureHiveLLAP.Database(server, database [, options])` (arities from Desktop
+    2.159's `#shared`, names and options from the M function reference's mirror) run over the
+    same client: transport 1 (TCP, SASL `PLAIN`, TLS, port 10500) or 2 (HTTPS, port 10501), Azure
+    HDInsight over HTTPS (port 443, path `/hive2`); the options `ConnectionTimeout` and
+    `CommandTimeout`; the session opens in the call's database (`use:database`) and the
+    Navigator lists its tables and views by `Name` and `Kind`. Engine and app: `allow_connectors`
+    `hivellap` and `azurehivellap`, credentials of those kinds (no anonymous access) or
+    `BICRAFT_HIVELLAP_USER` / `_PASSWORD` and `BICRAFT_AZUREHIVELLAP_USER` / `_PASSWORD`,
+    privacy levels, Data source settings, `source.navigate {kind: hivellap, server, database,
+    protocol?}` and `{kind: azurehivellap, server, database}`, DirectQuery's grouped query, and
+    Get data's Hive LLAP and Azure HDInsight Interactive Query entries (EN, FR); tested against
+    the fake HiveServer2 server only (`hive_llap_lists_its_database_on_each_transport`,
+    `hive_tests.rs`, `direct_query_fold_tests::hive`, `get_data_hive_llap_*`,
+    `get_data_azure_hive_llap_*`). 2026-12-14 (Power BI Desktop 2.160.1233.0's `#shared`, read
+    through a synthetic query, [formats/hiveserver2.md](formats/hiveserver2.md#constants-seen-in-desktop)):
+    the transports are `HiveProtocol.Standard` (1) and `HiveProtocol.HTTP` (2), which the
+    evaluator now has with `HiveProtocol.Type`, and `thriftTransport` allows 1 and 2 (BIcraft took
+    0 and 2; 0 is now refused); `SparkProtocol.Azure` (1) and `SparkProtocol.Type` added beside
+    `SparkProtocol.Standard` (0) and `HTTP` (2); the recorded values are in
+    `crates/data/tests/desktop/shared_constants.json`, read by
+    `connector_constants_are_desktops` and `hive_llap_lists_its_database_on_each_transport`.
+  - **IBM Informix (2026-12-13):** `Informix.Database(server, database [, options])` runs over
+    the Db2 connector's DRDA client (Informix answers DRDA clients at DRDA Level 5, SQL
+    application manager level 7, per IBM's documentation): the server's DRDA port required, TLS,
+    a user id and password; Learn's options (`Query`, `CommandTimeout`, `ConnectionTimeout`,
+    `HierarchicalNavigation` false); `Schema` (owner)/`Item` navigation over `systables` (user
+    objects from `tabid` 100); folded queries and DirectQuery's grouped query in Informix's SQL
+    (`SELECT FIRST n`, plain `ASC`/`DESC`, `MDY` dates, `'t'`/`'f'`, `FLOAT`, lower-case names
+    unquoted); `Value.NativeQuery` and `[Query = …]` as Db2's; credentials of kind `informix`
+    (memory only, or `BICRAFT_INFORMIX_USER` / `_PASSWORD`), privacy levels, Data source settings
+    and Get data's IBM Informix database entry. **No real Informix server was available**: tested
+    only against the fake DRDA server's Informix mode, which refuses Db2-only SQL
+    ([formats/db2.md](formats/db2.md) *IBM Informix*).
+  - **MariaDB (2026-12-13):** `MariaDB.Contents(server[;database] [, database [,
+    CreateNavigationProperties]])` runs over the MySQL connector's client (connector `mariadb`,
+    `MySqlConnector::mariadb`): navigation by `Name` and `Kind` as Learn's MariaDB page describes
+    (the databases first without a database, else that database's tables and views), the sign-in
+    without `CLIENT_CONNECT_WITH_DB` when no database is named, MySQL's folded queries and
+    DirectQuery's grouped query, credentials of kind `mariadb` (memory only, or
+    `BICRAFT_MARIADB_USER` / `_PASSWORD`), privacy levels, Data source settings,
+    `source.navigate {kind: mariadb}` and Get data's MariaDB entry. MariaDB's protocol differences
+    (the `5.5.5-` version, `CLIENT_MYSQL` and MariaDB's own capabilities, never asked for) are in
+    [formats/mysql.md](formats/mysql.md) *MariaDB*. **No real MariaDB server was available**:
+    tested only against the fake MySQL server's MariaDB mode, which refuses a client asking for a
+    MariaDB capability.
+  - **Vertica (2026-12-13):** `Vertica.Database(server, database [, [ConnectionTimeout,
+    CommandTimeout]])` runs over the PostgreSQL connector's client in a Vertica mode (connector
+    `vertica`, `PostgresConnector::vertica`): Vertica's startup (version 3.5 with a requested
+    3.16), its SHA-512 and MD5 sign-ins, its row description (a type pool, 64-bit table ids),
+    simple queries with text results (binary in escape format), navigation by schema then table
+    (`Name` and `Kind`) from `v_catalog`, folded queries and DirectQuery's grouped query in the
+    PostgreSQL dialect where Vertica's SQL agrees (dates by `CAST`, texts without `COLLATE`,
+    sorts not folded), credentials of kind `vertica` (memory only, or `BICRAFT_VERTICA_USER` /
+    `_PASSWORD`), privacy levels, Data source settings, `source.navigate {kind: vertica}` and Get
+    data's Vertica entry; the PostgreSQL TLS settings and pool. Differences in
+    [formats/vertica.md](formats/vertica.md). **No real Vertica server was available**: tested
+    only against the fake PostgreSQL server's Vertica mode.
+  - **ClickHouse (2026-12-13):** `ClickHouse.Database(server, port [, database [, options]])` runs
+    over ClickHouse's HTTP interface (a new crate, `crates/clickhouse`, connector `clickhouse`):
+    HTTPS by default, the user and password in headers, each answer in
+    `JSONCompactEachRowWithNamesAndTypes` read as it arrives and bounded in rows, bytes and time,
+    errors before and after the rows (sign-in codes as credentials errors); navigation by database
+    then table or view (`Name` and `Kind`) from `system.databases` and `system.tables`, one
+    database when the call names it; ClickHouse's types mapped to M (`UInt64` as decimal, wider
+    integers as text); folded queries and DirectQuery's grouped query in ClickHouse's SQL
+    (backticks, `toDate32`, `NULLS FIRST`/`LAST`, no `COLLATE`; DAX's Currency rounding of a
+    product as an exact `Int64` count of ten-thousandths times `toDecimal128('0.0001', 4)`, since
+    2026-12-14; function names as ClickHouse documents them, `sum`, `nullIf`, `floor`…, as they
+    are case-sensitive);
+    Learn's options (`Timeout`, `SSLMode`, `UseUnicode`, as text or a record); credentials of kind
+    `clickhouse` (memory only, or `BICRAFT_CLICKHOUSE_USER` / `_PASSWORD`), privacy levels, Data
+    source settings, `source.navigate {kind: clickhouse}` and Get data's ClickHouse entry.
+    Differences in [formats/clickhouse.md](formats/clickhouse.md). **No real ClickHouse server was
+    available**: tested only against the fake HTTP server of `crates/clickhouse/src/fake.rs`.
+  - **Exasol (2026-12-13):** `Exasol.Database(server, encrypted)` runs over `crates/exasol`
+    (layer L3, connector `exasol`), a client of Exasol's JSON API on a WebSocket (RFC 6455, its
+    own frame reader and bounded JSON parser): TLS when `encrypted` is `"Yes"` (bundled roots,
+    `BICRAFT_EXASOL_CA_FILE`, `BICRAFT_EXASOL_TRUST_SERVER_CERTIFICATE`, or a certificate
+    fingerprint in the server text), protocol version 3, the password encrypted with the
+    server's RSA key (PKCS #1 v1.5, `num-bigint`), the command timeout as the session's
+    `queryTimeout` and as a deadline; host lists and ranges (`exa1..3:8563`) tried in order;
+    navigation by schema then table or view (`Name` and `Kind`) from `EXA_ALL_TABLES` and
+    `EXA_ALL_VIEWS`; result sets fetched by handle in 5 MiB requests, then closed; folded
+    queries and DirectQuery's grouped query in Exasol's SQL (`LIMIT`, no widening cast around
+    `SUM`); `Value.NativeQuery` without parameters; credentials of kind `exasol` (memory only, or
+    `BICRAFT_EXASOL_USER` / `_PASSWORD`), privacy levels, Data source settings,
+    `source.navigate {kind: exasol, server, encrypted?}` and Get data's Exasol entry. Sources
+    and differences in [formats/exasol.md](formats/exasol.md). **No real Exasol server was
+    available**: tested only against a scripted server of our own.
+  - **Azure's databases (2026-12-12):** Get data's *Azure SQL database*, *Azure Synapse Analytics
+    SQL* and *Azure SQL Managed Instance* entries write `Sql.Database(server, database)` (Learn's
+    Azure SQL database and Azure Synapse Analytics (SQL DW) connector pages) through the SQL
+    Server connector, always encrypted, gateway redirect followed, Entra through `FEDAUTH`
+    ([formats/tds.md](formats/tds.md), *Azure SQL, Synapse and SQL Managed Instance*). *Azure
+    Database for PostgreSQL* and *Azure Database for MySQL* write `AzurePostgreSQL.Database` and
+    `AzureDatabaseForMySQL.Database` (Learn's pages for those connectors), which the PostgreSQL
+    and MySQL connectors now run as their own functions; an Azure server (by function or by its
+    `*.postgres.database.azure.com` / `*.mysql.database.azure.com` name) is refused before any
+    connection when TLS was turned off, a `user@server` name goes as typed, and an Entra access
+    token is taken as the password (up to 16,384 characters, sent inside TLS only). **No real
+    Azure service was tried**: fake servers only (`azure_servers_run_over_tls_only` in both
+    crates, four Get data UI tests) ([formats/data-sources.md](formats/data-sources.md), *Azure
+    Database for PostgreSQL*; [formats/mysql.md](formats/mysql.md)).
+  - **Amazon Redshift (2026-12-12):** the PostgreSQL connector runs `AmazonRedshift.Database(server,
+    database [, options])` (Learn's Amazon Redshift connector page: `Implementation` and `BatchSize`
+    accepted, `ProviderName` refused), navigated by schema then table on `Name` as Learn's sample,
+    listed from `SVV_TABLES`; port 5439 by default; a Redshift server (by function or by its
+    `*.redshift.amazonaws.com` / `*.redshift-serverless.amazonaws.com` name) refused before any
+    connection when TLS is turned off; folded queries and DirectQuery's grouped query in Redshift's
+    SQL (dates cast from text instead of `make_date`, text through the `COLLATE` function instead
+    of `COLLATE "C"`, a backslash as `CHR(92)` instead of `E'…'`), every value read in text format,
+    no `bytea_output` at startup, no foreign keys read; Get data's *Amazon Redshift* entry. **No
+    real Redshift was available**: fake PostgreSQL server only
+    (`amazon_redshift_runs_over_tls_in_its_dialect`, a Get data UI test)
+    ([formats/data-sources.md](formats/data-sources.md), *Amazon Redshift*).
   - **Parquet files (2026-12-02):** `Parquet.Document(binary [, options])` now runs over
     `crates/parquet` (`bicraft-parquet`, BIcraft's own reader of the flat subset, read from the
     format specification): the footer's Thrift compact metadata (bounded), data pages v1 and v2,
@@ -485,6 +653,15 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     public media types ([formats/data-sources.md](formats/data-sources.md), *Library*, *Files*).
     DAX `SEARCH`/`CONTAINSSTRING` wildcards had landed with G30 on 2026-11-25
     (`dax_leftovers_tests`).
+- **Done 2026-12-13 (bounded database clients, branch `fix/db-client-bounds`).** No database
+  client can be held by a server that never stops: the TCP clients (SAP HANA, Db2 and Informix,
+  PostgreSQL and Redshift, MySQL, SQL Server, Spark and Impala on TCP) stop a statement at its
+  command timeout however slowly the server sends (`bicraft_data::wire::Timed`, under TLS), and the
+  sign-in at the connect plus command timeouts; SAP HANA's table description takes no row; a Db2
+  continuation answered by an empty block is refused; Snowflake and Databricks check the
+  statement's `max_wait` before each partition or chunk. Each tested against its fake server (a
+  drip proxy, endless rows or blocks, slow partitions), seen red without its change
+  ([fuzzing.md](fuzzing.md#servers-that-never-stop-database-clients)).
 - **Left.**
   - **M:**
     - compare with Desktop: the row order of right and full outer joins, the columns of
@@ -509,29 +686,94 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     type mapping and error texts against Desktop's PostgreSQL connector. MySQL: the RSA key exchange
     on unencrypted connections, `OldGuids`, `HierarchicalNavigation`, stored functions in the
     navigation, text folding, `Value.NativeQuery` parameters bound through a prepared statement
-    against a real server (bound since 2026-12-12, binary rows read, tried on the fake only), MariaDB's own sign-in methods, the navigation shape, type mapping
+    against a real server (bound since 2026-12-12, binary rows read, tried on the fake only), the navigation shape, type mapping
     and error texts against Desktop's MySQL connector. Db2: a first run against a real server
     (the SQLCA and descriptor layouts follow the specification only), connections without TLS
     and the encrypted user id and password mechanisms, Kerberos, a connection pool, large
     objects, `XML` and `DECFLOAT` (refused with a `CAST` advice), EBCDIC text beyond printable
     ASCII, `HierarchicalNavigation`, text folding, the navigation shape, type mapping and error
     texts against Desktop's Db2 connector.
+    SAP HANA (2026-12-13): a first run against a real server or HANA Cloud instance (the
+    message, part and value layouts follow the reference only; SAP's PDF could not be fetched
+    while writing or on 2026-12-13, so the note lists what to check against it), the server's
+    proof for `SCRAMSHA256` (SAP's own client checks none), Kerberos, SAML, JWT and X.509 sign-in, large objects, spatial values and `FIXED8`/
+    `FIXED12`/`FIXED16`, multi-node distribution (`Distribution`), Desktop's package and
+    calculation view navigation (only tables and views by schema are listed), parameterized
+    native queries, text folding, the navigation shape, type mapping and error texts against
+    Desktop's SAP HANA connector.
+    Spark and Impala (2026-12-13): a first run against a real Spark
+    Thrift server, Impala daemon or HiveServer2 (only the fake was available); Hive LLAP's
+    Navigator shape against Desktop (its transport constants settled 2026-12-14; Learn announces
+    the connector's deprecation from April 2026); a real Hive LLAP server or HDInsight cluster; `AzureSpark.Tables`; Kerberos
+    (Windows sign-in); SASL quality of protection; compressed `binaryColumns` row sets; the
+    navigation shape, type mapping and error texts against Desktop's connectors.
+    Informix (2026-12-13): a first run against a real Informix server's DRDA listener (whether
+    double-quoted names need `DELIMIDENT` there, how `DATETIME`, `INTERVAL`, `MONEY`, `LVARCHAR`
+    and `BOOLEAN` are described over DRDA), owners of ANSI-compliant databases, names that are
+    Informix keywords, `HierarchicalNavigation`, and the navigation shape, type mapping and
+    error texts against Desktop's Informix connector.
+    MariaDB (2026-12-13): a first run against a real MariaDB server (10.x with the `5.5.5-`
+    version, 11.x without), MariaDB's `client_ed25519` and `parsec` sign-in, messages that name
+    MariaDB instead of MySQL, a SQL statement from Get data (Learn lists none; `Value.NativeQuery`
+    runs when a database is named), relationship columns (`CreateNavigationProperties`), and the
+    Navigator's M, type mapping and error texts against Desktop's MariaDB connector (it needs
+    MariaDB's ODBC driver, not installed).
+    Vertica (2026-12-13): a first run against a real Vertica server (the startup parameters, the
+    row description, the SHA-512 answer and the `v_catalog` query are from vertica-python and
+    Vertica's SQL reference as known, unchecked), whether a database's locale compares texts
+    byte for byte (assumed), sort folding (where Vertica puts nulls), foreign keys, complex types,
+    intervals and `TIMETZ` (read as text), Kerberos and OAuth sign-in, load balancing and backup
+    hosts, and the Navigator's M against Desktop's Vertica connector (it needs Vertica's ODBC
+    driver, not installed).
+    ClickHouse (2026-12-13): a first run against a real ClickHouse server or ClickHouse Cloud (the
+    URL parameters, settings, error codes and `system` queries are from ClickHouse's documentation,
+    unchecked), the Currency rounding's SQL against a real server (the fake applies ClickHouse's
+    documented rules: a `Float64` literal, no `Decimal` with a float, case-sensitive function
+    names written as documented), `DateTime` time zones, `Int128` and wider as
+    numbers, arrays, maps and tuples as M values, a CA file added to the bundled roots, and the
+    Navigator's M, type mapping and error texts against Desktop's ClickHouse connector.
+    Exasol (2026-12-13): a first run against a real Exasol server (the sign-in, the result-set
+    layout, column by column as the documentation's prose says, and numbers sent as JSON numbers
+    or strings are from Exasol's protocol documentation, unchecked); compression, the
+    `subscribe`/`getHosts` commands and load balancing, `INTERVAL`, `GEOMETRY` and `HASHTYPE`
+    values (read as text), access and refresh tokens and certificate sign-in, ODBC data source
+    names (`DSN=`), and the Navigator's M against Desktop's Exasol connector (it needs Exasol's
+    ODBC driver, not installed).
+    Azure (2026-12-12): a first run against a real Azure SQL database, Synapse pool, managed
+    instance and Azure PostgreSQL and MySQL server (none was available; the TDS gateway redirect
+    is parsed but never exercised), Entra sign-in with a service principal or managed identity
+    and getting the Entra token for PostgreSQL and MySQL (the user pastes one), whether Desktop's
+    Get data offers Azure Database for MySQL and SQL Managed Instance entries, and the Navigator
+    queries of these entries against Desktop's.
+    Amazon Redshift (2026-12-12): a first run against a real cluster or serverless workgroup (the
+    `SVV_TABLES` listing, the dialect choices, text-format results and the type mapping, Redshift's
+    `SUPER`, `GEOMETRY`, `VARBYTE` and `TIMETZ` types included, are unchecked), IAM and Microsoft
+    Entra sign-in (`ProviderName`), a SQL statement from Get data (`Value.NativeQuery` runs), the
+    system tables Learn says Desktop's Navigator shows, foreign keys, and the Navigator query
+    against Desktop's.
+    Bounded database clients (2026-12-13): PostgreSQL, MySQL and SQL Server messages read and
+    discarded (notices, a later result set's rows, rows after an error) and Db2's warning-only
+    rows are bounded by the statement deadline alone, with no count or byte budget; Hive's HTTP
+    transport has a timeout per request but no total deadline across a statement's requests.
     Parquet: nested and repeated columns, LZO and Brotli pages, `FLOAT16` and `INTERVAL`
     values, encrypted files and columns stored in other files are refused; the file is read
     whole (no column pruning, row-group streaming or combine of a folder's `.parquet` files);
     the type mapping, the options and the error texts not compared with Desktop.
-- **Where.** `crates/data`, `crates/parquet`, `crates/databricks`, `crates/snowflake`, `crates/postgres`, `crates/mysql`, `crates/db2`, `crates/engine/src/refresh.rs`,
+- **Where.** `crates/data`, `crates/parquet`, `crates/databricks`, `crates/snowflake`, `crates/postgres`, `crates/mysql`, `crates/db2`, `crates/hive`, `crates/clickhouse`, `crates/engine/src/refresh.rs`,
   `crates/engine/src/preview_eval*.rs`, `crates/engine/src/pbix_struct.rs`.
 - **Connectors against Desktop 2.160 (2026-12-02).** Desktop 2.160.1151.0's Get data lists about
   211 connectors (counted on captures, ±3; [parity-checklist.md](parity-checklist.md) "Desktop UI
-  inventory"). BIcraft runs 17: Excel workbook, Text/CSV, XML, JSON, Parquet, folder, SharePoint
-  folder, SQL Server, PostgreSQL, MySQL, IBM Db2 (2026-12-11, fake server only), Snowflake,
-  Databricks, web, OData feed, SharePoint list and blank query. Order for the rest, by what users
+  inventory"). BIcraft runs 23: Excel workbook, Text/CSV, XML, JSON, Parquet, folder, SharePoint
+  folder, SQL Server, PostgreSQL, MySQL, IBM Db2 (2026-12-11, fake server only), SAP HANA and IBM
+  Informix (2026-12-13, fake servers only), Snowflake,
+  Databricks, web, OData feed, SharePoint list, blank query, and since 2026-12-12 Azure SQL
+  database, Azure Synapse Analytics SQL and Azure Database for PostgreSQL (fake servers only; the
+  gallery's Azure SQL Managed Instance and Azure Database for MySQL entries are not counted, as
+  they were not seen in Desktop's list), and Amazon Redshift (fake server only), and since 2026-12-13
+  MariaDB (fake server only), and Vertica (fake server only), and ClickHouse (fake server only). Order for the rest, by what users
   connect to and what needs no closed service: first the other databases on the user's own
-  servers (Oracle, Teradata, SAP HANA, Sybase,
-  Vertica, Access) and the open forms (ODBC, PDF); then Azure's databases that speak a
-  protocol BIcraft already has (Azure SQL Database and Synapse over TDS, Azure Database for
-  PostgreSQL); then the third-party online services, each its own REST API; Fabric (8 entries),
+  servers (Oracle, Teradata, Sybase,
+  Access) and the open forms (ODBC, PDF); then the third-party online services, each its own REST API; Fabric (8 entries),
   the rest of Azure and Microsoft's online services last, or out of scope where only a Microsoft
   sign-in reaches them.
 - **Effort.** S for what is left.
@@ -1241,7 +1483,10 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     `report_page_tooltips_are_drawn_by_the_server_and_kept_per_point`, server
     `pages_are_drawn_in_high_contrast` (the drawn route), CLI
     `view_follows_a_cross_report_drillthrough_and_its_back`. page.html's behaviour is checked by
-    reading its script, not in a browser.
+    reading its script, not in a browser. Since 2026-12-12 `bicraft-cli serve`'s viewer answers
+    `GET …/view/api/drawn/<page>?v=<view>` too (the view's own snapshot with the caller's model
+    roles, the image to that view only; mcp `a_views_tooltip_page_is_drawn_in_its_own_colours`), so
+    report-page tooltips are drawn in a served workspace as well.
   - Since 2026-12-01: summarized drillthrough fields (`asAggregation`, a measure) offer the page
     where the visual shows the field summarized and carry the point's grouping values;
     cross-report drillthrough follows `useCrossReportDrillthrough` and `referenceScope:
@@ -1462,6 +1707,71 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   `without_out_the_file_comes_back_in_the_answer_and_nothing_is_written`,
   `a_views_export_follows_its_own_state_and_view_as`; mcp
   `readers_export_data_and_pdf_from_their_own_view_within_the_policy` (over HTTP).
+  On 2026-12-12 (`feat/g53-reader-export-web`): the browser app on a server exports for every
+  role. Its Export data dialog and File › Export › Export to PDF ask for no file name there
+  (`Shell::view_exports`): `App::export_view` sends `Request::Export` to the tab's view, the
+  browser shell posts it to the viewer's `api/interact`, fetches the offered file with the
+  view's token and saves it as a download through a `blob:` link (Rust over `web_sys`, no new
+  script); the answer comes back as the command's (`Update::Ran`), so the dialog says
+  "Downloaded: <name>", and a refusal of the report's setting, of a reader's access or of a
+  read-only viewer in EN or FR. `view_export_request` takes the app's PDF choices: a range or a
+  list of page names, `hidden`, `pdf_a`, `high_contrast`. The desktop keeps its Save dialog
+  ([server-mode.md](server-mode.md) "Exports from the viewer", [webui.md](webui.md)). Tests
+  (seen red first): mcp `the_browser_apps_exports_reach_readers_as_downloads`,
+  `a_readers_export_keeps_to_its_model_roles`; ui
+  `a_served_reader_downloads_its_views_exports_without_naming_a_file`; web
+  `an_export_offers_only_its_own_download_route`.
+  Later on 2026-12-12 (`feat/g53-web-exports-2`): File › Export's Render to PNG, Print, Document
+  the model and Convert reach readers too. On a server each asks for no file name: the app posts
+  `{action: "export_png" | "print" | "document" | "convert", …}` to the view's `api/interact`;
+  `view_export_request` maps them to `report.render` of the page (`render::png_on`, under the
+  view's state), `report.export_pdf` (the PDF the browser prints from a hidden frame, downloaded
+  when the frame cannot be set up), `model.document` as one file (`model_doc::document_on`) and
+  a conversion of the view's saved file (`convert::convert_on`: a private session saves it under
+  the server's temporary folder, a project zipped, the folder removed; no path in the answer).
+  A reader under model roles is refused the documentation and the converted file
+  (`ROLES_HIDE_EXPORT`, translated in the app): both hold what its roles hide and cannot be
+  reduced; its PNG and PDF are evaluated through its roles. Readers without roles may convert
+  (`Session::view_export_check`), since they may already download the saved file. The viewer
+  offers PNG, HTML, Markdown, PBIX, PBIT and ZIP files (`bicraft_view::download_mime`). The
+  desktop keeps its Save dialogs ([server-mode.md](server-mode.md) "Exports from the viewer",
+  [webui.md](webui.md)). Tests (seen red first): mcp
+  `the_browser_apps_other_exports_reach_readers_as_downloads`,
+  `a_reader_under_model_roles_gets_no_export_holding_what_its_roles_hide`; ui
+  `a_served_reader_downloads_the_backstage_exports_of_its_view`.
+  Later on 2026-12-12 (`feat/g53-redact-download`): File › Export › Redact a copy is a download
+  on a server too: the app posts `{action: "redact", data}`, `view_export_request` maps it to
+  `file.redact` of the view's saved file (`redact::redact_on`: a session of its own writes the
+  copy under the server's temporary folder, a project zipped, the folder removed; the answer is
+  `file.redact`'s without `from`, `out` or any path). Same rule as Convert: refused to a reader
+  under model roles (`ROLES_HIDE_EXPORT`, now naming the redacted copy, EN and FR), open to
+  readers without roles and to editors. Save a copy as stays an editor's action: it writes the
+  session, unsaved edits included, to a new workspace file that becomes the open one, so it has
+  no file to download. The roles leak test now reads exported PDFs through
+  `bicraft_render::pdf_read` (inflated content streams, glyphs through `ToUnicode`, outline and
+  structure titles), not only as raw bytes, which show none of the drawn text. Tests (seen red
+  first): mcp `the_browser_apps_redacted_copy_reaches_readers_as_a_download`, the redact cases of
+  `a_reader_under_model_roles_gets_no_export_holding_what_its_roles_hide` and its decoded PDF
+  check (red with a hidden name put in the PDF's page names on purpose; the raw check stayed
+  green); ui `a_served_reader_downloads_the_backstage_exports_of_its_view` (Redact's Download).
+  On 2026-12-13 (`feat/desktop-export-observations`): exports compared with Power BI Desktop
+  2.160.1233.0 (Store, French display) on three synthetic PBIP projects
+  ([formats/export-data.md](formats/export-data.md)). Desktop has **no per-visual Export data
+  switch**: the Format pane's only per-visual control near it is the header's More options icon
+  (`visualContainerObjects.visualHeader.showOptionsMenu` false, which BIcraft already reads and
+  writes through `visual.format`), and in Desktop's editing view the visual still exports with it
+  off. Desktop's Export data wrote a summarized CSV straight away (no underlying choice, no XLSX,
+  even with underlying data allowed). `visual.export_data` now writes its CSV values as Desktop
+  does: `true`/`false`, dates and date-times as `yyyy-mm-dd hh:mm:ss` whatever their format
+  string, a number with a format string (column or measure) formatted by it without digit-group
+  separators (`bicraft_locale::vb::format_ungrouped`) in `format_culture` (new, default the
+  model's culture; Desktop uses its display culture), one without as its exact text.
+  `query.export` keeps its own CSV text. Desktop's PDF (PDFium, PDF 1.4) has the same pages (hidden
+  ones left out) and extractable Segoe UI text, but adds an 18 pt margin around each page and has no
+  tags, outline or language; BIcraft keeps its page-sized, tagged files. Tests (each seen red
+  first): engine `a_csv_export_writes_values_as_desktop_does` (Desktop's two CSV files),
+  `cells_are_quoted_dated_and_lettered` (booleans); locale
+  `ungrouped_formats_keep_everything_but_the_group_separator`.
 - **What is left.**
   - A PAC run (Windows, not installed) and a validator run on exports of real reports; CFF faces
     are embedded whole, not subset. Print has no dialog of its own (page setup, printer): the OS's
@@ -1476,13 +1786,17 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     Values are raw
     (numbers, ISO dates in CSV) rather than with their format strings; the current layout of a
     table is the summarized table, and its matrix has no subtotals.
-  - Desktop's per-visual "Export data" disable switch: its storage is in neither the public PBIR
-    schemas nor `docs/formats/`, so it is not read or written (the report-level `exportDataMode`
-    is, and holds in every front end). The browser app (`…/view/app/`) on a server still exports
-    by writing into the workspace, so only editors export there; the HTML viewer page exports
-    for every role. A black-box comparison with a PDF and a CSV written by Desktop is to do.
+  - CSV row order: Desktop sorts text by its engine's collation (`=Gloves` before `-Pedals`),
+    BIcraft by the characters (`-Pedals` first). Desktop's display culture (its language) is not
+    known to a file, so `format_culture` defaults to the model's culture and the app does not pass
+    its own language. Whether a visual whose header hides More options should refuse a reader's
+    export (as a reader of the Power BI service cannot reach it) is a product decision; Desktop has
+    no other per-visual switch. Desktop wrote neither underlying data nor XLSX to compare with.
+  - In the browser app, Save a copy as writes into the workspace and makes the
+    copy the open file, so it stays an editor's; a reader under model roles gets no model
+    documentation, converted file or redacted copy (refused, not reduced to what its roles show).
 - **Where.** `crates/render/src/{canvas,pdf,pdf_read,tables,ttf_subset}.rs`,
-  `crates/engine/src/{export_pdf,export_data,preview,preview_filters}.rs`,
+  `crates/engine/src/{export_pdf,export_data,preview,preview_filters,render,model_doc,convert,redact}.rs`,
   `crates/ui/src/{backstage,export_dialog,menus}.rs`, `apps/bicraft-web/src/web.rs`,
   `crates/view/src/{lib.rs,page.html}`, `apps/bicraft-cli/src/view_cmd.rs`.
 
@@ -2050,13 +2364,86 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   loads, refreshes and DirectQuery; Data source settings lists the host and edits or clears its
   token ([formats/data-sources.md](formats/data-sources.md), *Snowflake* and *Databricks*).
   Tested against the fake account and warehouse only, not a live Snowflake or Databricks account.
+- **Azure databases (2026-12-12, G21).** Five entries after IBM Db2: Azure SQL database, Azure
+  Synapse Analytics SQL and Azure SQL Managed Instance (`source.navigate {kind: sqlserver}`,
+  `Sql.Database`), Azure Database for PostgreSQL and Azure Database for MySQL (`{kind:
+  azure_postgresql | azure_mysql}`, `AzurePostgreSQL.Database` / `AzureDatabaseForMySQL.Database`,
+  no SQL statement), each with its own server hint and sign-in note (EN, FR); the password field
+  of the PostgreSQL and MySQL ones takes an Entra access token. Tested against the fake servers
+  only (`the_azure_sql_entries_write_sql_database_and_read_rows`,
+  `the_azure_postgresql_entry_writes_its_function_and_loads_rows`,
+  `the_azure_mysql_entry_writes_its_function_and_loads_rows`, `the_azure_entries_speak_french`).
+- **Amazon Redshift (2026-12-12, G21).** An entry after the Azure ones (`source.navigate {kind:
+  amazon_redshift}`, `AmazonRedshift.Database(server, database, [Implementation="2.0"])` then
+  Learn's schema and table steps, no SQL statement), with its server hint (default port 5439) and
+  sign-in note (EN, FR). Tested against the fake PostgreSQL server only
+  (`the_amazon_redshift_entry_writes_its_function_and_loads_rows`).
 - **XML file (2026-12-10).** A gallery button beside JSON picks a `.xml` file;
   `source.navigate {kind: "xml"}` lists the root element and each nested element path as a table
   (`root/child/…`) over `Xml.Tables(File.Contents(path))`, each nested path's tables appended,
   the columns holding nested tables removed so every item loads; step names are BIcraft's own
   ([formats/data-sources.md](formats/data-sources.md), *Navigator*). The document goes through
   `Xml.Tables`'s caps (no DTD, node and depth caps).
-- **Left.** No other database or online connector in the gallery; the XML Navigator's M not
+- **SAP HANA database (2026-12-13, G21).** An entry after IBM Db2 (`source.navigate {kind:
+  saphana}`, `SapHana.Database(server, [Implementation="2.0"])` then `Schema`/`Item` steps;
+  server, optional SQL statement and user, no database field), with its server hint (default
+  port 30015, HANA Cloud on 443) and sign-in note (EN, FR); Data source settings lists, edits and
+  clears its credential. Tested against the fake SAP HANA server only
+  (`get_data_sap_hana_signs_in_lists_and_previews`).
+- **IBM Informix database (2026-12-13, G21).** An entry after IBM Db2 (`source.navigate {kind:
+  informix}`, `Informix.Database(server, database)` then `Schema`/`Item` steps; server with its
+  DRDA port, database, optional SQL statement, user), with its server hint and sign-in note (EN,
+  FR); Data source settings lists, edits and clears its credential. Tested against the fake DRDA
+  server's Informix mode only (`the_informix_entry_writes_its_function_and_loads_rows`).
+- **Spark and Impala (2026-12-13, G21).** Entries after SAP HANA (`source.navigate {kind: spark
+  | impala}`): a server, Spark's protocol (Standard (TCP) or HTTP, `ApacheSpark.Tables(server,
+  SparkProtocol.Standard | SparkProtocol.HTTP)` then `Schema`/`Item` steps), Impala's anonymous
+  access check box (`Impala.Database(server, [Implementation="2.0"])` then database and table
+  steps), a user and password, no database or SQL statement; server hints and sign-in notes (EN,
+  FR); Data source settings lists, edits and clears their credentials. Tested against the fake
+  HiveServer2 server only (`get_data_spark_over_http_signs_in_lists_and_previews`,
+  `get_data_impala_anonymous_lists_and_previews`).
+- **Hive LLAP and Azure HDInsight Interactive Query (2026-12-13, G21).** Entries after Impala
+  (`source.navigate {kind: hivellap | azurehivellap}`): a server, a database, Hive LLAP's Thrift
+  transport (Standard (TCP) or HTTP; `ApacheHiveLLAP.Database(server, database, 0 | 2)`), the
+  Azure one over HTTPS (`AzureHiveLLAP.Database(server, database)`), then a `<table>_Table` or
+  `_View` step; a user and password, no SQL statement; server hints and sign-in notes (EN, FR);
+  Data source settings lists, edits and clears their credentials. Tested against the fake
+  HiveServer2 server only (`get_data_hive_llap_standard_signs_in_lists_its_database_and_previews`,
+  `get_data_azure_hive_llap_signs_in_over_https_lists_and_previews`).
+- **MariaDB (2026-12-13, G21).** An entry after MySQL database (`source.navigate {kind:
+  mariadb}`): a server (`host:port;database` accepted), an optional database (empty: every
+  database, `MariaDB.Contents(server)` then a `<database>_Database` and a `<table>_Table` step;
+  else `MariaDB.Contents(server, database)` then the table step), a user and password, no SQL
+  statement; server hint and sign-in note (EN, FR); Data source settings lists, edits and clears
+  its credential. Tested against the fake MySQL server's MariaDB mode only
+  (`the_mariadb_entry_lists_every_database_and_loads_rows`).
+- **Vertica (2026-12-13, G21).** An entry after Amazon Redshift (`source.navigate {kind:
+  vertica}`): a server (default port 5433), a database, a user and password, no SQL statement;
+  `Vertica.Database(server, database)` then a `<schema>_Schema` and a `<table>_Table` or `_View`
+  step; server hint and sign-in note (EN, FR); Data source settings lists, edits and clears its
+  credential. Tested against the fake PostgreSQL server's Vertica mode only
+  (`the_vertica_entry_writes_its_function_and_loads_rows`, `the_vertica_entry_speaks_french`).
+- **ClickHouse (2026-12-13, G21).** An entry after Vertica (`source.navigate {kind:
+  clickhouse}`): a server (`host:port`, port 8443 by default), an optional database (empty: every
+  database, `ClickHouse.Database(server, port)` then a `<database>_Database` and a `<table>_Table`
+  or `_View` step), a user and password, no SQL statement; server hint and sign-in note (EN, FR);
+  Data source settings lists, edits and clears its credential. Tested against the fake ClickHouse
+  server only (`the_clickhouse_entry_writes_its_function_and_loads_rows`,
+  `the_clickhouse_entry_speaks_french`).
+- **Exasol (2026-12-13, G21).** An entry after SAP HANA (`source.navigate {kind: exasol}`): a
+  server (host list or range, default port 8563), an Encrypted (TLS) check box (on: `"Yes"`), a
+  user and password, no database or SQL statement; `Exasol.Database(server, "Yes" | "No")` then a
+  `<schema>_Schema` and a `<table>_Table` or `_View` step; server hint and sign-in note (EN, FR);
+  Data source settings lists, edits and clears its credential. Tested against the fake Exasol
+  server only (`get_data_exasol_signs_in_lists_and_previews`). With ClickHouse and Exasol the
+  gallery holds 33 sources, more than a 900-pixel window shows: the source list now scrolls (at
+  most 560 pixels), so the dialog and its *Other* entries stay on screen.
+- **Left.** No other database or online connector in the gallery (beyond the Azure ones and Amazon
+  Redshift of 2026-12-12, SAP HANA, IBM Informix, Spark, Impala, Hive LLAP, Azure HDInsight Interactive Query, MariaDB, Vertica, ClickHouse and Exasol of 2026-12-13); the SAP HANA entry's Navigator (no packages
+  or calculation views), the Informix entry's (its Schema/Item step is BIcraft's choice) and the Spark, Impala, Hive LLAP, MariaDB, Vertica, ClickHouse and Exasol
+  entries' (BIcraft's own shapes; Spark's call written without options) not compared with Desktop's; the Azure and Amazon Redshift entries' Navigator queries not compared
+  with Desktop's; the XML Navigator's M not
   compared with what Desktop's XML Navigator writes; the Snowflake and Databricks Navigator queries not compared with
   what Desktop's Navigator writes; the Navigator's M (step names, `Csv.Document` without
   `Columns`, BIcraft's own folder combine) not compared with what Desktop writes; xlsx is tested
@@ -2435,12 +2822,121 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   roles against Microsoft's engine (`rls_several_roles_keep_a_blank_row_only_for_a_blank_key`);
   `rls_oracle_matches_the_engine`: 510 / 510 agree, no known difference
   (`crates/engine/src/preview_eval_rls.rs`, the hidden blank row in `preview_eval.rs`).
+- **Model roles for the server's readers (2026-12-12**, branch `feat/g65-serve-roles`). A reader
+  grant of `bicraft-cli serve`'s configuration may name model roles (`"model_roles": ["West"]`,
+  reader grants only; several matching grants unite their roles; editors and owners are never
+  held). Each request applies its caller's roles on its thread (`bicraft_engine::served_roles`,
+  `crates/engine/src/call_scope.rs`): every viewer snapshot, interaction and export and, over MCP,
+  `dax.evaluate`, `table.rows`, `visual.records` and `visual.export_data` read through them, fail
+  closed (a role the model lacks shows nothing, with the reason); any other command, the file
+  routes (403) and the snapshot's download are refused to such a reader. `USERPRINCIPALNAME()` and
+  `USERNAME()` return the identity's e-mail, else its subject (a token's name). View as
+  intersects: only some of the reader's own roles, never another user, and stopping it goes back
+  to the reader's roles. The secured state is keyed by the roles and the user, the viewer's kept
+  snapshots by the roles, and the paused report's shared memory is not used under roles.
+  `allow_cache_abf: false` (which read without row filters) is refused under View as or roles.
+  Tests: `model_roles_hold_for_readers_and_view_as_only_narrows` and
+  `kept_snapshots_key_by_the_callers_model_roles` (`crates/mcp/tests/http_viewer.rs`),
+  `model_roles_unite_on_reader_grants_only` (`crates/auth/tests/modes.rs`);
+  [auth.md](auth.md) "Model roles".
+- **Metadata under model roles (2026-12-12**, branch `feat/g65-roles-metadata`). Under a server's
+  model roles the snapshot's model part, and under those roles or View as the `INFO` functions,
+  read a copy of the model without what the roles' object-level security hides: those tables and
+  columns, the measures that read them (directly or through another measure; they still error
+  when evaluated), the relationships, hierarchies, sort-by columns and perspective members naming
+  them, and every role definition with its row filters (`crates/engine/src/role_metadata.rs`). The
+  reader's snapshot also has no model validation and no saved DAX query or TMDL script tab; roles
+  that cannot be applied list no table. A visual over a hidden object shows View as's error. Test:
+  `model_roles_hide_the_metadata_their_object_security_hides` (`crates/mcp/tests/http_viewer.rs`).
+- **What is computed from a hidden object (2026-12-12**, branch `feat/g65-roles-metadata-2`).
+  Under roles the metadata also leaves out the calculated columns, calculated tables,
+  calculation items and user-defined functions reading a hidden object (directly or through
+  another such object, a measure calling such a function included), and the KPI, detail rows,
+  format string and selection expressions of kept objects that read one (Learn restricts
+  measures, KPIs and detail rows; the rest follows the same rule, Learn being silent); the
+  translations of what is gone and the linguistic metadata; a query reading a derived calculated
+  column fails, as it is computed under the roles. In the reader's report part a visual naming a hidden object
+  keeps its place with "cannot find a field this visual uses (object-level security)" and no
+  field, title, filter or formatting; filter cards naming one are not sent (the server still
+  evaluates them, so the visuals they apply to show the error); under the server's roles an
+  object-level security error names no object. Test:
+  `model_roles_hide_what_is_computed_from_a_hidden_column` (`crates/mcp/tests/http_viewer.rs`);
+  [auth.md](auth.md) "Model roles".
+- **Bookmarks, M text and calculated tables (2026-12-12**, branch `feat/g65-roles-metadata-3`).
+  Under the server's roles a bookmark still applies whole (its filter on a hidden column makes
+  the visuals it reaches show the error, as a report filter does), but the interaction state the
+  viewer sends back leaves out the restored filters, slicer, selection, drill, drillthrough,
+  tooltip, sort and tree entries that name a hidden object or belong to a concealed visual
+  (`Session::conceal_state`), and a concealed visual's snapshot entry has no drill or
+  interaction details (`conceal_annotations`). The metadata copy leaves out the shared
+  expressions whose M text names a hidden table or column, the M text of a kept table's
+  partitions that does (`INFO.PARTITIONS`), and the annotations naming one: M and annotation
+  values are not DAX, so a hidden name as a whole word, ignoring case, counts. A calculated table
+  computed from a hidden object, which keeps its rows as stored, is hidden from the secured
+  state too, so reading it fails (it was readable before:
+  `role_metadata::derived_tables`, `preview_rls.rs`). Tests:
+  `model_roles_hide_hidden_names_in_bookmarks_queries_and_calculated_tables`
+  (`crates/mcp/tests/http_viewer.rs`), `the_copy_drops_m_text_and_annotations_naming_a_hidden_object`
+  (`crates/engine/src/role_metadata.rs`).
+- **Secured states per roles (2026-12-13**, branch `perf/g65-secured-states`). A session keeps
+  one secured state per set of roles and user (the roles and user compared whole, no longer
+  through a hash), up to 8, together at most a quarter of the memory budget when there is one
+  (each counts its filtered copies of the secured columns, the columns it alone holds and its
+  storage caches when its evaluation ends), the least recently used dropped first, never the one
+  in use; readers with different roles evaluate side by side instead of rebuilding each other's
+  state. A state built on other data (an edit, an undo, a refresh) is dropped when the next
+  secured evaluation ends, and rebuilt when used. `dax.memory` reports them under `secured`
+  (`states`, `bytes`, `builds`, `evictions`; `SecuredStates`, `crates/engine/src/preview_rls.rs`).
+  Tests in `crates/engine/src/secured_states_tests.rs`: two roles taking turns build 2 states
+  whatever the turns, an edit and an undo rebuild them (the stale one dropped), past 8 states and
+  past the budget's share the least recently used goes and answers stay right.
+- **Roles banner and metrics (2026-12-13**, branch `feat/g65-roles-banner`). A reader under the
+  server's model roles sees, in the browser app (desktop app too) and the HTML viewer page, a
+  banner with a lock icon and "Model roles applied by the server: N. The report shows only what
+  they allow; they cannot be turned off." (EN, FR): the count, not the names, as the reader's
+  model part lists no role; nothing on it lifts them; announced once through a polite live
+  region, keyboard focusable (`view_as::served_banner`, `renderRoles` in `page.html`). The
+  editor's View as banner is unchanged. `/metrics` sums the secured states over the process'
+  sessions (`bicraft_secured_states`, `bicraft_secured_state_bytes`,
+  `bicraft_secured_state_builds_total`, `bicraft_secured_state_evictions_total`; process-wide
+  atomics in `crates/engine/src/obs.rs` that each session's `SecuredStates` keeps up to date and
+  leaves when dropped). Tests: `a_reader_under_the_servers_model_roles_sees_and_hears_the_banner`
+  (`crates/ui/src/tests/view_as_ui_tests.rs`), `the_servers_model_roles_show_in_a_live_banner`
+  (`crates/view/tests/page.rs`), `metrics_count_the_secured_states_of_readers_under_model_roles`
+  (`crates/mcp/tests/http_viewer.rs`); the snapshot's `view.model_roles` for a reader and not an
+  editor was already checked by `model_roles_hold_for_readers_and_view_as_only_narrows`.
+- **Per-workspace secured states and a narrower M rule (2026-12-13**, branch
+  `feat/g65-workspace-metrics`). With `--metrics-workspace-label`, `/metrics` gives the secured
+  states and their bytes per workspace (`bicraft_workspace_secured_states`,
+  `bicraft_workspace_secured_state_bytes`, 1024 workspaces at most, as the other workspace
+  series): every session the server opens on a workspace (its session, read-only copies,
+  document views, a session replacing one after a file commit) counts in that workspace's gauge
+  (`bicraft_engine::SecuredGauge`, `Session::set_secured_gauge`) beside the process' totals, read
+  without locking a session. The metadata copy under roles reads M through the M parser
+  (`role_metadata::m_leaks`; `bicraft_data::m::Analysis` now lists the text literals, the field
+  names, the steps and parameters, and the comments): a comment naming a hidden table or column
+  counts in any query; a hidden table counts where M reads it as a query or a text literal names
+  it as a whole word (SQL text); a hidden column counts, in the queries linked to its table (its
+  partitions, the queries it reads, the queries reading it), as a field, a step or parameter of
+  its name, or a whole word of a text literal. A step named like a hidden table, another
+  table's field or step of a hidden column's name, and a comment naming nothing hidden stay
+  (rule tightened on review, same day). Text that does not parse, reads queries dynamically
+  (`#shared`, `#sections`, `Expression.Evaluate`) or is not M keeps the whole-word rule. Tests:
+  `secured_states_have_a_workspace_series_that_adds_up_to_the_total`
+  (`crates/mcp/tests/http_metrics.rs`), `m_text_keeps_what_only_shares_a_hidden_name`
+  (`crates/engine/src/role_metadata.rs`); [auth.md](auth.md) "Model roles", [kubernetes.md](kubernetes.md)
+  "Observability".
 - **Left.** The hidden blank row is listed in every table expression evaluated inside a filter
   argument (a measure there reading `VALUES` of that table sees it), which was not compared with
   the engine; the rule for a blank row reached only through a chain of several many-to-one
-  spreads is not observed. The secured state copies the filtered columns in memory (not measured
-  on large volumes); `USERPRINCIPALNAME()` outside View as has no signed-in user; the browser app was not
-  run live; DAX semantics come from the public documentation.
+  spreads is not observed. The secured states copy the filtered columns in memory (not measured
+  on large volumes); the roles banner gives a count while `view.model_roles` still names the
+  reader's roles; the M rule still drops by whole word where the parser cannot settle (text that
+  does not parse, dynamic query access, non-M partitions), and in the queries linked to a hidden
+  column's table a step, parameter or text literal word of its name counts even where it is not
+  that column, as does a text literal with a hidden table's name as a word in any query;
+  `USERPRINCIPALNAME()` outside View as and model roles has no signed-in user; the browser app
+  was not run live; DAX semantics come from the public documentation.
 - **Effort.** S–M.
 
 ### G66. Performance analyzer left (2026-11-18)
@@ -2882,23 +3378,87 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   evaluated), and an absolute reset at or above its level restarts on every cell, so `RANK` and
   `ROWNUMBER` are 1 on its subtotals (`rank_and_rownumber_reset_at_the_subtotals`). The pages
   say nothing of an error in one cell of a visual calculation, so the error scope is unchanged.
+- **Errors as Desktop shows them (2026-12-13**, branch `feat/desktop-charts-observations`, Power
+  BI Desktop 2.160.1233.0). On a synthetic report (`cargo xtask oracle-gen charts`), an `ERROR`
+  in one cell, in every cell, or in one cell of a column chart's calculation puts the whole
+  visual in error (the details name the calculation and pass on the engine's message); a chart
+  with a legend and a second value is in error too (too many fields for the legend), and the same
+  chart without a legend draws; `DIVIDE` by zero is a blank cell. BIcraft now evaluates
+  `ERROR`, and the preview marks such a visual `data.error {kind: visual_calculation | legend_values,
+  name?, reason}`; the renderer then draws its error state instead of its data (status
+  `error`), in BIcraft's own words through the catalogue (`visual_error`,
+  `visual_error_calculation`, `visual_error_legend`; English and French)
+  (`a_calculation_error_or_a_legend_with_two_values_puts_the_visual_in_error`,
+  `a_visual_in_error_draws_its_error_state_not_its_data`).
+  [formats/visual-calculations.md](formats/visual-calculations.md#what-desktop-shows-2026-12-13).
+- **Sort and row limit (2026-12-13**, branch `feat/g71-sort-orders`). `ORDERBY` of a field whose
+  model column has a sort-by column orders it by that column, as the axis does (Learn says
+  nothing of sort-by columns: BIcraft's reading; Desktop orders by the values, changed
+  2026-12-14 below). The visual's own sort (by a measure) does not
+  order the walks: Learn's `RUNNINGSUM` and `PREVIOUS` pages sort by the axis's grouping columns,
+  ascending, when `ORDERBY` is omitted, so that rule stays and is now written down and tested.
+  The rows past the visual's row limit are in the visual matrix (the overview lists data limits
+  among what visual calculations do not support; BIcraft reads the matrix as the whole data):
+  the evaluator hands them to the calculations, which the rows shown then see, up to a million
+  rows, with a note when rows are left out (`orderby_of_a_field_follows_its_sort_by_column`,
+  `the_visual_sort_leaves_the_axis_order`, `calculations_see_the_rows_past_the_row_limit`).
+  [formats/visual-calculations.md](formats/visual-calculations.md#sort-and-row-limit-2026-12-13).
+- **Sorts, row limit and lookups seen in Desktop (2026-12-14**, branch
+  `feat/desktop-settle-readings`, Power BI Desktop 2.160.1233.0). On a synthetic project
+  (`cargo xtask oracle-gen settle`), 17 tables and matrices read from Desktop's page: a sort by a
+  measure leaves the walks on the grouping column ascending (BIcraft agreed); a sort by a grouping
+  column orders the walks without `ORDERBY` (F to A; a table of Group and Region sorted by Region
+  walks the regions across the groups), which BIcraft now follows (`Matrix::walk_order`);
+  `ORDERBY` of a column with a sort-by column orders by the column's own values (month names
+  alphabetically), which BIcraft now does, the axis keeping the sort-by order; calculations see
+  every row past the row limit, and `LOOKUP`/`LOOKUPWITHTOTALS` on a matrix with subtotals give
+  what BIcraft gives (both agreed). The cells are in
+  `crates/engine/tests/visual_calculations/desktop_shown.json`, checked by
+  `calculations_match_what_desktop_shows`; `orderby_of_a_field_orders_by_its_values_not_its_sort_by_column`
+  replaces the earlier sort-by test.
+  [formats/visual-calculations.md](formats/visual-calculations.md#sort-and-row-limit-2026-12-13).
+- **Resets, multi-axis navigation and hidden grouping fields (2026-12-13**, branch
+  `feat/desktop-resets-load-options`, Power BI Desktop 2.160.1233.0, Store). A synthetic report
+  (`cargo xtask oracle-gen viscalc`, model `tests/visual_calculations/resets.bim`): ranks and row
+  numbers under every reset form, running sums and moving averages with relative resets on a
+  matrix with two row levels and one column level, `COLLAPSE`/`EXPAND` over `ROWS COLUMNS`, and a
+  column chart with small multiples; each calculation's query run on Desktop's engine
+  (`replay.ps1 -Queries`). Every reset without `ORDERBY` or `PARTITIONBY` is accepted, every one
+  with them refused (18 refused calculations recorded). Two rules changed: a reset over several
+  axes counts the levels of the axes' one hierarchy, the last axis outermost, and a relative reset
+  skips the levels the cell is at the total of; `COLLAPSE`/`EXPAND` over several axes move each
+  axis by the levels given. 670 cells differed before, none now (3,888 agree). A matrix whose row
+  or column grouping field is hidden is drawn by Desktop as if it were not hidden; the preview now
+  keeps those columns (`calculations_match_the_engine`,
+  `a_matrix_draws_its_hidden_grouping_fields`).
+  [formats/visual-calculations.md](formats/visual-calculations.md#resets-and-hidden-fields-2026-12-13).
+- **Large visuals (2026-12-13**, branch `feat/g71-linear-windows`). A window function's partitions
+  are found and ordered once per level and call (they were found and sorted again for every cell,
+  so a running sum on more than about 4,500 rows gave the visit cap's reason), ranks read from
+  the order, sums kept running along each partition, `EXPAND`'s children indexed once:
+  `RUNNINGSUM`, `MOVINGAVERAGE`, `PREVIOUS`, `NEXT`, `FIRST`, `LAST`, `OFFSET`, `INDEX`, `RANK`,
+  `ROWNUMBER`, `RANGE`, `WINDOW` (with `SUM`, `AVERAGE`, `COUNT`, their X forms and `COUNTROWS`)
+  and `COLLAPSE`/`EXPAND` now take linear time (n log n with the ordering) up to the matrix's
+  million rows; the cap is 64 million visits per calculation. A matrix's subtotal levels hold
+  their rows past the row limit too (`window_functions_walk_a_hundred_thousand_rows`,
+  `subtotal_levels_hold_the_rows_past_the_row_limit`).
+  [formats/visual-calculations.md](formats/visual-calculations.md).
 - **Left.** Desktop's own rendering of the recorded charts was not compared value by value (the
   values come from the engine with the query form Desktop sends, BIcraft's form adding totals the
-  visual does not show). An error fails only the calculation in BIcraft, where Desktop shows the
-  whole visual in error; a chart with a legend and a second value draws in BIcraft where Desktop
-  shows an error; the documentation does not say what one cell's error does, so this follows the
-  engine's refused queries only. `RANK`/`ROWNUMBER` with a reset are not recorded (Learn's rules
-  are followed: one at or above an absolute reset's level, no `ORDERBY` or `PARTITIONBY` with a
-  reset); the relative-reset rule is
-  read from a one-axis matrix and charts (several axes not recorded); the sort-by order is not
-  applied to `ORDERBY` of a field; the axis order ignores the visual's own sort (by value); rows
-  beyond the visual's row limit are not in the matrix. `INFERRED` reads functional dependence from
+  visual does not show). The app's live canvas shows the data marker as the renderer does only
+  where it draws through `bicraft-render`; the edit window still shows the failing calculation's
+  reason under the formula bar. A visual sorted by several fields, or by a column-axis field, was
+  not observed (with "Show value as" the calculations see only the rows shown). Still visited
+  cell by cell, so capped on large visuals:
+  `LOOKUP`/`LOOKUPWITHTOTALS` (each scans its level), `MIN`/`MAX`/`COUNTA` over a wide window, an
+  `ORDERBY` expression under `VAR`; a window of more than 1,024 cells not starting at its
+  partition's first cell is summed as a difference of running sums (last bits may differ). `INFERRED` reads functional dependence from
   the visual matrix's values along the supplied fields' axes, not from the model (agrees on the
-  recorded cases). `COLLAPSE`/`EXPAND` over several axes (`ROWS ROWPAGES`) take levels off the
-  last-named axis first (BIcraft's reading). Not evaluated (the column stays empty with its
+  recorded cases). Not evaluated (the column stays empty with its
   reason): a model table as a window function's relation, other DAX functions. The `queryRef`
-  written for a calculation is its name (Desktop's choice is not documented). Hiding a matrix's
-  row or column grouping field is drawn by dropping its column only (not compared with Desktop).
+  written for a calculation is its name (Desktop's choice is not documented). Desktop draws the
+  calculations' values with two decimals under a measure formatted `0.##` (seen 2026-12-13, not
+  compared with BIcraft's display).
   The live preview is not compared with Desktop's edit mode; fields dragged from the report's Data
   pane (rather than the window's list) are not taken.
 - **Effort.** M (LOOKUP and the window functions over the matrix: M).
@@ -3022,12 +3582,21 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   red), `pages_are_drawn_in_high_contrast` (view, seen red), `a_contrast_change_while_running_is_followed`
   (ui), `a_change_is_given_once_with_a_repaint` and `the_portal_asks_with_one` (desktop),
   `export_to_pdf_picks_pages_and_writes_the_file` (ui, the new box).
+- **Done (2026-12-12): `bicraft-cli serve`'s viewer and the page's chrome.** `GET
+  …/view/api/contrast/<page>?v=<view>` draws the page of that view's own snapshot in high contrast
+  (`bicraft_view::draw_page`), its image served to that view only at `api/asset/<id>`; the HTML
+  page's CSS applies the egui app's high-contrast tokens under `prefers-contrast: more` (unless
+  the button is off) and while the button is on, and system colours under `forced-colors: active`,
+  with visible focus rings ([view-snapshot.md](view-snapshot.md) "High contrast"). Tests:
+  `a_views_page_is_drawn_in_high_contrast` (mcp), `high_contrast_follows_the_system_with_the_apps_palette`
+  and `high_contrast_tokens_meet_the_contrast_ratios` (view), each seen red.
 - **Left.** The built-in themes have not been opened in Desktop. The report palette is BIcraft's
   colour mapping (close hues share a colour, images unchanged), not compared with Power BI's
   high-contrast rendering. The Linux portal reader was compile-checked on Windows (zbus builds
-  there) but not run against a Linux desktop's portal. `bicraft-cli serve`'s viewer has no
-  contrast route yet: its page says so and draws as usual. `report.print` has no high-contrast
-  option.
+  there) but not run against a Linux desktop's portal. The HTML page's high-contrast chrome was
+  not looked at in a browser (static CSS checks only), and its boxes drawn by the page itself
+  (wireframe mode, or when the drawing fails) keep the report's colours. `report.print` has no
+  high-contrast option.
 - **Effort.** S.
 
 ### G74. Web viewer regression checks left (2026-11-19)
@@ -3462,10 +4031,17 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   {functions?}`, the "Update model: Add new function" / "Overwrite function" lens), tested in
   `crates/engine/tests/model/udf_tests.rs`, `apply_define_tests.rs` and
   `crates/ui/src/tests/dax_query_ui_tests.rs`.
-- **Left.** No Quick queries on a function; the argument-kind checks cover scalar versus table
-  only (not `ColumnRef`/`MeasureRef` targets). Not checked in Desktop (Desktop's Update model lens
-  over a `DEFINE FUNCTION` not compared).
-- **Effort.** M (the reference kinds), S (Quick queries, a Desktop round).
+  2026-12-12: reference parameters: a `ColumnRef`, `MeasureRef`, `TableRef` or `CalendarRef`
+  argument must be a column, measure, table name or model calendar written as such, `AnyRef` any
+  of them; the binder refuses any other argument (an expression, a call, a value, another kind)
+  with `argument-type` naming the parameter, what it takes and what it got (`udf::check_call`);
+  the arguments are inlined as written, so `CALCULATE`, `ALL`, `VALUES`, `SUMMARIZECOLUMNS` and
+  `t[C]` in the body act on the real objects (evaluated against hand-written measures in
+  `udf_tests.rs`); ref-typed signatures round-trip through TMDL, TMSL and PBIX as written.
+- **Left.** No Quick queries on a function. Not checked in Desktop: the reference-argument rules
+  (Learn gives none: BIcraft checks at the call even when the body leaves the parameter unused)
+  and the Update model lens over a `DEFINE FUNCTION`.
+- **Effort.** S (Quick queries, a Desktop round).
 
 ### G98. TMDL view left (2026-11-20)
 
@@ -3820,14 +4396,22 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   the row (`a_sparkline_point_shows_its_x_and_value`).
 - **Not done, with the reason.** A Y scale shared across rows: no property for it in the public
   schemas BIcraft reads (`SparklineData` in `semanticQuery` 1.0.0–1.4.0, the theme schema's
-  `sparklines`), so none is written or read. `ApplyCalculationGroupTo`: the preview applies a
-  calculation item to each point (`Point`); what `Sparkline` changes in the values is neither
-  documented nor observed in Desktop, so it is written and read, not evaluated
-  ([formats/sparklines.md](formats/sparklines.md) "Drawing").
-- **Left.** When a row has more than 52 points the first 52 are kept (Desktop's choice is not
-  documented); a text X axis and a column sparkline still spread their points evenly over the
-  cell (Desktop not looked at for either); Desktop's point tooltip not compared;
-  `ApplyCalculationGroupTo: "Sparkline"` needs a Desktop observation to be evaluated.
+  `sparklines`), so none is written or read.
+- **Seen in Desktop 2.160.1233.0 and fixed (2026-12-13**, branch
+  `feat/desktop-charts-observations`, synthetic report `cargo xtask oracle-gen charts`). Past 53
+  X values in the whole visual Desktop keeps 53, evenly spaced and the same in every row and the
+  total; the preview now does so (`past_52_points_the_visuals_x_values_are_sampled_evenly`; it
+  kept each row's first 52). A text X axis places each row's points on the visual's X values
+  (a row with c, d, e sits where c, d, e stand among a to h), and column sparklines span the cell
+  with columns 0.8 of a slot wide (1.6 px at least) at their X places; bicraft_render does so
+  (`text_and_column_sparklines_share_the_visuals_x_values`; it spread each row over its cell).
+  With a calculation item selected, `ApplyCalculationGroupTo: "Point"` draws the item per point,
+  while `"Sparkline"` or no value puts the whole visual in error; the preview marks it
+  `data.error {kind: sparkline_calculation_group}` and the renderer draws its error state in
+  BIcraft's own words (`a_calculation_group_over_whole_sparklines_puts_the_visual_in_error`).
+  [formats/sparklines.md](formats/sparklines.md) "Seen in Desktop (2.160.1233.0, 2026-12-13)".
+- **Left.** Desktop's point tooltip not compared: hovering a point through the DevTools port
+  showed only accessibility hints, no tooltip.
 - **Statistics, Parse, the editors' tools, Options (2026-11-30).** `query.apply_step` gains
   `statistics {op, columns, add?, name?}` (sum, minimum, maximum, median, average, standard
   deviation, count of values, count of distinct values with the M reference's `List.*`
@@ -3867,8 +4451,9 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   `every_listed_currency_and_date_round_trips`.
 - **Left (Desktop UI groups).** Parse › XML: the M evaluator has no `Xml.Tables` (the menu shows
   XML greyed with the reason); Desktop's own TMDL Format layout not compared with BIcraft's
-  writer's; BIcraft does not apply relationships on load or parallel loading (auto date/time and
-  privacy levels are, below), and the Build pane does not enforce discourage
+  writer's (typing into Desktop's TMDL view did not register, 2026-12-13); parallel loading and
+  the relationships on load are applied by a project's refresh only (below), and the Build pane
+  does not enforce discourage
   implicit measures; the currency and date entries beyond Desktop's `$`, `€` and named dates
   were not opened in Desktop's card (it may show them as Custom); the Statistics step names and M
   (`Calculated Sum`, `Inserted Maximum`, `List.NonNullCount(List.Distinct(…))`) were not compared
@@ -3900,14 +4485,128 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
   a measure that reads the variation's Day, QuarterNo and Year shows the value BIcraft computes.
   The Options page's Privacy text said the levels were not applied: the firewall (G46) has applied
   them since 2026-11; the text now says so. Test:
-  `auto_date_time_gives_each_date_column_its_hidden_date_table`. Left: Desktop's
-  `DateTableTemplate_` table is not written; a column that leaves the rules keeps its table; a
-  schema refresh that retypes a column adds no table until the next edit. Relationships on load
-  (import from sources, update on refresh, autodetect after load): a PBIP keeps them in
-  `.pbi/editorSettings.json` (seen in a Desktop-saved project of the corpus), but where a PBIX
-  keeps "Autodetect new relationships" was not observed (its `Settings` part holds only
-  `TypeDetectionEnabled` and `RelationshipImportEnabled` in the files Desktop saved), and
-  BIcraft's PBIP writer carries no `.pbi` file: both need a Desktop observation first.
+  `auto_date_time_gives_each_date_column_its_hidden_date_table`. Left (Desktop's template table written since 2026-12-13, below): a column that
+  leaves the rules keeps its table; a schema refresh that retypes a column adds no table until the next edit.
+- **Relationships on load (2026-12-12).** A PBIP's `.pbi/editorSettings.json` (Microsoft's
+  schema `item/semanticModel/editorSettings` 1.0.0, vendored under `crates/pbip/schemas/` for
+  tests) is read at `file.open` (`bicraft_pbip::read_editor_settings`,
+  `crates/engine/src/editor_settings.rs`), kept with its unknown properties, and written back on
+  save only when an option changed (else the file keeps its bytes; a project without it gets
+  none). `model.set {relationship_import, relationship_refresh, autodetect_relationships}` sets
+  them, undone with the model; the snapshot's model carries the three (null when not set), and
+  File › Options › Data load shows them as checkboxes. Autodetect after load is applied:
+  `model.refresh` on a project runs `relationship.autodetect`'s rules for the tables it loads for
+  the first time (not in the previous `bicraft-data.bin`) and adds the candidates in the refresh's
+  undo step (`new_tables`, `autodetected.added`); off or absent, nothing changes
+  ([formats/pbip.md](formats/pbip.md#editor-settings-pbieditorsettingsjson-g106)). Tests:
+  `editor_settings_keep_unknown_properties_and_their_bytes`,
+  `a_refresh_autodetects_the_relationships_of_new_tables_when_the_option_is_on`,
+  `a_refresh_adds_no_relationship_when_the_option_is_off`, `the_names_bicraft_writes_are_the_schemas`.
+  Left: import from sources and update on refresh, applied since (below); a PBIX refresh does not
+  autodetect (its `Settings` part is read and written since 2026-12-13, below); a project read
+  from Desktop's `cache.abf` without a BIcraft snapshot gives no new tables (the cache's tables are
+  not listed); which tables Desktop counts as new was not observed.
+- **Load options and the template date table (2026-12-13**, branch
+  `feat/desktop-resets-load-options`, Power BI Desktop 2.160.1233.0, Store). Seen on synthetic
+  PBIX and PBIP files saved after each change of File › Options › Current file › Data load: a
+  PBIX keeps the relationship options in its `Settings` part (`QueriesSettings`
+  `RelationshipImportEnabled` and `RelationshipRefreshEnabled`, absent = off;
+  `ReportSettings.IsRelationshipAutodetectionEnabled`, absent = on), parallel loading "One" as
+  `ReportSettings.IsParallelQueryLoadingEnabled: false` plus `maxParallelismPerRefresh: 1` on the
+  model, "Custom" as the model property alone; a PBIP's `.pbi/editorSettings.json` holds only the
+  options that are on (an absent property reads as off when the file exists; with no file,
+  Desktop's defaults). So a file BIcraft started with only the changed option turned type
+  detection and parallel loading off in Desktop. Now a PBIX's `Settings` part is read at
+  `file.open`, changed by `model.set`'s relationship options and written by `file.save` and a
+  save as PBIX (the other keys, the encoding and the compression kept), and turned into the
+  project's form on a save as PBIP; a new project file starts with Desktop's defaults
+  (`crates/engine/src/editor_settings.rs`). Auto date/time now writes Desktop's shape: one
+  private `DateTableTemplate_<guid>` per model, removed with the local tables, and in every date
+  table Desktop's format strings, `SummarizationSetBy` and `TemplateId` annotations and partition
+  text (`crates/engine/src/auto_date.rs`). Tests:
+  `a_new_project_file_holds_the_defaults_desktop_writes`,
+  `a_pbix_keeps_its_relationship_options_in_its_settings_part`,
+  `auto_date_time_writes_desktops_template_table_and_column_shape`
+  ([formats/pbip.md](formats/pbip.md#editor-settings-pbieditorsettingsjson-g106),
+  [formats/dax-functions.md](formats/dax-functions.md#auto-datetime-applied-g106)). Not
+  observed: the TMDL Format comparison (text typed into Desktop's TMDL view through the DevTools
+  protocol, the clipboard and key events did not register, so no script could be formatted
+  there) and the Data format card's currency and date lists (not reached in this session). Left: a
+  project saved as a PBIX gets the writer's default `Settings` part (its options reach the part at
+  the next `file.save`). `model.set {parallel_loading: 1}` also turns `parallelQueryLoading` off
+  in the editor settings (a PBIX's `IsParallelQueryLoadingEnabled: false`), as Desktop writes "One".
+- **Relationships from the sources and parallel loading applied (2026-12-13).** A project's
+  `model.refresh` applies the other two relationship options (`crates/engine/src/relationship_source.rs`):
+  with `relationship_import` on, the foreign keys SQL Server, PostgreSQL and MySQL catalogs hold
+  among the import tables (read as `Tables.GetRelationships` reads them, the queries evaluated
+  together by `bicraft_data::m::source_keys`, which passes over what it cannot read instead of
+  failing) become many-to-one relationships when a new table is at one end; with
+  `relationship_refresh` on, a later refresh deletes a relationship imported so whose column no
+  longer starts a key and moves its one side when the key now references another column; the
+  imported ones are recorded in the data snapshot's notes, so relationships the user made are never
+  touched; composite keys, unloaded key columns and tables already related are passed over with why
+  (`source_relationships`). Parallel loading: the import tables of a project's refresh load on a
+  bounded pool (`crates/engine/src/refresh_parallel.rs`), at most the model's
+  `maxParallelismPerRefresh` (`model.set {parallel_loading}`: 0 default, the cores up to 8; 1 one
+  at a time; up to 64), results and errors in model order, a panic in a load becoming that table's
+  error; one at a time while a Databricks or Snowflake connector logs statements. File › Options ›
+  Data load shows Parallel loading of tables as Default, One table at a time or Custom with the most
+  tables at once (EN, FR) and the two relationship notes say what a refresh does
+  ([formats/pbip.md](formats/pbip.md#editor-settings-pbieditorsettingsjson-g106)). Tests:
+  `first_load_imports_a_sources_foreign_key_only_with_the_option_on`,
+  `a_refresh_updates_or_deletes_imported_relationships_only_with_the_option_on`,
+  `a_parallel_refresh_gives_the_serial_model_and_its_errors_in_order`,
+  `results_keep_the_jobs_order_and_a_panic_is_an_error`, and the Options page test
+  `data_load_privacy_and_model_pages_run_their_commands`. Left: `source.load` (Get data's Load) imports no
+  relationship (only a refresh does); Desktop's own rules (which tables count as first loaded,
+  whether an update adds keys that appear later) were not observed (where it keeps parallel
+  loading was, above);
+  keys are read only from queries that name `Sql.Database`, `PostgreSQL.Database` or
+  `MySQL.Database` (in the table's query or a shared one).
+- **Seen in Desktop (2026-12-14**, branch `feat/desktop-settle-readings`, Power BI Desktop
+  2.160.1233.0). Four synthetic projects of two `#table` queries that autodetect relates, opened,
+  refreshed and saved: with autodetect on, without a data cache, Desktop's refresh added no
+  relationship; nor when BIcraft had added a third related table to the TMDL of a project Desktop
+  had loaded. Desktop writes `editorSettings.json` with `version` "1.0" instead of `$schema` and
+  only its true options (a false one is dropped, so absent is false), and gives a project without
+  the file five options on (autodetect, parallel loading, type detection, relationship import,
+  name-conflict notice) ([formats/pbip.md](formats/pbip.md#editor-settings-pbieditorsettingsjson-g106)).
+  Left: BIcraft's `model.refresh` still autodetects for tables first loaded into its own snapshot,
+  so it disagrees with Desktop on a project without a snapshot; Desktop's autodetect presumably
+  belongs to loading a new query (Get data, Close & Apply; not observed), so it would move to the
+  commands that add a table, a change to `editor_settings.rs` left for its own lot. Import from sources and update on refresh
+  were not reachable: they need a SQL Server, PostgreSQL or MySQL service with foreign keys, and
+  none runs on the observation machine.
+- **A PBIX refresh applies them too (2026-12-13).** `model.refresh` on a PBIX loads its import
+  tables up to `maxParallelismPerRefresh` at once (`crates/engine/src/pbix_struct.rs`,
+  `load_in_parallel`: each over its own copy of the model, results and errors taken in model order,
+  a panic that table's error), so it writes the bytes a serial refresh writes; the tables loading
+  at once reserve their rows in the refresh's one memory budget under a lock, so the total stays
+  within `BICRAFT_MEMORY_LIMIT` and a table that would exceed it fails alone with its reason while
+  the others load. The two relationship options from the sources apply as on a project
+  (`refresh_pbix.rs`, `source_relationships`; the result's `new_tables`, `parallel_loads`,
+  `source_relationships`): a PBIX lists no earlier loads, so the tables loaded for the first time
+  are those the file held no rows for; the relationships added, moved or deleted are written into
+  the file with the rows, only between tables the refresh writes again (a table written again
+  stores its key column as a relationship's "one" side needs; a relationship added after the
+  refresh, as a session edit, was refused at `file.save` for a value-encoded key, seen while
+  writing the test), and recorded in the model annotation `BIcraft_SourceRelationships` instead
+  of the data snapshot's notes. The options come from the PBIX's `Settings` part as
+  opened or changed by `model.set` (`editor_settings::get`, the one place a refresh reads them).
+  Changed and not saved, they count as unsaved edits for saving and closing, yet a refresh right
+  after applies them without refusing (as Desktop applies them at the next refresh), and they stay
+  unsaved until `file.save` writes them; a model edit beside them is still refused
+  (`Session::options_only`, `model_props::unsaved_options_only`)
+  ([formats/pbip.md](formats/pbip.md#editor-settings-pbieditorsettingsjson-g106)). Tests:
+  `a_pbix_refresh_imports_a_sources_foreign_key_only_with_the_option_on`,
+  `a_parallel_pbix_load_writes_the_serial_bytes`,
+  `a_pbix_table_over_the_shared_memory_budget_fails_alone`,
+  `a_panic_while_a_pbix_table_loads_is_that_tables_error`,
+  `a_pbix_refresh_reads_the_import_option_from_its_settings_part`,
+  `a_pbix_refresh_runs_with_unsaved_options_but_not_with_unsaved_model_edits`. Left: Autodetect after load on a PBIX
+  (it needs the loaded rows, so it would run after the file is written, and its relationships
+  could then be refused at `file.save` when their "one" column is value-encoded; the refresh warns
+  instead); a relationship whose tables are not both refreshed is passed over; Desktop's own count of first-loaded tables in a PBIX.
 - **Effort.** S.
 
 ### G111. BIcraft visuals built in left (2026-11-23)
@@ -4378,7 +5077,7 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
 
 ### G141. DirectQuery rows read back (2026-12-02)
 
-- **Status.** Open; partly fixed on 2026-12-02, 2026-12-03, 2026-12-08, 2026-12-09 and 2026-12-10. A DirectQuery table visual whose
+- **Status.** Open; partly fixed on 2026-12-02, 2026-12-03, 2026-12-08, 2026-12-09, 2026-12-10, 2026-12-12 and 2026-12-13. A DirectQuery table visual whose
   measure is not sent to the source (`SUMX`) reads the fact's rows back: 22.2 s and 2.71 GB at
   10 M rows from PostgreSQL (8.0 M rows after the filter), against 1.58 s when the sum is sent as
   a `GROUP BY` (measured, [benchmarks.md](benchmarks.md#recent-features-2026-12-02)).
@@ -4566,13 +5265,256 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     (a division by a blank over the table, in a `FILTER` and in an `IF` branch, a Currency past
     the double's exact range, a product past 2^52), and the binder's and `bicraft_data::connect`
     unit tests. Against the fake servers only; not measured.
+  - 2026-12-12: `RELATED` through two many-to-one relationships (fact → middle table →
+    dimension, e.g. `SUMX(Sales, Sales[Qty] * RELATED(Category[Rate]))` over Sales → Product →
+    Category) is sent on the five sources: the middle table is joined first and the dimension
+    on its joined column (`Dim::via`, `two_hops`; a `LEFT JOIN … ON` the first join's column),
+    so a missing middle or outer row reads a blank as in DAX. Only when each step is a
+    relationship one hop accepts, no relationship (active or not) links the fact and the
+    dimension, and one middle table only links them; otherwise the rows. And a row whose value
+    is a value divided by a blank or 0 (DAX's +∞, -∞, NaN for 0 / 0) no longer takes the visual
+    to the rows where that quotient is the row's value (the iterator's value, an `IF` /
+    `SWITCH` branch or `DIVIDE` alternate, negated or not), its dividend a whole number or a
+    double and its divisor a whole number whose 0 is +0: the grouped query counts those rows by
+    the dividend's sign (`row::Resolved`) and the measure on the groups gives the evaluator's
+    `SUMX`, `AVERAGEX`, `COUNTX`, `MINX`, `MAXX` from the counts and the other rows' aggregate
+    (`agg::infinite`); no source computes an infinity (SQL Server and MySQL have none)
+    ([model-objects.md](formats/model-objects.md) "Iterators sent to the source", *Infinities*).
+    `DIVIDE`, with or without an alternate, already gave DAX's blank or alternate. Tests
+    `<source>_related_columns_through_two_relationships_are_sent_in_the_group_by` and
+    `<source>_rows_divided_by_a_blank_or_0_are_counted_in_the_group_by` for the five sources
+    (the fake SQL evaluator over a Category table, missing for two products; nine measures of
+    infinities over the table, in a `FILTER`, an `IF`, a `SWITCH`, negated, counted, minimum and
+    maximum; on PostgreSQL and SQL Server each also alone, since a blank group drops its row
+    and an infinite one keeps it: the visual's JSON writes both as null), `hostile_hops` (each
+    step both-direction, many-to-many, inactive, and an inactive direct relationship) and
+    `iterators_of_infinities_are_computed_from_their_counts` (the evaluator's iterators over
+    rows with infinities against `infinite`, as text); seen red with `two_hops` off, with the
+    counts off, and with `infinite` returning the other rows' value. Against the fake servers
+    only; not measured.
+  - 2026-12-12: `RELATED` through any chain of up to 5 many-to-one relationships (fact → `m1` →
+    … → `d`, e.g. Sales → Product → Category → Segment) is sent on the five sources, each table
+    joined after the one before it on that table's joined column, so a missing row at any step
+    reads a blank. A path search replaces `two_hops` (`chain`, `MAX_HOPS`): a breadth-first walk
+    over the relationships one hop accepts, then the path is kept only when no relationship but
+    its own, active or not and in either direction, links each step's two tables through the
+    rest of the model (`linked_around`), so a second path of any length keeps the rows; the
+    two-hop refusals are the same cases, plus a longer second path the two-hop rule did not
+    look for. Tests `<source>_related_columns_through_three_relationships_are_sent_in_the_group_by`
+    for the five sources (the fake SQL evaluator over a Segment table reached through Category;
+    five measures: a product, a sum, a condition, a division, beside a Category column; values
+    equal to the rows', the third join's left key the second join's column) and, on PostgreSQL
+    and SQL Server, `hostile_hops3` (the third step both-direction, many-to-many, inactive, and
+    an inactive Sales → Category relationship making a two-step path beside the chain of three);
+    seen red with the chain search capped at two steps (the five three-hop tests fail, the two-hop
+    ones pass) and with the uniqueness check off (the ambiguous cases of `hostile_hops3` and of
+    the two-hop `hostile_hops` send the grouped query); the two-hop tests unchanged and green. Against the fake servers only; not measured.
+  - 2026-12-12: `IF` / `SWITCH` branches and `DIVIDE` alternates mixing a Currency with a whole
+    number or a double are sent on the five sources where they are the row's value, for `SUMX`,
+    `AVERAGEX` and `COUNTX`. The evaluator (`iterate_agg`) sums or averages a group as a Currency
+    (exact, an average rounded to 4 places) only when every value is a Currency, and as doubles
+    otherwise; the row expression is now bound twice (`row::Binder::join`, `Bound::cur`): every
+    row as a double (a Currency branch as its ten-thousandths over 10 000, guarded) and the
+    Currency rows alone (other branches blank), and the measure on the groups picks the Currency
+    aggregate where the two counts are equal, else the double one (`preview_dq_agg.rs`)
+    ([model-objects.md](formats/model-objects.md) "Iterators sent to the source", *Mixed kinds*).
+    Rounded Currency branches (a Currency by a double, a Currency quotient) are among them. Tests
+    `<source>_iterators_mixing_currency_with_other_kinds_are_sent_in_the_group_by` for the five
+    sources (nine measures: `IF` of a Currency with a double, with a whole constant, with a
+    rounded product; `DIVIDE` with a Currency alternate and with a Currency quotient beside a
+    whole alternate; nested `IF`s; a `SWITCH` with a rounded quotient arm; under a `FILTER`;
+    `COUNTX`; groups and categories of Currency values only, whose averages round), the binder's
+    `branches_mixing_a_currency_are_bound_as_doubles_and_as_the_currency_rows`, and
+    `postgresql_iterators_the_source_would_not_compute_as_dax_read_the_rows` (a mix within a
+    part, negated, in `MINX`); seen red with mixing turned off in `join` (the five and the
+    binder's), with the groups' measure always taking the double aggregate (the five: rounded
+    averages differ), and with negated mixes and `MINX` of a mix let through (the kept test).
+    Against the fake servers only; not measured.
+  - 2026-12-12: text conditions in iterators (`FILTER(Sales, Sales[Region] = "east")`, `IF(t[c]
+    <> "West", …)`, `==`, `<`, `<=`, `>`, `>=`, `IN {"a", "b"}`, a text column of the fact against
+    text constants) are sent on PostgreSQL, Snowflake, Databricks and SQL Server, by the filters'
+    rule (G10) made exact: the column's distinct values are read with a folded grouping (which
+    folds only where the source compares the column exactly: PostgreSQL under `COLLATE "C"`, a
+    Snowflake text without a collation, a Databricks `UTF8_BINARY` string, a SQL Server `BIN` /
+    `BIN2` collation read from the column's collation flags; the collation comes with every
+    answer's column descriptions, so no separate query), each value is taken as the model stores
+    it and the evaluator's own comparison (`compares`) says whether the condition holds, and the
+    grouped query gets `c IN (…)` of the source's values that it keeps, or `NOT (c IS NOT NULL AND
+    c IN (…))` of those it drops when it keeps a blank (`Binder::texts_kept`, `RowCond::Texts`,
+    `RowSql::text` and `text_column`; Snowflake's and Databricks' texts are bound parameters, the
+    select list's first). A group of values the model stores as one that the condition does not
+    treat alike, a value stored empty answering otherwise than a blank, an empty or long list keep
+    the rows ([model-objects.md](formats/model-objects.md) "Iterators sent to the source", *Text
+    conditions*). Tests `<source>_iterators_of_text_conditions_are_sent_in_the_group_by` for
+    PostgreSQL, Snowflake, SQL Server and Databricks (six measures over a REGION column holding
+    `East`, `east`, `East ` (trailing space), `West`, `west`, `é`, `É`, `e` and a blank: `=`
+    matching the case variants and the trailing space but not `e` beside `é`, `<>` keeping the
+    blank, a strict `IN`, `==` in an `||`, an order with the column on the right; values equal to
+    the rows'), each also with a column the source does not compare exactly reading the rows
+    (Snowflake `en-ci`, SQL Server `Latin1_General_CI_AS`, Databricks `UTF8_LCASE`), and
+    `mysql_text_conditions_read_the_rows`; seen red with `texts_kept` off (the four sent tests
+    fail: the visuals read the rows) and with the collation gate open for text (`groupable`; the
+    four kept cases fail: the grouped query is sent). The fakes gained text values, `'…'` and
+    `N'…'` literals, `COLLATE` and a Snowflake column collation. Against the fake servers only;
+    not measured.
+  - 2026-12-13: text conditions on MySQL and on case- or accent-insensitive collations are sent.
+    MySQL's result descriptions give the connection's collation, so the connector reads each text
+    column's character set and collation from `information_schema.COLUMNS` (one query per table
+    and connector call, cached with its columns; a failure leaves the text uncompared,
+    `types::collated`): utf8mb4 `utf8mb4_0900_bin` / `utf8mb4_nopad_bin` compare exactly,
+    `utf8mb4_bin` up to trailing spaces. A column of a non-binary collation now carries the
+    binary collation its source documents as exact (`RemoteColumn::binary_collation`): SQL Server
+    `Latin1_General_100_BIN2` for `nchar` / `nvarchar` and Windows-1252 `char` / `varchar`
+    (`…_BIN2_UTF8` for UTF-8; other code pages keep the rows, `TypeInfo::binary_twin`), MySQL
+    `utf8mb4_bin` (utf8mb4 only), Snowflake `COLLATE(c, 'utf8')`, Databricks
+    `COLLATE UTF8_BINARY`; under DirectQuery's stored texts it folds as a group key and in a row
+    expression's text list, the connector writing the collation on the key in the select list and
+    the `GROUP BY` and on the list's column (`sql_text::key`, `key_item`, `Dialect::collate`), so
+    the distinct values come apart by case and the evaluator's comparison decides as for a binary
+    column; filters, joins and sorts never fold on it ([model-objects.md](formats/model-objects.md)
+    "Iterators sent to the source", *Text conditions*; [mysql.md](formats/mysql.md),
+    [tds.md](formats/tds.md), [data-sources.md](formats/data-sources.md) "DirectQuery's stored
+    texts"). A visual grouped by such a column is grouped at the source the same way (as a `BIN2`
+    column already was), the model merging the variants it stores as one. Tests: the
+    `<source>_iterators_of_text_conditions_are_sent_in_the_group_by` cases of SQL Server
+    `Latin1_General_CI_AS`, Snowflake `en-ci` and Databricks `UTF8_LCASE`, now sent with the rows'
+    values; `mysql_text_conditions_on_binary_collations_are_sent_in_the_group_by`,
+    `mysql_text_conditions_on_case_insensitive_collations_are_sent_under_a_binary_collation`,
+    `mysql_text_conditions_read_the_rows` (the collation query failing, a latin1 column);
+    `text_keys_of_a_case_insensitive_collation_are_grouped_under_its_binary_twin` (was
+    `…_read_the_rows`); `collated_text_groups_only_for_stored_text_and_never_filters` (data),
+    `non_binary_collations_group_under_their_binary_twin` (sqlserver),
+    `utf8mb4_collations_say_how_text_compares` (mysql) and the Snowflake and Databricks column
+    tests. The fakes gained a REGION collation that groups and compares case and accent variants as
+    one (and an explicit `COLLATE`, padded on MySQL and SQL Server) and MySQL's
+    `information_schema.COLUMNS`. Against the fake servers only; not measured.
+  - 2026-12-13: a visual's or slicer's text filter on such a column is sent in `WHERE` under the
+    same binary collation (`Pred::Collated`, written by `sql_text::predicate` on the column of an
+    `=`, `<>` or `IN`; `atom` in `m/remote.rs` builds it for stored texts only). The filter's
+    list is the one the filters already built (`text_condition`): every source value the
+    distinct-values read returns whose class the model's comparison keeps, so the model's
+    `East` sends `East`, `east` and `EAST` and the source keeps exactly the rows the model
+    keeps; a list past 1 000 values, or a failed distinct read, sends no condition and the filter
+    is applied locally. Joins and sorts keep refusing such a column (joins are on whole numbers,
+    text sorts never fold). Databricks' `UTF8_BINARY_RTRIM` (trailing spaces ignored,
+    Databricks "Collation", *RTRIM*) was taken as exact by the type text's `utf8_binary`; it is
+    now padded text like SQL Server's `BIN2` (folded only for stored texts, whose trailing
+    spaces the model drops), and only `UTF8_BINARY` itself, qualified or not, is exact
+    ([model-objects.md](formats/model-objects.md) "DirectQuery evaluation", *Filters sent*;
+    [data-sources.md](formats/data-sources.md) "DirectQuery's stored texts"). Tests
+    `<source>_visual_text_filters_on_a_case_insensitive_column_are_sent_under_a_binary_collation`
+    for SQL Server, MySQL, Snowflake and Databricks (a list `{"EAST"}` by group and `= "é"` as
+    totals: the values the model's comparison gives, `WHERE <collated REGION> IN (…)` with 2 or
+    3 source variants), seen red with `atom` not building the collated filter (the four visuals
+    read the rows); SQL Server's also with more than 1 000 variants and with the distinct read
+    failing, seen red with the list cut to 1 000 and with a failed read falling back to the
+    model's own spelling (the `east` row lost); `databricks_text_conditions_and_filters_on_a_trimming_binary_collation_are_sent`;
+    `collated_text_groups_and_filters_only_for_stored_text` (data, was `…_never_filters`, red
+    with `atom` unchanged); the Databricks `column_types` test, red with the old
+    `contains("utf8_binary")`. Against the fake servers only; not measured.
+  - 2026-12-13: text conditions on `RELATED` text columns (`FILTER(Sales,
+    RELATED(Product[Region]) = "east")`, `<>`, orders, `IN`, the column on either side), of a
+    dimension one join away or through a chain (the joins and refusals of the numeric `RELATED`:
+    same connection, each step a relationship the join follows, the only path), are sent on the
+    five sources as the fact's own are: the distinct values come from the dimension's source
+    (under its explicit binary collation when it has one), the evaluator's comparison picks them,
+    and the list stands on the dimension's joined column (`Binder::text_column` returns the
+    column's table, `texts_kept` lists on `related`'s column, the `texts` callback reads the
+    dimension's values). A fact row without a dimension row reads a NULL there, which the list
+    takes as DAX's blank. Two text columns compared with each other keep the rows: DAX compares
+    the stored values lowered (`"East" = "east"`), no source compares two columns that way, and a
+    binary comparison is exact only on data without case variants, under one collation on both
+    sides ([model-objects.md](formats/model-objects.md) "Iterators sent to the source", *Text
+    conditions*). Tests `<source>_related_text_conditions_are_sent_in_the_group_by` for the five
+    sources (Product[REGION] holding `east`, `East ` and `É`, Category[REGION] through Product
+    holding `é` beside an unused `e`; six measures: `= "EAST"`, `= "é"`, `<>` keeping the blank of
+    a missing product, a strict `IN`, the chain with the constant on the left, beside a Sales
+    condition; values equal to the rows', lists on the joined columns, each also on a
+    case-insensitive collation; on PostgreSQL and SQL Server a relationship the join does not
+    follow and an ambiguous path read the rows; three two-column measures read the rows), seen red
+    with `RELATED` refused in `text_column` (the five fail: the visuals read the rows), with two
+    columns let through (the five fail: grouped statements read REGION) and with the chain's
+    uniqueness check off (PostgreSQL and SQL Server fail: the ambiguous path sends the grouped
+    query). The fakes' Product and Category gained a REGION column, compared under the same
+    collation as Sales'. Against the fake servers only; not measured.
+  - 2026-12-13: two text columns compared with each other (`FILTER(Sales, Sales[REGION] =
+    RELATED(Product[REGION]))`, two `RELATED` ones, `=`, `==`, `<>`, `<`, `<=`, `>`, `>=`, under
+    `NOT`) are sent on the five sources as a comparison of two whole numbers, each column's rank:
+    both columns' distinct values are read as for one column (only where the source compares
+    them exactly, under the explicit binary collation when they need one), taken as the model
+    stores them and put in classes by the evaluator's own equality, so `East`, `east` and `East `
+    are one; a class's rank is its number (`=`, `==`, `<>`; the classes one column lacks share a
+    rank) or the count of classes below it by the evaluator's `<` (orders; runs held by one column
+    only share one); each column's rank is a `CASE` of lists of its own values, the blank's rank
+    for a NULL (`if [a] <> null then … else r`, the largest class the inner else, when that is
+    shorter), and the ranks are kept only when they give the evaluator's answer for every pair of
+    the two columns' values, the blank on each side included (`Binder::texts_compared`, `ranked`,
+    `ordered_ranks`). No source ever compares the two columns with each other, so no collation
+    conflict arises. A text column may now be tested for null in a row condition
+    (`RowCond::NotNull` of a text column, `IS NOT NULL`). Ranks past the 32 parts of a row
+    expression keep the rows ([model-objects.md](formats/model-objects.md) "Iterators sent to the
+    source", *Text conditions*). Tests `<source>_two_text_columns_compared_are_sent_in_the_group_by`
+    for the five sources (eight measures: Sales[REGION] against Product[REGION], `East` equal to
+    `east` and `é` to `É`, a blank equal to a blank; Category[REGION] against Product[REGION] with
+    every operator and the column on either side, a missing category's blank below every text; a
+    `NOT`; values equal to the rows', each also on a case-insensitive column under its binary
+    collation; Sales[REGION] compared with itself, past the cap, reads the rows; MySQL latin1
+    columns read the rows) and the row SQL unit test (a text column's `IS NOT NULL`); seen red
+    with the two-column comparison refused in `cond_in` (the five: the visuals read the rows),
+    with `NotNull` of a text column invalid (the unit test, and the five: the rank form does not
+    fold) and with the cap raised to 64 (the five: the past-cap visual is sent). Against the fake
+    servers only; not measured.
+  - 2026-12-13: text conditions and visual or slicer text filters that keep or drop more values
+    than a list holds are still sent when they can be written in few parts. A condition sends
+    whichever side is shorter as a list (the values where it holds, or those where it does not
+    behind `c IS NOT NULL` / `OR c IS NULL` as the blank's answer needs), and when no list fits
+    the row expression, either side as its runs in the source's order: ranges `(c >= 'first'
+    AND c <= 'last')` under the column's binary collation, single values `=` or one `IN`, behind
+    `c IS NOT NULL` (`RowCond::TextCmp`, valid only behind that test; `text_set` in
+    `preview_dq_row.rs`). A filter sends its list (at most 1 000), else the values it drops
+    (`c <> 'v' AND …`, at most 100, which now also sends filters that keep blanks), else at most
+    64 runs (`Pred::Or`, order comparisons of text in `atom`). The runs are found in code-point
+    order and sent only when each is exactly a run in every order the source may use
+    (`preview_dq_runs.rs`: code points, UTF-16 code units, Windows-1252 bytes, plain and padded
+    with spaces, code points trimmed): SQL Server's `BIN2` orders Unicode data by code point
+    (Microsoft Learn "Collation and Unicode support") but a collation without supplementary
+    character support may order characters past U+FFFF as their surrogate code units, and pads
+    with spaces; BIcraft does not need to know which. `Source::folds_text_order` says which
+    sources order texts so (PostgreSQL, Vertica, MySQL, SQL Server, Snowflake, Databricks; not
+    Amazon Redshift) ([model-objects.md](formats/model-objects.md) "Iterators sent to the
+    source", *Text conditions*; *Filters sent*). Tests
+    `<source>_text_conditions_past_a_list_are_sent_as_the_values_dropped_or_as_ranges` and
+    `<source>_visual_text_filters_past_a_list_are_sent_as_ranges_or_the_values_dropped` for
+    PostgreSQL, MySQL and SQL Server (the fakes' Sales[REGION] also holding 1 296 generated
+    four-letter texts in their case variants, an empty text and two spaces; values equal to the
+    rows'), `runs_cut_by_another_order_are_refused`, the row SQL unit test (a range only behind
+    `IS NOT NULL`); the SQL Server filter test with more than 1 000 variants now also checks
+    that no range is sent (its trailing control characters order differently when trimmed).
+    The fakes gained an interner for texts and order comparisons of texts under their collation.
+    Against the fake servers only; not measured.
 - **Left.**
-  - Iterators the fold does not take still read the rows: text conditions (DAX's
-    case-insensitive, accent-sensitive comparison needs each column's collation from the
-    source), `IF` / `SWITCH` branches and `DIVIDE` alternates mixing a Currency with another
-    kind, a Currency with a double in a sum, a Currency rounding within another, `RELATED`
-    through two relationships; a visual with a row divided by a blank or 0 sends the grouped
-    query and then reads the rows.
+  - Iterators the fold does not take still read the rows: text conditions on a MySQL column
+    outside utf8mb4 or whose `information_schema.COLUMNS` query fails, on a SQL Server
+    `char` / `varchar` in a code page other than 1252 or UTF-8 (`COLLATE` could convert its
+    characters), and on a MySQL native query's columns (no collation is read for them); two text
+    columns compared with each other whose ranks pass the 32 parts of a row expression (about 15
+    distinct values in all: a binary comparison of the two columns, exact where no two of their
+    values are equal for DAX but apart at the source and both sides stand under one collation,
+    would take larger columns), text conditions whose lists of both sides and runs all pass
+    the 32 parts of a row expression (values whose case variants scatter them in the source's
+    order) and filters past 64 runs, runs some order of the source would cut (control
+    characters, trailing spaces, characters from U+E000 on, Windows-1252's 0x80–0x9F
+    characters where they change the order), ranges on Amazon Redshift, `IF` / `SWITCH` branches and `DIVIDE` alternates mixing a Currency with another
+    kind within a part of the row's value (`IF(…) + 1`: each row's operation would depend on its
+    type), negated (the evaluator's -0 of a Currency is +0) or under `MINX` / `MAXX` (the result
+    keeps the winning row's type), a Currency with a double in a sum (the evaluator types it by
+    the double's value: whole or not per row), a Currency rounding within another (its SQL would
+    write its operand 16 times), `RELATED` through more than 5 relationships. A visual with a row divided by a blank or 0 still sends
+    the grouped query and then reads the rows where the quotient is a part of the row's value
+    (`a / b + 1`: its infinity would need the whole expression's IEEE rules), its dividend a
+    Currency (DAX fails), its divisor a double or negated (a -0 divides into the opposite
+    infinity, and no source's SQL shows a zero's sign), or a `MINX` / `MAXX` meets 0 / 0 (the
+    evaluator's order of NaN is its own).
   - The bench has no MySQL or SQL Server DirectQuery case, so their connection reuse
     (2026-12-08) is not measured.
   - `dq.pg.rows` (4.17 s, within its 5 s budget since 2026-12-08) still reads the 8.0 M fact
@@ -4830,13 +5772,30 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
     bar at the plot's start, last bar's end at its end) and scrolls only below 20 px a
     category: four of five there; BIcraft now does the same, within 0.3 px of Desktop on five
     sizes ([render.md](render.md), "Categories"; 2026-12-04).
+  - A column chart with both axes hidden draws its scroll bar's thumb in the darker tone
+    Desktop 2.160.1151.0 drew (about #707070, a `Ctx` token) and no gridlines; with only the value
+    axis hidden, the first 35° category name keeps no 8 px margin at the plot's start, so the
+    first column of a 200 px chart of five regions sits 23 px from the edge as in Desktop (BIcraft
+    32 px before; the rule is read from that one measurement, [render.md](render.md),
+    "Categories" and "Category labels"; 2026-12-13).
+  - The lower plot of a column chart with both axes hidden, measured in Desktop 2.160.1233.0
+    on six sizes from 92 × 40 to 300 × 200 (synthetic report `cargo xtask oracle-gen charts`,
+    page Bare, 2026-12-13): the plot starts 14 px below the visual's top and ends 6 px above its
+    bottom, or 21 px above it when the chart scrolls (a 10 px thumb from 15 to 5 px above the
+    bottom). bicraft_render now lays it out so, within a pixel on the six sizes, and keeps four
+    columns on 92 × 40 (`a_column_chart_without_axes_has_desktops_plot_top_and_bottom`;
+    [render.md](render.md), "Categories").
+  - The base theme of a new report, seen in Power BI Desktop 2.160.1233.0 (2026-12-14, branch
+    `feat/desktop-settle-readings`): Desktop's blank report references `Fluent2-CY26SU11` (with
+    its file, which BIcraft must not ship), and Desktop draws a report that names it without the
+    file in that theme all the same, while an empty `themeCollection` draws the classic look.
+    `report.new` and `project.new` now write that reference alone (`NEW_REPORT_BASE_THEME`,
+    `crates/pbip/src/create.rs`), so a new BIcraft report opens in Desktop as Desktop's own does
+    ([formats/pbip.md](formats/pbip.md#base-theme-of-a-new-report-2026-12-13)).
 - **Left.**
-  - A column chart with both axes hidden: Desktop 2.160.1151.0 still draws a darker scroll bar
-    (its thumb about #707070) than BIcraft's light one, a lower plot and no gridlines; with only
-    the value axis hidden its first bar sits closer to the edge (23 px from it on a 200 px
-    visual, BIcraft 32 px). Measured 2026-12-04, not changed yet.
-  - Which base theme `report.new` writes (the classic look is kept, as Desktop's blank report
-    observed in `theme.rs`).
+  - BIcraft's renderer draws a base theme named without its file with its built-in modern palette,
+    not Fluent 2's look (Desktop: a 20 px #242424 title and a 16 px #616161 subtitle; BIcraft a
+    14 px semibold title), so a new report's drawing differs from Desktop's.
 - **Done (2026-12-10).** A French template is written with a `fr-FR` model culture
   (`template.new`, `Lang::culture`): the energy template's "Coûts et carbone" page wrote its axis
   dates ("Jan 2026") and data labels ("95.2%") in English in BIcraft, because the renderer follows

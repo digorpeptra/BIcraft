@@ -19,7 +19,7 @@ evaluator.
 | `xtask/interaction-oracle/launch.ps1` | Starts Desktop on the report with WebView2's DevTools port, finds its engine port (the port file, `msmdsrv.port.txt`, that the engine writes in its workspace folder) |
 | `xtask/interaction-oracle/trace.ps1` | AMO server trace (QueryBegin / QueryEnd) of that engine, one JSON line per event |
 | `xtask/interaction-oracle/drive.mjs` | Plays the steps through the DevTools protocol and reads every visual (Node 22+) |
-| `xtask/interaction-oracle/replay.ps1` | Runs every traced query again on the same engine (ADOMD) and keeps the results |
+| `xtask/interaction-oracle/replay.ps1` | Runs every traced query again on the same engine (ADOMD) and keeps the results; `-Queries FILE` runs a JSON array of query texts instead of a trace, `-Messages` keeps the engine's message of a refused query (local use only, never committed) |
 | `testsupport/interaction_oracle/corpus.json` | The corpus (generated, committed) |
 | `testsupport/interaction_oracle/model.bim` | The model it was recorded on (generated, committed) |
 

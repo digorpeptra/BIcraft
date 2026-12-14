@@ -47,8 +47,10 @@ Power Query template.
 - A PBIP project cannot point BIcraft at files outside its folder: `bicraft_pbip::locate` only
   picks child folders and does not follow `datasetReference.byPath`
   ([server-mode.md](server-mode.md), "Projects").
-- R and Python never run: BIcraft has no script runtime. `R.Execute` and `Python.Execute` are
-  not in its M library, and R and Python visuals are drawn as placeholders.
+- R and Python visuals never run (drawn as placeholders). A Power Query script (`Python.Execute`,
+  `R.Execute`) runs in the user's own interpreter only when the caller names its family in
+  `allow_connectors` (nothing names it for them), never in server mode; it runs with the user's
+  rights, as in Desktop ([formats/scripts.md](formats/scripts.md)).
 - A custom visual's JavaScript never runs (below).
 
 **What it does not do.** A file can still make BIcraft work hard within the caps (large but
@@ -228,7 +230,8 @@ it locally.
   the whole process is the operator's (a container, a service account).
 - **Secrets are held in memory** for the session's life (credentials, access tokens, refresh
   tokens); they are not wiped from memory after use and can reach swap or a crash dump.
-- **The web deployment's own hardening** (TLS termination, the ingress, rate limits, network
+- **The web deployment's own hardening** (TLS termination at the ingress, or the certificate and
+  key files and their renewal when `bicraft-cli serve --tls-cert` terminates it, the ingress, rate limits, network
   isolation between tenants, the image registry, backups of workspace volumes) is the operator's;
   BIcraft ships a chart and manifests that set safe defaults but does not enforce them.
 - **Unsigned binaries** on every platform, macOS archives included (no Apple developer account yet).

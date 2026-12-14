@@ -54,16 +54,17 @@ pub use viewer::COOKIE as VIEWER_COOKIE;
 
 use std::collections::HashMap;
 use std::io::{self, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use bicraft_auth::binding::ClientCert;
 use bicraft_auth::{Access, Authenticator, Denial};
 use bicraft_engine::{RecoveryConfig, ServerConfig, Session};
-use bicraft_http::{Connections, Handler, Head, Limits, ReadError, Status, StreamLimits};
+use bicraft_http::{Conn, Connections, Handler, Head, Limits, ReadError, Status, StreamLimits, Transport};
 pub use bicraft_opc::ZipLimits;
 use serde_json::{Map, Value, json};
 
@@ -170,12 +171,18 @@ pub struct HttpConfig {
     /// never is).
     pub ready_memory_percent: Option<u8>,
     /// Where Prometheus scrapes `/metrics` (`None`, the default: no metrics listener). A listener
-    /// of its own, without authentication, serving `/metrics` only; the MCP listener never serves
-    /// it ([`metrics`]).
+    /// of its own, without authentication, serving `/metrics` and the probes `/healthz` and
+    /// `/readyz`; the MCP listener never serves `/metrics` ([`metrics`]).
     pub metrics_listen: Option<SocketAddr>,
     /// Per-workspace metric series (label `workspace`; off by default: bounded by the workspace
     /// folders, capped at 1024).
     pub metrics_workspace_label: bool,
+    /// The metrics listener speaks TLS too (`--metrics-tls`), with the acceptor of
+    /// [`HttpConfig::tls`] (its certificate, its client certificates asked for, its reloads; a
+    /// client certificate stays optional there even when the MCP port requires one);
+    /// plain HTTP is then refused on that port. Needs `tls` and `metrics_listen`. Off by default:
+    /// plain HTTP, the port being cluster-internal.
+    pub metrics_tls: bool,
     /// The log: text (the default; no per-request line) or one JSON line per request
     /// ([`reqlog`]).
     pub log_format: LogFormat,
@@ -221,8 +228,9 @@ pub struct HttpConfig {
     /// Failed authentications per client address (`--auth-failure-limit`): once spent, the
     /// address gets 429 before its credentials are even read. `None`, the default: no limit.
     pub auth_failure_limit: Option<RateLimit>,
-    /// How often the API tokens files are checked for a change and read again
-    /// ([`bicraft_auth::Authenticator::reload_tokens`]). Default 5 s; `None`: never.
+    /// How often the API tokens files, and the TLS certificate files of [`HttpConfig::tls`], are
+    /// checked for a change and read again ([`bicraft_auth::Authenticator::reload_tokens`],
+    /// [`bicraft_http::TlsAcceptor::reload`]). Default 5 s; `None`: never.
     pub tokens_poll: Option<Duration>,
     /// The folder where the viewer's browser logins are kept across restarts (`--viewer-logins-dir`,
     /// [`logins`]): hashed, in an owner-only file. `None`, the default: in memory only.
@@ -233,6 +241,21 @@ pub struct HttpConfig {
     pub max_dax_timeout_ms: u64,
     /// The most commands of one `batch` (`--max-batch`; default 500).
     pub max_batch_steps: usize,
+    /// TLS on the server's own port (`--tls-cert`, `--tls-key`, `--tls-client-ca`,
+    /// `--tls-client-crl`, `--tls-require-client-cert`): every connection does its handshake on
+    /// its own thread; client
+    /// certificates it verifies, and no revocation list revokes, feed the
+    /// certificate-bound token check, and the proxy's certificate header is then ignored.
+    /// When made from files, they are read again on the [`HttpConfig::tokens_poll`] cadence and
+    /// new connections use a changed certificate or revocation list. `None`, the default: plain
+    /// HTTP.
+    pub tls: Option<bicraft_http::TlsAcceptor>,
+    /// Every workspace served read-only (`bicraft-cli serve --read-only`, docs/server-mode.md,
+    /// "Read-only servers"): every caller is served as a reader (editors and owners too), nothing
+    /// is ever written under the root (no save, upload, deletion or upload temp folder cleanup),
+    /// no recovery journal and no autosave, so several processes can serve the same folder at
+    /// once (read replicas, docs/web-deployment.md). Off by default.
+    pub read_only: bool,
 }
 
 /// The control token of [`HttpConfig::viewer_control`]: never printed (`Debug` hides it).
@@ -298,6 +321,7 @@ impl Default for HttpConfig {
             ready_memory_percent: None,
             metrics_listen: None,
             metrics_workspace_label: false,
+            metrics_tls: false,
             log_format: LogFormat::Text,
             log_sink: None,
             viewer: true,
@@ -316,6 +340,8 @@ impl Default for HttpConfig {
             logins_dir: None,
             max_dax_timeout_ms: 600_000,
             max_batch_steps: 500,
+            tls: None,
+            read_only: false,
         }
     }
 }
@@ -447,6 +473,9 @@ pub struct HttpServer {
     /// The thread that reads the API tokens files again when they change
     /// ([`HttpConfig::tokens_poll`]).
     tokens_watch: Option<JoinHandle<()>>,
+    /// The thread that reads the TLS certificate files again when they change
+    /// ([`HttpConfig::tls`], on the [`HttpConfig::tokens_poll`] cadence).
+    tls_watch: Option<JoinHandle<()>>,
 }
 
 impl HttpServer {
@@ -489,6 +518,13 @@ impl HttpServer {
             unique.extend(a.unique_headers());
         }
         // the metrics listener: its own port, never the MCP one
+        if config.metrics_tls && (config.tls.is_none() || config.metrics_listen.is_none()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "TLS on the metrics port needs the server's TLS and a metrics listener \
+                 (--tls-cert, --tls-key, --metrics-listen)",
+            ));
+        }
         let metrics_listener = match config.metrics_listen {
             Some(m) => {
                 if m == addr || (m.port() == addr.port() && m.port() != 0 && m.ip().is_unspecified()) {
@@ -507,8 +543,17 @@ impl HttpServer {
             Some(l) => Some(l.local_addr()?),
             None => None,
         };
-        // upload leftovers of an earlier run that did not shut down cleanly
-        ops::remove_temp_dirs(&root);
+        if config.read_only && (config.recovery_dir.is_some() || config.allow_autosave) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a read-only server keeps no recovery journal and never autosaves",
+            ));
+        }
+        // upload leftovers of an earlier run that did not shut down cleanly (a read-only server
+        // writes nothing: another process may be serving the same folder)
+        if !config.read_only {
+            ops::remove_temp_dirs(&root);
+        }
         let metrics = metrics::Metrics::new(config.metrics_workspace_label);
         let (logins, logins_error) = viewer::Logins::restore(config.logins_dir.clone());
         let state = Arc::new(State {
@@ -554,6 +599,17 @@ impl HttpServer {
             }
             _ => None,
         };
+        let tls_watch = match (&state.config.tls, state.config.tokens_poll) {
+            (Some(_), Some(every)) => {
+                let watch_state = Arc::clone(&state);
+                Some(
+                    thread::Builder::new()
+                        .name("bicraft-tls".into())
+                        .spawn(move || watch_tls(&watch_state, every))?,
+                )
+            }
+            _ => None,
+        };
         let reaper = match state.config.idle_timeout {
             Some(timeout) => {
                 let reaper_state = Arc::clone(&state);
@@ -570,8 +626,17 @@ impl HttpServer {
             .name("bicraft-mcp-http".into())
             .spawn(move || {
                 let conn_state = Arc::clone(&accept_state);
-                let handler: Handler =
-                    Arc::new(move |stream, peer| handle_connection(stream, peer.ip(), &conn_state));
+                let handler: Handler = Arc::new(move |stream, peer| {
+                    let conn = match &conn_state.config.tls {
+                        None => Conn::plain(stream),
+                        // the handshake, on this connection's own thread; a failed one closes it
+                        Some(tls) => match tls.accept(stream) {
+                            Ok(c) => c,
+                            Err(_) => return,
+                        },
+                    };
+                    handle_connection(conn, peer.ip(), &conn_state);
+                });
                 bicraft_http::accept_loop(
                     listener,
                     &accept_state.stop,
@@ -591,7 +656,17 @@ impl HttpServer {
                             let conns = Connections::new(8, Some(4));
                             let conn_state = Arc::clone(&metrics_state);
                             let handler: Handler = Arc::new(move |stream, peer| {
-                                metrics::serve_connection(stream, peer.ip(), &conn_state)
+                                let conn = match &conn_state.config.tls {
+                                    // the certificate stays optional here: probes present none
+                                    Some(tls) if conn_state.config.metrics_tls => {
+                                        match tls.accept_optional_client_cert(stream) {
+                                            Ok(c) => c,
+                                            Err(_) => return,
+                                        }
+                                    }
+                                    _ => Conn::plain(stream),
+                                };
+                                metrics::serve_connection(conn, peer.ip(), &conn_state)
                             });
                             bicraft_http::accept_loop(
                                 listener,
@@ -613,6 +688,7 @@ impl HttpServer {
             metrics_addr,
             metrics_accept,
             tokens_watch,
+            tls_watch,
         })
     }
 
@@ -639,12 +715,12 @@ impl HttpServer {
 
     /// The URL of workspace `id`'s files (`…/files/`).
     pub fn files_url(&self, id: &str) -> String {
-        format!("http://{}/w/{id}/files/", self.addr)
+        format!("{}://{}/w/{id}/files/", self.state.scheme(), self.addr)
     }
 
     /// The URL of workspace `id`'s live viewer (`…/view/`).
     pub fn view_url(&self, id: &str) -> String {
-        format!("http://{}/w/{id}/view/", self.addr)
+        format!("{}://{}/w/{id}/view/", self.state.scheme(), self.addr)
     }
 
     /// Whether the server is draining ([`HttpServer::drain`] started).
@@ -668,7 +744,7 @@ impl HttpServer {
 
     /// The endpoint URL of workspace `id`.
     pub fn url(&self, id: &str) -> String {
-        format!("http://{}/w/{id}/mcp", self.addr)
+        format!("{}://{}/w/{id}/mcp", self.state.scheme(), self.addr)
     }
 
     /// Open connections now.
@@ -702,6 +778,9 @@ impl Drop for HttpServer {
         if let Some(t) = self.tokens_watch.take() {
             let _ = t.join();
         }
+        if let Some(t) = self.tls_watch.take() {
+            let _ = t.join();
+        }
     }
 }
 
@@ -712,6 +791,46 @@ fn watch_tokens(state: &State, every: Duration) {
     let Some(auth) = state.config.auth.as_ref() else {
         return;
     };
+    every_until_stop(state, every, || match auth.reload_tokens() {
+        Ok(None) => {}
+        Ok(Some(n)) => state.log(
+            "info",
+            "auth",
+            &format!("bicraft serve: API tokens file changed: {n} API token(s) now"),
+        ),
+        Err(e) => state.log(
+            "warn",
+            "auth",
+            &format!("bicraft serve: the API tokens file was not reloaded (the previous tokens stay): {e}"),
+        ),
+    });
+}
+
+/// Reads the TLS certificate and revocation list files again whenever they change, every
+/// `every`, until the server stops: a good set serves new connections at once (no restart; open
+/// ones keep theirs), a bad one keeps the previous configuration and is logged (docs/auth.md, "Certificate renewal without a
+/// restart").
+fn watch_tls(state: &State, every: Duration) {
+    let Some(tls) = state.config.tls.as_ref() else {
+        return;
+    };
+    every_until_stop(state, every, || match tls.reload() {
+        Ok(false) => {}
+        Ok(true) => state.log(
+            "info",
+            "tls",
+            "bicraft serve: TLS certificate files changed: new connections use them",
+        ),
+        Err(e) => state.log(
+            "warn",
+            "tls",
+            &format!("bicraft serve: the TLS files were not reloaded (the previous certificate stays): {e}"),
+        ),
+    });
+}
+
+/// Calls `f` every `every` until the server stops, checking for the stop at least every 200 ms.
+fn every_until_stop(state: &State, every: Duration, mut f: impl FnMut()) {
     let tick = every.min(Duration::from_millis(200));
     let mut waited = Duration::ZERO;
     while !state.stop.load(Ordering::SeqCst) {
@@ -721,21 +840,7 @@ fn watch_tokens(state: &State, every: Duration) {
             continue;
         }
         waited = Duration::ZERO;
-        match auth.reload_tokens() {
-            Ok(None) => {}
-            Ok(Some(n)) => state.log(
-                "info",
-                "auth",
-                &format!("bicraft serve: API tokens file changed: {n} API token(s) now"),
-            ),
-            Err(e) => state.log(
-                "warn",
-                "auth",
-                &format!(
-                    "bicraft serve: the API tokens file was not reloaded (the previous tokens stay): {e}"
-                ),
-            ),
-        }
+        f();
     }
 }
 
@@ -766,13 +871,25 @@ fn view_route(path: &str) -> Option<(&str, &str)> {
     (valid_workspace_id(id) && hex).then_some((id, vid))
 }
 
-/// The server's public origin: the configured public URL, else `http://<Host>` (a loopback or
-/// development server; the `Host` value has passed the host policy).
-fn public_base(auth: &Authenticator, host: &str) -> String {
+/// The server's public origin: the configured public URL, else `http://<Host>` (`https://` when
+/// the server speaks TLS: a loopback or development server, or one without `--public-url`; the
+/// `Host` value has passed the host policy).
+fn public_base(state: &State, auth: &Authenticator, host: &str) -> String {
     match auth.public_url() {
         Some(u) => u.to_string(),
-        None => format!("http://{}", host.to_ascii_lowercase()),
+        None => format!("{}://{}", state.scheme(), host.to_ascii_lowercase()),
     }
+}
+
+thread_local! {
+    /// The client certificate of the connection this thread serves (one thread per connection,
+    /// set by [`handle_connection`]), so the authentication calls need no plumbing.
+    static CLIENT_CERT: std::cell::Cell<ClientCert> = const { std::cell::Cell::new(ClientCert::Proxy) };
+}
+
+/// The client certificate of the connection being served ([`CLIENT_CERT`]).
+fn client_cert() -> ClientCert {
+    CLIENT_CERT.with(std::cell::Cell::get)
 }
 
 /// The answer to a request that is not authenticated: 401 (or 403 `insufficient_scope`, 400
@@ -806,7 +923,7 @@ fn rate_limited(wait: Duration, what: &str) -> Reject {
 /// (RFC 9728) of the server (root) or of one workspace endpoint. Public (no authentication, any
 /// origin), the same for any well-formed workspace id so it reveals nothing; 404 without OIDC.
 fn resource_metadata(
-    stream: &mut TcpStream,
+    stream: &mut Conn,
     state: &State,
     head: &Head,
     host: &str,
@@ -816,7 +933,7 @@ fn resource_metadata(
         bicraft_http::respond_status(stream, Status::NotFound, &[]);
         return Ok(Done::Answered);
     };
-    let base = public_base(auth, host);
+    let base = public_base(state, auth, host);
     let resource = if suffix.is_empty() {
         base
     } else if let Some(id) = route(suffix) {
@@ -845,6 +962,25 @@ fn resource_metadata(
 }
 
 impl State {
+    /// The access a caller granted `granted` is served with: a reader's on a read-only server
+    /// ([`HttpConfig::read_only`]), else its own.
+    pub(super) fn served_access(&self, granted: Access) -> Access {
+        if self.config.read_only {
+            granted.min(Access::Reader)
+        } else {
+            granted
+        }
+    }
+
+    /// `https` when the server speaks TLS, else `http`.
+    fn scheme(&self) -> &'static str {
+        if self.config.tls.is_some() {
+            "https"
+        } else {
+            "http"
+        }
+    }
+
     fn host_ok(&self, host: &str) -> bool {
         match &self.config.hosts {
             HostPolicy::Loopback => bicraft_http::host_allowed(host),
@@ -929,6 +1065,7 @@ impl State {
             return Err(WorkspaceError::TooMany);
         }
         let mut session = self.config.session(dir).map_err(WorkspaceError::Session)?;
+        session.set_secured_gauge(self.metrics.secured_gauge(id));
         session.set_recovery(self.recovery_config(id, None));
         // revisions never repeat for a workspace: an `expected_revision` read from an older
         // session (before an idle close, or before a restart) never matches this one
@@ -1044,7 +1181,7 @@ fn rpc_result(id: &Value, result: Value) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "result": complete(result)})
 }
 
-fn write_json(stream: &mut TcpStream, status: Status, body: &Value, extra: &[(&str, &str)]) {
+fn write_json(stream: &mut Conn, status: Status, body: &Value, extra: &[(&str, &str)]) {
     let bytes = serde_json::to_vec(body).unwrap_or_else(|_| {
         br#"{"jsonrpc":"2.0","error":{"code":-32603,"message":"serialization failed"}}"#.to_vec()
     });
@@ -1093,7 +1230,7 @@ impl Reject {
         self
     }
 
-    fn send(self, stream: &mut TcpStream) {
+    fn send(self, stream: &mut Conn) {
         let extra: Vec<(&str, &str)> = self.extra.iter().map(|(k, v)| (*k, v.as_str())).collect();
         write_json(stream, self.status, &self.body, &extra);
     }
@@ -1112,10 +1249,20 @@ enum Close {
     Reset,
 }
 
-fn handle_connection(mut stream: TcpStream, peer: IpAddr, state: &State) {
+fn handle_connection(mut stream: Conn, peer: IpAddr, state: &State) {
     if stream.set_write_timeout(Some(WRITE_TIMEOUT)).is_err() {
         return;
     }
+    let cert = if stream.is_tls() {
+        ClientCert::Tls(
+            stream
+                .client_certificate()
+                .map(|der| bicraft_auth::binding::thumbprint(&der)),
+        )
+    } else {
+        ClientCert::Proxy
+    };
+    CLIENT_CERT.with(|c| c.set(cert));
     reqlog::begin();
     let close = respond(&mut stream, peer, state);
     // counted and logged before the lingering close, which is not the request's time
@@ -1131,7 +1278,7 @@ fn handle_connection(mut stream: TcpStream, peer: IpAddr, state: &State) {
     }
 }
 
-fn respond(stream: &mut TcpStream, peer: IpAddr, state: &State) -> Close {
+fn respond(stream: &mut Conn, peer: IpAddr, state: &State) -> Close {
     let unique: Vec<&str> = state.unique.iter().map(String::as_str).collect();
     let (head, rest) = match bicraft_http::read_request(stream, &state.config.head_limits, &unique) {
         Ok(r) => r,
@@ -1183,14 +1330,8 @@ enum Done {
 }
 
 /// Checks the request in the order of the spec and serves it.
-fn serve(
-    stream: &mut TcpStream,
-    peer: IpAddr,
-    state: &State,
-    head: &Head,
-    rest: Vec<u8>,
-) -> Result<Done, Reject> {
-    let plain = |stream: &mut TcpStream, status: Status, extra: &[(&str, &str)]| {
+fn serve(stream: &mut Conn, peer: IpAddr, state: &State, head: &Head, rest: Vec<u8>) -> Result<Done, Reject> {
+    let plain = |stream: &mut Conn, status: Status, extra: &[(&str, &str)]| {
         bicraft_http::respond_status(stream, status, extra);
         Ok(Done::Answered)
     };
@@ -1212,7 +1353,11 @@ fn serve(
             reqlog::caller("local");
             None
         } else {
-            Some(viewer::authenticate(state, peer, head, host, id, reading)?.access)
+            let caller = viewer::authenticate(state, peer, head, host, id, reading)?;
+            if caller.roles.is_some() {
+                return Err(files::refused_under_model_roles());
+            }
+            Some(caller.access)
         };
         return files::serve(stream, state, head, rest, id, rest_path, access);
     }
@@ -1221,12 +1366,12 @@ fn serve(
         (None, Some((id, vid))) => (id, Some(vid)),
         (None, None) => return plain(stream, Status::NotFound, &[]),
     };
-    // no authentication: every caller is an editor
+    // no authentication: every caller is an editor (a reader on a read-only server)
     let caller = authorize(state, peer, head, host, id)?;
-    let role = caller
-        .as_ref()
-        .map_or(tools::Role::Editor, |(a, _)| tools::Role::from(*a));
-    let who = caller.map(|(_, k)| k).unwrap_or_default();
+    let role = tools::Role::from(state.served_access(caller.as_ref().map_or(Access::Editor, |(a, _, _)| *a)));
+    // a reader's model roles hold for every command this request runs (docs/auth.md)
+    let _served = bicraft_engine::served_roles(caller.as_ref().and_then(|(_, _, r)| r.clone()));
+    let who = caller.map(|(_, k, _)| k).unwrap_or_default();
     let not_found = || Reject::new(Status::NotFound, None, WORKSPACE_NOT_FOUND, "no such workspace");
     if head.method != "POST" {
         // no GET stream and no DELETE in this revision (no protocol session)
@@ -1413,7 +1558,8 @@ fn serve(
 }
 
 /// Authenticates a request to workspace `id` (MCP endpoint or files): `None` without
-/// authentication, else the identity's access level and its key ([`readview::identity_key`]).
+/// authentication, else the identity's access level, its key ([`readview::identity_key`]) and
+/// the model roles the ACL gives it (docs/auth.md, "Model roles").
 /// Authentication comes before anything that
 /// could tell whether the workspace exists; a workspace the identity may not open is answered
 /// exactly like a missing one (404). The accepted token audiences are the workspace's MCP
@@ -1424,17 +1570,17 @@ fn authorize(
     head: &Head,
     host: &str,
     id: &str,
-) -> Result<Option<(Access, String)>, Reject> {
+) -> Result<Option<(Access, String, Option<bicraft_engine::ServedRoles>)>, Reject> {
     let Some(auth) = &state.config.auth else {
         reqlog::caller("local");
         return Ok(None);
     };
-    let base = public_base(auth, host);
+    let base = public_base(state, auth, host);
     let resource = format!("{base}/w/{id}/mcp");
     reqlog::caller("unauthenticated");
     state.admit_peer(peer)?;
     let identity = auth
-        .authenticate(peer, |n| head.header(n), &[resource, base.clone()])
+        .authenticate_with(peer, client_cert(), |n| head.header(n), &[resource, base.clone()])
         .map_err(|d| {
             state.auth_failed(peer);
             unauthorized(auth, &d, &format!("{base}{RESOURCE_METADATA_PATH}/w/{id}/mcp"))
@@ -1448,8 +1594,9 @@ fn authorize(
     });
     let key = readview::identity_key(&identity);
     state.admit_identity(&key)?;
+    let roles = viewer::served_roles(auth, &identity, id);
     auth.access(&identity, id)
-        .map(|a| Some((a, key)))
+        .map(|a| Some((a, key, roles)))
         .ok_or_else(|| Reject::new(Status::NotFound, None, WORKSPACE_NOT_FOUND, "no such workspace"))
 }
 
@@ -1657,7 +1804,7 @@ impl Drop for Queued<'_> {
 
 #[allow(clippy::too_many_arguments)]
 fn call(
-    stream: &mut TcpStream,
+    stream: &mut Conn,
     state: &State,
     id: &str,
     dir: &Path,
@@ -1708,7 +1855,7 @@ fn call(
         r.extra.push(("Retry-After", "1".into()));
         r
     };
-    let reader = role == tools::Role::Reader && state.config.auth.is_some();
+    let reader = role == tools::Role::Reader && (state.config.auth.is_some() || state.config.read_only);
     // a document view's endpoint runs on that view's own session (docs/mcp.md, "Document views")
     let mut bound: Option<&str> = None;
     let workspace = if let Some((vid, token)) = view {
@@ -2019,7 +2166,7 @@ const WRITING_LABELS: &[&str] = &[
 /// event).
 #[allow(clippy::too_many_arguments)]
 fn reader_call(
-    stream: &mut TcpStream,
+    stream: &mut Conn,
     state: &State,
     id: &str,
     dir: &Path,
@@ -2073,7 +2220,7 @@ fn reader_call(
                 metrics::Outcome::Refused => reqlog::outcome("refused", Some("forbidden")),
                 metrics::Outcome::Cancelled => return Ok(Done::Cancelled),
             }
-            rpc_result(rid, result.into_value())
+            rpc_result(rid, read_only_refusal(state, result, refused).into_value())
         }
         Some(Err(readview::ViewError::Busy(why))) => {
             state.metrics.busy.fetch_add(1, Ordering::Relaxed);
@@ -2117,6 +2264,20 @@ fn reader_call(
     Ok(Done::Answered)
 }
 
+/// A reader's refused call on a read-only server says why: nobody edits there, whatever their
+/// grant ([`HttpConfig::read_only`]).
+fn read_only_refusal(state: &State, mut result: tools::ToolResult, refused: bool) -> tools::ToolResult {
+    if refused
+        && state.config.read_only
+        && let Some(Value::String(e)) = result.structured.get_mut("error")
+    {
+        *e = format!(
+            "this server is read-only (bicraft-cli serve --read-only): every caller is served as a reader; {e}"
+        );
+    }
+    result
+}
+
 /// Runs a reader's call on its read view, or on the file of its document view `view`;
 /// `(result, refused)`.
 #[allow(clippy::too_many_arguments)]
@@ -2130,6 +2291,11 @@ fn reader_exec(
     cancel: &Arc<AtomicBool>,
     view: Option<&str>,
 ) -> Result<(tools::ToolResult, bool), readview::ViewError> {
+    // a reader under model roles runs only what reads the data through them
+    let restricted = bicraft_engine::served_now().is_some();
+    if restricted && let Err(why) = tools::model_roles_check(name, args) {
+        return Ok((tools::ToolResult::error(why), true));
+    }
     let views = state.views(id);
     match readview::open_params(name, args) {
         Err(why) => Ok((tools::ToolResult::error(why), true)),
@@ -2154,7 +2320,8 @@ fn reader_exec(
                     "path": path,
                     "private": true,
                     "session": served.name(),
-                    "summary": summary.ok(),
+                    // under model roles the summary's counts would be the stored rows'
+                    "summary": summary.ok().filter(|_| !restricted),
                     "note": "a reader's file.open is private: this reader now reads the saved state \
                              of this file; the workspace's session is unchanged",
                 })),
@@ -2200,7 +2367,7 @@ struct Watcher {
 }
 
 impl Watcher {
-    fn start(stream: TcpStream, cancel: &Arc<AtomicBool>, keepalive: Option<Duration>) -> Watcher {
+    fn start(stream: Conn, cancel: &Arc<AtomicBool>, keepalive: Option<Duration>) -> Watcher {
         let finished = Arc::new(Mutex::new(false));
         let (f, c) = (Arc::clone(&finished), Arc::clone(cancel));
         // without a thread (none left), the call still runs; it cannot be cancelled
@@ -2217,12 +2384,12 @@ impl Watcher {
     }
 }
 
-fn watch(stream: TcpStream, cancel: &AtomicBool, finished: &Mutex<bool>, keepalive: Option<Duration>) {
+fn watch(stream: Conn, cancel: &AtomicBool, finished: &Mutex<bool>, keepalive: Option<Duration>) {
     let mut stream = stream;
     let mut last = Instant::now();
     let over = || *finished.lock().unwrap_or_else(|e| e.into_inner());
     while !over() {
-        if bicraft_http::peer_closed(&stream, WATCH_POLL) {
+        if stream.peer_closed(WATCH_POLL) {
             if !over() {
                 cancel.store(true, Ordering::SeqCst);
             }

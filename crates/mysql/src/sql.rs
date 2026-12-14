@@ -103,7 +103,7 @@ pub fn select(
 fn grouped(q: &RemoteQuery, g: &Grouping, table: &str, columns: &[RemoteColumn]) -> Result<String, String> {
     let mut items: Vec<String> = Vec::new();
     for k in &g.keys {
-        items.push(ident(&find_column(columns, k)?.name));
+        items.push(sql_text::key_item(&MySql, find_column(columns, k)?));
     }
     for a in &g.aggregates {
         let e = match &a.function {
@@ -136,6 +136,7 @@ fn grouped(q: &RemoteQuery, g: &Grouping, table: &str, columns: &[RemoteColumn])
                 // `CAST(… AS DOUBLE)` needs MySQL 8.0.17: `1e0 *` makes the double
                 let units = |e: &str| format!("(1e0 * CAST(({e}) * 10000 AS SIGNED))");
                 let whole = |e: &str| format!("CAST({e} AS SIGNED)");
+                let text = |t: &str| Ok(text_literal(t));
                 let w = RowSql {
                     ident: &ident,
                     value: &value,
@@ -143,6 +144,10 @@ fn grouped(q: &RemoteQuery, g: &Grouping, table: &str, columns: &[RemoteColumn])
                     double_product: "1e0 * ",
                     units: &units,
                     whole: &whole,
+                    ten_thousandth: "0.0001",
+                    function: &|f| f,
+                    text: &text,
+                    text_column: &|c: &RemoteColumn| sql_text::key(&MySql, c),
                 };
                 let e = format!("{}({})", f.sql(), e.sql(kind, columns, &w)?);
                 if kind == RowKind::Whole && *f == ListFn::Sum {
@@ -154,7 +159,7 @@ fn grouped(q: &RemoteQuery, g: &Grouping, table: &str, columns: &[RemoteColumn])
         };
         items.push(format!("{e} AS {}", ident(&a.name)));
     }
-    sql_text::grouped(&mut MySql, q, &g.keys, table, items, "COUNT(*)")
+    sql_text::grouped(&mut MySql, q, &g.keys, columns, table, items, "COUNT(*)")
 }
 
 /// A native query as a derived table, so the steps that fold after it read from it: on lines of
@@ -166,6 +171,17 @@ pub fn derived(query: &str) -> String {
 /// The columns of a table, without rows.
 pub fn columns(table: &str) -> String {
     format!("SELECT * FROM {table} LIMIT 0")
+}
+
+/// The name, character set and collation of each column of the table `schema`.`item` with a
+/// collation (text), from `information_schema.COLUMNS`.
+pub fn collations(schema: &str, item: &str) -> String {
+    format!(
+        "SELECT COLUMN_NAME, CHARACTER_SET_NAME, COLLATION_NAME FROM information_schema.COLUMNS \
+         WHERE TABLE_SCHEMA = {} AND TABLE_NAME = {} AND COLLATION_NAME IS NOT NULL",
+        text_literal(schema),
+        text_literal(item)
+    )
 }
 
 /// The tables and views the user may see in every database but MySQL's own
@@ -204,6 +220,7 @@ mod tests {
             ty,
             comparable: true,
             padded_text: false,
+            binary_collation: None,
         }
     }
 

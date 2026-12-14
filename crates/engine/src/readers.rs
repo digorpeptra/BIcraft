@@ -803,6 +803,7 @@ fn file_query(path: &str) -> String {
         "json" => format!("Json.Document({contents})"),
         "xml" => format!("Xml.Tables({contents})"),
         "parquet" => format!("Parquet.Document({contents})"),
+        "accdb" | "mdb" => format!("Access.Database({contents}, [CreateNavigationProperties=true])"),
         _ => contents,
     }
 }
@@ -1199,6 +1200,7 @@ pub(crate) fn open(
     s.report_error = None;
     s.report_dirty = false;
     s.diagram_layout = None;
+    s.editor_settings = None;
     s.data_root = data_root;
     s.vpax_statistics = imp.statistics.clone();
     let mut out = json!({

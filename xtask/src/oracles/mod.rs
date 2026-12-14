@@ -13,6 +13,7 @@
 //!
 //! The outputs keep the layout the Python scripts wrote (see `pyjson`), with LF line ends.
 
+mod charts;
 mod dax_corpus;
 mod dax_corpus_data;
 mod decomp;
@@ -29,6 +30,7 @@ mod layout_oracle;
 mod metadata_edits;
 mod parts;
 mod pyjson;
+mod settle;
 mod slicers;
 mod states;
 mod storage_compare;
@@ -37,6 +39,7 @@ mod synth;
 #[path = "../../../testsupport/tempdir.rs"]
 mod tempdir;
 mod tmdl_model;
+mod viscalc;
 
 use std::path::{Path, PathBuf};
 
@@ -52,6 +55,9 @@ pub const GEN_USAGE: &str = "\
 usage: cargo xtask oracle-gen <set> ARGS   (tools/render-oracle/README.md)
   synth OUT.pbix CMDS.json LAYOUT.json   one page per visual family (set `synth`)
   grids OUT.pbix CMDS.json LAYOUT.json   tables and matrices (set `grids`)
+  charts OUT.pbix CMDS.json LAYOUT.json  bare columns, sparklines, visual-calculation errors
+  viscalc OUT.pbix CMDS.json LAYOUT.json visual-calculation resets, axes and hidden fields
+  settle OUT.pbip CMDS.json LAYOUT.json  visual-calculation sorts, row limit, lookups; constants
   parts DIR [patch]                      pie / donut / gauge / cards / KPI / funnel / treemap
   slicers DIR [patch]                    every slicer mode
   expand DIR [patch]                     expanded matrices, per-level subtotals (set `expand`)
@@ -68,6 +74,9 @@ pub fn cmd_gen(args: &[String]) -> Result<(), String> {
     match a.as_slice() {
         ["synth", out, cmds, layout] => synth::run(out, Path::new(cmds), Path::new(layout)),
         ["grids", out, cmds, layout] => grids::run(out, Path::new(cmds), Path::new(layout)),
+        ["charts", out, cmds, layout] => charts::run(out, Path::new(cmds), Path::new(layout)),
+        ["viscalc", out, cmds, layout] => viscalc::run(out, Path::new(cmds), Path::new(layout)),
+        ["settle", out, cmds, layout] => settle::run(out, Path::new(cmds), Path::new(layout)),
         ["parts", dir] => parts::run(dir, false),
         ["parts", dir, "patch"] => parts::run(dir, true),
         ["expand", dir] => expand::run(dir, false),

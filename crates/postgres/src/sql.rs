@@ -6,6 +6,17 @@
 //! reads the same whatever `standard_conforming_strings` says, and it compares under
 //! `COLLATE "C"` (byte equality, as M's ordinal comparison). Sorts write `NULLS FIRST` ascending
 //! and `NULLS LAST` descending, M's order (PostgreSQL's default puts nulls last ascending).
+//!
+//! Amazon Redshift, an older PostgreSQL dialect, gets its own literals and comparisons
+//! ([`select_redshift`]): dates as `CAST('yyyy-mm-dd' AS DATE)` (no `make_date`), a backslash as
+//! `CHR(92)` (whether it escapes in a literal is not documented, and `E'…'` neither), text
+//! compared through `COLLATE(column, 'case_sensitive')` (no `COLLATE "C"` clause), and its own
+//! navigation listing ([`REDSHIFT_OBJECTS`]).
+//!
+//! Vertica ([`select_vertica`]) writes dates and backslashes as Redshift does (`make_date` and
+//! `COLLATE` are PostgreSQL's), and compares text as it is: Vertica has no `COLLATE` clause, and
+//! its default locale (`en_US@collation=binary`) compares strings byte by byte. Its tables and
+//! views come from its own catalogue ([`VERTICA_OBJECTS`]).
 
 use bicraft_data::connect::{
     AggFn, Arg, Grouping, ListFn, Literal, RemoteColumn, RemoteQuery, RemoteType, RowKind, RowSql,
@@ -86,6 +97,28 @@ fn operand(column: &str, value: &Literal) -> String {
     }
 }
 
+/// Amazon Redshift's text literal: `'…'` with `'` doubled, each backslash written as `CHR(92)`
+/// so the literal reads the same whether Redshift takes `\` as an escape or not.
+fn redshift_text(t: &str) -> Result<String, String> {
+    chr_text(t, "Amazon Redshift")
+}
+
+/// A text literal of `product` with each backslash written as `CHR(92)` ([`redshift_text`]).
+fn chr_text(t: &str, product: &str) -> Result<String, String> {
+    if t.contains('\0') {
+        return Err(format!("{product} text cannot hold a NUL character"));
+    }
+    let parts: Vec<String> = t
+        .split('\\')
+        .map(|p| format!("'{}'", p.replace('\'', "''")))
+        .collect();
+    Ok(if parts.len() == 1 {
+        parts.concat()
+    } else {
+        format!("({})", parts.join(" || CHR(92) || "))
+    })
+}
+
 /// The dialect of [`sql_text`].
 struct Pg;
 
@@ -101,6 +134,62 @@ impl Dialect for Pg {
     fn operand(&self, column: &str, value: &Literal) -> String {
         operand(column, value)
     }
+}
+
+/// Amazon Redshift's dialect of [`sql_text`].
+struct Redshift;
+
+impl Dialect for Redshift {
+    fn ident(&self, name: &str) -> String {
+        ident(name)
+    }
+
+    fn literal(&mut self, v: &Literal) -> Result<String, String> {
+        Ok(match v {
+            Literal::Text(t) => redshift_text(t)?,
+            Literal::Date { year, month, day } => format!("CAST('{year:04}-{month:02}-{day:02}' AS DATE)"),
+            other => literal(other)?,
+        })
+    }
+
+    /// Text compared case-sensitively whatever the database's collation (Redshift's `COLLATE`
+    /// function; it has no `COLLATE "C"` clause).
+    fn operand(&self, column: &str, value: &Literal) -> String {
+        match value {
+            Literal::Text(_) => format!("COLLATE({}, 'case_sensitive')", ident(column)),
+            _ => ident(column),
+        }
+    }
+}
+
+/// Vertica's dialect of [`sql_text`].
+struct Vertica;
+
+impl Dialect for Vertica {
+    fn ident(&self, name: &str) -> String {
+        ident(name)
+    }
+
+    fn literal(&mut self, v: &Literal) -> Result<String, String> {
+        Ok(match v {
+            Literal::Text(t) => chr_text(t, "Vertica")?,
+            Literal::Date { year, month, day } => format!("CAST('{year:04}-{month:02}-{day:02}' AS DATE)"),
+            other => literal(other)?,
+        })
+    }
+
+    /// Text compared as it is (the default locale's binary collation).
+    fn operand(&self, column: &str, _value: &Literal) -> String {
+        ident(column)
+    }
+}
+
+/// The texts of a grouping's row expressions in each dialect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Texts {
+    Pg,
+    Redshift,
+    Vertica,
 }
 
 /// `SELECT … FROM table [WHERE …] [ORDER BY …] [LIMIT n]` over `table` (a quoted name) whose
@@ -119,7 +208,43 @@ pub fn select(
         columns,
         joined,
         ("ASC NULLS FIRST", "DESC NULLS LAST"),
-        |_, g, from, all| grouped(q, g, from, all),
+        |_, g, from, all| grouped(&mut Pg, Texts::Pg, q, g, from, all),
+    )
+}
+
+/// [`select`] in Amazon Redshift's dialect (the module's notes).
+pub fn select_redshift(
+    q: &RemoteQuery,
+    table: &str,
+    columns: &[RemoteColumn],
+    joined: &[(String, Vec<RemoteColumn>)],
+) -> Result<String, String> {
+    sql_text::select_limit(
+        &mut Redshift,
+        q,
+        table,
+        columns,
+        joined,
+        ("ASC NULLS FIRST", "DESC NULLS LAST"),
+        |_, g, from, all| grouped(&mut Redshift, Texts::Redshift, q, g, from, all),
+    )
+}
+
+/// [`select`] in Vertica's dialect (the module's notes).
+pub fn select_vertica(
+    q: &RemoteQuery,
+    table: &str,
+    columns: &[RemoteColumn],
+    joined: &[(String, Vec<RemoteColumn>)],
+) -> Result<String, String> {
+    sql_text::select_limit(
+        &mut Vertica,
+        q,
+        table,
+        columns,
+        joined,
+        ("ASC NULLS FIRST", "DESC NULLS LAST"),
+        |_, g, from, all| grouped(&mut Vertica, Texts::Vertica, q, g, from, all),
     )
 }
 
@@ -129,8 +254,15 @@ pub fn select(
 /// parts casts every column to `double precision` (a constant that is not whole too); otherwise
 /// its whole numbers are cast to `bigint` (an `integer` product overflows at 2^31), the columns
 /// and constants of its conditions too, and its decimals stay exact `numeric`
-/// ([`bicraft_data::connect::RowExpr::sql_typed`]).
-fn grouped(q: &RemoteQuery, g: &Grouping, table: &str, columns: &[RemoteColumn]) -> Result<String, String> {
+/// ([`bicraft_data::connect::RowExpr::sql_typed`]), its texts in the dialect `texts` names.
+fn grouped<D: Dialect>(
+    d: &mut D,
+    texts: Texts,
+    q: &RemoteQuery,
+    g: &Grouping,
+    table: &str,
+    columns: &[RemoteColumn],
+) -> Result<String, String> {
     let mut items: Vec<String> = Vec::new();
     for k in &g.keys {
         items.push(ident(&find_column(columns, k)?.name));
@@ -165,6 +297,21 @@ fn grouped(q: &RemoteQuery, g: &Grouping, table: &str, columns: &[RemoteColumn])
                 let int = |n: i64| format!("CAST({n} AS bigint)");
                 let units = |e: &str| format!("CAST(CAST(({e}) * 10000 AS bigint) AS double precision)");
                 let whole = |e: &str| format!("CAST({e} AS bigint)");
+                // texts compared as a filter compares them: byte equality (`COLLATE "C"`,
+                // Redshift's case-sensitive `COLLATE` function, Vertica's binary collation)
+                let text_column = |c: &RemoteColumn| {
+                    let any = Literal::Text(String::new());
+                    match texts {
+                        Texts::Pg => operand(&c.name, &any),
+                        Texts::Redshift => Redshift.operand(&c.name, &any),
+                        Texts::Vertica => Vertica.operand(&c.name, &any),
+                    }
+                };
+                let text = |t: &str| match texts {
+                    Texts::Pg => text_literal(t),
+                    Texts::Redshift => redshift_text(t),
+                    Texts::Vertica => chr_text(t, "Vertica"),
+                };
                 let w = RowSql {
                     ident: &ident,
                     value: &value,
@@ -172,6 +319,10 @@ fn grouped(q: &RemoteQuery, g: &Grouping, table: &str, columns: &[RemoteColumn])
                     double_product: "",
                     units: &units,
                     whole: &whole,
+                    ten_thousandth: "0.0001",
+                    function: &|f| f,
+                    text: &text,
+                    text_column: &text_column,
                 };
                 let e = format!("{}({})", f.sql(), e.sql_typed(kind, columns, &w, &int)?);
                 if kind == RowKind::Whole && *f == ListFn::Sum {
@@ -183,7 +334,7 @@ fn grouped(q: &RemoteQuery, g: &Grouping, table: &str, columns: &[RemoteColumn])
         };
         items.push(format!("{e} AS {}", ident(&a.name)));
     }
-    sql_text::grouped(&mut Pg, q, &g.keys, table, items, "COUNT(*)")
+    sql_text::grouped(d, q, &g.keys, columns, table, items, "COUNT(*)")
 }
 
 /// A native query as a derived table, so the steps that fold after it read from it: on lines of
@@ -204,6 +355,21 @@ pub const OBJECTS: &str = "SELECT n.nspname, c.relname, c.relkind::text FROM pg_
      WHERE c.relkind IN ('r', 'p', 'f', 'v', 'm') AND NOT c.relispartition \
      AND n.nspname <> 'information_schema' AND n.nspname NOT LIKE 'pg\\_%' \
      AND has_table_privilege(c.oid, 'SELECT') ORDER BY 1, 2";
+
+/// Amazon Redshift's tables, views and external tables (`SVV_TABLES`, which Redshift recommends
+/// over `pg_class`, has no `relispartition` and lists external tables) of the database, outside
+/// `information_schema` and the `pg_` system schemas: schema, name, `table_type`.
+pub const REDSHIFT_OBJECTS: &str = "SELECT table_schema, table_name, table_type FROM svv_tables \
+     WHERE table_catalog = current_database() AND table_schema <> 'information_schema' \
+     AND SUBSTRING(table_schema, 1, 3) <> 'pg_' ORDER BY 1, 2";
+
+/// Vertica's tables and views the user may see (Vertica's documentation, system tables
+/// `V_CATALOG.TABLES` and `V_CATALOG.VIEWS`), without its system tables and views and the
+/// session's temporary tables: schema, name, `TABLE` or `VIEW`.
+pub const VERTICA_OBJECTS: &str = "SELECT table_schema, table_name, 'TABLE' FROM v_catalog.tables \
+     WHERE NOT is_system_table AND NOT is_temp_table \
+     UNION ALL SELECT table_schema, table_name, 'VIEW' FROM v_catalog.views WHERE NOT is_system_view \
+     ORDER BY 1, 2";
 
 /// Every foreign key of the database, a row per key column in key order: its name, the
 /// holding table's schema and name, the column, the referenced table's schema and name and the
@@ -357,5 +523,64 @@ mod tests {
             "SELECT CAST(SUM(\"id\") AS bigint) AS \"s\" FROM t HAVING COUNT(*) > 0"
         );
         assert!(select(&q, "t", &cols(), &[]).is_err());
+    }
+
+    #[test]
+    fn redshift_writes_a_row_expressions_texts_in_its_dialect() {
+        use bicraft_data::connect::{ListFn, RowCond, RowExpr};
+        let cond = RowCond::Texts("na\"me".into(), vec!["a\\b".into()]);
+        let q = RemoteQuery {
+            group: Some(Grouping {
+                keys: vec![],
+                aggregates: vec![Aggregate {
+                    name: "s".into(),
+                    function: AggFn::Row(
+                        ListFn::Sum,
+                        RowExpr::Where(Box::new(cond), Box::new(RowExpr::Column("id".into()))),
+                    ),
+                }],
+            }),
+            ..Default::default()
+        };
+        let pg = select(&q, "t", &cols(), &[]).unwrap();
+        assert!(pg.contains("COLLATE \"C\"") && pg.contains("E'a\\\\b'"), "{pg}");
+        let rs = select_redshift(&q, "t", &cols(), &[]).unwrap();
+        assert!(rs.contains("COLLATE(\"na\"\"me\", 'case_sensitive')"), "{rs}");
+        assert!(rs.contains("CHR(92)"), "{rs}");
+        assert!(!rs.contains("COLLATE \"C\"") && !rs.contains("E'"), "{rs}");
+        // Vertica: the backslash as CHR(92), the column as it is
+        let v = select_vertica(&q, "t", &cols(), &[]).unwrap();
+        assert!(v.contains("\"na\"\"me\"") && v.contains("CHR(92)"), "{v}");
+        assert!(!v.contains("COLLATE") && !v.contains("E'"), "{v}");
+    }
+
+    #[test]
+    fn vertica_filters_write_dates_and_texts_in_its_dialect() {
+        let q = RemoteQuery {
+            filter: vec![
+                Pred::Compare {
+                    column: "day".into(),
+                    op: CmpOp::Ge,
+                    value: Literal::Date {
+                        year: 2026,
+                        month: 1,
+                        day: 5,
+                    },
+                },
+                Pred::Compare {
+                    column: "na\"me".into(),
+                    op: CmpOp::Eq,
+                    value: Literal::Text("a\\b'".into()),
+                },
+            ],
+            ..Default::default()
+        };
+        let v = select_vertica(&q, "t", &cols(), &[]).unwrap();
+        assert!(v.contains("\"day\" >= CAST('2026-01-05' AS DATE)"), "{v}");
+        assert!(v.contains("\"na\"\"me\" = ('a' || CHR(92) || 'b''')"), "{v}");
+        assert!(
+            !v.contains("make_date") && !v.contains("COLLATE") && !v.contains("E'"),
+            "{v}"
+        );
     }
 }

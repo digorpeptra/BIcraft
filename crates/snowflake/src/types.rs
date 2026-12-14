@@ -45,11 +45,16 @@ pub(crate) fn column(
         // VARIANT, OBJECT, ARRAY, GEOGRAPHY, GEOMETRY, VECTOR, …: their text (JSON).
         _ => (RemoteType::Text, false),
     };
+    // a text under a collation compares exactly as a copy under `utf8`, the comparison of its
+    // UTF-8 bytes (Snowflake, "Collation support"; the `COLLATE` function changes the collation,
+    // not the string)
+    let text = lower == "text" && !comparable;
     RemoteColumn {
         name: name.to_string(),
         ty,
         comparable,
         padded_text: false,
+        binary_collation: text.then_some("utf8"),
     }
 }
 
@@ -263,6 +268,11 @@ mod tests {
             (RemoteType::DateTimeZone, false)
         );
         assert_eq!(c("variant", None, None, None), (RemoteType::Text, false));
+        // a collated text groups under `utf8`; JSON text has no collation to undo
+        let binary = |t: &str, coll: Option<&str>| column("c", t, None, None, coll).binary_collation;
+        assert_eq!(binary("text", Some("en-ci")), Some("utf8"));
+        assert_eq!(binary("text", None), None);
+        assert_eq!(binary("variant", None), None);
     }
 
     #[test]

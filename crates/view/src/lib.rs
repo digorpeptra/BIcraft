@@ -122,6 +122,36 @@ pub fn server_page(interact_token: Option<&str>, view_id: &str) -> String {
     page.replacen(DOWNLOAD_SLOT, r#"<meta name="bicraft-download" content="1">"#, 1)
 }
 
+/// The route of a page drawn in high contrast, relative to the viewer (`bicraft-cli serve` answers
+/// it under `/w/<id>/view/` too); the page index follows.
+pub const CONTRAST_ROUTE: &str = contrast::ROUTE;
+
+/// The route of a page drawn in its own colours (report-page tooltips), relative to the viewer
+/// (`bicraft-cli serve` answers it under `/w/<id>/view/` too); the page index follows, read as
+/// [`contrast_page`] reads it.
+pub const DRAWN_ROUTE: &str = contrast::DRAWN_ROUTE;
+
+/// The page index of a high-contrast route's tail (`rest` after [`CONTRAST_ROUTE`]): a 0-based
+/// decimal within the viewer's bound, else `None`.
+pub fn contrast_page(rest: &str) -> Option<usize> {
+    contrast::page_index(rest)
+}
+
+/// Page `page` of `snapshot` drawn by the renderer in high contrast (`high_contrast`, the
+/// palette of `report.render {high_contrast}`) or in its own colours, with its hit map: the JSON
+/// answer of [`CONTRAST_ROUTE`] (`{seq, page, asset, width, height, hits}`) and the PNG to serve
+/// at `api/asset/<asset>`. `seq` must differ between drawings of one run, so asset ids do.
+/// `Err` holds the status and message when there is nothing to draw.
+pub fn draw_page(
+    snapshot: &Value,
+    assets: &HashMap<String, Arc<[u8]>>,
+    seq: u64,
+    page: usize,
+    high_contrast: bool,
+) -> Result<(Value, Vec<u8>), (Status, String)> {
+    contrast::draw(snapshot, assets, seq, page, high_contrast)
+}
+
 /// The page's `Content-Security-Policy` (also in server mode).
 pub const PAGE_CONTENT_SECURITY_POLICY: &str = PAGE_CSP;
 /// The headers of an asset response: inert as a document, same-origin only.
@@ -403,7 +433,7 @@ impl ViewHandle {
         self.shared.interact.is_some()
     }
 
-    /// Offers `bytes` to the page as file `name` (a `.pdf`, `.csv` or `.xlsx`), and returns the
+    /// Offers `bytes` to the page as file `name` (a type [`download_mime`] names), and returns the
     /// URL the page fetches it from (`api/download/<id>`, relative to the page). `None` when
     /// interactions are disabled, the type is not one of those, or the file is larger than
     /// [`MAX_DOWNLOAD_BYTES`].
@@ -468,12 +498,19 @@ impl ViewHandle {
     }
 }
 
-/// The `Content-Type` of a file offered for download, by its extension.
+/// The `Content-Type` of a file offered for download, by its extension: an export's PDF, CSV,
+/// XLSX or PNG, a model documentation's HTML or Markdown, a converted PBIX, PBIT or project ZIP.
+/// Every one is served as an attachment under a sandboxing `Content-Security-Policy`.
 pub fn download_mime(ext: &str) -> Option<&'static str> {
     match ext {
         "pdf" => Some("application/pdf"),
         "csv" => Some("text/csv; charset=utf-8"),
         "xlsx" => Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+        "png" => Some("image/png"),
+        "html" => Some("text/html; charset=utf-8"),
+        "md" => Some("text/markdown; charset=utf-8"),
+        "pbix" | "pbit" => Some("application/octet-stream"),
+        "zip" => Some("application/zip"),
         _ => None,
     }
 }

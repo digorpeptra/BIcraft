@@ -474,6 +474,30 @@ fn throttling_is_retried_and_long_statements_cancelled() {
     );
 }
 
+/// A server that answers each result partition slowly cannot stretch the reading of a result
+/// past the statement's longest wait.
+#[test]
+fn slow_partitions_stop_at_the_statement_deadline() {
+    let server = FakeServer::start(Account {
+        partition_rows: 1,
+        partition_delay: Duration::from_millis(400),
+        ..account()
+    });
+    let c = connector(
+        &server,
+        Some(TOKEN),
+        Settings {
+            max_wait: Duration::from_millis(300),
+            ..settings()
+        },
+    );
+    let r = load_m_with(&query("ORDERS", ",\n    R = T"), &options(&c));
+    assert!(
+        matches!(&r, Err(Error::Connector(m)) if m.contains("was not read within")),
+        "{r:?}"
+    );
+}
+
 #[test]
 fn hosts_and_arguments_are_checked_before_any_request() {
     let server = FakeServer::start(account());

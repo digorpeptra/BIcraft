@@ -55,6 +55,14 @@ bicraft-postgres = { workspace = true, features = ["fake-server"] }
 bicraft-mysql = { workspace = true, features = ["fake-server"] }
 # The scripted fake DRDA server of the IBM Db2 source test (get_data_ui_tests.rs).
 bicraft-db2 = { workspace = true, features = ["fake-server"] }
+# The scripted fake SAP HANA server of the SAP HANA source test (get_data_ui_tests.rs).
+bicraft-hana = { workspace = true, features = ["fake-server"] }
+# The scripted fake ClickHouse HTTP server of the ClickHouse source test (get_data_ui_tests.rs).
+bicraft-clickhouse = { workspace = true, features = ["fake-server"] }
+# The scripted fake Exasol server of the Exasol source test (get_data_ui_tests.rs).
+bicraft-exasol = { workspace = true, features = ["fake-server"] }
+# The scripted fake HiveServer2 server of the Spark and Impala source tests (get_data_ui_tests.rs).
+bicraft-hive = { workspace = true, features = ["fake-server"] }
 # The test HTTP server of the Web and OData source tests (get_data_ui_tests.rs).
 bicraft-webdata = { workspace = true, features = ["fake-server"] }
 # Reads the cmaps of the app's fonts (every character of the UI has a glyph).

@@ -43,6 +43,158 @@ byte-for-byte deterministic.
 No `.pbi/` folder is written: `localSettings.json`, `editorSettings.json` and `cache.abf` are
 local state that Desktop creates on first open.
 
+## Editor settings (`.pbi/editorSettings.json`, G106)
+
+Sources: Microsoft's schema `fabric/item/semanticModel/editorSettings/1.0.0/schema.json` in
+`microsoft/json-schemas` (MIT, vendored unmodified under `crates/pbip/schemas/` for tests), and a
+project saved by Desktop in the maintainers' corpus (not committed), which holds this file.
+
+The schema describes an optional, source-controlled JSON object: `$schema` (required, any 1.x
+minor) and eight booleans, `showHiddenFields`, `autodetectRelationships`,
+`parallelQueryLoading`, `typeDetectionEnabled`, `relationshipImportEnabled`,
+`relationshipRefreshEnabled`, `runBackgroundAnalysis`,
+`shouldNotifyUserOfNameConflictResolution`. Three of them are File › Options › Current file ›
+Data load's relationship options:
+
+| Property | Option | BIcraft |
+|---|---|---|
+| `relationshipImportEnabled` | Import relationships from data sources on first load | applied by `model.refresh` (below) |
+| `relationshipRefreshEnabled` | Update or delete relationships when refreshing data | applied by `model.refresh` (below) |
+| `autodetectRelationships` | Autodetect new relationships after data is loaded | applied by `model.refresh` (below) |
+
+`bicraft_pbip::read_editor_settings` and `write_editor_settings` move the text; the engine
+(`crates/engine/src/editor_settings.rs`) keeps it as read at `file.open` and changes it only when
+`model.set {relationship_import, relationship_refresh, autodetect_relationships}` sets a value
+the object does not have yet. Then the object is written back pretty-printed with two spaces,
+every other property kept, in its place (a property the schema does not list too, so a newer
+minor's options survive). A new file starts with the 1.0.0 `$schema` and the four properties
+Desktop writes true in a new file (`autodetectRelationships`, `parallelQueryLoading`,
+`typeDetectionEnabled`, `relationshipImportEnabled`), then the change. A save writes the file only
+when the session's text differs from the file's, so a project whose options did not change keeps
+the file's bytes, and a project without the file gets none. A save as a new project writes the
+session's text when there is one (a PBIX's `Settings`, below, turned into this form).
+
+**What Desktop writes and reads** (Power BI Desktop 2.160.1233.0, Store; synthetic projects
+saved after changing File › Options › Current file › Data load, 2026-12-13):
+
+| Situation | Desktop |
+|---|---|
+| New file, default options | `{"version": "1.0", "autodetectRelationships": true, "parallelQueryLoading": true, "typeDetectionEnabled": true, "relationshipImportEnabled": true}` (key order as listed; `relationshipRefreshEnabled` and `shouldNotifyUserOfNameConflictResolution` follow when true) |
+| An option turned off | its property is left out; Desktop writes only the true ones |
+| File present, property absent | read as off (the dialog shows the box unchecked) |
+| No file | Desktop's defaults: import on, refresh off, autodetect on, parallel loading Default |
+| A file with `$schema` instead of `version` (BIcraft's) | read as usual |
+| Parallel loading "One" | `parallelQueryLoading` left out, and `maxParallelismPerRefresh: 1` on the model (`model.tmdl`) |
+| "Import relationships" turned off | "Update or delete relationships" turns off with it |
+
+Since an absent property reads as off when the file exists, a file holding only the option
+`model.set` changed would turn type detection and parallel loading off in Desktop; that is why a new
+file starts from Desktop's defaults. BIcraft keeps `$schema` (the schema requires it; Desktop
+reads it) rather than Desktop's `version`, which the published schema does not list.
+
+Absent property in BIcraft's results: the option is reported as not set (`null` in the snapshot
+and in `model.set`'s result) and nothing is applied.
+
+**What Desktop's refresh does (2026-12-13).** Power BI Desktop 2.160.1233.0 (Store), four
+synthetic projects of two `#table` queries, Sales and Product, sharing a `ProductKey` column
+that `relationship.autodetect` relates, opened, refreshed and saved in Desktop:
+
+| Project opened | File Desktop saved | Relationship after the refresh |
+|---|---|---|
+| `editorSettings.json` with `$schema` and `autodetectRelationships` true, no data cache | `{"version":"1.0","autodetectRelationships":true}` | none |
+| no `editorSettings.json` | `{"version":"1.0","autodetectRelationships":true,"parallelQueryLoading":true,"typeDetectionEnabled":true,"relationshipImportEnabled":true,"shouldNotifyUserOfNameConflictResolution":true}` | none |
+| `autodetectRelationships` false | `{"version":"1.0"}` | none |
+| the first project as Desktop saved it (with `cache.abf`), plus a table Price with a `ProductKey` column added to its TMDL | unchanged | none |
+
+So Desktop writes a `version` property instead of `$schema`, writes only the true options of a
+file it read (a false one is dropped, so absent reads as false), and gives a project without the
+file its own defaults, five options on. Its refresh adds no relationship for tables the model
+already defines, whether never loaded (no cache) or added to the model outside Desktop; autodetect
+after load presumably belongs to loading a new query (Get data, Power Query's Close & Apply; not
+observed). BIcraft's
+`model.refresh` autodetects on the tables it loads for the first time (below), which disagrees
+with Desktop for a project without a data snapshot; aligning it, by moving autodetect to the
+commands that add a table, is left (G106). BIcraft still writes `$schema`, not `version`, and
+creates no file for a project without one; Desktop opened the `$schema` form.
+
+**Autodetect after data is loaded.** With `autodetectRelationships` true, `model.refresh` on a
+project runs `relationship.autodetect`'s rules ([model-objects.md](model-objects.md)) and adds the
+candidates that have, at one end, a table this refresh loaded for the first time, in the refresh's
+own undo step; the result lists those tables in `new_tables` and the relationships in
+`autodetected.added`. A table is loaded for the first time when the project's previous data
+snapshot (`.pbi/bicraft-data.bin`) does not hold it; a project read from Desktop's `cache.abf`
+without a snapshot gives no new tables, since the cache's tables are not listed. False or absent:
+the refresh adds nothing.
+
+**Relationships from the data sources.** Microsoft Learn's Data load options page names the two
+options; what a key becomes and which relationships a refresh may touch are BIcraft's own rules
+(`crates/engine/src/relationship_source.rs`). With `relationshipImportEnabled` true and tables
+loaded for the first time, `model.refresh` reads the foreign keys the sources' catalogs hold
+among the model's import tables of one M partition whose query reaches `Sql.Database`,
+`PostgreSQL.Database` or `MySQL.Database` (as `Tables.GetRelationships` reads them; the queries
+are evaluated together so equal connector calls are one connection, and no row is fetched). A
+key with a new table at one end becomes a many-to-one, single-direction relationship from the
+table holding it to the table it references, between the model columns that load the key's
+source columns; it is active unless that makes a filter path ambiguous. A key of several
+columns, a key whose columns the model does not load, a key between two tables already related, a
+table a step changed and a connector that reads no keys are passed over with why
+(`source_relationships.passed`); a failure to read the keys never fails the refresh. The
+relationships imported so are recorded in the data snapshot (notes `source-relationship`,
+BIcraft's own), so that with `relationshipRefreshEnabled` true a later refresh reads the keys
+again and touches only them: a recorded relationship whose column no longer starts a key is
+deleted, one whose key now references another column moves its one side there; relationships the
+user made are never changed. The changes are in the refresh's undo step, before autodetect runs,
+and listed in `source_relationships` (`added`, `removed`, `updated`). Either option false or
+absent: nothing is read or changed. Desktop's own handling (which tables count as first loaded,
+whether an update adds keys that appear later) was not observed.
+
+**Parallel loading of tables.** A project's `model.refresh` loads its import tables in parallel,
+at most the model's `maxParallelismPerRefresh` at once (a public TOM model property, written to
+the model file, in a PBIX the Model row's `MaxParallelismPerRefresh` column; absent or below 1:
+BIcraft's default, the machine's cores, at most 8; 1: one table at a time; at most 64).
+`model.set {parallel_loading}` sets it (0 removes it), where Desktop keeps "Custom" too; 1 also
+turns `parallelQueryLoading` off in the editor settings (a PBIX's
+`ReportSettings.IsParallelQueryLoadingEnabled`), as Desktop writes "One" (tables above and
+below). The tables' results and errors keep the model's order, so a parallel refresh writes what a serial one writes; while a
+Databricks or Snowflake connector logs its statements, tables load one at a time so that each
+reports its own. A PBIX refresh loads its tables the same way, writing the bytes a serial refresh
+writes ([mcp.md](../mcp.md), *On a PBIX*).
+
+**PBIX: the `Settings` part.** A PBIX keeps the same options in its `Settings` part, UTF-16LE
+JSON (Power BI Desktop 2.160.1233.0, Store; a synthetic PBIX saved after each change, 2026-12-13):
+
+| Option | Where | Absent |
+|---|---|---|
+| Import relationships on first load | `QueriesSettings.RelationshipImportEnabled` | off (Desktop leaves the key out when off) |
+| Update or delete relationships on refresh | `QueriesSettings.RelationshipRefreshEnabled` | off (likewise) |
+| Autodetect new relationships | `ReportSettings.IsRelationshipAutodetectionEnabled` | on (Desktop writes `false` when off; a BIcraft file without the key showed it checked) |
+| Type detection | `QueriesSettings.TypeDetectionEnabled` | not observed; BIcraft reads it as on, Desktop's default |
+| Parallel loading "One" | `ReportSettings.IsParallelQueryLoadingEnabled: false`, and `maxParallelismPerRefresh: 1` on the model | on |
+| Parallel loading "Custom" n | `maxParallelismPerRefresh: n` on the model, no `Settings` key | |
+| Parallel loading "Default" | no model property | |
+
+BIcraft keeps the part's text in the session like a project's file: `model.set` sets the key in its
+section (other keys kept, compact JSON as Desktop writes it), `file.save` and `file.save_as` to a
+PBIX write the part only when the text changed (its name's case, encoding and compression kept),
+and a save as a new project writes the project's form, each option as Desktop reads the package
+(absent keys as in the table). A project saved as a PBIX gets the writer's default `Settings`
+part; its options reach the part at the next `file.save`. `model.set {parallel_loading}` writes the model
+property and, for 1, the `Settings` flag (above).
+
+**PBIX refresh.** A PBIX refresh reads the options from the part as opened or changed by
+`model.set` and applies the two relationship options from the sources as a project's does.
+Changed and not yet saved, they are still unsaved edits for saving and closing, but the next
+refresh applies them instead of refusing them as unsaved edits (a model edit beside them is still
+refused), and they stay unsaved until `file.save` writes them. A PBIX lists no earlier loads, so a
+table counts as loaded for the first time when the file held no rows for it (written without
+rows, `empty_tables`, or never loaded); the relationships added, moved or deleted are written into
+the file with the rows, only between tables the refresh writes again (whose key columns are then
+stored as a relationship's "one" side needs), and recorded in the model's own annotation
+`BIcraft_SourceRelationships` (a JSON list of from table, from column, to table, to column)
+instead of the project's data snapshot. Autodetect after load is not applied to a PBIX: it needs
+the loaded rows, and a relationship added after the refresh may be refused at save when its "one"
+column is not stored for it.
+
 ## Versions chosen, and why
 
 | File | Choice | Why |
@@ -69,10 +221,41 @@ writers use. `cargo xtask schema-watch` compares that table with the schemas Mic
   Desktop.
 - **`$schema` on `.pbip` and `definition.pbism`.** Desktop 2.157 omits it there (V1 form);
   the newer `$schema` form is accepted by the loader and required by the public schemas.
-- **No base theme.** Desktop references `StaticResources/SharedResources/BaseThemes/<theme>.json`,
-  a Microsoft asset we must not ship, so `themeCollection` is empty and the report uses the
-  default theme. The schema allows this.
-- **1280 × 720 page** (Desktop's 16:9 default).
+- **Base theme by name, without its file** (since 2026-12-13, below). Desktop writes
+  `StaticResources/SharedResources/BaseThemes/<theme>.json`, a Microsoft asset we must not ship,
+  and a `SharedResources` package listing it; BIcraft writes only the `baseTheme` reference.
+- **1280 × 720 page.** Desktop 2.160.1233.0's new report has a 1920 × 1080 page and a
+  `report.json` `objects.section` `verticalAlignment` of `'Top'` (below); BIcraft keeps its
+  16:9 page of 1280 × 720.
+
+### Base theme of a new report (2026-12-13)
+
+Power BI Desktop 2.160.1233.0 (Store, French UI), 2026-12-13: Desktop started without a file
+offers a blank report; saved as a PBIX through Save As (the Save button by UI Automation, the
+file dialog by window messages: `tools/packaging-oracle/save-as.ps1`), its
+`Report/definition/report.json` (PBIR inside the PBIX) holds `themeCollection.baseTheme` = `{name:
+"Fluent2-CY26SU11", reportVersionAtImport: {visual: "2.15.0", report: "3.4.0", page: "2.3.1"},
+type: "SharedResources"}`, a `resourcePackages` entry `SharedResources` whose one item is that
+theme's file (`BaseThemes/Fluent2-CY26SU11.json`, type `BaseTheme`), the same `settings` as
+BIcraft's, and one page of 1920 × 1080 named `Page 1`.
+
+Then a BIcraft project (a column chart and a table) opened in Desktop four ways, the drawn
+titles read from the page DOM (`tools/render-oracle/cells.mjs`):
+
+| `report.json` | Desktop draws |
+|---|---|
+| `themeCollection: {}` (BIcraft until 2026-12-13) | the classic look: a 12 px light grey title on one line |
+| `baseTheme` Fluent2-CY26SU11 and its `resourcePackages` item, no file | Desktop's new-report look: a 20 px #242424 title and a 16 px #616161 subtitle |
+| `baseTheme` only, no package, no file | the same |
+| `baseTheme`, package and Desktop's own theme file (local check only) | the same |
+
+So Desktop draws a named base theme it ships without the report carrying the file. `report.new`
+and `project.new` (`bicraft_pbip::blank_report` and the created project) now write the
+`baseTheme` reference alone, with Desktop's `reportVersionAtImport`
+(`NEW_REPORT_BASE_THEME`), so a new BIcraft report opens in Desktop as Desktop's own new report
+does. BIcraft's renderer resolves the name to its built-in modern palette (the file's text classes
+and visual styles are not known without it), so its drawing of such a report is not Desktop's
+Fluent 2 look yet.
 
 ## Safety rules
 

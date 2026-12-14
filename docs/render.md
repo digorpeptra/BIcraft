@@ -356,7 +356,9 @@ Desktop's File › Export › Export to PDF does. Pages: every page not hidden (
 current page, a 1-based range (`"2-4"`, `"1,3-5"`; hidden pages skipped unless `hidden: true`),
 or pages named one by one (exported even when hidden). Each report page is one PDF page at its
 size and aspect ratio: 0.75 pt per report pixel (96 px per inch), so a 1280 × 720 page is
-960 × 540 pt.
+960 × 540 pt. Power BI Desktop 2.160.1233.0 adds an 18 pt margin on every side (996 × 576 pt),
+has no tags or outline, and leaves hidden pages out as BIcraft does
+([formats/export-data.md](formats/export-data.md), "Export to PDF").
 
 **How it is drawn.** The pages go through the same snapshot and drawing code as the PNG. Under
 a vector scope (`canvas.rs` `VectorScope`) every canvas also records what it draws, in report
@@ -942,7 +944,18 @@ number formats), funnel 0.958 (its label style is not read yet).
     edge to edge (the first bar at the plot's start, the last bar's end at its end) and it
     scrolls only when a category would be narrower than 20 px, as many as fit then (Power BI
     Desktop 2.160.1151.0, 2026-12-04: four of five regions on a 92 × 40 visual, 21.6 px each;
-    five on 140 × 40, 184 × 80 and 200 × 150, BIcraft within 0.3 px). Clustered series share
+    five on 140 × 40, 184 × 80 and 200 × 150, BIcraft within 0.3 px). There, Desktop draws the
+    scroll bar's thumb darker, about #707070 (BIcraft draws #707070, the `Ctx` token
+    `scroll_thumb_bare`), and no gridlines (observed 2026-12-04, Desktop 2.160.1151.0). Its plot
+    is lower too, measured on 2026-12-13 (Power BI Desktop 2.160.1233.0, `cargo xtask oracle-gen
+    charts`, page Bare: six such charts, title hidden, values 40, 60, 100, 80 and 20, the drawn
+    columns' boxes read from the page's DOM): the plot's top is 14 px below the visual's top at
+    every size (92 × 40, 140 × 40, 184 × 80, 200 × 150, 300 × 200, 92 × 60), its bottom 6 px
+    above the visual's bottom, and when the chart scrolls (92 × 40 and 92 × 60) the scroll bar is
+    10 px thick and ends 5 px above the visual's bottom, the plot ending 6 px above it: a 5 px
+    plot on 92 × 40, where Desktop still draws its four columns. BIcraft draws the same
+    (`axes::BARE_TOP`, `BARE_BOTTOM`, `SCROLL_BARE`, `BARE_SCROLL_GAP`), within a pixel on the
+    six sizes. Clustered series share
     the bar without gaps. Columns on a continuous date axis sit at
     their dates from edge to edge, 13 px short of the right edge, like line charts' date axes.
   - *Chart text size.* Axis labels, legends and data labels are 9 pt (12 px; 8 pt in the classic
@@ -961,7 +974,12 @@ number formats), funnel 0.958 (its label style is not read yet).
     at 9 pt; a scrolling chart compares its preferred category width, 20 px, not its slightly
     wider laid-out step), the turned labels' end at the category centre, cut
     with an ellipsis to a quarter of the chart's height, which is reserved under the plot; the
-    plot moves right so that the first 35° label stays inside. Date axes skip labels by 1, 2, 3,
+    plot moves right so that the first 35° label stays inside, 8 px beyond its end beside a value
+    axis. With the value axis hidden the label may end at the plot's start: Desktop
+    2.160.1151.0 (2026-12-04) put the first column of a 200 px chart of five regions 23 px from
+    the visual's edge, where the 8 px put BIcraft's at 32 px; without them BIcraft draws it at
+    23 px on five regions named "Europe" to "Oceania" (which regions Desktop drew is not
+    recorded; reading the 9 px as those 8 px is BIcraft's rule from that one measurement). Date axes skip labels by 1, 2, 3,
     6 or 12 periods as soon as they would not keep the 0.4-font-size gap (never word-wrapped). Horizontal bars: labels right-aligned 9.5 px from the plot, their column at
     most `maxMarginFactor` of the width.
   - *Layout.* Value labels 10 px left of the plot, the plot's top half a label height under the
@@ -1101,7 +1119,12 @@ reproducible renders; a Desktop capture taken on another day shows other ages.
 All statuses: `drawn` (the renderer drew the visual from evaluated values, or a text box,
 shape, image, button), `preview` (made-up values or an unevaluated bound value, with the
 reason in `note`), `placeholder` (a type drawn as a labelled box), `blank` (a data visual with
-no field bound: Desktop's empty-visual prompt) and `skipped` (outside the page, too large).
+no field bound: Desktop's empty-visual prompt), `error` (the visual's query fails as a whole, its
+data's `error`: a visual calculation with an error in a cell, a chart with a legend and a second
+value, a calculation group over whole sparklines; drawn as an error state with the reason in
+`note`, as Desktop 2.160.1233.0 shows such visuals,
+[formats/visual-calculations.md](formats/visual-calculations.md#what-desktop-shows-2026-12-13))
+and `skipped` (outside the page, too large).
 `status` says what was **drawn**, not whether data came back: a card whose measure is blank
 (it shows "(Blank)") or a chart whose filters remove every row is still `drawn`.
 

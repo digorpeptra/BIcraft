@@ -4,6 +4,10 @@
 //! the report, the revision and the files never change; the engine applies the roles' row
 //! filters to every evaluation (`docs/view-snapshot.md`, "View as"). On a server each viewer has
 //! its own View as, which only narrows what that viewer already reads.
+//!
+//! A reader whose server grant names model roles (`view.model_roles`, docs/auth.md "Model
+//! roles") sees a second banner, [`served_banner`]: the report is shown under the roles the
+//! server applies, with nothing that turns them off.
 
 use egui::{RichText, Ui, vec2};
 use serde_json::{Value, json};
@@ -273,6 +277,67 @@ pub fn banner(app: &mut App, ui: &mut Ui) {
     if stop {
         app.interact(json!({"action": "view_as", "roles": null}));
     }
+}
+
+/// How many model roles the server applies to this reader (`view.model_roles`; 0 for an editor,
+/// or outside a server).
+pub fn served_roles(app: &App) -> usize {
+    app.loaded
+        .as_ref()
+        .and_then(|l| l.snap.pointer("/view/model_roles"))
+        .and_then(Value::as_array)
+        .map_or(0, |a| a.iter().filter(|v| v.is_string()).count())
+}
+
+/// The served-roles banner's words: a count, not the names, as the reader's model part lists no
+/// role (docs/auth.md, "Model roles").
+pub fn served_text(l: Lang, n: usize) -> String {
+    l.t(
+        "Model roles applied by the server: {}. The report shows only what they allow; they cannot be turned off.",
+        "Rôles du modèle appliqués par le serveur : {}. Le rapport ne montre que ce qu'ils autorisent ; ils ne peuvent pas être désactivés.",
+    )
+    .replace("{}", &n.to_string())
+}
+
+/// The banner over the views while the server applies model roles to this reader: an icon and
+/// words, keyboard reachable, announced once through the status bar's live region.
+pub fn served_banner(app: &mut App, ui: &mut Ui) {
+    let said = egui::Id::unique("bicraft-served-roles-said");
+    let n = served_roles(app);
+    if n == 0 {
+        ui.data_mut(|d| d.remove::<String>(said));
+        return;
+    }
+    let text = served_text(app.lang, n);
+    if ui.data(|d| d.get_temp::<String>(said)).as_deref() != Some(text.as_str()) {
+        ui.data_mut(|d| d.insert_temp(said, text.clone()));
+        app.status = text.clone();
+    }
+    let t = Tokens::of(app.prefs.theme);
+    egui::Panel::top("bicraft-served-roles-banner")
+        .frame(
+            egui::Frame::NONE
+                .fill(t.accent_soft)
+                .inner_margin(egui::Margin::symmetric(12, 6)),
+        )
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::hover());
+                icons::paint(ui.painter(), r, Icon::Lock, t.text, false);
+                let r = ui.add(
+                    egui::Label::new(RichText::new(&text).font(theme::bold(13.0)).color(t.text))
+                        .sense(egui::Sense::focusable_noninteractive()),
+                );
+                if r.has_focus() {
+                    ui.painter().rect_stroke(
+                        r.rect.expand(2.0),
+                        egui::CornerRadius::same(2),
+                        egui::Stroke::new(2.0, t.focus),
+                        egui::StrokeKind::Outside,
+                    );
+                }
+            });
+        });
 }
 
 #[cfg(test)]

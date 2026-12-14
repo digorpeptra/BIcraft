@@ -326,7 +326,7 @@ fn run(
     };
     let rules = format::Rules::of(v, None);
     let mut notes = Vec::new();
-    let d = finish_data(ctx, v, grid, &[], &level_plan, &rules, Vec::new(), &[]);
+    let d = finish_data(ctx, v, grid, &[], &level_plan, &rules, Vec::new(), &[], false);
     if let Some(r) = d.get("filters_ignored_reason").and_then(Value::as_str) {
         notes.push(r.to_string());
     }

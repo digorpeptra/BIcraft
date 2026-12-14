@@ -36,6 +36,8 @@
 mod agg;
 #[path = "preview_dq_codes.rs"]
 mod codes;
+#[path = "preview_dq_runs.rs"]
+mod runs;
 
 use std::collections::{BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
@@ -633,6 +635,10 @@ fn measures_narrow(model: &SemanticModel, v: &Visual, applied: &Applied) -> bool
 
 /// Most values one condition sends as a list (`List.Contains`).
 const MAX_LISTED: usize = 1000;
+/// Most values a text filter sends as the values it drops (`[c] <> "v" and …`).
+const MAX_EXCLUDED: usize = 100;
+/// Most runs of values a text filter sends as ranges ([`runs::runs`]).
+const MAX_RANGES: usize = 64;
 /// Most distinct values of a text column read to send a text condition.
 const MAX_DISTINCT_TEXTS: usize = 100_000;
 
@@ -785,11 +791,16 @@ fn texts(s: &Session, model: &SemanticModel, t: &Table, column: &str) -> Option<
     got
 }
 
-/// `List.Contains({…}, [source])` of the values of a text column of `t` (source name `source`)
-/// that DAX condition `cond` may keep: every value the source holds whose stored text, or any
-/// text the model stores as the same value, satisfies `cond`. The source then compares exactly
-/// (or up to trailing spaces, which the model drops too), so the rows sent back hold every row
-/// DAX keeps, and DAX applies `cond` again. `None` when `cond` keeps blanks.
+/// The values of a text column of `t` (source name `source`) that DAX condition `cond` may keep:
+/// every value the source holds whose stored text, or any text the model stores as the same
+/// value, satisfies `cond`. The source then compares exactly (or up to trailing spaces, which the
+/// model drops too), so the rows sent back hold every row DAX keeps, and DAX applies `cond`
+/// again. Sent as `List.Contains({…}, [source])` of them (at most [`MAX_LISTED`]); else, or when
+/// `cond` keeps blanks, as the values it drops (`[source] <> "v" and …`, at most
+/// [`MAX_EXCLUDED`], with `[source] <> null` unless it keeps blanks); else as the runs of the
+/// values it keeps in the source's order (`(… >= … and … <= …) or …`, [`runs::runs`], at most
+/// [`MAX_RANGES`]; `or [source] = null` when it keeps blanks). `None` otherwise, or when it keeps
+/// every value and blanks.
 fn text_condition(
     s: &Session,
     model: &SemanticModel,
@@ -799,32 +810,59 @@ fn text_condition(
 ) -> Option<Pushed> {
     use super::general::{CCond, V};
     let cc = CCond::compile(cond, &|_| Some(0))?;
-    if cc.holds(&[V::Blank]) {
-        return None;
-    }
+    let blank = cc.holds(&[V::Blank]);
     let values = texts(s, model, t, source)?;
     let culture = model.culture.as_deref().unwrap_or("en-US");
     let storage = bicraft_vertipaq::system::TextStorage::for_culture(culture, true);
     let keeps = |v: &str| {
         let stored = storage.stored(v);
-        cc.holds(&[V::Text(stored.to_string())]) || (stored.is_empty() && cc.holds(&[V::Blank]))
+        cc.holds(&[V::Text(stored.to_string())]) || (stored.is_empty() && blank)
     };
     let classes: std::collections::HashSet<_> = values
         .iter()
         .filter(|v| keeps(v))
         .map(|v| storage.equivalence_key(v))
         .collect();
-    let picked: Vec<String> = values
+    let picked: Vec<bool> = values
         .iter()
-        .filter(|v| classes.contains(&storage.equivalence_key(v)))
-        .map(|v| m_text(v))
+        .map(|v| classes.contains(&storage.equivalence_key(v)))
         .collect();
-    if picked.is_empty() || picked.len() > MAX_LISTED {
-        return None;
-    }
+    let kept = picked.iter().filter(|k| **k).count();
+    let dropped = picked.len().saturating_sub(kept);
+    let field = format!("[#{}]", m_text(source));
+    let list = |want: bool| -> Vec<String> {
+        values
+            .iter()
+            .zip(&picked)
+            .filter(|(_, k)| **k == want)
+            .map(|(v, _)| m_text(v))
+            .collect()
+    };
+    let m = if !blank && kept > 0 && kept <= MAX_LISTED {
+        format!("List.Contains({{{}}}, {field})", list(true).join(", "))
+    } else if dropped <= MAX_EXCLUDED {
+        let mut parts: Vec<String> = list(false)
+            .into_iter()
+            .map(|v| format!("{field} <> {v}"))
+            .collect();
+        if !blank {
+            parts.insert(0, format!("{field} <> null"));
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        parts.join(" and ")
+    } else {
+        let (m, _) = runs::m_of(&field, &runs::runs(&values, &picked, MAX_RANGES)?);
+        if blank {
+            format!("{m} or {field} = null")
+        } else {
+            m
+        }
+    };
     Some(Pushed {
         column: source.to_string(),
-        m: format!("List.Contains({{{}}}, [#{}])", picked.join(", "), m_text(source)),
+        m,
     })
 }
 

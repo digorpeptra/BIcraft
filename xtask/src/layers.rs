@@ -31,6 +31,10 @@ pub const TABLE: &[(&str, Class)] = &[
     ("bicraft-xpress8", Class::Layer(0)),
     // Parquet files (`Parquet.Document`): the flat subset, read from the format specification
     ("bicraft-parquet", Class::Layer(0)),
+    // Access databases (`Access.Database`): Jet 4 and ACE files, read without the engine
+    ("bicraft-access", Class::Layer(0)),
+    // R data files (`RData.FromBinary`): saved workspaces and single objects, their data frames
+    ("bicraft-rdata", Class::Layer(0)),
     ("bicraft-sqlite", Class::Layer(0)),
     ("bicraft-abf", Class::Layer(0)),
     ("bicraft-vertipaq", Class::Layer(0)),
@@ -52,12 +56,18 @@ pub const TABLE: &[(&str, Class)] = &[
     ("bicraft-dax", Class::Layer(2)),
     ("bicraft-data", Class::Layer(2)),
     ("bicraft-databricks", Class::Layer(3)),
+    ("bicraft-clickhouse", Class::Layer(3)),
     ("bicraft-snowflake", Class::Layer(3)),
     ("bicraft-postgres", Class::Layer(3)),
     ("bicraft-db2", Class::Layer(3)),
+    ("bicraft-exasol", Class::Layer(3)),
+    ("bicraft-hana", Class::Layer(3)),
+    ("bicraft-hive", Class::Layer(3)),
     ("bicraft-mysql", Class::Layer(3)),
     ("bicraft-sqlserver", Class::Layer(3)),
     ("bicraft-webdata", Class::Layer(3)),
+    // `Python.Execute` and `R.Execute`: scripts run by the user's own interpreter, when allowed
+    ("bicraft-scripts", Class::Layer(3)),
     ("bicraft-diff", Class::Layer(3)),
     ("bicraft-tmsl", Class::Layer(3)),
     ("bicraft-tmdl", Class::Layer(3)),

@@ -234,3 +234,117 @@ fn without_credentials_it_says_what_to_do_and_readers_are_refused() {
     assert!(e.contains("network"), "{e}");
     assert_eq!(srv.seen().logins.len(), tried);
 }
+
+/// MariaDB (G21): Get data's MariaDB entry runs `MariaDB.Contents` through the MySQL client
+/// against the fake server's MariaDB mode: no credentials refused before any connection, then
+/// credentials of kind `mariadb`, the Navigator by database (`Name`/`Kind` steps) or of one
+/// database, preview, load and refresh with `allow_connectors: ["mariadb"]`, the source's
+/// credential kind and privacy level.
+#[test]
+fn mariadb_from_get_data_to_refresh() {
+    let answer_one = |q: &str| {
+        if q == sql::OBJECTS_ONE {
+            answer(sql::OBJECTS)
+        } else {
+            answer(q)
+        }
+    };
+    let srv = fake::start(Script {
+        method: fake::Method::Native,
+        mariadb: true,
+        ..Script::new(USER, PASSWORD, Arc::new(answer_one))
+    })
+    .unwrap();
+    let server = srv.server();
+    let mut s = session();
+    let browse = json!({"kind": "mariadb", "server": server});
+    let e = s.execute("source.navigate", &browse).unwrap_err();
+    assert!(e.contains("MariaDB") && e.contains("source.credentials"), "{e}");
+    assert!(srv.seen().logins.is_empty());
+    let c = run(
+        &mut s,
+        "source.credentials",
+        json!({"kind": "mariadb", "server": format!("{server};shop"), "user": USER, "password": PASSWORD}),
+    );
+    assert_eq!(
+        (c["kind"].as_str(), c["stored"].as_bool()),
+        (Some("mariadb"), Some(true)),
+        "{c}"
+    );
+    assert!(s.mysql_credentials.get(&server).is_none() && s.mariadb_credentials.get(&server).is_some());
+
+    // every database: a step per database, then its table
+    let nav = run(&mut s, "source.navigate", browse);
+    assert_eq!(nav["allow_connectors"], json!(["mariadb"]));
+    let items = nav["items"].as_array().unwrap();
+    let names: Vec<&str> = items.iter().filter_map(|i| i["name"].as_str()).collect();
+    assert_eq!(names, ["shop.orders", "shop.recent"], "{nav}");
+    let m = items[0]["m"].as_str().unwrap();
+    for want in [
+        format!("Source = MariaDB.Contents(\"{server}\")"),
+        "shop_Database = Source{[Name=\"shop\",Kind=\"Database\"]}[Data]".to_string(),
+        "orders_Table = shop_Database{[Name=\"orders\",Kind=\"Table\"]}[Data]".to_string(),
+    ] {
+        assert!(m.contains(&want), "{want}\n{m}");
+    }
+    // one database
+    let nav = run(
+        &mut s,
+        "source.navigate",
+        json!({"kind": "mariadb", "server": server, "database": "shop"}),
+    );
+    let items = nav["items"].as_array().unwrap();
+    assert_eq!(items[0]["name"], "orders", "{nav}");
+    assert_eq!(items[1]["kind"], "View", "{nav}");
+    let m = items[0]["m"].as_str().unwrap().to_string();
+    assert!(
+        m.contains(&format!("MariaDB.Contents(\"{server}\", \"shop\")"))
+            && m.contains("orders_Table = Source{[Name=\"orders\",Kind=\"Table\"]}[Data]"),
+        "{m}"
+    );
+    let p = |c: &str| json!({"expression": m, "allow_connectors": [c]});
+    assert!(s.execute("query.preview", &p("mysql")).is_err());
+    let preview = run(&mut s, "query.preview", p("mariadb"));
+    assert_eq!(preview["rows"], json!([[1, 3], [2, 5]]), "{preview}");
+
+    run(
+        &mut s,
+        "source.load",
+        json!({"tables": [{"name": "Orders", "m": m}], "allow_connectors": ["mariadb"]}),
+    );
+    let dir = TempDir::new("engine-mariadb-save");
+    run(&mut s, "file.save_as", json!({"path": dir.join("shop.pbip")}));
+    run(
+        &mut s,
+        "model.refresh",
+        json!({"tables": ["Orders"], "allow_connectors": ["mariadb"]}),
+    );
+    let rows = run(&mut s, "table.rows", json!({"table": "Orders"}));
+    assert_eq!(rows["rows"].as_array().map(Vec::len), Some(2), "{rows}");
+    let seen = srv.seen();
+    assert!(seen.logins.iter().all(|(u, _, tls, _)| u == USER && *tls));
+    assert!(seen.logins.iter().any(|(_, d, _, _)| d.is_empty()));
+    assert!(seen.logins.iter().any(|(_, d, _, _)| d == "shop"));
+
+    let settings = run(&mut s, "source.settings", json!({}));
+    let source = settings["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["kind"] == "mariadb")
+        .cloned()
+        .unwrap_or_else(|| panic!("{settings}"));
+    assert_eq!(source["credential"], "database", "{source}");
+    let level = run(
+        &mut s,
+        "source.privacy",
+        json!({"kind": "mariadb", "source": server, "level": "private"}),
+    );
+    assert_eq!(level["kind"], "mariadb", "{level}");
+    let c = run(
+        &mut s,
+        "source.credentials",
+        json!({"kind": "mariadb", "server": server, "clear": true}),
+    );
+    assert_eq!(c["cleared"], true, "{c}");
+}

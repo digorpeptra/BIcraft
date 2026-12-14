@@ -1,11 +1,13 @@
 //! File › Options and settings (the File view's Options page): the current file's Regional
 //! settings (the model culture, `model.set {culture}`), Data load (type detection for Get data,
-//! a window preference; the file's auto date/time, `model.set {auto_date_time}`), Privacy (the Data
+//! a window preference; the file's auto date/time, `model.set {auto_date_time}`; its relationship
+//! options, `model.set {relationship_import, relationship_refresh, autodetect_relationships}`; its
+//! parallel loading of tables, `model.set {parallel_loading}`), Privacy (the Data
 //! source settings dialog; the firewall applies the levels), Semantic model (discourage
 //! implicit measures, `model.set`), its Report settings, as in Desktop's Options › Current file ›
 //! Report settings, its Query reduction, then Save automatically and auto-recovery, and the
 //! global pages. Each control runs its command with the one value it changes; the page reads the
-//! values back from the snapshot (`model.culture`, `model.auto_date_time`,
+//! values back from the snapshot (`model.culture`, `model.auto_date_time`, the relationship options,
 //! `model.discourage_implicit_measures`, `report.settings`, docs/view-snapshot.md), so it always
 //! shows the file's state. Options BIcraft does not apply are listed as such with the reason,
 //! never as controls. Save automatically is a window preference
@@ -324,7 +326,8 @@ fn not_applied(ui: &mut Ui, l: Lang, items: &[(EnFr, EnFr)]) {
 
 /// Data load: type detection for Get data (a window preference, `source.navigate
 /// {detect_types}`), the file's auto date/time (`model.set {auto_date_time}`, which adds or
-/// removes the hidden date tables), and the load options BIcraft does not apply.
+/// removes the hidden date tables), its relationship options ([`relationships`]) and its parallel
+/// loading of tables ([`parallel_loading`]).
 fn data_load(app: &mut App, ui: &mut Ui) {
     let l = app.lang;
     page_title(ui, l.t("Data load", "Chargement des données"));
@@ -386,49 +389,180 @@ fn data_load(app: &mut App, ui: &mut Ui) {
             dim(ui, &format!("{} {why}", l.t("Unavailable:", "Indisponible :")));
         }
     }
-    not_applied(
-        ui,
-        l,
-        &[
-            (
-                (
-                    "Import relationships from data sources on first load",
-                    "Importer les relations des sources de données au premier chargement",
-                ),
-                (
-                    "BIcraft reads no relationship from a source.",
-                    "BIcraft ne lit aucune relation dans une source.",
-                ),
-            ),
-            (
-                (
-                    "Update or delete relationships when refreshing data",
-                    "Mettre à jour ou supprimer les relations à l'actualisation",
-                ),
-                (
-                    "a refresh leaves the relationships as they are.",
-                    "une actualisation laisse les relations telles quelles.",
-                ),
-            ),
-            (
-                (
-                    "Autodetect new relationships after data is loaded",
-                    "Détecter les nouvelles relations après le chargement",
-                ),
-                (
-                    "run Autodetect relationships (Modeling) when you want it.",
-                    "lancez Détecter les relations (Modélisation) quand vous le souhaitez.",
-                ),
-            ),
-            (
-                ("Parallel loading of tables", "Chargement parallèle des tables"),
-                (
-                    "BIcraft chooses how tables load.",
-                    "BIcraft choisit comment les tables se chargent.",
-                ),
-            ),
-        ],
+    relationships(app, ui);
+    parallel_loading(app, ui);
+}
+
+/// The most tables at once Custom offers.
+const PARALLEL_MAX: [u64; 9] = [2, 3, 4, 6, 8, 12, 16, 32, 64];
+
+/// Data load › Parallel loading of tables: `model.set {parallel_loading}` (0: BIcraft's default,
+/// 1: one table at a time, more: at most that many), kept in the model.
+fn parallel_loading(app: &mut App, ui: &mut Ui) {
+    let l = app.lang;
+    let Some(n) = app
+        .loaded
+        .as_ref()
+        .and_then(|x| x.snap.pointer("/model/parallel_loading"))
+        .and_then(Value::as_u64)
+    else {
+        return;
+    };
+    let t = Tokens::get(ui.ctx());
+    ui.add_space(8.0);
+    ui.label(
+        RichText::new(l.t("Parallel loading of tables", "Chargement parallèle des tables"))
+            .font(theme::bold(13.5))
+            .color(t.text),
     );
+    let can = crate::ribbon::state(app, MODEL_SET);
+    let mut pick: Option<u64> = None;
+    ui.add_enabled_ui(can.is_ok(), |ui| {
+        if ui.radio(n == 0, l.t("Default", "Par défaut")).clicked() && n != 0 {
+            pick = Some(0);
+        }
+        if ui
+            .radio(n == 1, l.t("One table at a time", "Une table à la fois"))
+            .clicked()
+            && n != 1
+        {
+            pick = Some(1);
+        }
+        if ui.radio(n >= 2, l.t("Custom", "Personnalisé")).clicked() && n < 2 {
+            pick = Some(4);
+        }
+        if n >= 2 {
+            ui.horizontal(|ui| {
+                let label = ui.label(
+                    RichText::new(l.t(
+                        "Most tables loaded at once",
+                        "Nombre maximal de tables chargées à la fois",
+                    ))
+                    .color(t.text),
+                );
+                egui::ComboBox::from_id_salt("bicraft-options-parallel")
+                    .selected_text(n.to_string())
+                    .show_ui(ui, |ui| {
+                        for v in PARALLEL_MAX {
+                            if ui.selectable_label(v == n, v.to_string()).clicked() && v != n {
+                                pick = Some(v);
+                            }
+                        }
+                    })
+                    .response
+                    .labelled_by(label.id);
+            });
+        }
+    });
+    dim(
+        ui,
+        l.t(
+            "How many import tables a refresh of a PBIP project loads at once; Default uses the machine's cores, at most 8. Saved in the model.",
+            "Nombre de tables importées qu'une actualisation d'un projet PBIP charge à la fois ; Par défaut utilise les cœurs de la machine, 8 au plus. Enregistré dans le modèle.",
+        ),
+    );
+    if let Err(why) = &can {
+        dim(ui, &format!("{} {why}", l.t("Unavailable:", "Indisponible :")));
+    }
+    if let Some(v) = pick {
+        app.run(
+            crate::actions::Call {
+                id: MODEL_SET,
+                params: json!({ "parallel_loading": v }),
+            },
+            Then::Output(OUTPUT),
+        );
+    }
+}
+
+/// One relationship option of Data load: its `model.set` parameter, its label and what BIcraft
+/// does with it.
+struct RelOption {
+    param: &'static str,
+    label: EnFr,
+    note: EnFr,
+}
+
+const REL_OPTIONS: [RelOption; 3] = [
+    RelOption {
+        param: "relationship_import",
+        label: (
+            "Import relationships from data sources on first load",
+            "Importer les relations des sources de données au premier chargement",
+        ),
+        note: (
+            "On, a refresh makes the foreign keys of SQL Server, PostgreSQL and MySQL sources relationships between the tables it loads for the first time.",
+            "Activée, une actualisation fait des clés étrangères des sources SQL Server, PostgreSQL et MySQL des relations entre les tables chargées pour la première fois.",
+        ),
+    },
+    RelOption {
+        param: "relationship_refresh",
+        label: (
+            "Update or delete relationships when refreshing data",
+            "Mettre à jour ou supprimer les relations à l'actualisation",
+        ),
+        note: (
+            "On, a refresh updates or deletes the relationships imported from the sources as their keys change; the ones you made stay.",
+            "Activée, une actualisation met à jour ou supprime les relations importées des sources quand leurs clés changent ; celles que vous avez créées restent.",
+        ),
+    },
+    RelOption {
+        param: "autodetect_relationships",
+        label: (
+            "Autodetect new relationships after data is loaded",
+            "Détecter les nouvelles relations après le chargement",
+        ),
+        note: (
+            "On, a refresh adds the relationships Autodetect finds for the tables it loads for the first time.",
+            "Activée, une actualisation ajoute les relations que la détection trouve pour les tables chargées pour la première fois.",
+        ),
+    },
+];
+
+/// Data load › Relationships: the three options of the model's editor settings, each through
+/// `model.set` (a PBIP project saves them in `.pbi/editorSettings.json`, a PBIX in its `Settings`
+/// part).
+fn relationships(app: &mut App, ui: &mut Ui) {
+    let l = app.lang;
+    let Some(model) = app.loaded.as_ref().and_then(|x| x.snap.get("model")).cloned() else {
+        return;
+    };
+    let t = Tokens::get(ui.ctx());
+    ui.add_space(8.0);
+    ui.label(
+        RichText::new(l.t("Relationships", "Relations"))
+            .font(theme::bold(13.5))
+            .color(t.text),
+    );
+    let can = crate::ribbon::state(app, MODEL_SET);
+    for o in &REL_OPTIONS {
+        // not set: unchecked (BIcraft applies nothing it was not asked to)
+        let mut on = model.get(o.param).and_then(Value::as_bool).unwrap_or(false);
+        let r = ui.add_enabled(
+            can.is_ok(),
+            egui::Checkbox::new(&mut on, l.t(o.label.0, o.label.1)),
+        );
+        if r.changed() {
+            app.run(
+                crate::actions::Call {
+                    id: MODEL_SET,
+                    params: json!({ o.param: on }),
+                },
+                Then::Output(OUTPUT),
+            );
+        }
+        dim(ui, l.t(o.note.0, o.note.1));
+    }
+    dim(
+        ui,
+        l.t(
+            "A PBIP project saves these options in its editor settings, a PBIX file in its Settings part.",
+            "Un projet PBIP enregistre ces options dans ses paramètres d'éditeur, un fichier PBIX dans sa partie Settings.",
+        ),
+    );
+    if let Err(why) = &can {
+        dim(ui, &format!("{} {why}", l.t("Unavailable:", "Indisponible :")));
+    }
 }
 
 /// Privacy: each source's privacy level, set in the Data source settings dialog, which the

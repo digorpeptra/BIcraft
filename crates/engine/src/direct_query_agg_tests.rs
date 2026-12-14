@@ -1876,7 +1876,8 @@ fn a_dimension_that_cannot_be_joined_leaves_the_visual_on_the_rows() {
 mod sqlserver_text {
     //! Text keys on SQL Server: the fake TDS server holds dbo.Names (ID, NAME) whose NAME is
     //! `nvarchar` of a binary collation (BIN2: compared exactly but for trailing spaces, which it
-    //! groups the way the fake does) or of a case-insensitive one.
+    //! groups the way the fake does) or of a case-insensitive one, grouped under its binary twin
+    //! (`COLLATE Latin1_General_100_BIN2`) the same way; the fake groups nothing else.
 
     use super::*;
     use bicraft_sqlserver::fake::{self, Script, tok};
@@ -1937,13 +1938,17 @@ mod sqlserver_text {
             }
             return Some(t);
         }
-        // `[NAME], COUNT_BIG(*) AS [alias] … GROUP BY [NAME]`: trailing spaces do not count
-        if tail != " GROUP BY [NAME]" {
-            return None;
-        }
+        // `[NAME], COUNT_BIG(*) AS [alias] … GROUP BY [NAME]` on a binary collation, or the key
+        // under the binary twin on a case-insensitive one: trailing spaces do not count
         let (key, count) = items.split_once(", ")?;
         let alias = count.strip_prefix("COUNT_BIG(*) AS [")?.strip_suffix(']')?;
-        if key != "[NAME]" {
+        let grouped = if text == BIN2 {
+            key == "[NAME]" && tail == " GROUP BY [NAME]"
+        } else {
+            key == "[NAME] COLLATE Latin1_General_100_BIN2 AS [NAME]"
+                && tail == " GROUP BY [NAME] COLLATE Latin1_General_100_BIN2"
+        };
+        if !grouped {
             return None;
         }
         let mut groups: Vec<(Option<&str>, i64)> = Vec::new();
@@ -2048,12 +2053,21 @@ mod sqlserver_text {
         );
     }
 
+    /// A `CI_AS` column groups case variants as one: its keys are grouped under the binary twin,
+    /// so each variant comes apart and the model merges them as it stores them.
     #[test]
-    fn text_keys_of_a_case_insensitive_collation_read_the_rows() {
-        let (batches, d, _) = names_visual(tok::NVARCHAR, "engine-dq-agg-sql-ci");
+    fn text_keys_of_a_case_insensitive_collation_are_grouped_under_its_binary_twin() {
+        let (batches, d, compared) = names_visual(tok::NVARCHAR, "engine-dq-agg-sql-ci");
         assert_eq!(d["status"], "ok", "{d}");
-        assert_eq!(path(&d), "rows", "{d}");
-        assert!(batches.iter().all(|q| !q.contains("GROUP BY")), "{batches:?}");
+        assert_eq!(path(&d), "aggregate", "{d}");
+        assert!(compared.is_some());
+        assert_eq!(d["rows"].as_array().unwrap().len(), 4, "{d}");
+        assert!(
+            batches
+                .iter()
+                .any(|q| q.ends_with(" GROUP BY [NAME] COLLATE Latin1_General_100_BIN2")),
+            "{batches:?}"
+        );
     }
 }
 

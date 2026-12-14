@@ -288,3 +288,61 @@ fn a_reader_may_view_as_a_role() {
         "New role is enabled for a reader"
     );
 }
+
+/// A reader's snapshot under the server's model roles (`view.model_roles`, docs/auth.md "Model
+/// roles"), or an editor's.
+fn served(lang: &str, roles: Option<&[&str]>) -> Harness<'static, App> {
+    let mut s = (*super::shop_snapshot().snap).clone();
+    s["view"] = match roles {
+        Some(r) => json!({"role": "reader", "session": "view", "model_roles": r}),
+        None => json!({"role": "editor", "session": "edit"}),
+    };
+    let mut app = App::new(lang, super::fixed(Caps::DESKTOP, Some(super::loaded(s))));
+    app.open_path(Path::new("roles.pbip"));
+    let mut h = harness(app, (1400.0, 860.0));
+    steps(&mut h, 6);
+    h
+}
+
+/// The status bar's live region: its text.
+fn live_text(h: &Harness<'_, App>) -> String {
+    let n = h
+        .root()
+        .children_recursive()
+        .find(|n| n.accesskit_node().role() == egui::accesskit::Role::Status)
+        .expect("the status bar's live region");
+    n.accesskit_node().label().unwrap_or_default()
+}
+
+#[test]
+fn a_reader_under_the_servers_model_roles_sees_and_hears_the_banner() {
+    let mut h = served("en-US", Some(&["East", "West"]));
+    let text = "Model roles applied by the server: 2. The report shows only what they allow; they cannot be turned off.";
+    // announced through the live region, then left alone (once)
+    assert_eq!(live_text(&h), text);
+    h.state_mut().status = "something else".into();
+    steps(&mut h, 3);
+    assert_eq!(live_text(&h), "something else", "announced again");
+    // its name is its words; it takes the keyboard focus and nothing turns the roles off
+    let n = h.get_by_label(text);
+    n.focus();
+    steps(&mut h, 2);
+    assert!(
+        h.get_by_label(text).accesskit_node().is_focused(),
+        "not focusable"
+    );
+    assert!(h.query_by_label("Stop viewing").is_none());
+    assert!(h.query_by_label_contains("Now viewing as").is_none());
+    // in French
+    let h = served("fr-FR", Some(&["East"]));
+    let fr = "Rôles du modèle appliqués par le serveur : 1. Le rapport ne montre que ce qu'ils autorisent ; ils ne peuvent pas être désactivés.";
+    assert_eq!(live_text(&h), fr);
+    assert!(
+        h.get_all_by_label(fr)
+            .any(|n| n.accesskit_node().role() != egui::accesskit::Role::Status),
+        "no French banner"
+    );
+    // an editor has none
+    let h = served("en-US", None);
+    assert!(h.query_by_label_contains("Model roles applied").is_none());
+}

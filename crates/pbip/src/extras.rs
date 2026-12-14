@@ -319,14 +319,14 @@ fn relative_path(dir: &Path, rel: &str, tops: &[&str]) -> Result<PathBuf, &'stat
     Ok(path)
 }
 
-fn read_text(path: &Path) -> Result<String, Error> {
+pub(crate) fn read_text(path: &Path) -> Result<String, Error> {
     let bytes = read_capped(path)?;
     bicraft_opc::decode_text(&path.to_string_lossy(), &bytes)
         .map(|(text, _)| text)
         .map_err(|e| Error::Text(path.into(), e))
 }
 
-fn check_json(path: &Path, text: &str) -> Result<(), Error> {
+pub(crate) fn check_json(path: &Path, text: &str) -> Result<(), Error> {
     match serde_json::from_str::<serde_json::Value>(text.strip_prefix('\u{feff}').unwrap_or(text)) {
         Ok(serde_json::Value::Object(_)) => Ok(()),
         Ok(_) => Err(Error::BadDefinition(path.into(), "not a JSON object")),

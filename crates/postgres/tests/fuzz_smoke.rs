@@ -1,14 +1,16 @@
 //! Fuzz smoke test: mutated backend message streams must give `Err` or messages, never a panic,
-//! a hang or an unbounded allocation. Mirrors the `pg_messages` cargo-fuzz target
+//! a hang or an unbounded allocation, read as PostgreSQL's and as Vertica's (its row
+//! descriptions in both layouts). Mirrors the `pg_messages` cargo-fuzz target
 //! (docs/fuzzing.md).
 
 use bicraft_postgres::auth::Scram;
-use bicraft_postgres::fake::{data_row, encode, error, row_description};
+use bicraft_postgres::fake::{data_row, encode, error, row_description, vertica_row_description};
 use bicraft_postgres::proto::{Backend, read_message};
 use bicraft_postgres::types::{self, oid};
 
 /// Reads every message of the stream; each `DataRow` is decoded against the last row
-/// description, in both formats; SASL messages go through a SCRAM exchange. Shared logic with
+/// description, in both formats; SASL messages go through a SCRAM exchange; every message is
+/// also parsed as a Vertica server's, with and without complex types. Shared logic with
 /// the fuzz target.
 fn exercise(data: &[u8]) {
     let mut rd = data;
@@ -17,6 +19,8 @@ fn exercise(data: &[u8]) {
         let Ok(m) = read_message(&mut rd, 1 << 20) else {
             break;
         };
+        let _ = Backend::parse_vertica(&m, false);
+        let _ = Backend::parse_vertica(&m, true);
         match Backend::parse(&m) {
             Ok(Backend::RowDescription(f)) => fields = f,
             Ok(Backend::DataRow(values)) => {
@@ -85,6 +89,13 @@ fn seeds() -> Vec<Vec<u8>> {
     sign_in.extend_from_slice(b"S\0\0\0\x19client_encoding\0UTF8\0K\0\0\0\x0c\0\0\0\x01\0\0\0\x02");
     sign_in.extend(error("FATAL", "28P01", "password authentication failed"));
     out.push(sign_in);
+    // a Vertica answer: its row description, rows in text format, a SHA-512 sign-in request
+    let mut vertica = vertica_row_description(&columns);
+    let row: Vec<Option<Vec<u8>>> = TYPES.iter().map(|(_, o, t)| Some(encode(*o, 0, t))).collect();
+    vertica.extend(data_row(&row));
+    vertica.extend_from_slice(b"R\0\0\0\x20\0\x01\x02\0\x01\x02\x03\x04\0\0\0\x10");
+    vertica.extend_from_slice(b"0123456789abcdef");
+    out.push(vertica);
     out
 }
 
@@ -92,10 +103,13 @@ fn seeds() -> Vec<Vec<u8>> {
 fn seeds_parse_and_decode() {
     for s in seeds() {
         exercise(&s);
-        // every message of a seed frames and parses
+        // every message of a seed frames and parses (the Vertica seed's as Vertica's)
         let mut rd = s.as_slice();
         while !rd.is_empty() {
-            Backend::parse(&read_message(&mut rd, 1 << 20).unwrap()).unwrap();
+            let m = read_message(&mut rd, 1 << 20).unwrap();
+            Backend::parse(&m)
+                .or_else(|_| Backend::parse_vertica(&m, false))
+                .unwrap();
         }
     }
     // the seeds themselves read cleanly: every value of both rows decodes

@@ -17,6 +17,7 @@
 
 mod create;
 mod dax_queries;
+mod editor_settings;
 mod extras;
 mod report;
 
@@ -32,6 +33,10 @@ pub use dax_queries::{
     DAX_QUERIES, DAX_QUERIES_JSON, DaxQueries, DaxQuery, MAX_QUERY_BYTES, MAX_QUERY_NAME, MAX_QUERY_TABS,
     TMDL_SCRIPTS, TMDL_SCRIPTS_JSON, TmdlScripts, check_query_name, read_dax_queries, read_tmdl_scripts,
     write_dax_queries, write_tmdl_scripts,
+};
+pub use editor_settings::{
+    EDITOR_SETTINGS, EDITOR_SETTINGS_SCHEMA, RELATIONSHIP_OPTIONS, read_editor_settings,
+    write_editor_settings,
 };
 pub use extras::{
     CACHE_ABF, COPILOT_FOLDERS, COPILOT_PBISM_VERSION, DIAGRAM_LAYOUT, MAX_CACHE_BYTES, RESOURCE_FOLDERS,

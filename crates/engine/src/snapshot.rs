@@ -18,6 +18,7 @@ use crate::images::{self, ReportImages};
 use crate::preview::{self, PreviewLimits};
 use crate::refs::field_text;
 use crate::report::report_validation;
+use crate::role_metadata::{Hidden, concealed};
 use crate::theme::{self, Theme};
 use crate::ui_lang::{self, UiLanguage};
 use crate::{Session, Source};
@@ -200,10 +201,16 @@ fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits) -> Va
     // this view's View as (a viewer's own state on a server), for every evaluation below
     let _view_as = crate::call_scope::view_as(view.view_as().cloned());
     let (model_validation, report_validation) = validations(s, limits);
+    // under a server's model roles: only the metadata those roles may see (role_metadata.rs),
+    // no role, no model validation (it names every object), no saved DAX query or TMDL script
+    let served = crate::call_scope::served_now().is_some();
+    let served_view = s.served_view();
+    let shown_model = served_view.as_ref().map(|(m, _)| m).or(s.model.as_ref());
+    // and in the report part, no field, filter or formatting naming what the roles hide
+    let hidden = served_view.as_ref().map(|(_, h)| h);
+    let model_validation = model_validation.filter(|_| !served);
 
-    let model = s
-        .model
-        .as_ref()
+    let model = shown_model
         .map(|m| model_json(m, model_validation.as_ref(), limits))
         .map(|mut v| {
             // the file's option to ignore the privacy levels applies only once confirmed
@@ -212,6 +219,17 @@ fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits) -> Va
                     "ignore_privacy_levels_confirmed".into(),
                     json!(s.privacy.ignore_confirmed),
                 );
+            }
+            // File › Options › Data load's relationship options (editor_settings.rs)
+            if let Some(o) = v.as_object_mut() {
+                o.extend(crate::editor_settings::values(s));
+                // and its parallel loading of tables (refresh_parallel.rs): 0 for the default
+                if let Some(m) = s.model.as_ref() {
+                    o.insert(
+                        "parallel_loading".into(),
+                        json!(crate::refresh_parallel::setting(m).unwrap_or(0)),
+                    );
+                }
             }
             // where the Model view's cards sit (diagram_layout.rs)
             if let (Some(o), Some(d)) = (v.as_object_mut(), crate::diagram_layout::snapshot(s)) {
@@ -306,10 +324,11 @@ fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits) -> Va
             ),
             theme,
             images: s.report_images(),
-            model: s.model.as_ref(),
+            model: shown_model,
             ui: &ui,
             captions: display_captions(s),
             session: s,
+            hidden,
         };
         report_json(r, report_validation.as_ref(), limits, &extras)
     });
@@ -346,7 +365,18 @@ fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits) -> Va
     if let Some(r) = s.report.as_ref() {
         view.annotate(r, &mut snap);
         let cross = crate::interact::cross::targets(s);
-        view.annotate_drill(s.model.as_ref(), r, &cross, &mut snap);
+        view.annotate_drill(shown_model, r, &cross, &mut snap);
+        // under a server's model roles, no drill or interaction detail of a concealed visual
+        if let Some(h) = hidden {
+            crate::role_metadata::conceal_annotations(&mut snap, r, h);
+        }
+    }
+    if served && let Some(o) = snap.as_object_mut() {
+        for key in ["dax_queries", "tmdl_scripts"] {
+            if let Some(tabs) = o.get_mut(key).and_then(|q| q.get_mut("tabs")) {
+                *tabs = json!([]);
+            }
+        }
     }
     snap
 }
@@ -1149,6 +1179,8 @@ struct Extras<'m> {
     key_influencers: HashMap<(String, String), Value>,
     /// Whether key influencers visuals show the estimate.
     ki_estimate: bool,
+    /// Under a server's model roles, what they hide (`role_metadata.rs`).
+    hidden: Option<&'m Result<Hidden, String>>,
 }
 
 fn issue_map(validation: Option<&Result<Value, String>>) -> IssueMap<'_> {
@@ -1241,7 +1273,7 @@ fn report_json(
     // the Filters pane: filters on all pages (docs/view-snapshot.md, "Filters pane")
     o.insert(
         "filters".into(),
-        crate::filter_edit::cards(r.filter_config.as_ref()),
+        filter_cards(r.filter_config.as_ref(), extras.hidden),
     );
     o.insert(
         "filter_sort".into(),
@@ -1263,11 +1295,19 @@ fn page_json(
         .iter()
         .take(limits.visuals_per_page)
         .map(|v| {
+            if let Some(h) = extras.hidden
+                && concealed(v, h)
+            {
+                return concealed_visual(v, h, extras.data.get(&(p.name.clone(), v.name.clone())));
+            }
             let found = issues
                 .get(&(p.display_name.as_str(), v.name.as_str()))
                 .map(Vec::as_slice)
                 .unwrap_or_default();
             let mut o = visual_json(v, found, limits, extras.ui, extras.captions.as_ref());
+            if let (Some(h), Some(o)) = (extras.hidden, o.as_object_mut()) {
+                o.insert("filters".into(), filter_cards(v.filter_config.as_ref(), Some(h)));
+            }
             if let Some(o) = o.as_object_mut() {
                 // series formats index the fields of the displayed drill level, as the data
                 let drilled = preview::at_drill_level(v);
@@ -1370,7 +1410,7 @@ fn page_json(
     }
     o.insert(
         "filters".into(),
-        crate::filter_edit::cards(p.filter_config.as_ref()),
+        filter_cards(p.filter_config.as_ref(), extras.hidden),
     );
     o.insert(
         "filter_sort".into(),
@@ -1552,6 +1592,60 @@ fn visual_json(
         v.fields.len() > limits.fields_per_visual || issues.len() > limits.issues_per_visual,
     );
     Value::Object(o)
+}
+
+/// The filter cards of `cfg` (`filter_edit::cards`); under a server's model roles (`hidden`)
+/// without the filters naming an object the roles hide, and none when the roles cannot be
+/// applied. The report keeps them: the server still evaluates them, and a visual they apply to
+/// then fails as one reading the hidden object does.
+fn filter_cards(cfg: Option<&Value>, hidden: Option<&Result<Hidden, String>>) -> Value {
+    let Some(h) = hidden else {
+        return crate::filter_edit::cards(cfg);
+    };
+    let Ok(h) = h else {
+        return json!([]);
+    };
+    let mut cfg = cfg.cloned();
+    if let Some(Value::Array(list)) = cfg.as_mut().and_then(|c| c.get_mut("filters")) {
+        list.retain(|f| !h.mentioned_in(f));
+    }
+    crate::filter_edit::cards(cfg.as_ref())
+}
+
+/// What object-level security shows of a visual that needs a hidden object (Microsoft Learn:
+/// the message of a field that cannot be found).
+const CONCEALED: &str = "View as: cannot find a field this visual uses (object-level security)";
+
+/// A [`concealed`] visual: its place and type, no field, filter, title or formatting, and the
+/// error (the roles' own reason when they cannot be applied).
+fn concealed_visual(v: &Visual, hidden: &Result<Hidden, String>, data: Option<&Value>) -> Value {
+    let data = match (hidden, data) {
+        (Err(_), Some(d)) if d.get("status").and_then(Value::as_str) == Some("error") => d.clone(),
+        _ => json!({"status": "error", "reason": CONCEALED}),
+    };
+    let st = bicraft_render::data_state_of(&json!([]), &data);
+    let mut ds = json!({"state": st.kind.as_str()});
+    crate::render::put_counts(&mut ds, &st);
+    let pos = &v.position;
+    json!({
+        "name": v.name,
+        "type": v.visual_type,
+        "x": pos.x,
+        "y": pos.y,
+        "z": pos.z,
+        "width": pos.width,
+        "height": pos.height,
+        "tab_order": pos.tab_order,
+        "title": null,
+        "auto_title": null,
+        "parent_group": v.parent_group,
+        "hidden": v.is_hidden,
+        "fields": [],
+        "filters": [],
+        "issues": [],
+        "data": data,
+        "data_state": ds,
+    })
 }
 
 /// The data roles of a built-in visual type whose roles are known, in Desktop's order (the

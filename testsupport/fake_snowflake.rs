@@ -18,6 +18,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -87,6 +88,8 @@ pub struct Account {
     pub filtered: HashMap<String, Vec<usize>>,
     /// Statements that never finish (always HTTP 202).
     pub never_finish: bool,
+    /// How long each partition after the first takes to be answered (a slow server).
+    pub partition_delay: Duration,
     /// Answers every `SELECT` (but the `INFORMATION_SCHEMA` listing) in place of the tables.
     pub answer: Option<SqlAnswer>,
 }
@@ -346,6 +349,9 @@ fn respond(req: &Req, state: &Mutex<State>) -> Reply {
                 };
                 if let Some(n) = query.strip_prefix("partition=") {
                     let n: usize = n.parse().unwrap_or(0);
+                    if n > 0 {
+                        std::thread::sleep(acct.partition_delay);
+                    }
                     let rows = partition_of(&s.rows, acct.partition_rows, n);
                     let body = json!({"data": rows}).to_string().into_bytes();
                     if acct.gzip && n > 0 {
@@ -751,7 +757,11 @@ fn statement(id: &str, s: &mut Stmt, acct: &Account) -> Reply {
     let row_type: Vec<Value> = s
         .columns
         .iter()
-        .map(|(n, t, p, sc)| json!({"name": n, "type": t, "precision": p, "scale": sc, "nullable": true, "collation": null}))
+        // a type written `text en-ci` carries the collation after the space
+        .map(|(n, t, p, sc)| {
+            let (t, collation) = t.split_once(' ').map_or((t.as_str(), None), |(t, c)| (t, Some(c)));
+            json!({"name": n, "type": t, "precision": p, "scale": sc, "nullable": true, "collation": collation})
+        })
         .collect();
     let info: Vec<Value> = (0..total)
         .map(|n| json!({"rowCount": partition_of(&s.rows, acct.partition_rows, n).len()}))

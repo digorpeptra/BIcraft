@@ -487,15 +487,23 @@ dependencies = [
 
 [[package]]
 name = "bicraft-abf"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bicraft-env",
  "thiserror 2.0.21",
 ]
 
 [[package]]
+name = "bicraft-access"
+version = "0.7.0"
+dependencies = [
+ "jiff",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "bicraft-auth"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bicraft-auth",
  "bicraft-env",
@@ -508,7 +516,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-bpa"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bicraft-dax",
  "bicraft-model",
@@ -520,7 +528,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-cli"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bicraft-auth",
  "bicraft-controller",
@@ -538,8 +546,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "bicraft-clickhouse"
+version = "0.7.0"
+dependencies = [
+ "bicraft-clickhouse",
+ "bicraft-data",
+ "bicraft-env",
+ "serde_json",
+ "ureq",
+]
+
+[[package]]
 name = "bicraft-controller"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bicraft-auth",
  "bicraft-http",
@@ -551,8 +570,9 @@ dependencies = [
 
 [[package]]
 name = "bicraft-data"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
+ "bicraft-access",
  "bicraft-env",
  "bicraft-locale",
  "bicraft-mem",
@@ -560,6 +580,7 @@ dependencies = [
  "bicraft-model",
  "bicraft-opc",
  "bicraft-parquet",
+ "bicraft-rdata",
  "bicraft-vertipaq",
  "miniz_oxide 0.9.1",
  "roxmltree",
@@ -571,7 +592,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-databricks"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bicraft-data",
  "bicraft-env",
@@ -582,7 +603,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-dax"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bicraft-env",
  "bicraft-model",
@@ -592,7 +613,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-db2"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bicraft-data",
  "bicraft-db2",
@@ -602,7 +623,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-desktop"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "arboard",
  "bicraft-abf",
@@ -634,7 +655,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-diff"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bicraft-dax",
  "bicraft-model",
@@ -645,17 +666,21 @@ dependencies = [
 
 [[package]]
 name = "bicraft-engine"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bicraft-abf",
  "bicraft-auth",
  "bicraft-bpa",
+ "bicraft-clickhouse",
  "bicraft-data",
  "bicraft-databricks",
  "bicraft-dax",
  "bicraft-db2",
  "bicraft-diff",
  "bicraft-env",
+ "bicraft-exasol",
+ "bicraft-hana",
+ "bicraft-hive",
  "bicraft-layout",
  "bicraft-locale",
  "bicraft-lucide",
@@ -673,6 +698,7 @@ dependencies = [
  "bicraft-render",
  "bicraft-report",
  "bicraft-scan",
+ "bicraft-scripts",
  "bicraft-snowflake",
  "bicraft-sqlite",
  "bicraft-sqlserver",
@@ -699,15 +725,60 @@ dependencies = [
 
 [[package]]
 name = "bicraft-env"
-version = "0.6.0"
+version = "0.7.0"
+
+[[package]]
+name = "bicraft-exasol"
+version = "0.7.0"
+dependencies = [
+ "base64 0.22.1",
+ "bicraft-data",
+ "bicraft-env",
+ "bicraft-exasol",
+ "bicraft-locale",
+ "num-bigint",
+ "ring",
+ "rustls",
+]
+
+[[package]]
+name = "bicraft-hana"
+version = "0.7.0"
+dependencies = [
+ "bicraft-data",
+ "bicraft-env",
+ "bicraft-hana",
+ "bicraft-locale",
+ "ring",
+ "rustls",
+]
+
+[[package]]
+name = "bicraft-hive"
+version = "0.7.0"
+dependencies = [
+ "base64 0.22.1",
+ "bicraft-data",
+ "bicraft-env",
+ "bicraft-hive",
+ "rustls",
+ "serde_json",
+ "ureq",
+]
 
 [[package]]
 name = "bicraft-http"
-version = "0.6.0"
+version = "0.7.0"
+dependencies = [
+ "bicraft-env",
+ "jiff",
+ "ring",
+ "rustls",
+]
 
 [[package]]
 name = "bicraft-layout"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bicraft-env",
  "bicraft-report",
@@ -718,7 +789,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-locale"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "jiff",
  "serde_json",
@@ -726,7 +797,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-lucide"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "flate2",
  "serde_json",
@@ -734,7 +805,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-mcp"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bicraft-auth",
  "bicraft-engine",
@@ -743,19 +814,21 @@ dependencies = [
  "bicraft-locale",
  "bicraft-mem",
  "bicraft-opc",
+ "bicraft-render",
  "bicraft-view",
  "ring",
+ "rustls",
  "serde_json",
  "zip",
 ]
 
 [[package]]
 name = "bicraft-mem"
-version = "0.6.0"
+version = "0.7.0"
 
 [[package]]
 name = "bicraft-metadata"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bicraft-abf",
  "bicraft-env",
@@ -771,14 +844,14 @@ dependencies = [
 
 [[package]]
 name = "bicraft-mlang"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "bicraft-model"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -786,7 +859,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-mysql"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bicraft-data",
  "bicraft-env",
@@ -797,7 +870,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-opc"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bicraft-env",
  "crc32fast",
@@ -808,7 +881,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-parquet"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "flate2",
  "ruzstd",
@@ -817,7 +890,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-pbip"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bicraft-layout",
  "bicraft-model",
@@ -834,7 +907,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-pbir"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bicraft-env",
  "bicraft-report",
@@ -847,7 +920,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-pbix"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bicraft-abf",
  "bicraft-env",
@@ -870,7 +943,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-pbixwriter"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bicraft-env",
  "bicraft-model",
@@ -886,7 +959,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-postgres"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "base64 0.22.1",
  "bicraft-data",
@@ -900,7 +973,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-powerpivot"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bicraft-abf",
  "bicraft-model",
@@ -914,8 +987,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "bicraft-rdata"
+version = "0.7.0"
+dependencies = [
+ "flate2",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "bicraft-render"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bicraft-env",
  "bicraft-locale",
@@ -933,7 +1014,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-report"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -941,7 +1022,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-scan"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bicraft-env",
  "bicraft-mem",
@@ -949,8 +1030,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "bicraft-scripts"
+version = "0.7.0"
+dependencies = [
+ "bicraft-data",
+ "bicraft-locale",
+]
+
+[[package]]
 name = "bicraft-snowflake"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bicraft-data",
  "bicraft-env",
@@ -962,7 +1051,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-sqlite"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bicraft-env",
  "rusqlite",
@@ -972,7 +1061,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-sqlserver"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bicraft-data",
  "bicraft-env",
@@ -983,7 +1072,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-templates"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "flate2",
  "serde_json",
@@ -991,7 +1080,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-tmdl"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bicraft-env",
  "bicraft-model",
@@ -1001,7 +1090,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-tmsl"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bicraft-env",
  "bicraft-model",
@@ -1011,7 +1100,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-tsbuild"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "swc_bundler",
@@ -1026,12 +1115,16 @@ dependencies = [
 
 [[package]]
 name = "bicraft-ui"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bicraft-auth",
+ "bicraft-clickhouse",
  "bicraft-db2",
  "bicraft-engine",
  "bicraft-env",
+ "bicraft-exasol",
+ "bicraft-hana",
+ "bicraft-hive",
  "bicraft-locale",
  "bicraft-lucide",
  "bicraft-mem",
@@ -1054,11 +1147,11 @@ dependencies = [
 
 [[package]]
 name = "bicraft-versions"
-version = "0.6.0"
+version = "0.7.0"
 
 [[package]]
 name = "bicraft-vertipaq"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bicraft-env",
  "serde_json",
@@ -1067,7 +1160,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-view"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bicraft-env",
  "bicraft-http",
@@ -1079,7 +1172,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-visuals"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bicraft-versions",
  "serde",
@@ -1088,7 +1181,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-web"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bicraft-ui",
  "eframe",
@@ -1102,7 +1195,7 @@ dependencies = [
 
 [[package]]
 name = "bicraft-webdata"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bicraft-data",
  "bicraft-env",
@@ -1114,14 +1207,14 @@ dependencies = [
 
 [[package]]
 name = "bicraft-xpress8"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "bicraft-xpress9"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bicraft-env",
  "thiserror 2.0.21",

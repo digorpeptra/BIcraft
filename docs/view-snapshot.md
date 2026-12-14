@@ -857,10 +857,35 @@ page of the latest snapshot with the snapshot's images and answers `{seq, page, 
 height, hits}`; the image is served at `api/asset/<asset>` (an id unique to the run, snapshot and
 page) and replaces the page's boxes, and the hit map (as a BIcraft visual's `drawing`) keeps
 clicks and tooltips. A page is drawn once per snapshot; the last eight drawings are kept. Where the
-route is missing or fails (`bicraft-cli serve`, whose viewer has no such route yet), the page is
-drawn as usual and the page information says "High contrast is not available" with the reason.
+route fails, the page is drawn as usual and the page information says "High contrast is not
+available" with the reason.
 Test: `pages_are_drawn_in_high_contrast` (crates/view/tests/server.rs: the image served is the
 renderer's high-contrast picture of the page, not its plain one).
+
+`bicraft-cli serve` answers the same route under `/w/<id>/view/` (2026-12-12): `GET
+api/contrast/<page>?v=<view>` draws the page of that view's own snapshot (its slicers, selections
+and View as, on the session it reads; readers and editors alike, read-only) with
+`bicraft_view::draw_page`, and its image is served at `api/asset/<asset>?v=<view>` to that view
+only. Test: `a_views_page_is_drawn_in_high_contrast` (crates/mcp/tests/http_viewer.rs: the image is the
+renderer's high-contrast picture of the view's filtered snapshot, every text run of the plain
+page is still drawn, another identity gets neither image nor view). It answers `GET
+api/drawn/<page>?v=<view>` the same way in the page's own colours (report-page tooltips, below);
+a view keeps its latest drawing of each kind, and the workspace the last sixteen.
+
+The page's own chrome follows the same setting (2026-12-12). Its CSS holds the egui app's
+high-contrast UI tokens (`Tokens::high_contrast` in crates/ui: black surfaces, white text and
+borders, yellow accent, cyan focus ring; the accent, focus, error, warning and success colours are
+the renderer's high-contrast report palette, `bicraft_render::high_contrast_palette`), applied under
+`@media (prefers-contrast: more)` unless the reader turned the button off, and while the button is
+on (the script sets `data-contrast` on the root element at each render, one line in the existing
+page). Focus rings are 2 px in the focus colour and pressed buttons get an outline as well as their
+check mark. Under `@media (forced-colors: active)` the tokens become system colours (`Canvas`,
+`CanvasText`, `Highlight`, `GrayText`), with `Highlight` focus rings and outlines on pressed
+controls; the high-contrast page image keeps its pixels (`forced-color-adjust: none`). Tests:
+`high_contrast_follows_the_system_with_the_apps_palette` and
+`high_contrast_tokens_meet_the_contrast_ratios` (crates/view/tests/page.rs: both token blocks
+equal, their status colours from the palette, every text token at 4.5:1 or more on every surface,
+borders and focus at 3:1).
 
 ### Open in Power BI Desktop (still version 1; every field optional)
 
@@ -1003,7 +1028,11 @@ offers to recover ([recovery.md](recovery.md)). A document view's `view.limits` 
 File › Options and settings reads two model settings back: `model.discourage_implicit_measures`
 (the model's `discourageImplicitMeasures`, `model.set`) and `model.auto_date_time` (the
 `__PBI_TimeIntelligenceEnabled` annotation: `true` for `"1"`, `false` otherwise, `null` when the
-model has none; `model.set_annotation` sets it).
+model has none; `model.set_annotation` sets it). Since 2026-12-12 (G106) the model also carries
+the relationship options of Data load, from the editor settings (`model.set`;
+[formats/pbip.md](formats/pbip.md#editor-settings-pbieditorsettingsjson-g106)):
+`model.relationship_import`, `model.relationship_refresh` and `model.autodetect_relationships`,
+each `true`, `false` or `null` when not set.
 
 ### Performance analyzer (2026-11-27; still version 1; every field optional)
 
@@ -1722,4 +1751,8 @@ viewer publishes the snapshot under the point before answering, and the page ask
 `api/contrast/<page>` draws it in high contrast) and shows the image under the pointer instead
 of the default tooltip. Each point's image is kept until `interaction.seq` moves past the last
 tooltip's or the file's `revision` changes; leaving the point sends `tooltip` with `point: null`.
-A served workspace's viewer has no drawing route: the default tooltip stays.
+A served workspace's viewer (`bicraft-cli serve`, 2026-12-12) answers `GET
+api/drawn/<page>?v=<view>` from that view's own snapshot, with the caller's model roles, and
+serves the image to that view only (test `a_views_tooltip_page_is_drawn_in_its_own_colours`,
+crates/mcp/tests/http_viewer.rs: the image is the renderer's plain picture of the view's filtered
+snapshot, another identity gets neither image nor view).

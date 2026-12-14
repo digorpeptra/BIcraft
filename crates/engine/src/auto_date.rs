@@ -22,14 +22,14 @@
 use bicraft_model::{Annotation, Column, DataType, Partition, Relationship, SemanticModel, Table};
 use serde_json::{Value, json};
 
-use crate::edit::{dax_column, new_guid};
+use crate::edit::{dax_column, dax_measure, new_guid};
 use crate::model_props::is_auto_date_table;
 
 /// The model annotation of auto date/time (`"1"` on, `"0"` off).
 pub(crate) const ANNOTATION: &str = "__PBI_TimeIntelligenceEnabled";
 /// The annotation that marks an auto date table.
 const LOCAL_ANNOTATION: &str = "__PBI_LocalDateTable";
-/// The annotation of Desktop's template date table (never given a table of its own).
+/// The annotation of Desktop's template date table (one per model, [`ensure_template`]).
 const TEMPLATE_ANNOTATION: &str = "__PBI_TemplateDateTable";
 const TEMPLATE_PREFIX: &str = "DateTableTemplate_";
 const LOCAL_PREFIX: &str = "LocalDateTable_";
@@ -140,55 +140,94 @@ fn fresh_name(m: &SemanticModel, prefix: &str) -> String {
     }
 }
 
-/// A hidden calculated column of the auto date table.
-fn calc(name: &str, data_type: DataType, expression: &str, category: &str) -> Column {
+/// A hidden calculated column of the auto date tables, with its Desktop format string (`""`:
+/// none) and template id.
+fn calc(name: &str, data_type: DataType, expression: &str, category: &str, format: &str, id: &str) -> Column {
     let mut c = Column {
         name: name.into(),
         data_type,
         expression: Some(expression.into()),
+        format_string: (!format.is_empty()).then(|| format.to_string()),
         data_category: Some(category.into()),
         summarize_by: Some("none".into()),
         lineage_tag: Some(new_guid()),
         is_hidden: true,
+        annotations: vec![
+            annotation("SummarizationSetBy", "User"),
+            annotation("TemplateId", id),
+        ],
         ..Default::default()
     };
     c.extra.insert("isDataTypeInferred".into(), json!(true));
     c
 }
 
-/// The auto date table of `table[column]`, named `name`.
-fn date_table(name: &str, table: &str, column: &str) -> Table {
-    let source = dax_column(table, column);
+fn annotation(name: &str, value: &str) -> Annotation {
+    Annotation {
+        name: name.into(),
+        value: value.into(),
+    }
+}
+
+/// A date table named `name` over the calculated `partition`: Desktop's columns and hierarchy,
+/// shared by the template and each column's table (docs/formats/dax-functions.md "Auto date/time
+/// applied").
+fn date_table(name: &str, partition: String, annotations: Vec<Annotation>) -> Table {
     let mut date = Column {
         name: "Date".into(),
         data_type: DataType::DateTime,
         source_column: Some("[Date]".into()),
+        format_string: Some("General Date".into()),
         data_category: Some("PaddedDateTableDates".into()),
         summarize_by: Some("none".into()),
         lineage_tag: Some(new_guid()),
         is_hidden: true,
+        annotations: vec![annotation("SummarizationSetBy", "User")],
         ..Default::default()
     };
     date.extra.insert("type".into(), json!("calculatedTableColumn"));
     date.extra.insert("isNameInferred".into(), json!(true));
     date.extra.insert("isDataTypeInferred".into(), json!(true));
-    let mut month = calc("Month", DataType::String, "FORMAT([Date], \"MMMM\")", "Months");
+    let mut month = calc(
+        "Month",
+        DataType::String,
+        "FORMAT([Date], \"MMMM\")",
+        "Months",
+        "",
+        "Month",
+    );
     month.sort_by_column = Some("MonthNo".into());
-    let mut quarter = calc("Quarter", DataType::String, "\"Qtr \" & [QuarterNo]", "Quarters");
+    let mut quarter = calc(
+        "Quarter",
+        DataType::String,
+        "\"Qtr \" & [QuarterNo]",
+        "Quarters",
+        "",
+        "Quarter",
+    );
     quarter.sort_by_column = Some("QuarterNo".into());
     let columns = vec![
         date,
-        calc("Year", DataType::Int64, "YEAR([Date])", "Years"),
-        calc("MonthNo", DataType::Int64, "MONTH([Date])", "MonthOfYear"),
+        calc("Year", DataType::Int64, "YEAR([Date])", "Years", "0", "Year"),
+        calc(
+            "MonthNo",
+            DataType::Int64,
+            "MONTH([Date])",
+            "MonthOfYear",
+            "0",
+            "MonthNumber",
+        ),
         month,
         calc(
             "QuarterNo",
             DataType::Int64,
             "INT(([MonthNo] + 2) / 3)",
             "QuarterOfYear",
+            "0",
+            "QuarterNumber",
         ),
         quarter,
-        calc("Day", DataType::Int64, "DAY([Date])", "DayOfMonth"),
+        calc("Day", DataType::Int64, "DAY([Date])", "DayOfMonth", "0", "Day"),
     ];
     let levels: Vec<Value> = ["Year", "Quarter", "Month", "Day"]
         .iter()
@@ -204,23 +243,55 @@ fn date_table(name: &str, table: &str, column: &str) -> Table {
             name: name.into(),
             mode: Some("import".into()),
             source_type: "calculated".into(),
-            expression: Some(format!(
-                "CALENDAR(DATE(YEAR(MIN({source})), 1, 1), DATE(YEAR(MAX({source})), 12, 31))"
-            )),
+            expression: Some(partition),
             ..Default::default()
         }],
-        annotations: vec![Annotation {
-            name: LOCAL_ANNOTATION.into(),
-            value: "true".into(),
-        }],
+        annotations,
         ..Default::default()
     };
-    t.extra.insert("showAsVariationsOnly".into(), json!(true));
     t.extra.insert(
         "hierarchies".into(),
-        json!([{"name": HIERARCHY, "lineageTag": new_guid(), "levels": levels}]),
+        json!([{
+            "name": HIERARCHY,
+            "lineageTag": new_guid(),
+            "levels": levels,
+            "annotations": [{"name": "TemplateId", "value": "DateHierarchy"}],
+        }]),
     );
     t
+}
+
+/// The auto date table of `table[column]`, named `name`: from the first to the last full year
+/// of the column's values, written as Desktop writes it.
+fn local_table(name: &str, table: &str, column: &str) -> Table {
+    // the table always quoted, as Desktop writes it
+    let source = format!("'{}'{}", table.replace('\'', "''"), dax_measure(column));
+    let mut t = date_table(
+        name,
+        format!("Calendar(Date(Year(MIN({source})), 1, 1), Date(Year(MAX({source})), 12, 31))"),
+        vec![annotation(LOCAL_ANNOTATION, "true")],
+    );
+    t.extra.insert("showAsVariationsOnly".into(), json!(true));
+    t
+}
+
+/// Desktop's template date table, once per model with auto date tables: hidden, private, one
+/// day of 2015, related to nothing.
+fn ensure_template(m: &mut SemanticModel) {
+    if m.tables.iter().any(is_template) {
+        return;
+    }
+    let name = fresh_name(m, TEMPLATE_PREFIX);
+    let mut t = date_table(
+        &name,
+        "Calendar(Date(2015,1,1), Date(2015,1,1))".into(),
+        vec![
+            annotation(TEMPLATE_ANNOTATION, "true"),
+            annotation("DefaultItem", "DateHierarchy"),
+        ],
+    );
+    t.extra.insert("isPrivate".into(), json!(true));
+    m.tables.push(t);
 }
 
 /// Gives `table[column]` its auto date table, relationship and default variation; returns the
@@ -251,7 +322,8 @@ fn add_for(m: &mut SemanticModel, table: &str, column: &str) -> Option<String> {
         ..Default::default()
     };
     r.extra.insert("joinOnDateBehavior".into(), json!("datePartOnly"));
-    m.tables.push(date_table(&name, &table, &column));
+    ensure_template(m);
+    m.tables.push(local_table(&name, &table, &column));
     m.relationships.push(r);
     Some(name)
 }
@@ -277,10 +349,11 @@ pub(crate) fn tables(m: &SemanticModel) -> Vec<String> {
         .collect()
 }
 
-/// Removes every auto date table, the variations that point to one and their relationships;
-/// returns (tables, relationships) removed.
+/// Removes every auto date table and Desktop's template date table, the variations that point
+/// to one and their relationships; returns (tables, relationships) removed.
 pub(crate) fn remove_all(m: &mut SemanticModel) -> (Vec<String>, Vec<String>) {
-    let gone = tables(m);
+    let mut gone = tables(m);
+    gone.extend(m.tables.iter().filter(|t| is_template(t)).map(|t| t.name.clone()));
     let is_gone = |t: &str| gone.iter().any(|g| g.eq_ignore_ascii_case(t));
     let pointing: Vec<crate::model_props::VarRef> = crate::model_props::all_variations(m)
         .into_iter()

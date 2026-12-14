@@ -224,6 +224,69 @@ fn acl_subjects_and_parsing() {
 }
 
 #[test]
+fn model_roles_unite_on_reader_grants_only() {
+    let id = Identity {
+        source: Source::Proxy,
+        subject: "ana".into(),
+        email: Some("ana@example.com".into()),
+        groups: vec!["west".into(), "north".into()],
+        roles: vec![],
+        scopes: vec![],
+    };
+    let g = |v| Grant::parse_json(&v).unwrap();
+    let acl = bicraft_auth::Acl {
+        grants: vec![
+            g(
+                json!({"subject": "group:west", "workspaces": "*", "access": "reader", "model_roles": ["West"]}),
+            ),
+            g(
+                json!({"subject": "group:north", "workspaces": ["a"], "access": "reader", "model_roles": ["north", "WEST"]}),
+            ),
+            // a grant without roles never lifts the roles another grant names
+            g(json!({"subject": "*", "workspaces": "*", "access": "reader"})),
+            g(json!({"subject": "email:ana@example.com", "workspaces": ["ed"], "access": "editor"})),
+        ],
+    };
+    assert_eq!(acl.model_roles(&id, "a"), ["West", "north"]);
+    assert_eq!(acl.model_roles(&id, "b"), ["West"]);
+    // an editor is not held by roles
+    assert_eq!(acl.access(&id, "ed"), Some(Access::Editor));
+    assert!(acl.model_roles(&id, "ed").is_empty());
+    let other = Identity {
+        groups: vec![],
+        ..id.clone()
+    };
+    assert!(acl.model_roles(&other, "a").is_empty());
+    assert_eq!(id.user_name(), "ana@example.com");
+    assert_eq!(Identity { email: None, ..id }.user_name(), "ana");
+    for (bad, why) in [
+        (
+            json!({"subject": "*", "workspaces": "*", "access": "editor", "model_roles": ["x"]}),
+            "reader grants",
+        ),
+        (
+            json!({"subject": "*", "workspaces": "*", "model_roles": ["x"]}),
+            "reader grants",
+        ),
+        (
+            json!({"subject": "*", "workspaces": "*", "access": "reader", "model_roles": []}),
+            "1 to",
+        ),
+        (
+            json!({"subject": "*", "workspaces": "*", "access": "reader", "model_roles": "x"}),
+            "list",
+        ),
+        (
+            json!({"subject": "*", "workspaces": "*", "access": "reader", "model_roles": [" "]}),
+            "characters",
+        ),
+    ] {
+        let e = Grant::parse_json(&bad).unwrap_err();
+        assert!(e.contains(why), "{bad}: {e}");
+    }
+}
+
+#[test]
 fn configuration_errors() {
     // no mode, no grant
     assert!(
@@ -467,7 +530,8 @@ fn tokens_files_are_read_again_when_they_change() {
 }
 
 /// A loopback introspection endpoint (RFC 7662): `good` is active, `gone` is not, `foreign` is
-/// active for another audience, anything else gets a 500. It records the Basic credentials and
+/// active for another audience, `bound` is active and bound to the certificate whose thumbprint
+/// is [`BOUND_X5T`], anything else gets a 500. It records the Basic credentials and
 /// counts the calls.
 fn introspection_endpoint() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
     use std::io::{BufRead, BufReader, Read, Write};
@@ -504,6 +568,12 @@ fn introspection_endpoint() -> (String, std::sync::Arc<std::sync::Mutex<Vec<Stri
                     json!({"active": true, "sub": "u-1", "aud": "bicraft", "exp": exp,
                                   "scope": "bicraft.use", "groups": ["bi"]}),
                 )
+            } else if body.contains("token=bound&") {
+                (
+                    "200 OK",
+                    json!({"active": true, "sub": "u-3", "aud": "bicraft", "exp": exp,
+                           "scope": "bicraft.use", "groups": ["bi"], "cnf": {"x5t#S256": BOUND_X5T}}),
+                )
             } else if body.contains("token=gone&") {
                 ("200 OK", json!({"active": false}))
             } else if body.contains("token=foreign&") {
@@ -524,6 +594,9 @@ fn introspection_endpoint() -> (String, std::sync::Arc<std::sync::Mutex<Vec<Stri
     });
     (url, seen)
 }
+
+/// The thumbprint the introspection endpoint's `bound` token is bound to: 32 bytes of 7.
+const BOUND_X5T: &str = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc";
 
 fn tokens_now() -> i64 {
     std::time::SystemTime::now()
@@ -599,5 +672,57 @@ fn opaque_tokens_are_introspected() {
         std::fs::write(&path, doc.to_string()).unwrap();
         let r = AuthConfig::from_file(&path).and_then(Authenticator::new);
         assert!(r.is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn introspected_tokens_honour_their_certificate_binding() {
+    let (endpoint, seen) = introspection_endpoint();
+    let dir = TempDir::new("auth-introspect-bound");
+    std::fs::write(dir.path().join("client.secret"), "secret").unwrap();
+    let doc = json!({
+        "oidc": [{"issuer": "http://127.0.0.1:9/realms/bi", "audiences": ["bicraft"],
+                  "introspection": {"endpoint": endpoint, "client_id": "bicraft-rs",
+                                    "client_secret_file": "client.secret", "cache_secs": 30}}],
+        "proxy": {"trusted": ["10.0.0.0/8"]},
+        "acl": [{"subject": "group:bi", "workspaces": "*"}]
+    });
+    let mut c = AuthConfig::default();
+    c.merge_json(&doc, dir.path()).unwrap();
+    let a = Authenticator::new(c).unwrap();
+    let call = |peer: &str, token: &str, cert: Option<&str>| {
+        let auth = format!("Bearer {token}");
+        let mut h = vec![("Authorization", auth.as_str())];
+        h.extend(cert.map(|c| ("X-Client-Cert-S256", c)));
+        run(&a, peer, &h)
+    };
+    assert_eq!(call("10.0.0.5", "bound", Some(BOUND_X5T)).unwrap().subject, "u-3");
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    // the cached answer is checked again on each use: another certificate, none, or the header
+    // from an untrusted address are refused without asking the endpoint
+    let other = "CAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg";
+    assert_eq!(
+        call("10.0.0.5", "bound", Some(other)),
+        Err(Denial::InvalidToken("token bound to another client certificate"))
+    );
+    assert_eq!(
+        call("10.0.0.5", "bound", None),
+        Err(Denial::InvalidToken("token needs a client certificate"))
+    );
+    assert_eq!(
+        call("192.0.2.1", "bound", Some(BOUND_X5T)),
+        Err(Denial::InvalidToken("token needs a client certificate"))
+    );
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    // an unbound answer still passes without a certificate
+    assert_eq!(call("192.0.2.1", "good", None).unwrap().subject, "u-1");
+    // a renamed or disabled header, from the configuration file
+    let renamed = json!({"trusted": ["10.0.0.0/8"], "cert_header": "X-Ssl-Client-Sha256"});
+    let disabled = json!({"trusted": ["10.0.0.0/8"], "cert_header": null});
+    for (proxy, header) in [(renamed, Some("X-Ssl-Client-Sha256")), (disabled, None)] {
+        let mut c = AuthConfig::default();
+        c.merge_json(&json!({"proxy": proxy}), std::path::Path::new("."))
+            .unwrap();
+        assert_eq!(c.proxy.unwrap().cert_header.as_deref(), header);
     }
 }

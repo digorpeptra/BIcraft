@@ -242,9 +242,7 @@ fn metadata_files(name: &str, ids: &ProjectIds) -> Vec<(String, Value)> {
             format!("{report_dir}/definition/report.json"),
             json!({
                 "$schema": schema(REPORT_SCHEMA),
-                // No base theme: Desktop's built-in theme files are Microsoft assets we do not
-                // ship, so the report starts on the default theme.
-                "themeCollection": {},
+                "themeCollection": new_theme_collection(),
                 "settings": new_report_settings(),
             }),
         ),
@@ -271,6 +269,23 @@ fn metadata_files(name: &str, ids: &ProjectIds) -> Vec<(String, Value)> {
 }
 
 const BLANK_PAGE_DISPLAY_NAME: &str = "Page 1";
+
+/// The base theme Power BI Desktop 2.160.1233.0 gives a new blank report (File › New, saved:
+/// docs/formats/pbip.md "Base theme of a new report").
+pub const NEW_REPORT_BASE_THEME: &str = "Fluent2-CY26SU11";
+
+/// `report.json` `themeCollection` of a new report: Desktop's base theme by name, with the
+/// versions Desktop records for it. Its file (a Microsoft asset) is not written: Desktop opens the
+/// report with that theme all the same and adds the file on its next save.
+fn new_theme_collection() -> Value {
+    json!({
+        "baseTheme": {
+            "name": NEW_REPORT_BASE_THEME,
+            "reportVersionAtImport": { "visual": "2.15.0", "report": "3.4.0", "page": "2.3.1" },
+            "type": "SharedResources",
+        }
+    })
+}
 
 /// `report.json` `settings` as Desktop writes them for a new report.
 fn new_report_settings() -> Value {
@@ -299,7 +314,7 @@ pub fn blank_report(page_name: &str) -> Report {
             ..Default::default()
         }],
         active_page: Some(page_name.to_string()),
-        theme_collection: Some(json!({})),
+        theme_collection: Some(new_theme_collection()),
         extra,
         ..Default::default()
     }

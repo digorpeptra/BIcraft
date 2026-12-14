@@ -4,7 +4,10 @@
 //! allocation); everything else (open workspaces, memory, spill files, aggregation builds,
 //! drain state) is read when `/metrics` is scraped. `/metrics` is served on its own listener
 //! (`--metrics-listen`, off by default), never on the MCP listener, and needs no authentication:
-//! nothing in it is model data. Label values come from fixed sets (routes, status codes, the
+//! nothing in it is model data. That listener answers the probes `/healthz` and `/readyz` too, so
+//! they stay reachable when the MCP port requires a client certificate
+//! (`--tls-require-client-cert`). It is plain HTTP unless `--metrics-tls` puts the server's TLS on
+//! it, with the client certificate optional there. Label values come from fixed sets (routes, status codes, the
 //! engine's command ids, outcomes); workspace ids are a label only when
 //! [`HttpConfig::metrics_workspace_label`](super::HttpConfig::metrics_workspace_label) asks for it,
 //! and then only for workspaces that exist and were opened by an authorized tool call (at most
@@ -12,12 +15,13 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::net::{IpAddr, TcpStream};
-use std::sync::Mutex;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use bicraft_http::{Limits, ReadError, Status};
+use bicraft_engine::SecuredGauge;
+use bicraft_http::{Conn, Limits, ReadError, Status, Transport};
 
 use super::State;
 use crate::tools;
@@ -261,6 +265,9 @@ pub(super) struct Metrics {
     pub(super) control_errors: AtomicU64,
     /// Per workspace (opt-in): `None` when the label is off.
     workspaces: Option<Mutex<HashMap<String, WorkspaceStats>>>,
+    /// Per workspace (opt-in): the secured-state gauge every session of the workspace counts in
+    /// ([`bicraft_engine::Session::set_secured_gauge`]); `None` when the label is off.
+    secured: Option<Mutex<HashMap<String, Arc<SecuredGauge>>>>,
 }
 
 impl Metrics {
@@ -303,6 +310,7 @@ impl Metrics {
             control_requests: AtomicU64::new(0),
             control_errors: AtomicU64::new(0),
             workspaces: workspace_label.then(|| Mutex::new(HashMap::new())),
+            secured: workspace_label.then(|| Mutex::new(HashMap::new())),
         }
     }
 
@@ -353,6 +361,17 @@ impl Metrics {
         let w = m.entry(id.to_string()).or_default();
         w.calls = w.calls.saturating_add(1);
         w.seconds_us = w.seconds_us.saturating_add(micros(took));
+    }
+
+    /// The secured-state gauge of workspace `id`, for each session the server opens on it (only
+    /// with the opt-in label, for at most [`MAX_WORKSPACE_SERIES`] workspaces; takes a lock then).
+    pub(super) fn secured_gauge(&self, id: &str) -> Option<Arc<SecuredGauge>> {
+        let m = self.secured.as_ref()?;
+        let mut m = m.lock().unwrap_or_else(|e| e.into_inner());
+        if !m.contains_key(id) && m.len() >= MAX_WORKSPACE_SERIES {
+            return None;
+        }
+        Some(Arc::clone(m.entry(id.to_string()).or_default()))
     }
 }
 
@@ -945,6 +964,65 @@ pub(super) fn render(state: &State) -> String {
         "bicraft_aggregation_builds_total{{result=\"stopped\"}} {}",
         e.aggregation_builds_stopped
     );
+    // Secured states (docs/auth.md "Model roles"): every session of the process, editors',
+    // read-only copies and document views alike
+    gauge(
+        &mut out,
+        "bicraft_secured_states",
+        "Secured states kept for model roles and View as (one per set of roles and user), summed over the sessions.",
+        e.secured_states,
+    );
+    gauge(
+        &mut out,
+        "bicraft_secured_state_bytes",
+        "Bytes those secured states hold alone (filtered column copies, their own caches).",
+        e.secured_bytes,
+    );
+    counter(
+        &mut out,
+        "bicraft_secured_state_builds_total",
+        "Secured states built (first use, or after a model or data change).",
+        e.secured_builds,
+    );
+    counter(
+        &mut out,
+        "bicraft_secured_state_evictions_total",
+        "Secured states dropped to make room (past 8 per session or their share of the memory budget).",
+        e.secured_evictions,
+    );
+    if let Some(sec) = &m.secured {
+        let sec = sec.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ids: Vec<(&String, &Arc<SecuredGauge>)> = sec.iter().collect();
+        ids.sort_by(|a, b| a.0.cmp(b.0));
+        header(
+            &mut out,
+            "bicraft_workspace_secured_states",
+            "gauge",
+            "Secured states kept by the workspace's sessions (opt-in label).",
+        );
+        for (id, g) in &ids {
+            let _ = writeln!(
+                out,
+                "bicraft_workspace_secured_states{{workspace=\"{}\"}} {}",
+                escape(id),
+                g.states()
+            );
+        }
+        header(
+            &mut out,
+            "bicraft_workspace_secured_state_bytes",
+            "gauge",
+            "Bytes the workspace's secured states hold alone (opt-in label).",
+        );
+        for (id, g) in &ids {
+            let _ = writeln!(
+                out,
+                "bicraft_workspace_secured_state_bytes{{workspace=\"{}\"}} {}",
+                escape(id),
+                g.bytes()
+            );
+        }
+    }
     out
 }
 
@@ -959,7 +1037,7 @@ const LIMITS: Limits = Limits {
 /// One connection of the metrics listener: `GET /metrics` (or `HEAD`), 404 for any other path.
 /// No authentication and no `Host` check (Prometheus scrapes the pod address); the listener
 /// serves nothing else.
-pub(super) fn serve_connection(mut stream: TcpStream, _peer: IpAddr, state: &State) {
+pub(super) fn serve_connection(mut stream: Conn, _peer: IpAddr, state: &State) {
     if stream.set_write_timeout(Some(Duration::from_secs(10))).is_err() {
         return;
     }
@@ -973,7 +1051,9 @@ pub(super) fn serve_connection(mut stream: TcpStream, _peer: IpAddr, state: &Sta
         }
     };
     let path = head.path.split('?').next().unwrap_or_default();
-    if path != "/metrics" {
+    if super::ops::probe(&mut stream, state, &head) {
+        // the probes, for kubelets that cannot reach the MCP port (a required client certificate)
+    } else if path != "/metrics" {
         bicraft_http::respond_status(&mut stream, Status::NotFound, &[]);
     } else if head.method != "GET" && head.method != "HEAD" {
         bicraft_http::respond_status(&mut stream, Status::MethodNotAllowed, &[("Allow", "GET, HEAD")]);

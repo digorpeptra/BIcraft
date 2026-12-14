@@ -25,6 +25,8 @@ other.
 | `xpress9_datamodel` | xpress9 | `inspect_datamodel`, `datamodel::detect_layout`, `decompress_datamodel` (cap 16 MiB) | `DataModel` part |
 | `xpress8_decompress` | xpress8 | `decompress_chunked` (cap 1 MiB) and `decompress_block` (first byte × 64 bytes) | chunked file |
 | `parquet_read` | parquet | `read` with small caps (100,000 rows, 64 columns, 1 MiB metadata, 4 MiB pages, 64 KiB values) | Parquet file |
+| `access_read` | access | `Database::open`, `objects` and `read` of every table with small caps (10,000 rows, 64 KiB long values, 1 MiB of texts a table) | Access database (`.accdb`, `.mdb`) |
+| `rdata_read` | rdata | `read` with small caps (4 MiB decompressed, 10,000 rows a frame, 64 levels of nesting) | R workspace (`.RData`) or `.rds` file, gzip or not |
 | `powerpivot_workbook` | powerpivot | `read_workbook` and `read_backup` with small caps (4 MiB files, 1 MiB XML, 65,536 cells) | `.xlsx` package or `item.data` backup |
 | `abf_parse` | abf | `Abf::parse`, every accessor, `to_writer().finish()`, which must parse again with the same file count | ABF bytes |
 | `sqlite_database` | sqlite | `Database::from_bytes`, `column_names` and every row of every table (and `sqlite_master`) | SQLite image |
@@ -48,10 +50,14 @@ other.
 | `pg_messages` | postgres | `proto::read_message` and `Backend::parse` over the stream, each `DataRow` value decoded by `types::decode` in text and binary form against the last row description, SASL continue messages through a SCRAM exchange | a PostgreSQL backend message stream |
 | `mysql_packets` | mysql | `proto::read_packet` over the stream (sequence ids from the first packet), the first packet read by `parse_handshake`, each by `parse_err`, `parse_prepared`, `status`, `parse_column`, and `parse_row` and `parse_binary_row` against the columns read so far, each value decoded by `types::decode` (text) or `types::decode_binary` (binary) as its column's kind and as every other kind | a MySQL server packet stream |
 | `db2_replies` | db2 | `ddm::read_dss` over the stream and `ddm::objects` of each structure; `SQLCARD` through `types::sqlca`, `SQLDARD` through `types::sqldard` and `QRYDSC` through `types::qrydsc` (three representations: big-endian, little-endian, hexadecimal floats), `QRYDTA` through `types::row` against the columns described so far, every value decoded by its kind | a DRDA reply stream |
+| `hana_replies` | hana | `proto::read` over the stream (1 MiB cap per message) and each part through its parser: `types::metadata`, `types::row` against the columns described so far (every value decoder), `proto::parse_errors`, `proto::parse_fields`, `auth::server_data` and `auth::reply_proof` (the server's proof) under both SCRAM methods, `proto::parse_options`, `cesu::decode` and `types::decimal` on other parts | an SAP HANA reply stream |
+| `exasol_replies` | exasol | `ws::read_message` over the stream (1 MiB cap per message; fragments, pings, pongs and close frames), each text through `proto::reply` and `json::parse`; `proto::public_key` then `rsa::PublicKey::from_hex` and an encryption; `proto::result_set` and `proto::fetched` against the columns described so far, every value through `types::value`; `types::DataType::parse` on each member | an Exasol WebSocket stream |
 | `odata_payloads` | webdata | `csdl::parse` (`$metadata`), the URL checks, `odata::date` / `time` / `base64`, `odata::page_rows` against a column of every type (JSON light, verbose JSON, Atom), `legacy::from_atom`, the HTML reader (`bicraft_data::html`: parse, every table, a selector from the input) | text or bytes |
 | `m_evaluate` | data | `m::load_m` (parsing and evaluation together, no file access, no connector) on the text as a query and as the one cell of a `#table`, which forces a value the query would leave unread; the default `Limits` but a 5 s wall-clock cap (the smoke test: 2 million units of work, 1 s); the error `load_m` makes of a panic on its evaluation thread is a finding | M text (lossy UTF-8) |
 | `snowflake_answers` | snowflake | `read_answer`: each body through `decode_body` (gzip by its magic, 1 MiB cap), the statement's answer through `parse_result`, partitions through `parse_partition`, the row caps (10 000 rows), every cell through the type readers | three frames: the HTTP 200 answer, partitions 1 and 2 |
 | `databricks_answers` | databricks | `read_answer`: the `SUCCEEDED` answer's manifest (`truncated`, columns), the chunk loop the connector runs (inline `data_array`, `external_links` read as files, `next_chunk_index`), the row caps (10 000 rows), every cell through the type readers | four frames, taken in the order the connector asks for them: the answer, then each chunk or link file |
+| `clickhouse_answers` | clickhouse | `read_answer`: the names and types lines, each row against the types (every value reader), an exception text in place of a row, the line, column and row caps (10 000 rows) | an HTTP answer body |
+| `ocsp_answer` | http | `check_answer`: the OCSP answer a responder sent about a client certificate, checked as the server checks it (response status, basic response, responder id, nonce, the delegated responder's certificate, every single response with its CertID, status and dates, the signature with ring) against the client certificate and its issuer's certificate, both parsed from the input too | three frames: the DER answer, the client certificate, the issuer's certificate |
 
 Encodings (implemented in `fuzz/src/lib.rs` and in each smoke test's `smoke` module):
 
@@ -102,10 +108,14 @@ takes longer than **3 s** in a debug build (`-slow.bin`), or makes no progress f
 | postgres | pg_messages | 20 000 | 1.8 s |
 | mysql | mysql_packets | 20 000 | 0.2 s |
 | db2 | db2_replies | 20 000 | 0.2 s |
+| hana | hana_replies | 20 000 | 0.05 s |
+| exasol | exasol_replies | 20 000 | 0.1 s (estimated) |
 | webdata | odata_payloads | 20 000 | 1 s (estimated) |
 | data | m_evaluate | 3 000 (each evaluated twice) | 2 s |
 | snowflake | snowflake_answers | 50 000 | 0.3 s |
 | databricks | databricks_answers | 50 000 | 0.3 s |
+| clickhouse | clickhouse_answers | 50 000 | not timed |
+| http | ocsp_answer | 20 000 | 0.15 s |
 
 Environment variables:
 
@@ -119,8 +129,41 @@ Environment variables:
   BICRAFT_FUZZ_SEED_DIR="$PWD/fuzz/corpus" BICRAFT_FUZZ_SMOKE_ITERS=0 cargo test --test fuzz_smoke \
     -p bicraft-opc -p bicraft-xpress9 -p bicraft-abf -p bicraft-sqlite -p bicraft-vertipaq \
     -p bicraft-metadata -p bicraft-tmsl -p bicraft-tmdl -p bicraft-pbir -p bicraft-layout \
-    -p bicraft-dax -p bicraft-mcp -p bicraft-pbix -p bicraft-sqlserver -p bicraft-webdata     -p bicraft-data -p bicraft-snowflake -p bicraft-databricks
+    -p bicraft-dax -p bicraft-mcp -p bicraft-pbix -p bicraft-sqlserver -p bicraft-webdata     -p bicraft-data -p bicraft-snowflake -p bicraft-databricks -p bicraft-hana -p bicraft-clickhouse -p bicraft-exasol
   ```
+
+## Servers that never stop (database clients)
+
+A database server is input too: a hostile or broken one can send rows without end, answer every
+continuation with nothing, or send its answer one byte at a time, each byte within the socket's
+read timeout. Every client ends each loop the server drives within a bound it chooses itself
+(2026-12-13, branch `fix/db-client-bounds`):
+
+- **A total deadline per statement.** The TCP clients (`hana`, `db2`, `postgres`, `mysql`,
+  `sqlserver`, `hive` on SASL or bare TCP) read and write through `bicraft_data::wire::Timed`, under
+  TLS: each read still waits at most the read timeout, and once the statement's command timeout
+  has passed since it was sent, the next read or write fails ("the statement did not finish
+  within N s (CommandTimeout)"), the connection then dropped. The sign-in runs under the connect
+  timeout plus the command timeout. Snowflake and Databricks check their statement deadline
+  (`max_wait`) before each result partition or chunk, not only while polling; each of their HTTP
+  requests is also bounded by `request_timeout`, and Hive's HTTP transport by the command timeout.
+- **Row caps.** Every row-returning read stops at the caller's `max_rows` (`ConnectErrorKind::Limit`);
+  SAP HANA's `describe` (a `LIMIT 0` statement) now takes no row at all, so it reads one reply.
+- **Progress.** A Db2 continuation (`CNTQRY`) answered by an empty query block and no end is a
+  protocol error, where the client asked again forever; Hive's fetches end at the first empty row
+  set, Databricks' chunks at 1,000,000, Snowflake's partitions at 100,000.
+
+Each is tested against the crate's fake server: a drip proxy (`bicraft_data::wire::fake::drip_proxy`)
+that hands the server's answer on one byte every 20 ms once the client has sent a padded statement
+(`a_slow_drip_answer_stops_at_the_command_timeout` in `fake_hana`, `fake_db2`, `fake_pg`,
+`fake_mysql`, `fake_tds`, `fake_hive`), HANA rows on a description, a Db2 query that never ends,
+and slow Snowflake partitions and Databricks chunks; each seen to fail without its change.
+The Exasol client (2026-12-13, `crates/exasol`) has the same deadline (a drip proxy in `fake_exasol`'s
+`hostile_servers_stop_fast`), caps each WebSocket message at the reply limit (256 MiB by
+default; frames without end and one oversized frame stop at it), answers at most 100,000 control
+frames per message, and fetches no more rows than the result set announced.
+Still bounded by the deadline alone, with no count: PostgreSQL, MySQL and SQL Server messages read
+and discarded (notices, a second result set's rows, rows after an error), Db2 warning-only rows.
 
 ## Seeds
 

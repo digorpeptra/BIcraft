@@ -596,6 +596,7 @@ pub fn column(d: &Described) -> RemoteColumn {
         ty,
         comparable,
         padded_text,
+        binary_collation: None,
     }
 }
 

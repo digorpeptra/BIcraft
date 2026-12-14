@@ -170,7 +170,12 @@ fn scaffolds_a_tmsl_project() {
     assert_eq!(version["version"], "2.0.0");
     let report = read_json(&def.join("report.json"));
     assert_schema(&report, "item/report/definition/report/3.3.0/schema.json");
-    assert!(report["themeCollection"].is_object());
+    // Desktop's base theme for a new report, by name, without its file
+    assert_eq!(
+        report["themeCollection"]["baseTheme"]["name"],
+        super::NEW_REPORT_BASE_THEME
+    );
+    assert!(!dir.join("Sales.Report/StaticResources").exists());
     let pages = read_json(&def.join("pages/pages.json"));
     assert_schema(&pages, "item/report/definition/pagesMetadata/1.1.0/schema.json");
     assert_eq!(pages["pageOrder"], json!(["0123456789abcdef0123"]));

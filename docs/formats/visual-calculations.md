@@ -63,25 +63,37 @@ data as columns of kind `visual_calculation`, at their place among the fields.
 | Part | Evaluated |
 |---|---|
 | Axes | `ROWS`, `COLUMNS`, `ROWPAGES` (the small multiples) and their combinations (`ROWS COLUMNS`, `ROWS ROWPAGES`…: one sequence, the last axis outermost); an axis the visual lacks is ignored; small multiples partition unless `ROWPAGES` is named |
-| Reset | `NONE`, `HIGHESTPARENT`, `LOWESTPARENT`, an integer (absolute when positive, relative when negative), a field of the axis; on the axis's deepest level a relative reset (`LOWESTPARENT`, `-k`) never goes above the first level (on a one-level axis it restarts on every row), on a subtotal level it can reach the total (the engine, 2026-12-10); an absolute reset at or above its level restarts on every cell; a reset with `ORDERBY` or `PARTITIONBY` is refused (Learn's function pages) |
-| Order | along each axis, by the grouping fields' values, or by their model sort-by column when they have one (a month name by its month number); `ORDERBY` of fields or expressions (`ASC`/`DESC`), ties broken by the axis order; `PARTITIONBY` of fields of the walked axes (another field: the calculation is refused, as the engine refuses it); `MATCHBY` is refused (the engine finds none of the visual's fields in the relation it walks, on any axis, 2026-12-10); blanks `DEFAULT`, `FIRST`, `LAST` |
+| Reset | `NONE`, `HIGHESTPARENT`, `LOWESTPARENT`, an integer (absolute when positive, relative when negative), a field of a walked axis; the levels are those of the walked axes as one hierarchy, the last axis outermost (`ROWS COLUMNS`: the column fields, then the row fields; "Resets and hidden fields" below); on the hierarchy's deepest level a relative reset (`LOWESTPARENT`, `-k`) never goes above the first level (on a one-level axis it restarts on every row), on a subtotal level it can reach the total (the engine, 2026-12-10); an absolute reset at or above its level restarts on every cell; a reset with `ORDERBY` or `PARTITIONBY` is refused (Learn's function pages) |
+| Order | along each axis, by the grouping fields' values, or by their model sort-by column when they have one (a month name by its month number), ascending, unless the visual is sorted by one of those fields: then in the visual's order (a sort by a measure leaves the axis order; "Sort and row limit" below, seen in Desktop); `ORDERBY` of fields (by the field's own values, not its sort-by column, as Desktop) or expressions (`ASC`/`DESC`), ties broken by the axis order; `PARTITIONBY` of fields of the walked axes (another field: the calculation is refused, as the engine refuses it); `MATCHBY` is refused (the engine finds none of the visual's fields in the relation it walks, on any axis, 2026-12-10); blanks `DEFAULT`, `FIRST`, `LAST` |
 | Window shortcuts | `RUNNINGSUM`, `MOVINGAVERAGE` (window size, include current), `PREVIOUS`, `NEXT` (steps), `FIRST`, `LAST` |
 | Window functions | `OFFSET`, `INDEX` (1-based, negative from the end, 0 or blank: no cell), `WINDOW` (`ABS`/`REL` bounds, cut to the partition) as the table of `CALCULATE` and of the `X` functions; `RANK` (`SKIP`, `DENSE`), `ROWNUMBER` (1 on a total of the walked axes; a subtotal is ranked among the cells of its own level in its partition, as the engine does) |
 | Lookups | `LOOKUP` (fields not filtered keep the current cell's values; `EXPLICIT`; with `INFERRED`, a field on the axis of a filtered field that has one value among the cells matching the filters takes that value instead of the current cell's), `LOOKUPWITHTOTALS` (fields not filtered are at their total); no matching cell: blank; several: an error |
-| Navigation | `COLLAPSE`, `COLLAPSEALL`, `EXPAND`, `EXPANDALL` (scalar form, axis and levels, or fields), along `ROWPAGES` too (the cell across the small multiples, and back to each multiple's cells), `ISATLEVEL`, `RANGE` (as the table of `CALCULATE` and of the `X` functions) |
+| Navigation | `COLLAPSE`, `COLLAPSEALL`, `EXPAND`, `EXPANDALL` (scalar form, axis and levels, or fields; over several axes each one moves the levels given), along `ROWPAGES` too (the cell across the small multiples, and back to each multiple's cells), `ISATLEVEL`, `RANGE` (as the table of `CALCULATE` and of the `X` functions) |
 | Aggregations over the matrix | `SUM`, `AVERAGE`, `MIN`, `MAX`, `COUNT`, `COUNTA`, `COUNTBLANK`, `DISTINCTCOUNT`, `COUNTROWS`, `SUMX`, `AVERAGEX`, `MINX`, `MAXX`, `COUNTX`, `COUNTAX` |
 | Scalars | arithmetic, comparison, `&`, `IF`, `SWITCH`, `DIVIDE`, `BLANK`, `ISBLANK`, `AND`, `OR`, `NOT`, `COALESCE`, two-argument `MIN`/`MAX`, `ABS`, `SQRT`, `INT`, `SIGN`, `EXP`, `LN`, `ROUND`, `POWER`, `MOD`, `VAR … RETURN` |
 | Not evaluated | a model table as a window function's relation, any other function |
 
 A calculation that is not evaluated keeps an empty column whose `reason` says why ("ORDERBY
 [Nope]"); the visual's other values stay. An error in any cell (several cells where a lookup or a
-field reference needs one, `MOD` by zero, a refused `MATCHBY` or `PARTITIONBY`, a reset with
-`ORDERBY` or `PARTITIONBY`) fails the whole
-calculation the same way, with the error as its reason: the engine fails the visual's query then,
-and Desktop shows the visual in error, where BIcraft keeps the other columns. Division by
-zero is blank, as in DAX. Rows beyond the visual's row limit are not in the matrix. Window
-functions visit at most 20 million cells per calculation and positions are capped, so a long
-axis or a huge position gives a reason, never an overflow. The semantics come from the Learn
+field reference needs one, `ERROR`, `MOD` by zero, a refused `MATCHBY` or `PARTITIONBY`, a reset
+with `ORDERBY` or `PARTITIONBY`) fails the whole calculation the same way, with the error as its
+reason, and since 2026-12-13 puts the whole visual in error, as Desktop shows it ("What Desktop
+shows" below): the data also gets `error: {kind: "visual_calculation", name, reason}` (the first
+such calculation), and the renderer draws the visual's error state instead of its data. The
+other columns stay in the data for agents and the edit window. Division by zero is blank, as in
+DAX, and fails nothing. The rows past the visual's row limit are in the matrix too ("Sort and
+row limit" below). Since 2026-12-13 a window function's partitions are found and ordered once
+per level of the matrix and call, ranks read from the order, and sums kept running along each
+partition, so `RUNNINGSUM`, `MOVINGAVERAGE`, `PREVIOUS`, `NEXT`, `FIRST`, `LAST`, `OFFSET`,
+`INDEX`, `RANK`, `ROWNUMBER`, `RANGE`, `WINDOW` (with `SUM`, `AVERAGE`, `COUNT`, `SUMX`,
+`AVERAGEX`, `COUNTX` and `COUNTROWS` over it) and `COLLAPSE`/`EXPAND` take time linear in the
+rows, n log n with the ordering. A window of more than 1,024 cells that does not start at its
+partition's first cell is summed as the difference of two running sums along the walk (the last
+bits of a sum of fractions can differ from adding its cells one by one); a smaller one, or one
+from the first cell, adds its cells in the walk's order as before. A calculation visits at most
+64 million cells and positions are capped, so a huge position, or what is still visited per cell
+(`LOOKUP`, `MIN`/`MAX` over a wide window, an `ORDERBY` expression under `VAR`), gives a reason,
+never an overflow. The semantics come from the Learn
 pages of each function (`LOOKUP`, `LOOKUPWITHTOTALS`, `OFFSET`, `INDEX`, `WINDOW`, `RANK`,
 `ROWNUMBER` and the overview's Axis, Reset, OrderBy and PartitionBy sections). Checked against
 Microsoft's engine on 2026-12-02 (Power BI Desktop 2.160.1151.0, `tests/visual_calculations`,
@@ -124,6 +136,96 @@ multiple, `EXPAND` along `ROWPAGES` comes back down to the multiples' cells, `IS
 small-multiple field is false there, and `LOOKUPWITHTOTALS` puts a small-multiple field it is not
 given at its total, as it does the other axes' fields.
 
+## Sort and row limit (2026-12-13)
+
+Sources: Learn's pages of `RUNNINGSUM` and `PREVIOUS` (the `orderBy` parameter), of `OFFSET` and
+`WINDOW` (`orderBy` omitted), and the overview's "Considerations and limitations"; then Power BI
+Desktop 2.160.1233.0 (Store, French UI), 2026-12-13: the synthetic project of `cargo xtask
+oracle-gen settle` (tables `Reg` of six regions in two groups and two categories, `Mon` of six
+months sorted by their number, `Keys` of 1,200 keys; pages Sorted, SortBy, RowLimit and Lookup),
+opened and refreshed in Desktop, each table's and matrix's cells read from the page DOM with
+`tools/render-oracle/cells.mjs`. The cells are recorded in
+`crates/engine/tests/visual_calculations/desktop_shown.json` and checked by
+`calculations_match_what_desktop_shows` (every recorded cell agrees).
+
+- **A visual sorted by a measure** (a table and a matrix of Region and Total, sorted by Total,
+  descending, so E, F, C, D, A, B): `RUNNINGSUM([Total])`, `PREVIOUS([Total])`, `FIRST([Total])`,
+  `RANK()` and `ROWNUMBER()` without `ORDERBY` walk the regions A to F, the grouping column
+  ascending, as Learn's pages say (E's running sum is 292, A's 35). BIcraft agreed.
+- **A visual sorted by its grouping column** (the same table and matrix sorted by Region,
+  descending): the walks follow the visual's order, F to A (F's running sum 92, A's 384; A ranks
+  6). A table of Group and Region sorted by Region, descending, walks F, E, D, C, B, A across the
+  groups: the sort field comes first, before the table's other grouping columns. BIcraft walked A
+  to F; now a walk without `ORDERBY` orders by the visual's sort fields that are grouping fields
+  of its axes: on a table they come first in their direction, on a matrix they keep their level
+  and take their direction (`Matrix::walk_order`). A sort by a measure stays out of the walks.
+- **`ORDERBY` of a column with a sort-by column** (Month, sorted by MonthNo):
+  `RUNNINGSUM([MTotal], ORDERBY([Month]))` walks the month names alphabetically (Apr 40, Feb 60,
+  Jan 70, Jun 130, Mar 160, May 210), `PREVIOUS([Month], ORDERBY([Month]))` gives Jan's
+  previous as Feb, and `ROWNUMBER(ORDERBY([Month], DESC))` numbers May 1 to Apr 6: `ORDERBY` of a
+  field orders by the field's own values, not its sort-by column. Without `ORDERBY` the axis
+  follows the sort-by column (`RUNNINGSUM([MTotal])` Jan 10 to Jun 210). BIcraft had ordered
+  `ORDERBY` by the sort-by column since earlier on 2026-12-13 (its reading); it now orders by the
+  values, and keeps the sort-by order for the axis.
+- **Rows past the row limit** (a table and a matrix of 1,200 keys sorted by KTotal, descending,
+  so K1200 first): `RUNNINGSUM([KTotal])` at K1200 is 720,600 (every key), `FIRST([Key])` is
+  K0001 and `ROWNUMBER()` 1,200: the calculations see every row of the visual, the ones Desktop
+  has not loaded included. BIcraft agreed: the preview shows the first rows
+  (`SnapshotLimits::data_rows_per_visual`, `truncated` and `total_rows` say what is left out),
+  and the calculations of those rows see every row of the visual. The matrix holds at most a
+  million rows, the window functions walk them in linear time (above), and a matrix's subtotal
+  levels hold their rows past the limit too (each level's under `visual_calculation_rest_rows`
+  beside its `data`, removed once the matrix holds them); when the visual has more rows than the
+  matrix holds, or "Show value as" is on (it changes only the rows shown), the calculations see
+  only the rows shown and the data's `visual_calculations_notes` says so when rows are left out.
+- **`LOOKUP` and `LOOKUPWITHTOTALS` on a matrix with subtotals** (rows Group › Region, expanded,
+  columns Category X and Y, row and column subtotals): `LOOKUP([Total], [Category], "X")` gives
+  each row's X value in every column, its subtotal and total rows included (G1 100, the total
+  210); `LOOKUPWITHTOTALS([Total], [Category], "X")` gives X's grand total (210) in every cell;
+  `LOOKUPWITHTOTALS([Total], [Region], "A")` gives A's total over every category (35) in every
+  cell, its X column included; `LOOKUP([Total], [Group], "G1")` gives G1's value on G1's rows,
+  on G2's subtotal and on the total row, and blank on G2's regions (no G1 cell has them).
+  BIcraft agreed in every cell.
+
+## Resets and hidden fields (2026-12-13)
+
+Sources: Learn's overview (Axis, Reset) and function pages; Power BI Desktop 2.160.1233.0 (Store)
+as a black box on 2026-12-13: a synthetic report (`cargo xtask oracle-gen viscalc`, the model
+`tests/visual_calculations/resets.bim`) opened in Desktop, each calculation's query run on its
+engine (`xtask/interaction-oracle/replay.ps1 -Queries`), and the matrices Desktop drew.
+
+The engine accepts every reset without `ORDERBY` or `PARTITIONBY`: absolute 1 and 2, -1, -2,
+`HIGHESTPARENT`, `LOWESTPARENT`, a field, `NONE`, on `ROWS`, `COLUMNS`, `ROWS COLUMNS`, `COLUMNS
+ROWS` and `ROWS ROWPAGES`, for `ROWNUMBER`, `RANK` (also with blanks `LAST`), `OFFSET`, `INDEX`,
+`WINDOW`, `RUNNINGSUM`, `MOVINGAVERAGE`, `PREVIOUS`, `FIRST` and `LAST`. It refuses every reset
+combined with `ORDERBY` or `PARTITIONBY` (as Learn says), an empty positional argument, and a
+`RUNNINGSUM` argument after the reset. `COLLAPSE`, `COLLAPSEALL`, `EXPAND` and `EXPANDALL` over
+`ROWS COLUMNS`, `COLUMNS ROWS`, `ROWS ROWPAGES` and `ROWPAGES ROWS`, with or without levels, are
+accepted. What the engine's results show, on a matrix with two row levels (Category, Product) and
+one column level (Region), and on a column chart with small multiples:
+
+| Rule | Engine |
+|---|---|
+| Hierarchy of several axes | one hierarchy, the last axis outermost, as the walk: `ROWS COLUMNS` is Region, Category, Product; `COLUMNS ROWS` is Category, Product, Region; `ROWS ROWPAGES` is the small multiple, then the axis |
+| Absolute reset `k`, `HIGHESTPARENT`, a field | partition by the first `k` levels of that hierarchy (a field: down to its level) that the cell's level keeps; a level the cell is at the total of does not partition |
+| Relative reset `-k`, `LOWESTPARENT` | partition by the cell's kept levels but the `k` deepest; a level the cell is at the total of is not counted; on a cell that keeps every level, at least the first |
+| `COLLAPSE`, `EXPAND` over several axes | each axis named moves the levels given (one by default), up or down within its own hierarchy, stopping at its total or its deepest level: `COLLAPSE` over `ROWS COLUMNS` on a product and region cell gives the category's total over all regions |
+| `COLLAPSEALL`, `EXPANDALL` over several axes | every axis named to its total or its deepest level |
+
+BIcraft followed the first axis named for resets and took the levels of a navigation off the last
+axis first; it now follows the table. Recording: 20 queries on `resets.bim` (a matrix holding 64
+calculations, a column chart with small multiples holding 10, and 18 calculations the engine
+refuses, one query each), 2,598 cells; before the change 670 differed.
+
+**Hidden grouping fields.** Desktop draws a matrix whose row field (Category) or column field
+(Region) is hidden from the visual (`"hidden": true` on its projection, the same file) exactly as
+if it were not hidden: its row headers and column headers stay. The preview now leaves a matrix's
+row and column grouping fields unhidden in the data it hands the renderer (the snapshot's field
+list keeps the flag); a hidden value or calculation is still dropped.
+
+Seen, not compared: Desktop drew the calculations' values with two decimals ("1,00" in French)
+under a measure formatted `0.##`.
+
 ## What Desktop sends (2026-12-10)
 
 Read from the engine's query trace while Power BI Desktop 2.160.1233.0 opened reports BIcraft
@@ -136,13 +238,42 @@ are its leaves; the values of the cells a visual shows do not depend on the tota
 recorded queries in `tests/visual_calculations` are BIcraft's simpler form of the same shape
 (every group with its total). A chart with a legend and a value besides the calculation (the
 calculation adds a second value) shows Desktop's error that the legend allows one value; hiding
-the base value shows the calculation. BIcraft draws both (not compared further).
+the base value shows the calculation. BIcraft does the same since 2026-12-13 (below).
+
+## What Desktop shows (2026-12-13)
+
+`cargo xtask oracle-gen charts` (page Calcs: a table Region, Calc Total and one calculation VC,
+four regions; column charts of the same) opened in Power BI Desktop 2.160.1233.0 (Store, French
+UI), captured with `tools/render-oracle/capture.mjs`, the error details read from Desktop's
+dialog page (its DOM text). Only the kind of each message is recorded here, not its wording.
+
+| Visual | Calculation | Desktop |
+|---|---|---|
+| Table | `RUNNINGSUM([Calc Total])` | drawn (control) |
+| Table | `IF([Region] = "C", ERROR("x"), [Calc Total])`: an error in one cell | the whole visual in error: no rows, an error icon, a data-retrieval message and a link to the details, which name the visual calculation and pass on the error's text and position |
+| Table | `ERROR("x")`: an error in every cell | the same |
+| Column chart | the one-cell error above | the same |
+| Column chart with a legend (Category) | `RUNNINGSUM([Calc Total])`, a second value | the whole visual in error: the Legend well has too many fields, remove some |
+| Column chart without legend | `RUNNINGSUM([Calc Total])` | drawn, two series |
+| Table | `DIVIDE([Calc Total], IF([Region] = "C", 0, 1))` | drawn, C's cell blank |
+
+So one cell's error fails the whole visual, whatever the visual. BIcraft now adds `error` to
+the visual's data in these cases: `{kind: "visual_calculation", name, reason}` for a calculation
+with an error in a cell, `{kind: "legend_values", reason}` for a cartesian chart with a field in
+its legend (`Series`) and two values or more shown in `Y` (fields or calculations, hidden ones
+left out, so hiding the base value draws the chart). The renderer draws the visual's error state
+(a crossed circle, "This visual can't show its data" and the kind's detail, BIcraft's own words
+through the UI strings `visual_error`, `visual_error_calculation`, `visual_error_legend`) and
+reports the visual's status as `error` with the reason. Desktop draws its error panel dark; BIcraft
+keeps the theme's background.
 
 ## Display
 
 Tables, matrices and charts draw calculations as any other value. Hidden fields are dropped by
 the renderer (`crates/render/src/data.rs`, `drop_hidden`) with their cells, totals, styles,
-highlights and error bars; the snapshot keeps them, flagged `hidden`.
+highlights and error bars; the snapshot keeps them, flagged `hidden`. A matrix's row and column
+grouping fields are the exception: the preview leaves their columns unflagged, so they are drawn as
+if they were not hidden, as Desktop draws them ("Resets and hidden fields" above).
 
 ## Commands and UI
 

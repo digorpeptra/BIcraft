@@ -258,6 +258,13 @@ fn functions_round_trip_through_tmdl_tmsl_and_pbix() {
             "measure.add",
             json!({"table": "Sales", "name": "With Tax", "expression": "AddTax([Total])"}),
         );
+        // reference types keep the case they were written in
+        run(
+            &mut s,
+            "function.add",
+            json!({"name": "AllOf",
+                   "expression": "(m : MeasureRef, t : tableref, c : ColumnRef expr) => CALCULATE(m, ALL(c), t)"}),
+        );
         let before = functions(&s);
         let path = tmp.path().join(file);
         run(&mut s, "file.save_as", json!({"path": path, "format": format}));
@@ -271,6 +278,17 @@ fn functions_round_trip_through_tmdl_tmsl_and_pbix() {
             json!({"expression": "AddTax(1, 2, 3)"}),
         );
         assert_eq!(v["valid"], false, "{format}: {v}");
+        let v = run(
+            &mut back,
+            "dax.validate",
+            json!({"expression": "AllOf([Total], Sales, Sales[Amount] + 1)", "table": "Sales"}),
+        );
+        assert_eq!(v["valid"], false, "{format}: {v}");
+        let row = value(
+            &mut back,
+            "EVALUATE ROW(\"x\", AllOf([Total], Sales, Sales[Amount]))",
+        );
+        assert_eq!(row["[x]"], 22.0, "{format}: {row}");
     }
 }
 
@@ -334,4 +352,106 @@ fn validate_lists_a_function_that_stops_validating() {
         .unwrap_or_else(|| panic!("no function listed: {v}"));
     assert_eq!(listed["name"], "AllAmount");
     assert_eq!(listed["valid"], false);
+}
+
+/// Sales by region, with a hand-written `CALCULATE([Total], ALL(Sales[Region]))` measure.
+fn regions() -> Session {
+    let mut s = Session::new();
+    for (id, p) in [
+        ("model.new", json!({"name": "Shop"})),
+        (
+            "table.import",
+            json!({"name": "Sales", "m": "#table(type table [Region = text, Amount = number], \
+                   {{\"North\", 10}, {\"North\", 5}, {\"South\", 7}, {\"West\", 3}})"}),
+        ),
+        (
+            "measure.add",
+            json!({"table": "Sales", "name": "Total", "expression": "SUM(Sales[Amount])"}),
+        ),
+        (
+            "measure.add",
+            json!({"table": "Sales", "name": "Hand",
+                   "expression": "CALCULATE([Total], ALL(Sales[Region]))"}),
+        ),
+    ] {
+        run(&mut s, id, p);
+    }
+    s
+}
+
+fn rows(s: &mut Session, query: &str) -> Vec<Value> {
+    let v = run(s, "dax.evaluate", json!({"query": query}));
+    v["results"][0]["rows"].as_array().cloned().unwrap_or_default()
+}
+
+/// G97: reference parameters reach the body as the real column, measure and table, so `ALL`,
+/// `CALCULATE` and `SUMMARIZECOLUMNS` there act on them as in a measure written by hand.
+#[test]
+fn reference_parameters_evaluate_as_the_objects_they_name() {
+    let mut s = regions();
+    for (name, expression) in [
+        ("AllOf", "(m : MEASUREREF, c : COLUMNREF) => CALCULATE(m, ALL(c))"),
+        ("Groups", "(c : COLUMNREF) => COUNTROWS(SUMMARIZECOLUMNS(c))"),
+        ("RowsOf", "(t : TABLEREF) => COUNTROWS(ALL(t))"),
+        ("Biggest", "(t : TABLEREF) => MAXX(ALL(t), t[Amount])"),
+        ("Either", "(r : ANYREF) => COUNTROWS(VALUES(r))"),
+    ] {
+        run(
+            &mut s,
+            "function.add",
+            json!({"name": name, "expression": expression}),
+        );
+    }
+    run(
+        &mut s,
+        "measure.add",
+        json!({"table": "Sales", "name": "Via UDF", "expression": "AllOf([Total], Sales[Region])"}),
+    );
+    let got = rows(
+        &mut s,
+        "EVALUATE SUMMARIZECOLUMNS(Sales[Region], \"t\", [Total], \"h\", [Hand], \
+         \"u\", [Via UDF], \"g\", Groups(Sales[Region]), \"r\", RowsOf(Sales), \
+         \"e\", Either(Sales[Region]), \"x\", Biggest('Sales'))",
+    );
+    assert_eq!(got.len(), 3, "{got:?}");
+    for r in &got {
+        assert_eq!(r["[u]"], r["[h]"], "{r}");
+        // ALL(column) lifted the region's filter: wider than the region's own total
+        assert!(r["[h]"].as_f64() > r["[t]"].as_f64(), "{r}");
+        // the region filter still applies to the column the function names
+        assert_eq!(r["[g]"], 1.0, "{r}");
+        assert_eq!(r["[e]"], 1.0, "{r}");
+        assert_eq!(r["[r]"], 4.0, "{r}");
+        assert_eq!(r["[x]"], 10.0, "{r}");
+    }
+}
+
+/// G97: a call site that passes an expression where the function declares a reference is
+/// refused, with the parameter and what it takes in the message.
+#[test]
+fn reference_parameters_refuse_expressions_at_the_call_site() {
+    let mut s = regions();
+    run(
+        &mut s,
+        "function.add",
+        json!({"name": "AllOf", "expression": "(m : MEASUREREF, c : COLUMNREF) => CALCULATE(m, ALL(c))"}),
+    );
+    let v = run(
+        &mut s,
+        "dax.validate",
+        json!({"expression": "AllOf([Total], IF(TRUE(), Sales[Region]))", "table": "Sales"}),
+    );
+    assert_eq!(v["valid"], false, "{v}");
+    let message = v["diagnostics"][0]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("`c`") && message.contains("column reference"),
+        "{v}"
+    );
+    assert!(
+        s.execute(
+            "measure.add",
+            &json!({"table": "Sales", "name": "Bad", "expression": "AllOf(CALCULATE([Total]), Sales[Region])"}),
+        )
+        .is_err()
+    );
 }

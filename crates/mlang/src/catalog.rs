@@ -18,6 +18,7 @@ pub(crate) const FUNCTIONS: &str = "\
 #duration(days as number, hours as number, minutes as number, seconds as number) as duration | Builds a duration from days, hours, minutes and seconds.
 #table(columns as any, rows as any) as any | Builds a table from its column names (or a table type) and a list of rows, each row a list of values.
 #time(hour as number, minute as number, second as number) as time | Builds a time of day from its hour, minute and second.
+Access.Database(database as binary, optional options as nullable record) as table | The tables and saved queries of an Access database file (Jet 4 or ACE) as a navigation table (Name, Data, Schema, Item, Kind \"Table\" or \"View\"); saved queries are listed, not run.
 Action.WithErrorContext(action as any, context as any) as any | The action as it is; BIcraft keeps no error context.
 Arrow.Document(binary as binary, optional options as nullable record) as table | Reads an Arrow IPC file or stream as a table of its flat columns, typed by the file.
 Arrow.FromBinary(binary as binary, optional options as nullable record) as table | Reads an Arrow IPC file or stream as a table, as Arrow.Document does.
@@ -357,7 +358,9 @@ Number.Tanh(number as nullable number) as nullable number | The hyperbolic tange
 Number.ToText(number as nullable number, optional format as nullable text, optional culture as nullable text) as nullable text | Writes a number as text, in a format and culture.
 Parquet.Document(binary as binary, optional options as nullable record) as table | Reads a flat Parquet file's bytes as a table, typed by the file; nested and repeated columns are refused.
 Parquet.Metadata(binary as binary) as record | The footer metadata of a Parquet file's bytes as a record named as the Parquet format specification names it: schema, row groups and their column chunks, key-value pairs.
+Pdf.Tables(pdf as binary, optional options as nullable record) as table | The pages of a PDF file as a navigation table (Id, Name, Kind \"Page\", Data), each page's text in rows by baseline and columns by gaps; StartPage and EndPage select pages.
 Percentage.From(value as any, optional culture as nullable text) as nullable number | Converts a value to a number; text such as \"15%\" reads as 0.15.
+RData.FromBinary(stream as binary) as any | The data frames of an R workspace (.RData) or .rds file as a record of tables, one field per data frame, typed from its columns; other objects are left out.
 Record.AddField(record as record, fieldName as text, value as any, optional delayed as nullable logical) as record | The record with one more field.
 Record.Combine(records as list) as record | Merges a list of records; a later field wins over an earlier one of the same name.
 Record.Field(record as record, field as text) as any | The value of a field, by name.

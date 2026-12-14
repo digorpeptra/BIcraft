@@ -682,6 +682,14 @@ unchanged).
 | `--allow-autosave` | off | the UI may save PBIP projects automatically (the snapshot's `view.limits.autosave`; saves go through the per-file check) |
 | `--viewer-control` | off | the UI control channel relayed to editors' app pages, behind the server's authentication and a control token (below, "UI control channel"; added with `feat/control-serve`) |
 | `--viewer-control-file F` | `control-serve.json` next to the desktop's settings | where the control token is written (owner-only) |
+| `--proxy-cert-header H` | `X-Client-Cert-S256` | the header in which a trusted TLS-terminating proxy names the client certificate's SHA-256 thumbprint, for certificate-bound tokens (RFC 8705; docs/auth.md, "Certificate-bound tokens"; added with `feat/serve-mtls-tokens`); empty: off |
+| `--require-bound-tokens` | off | OIDC access tokens without a `cnf` certificate binding are refused (needs an issuer, and `--tls-client-ca` or the certificate header) |
+| `--tls-cert FILE`, `--tls-key FILE` | off (plain HTTP) | TLS 1.2 and 1.3 on the server's own port, from a PEM certificate chain and its key (both or neither); plain HTTP there is refused; each handshake on its connection's thread, 10 s at most; the files are checked every 5 s by content hash and a changed good set serves new connections without a restart (added with `feat/serve-tls`, reload with `feat/serve-tls-reload`) |
+| `--tls-client-ca FILE` | off | ask clients for a certificate and verify it against these PEM CAs; optional for the client; a verified certificate feeds certificate-bound tokens and the certificate header is then ignored (docs/auth.md, "Certificate-bound tokens") |
+| `--tls-client-crl FILE` | none | repeatable (needs `--tls-client-ca`): revocation lists of those CAs, PEM or DER; a revoked client certificate, or one no list covers, fails the handshake; an expired list is still used (rustls' default); reloaded with the certificate files (docs/auth.md, "Revoked client certificates"; added with `feat/serve-client-crl`) |
+| `--tls-client-ocsp MODE` | `off` | `prefer` or `require` (needs `--tls-client-ca`): client certificates also checked by the OCSP responder their Authority Information Access names, during the handshake, answers cached until their `nextUpdate` (at most an hour); `prefer` lets the revocation lists decide when no answer counts, `require` refuses the certificate (docs/auth.md, "Client certificates checked by OCSP"; added with `feat/serve-client-ocsp`) |
+| `--tls-require-client-cert` | off | a client presenting no certificate fails the handshake (needs `--tls-client-ca`); the probes then answer without a certificate on the metrics listener, which serves them too (docs/auth.md, "Required client certificates"; added with `feat/serve-require-client-cert`) |
+| `--metrics-tls` | off (plain HTTP) | the metrics listener speaks the same TLS as the server's port, a client certificate always optional there (needs `--tls-cert`, `--tls-key` and `--metrics-listen`); plain HTTP is then refused on the metrics port |
 | `--local-offset OFFSET` | UTC (`TZ` set: the host's zone) | Power Query's local clock (`DateTime.LocalNow`): `±HH:MM`, minutes, `UTC` or `machine` (docs/formats/data-sources.md, "Clock"; added with `chore/deploy-followups`) |
 
 In Kubernetes these flags are chart values (docs/kubernetes.md, "Values reference" and
@@ -691,7 +699,14 @@ In Kubernetes these flags are chart values (docs/kubernetes.md, "Values referenc
 outside the workspace root; on by default) and `recovery.allowAutosave`, `viewer.control.*`
 (`--viewer-control`, the token from a Secret as `BICRAFT_VIEWER_CONTROL_TOKEN`: the pod's file
 system is read-only, so no token file), `server.localOffset`. The controller has the same under
-`workspaces.pod.*` and `workspaces.recovery.*`.
+`workspaces.pod.*` and `workspaces.recovery.*`. TLS and certificate-bound tokens (off by
+default): `tls.secretName` (a `kubernetes.io/tls` Secret mounted read-only, `--tls-cert` and
+`--tls-key`; both probes switch to HTTPS), `tls.clientCa.secretName` or `.configMapName` with
+`.key` (`--tls-client-ca`), `tls.clientCrl.secretName` or `.configMapName` with `.key`
+(`--tls-client-crl`), `tls.requireClientCert` (`--tls-require-client-cert`; both probes move to
+the metrics port), `auth.trustedProxy.certHeader` (`--proxy-cert-header`) and
+`auth.requireBoundTokens` (`--require-bound-tokens`); the controller chart has the last two for
+its gateway, which has no TLS of its own.
 
 Library defaults (`HttpConfig`): `max_upload_bytes`, `upload_limits` (30 s stall, 2 h),
 `zip_limits` (`ZipLimits`), `commit_wait` (30 s), `idle_timeout`, `ready_memory_percent`.
@@ -714,7 +729,7 @@ browser credentials and CSRF: `docs/auth.md`, "The viewer in a browser"; what re
 | `Host` check | localhost names only | the server's allow-list (`--public-url`, `--allow-host`), DNS rebinding still refused |
 | Authentication | none; random per-run token in the page | the MCP endpoint's: trusted identity header (oauth2-proxy, the primary browser path), bearer tokens, plus a cookie from a one-time login URL; the workspace ACL (404 like a missing workspace) |
 | CSRF / origin | token + `Origin` + `Sec-Fetch-Site: same-origin` | the same three, per page; the expected origin is the configured public origin |
-| TLS | none | terminated at the ingress |
+| TLS | none | terminated at the ingress, or by the server itself (`--tls-cert`, `--tls-key`) |
 | Open in Desktop | `POST /api/open-in-desktop` launches the OS handler | no such route; the page downloads the saved file through `/w/<id>/files/` |
 | Workspace scope | one viewer per process | `/w/<id>/view/…`; the page uses relative URLs, so one page serves both |
 | Who sees what | one session, shared with the agent | editors: the editor session (their MCP session); readers: saved files only (the clean editor session, else one shared read-only copy per file); every page: a private view state (slicers, selections, page) |
@@ -898,9 +913,14 @@ Components:
 - **Cold start**: pod scheduling + image pull (small image, seconds) + copying the model to the
   volume (bandwidth-bound; none with a PVC) + `file.open` (0.44 s at 100 M) + the first query.
   Aggregations rebuild in the background after each start: they are not persisted today.
-- **Autoscaling**: per workspace it is 0 or 1 pod (a `Session` cannot be split). Cluster capacity
-  scales with the cluster autoscaler. Horizontal scaling of *one* model (read replicas of a
-  read-only report) is a stage-3 option: N pods open the same saved file read-only.
+- **Autoscaling**: per writable workspace it is 0 or 1 pod (a `Session` cannot be split). Cluster
+  capacity scales with the cluster autoscaler. Horizontal scaling of *one* model (read replicas of
+  a read-only report) is a stage-3 option: N pods open the same saved file read-only. **Done in
+  the server and the Helm chart** (2026-12-12, `feat/serve-read-replicas`): `bicraft-cli serve
+  --read-only` serves every caller as a reader and writes nothing under the root
+  ([server-mode.md](server-mode.md), "Read-only servers"); the chart's `server.readOnly` allows
+  `replicaCount` above 1 with a RollingUpdate and an optional PodDisruptionBudget
+  ([kubernetes.md](kubernetes.md), "Read replicas"). Left: the controller's `readReplicas`.
 - **Secrets**: the Databricks token as a Kubernetes `Secret` mounted as an env var, only in pods
   of workspaces that enabled refresh; OIDC client secret only in the auth proxy.
 - **Observability** (implemented, stage 2, `feat/metrics`: `docs/kubernetes.md`, "Observability"):
@@ -1164,8 +1184,41 @@ for each item (the server is Linux-first).
   **Started** (2026-12-11): `cargo xtask load` and a first run on a small model, two fixes and
   two connection flags (in the Helm chart too), the viewer's snapshot kept while nothing it shows
   changed ("Load tests"); 100 M rows, memory-limit tuning and the allocator remain.
+- Certificate-bound access tokens (RFC 8705). **Done behind a proxy** (2026-12-12,
+  `feat/serve-mtls-tokens`): a JWT or introspection answer with `cnf.x5t#S256` is accepted only
+  with that client certificate, named by a trusted proxy in `X-Client-Cert-S256`;
+  `--require-bound-tokens` refuses unbound OIDC tokens ([auth.md](auth.md), "Certificate-bound
+  tokens"). **TLS served by the server itself** (2026-12-12, `feat/serve-tls`): `--tls-cert`,
+  `--tls-key` (TLS 1.2 and 1.3, rustls with ring) and `--tls-client-ca` (optional client
+  certificates, verified; their thumbprint feeds the bound-token check, the header is then
+  ignored), the HTTP handlers over one connection type for TCP and TLS (`bicraft_http::Conn`).
+  **Helm values** (2026-12-12, `chore/helm-tls-values`): `tls.*`, `auth.trustedProxy.certHeader`
+  and `auth.requireBoundTokens`, off by default (default renders unchanged), probes on HTTPS with
+  TLS; the controller chart has the two `auth` values ([kubernetes.md](kubernetes.md), "Values
+  reference"). **Certificate reload** (2026-12-12, `feat/serve-tls-reload`): the TLS files are
+  checked every 5 s by content hash, a changed good set serves new connections without a restart,
+  a bad one keeps the previous certificate and is logged ([auth.md](auth.md), "Certificate renewal
+  without a restart"). **TLS on the metrics port** (2026-12-12, `feat/serve-drawn-metrics-tls`):
+  `--metrics-tls` (chart `metrics.tls`) puts the same acceptor on the metrics listener, reloads
+  included; plain HTTP is then refused there, the default stays plain HTTP. **Revocation lists**
+  (2026-12-12, `feat/serve-client-crl`): `--tls-client-crl` (chart `tls.clientCrl`), checked by
+  rustls' client verifier with its default policy, reloaded with the certificate files
+  ([auth.md](auth.md), "Revoked client certificates"). **Required client certificates**
+  (2026-12-12, `feat/serve-require-client-cert`): `--tls-require-client-cert` (chart
+  `tls.requireClientCert`) fails the handshake of a client without a certificate; the metrics
+  listener answers the probes too, with the certificate optional, and the chart points both probes
+  there ([auth.md](auth.md), "Required client certificates"). **OCSP** (2026-12-13,
+  `feat/serve-client-ocsp`): `--tls-client-ocsp prefer|require` (chart `tls.clientOcsp`) asks the
+  responder a client certificate names, inside the handshake, verifies and caches its signed answer
+  ([auth.md](auth.md), "Client certificates checked by OCSP"). Left: logging why OCSP refused a
+  certificate; OCSP for intermediate CAs and over HTTPS.
 - Shared pods for small models with a process-wide cap (5–8 d).
-- Persisted aggregations for cold start; read replicas for read-only reports (5–10 d).
+- Persisted aggregations for cold start; read replicas for read-only reports (5–10 d). **Read
+  replicas started** (2026-12-12, `feat/serve-read-replicas`): `bicraft-cli serve --read-only`
+  (every caller a reader, nothing written, no lock, so N processes serve one folder) and the Helm
+  chart's `server.readOnly` / `replicaCount` / `podDisruptionBudget`, checked by `cargo xtask
+  deploy check`. Left: a `readReplicas` field of the controller's workspace resource (read-only
+  pods behind the workspace's Service), persisted aggregations.
 - Signed images, SBOM, backup and retention policies (2 d). **SBOM done** (2026-12-11): `cargo
   xtask sbom` writes a CycloneDX 1.5 bill of materials of the shipped binaries' crates, with
   licences, purls and `Cargo.lock` checksums, the same bytes on every run

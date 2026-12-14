@@ -48,6 +48,11 @@ header {
 }
 .brand { display: flex; align-items: center; gap: 7px; font-weight: 650; letter-spacing: .01em; }
 .brand svg { width: 18px; height: 18px; }
+.roles { display: flex; align-items: center; gap: 8px; padding: 6px 16px; background: var(--accent-soft); color: var(--text);
+  font-weight: 600; font-size: 13px; border-bottom: 1px solid var(--border); }
+.roles:empty { padding: 0; border: 0; }
+.roles svg { width: 16px; height: 16px; flex: none; }
+.roles:focus-visible { outline: 2px solid var(--focus, var(--accent)); outline-offset: -2px; }
 .brand small { font-weight: 450; color: var(--muted); }
 .source { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1 1 260px; }
 .source .path { font-family: var(--mono); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; direction: rtl; text-align: left; }
@@ -395,6 +400,45 @@ svg.rels { position: absolute; left: 0; top: 0; z-index: 0; overflow: visible; }
 #ixmsg { position: fixed; z-index: 1002; right: 16px; bottom: 16px; background: #a4262c; color: #ffffff; font: 12px "Segoe UI", sans-serif;
   padding: 6px 10px; max-width: 420px; display: none; }
 .nod.pend { background: #fff4ce; color: #6d5700; }
+/* High contrast (docs/view-snapshot.md "High contrast"): the egui app's high-contrast UI tokens
+   (bicraft-ui Tokens::high_contrast: white text on black, yellow accent, cyan focus; the accent, focus,
+   error, warning and success colours are the renderer's high-contrast report palette), applied while the
+   system asks for more contrast unless the reader turned the High contrast button off, or while it is on.
+   Both blocks hold the same tokens (a test checks it). Under forced colours the system colours win. */
+@media (prefers-contrast: more) {
+  :root:not([data-contrast="off"]) {
+    --bg: #000000; --surface: #000000; --surface2: #000000; --text: #ffffff; --muted: #e6e6e6; --faint: #b3b3b3;
+    --border: #ffffff; --accent: #ffff00; --accent-soft: rgba(26, 235, 255, .27); --focus: #1aebff;
+    --err: #ff8c8c; --err-soft: #3d0000; --warn: #ffb000; --warn-soft: #3d2a00; --ok: #3ff23f; --ok-soft: #003d00;
+    --sheet: #000000; --sheet-border: #ffffff; --vis: #000000; --vis-border: #ffffff; --flash: rgba(26, 235, 255, .45);
+    --shadow: none; --wall: #000000;
+  }
+}
+:root[data-contrast="on"] {
+    --bg: #000000; --surface: #000000; --surface2: #000000; --text: #ffffff; --muted: #e6e6e6; --faint: #b3b3b3;
+    --border: #ffffff; --accent: #ffff00; --accent-soft: rgba(26, 235, 255, .27); --focus: #1aebff;
+    --err: #ff8c8c; --err-soft: #3d0000; --warn: #ffb000; --warn-soft: #3d2a00; --ok: #3ff23f; --ok-soft: #003d00;
+    --sheet: #000000; --sheet-border: #ffffff; --vis: #000000; --vis-border: #ffffff; --flash: rgba(26, 235, 255, .45);
+    --shadow: none; --wall: #000000;
+}
+@media (prefers-contrast: more) {
+  :root:not([data-contrast="off"]) :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+  :root:not([data-contrast="off"]) [aria-pressed="true"] { outline: 1px solid var(--accent); }
+}
+:root[data-contrast="on"] :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+:root[data-contrast="on"] [aria-pressed="true"] { outline: 1px solid var(--accent); }
+@media (forced-colors: active) {
+  :root, :root[data-contrast] {
+    --bg: Canvas; --surface: Canvas; --surface2: Canvas; --text: CanvasText; --muted: CanvasText; --faint: GrayText;
+    --border: CanvasText; --accent: Highlight; --accent-soft: Canvas; --focus: Highlight;
+    --err: CanvasText; --err-soft: Canvas; --warn: CanvasText; --warn-soft: Canvas; --ok: CanvasText; --ok-soft: Canvas;
+    --sheet: Canvas; --sheet-border: CanvasText; --vis: Canvas; --vis-border: CanvasText; --flash: Highlight;
+    --shadow: none; --wall: Canvas;
+  }
+  :focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
+  [aria-pressed="true"], .on { outline: 2px solid Highlight; }
+  .canvas.hc .hcpage, .rimg { forced-color-adjust: none; }
+}
 </style>
 </head>
 <body>
@@ -405,6 +449,7 @@ svg.rels { position: absolute; left: 0; top: 0; z-index: 0; overflow: visible; }
   <div class="open" id="open"></div>
   <div class="conn wait" id="conn"><i></i><span>connecting…</span></div>
 </header>
+<div class="roles" id="roles" role="status" aria-live="polite"></div>
 <nav class="tabs" id="tabs" role="tablist"></nav>
 <main id="view"></main>
 <script>
@@ -759,7 +804,10 @@ function render() {
   const t0 = performance.now();
   const keep = new Map();
   document.querySelectorAll('[data-keep]').forEach(e => keep.set(e.dataset.keep, [e.scrollLeft, e.scrollTop]));
+  // the chrome follows the High contrast button and the system (the CSS above)
+  document.documentElement.dataset.contrast = hcOn() ? 'on' : 'off';
   renderHeader();
+  renderRoles();
   renderTabs();
   const view = $('#view');
   modelEls = null;
@@ -815,6 +863,26 @@ function renderConn() {
   fill(c, h('i'), h('span', null, S.connText));
 }
 
+// Server mode: a reader whose grant names model roles (`view.model_roles`, docs/auth.md "Model
+// roles") reads every visual through them. The banner says so with an icon and words, gives how
+// many roles (the reader's model part lists no role, so neither does the banner) and offers
+// nothing that turns them off. It is a polite live region present from the start, filled only
+// when the count changes, so a screen reader announces it once; filled, it takes the focus.
+let ROLES_SHOWN = '';
+function renderRoles() {
+  const box = $('#roles');
+  const n = arr(obj(S.snap && S.snap.view).model_roles).filter(r => typeof r === 'string').length;
+  const text = n ? T('Rôles du modèle appliqués par le serveur : ', 'Model roles applied by the server: ') + n
+    + T('. Le rapport ne montre que ce qu’ils autorisent ; ils ne peuvent pas être désactivés.',
+      '. The report shows only what they allow; they cannot be turned off.') : '';
+  if (text === ROLES_SHOWN) return;
+  ROLES_SHOWN = text;
+  box.tabIndex = text ? 0 : -1;
+  const icon = svg('svg', { viewBox: '0 0 16 16', 'aria-hidden': 'true' },
+    svg('rect', { x: '3', y: '7', width: '10', height: '7', rx: '1.5', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.5' }),
+    svg('path', { d: 'M5.5 7V5a2.5 2.5 0 0 1 5 0v2', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.5' }));
+  if (text) fill(box, icon, h('span', null, text)); else fill(box);
+}
 function renderHeader() {
   const snap = S.snap;
   const src = obj(snap && snap.source);

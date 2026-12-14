@@ -134,7 +134,11 @@ pub(super) struct Harvest {
 pub(in crate::preview) enum StateRef<'a> {
     Main(&'a PreviewCache, MutexGuard<'a, State>),
     Fork(&'a PreviewCache, &'a Session, Box<State>),
-    Secured(MutexGuard<'a, super::rls::SecuredSlot>),
+    Secured(
+        &'a super::rls::SecuredStates,
+        usize,
+        MutexGuard<'a, super::rls::SecuredSlot>,
+    ),
 }
 
 impl std::ops::Deref for StateRef<'_> {
@@ -143,7 +147,7 @@ impl std::ops::Deref for StateRef<'_> {
         match self {
             StateRef::Main(_, g) => g,
             StateRef::Fork(_, _, st) => st,
-            StateRef::Secured(g) => &g.state,
+            StateRef::Secured(_, _, g) => &g.state,
         }
     }
 }
@@ -153,7 +157,7 @@ impl std::ops::DerefMut for StateRef<'_> {
         match self {
             StateRef::Main(_, g) => g,
             StateRef::Fork(_, _, st) => st,
-            StateRef::Secured(g) => &mut g.state,
+            StateRef::Secured(_, _, g) => &mut g.state,
         }
     }
 }
@@ -173,8 +177,9 @@ impl Drop for StateRef<'_> {
                 drop(std::mem::take(&mut **st));
                 cache.give_back(s, h);
             }
-            // what a View as evaluation read stays in its own state
-            StateRef::Secured(_) => {}
+            // what a View as evaluation read stays in its own state, counted against the
+            // secured states' share of the budget
+            StateRef::Secured(states, i, g) => states.settle(*i, g),
         }
     }
 }

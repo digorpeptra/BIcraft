@@ -290,6 +290,7 @@ impl Driver for BrowserDriver {
             Request::Command { tag, id, params } => {
                 spawn_local(async move { b.command(tag, id, params).await })
             }
+            Request::Export { tag, action } => spawn_local(async move { b.export(tag, action).await }),
             Request::ListFiles => spawn_local(async move { b.files().await }),
             Request::Reload | Request::Changed => b.changed(None),
             Request::Stop => b.stop(),
@@ -372,6 +373,9 @@ fn shell() -> Shell {
         s.download = Some(Box::new(move |rel: &str| download(&ws, rel)));
         // File › Export › Print: the PDF report.print wrote, printed by the browser
         s.print = Some(Box::new(move |rel: &str| print_pdf(&ws2, rel)));
+        // Export data, Export to PDF, Print, Render to PNG, Document the model and Convert: the
+        // view's export, downloaded or printed (readers too)
+        s.view_exports = true;
         // the status bar's Sign out: the server ends the page's browser login
         s.sign_out = Some(Box::new(sign_out));
     }
@@ -756,6 +760,47 @@ impl Browser {
         self.link.send(Update::Interacted(r));
     }
 
+    /// A viewer export of this tab's view (docs/server-mode.md, "Exports from the viewer"),
+    /// answered as the command `tag`: the server runs it under the view's own state and offers
+    /// the file, which is fetched with the view's token and saved by the browser (a Print's
+    /// PDF is printed from a hidden frame); nothing is written in the workspace.
+    async fn export(self: Rc<Self>, tag: u64, action: Value) {
+        let result = self.export_file(&action).await;
+        self.link.send(Update::Ran { tag, result });
+    }
+
+    async fn export_file(&self, action: &Value) -> Result<Value, String> {
+        let token = self.cfg.borrow().interact_token.clone();
+        let token = token.ok_or("this viewer is read-only (started with --read-only)")?;
+        let route = Route::Interact;
+        let body = action.to_string();
+        let result = match fetch(&self.url(&route), Some((&token, &body)), protocol::limit(&route)).await {
+            Ok((status, bytes)) => protocol::read_interaction(status, &bytes)?,
+            Err(e) => return Err(protocol::wording(&e)),
+        };
+        let (id, name) = protocol::offered(&result).ok_or("the server offered no file for this export")?;
+        let route = Route::Download(&id);
+        let headers = [(TOKEN_HEADER, token.as_str())];
+        let bytes = match fetch_with(&self.url(&route), "GET", &headers, None, protocol::limit(&route)).await
+        {
+            Ok((200, bytes)) => bytes,
+            Ok((status, bytes)) => {
+                return Err(Failure::Status(status, bicraft_ui::remote::message(&bytes)).to_string());
+            }
+            Err(e) => return Err(protocol::wording(&e)),
+        };
+        // a Print: the PDF printed from a hidden frame, downloaded when that cannot be set up
+        let mut result = result;
+        if action.get("action").and_then(Value::as_str) == Some("print") && print_bytes(&bytes).is_some() {
+            if let Some(o) = result.as_object_mut() {
+                o.insert("printed".into(), Value::Bool(true));
+            }
+            return Ok(result);
+        }
+        save_bytes(&bytes, &name).ok_or("the browser could not save the file")?;
+        Ok(result)
+    }
+
     /// `/w/<id>` of the page's workspace (`bicraft-cli serve` only).
     fn workspace_root(&self) -> Option<String> {
         self.workspace().map(|ws| format!("/w/{ws}"))
@@ -1004,6 +1049,29 @@ fn print_bytes(bytes: &[u8]) -> Option<()> {
     frame.set_onload(Some(on_load.unchecked_ref()));
     frame.set_src(&src);
     doc.body()?.append_child(&frame).ok()?;
+    Some(())
+}
+
+/// Saves `bytes` as a download named `name`: a `blob:` URL behind a link with `download`,
+/// clicked, then removed; the URL is revoked a minute later (the browser may still be reading it).
+fn save_bytes(bytes: &[u8], name: &str) -> Option<()> {
+    let window = web_sys::window()?;
+    let doc = window.document()?;
+    let parts = js_sys::Array::new();
+    parts.push(&js_sys::Uint8Array::from(bytes));
+    let blob = web_sys::Blob::new_with_u8_array_sequence(&parts).ok()?;
+    let href = web_sys::Url::create_object_url_with_blob(&blob).ok()?;
+    let a: web_sys::HtmlAnchorElement = doc.create_element("a").ok()?.dyn_into().ok()?;
+    a.set_href(&href);
+    a.set_download(name);
+    let body = doc.body()?;
+    body.append_child(&a).ok()?;
+    a.click();
+    let _ = body.remove_child(&a);
+    let revoke = Closure::once_into_js(move || {
+        let _ = web_sys::Url::revoke_object_url(&href);
+    });
+    let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(revoke.unchecked_ref(), 60_000);
     Some(())
 }
 

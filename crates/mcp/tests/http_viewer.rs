@@ -3,8 +3,8 @@
 //! (also over MCP), a reader's private `file.open` keeping the editor's undo history, copies
 //! reloaded on a save, an upload and an external change, the browser login and its logout (an
 //! owner's for everyone), logins kept across a restart, CSRF, the trusted header, metrics and
-//! logs without model data, the server's caps on DAX timeouts and batches, and the viewer turned
-//! off.
+//! logs without model data, the server's caps on DAX timeouts and batches, pages drawn in high
+//! contrast for a view, and the viewer turned off.
 
 #[path = "../../../testsupport/tempdir.rs"]
 mod tempdir;
@@ -128,6 +128,11 @@ fn bearer(token: &str) -> String {
 }
 
 fn call(addr: SocketAddr, token: &str, tool: &str, args: Value) -> Value {
+    call_as(addr, &bearer(token), tool, args)
+}
+
+/// A tool call made by the identity of `auth` (its request headers).
+fn call_as(addr: SocketAddr, auth: &str, tool: &str, args: Value) -> Value {
     let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
         "name": tool, "arguments": args, "_meta": {
             "io.modelcontextprotocol/protocolVersion": HTTP_PROTOCOL_VERSION,
@@ -135,8 +140,7 @@ fn call(addr: SocketAddr, token: &str, tool: &str, args: Value) -> Value {
     .to_string();
     let headers = format!(
         "Content-Type: application/json\r\nAccept: application/json\r\n\
-         MCP-Protocol-Version: {HTTP_PROTOCOL_VERSION}\r\nMcp-Method: tools/call\r\nMcp-Name: {tool}\r\n{}",
-        bearer(token)
+         MCP-Protocol-Version: {HTTP_PROTOCOL_VERSION}\r\nMcp-Method: tools/call\r\nMcp-Name: {tool}\r\n{auth}"
     );
     let r = request(addr, "POST", "/w/a/mcp", &headers, body.as_bytes());
     assert_eq!(r.status, 200, "{}", r.text());
@@ -295,6 +299,156 @@ fn workspace(name: &str) -> TempDir {
     std::fs::create_dir_all(dir.path().join("a")).unwrap();
     std::fs::write(dir.path().join("a").join("model.bim"), MODEL).unwrap();
     dir
+}
+
+/// G73: `GET …/api/contrast/<page>?v=<view>` draws the page of the view's own snapshot (its
+/// slicer included) in high contrast, as `bicraft-cli view` does; the image goes to that view
+/// only, and every text the page draws in its own colours is still drawn.
+#[test]
+fn a_views_page_is_drawn_in_high_contrast() {
+    let t = tokens();
+    let dir = workspace("viewer-contrast");
+    let server = start(&dir, config(&t));
+    let a = server.addr();
+    let (rd, rd2) = (bearer(&t.reader), bearer(&t.reader2));
+    let (slicer, card_name) = shop(a, &t.editor);
+    let p = page(a, &rd);
+    let r = interact(
+        a,
+        &rd,
+        &p,
+        &json!({"action": "slicer_toggle", "page": "Main", "visual": slicer, "value": "Toys"}),
+    );
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(card(a, &rd, &p, &card_name), json!(5));
+    let snap = state(a, &rd, &p);
+    // the page holding the slicer and the card (report.new made a first, empty one)
+    let main = snap["report"]["pages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|p| p["display_name"] == "Main")
+        .unwrap();
+
+    let contrast =
+        |auth: &str, path: &str| request(a, "GET", &format!("/w/a/view/api/contrast/{path}"), auth, b"");
+    let r = contrast(&rd, &format!("{main}?v={}", p.vid));
+    assert_eq!(r.status, 200, "{}", r.text());
+    let body = r.json();
+    assert!(body["hits"].is_array());
+    let id = body["asset"].as_str().unwrap().to_string();
+    let png = request(
+        a,
+        "GET",
+        &format!("/w/a/view/api/asset/{id}?v={}", p.vid),
+        &rd,
+        b"",
+    );
+    assert_eq!(png.status, 200, "{}", png.text());
+    assert_eq!(png.header("content-type").as_deref(), Some("image/png"));
+    // another identity gets neither the drawing nor the view
+    let other = request(
+        a,
+        "GET",
+        &format!("/w/a/view/api/asset/{id}?v={}", p.vid),
+        &rd2,
+        b"",
+    );
+    assert_eq!(other.status, 404);
+    assert_eq!(contrast(&rd2, &format!("{main}?v={}", p.vid)).status, 404);
+    assert_eq!(contrast(&rd, &format!("9?v={}", p.vid)).status, 404);
+    assert_eq!(contrast(&rd, &format!("x?v={}", p.vid)).status, 400);
+
+    // the picture is the view's snapshot drawn in high contrast, not in its own colours
+    let draw = |hc: bool, text_dump: bool| {
+        let opts = bicraft_render::RenderOptions {
+            scale: 2.0,
+            system_fonts: true,
+            hits: true,
+            high_contrast: hc,
+            text_dump,
+            ..bicraft_render::RenderOptions::default()
+        };
+        let fonts = bicraft_render::FontBook::with(Vec::new(), true);
+        let none = std::collections::HashMap::<String, Vec<u8>>::new();
+        bicraft_render::render_page(&snap, main, &none, &fonts, &opts).unwrap()
+    };
+    assert_eq!(png.body, draw(true, false).png);
+    assert_ne!(png.body, draw(false, false).png);
+    // every text the page draws (the card's filtered value, the slicer's items) is still drawn
+    let texts = |hc: bool| -> Vec<String> {
+        let mut t: Vec<String> = draw(hc, true).texts.into_iter().map(|r| r.text).collect();
+        t.sort();
+        t
+    };
+    let own = texts(false);
+    assert!(own.iter().any(|t| t == "5"), "{own:?}");
+    assert_eq!(texts(true), own);
+}
+
+/// G51: `GET …/api/drawn/<page>?v=<view>` (report-page tooltips) draws the page of the view's own
+/// snapshot in its own colours, as `bicraft-cli view` does; the image goes to that view only, and
+/// the view's high-contrast drawing stays served beside it.
+#[test]
+fn a_views_tooltip_page_is_drawn_in_its_own_colours() {
+    let t = tokens();
+    let dir = workspace("viewer-drawn");
+    let server = start(&dir, config(&t));
+    let a = server.addr();
+    let (rd, rd2) = (bearer(&t.reader), bearer(&t.reader2));
+    let (slicer, card_name) = shop(a, &t.editor);
+    let p = page(a, &rd);
+    let r = interact(
+        a,
+        &rd,
+        &p,
+        &json!({"action": "slicer_toggle", "page": "Main", "visual": slicer, "value": "Toys"}),
+    );
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(card(a, &rd, &p, &card_name), json!(5));
+    let snap = state(a, &rd, &p);
+    let main = snap["report"]["pages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|p| p["display_name"] == "Main")
+        .unwrap();
+
+    let get = |auth: &str, path: &str| request(a, "GET", &format!("/w/a/view/api/{path}"), auth, b"");
+    let asset_of = |r: &Response| r.json()["asset"].as_str().unwrap().to_string();
+    let hc = get(&rd, &format!("contrast/{main}?v={}", p.vid));
+    assert_eq!(hc.status, 200, "{}", hc.text());
+    let r = get(&rd, &format!("drawn/{main}?v={}", p.vid));
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert!(r.json()["hits"].is_array());
+    let (id, hc_id) = (asset_of(&r), asset_of(&hc));
+    assert_ne!(id, hc_id);
+    let png = get(&rd, &format!("asset/{id}?v={}", p.vid));
+    assert_eq!(png.status, 200, "{}", png.text());
+    assert_eq!(png.header("content-type").as_deref(), Some("image/png"));
+    // the high-contrast drawing of the same view is still served
+    assert_eq!(get(&rd, &format!("asset/{hc_id}?v={}", p.vid)).status, 200);
+    // another identity gets neither the drawing nor the view
+    assert_eq!(get(&rd2, &format!("asset/{id}?v={}", p.vid)).status, 404);
+    assert_eq!(get(&rd2, &format!("drawn/{main}?v={}", p.vid)).status, 404);
+    assert_eq!(get(&rd, &format!("drawn/9?v={}", p.vid)).status, 404);
+    assert_eq!(get(&rd, &format!("drawn/x?v={}", p.vid)).status, 400);
+
+    // the picture is the view's filtered snapshot drawn in its own colours
+    let draw = |hc: bool| {
+        let opts = bicraft_render::RenderOptions {
+            scale: 2.0,
+            system_fonts: true,
+            hits: true,
+            high_contrast: hc,
+            ..bicraft_render::RenderOptions::default()
+        };
+        let fonts = bicraft_render::FontBook::with(Vec::new(), true);
+        let none = std::collections::HashMap::<String, Vec<u8>>::new();
+        bicraft_render::render_page(&snap, main, &none, &fonts, &opts).unwrap()
+    };
+    assert_eq!(png.body, draw(false).png);
+    assert_ne!(png.body, draw(true).png);
 }
 
 #[test]
@@ -1069,6 +1223,367 @@ fn readers_export_data_and_pdf_from_their_own_view_within_the_policy() {
     assert_eq!(r.status, 400, "{}", r.text());
 }
 
+/// G53: the browser app's exports (`…/view/app/`, whose view takes the page's requests) go
+/// through the same route with the app's own choices: an XLSX of the visual, a PDF of a range
+/// or of pages by name, archival and in high contrast; a reader gets the files, the workspace
+/// gets nothing, and a malformed choice is refused with its reason.
+#[test]
+fn the_browser_apps_exports_reach_readers_as_downloads() {
+    let t = tokens();
+    let dir = workspace("viewer-app-export");
+    let server = start(&dir, config(&t));
+    let a = server.addr();
+    let rd = bearer(&t.reader);
+    let (_, card_name) = shop(a, &t.editor);
+    ok(a, &t.editor, "save", json!({}));
+    let before = files(&dir);
+    let p = page(a, &rd);
+
+    // Export data as the app's dialog sends it: kind and format chosen
+    let r = interact(
+        a,
+        &rd,
+        &p,
+        &json!({"action": "export_data", "page": "Main", "visual": card_name,
+                "kind": "summarized", "format": "xlsx"}),
+    );
+    assert_eq!(r.status, 200, "{}", r.text());
+    let res = r.json()["result"].clone();
+    assert!(res["name"].as_str().unwrap().ends_with(".xlsx"), "{res}");
+    let f = fetch_export(a, &rd, &p, res["download"].as_str().unwrap());
+    assert_eq!(f.status, 200, "{}", f.text());
+    assert!(f.body.starts_with(b"PK"), "an XLSX package");
+
+    // Export to PDF as the app's File › Export sends it: a range, or pages by name, with options
+    for pages in [json!("1-2"), json!(["Main"])] {
+        let r = interact(
+            a,
+            &rd,
+            &p,
+            &json!({"action": "export_pdf", "pages": pages, "hidden": false,
+                    "pdf_a": true, "high_contrast": true}),
+        );
+        assert_eq!(r.status, 200, "{pages}: {}", r.text());
+        let res = r.json()["result"].clone();
+        assert_eq!(res["conformance"]["pdf_a"], "2b", "{res}");
+        let f = fetch_export(a, &rd, &p, res["download"].as_str().unwrap());
+        assert!(f.body.starts_with(b"%PDF-"), "{pages}");
+    }
+    for (bad, why) in [
+        (json!({"action": "export_pdf", "pages": 5}), "pages"),
+        (json!({"action": "export_pdf", "pages": "x"}), "pages"),
+        (json!({"action": "export_pdf", "pdf_a": "yes"}), "pdf_a"),
+    ] {
+        let r = interact(a, &rd, &p, &bad);
+        assert_eq!(r.status, 400, "{bad}: {}", r.text());
+        assert!(r.text().contains(why), "{bad}: {}", r.text());
+    }
+    assert_eq!(files(&dir), before, "no export wrote into the workspace");
+}
+
+/// G53: a reader whose grant names model roles exports only the rows those roles keep, from the
+/// app or the page alike (the same route).
+#[test]
+fn a_readers_export_keeps_to_its_model_roles() {
+    let t = tokens();
+    let (rme, rg) = (tokens::generate().unwrap(), tokens::generate().unwrap());
+    let dir = workspace("viewer-model-roles-export");
+    let server = start(&dir, roles_config(&t, &rme, &rg));
+    let a = server.addr();
+    let card_name = roles_shop(a, &t.editor);
+    let before = files(&dir);
+    let export = json!({"action": "export_data", "page": "Main", "visual": card_name,
+                        "kind": "summarized", "format": "csv"});
+    for (who, kept, not) in [
+        (&t.reader, "150", "162"),
+        (&t.reader2, "12", "162"),
+        (&t.editor, "162", "150"),
+    ] {
+        let auth = bearer(who);
+        let p = page(a, &auth);
+        let r = interact(a, &auth, &p, &export);
+        assert_eq!(r.status, 200, "{}", r.text());
+        let csv = fetch_export(a, &auth, &p, r.json()["result"]["download"].as_str().unwrap()).text();
+        assert!(csv.contains(kept) && !csv.contains(not), "{kept}: {csv}");
+    }
+    assert_eq!(files(&dir), before, "no export wrote into the workspace");
+}
+
+/// G53: the browser app's other File › Export tasks go through the same route: Render to PNG of
+/// the page shown, Print (the PDF the browser prints), Document the model as one file and Convert
+/// of the saved file (a project as a ZIP of its folder); a reader gets each file, the workspace
+/// gets nothing, and a malformed choice is refused with its reason.
+#[test]
+fn the_browser_apps_other_exports_reach_readers_as_downloads() {
+    let t = tokens();
+    let dir = workspace("viewer-app-other-exports");
+    let server = start(&dir, config(&t));
+    let a = server.addr();
+    let rd = bearer(&t.reader);
+    shop(a, &t.editor);
+    let before = files(&dir);
+    let p = page(a, &rd);
+    let get = |action: Value| -> (Value, Response) {
+        let r = interact(a, &rd, &p, &action);
+        assert_eq!(r.status, 200, "{action}: {}", r.text());
+        let res = r.json()["result"].clone();
+        assert!(res.get("data").is_none() && res.get("path").is_none(), "{res}");
+        let f = fetch_export(a, &rd, &p, res["download"].as_str().unwrap());
+        assert_eq!(f.status, 200, "{action}: {}", f.text());
+        assert!(f.header("content-disposition").unwrap().starts_with("attachment"));
+        (res, f)
+    };
+
+    // Render to PNG: the page as the view shows it
+    let (res, f) = get(json!({"action": "export_png", "page": "Main"}));
+    assert_eq!(res["name"], "Main.png");
+    assert_eq!(f.header("content-type").as_deref(), Some("image/png"));
+    assert!(f.body.starts_with(b"\x89PNG"), "a PNG");
+
+    // Print: the PDF of the pages picked, which the browser prints
+    let (res, f) = get(json!({"action": "print", "pages": "all", "hidden": false}));
+    assert!(res["name"].as_str().unwrap().ends_with(".pdf"), "{res}");
+    assert!(f.body.starts_with(b"%PDF-"));
+
+    // Document the model, in each one-file format
+    for (format, magic) in [
+        ("html", &b"<!DOCTYPE html>"[..]),
+        ("markdown", b"#"),
+        ("xlsx", b"PK"),
+    ] {
+        let (res, f) = get(
+            json!({"action": "document", "format": format, "include_usage": true,
+                                  "include_hidden": true, "m_source": "redact"}),
+        );
+        assert_eq!(res["counts"]["measures"], 1, "{format}: {res}");
+        assert!(f.body.starts_with(magic), "{format}");
+        if format == "markdown" {
+            assert!(f.text().contains("Total"), "{}", f.text());
+        }
+    }
+
+    // Convert the saved file; a project comes as a ZIP of its folder
+    for (format, ext) in [("pbix", "pbix"), ("pbit", "pbit"), ("pbip-tmdl", "zip")] {
+        let (res, f) = get(json!({"action": "convert", "format": format}));
+        assert_eq!(res["name"], format!("shop.{ext}"), "{res}");
+        assert!(f.body.starts_with(b"PK"), "{format}");
+        assert!(
+            !res.to_string().contains("bicraft-view-convert"),
+            "no temporary path: {res}"
+        );
+        if ext == "zip" {
+            let names = String::from_utf8_lossy(&f.body).to_string();
+            assert!(
+                names.contains("shop.pbip") && names.contains("shop.SemanticModel/"),
+                "{format}"
+            );
+        }
+    }
+
+    for (bad, why) in [
+        (json!({"action": "export_png"}), "page"),
+        (json!({"action": "export_png", "page": "Nope"}), "Nope"),
+        (json!({"action": "document", "format": "pdf"}), "format"),
+        (json!({"action": "convert", "format": "bim"}), "format"),
+    ] {
+        let r = interact(a, &rd, &p, &bad);
+        assert_eq!(r.status, 400, "{bad}: {}", r.text());
+        assert!(r.text().contains(why), "{bad}: {}", r.text());
+    }
+    assert_eq!(files(&dir), before, "no export wrote into the workspace");
+}
+
+/// The entries of a ZIP download, by name, decompressed.
+fn zip_entries(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
+    use std::io::Read as _;
+    let mut z = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    (0..z.len())
+        .map(|i| {
+            let mut f = z.by_index(i).unwrap();
+            let mut data = Vec::new();
+            f.read_to_end(&mut data).unwrap();
+            (f.name().unwrap().to_string(), data)
+        })
+        .collect()
+}
+
+/// G53: the browser app's Redact a copy is a download too: the server redacts the view's saved
+/// file in a session of its own under its temporary folder (a project comes as a ZIP of its
+/// folder); a reader without model roles and an editor get it, no secret the redaction removes
+/// is left in any entry, the answer names no path, and the workspace is unchanged.
+#[test]
+fn the_browser_apps_redacted_copy_reaches_readers_as_a_download() {
+    let t = tokens();
+    let dir = workspace("viewer-app-redact");
+    let server = start(&dir, config(&t));
+    let a = server.addr();
+    shop(a, &t.editor);
+    let remote = r#"let S = Sql.Database("param-secret-host.corp", "WarehouseSecretDb"), W = Web.Contents("https://secret-corp.example/sales.csv") in S"#;
+    run(
+        a,
+        &t.editor,
+        "expression.add",
+        json!({"name": "Remote", "expression": remote}),
+    );
+    run(a, &t.editor, "file.save", json!({}));
+    let secrets = [
+        "param-secret-host.corp",
+        "WarehouseSecretDb",
+        "secret-corp.example",
+    ];
+    // the saved project holds them: the checks below are not vacuous
+    let saved: Vec<u8> = files(&dir)
+        .iter()
+        .flat_map(|(rel, _)| std::fs::read(dir.path().join("a").join(rel)).unwrap())
+        .collect();
+    let saved = String::from_utf8_lossy(&saved);
+    assert!(
+        secrets.iter().all(|s| saved.contains(s)),
+        "the saved file holds the secrets"
+    );
+    let before = files(&dir);
+    for who in [&t.reader, &t.editor] {
+        let auth = bearer(who);
+        let p = page(a, &auth);
+        let r = interact(a, &auth, &p, &json!({"action": "redact", "data": true}));
+        assert_eq!(r.status, 200, "{}", r.text());
+        let res = r.json()["result"].clone();
+        assert_eq!(res["name"], "shop-redacted.zip", "{res}");
+        assert_eq!(res["verified"]["survivors"], 0, "{res}");
+        assert!(res["redacted"].as_u64().unwrap() >= 3, "{res}");
+        let shown = res.to_string();
+        for s in secrets {
+            assert!(!shown.contains(s), "{s} in the answer: {shown}");
+        }
+        assert!(
+            res.get("from").is_none()
+                && res.get("out").is_none()
+                && !shown.contains("bicraft-view-convert")
+                && !shown.contains("viewer-app-redact"),
+            "no path: {shown}"
+        );
+        let f = fetch_export(a, &auth, &p, res["download"].as_str().unwrap());
+        assert_eq!(f.status, 200, "{}", f.text());
+        assert!(f.header("content-disposition").unwrap().starts_with("attachment"));
+        let entries = zip_entries(&f.body);
+        assert!(
+            entries.iter().any(|(n, _)| n == "shop-redacted.pbip")
+                && entries
+                    .iter()
+                    .any(|(n, _)| n.starts_with("shop-redacted.SemanticModel/")),
+            "{:?}",
+            entries.iter().map(|e| &e.0).collect::<Vec<_>>()
+        );
+        for (name, data) in &entries {
+            let text = String::from_utf8_lossy(data);
+            for s in secrets {
+                assert!(!text.contains(s), "{s} in {name}");
+            }
+        }
+    }
+    let bad = interact(
+        a,
+        &bearer(&t.reader),
+        &page(a, &bearer(&t.reader)),
+        &json!({"action": "redact", "data": "yes"}),
+    );
+    assert_eq!(bad.status, 400, "{}", bad.text());
+    assert!(bad.text().contains("`data`"), "{}", bad.text());
+    assert_eq!(
+        files(&dir),
+        before,
+        "the redacted copy was not written into the workspace"
+    );
+}
+
+/// Everything a PDF says, as text: its raw bytes, and what our reader decodes from it (the
+/// content streams inflated, each page's text mapped through its fonts' `ToUnicode` tables, the
+/// title, the outline, the structure tree's titles, alternate texts and text, the XMP metadata),
+/// so a name drawn in a compressed stream as glyph codes is found too.
+fn pdf_text(bytes: &[u8]) -> String {
+    let info = bicraft_render::pdf_read::inspect(bytes).unwrap();
+    let mut out = vec![String::from_utf8_lossy(bytes).into_owned()];
+    for p in &info.pages {
+        out.push(p.text.clone());
+        out.push(p.untagged_text.clone());
+    }
+    out.extend(info.title.clone());
+    out.extend(info.conformance.xmp.clone());
+    out.extend(info.outline.iter().map(|o| o.title.clone()));
+    for n in &info.structure {
+        out.extend(n.title.clone());
+        out.extend(n.alt.clone());
+        out.push(n.text.clone());
+    }
+    out.join("\n")
+}
+
+/// G53: a reader whose grant names model roles gets no model documentation, no converted file and
+/// no redacted copy (each holds the objects and rows its roles hide), with the reason; its PNG and
+/// Print PDF are drawn through its roles and name none of the objects their object security
+/// hides, the PDF read as text through our reader ([`pdf_text`]), not only as raw bytes. The
+/// editor gets the documentation, which names them.
+#[test]
+fn a_reader_under_model_roles_gets_no_export_holding_what_its_roles_hide() {
+    let t = tokens();
+    let (rme, rg) = (tokens::generate().unwrap(), tokens::generate().unwrap());
+    let dir = workspace("viewer-model-roles-other-exports");
+    let server = start(&dir, roles_config(&t, &rme, &rg));
+    let a = server.addr();
+    ols_shop(a, &t.editor);
+    let before = files(&dir);
+    let ols = "X-Forwarded-User: olga\r\nX-Forwarded-Groups: ols\r\n";
+    let leaks = ["Secret", "Emails Twice", "USERPRINCIPALNAME", "ana@example.com"];
+    let p = page(a, ols);
+    for refused in [
+        json!({"action": "document", "format": "html"}),
+        json!({"action": "document", "format": "markdown"}),
+        json!({"action": "convert", "format": "pbix"}),
+        json!({"action": "convert", "format": "pbip-tmdl"}),
+        json!({"action": "redact"}),
+        json!({"action": "redact", "data": true}),
+    ] {
+        let r = interact(a, ols, &p, &refused);
+        assert_eq!(r.status, 400, "{refused}: {}", r.text());
+        assert!(
+            r.text().contains("model roles apply to you"),
+            "{refused}: {}",
+            r.text()
+        );
+        assert!(r.json()["result"].is_null(), "no file offered: {}", r.text());
+    }
+    for allowed in [
+        json!({"action": "export_png", "page": "Main"}),
+        json!({"action": "print", "pages": "all"}),
+    ] {
+        let r = interact(a, ols, &p, &allowed);
+        assert_eq!(r.status, 200, "{allowed}: {}", r.text());
+        let f = fetch_export(a, ols, &p, r.json()["result"]["download"].as_str().unwrap());
+        assert_eq!(f.status, 200, "{allowed}: {}", f.text());
+        let body = if f.body.starts_with(b"%PDF-") {
+            let text = pdf_text(&f.body);
+            // the decoded text holds what the page shows: the check below reads the drawn text
+            assert!(text.contains("Main") && text.contains("162"), "{text}");
+            text
+        } else {
+            String::from_utf8_lossy(&f.body).into_owned()
+        };
+        let text = format!("{}{body}", r.text());
+        for leak in leaks {
+            assert!(!text.contains(leak), "{leak} in {allowed}");
+        }
+    }
+
+    // the editor's documentation names them: the checks above are not vacuous
+    let ed = bearer(&t.editor);
+    let pe = page(a, &ed);
+    let r = interact(a, &ed, &pe, &json!({"action": "document", "format": "markdown"}));
+    assert_eq!(r.status, 200, "{}", r.text());
+    let doc = fetch_export(a, &ed, &pe, r.json()["result"]["download"].as_str().unwrap()).text();
+    assert!(doc.contains("Secret") && doc.contains("Emails Twice"), "{doc}");
+    assert_eq!(files(&dir), before, "no export wrote into the workspace");
+}
+
 /// A browser login of `who` (a bearer header) on workspace `a`: the `Cookie:` header line.
 fn login_cookie(a: SocketAddr, who: &str) -> String {
     let r = request(a, "POST", "/w/a/view/login", who, b"");
@@ -1469,4 +1984,648 @@ fn an_unchanged_view_is_answered_from_its_kept_snapshot() {
     );
     assert_eq!(card(a, &ed, &p, &card_name), json!(10));
     assert!(snapshots(&server).0 > b1);
+}
+
+/// The data of visual `name` in a view's snapshot, waiting out visuals left without data.
+fn visual_data(addr: SocketAddr, auth: &str, p: &Page, name: &str) -> Value {
+    for _ in 0..100 {
+        let snap = state(addr, auth, p);
+        let data = snap["report"]["pages"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .flat_map(|p| p["visuals"].as_array().cloned().unwrap_or_default())
+            .find(|v| v["name"] == name)
+            .map_or(Value::Null, |v| v["data"].clone());
+        if !data.is_null() && data["pending"] != true {
+            return data;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("visual {name} never got its data")
+}
+
+/// Readers by API token (`re`: East, `rw`: West, `rme`: Mine, `rg`: a role the model lacks), an
+/// editor, and proxy identities whose groups give them roles (docs/auth.md, "Model roles").
+fn roles_config(t: &Tokens, rme: &str, rg: &str) -> HttpConfig {
+    let mut c = AuthConfig::default();
+    let entries: Vec<Value> = [
+        ("ed", &t.editor),
+        ("re", &t.reader),
+        ("rw", &t.reader2),
+        ("rme", &rme.to_string()),
+        ("rg", &rg.to_string()),
+    ]
+    .iter()
+    .map(|(name, token)| entry_json(name, &tokens::hash_token(token).unwrap(), &[], &[]))
+    .collect();
+    c.add_tokens(tokens::parse(&Value::Array(entries)).unwrap())
+        .unwrap();
+    let reader = |subject: &str, roles: &[&str]| json!({"subject": subject, "workspaces": ["a"], "access": "reader", "model_roles": roles});
+    c.merge_json(
+        &json!({
+            "proxy": {"trusted": ["127.0.0.1/32", "::1/128"]},
+            "acl": [
+                {"subject": "token:ed", "workspaces": ["a"], "access": "editor"},
+                reader("token:re", &["East"]),
+                reader("token:rw", &["West"]),
+                reader("token:rme", &["Mine"]),
+                reader("token:rg", &["Ghost"]),
+                reader("group:east", &["East"]),
+                reader("group:west", &["West"]),
+                reader("group:both", &["east", "West"]),
+                reader("group:ols", &["Ols"]),
+            ],
+        }),
+        std::path::Path::new("."),
+    )
+    .unwrap();
+    HttpConfig {
+        auth: Some(Arc::new(Authenticator::new(c).unwrap())),
+        ..HttpConfig::default()
+    }
+}
+
+/// Builds and saves `roles.pbip` as the editor: Sales by region with a card of [Total] (162 in
+/// all: East 150, West 12) and roles East, West and Mine (`[Email] = USERPRINCIPALNAME()`).
+fn roles_shop(addr: SocketAddr, ed: &str) -> String {
+    let sales = r#"#table({"Region", "Amount", "Email"}, {{"East", 100, "rme"}, {"East", 50, "ana@example.com"}, {"West", 5, "x"}, {"West", 7, "rme"}})"#;
+    let mut steps = vec![
+        ("model.new", json!({"name": "Roles"})),
+        (
+            "table.add",
+            json!({"name": "Sales", "partition": {"source_type": "m", "expression": sales}}),
+        ),
+    ];
+    for (name, ty) in [("Region", "string"), ("Amount", "double"), ("Email", "string")] {
+        steps.push((
+            "column.add",
+            json!({"table": "Sales", "name": name, "data_type": ty}),
+        ));
+    }
+    steps.push((
+        "measure.add",
+        json!({"table": "Sales", "name": "Total", "expression": "SUM(Sales[Amount])"}),
+    ));
+    for (role, filter) in [
+        ("East", r#"[Region] = "East""#),
+        ("West", r#"[Region] = "West""#),
+        ("Mine", "[Email] = USERPRINCIPALNAME()"),
+    ] {
+        steps.push(("role.add", json!({"name": role})));
+        steps.push((
+            "role.set_filter",
+            json!({"role": role, "table": "Sales", "filter_expression": filter}),
+        ));
+    }
+    steps.push(("report.new", json!({})));
+    steps.push(("page.add", json!({"display_name": "Main"})));
+    for (id, p) in steps {
+        run(addr, ed, id, p);
+    }
+    let card = run(
+        addr,
+        ed,
+        "visual.add",
+        json!({"page": "Main", "visual_type": "card", "x": 0, "y": 0, "width": 100, "height": 100,
+               "fields": [{"role": "Values", "field": "[Total]"}]}),
+    )["visual"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    run(addr, ed, "file.save_as", json!({"path": "roles.pbip"}));
+    card
+}
+
+#[test]
+fn model_roles_hold_for_readers_and_view_as_only_narrows() {
+    let t = tokens();
+    let (rme, rg) = (tokens::generate().unwrap(), tokens::generate().unwrap());
+    let dir = workspace("viewer-model-roles");
+    let server = start(&dir, roles_config(&t, &rme, &rg));
+    let a = server.addr();
+    let card_name = roles_shop(a, &t.editor);
+    let (ed, re, rw) = (bearer(&t.editor), bearer(&t.reader), bearer(&t.reader2));
+
+    // two readers with different roles see different values, the editor everything
+    let (pe, pw, ped) = (page(a, &re), page(a, &rw), page(a, &ed));
+    assert_eq!(card(a, &re, &pe, &card_name), json!(150));
+    assert_eq!(card(a, &rw, &pw, &card_name), json!(12));
+    assert_eq!(card(a, &ed, &ped, &card_name), json!(162));
+    assert_eq!(card(a, &re, &pe, &card_name), json!(150), "again, after West");
+    let snap = state(a, &re, &pe);
+    assert_eq!(snap["view"]["model_roles"], json!(["East"]));
+    assert!(snap["source"]["download"]["path"].is_null());
+    assert!(state(a, &ed, &ped)["view"].get("model_roles").is_none());
+    // over MCP too: dax.evaluate and table.rows read through the roles
+    assert_eq!(measure(a, &t.reader, "Total"), 150.0);
+    assert_eq!(measure(a, &t.reader2, "Total"), 12.0);
+    assert_eq!(measure(a, &t.editor, "Total"), 162.0);
+    let rows = run(a, &t.reader2, "table.rows", json!({"table": "Sales"}));
+    assert!(!rows.to_string().contains("East"), "{rows}");
+    // what could read data or metadata outside the roles is refused, the files too
+    let r = call(a, &t.reader, "model_summary", json!({}));
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(r.to_string().contains("model roles"), "{r}");
+    for path in ["/w/a/files/", "/w/a/files/roles.pbip/"] {
+        let r = request(a, "GET", path, &re, b"");
+        assert_eq!(r.status, 403, "{path}: {}", r.text());
+    }
+
+    // View as cannot lift the roles: stopping it keeps them, another role or user is refused
+    let r = interact(a, &re, &pe, &json!({"action": "view_as", "roles": null}));
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(card(a, &re, &pe, &card_name), json!(150));
+    for action in [
+        json!({"action": "view_as", "roles": ["West"]}),
+        json!({"action": "view_as", "roles": ["East"], "user": "rme"}),
+    ] {
+        let r = interact(a, &re, &pe, &action);
+        assert_ne!(r.status, 200, "{action}");
+        assert!(r.text().contains("View as"), "{action}: {}", r.text());
+    }
+    assert_eq!(card(a, &re, &pe, &card_name), json!(150));
+    // a reader in two roles sees both, and View as narrows to one of them
+    let both = "X-Forwarded-User: ana\r\nX-Forwarded-Email: ana@example.com\r\nX-Forwarded-Groups: both\r\n";
+    let pb = page(a, both);
+    assert_eq!(card(a, both, &pb, &card_name), json!(162));
+    let r = interact(a, both, &pb, &json!({"action": "view_as", "roles": ["East"]}));
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(card(a, both, &pb, &card_name), json!(150));
+
+    // USERPRINCIPALNAME() is the signed-in identity: a token's name, else an email
+    let pm = page(a, &bearer(&rme));
+    assert_eq!(card(a, &bearer(&rme), &pm, &card_name), json!(107));
+    assert_eq!(measure(a, &rme, "Total"), 107.0);
+
+    // a role the model does not have: nothing shown, with the reason
+    let pg = page(a, &bearer(&rg));
+    let data = visual_data(a, &bearer(&rg), &pg, &card_name);
+    assert!(data["rows"].is_null(), "{data}");
+    assert!(data.to_string().contains("Ghost"), "{data}");
+    let r = call(
+        a,
+        &rg,
+        "evaluate_dax_query",
+        json!({"query": "EVALUATE ROW(\"v\", [Total])"}),
+    );
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(r.to_string().contains("Ghost"), "{r}");
+}
+
+/// The value of the unlabelled series `name` in a scrape (`None` when it is missing).
+fn metric(text: &str, name: &str) -> Option<f64> {
+    text.lines()
+        .find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.trim().parse().ok())
+}
+
+#[test]
+fn metrics_count_the_secured_states_of_readers_under_model_roles() {
+    let t = tokens();
+    let (rme, rg) = (tokens::generate().unwrap(), tokens::generate().unwrap());
+    let dir = workspace("viewer-model-roles-metrics");
+    let server = start(&dir, roles_config(&t, &rme, &rg));
+    let a = server.addr();
+    let card_name = roles_shop(a, &t.editor);
+    // the figures are the process' (other tests' sessions too): compared before and after
+    let before = server.metrics_text();
+    let built = |m: &str| metric(m, "bicraft_secured_state_builds_total");
+    let b0 = built(&before).unwrap_or_else(|| panic!("no builds counter: {before}"));
+    let (re, rw) = (bearer(&t.reader), bearer(&t.reader2));
+    let (pe, pw) = (page(a, &re), page(a, &rw));
+    assert_eq!(card(a, &re, &pe, &card_name), json!(150));
+    assert_eq!(card(a, &rw, &pw, &card_name), json!(12));
+    let after = server.metrics_text();
+    let b1 = built(&after).unwrap_or_default();
+    assert!(b1 >= b0 + 2.0, "two readers' roles built {b0} -> {b1}: {after}");
+    let states = metric(&after, "bicraft_secured_states").unwrap_or_default();
+    assert!(states >= 2.0, "{after}");
+    let bytes = metric(&after, "bicraft_secured_state_bytes").unwrap_or_default();
+    assert!(bytes > 0.0, "{after}");
+    assert!(
+        metric(&after, "bicraft_secured_state_evictions_total").is_some(),
+        "{after}"
+    );
+}
+
+#[test]
+fn kept_snapshots_key_by_the_callers_model_roles() {
+    let t = tokens();
+    let dir = workspace("viewer-model-roles-kept");
+    let (rme, rg) = (tokens::generate().unwrap(), tokens::generate().unwrap());
+    let server = start(&dir, roles_config(&t, &rme, &rg));
+    let a = server.addr();
+    let card_name = roles_shop(a, &t.editor);
+    // one proxy user whose groups change between requests: the same view, other roles
+    let east = "X-Forwarded-User: bob\r\nX-Forwarded-Groups: east\r\n";
+    let west = "X-Forwarded-User: bob\r\nX-Forwarded-Groups: west\r\n";
+    let p = page(a, east);
+    assert_eq!(card(a, east, &p, &card_name), json!(150));
+    // kept for East (the same bytes again), never served to West
+    let kept = state(a, east, &p);
+    assert_eq!(state(a, east, &p), kept);
+    assert_eq!(card(a, west, &p, &card_name), json!(12));
+    assert_eq!(card(a, east, &p, &card_name), json!(150));
+}
+
+/// Adds to `roles.pbip` (`roles_shop`) a table `Secret`, measures over Sales[Email] (`Emails`,
+/// and `Emails Twice` through it) and a role `Ols` that hides `Secret` and Sales[Email]
+/// (object-level security, no row filter); returns the card of [Emails].
+fn ols_shop(addr: SocketAddr, ed: &str) -> String {
+    roles_shop(addr, ed);
+    let secret = r#"#table({"Code"}, {{"k1"}})"#;
+    for (id, p) in [
+        (
+            "table.add",
+            json!({"name": "Secret", "partition": {"source_type": "m", "expression": secret}}),
+        ),
+        (
+            "column.add",
+            json!({"table": "Secret", "name": "Code", "data_type": "string"}),
+        ),
+        (
+            "measure.add",
+            json!({"table": "Sales", "name": "Emails", "expression": "DISTINCTCOUNT(Sales[Email])"}),
+        ),
+        (
+            "measure.add",
+            json!({"table": "Sales", "name": "Emails Twice", "expression": "[Emails] * 2"}),
+        ),
+        ("role.add", json!({"name": "Ols"})),
+        (
+            "role.set_permission",
+            json!({"role": "Ols", "table": "Secret", "metadata_permission": "none"}),
+        ),
+        (
+            "role.set_permission",
+            json!({"role": "Ols", "table": "Sales", "column": "Email", "metadata_permission": "none"}),
+        ),
+    ] {
+        run(addr, ed, id, p);
+    }
+    let card = run(
+        addr,
+        ed,
+        "visual.add",
+        json!({"page": "Main", "visual_type": "card", "x": 120, "y": 0, "width": 100, "height": 100,
+               "fields": [{"role": "Values", "field": "[Emails]"}]}),
+    )["visual"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    run(addr, ed, "file.save", json!({}));
+    card
+}
+
+/// [`ols_shop`] with objects computed from the hidden `Sales[Email]` (a calculated column, a
+/// calculation item, a user-defined function and a measure calling it, a translation of the
+/// column) beside ones that are not, a table visual showing the column and one filtered on it.
+/// Returns the names of those two visuals.
+fn ols_derived_shop(addr: SocketAddr, ed: &str) -> (String, String) {
+    ols_shop(addr, ed);
+    for (id, p) in [
+        (
+            "column.add",
+            json!({"table": "Sales", "name": "Domain", "data_type": "string", "expression": "RIGHT(Sales[Email], 3)"}),
+        ),
+        ("calculation_group.add", json!({"name": "Mail Calc"})),
+        (
+            "calculation_item.add",
+            json!({"group": "Mail Calc", "name": "Mailed", "expression": "CALCULATE(SELECTEDMEASURE(), Sales[Email] <> \"x\")"}),
+        ),
+        (
+            "calculation_item.add",
+            json!({"group": "Mail Calc", "name": "Plain", "expression": "SELECTEDMEASURE()"}),
+        ),
+        (
+            "function.add",
+            json!({"name": "MailCount", "expression": "() => DISTINCTCOUNT(Sales[Email])"}),
+        ),
+        (
+            "function.add",
+            json!({"name": "Doubled", "expression": "(x) => x * 2"}),
+        ),
+        (
+            "measure.add",
+            json!({"table": "Sales", "name": "ViaFn", "expression": "MailCount()"}),
+        ),
+        ("culture.add", json!({"name": "fr-FR"})),
+        (
+            "translation.set",
+            json!({"culture": "fr-FR", "object": {"table": "Sales", "column": "Email"}, "property": "caption", "value": "Courriel"}),
+        ),
+    ] {
+        run(addr, ed, id, p);
+    }
+    let table = |x: u32, fields: Value| {
+        run(
+            addr,
+            ed,
+            "visual.add",
+            json!({"page": "Main", "visual_type": "tableEx", "x": x, "y": 200, "width": 100, "height": 100, "fields": fields}),
+        )["visual"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let shows = table(
+        0,
+        json!([{"role": "Values", "field": "Sales[Region]"}, {"role": "Values", "field": "Sales[Email]"}]),
+    );
+    let filtered = table(
+        200,
+        json!([{"role": "Values", "field": "Sales[Region]"}, {"role": "Values", "field": "[Total]"}]),
+    );
+    run(
+        addr,
+        ed,
+        "visual.filter",
+        json!({"page": "Main", "visual": filtered, "field": "Sales[Email]", "not_in": ["x"]}),
+    );
+    run(addr, ed, "file.save", json!({}));
+    (shows, filtered)
+}
+
+/// The snapshot's visual `name`.
+fn snapshot_visual(snap: &Value, name: &str) -> Value {
+    snap["report"]["pages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|p| p["visuals"].as_array().into_iter().flatten())
+        .find(|v| v["name"] == name)
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+/// The names and texts of `leaks` found anywhere in `text`.
+fn leaked<'a>(text: &str, leaks: &[&'a str]) -> Vec<&'a str> {
+    leaks.iter().copied().filter(|l| text.contains(l)).collect()
+}
+
+#[test]
+fn model_roles_hide_what_is_computed_from_a_hidden_column() {
+    let t = tokens();
+    let (rme, rg) = (tokens::generate().unwrap(), tokens::generate().unwrap());
+    let dir = workspace("viewer-model-roles-derived");
+    let server = start(&dir, roles_config(&t, &rme, &rg));
+    let a = server.addr();
+    let (shows, filtered) = ols_derived_shop(a, &t.editor);
+    let ols = "X-Forwarded-User: olga\r\nX-Forwarded-Groups: ols\r\n";
+    let dax = |auth: &str, query: &str| call_as(a, auth, "evaluate_dax_query", json!({"query": query}));
+    // the hidden column, what is computed from it, their texts and the column's caption
+    let leaks = [
+        "Email",
+        "Domain",
+        "Mailed",
+        "MailCount",
+        "ViaFn",
+        "Courriel",
+        "RIGHT(",
+        "SELECTEDMEASURE(), Sales",
+    ];
+
+    // the reader's snapshot names none of them anywhere, and keeps what does not read the column
+    let p = page(a, ols);
+    let data = visual_data(a, ols, &p, &shows);
+    assert_eq!(data["status"], "error", "{data}");
+    assert!(data.to_string().contains("object-level security"), "{data}");
+    let snap = state(a, ols, &p);
+    let text = snap.to_string();
+    assert_eq!(leaked(&text, &leaks), Vec::<&str>::new(), "{text}");
+    assert!(text.contains("Plain") && text.contains("Doubled"), "{text}");
+    // the table showing the column keeps its place with the error, no field; the filter on it
+    // is not sent
+    let v = snapshot_visual(&snap, &shows);
+    assert_eq!(v["fields"], json!([]), "{v}");
+    assert_eq!(
+        (v["x"].as_f64(), v["y"].as_f64()),
+        (Some(0.0), Some(200.0)),
+        "{v}"
+    );
+    let f = snapshot_visual(&snap, &filtered);
+    assert_eq!(f["filters"], json!([]), "{f}");
+    assert!(f["fields"].as_array().is_some_and(|x| x.len() == 2), "{f}");
+
+    // the INFO functions BIcraft evaluates list none of them; reading them errors without naming
+    // the column
+    for q in [
+        "EVALUATE INFO.COLUMNS()",
+        "EVALUATE INFO.MEASURES()",
+        "EVALUATE INFO.VIEW.COLUMNS()",
+        "EVALUATE INFO.VIEW.MEASURES()",
+        "EVALUATE ROW(\"v\", [ViaFn])",
+        "EVALUATE VALUES(Sales[Domain])",
+    ] {
+        let r = dax(ols, q).to_string();
+        // the last two queries name what they read
+        let named = if q.contains("INFO.") {
+            &leaks[..]
+        } else {
+            &leaks[..1]
+        };
+        assert_eq!(leaked(&r, named), Vec::<&str>::new(), "{q}: {r}");
+    }
+    // also once the editor's evaluation computed the calculated column on the data as stored
+    let r = dax(&bearer(&t.editor), "EVALUATE VALUES(Sales[Domain])");
+    assert_eq!(r["isError"], false, "{r}");
+    let r = dax(ols, "EVALUATE VALUES(Sales[Domain])");
+    assert_eq!(r["isError"], true, "{r}");
+
+    // the editor still sees every object and every text (a calculated column's in INFO.COLUMNS)
+    let ed = bearer(&t.editor);
+    let snap = state(a, &ed, &page(a, &ed));
+    let text = snap.to_string();
+    for l in [
+        "Email",
+        "Domain",
+        "Mailed",
+        "MailCount",
+        "ViaFn",
+        "SELECTEDMEASURE(), Sales",
+    ] {
+        assert!(text.contains(l), "{l} missing from the editor's snapshot");
+    }
+    let info = dax(&ed, "EVALUATE INFO.MEASURES()").to_string();
+    assert!(info.contains("MailCount"), "{info}");
+    let info = dax(&ed, "EVALUATE INFO.COLUMNS()").to_string();
+    assert!(info.contains("RIGHT("), "{info}");
+}
+
+#[test]
+fn model_roles_hide_hidden_names_in_bookmarks_queries_and_calculated_tables() {
+    let t = tokens();
+    let (rme, rg) = (tokens::generate().unwrap(), tokens::generate().unwrap());
+    let dir = workspace("viewer-model-roles-bookmarks");
+    let server = start(&dir, roles_config(&t, &rme, &rg));
+    let a = server.addr();
+    let ed = bearer(&t.editor);
+    ols_derived_shop(a, &t.editor);
+    let contacts = r#"let Source = Sales, Picked = Table.SelectColumns(Source, {"Email"}) in Picked"#;
+    let steps = [
+        // a shared expression naming the hidden column, one that does not
+        (
+            "expression.add",
+            json!({"name": "Contacts", "expression": contacts}),
+        ),
+        (
+            "expression.add",
+            json!({"name": "Threshold", "expression": "5 meta [IsParameterQuery=true, Type=\"Number\", IsParameterQueryRequired=true]"}),
+        ),
+        // annotations naming the hidden column and the hidden table
+        (
+            "table.set_annotation",
+            json!({"table": "Sales", "name": "Keyed", "value": "on Email"}),
+        ),
+        (
+            "model.set_annotation",
+            json!({"name": "Audit", "value": "Secret loaded"}),
+        ),
+        // a calculated table computed from the hidden column
+        (
+            "table.add",
+            json!({"name": "MailCopy", "partition": {"source_type": "calculated",
+                   "expression": "SELECTCOLUMNS(Sales, \"Addr\", Sales[Email])"}}),
+        ),
+        // a bookmark of the page filtered on the hidden column, the page then unfiltered
+        (
+            "page.filter",
+            json!({"page": "Main", "field": "Sales[Email]", "not_in": ["zz"]}),
+        ),
+        ("bookmark.capture", json!({"display_name": "Mailing"})),
+        ("page.clear_filters", json!({"page": "Main"})),
+        // a chart drilling from the region to the hidden column
+        (
+            "visual.add",
+            json!({"page": "Main", "visual_type": "clusteredColumnChart", "x": 400, "y": 200,
+                   "width": 100, "height": 100, "fields": [{"role": "Category", "field": "Sales[Region]"},
+                   {"role": "Category", "field": "Sales[Email]"}, {"role": "Y", "field": "[Total]"}]}),
+        ),
+        // the calculated table's rows, as stored
+        ("model.refresh", json!({})),
+        ("file.save", json!({})),
+    ];
+    for (id, p) in steps {
+        run(a, &t.editor, id, p);
+    }
+    let ols = "X-Forwarded-User: olga\r\nX-Forwarded-Groups: ols\r\n";
+    let dax = |auth: &str, query: &str| call_as(a, auth, "evaluate_dax_query", json!({"query": query}));
+    let leaks = ["Email", "Contacts", "SelectColumns", "MailCopy", "Addr", "Secret"];
+
+    // the bookmark applies for the reader; its answer names no hidden object
+    let p = page(a, ols);
+    let r = interact(a, ols, &p, &json!({"action": "bookmark", "bookmark": "Mailing"}));
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert!(r.json()["result"]["bookmark"].is_string(), "{}", r.text());
+    assert_eq!(leaked(&r.text(), &leaks), Vec::<&str>::new(), "{}", r.text());
+    // nor does the snapshot after it; the parameter not naming it stays
+    let snap = state(a, ols, &p);
+    let text = snap.to_string();
+    assert_eq!(leaked(&text, &leaks), Vec::<&str>::new(), "{text}");
+    assert!(text.contains("Threshold"), "{text}");
+
+    // INFO lists no hidden name (a kept table's query text included); the calculated table
+    // computed from the hidden column cannot be read
+    for q in [
+        "EVALUATE INFO.PARTITIONS()",
+        "EVALUATE INFO.TABLES()",
+        "EVALUATE INFO.MODEL()",
+    ] {
+        let r = dax(ols, q).to_string();
+        assert_eq!(leaked(&r, &leaks), Vec::<&str>::new(), "{q}: {r}");
+    }
+    let r = dax(ols, "EVALUATE MailCopy");
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(!r.to_string().contains("ana@example.com"), "{r}");
+
+    // the editor sees every one of them
+    let r = dax(&ed, "EVALUATE MailCopy");
+    assert_eq!(r["isError"], false, "{r}");
+    assert!(r.to_string().contains("ana@example.com"), "{r}");
+    let info = dax(&ed, "EVALUATE INFO.PARTITIONS()").to_string();
+    assert!(info.contains("Email") && info.contains("MailCopy"), "{info}");
+    let pe = page(a, &ed);
+    let r = interact(a, &ed, &pe, &json!({"action": "bookmark", "bookmark": "Mailing"}));
+    assert!(r.text().contains("Email"), "{}", r.text());
+    let text = state(a, &ed, &pe).to_string();
+    assert!(text.contains("SelectColumns"), "{text}");
+}
+
+/// The names of the snapshot model's tables, of a table's columns and of its measures.
+fn model_names(snap: &Value, table: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let names = |v: &Value| -> Vec<String> {
+        v.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|x| x["name"].as_str().map(str::to_string))
+            .collect()
+    };
+    let tables = &snap["model"]["tables"];
+    let t = tables
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|t| t["name"] == table)
+        .cloned()
+        .unwrap_or(Value::Null);
+    (names(tables), names(&t["columns"]), names(&t["measures"]))
+}
+
+#[test]
+fn model_roles_hide_the_metadata_their_object_security_hides() {
+    let t = tokens();
+    let (rme, rg) = (tokens::generate().unwrap(), tokens::generate().unwrap());
+    let dir = workspace("viewer-model-roles-metadata");
+    let server = start(&dir, roles_config(&t, &rme, &rg));
+    let a = server.addr();
+    let emails = ols_shop(a, &t.editor);
+    let ols = "X-Forwarded-User: olga\r\nX-Forwarded-Groups: ols\r\n";
+    let dax = |auth: &str, query: &str| call_as(a, auth, "evaluate_dax_query", json!({"query": query}));
+
+    // the reader's snapshot: no hidden table or column, no measure over them, no role at all
+    let p = page(a, ols);
+    let data = visual_data(a, ols, &p, &emails);
+    assert!(data["rows"].is_null(), "{data}");
+    assert!(data.to_string().contains("object-level security"), "{data}");
+    let snap = state(a, ols, &p);
+    let (tables, columns, measures) = model_names(&snap, "Sales");
+    assert!(
+        tables.contains(&"Sales".to_string()) && !tables.contains(&"Secret".to_string()),
+        "{tables:?}"
+    );
+    assert!(
+        columns.contains(&"Region".to_string()) && !columns.contains(&"Email".to_string()),
+        "{columns:?}"
+    );
+    assert_eq!(measures, ["Total"], "{measures:?}");
+    assert_eq!(snap["model"]["roles"], json!([]));
+    assert_eq!(snap["model"]["security"], json!([]));
+    let text = snap.to_string();
+    for leak in ["USERPRINCIPALNAME", "Secret", "Emails Twice"] {
+        assert!(!text.contains(leak), "{leak} in the reader's snapshot");
+    }
+
+    // INFO functions over MCP list the same reduced model; the hidden measure errors
+    let info = dax(ols, "EVALUATE INFO.TABLES()").to_string();
+    assert!(info.contains("Sales") && !info.contains("Secret"), "{info}");
+    let info = dax(ols, "EVALUATE INFO.COLUMNS()").to_string();
+    assert!(info.contains("Region") && !info.contains("\"Email\""), "{info}");
+    let info = dax(ols, "EVALUATE INFO.MEASURES()").to_string();
+    assert!(info.contains("Total") && !info.contains("Emails"), "{info}");
+    let r = dax(ols, "EVALUATE ROW(\"v\", [Emails])");
+    assert_eq!(r["isError"], true, "{r}");
+
+    // the editor still sees every object and every role
+    let ed = bearer(&t.editor);
+    let pe = page(a, &ed);
+    let snap = state(a, &ed, &pe);
+    let (tables, columns, measures) = model_names(&snap, "Sales");
+    assert!(tables.contains(&"Secret".to_string()), "{tables:?}");
+    assert!(columns.contains(&"Email".to_string()), "{columns:?}");
+    assert!(measures.contains(&"Emails Twice".to_string()), "{measures:?}");
+    assert!(snap["model"]["roles"].as_array().is_some_and(|r| r.len() == 4));
+    assert!(snap.to_string().contains("USERPRINCIPALNAME"));
+    let info = dax(&ed, "EVALUATE INFO.TABLES()").to_string();
+    assert!(info.contains("Secret"), "{info}");
 }

@@ -1,0 +1,21 @@
+[package]
+name = "bicraft-access"
+description = "Reader of Microsoft Access database files, Jet 4 and ACE (Access.Database); part of BIcraft"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+exclude.workspace = true
+keywords = ["access", "accdb", "mdb", "power-query"]
+categories = ["parser-implementations"]
+
+[dependencies]
+# date constants of saved queries' conditions
+jiff.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
+

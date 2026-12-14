@@ -86,13 +86,23 @@ fn kind_param(p: &Value) -> Result<&'static str, String> {
             Some("sqlserver") => "sqlserver",
             Some("postgresql") => "postgresql",
             Some("mysql") => "mysql",
+            Some("mariadb") => "mariadb",
+            Some("vertica") => "vertica",
             Some("db2") => "db2",
+            Some("informix") => "informix",
+            Some("saphana") => "saphana",
+            Some("clickhouse") => "clickhouse",
+            Some("exasol") => "exasol",
+            Some("spark") => "spark",
+            Some("impala") => "impala",
+            Some("hivellap") => "hivellap",
+            Some("azurehivellap") => "azurehivellap",
             Some("snowflake") => "snowflake",
             Some("databricks") => "databricks",
             Some("file") | Some("folder") => "file",
             Some(k) => {
                 return Err(format!(
-                    "unknown `kind` `{k}` (expected web, sqlserver, postgresql, mysql, db2, snowflake, databricks or file)"
+                    "unknown `kind` `{k}` (expected web, sqlserver, postgresql, mysql, mariadb, vertica, db2, informix, saphana, clickhouse, exasol, spark, impala, hivellap, azurehivellap, snowflake, databricks or file)"
                 ));
             }
         },
@@ -318,9 +328,27 @@ fn source_of(function: &str, role: &str, value: &str) -> Option<(&'static str, S
     match role {
         "url" => Some(("web", value.to_string())),
         "server" if function.starts_with("Sql.") => Some(("sqlserver", value.to_string())),
-        "server" if function.starts_with("PostgreSQL.") => Some(("postgresql", value.to_string())),
-        "server" if function.starts_with("MySQL.") => Some(("mysql", value.to_string())),
+        "server"
+            if function.starts_with("PostgreSQL.")
+                || function == "AzurePostgreSQL.Database"
+                || function == "AmazonRedshift.Database" =>
+        {
+            Some(("postgresql", value.to_string()))
+        }
+        "server" if function.starts_with("MySQL.") || function == "AzureDatabaseForMySQL.Database" => {
+            Some(("mysql", value.to_string()))
+        }
+        "server" if function == "MariaDB.Contents" => Some(("mariadb", value.to_string())),
+        "server" if function == "Vertica.Database" => Some(("vertica", value.to_string())),
         "server" if function.starts_with("DB2.") => Some(("db2", value.to_string())),
+        "server" if function.starts_with("Informix.") => Some(("informix", value.to_string())),
+        "server" if function.starts_with("SapHana.") => Some(("saphana", value.to_string())),
+        "server" if function == "ClickHouse.Database" => Some(("clickhouse", value.to_string())),
+        "server" if function == "Exasol.Database" => Some(("exasol", value.to_string())),
+        "server" if function == "ApacheSpark.Tables" => Some(("spark", value.to_string())),
+        "server" if function == "Impala.Database" => Some(("impala", value.to_string())),
+        "server" if function == "ApacheHiveLLAP.Database" => Some(("hivellap", value.to_string())),
+        "server" if function == "AzureHiveLLAP.Database" => Some(("azurehivellap", value.to_string())),
         "server" if function.starts_with("Snowflake.") => Some(("snowflake", value.to_string())),
         "host" if function.starts_with("Databricks") => Some(("databricks", value.to_string())),
         "path" | "folder" => Some(("file", value.to_string())),
@@ -401,7 +429,16 @@ pub(crate) fn source_settings(s: &Session, p: &Value) -> Result<Value, String> {
                 }),
                 "postgresql" => s.pg_credentials.get(&shown).map(|_| "database"),
                 "mysql" => s.mysql_credentials.get(&shown).map(|_| "database"),
+                "mariadb" => s.mariadb_credentials.get(&shown).map(|_| "database"),
+                "vertica" => s.vertica_credentials.get(&shown).map(|_| "database"),
                 "db2" => s.db2_credentials.get(&shown).map(|_| "database"),
+                "informix" => s.informix_credentials.get(&shown).map(|_| "database"),
+                "saphana" => s.hana_credentials.get(&shown).map(|_| "database"),
+                "clickhouse" => s.clickhouse_credentials.get(&shown).map(|_| "database"),
+                "exasol" => s.exasol_credentials.get(&shown).map(|_| "database"),
+                "spark" | "impala" | "hivellap" | "azurehivellap" => crate::hive::flavor(&kind)
+                    .and_then(|f| s.hive_credentials.get(f, &shown))
+                    .map(|c| if c.is_some() { "database" } else { "anonymous" }),
                 "snowflake" | "databricks" => s.cloud_tokens.has(&kind, &shown).then_some("token"),
                 _ => None,
             };

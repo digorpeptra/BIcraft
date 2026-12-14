@@ -241,7 +241,8 @@ model also round-trips. The parts shared with the Desktop-saved PBIX match in th
 
 Desktop also writes `Report/StaticResources/SharedResources/BaseThemes/<theme>.json`, Microsoft's
 base theme. BIcraft never ships that file (asset policy). It only writes the resources the report
-model carries.
+model carries; a new report names Desktop's base theme without its file, which Desktop draws all
+the same ([pbip.md](pbip.md#base-theme-of-a-new-report-2026-12-13)).
 
 Zip level: `bicraft-opc` writes entries like those of Desktop-saved files (version made by 45 /
 MS-DOS, needed 20 or 10, flags 0, no data descriptor; Zip64 only where needed,

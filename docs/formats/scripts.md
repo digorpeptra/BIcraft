@@ -1,0 +1,96 @@
+# Python and R scripts (`Python.Execute`, `R.Execute`, `crates/scripts`)
+
+Sources: Microsoft Learn, "Run Python scripts in Power BI Desktop"
+(learn.microsoft.com/power-bi/connect-data/desktop-python-scripts), "Use Python in Power Query
+Editor" (learn.microsoft.com/power-bi/transform-model/desktop-python-in-query-editor), "Run R
+scripts in Power BI Desktop" (learn.microsoft.com/power-bi/connect-data/desktop-r-scripts) and
+"Use R in Power Query Editor" (learn.microsoft.com/power-bi/transform-model/desktop-r-in-query-editor),
+read 2026-12-13; the arities from Desktop 2.159.1231.0's `#shared`
+(`crates/mlang/tests/oracle/m_signatures.json`: one or two arguments). Learn has no function
+reference page for either. The navigation shape, the exchange and the type rules below are
+BIcraft's own; nothing here was compared with Desktop.
+
+Status (G108, 2026-12-13): `Python.Execute` runs with the user's own Python and pandas; `R.Execute`
+runs with the user's own R (base R only), built the same way but not run on any machine yet (no
+R where it was written: its unit tests cover the exchange, not the wrapper). R itself is GPL and is
+only started as an external program; none of its sources was read.
+
+## What a script gets and gives
+
+`Python.Execute(script as text, optional arguments as record)` (and `R.Execute`, the same):
+
+- Each field of `arguments` must be a table; it reaches the script as a data frame (pandas for
+  Python, a base R `data.frame`) in a variable named by the field. The step Learn's Query Editor
+  pages describe passes the step before as `dataset`: `Python.Execute("…", [dataset = #"Changed
+  Type"])`. Another value is an `Expression.Error`.
+- The result is a navigation table with a row per data frame the script leaves in its scope,
+  inputs included: `Name` (the variable's name, text) and `Value` (the table), read as
+  `Source{[Name = "dataset"]}[Value]`. Python lists them in the order the variables were made,
+  R in `ls()` order. Other values (numbers, plots, lists) are not returned (Learn: only data
+  frames are imported). A data frame's index (pandas) or row names (R) are dropped.
+- A script that fails (an exception, a non-zero exit, a missing package) is a `DataSource.Error`
+  whose message is the interpreter's error output (Python's traceback from the script on, R's
+  `Error in …`), at most 16 KB of it; `try` catches it.
+
+## Types
+
+A column reaches the script with its type: an untyped column takes the kind its values share
+(all numbers, all texts, …; all null is text); a column mixing kinds, or holding durations,
+binaries, lists, records or tables, is an `Expression.Error` asking for a type first. A
+whole-number column holding a fraction travels as numbers.
+
+| M | pandas | R | back to M |
+|---|---|---|---|
+| `Int64.Type` (and the other whole-number types) | `int64` (`Int64` with nulls) | `numeric` | `Int64.Type` |
+| `number`, `Decimal.Type`, `Currency.Type`, … | `float64` (null is `NaN`) | `numeric` | `number` |
+| `text` | `object` (`str`, `None`) | `character` | `text` |
+| `logical` | `bool` (`boolean` with nulls) | `logical` | `logical` |
+| `date` | `datetime64` at midnight | `Date` | `date` |
+| `datetime` | `datetime64` | `POSIXct` (UTC) | `datetime` |
+| `datetimezone` | `datetime64` in UTC | `POSIXct` (UTC) | `datetimezone` (pandas) / `datetime` (R) |
+| `time` | `object` (`datetime.time`) | `character` | `time` (pandas) / `text` (R) |
+
+Coming back, a column takes its type from its pandas dtype or R class: integers are whole
+numbers, floats numbers (`NaN` and R's `NA` are null), booleans logicals, date-times date-times
+(with an offset when the pandas column has a time zone), `datetime.date` and `datetime.time`
+objects dates and times, anything else text (its `str()` or `as.character()`). A column the
+script returns under the name of an input column gets that column's type back when every value
+fits it: whole numbers that became floats (pandas makes a whole-number column with a missing
+value float), dates that became date-times at midnight. Date-times keep the millisecond.
+
+## Exchange
+
+Each run writes to a folder of its own under the system's temporary folder (owner-only on Unix),
+removed when the run ends: `script.py` or `script.R` (the script as written), BIcraft's
+`wrapper.py` or `wrapper.R` (`crates/scripts/src/`), `inputs.csv` (a record per input: variable,
+file) and `in<i>.csv`. The wrapper reads the inputs, runs the script in a scope of its own, and
+writes `out/frames.csv` (name, file) and `out/<i>.csv`. Tables are CSV, UTF-8, every field
+quoted: a row of column names, a row of kinds (`int`, `float`, `text`, `logical`, `date`,
+`datetime`, `datetimezone`, `time`), then the rows. An empty field is null; a text value is
+written after a leading `s`, so the empty text differs from null; numbers are written as the
+shortest text that reads back as the same double (`NaN`, `Inf`, `-Inf`); logicals `1`, `0`;
+dates `2024-01-31`, date-times `2024-01-31T08:30:00.250`, `datetimezone` in UTC with `+00:00`,
+times `08:30:00.250` (`crates/scripts/src/exchange.rs`).
+
+## Running
+
+- **Consent.** A script runs only in an evaluation whose caller names its family in
+  `allow_connectors`: `["python"]` or `["r"]` (`query.preview`, `model.refresh`, `query.export`,
+  … and their MCP tools and CLI flags). Unlike the database and web connectors, the families a
+  query calls are never worked out for the caller: the Power Query editor and DirectQuery
+  previews, which allow those on their own, never allow a script. Without it the step is
+  `Error::ExternalSource`, whose message names the family to allow. Server mode (`bicraft-cli
+  serve`) refuses both families, whatever the network setting.
+- **Interpreter.** BIcraft ships none. The home directory in `BICRAFT_PYTHON_HOME` (the folder of
+  `python.exe`, or one holding `bin/python3`) or `BICRAFT_R_HOME` (the folder holding
+  `bin/Rscript`, or `bin/x64/Rscript.exe`), as Desktop's Python and R scripting options name one;
+  else `python` (Windows) or `python3`, and `Rscript`, as the PATH finds them. Python needs
+  pandas (Learn); matplotlib's backend is set to `Agg` so no window opens. A home without an
+  interpreter, or none on the PATH, is an error saying so.
+- **Limits.** A script runs at most 30 minutes (Learn's limit), and never past the evaluation's
+  own deadline (`timeout_ms`); past it the process is stopped and the step fails with a limit
+  error. The data frames read back are capped by the evaluation's row and byte limits. The
+  script's standard output is read and dropped (its first megabyte), its error output kept (its
+  first 16 KB).
+- **Privacy.** The tables a script gets are not checked by the privacy firewall (Learn asks for
+  Public sources in the Query Editor; BIcraft does not check that yet).

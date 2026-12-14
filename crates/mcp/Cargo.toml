@@ -24,10 +24,14 @@ serde_json.workspace = true
 
 [dev-dependencies]
 bicraft-env.workspace = true
+# the high-contrast route test draws the view's snapshot itself to compare (tests/http_viewer.rs)
+bicraft-render.workspace = true
 # locally generated signing keys of the test identity provider (testsupport/idp.rs)
 ring = "0.17"
 # zipped projects built by the file-route tests (symlink entries, ZIP bombs)
 zip.workspace = true
+# the TLS client of tests/http_tls.rs (the server's own TLS), configured like bicraft-http's
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 [lints]
 workspace = true

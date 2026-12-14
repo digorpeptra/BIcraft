@@ -1,0 +1,14 @@
+{{- if and .Values.podDisruptionBudget.enabled .Values.server.readOnly (gt (int .Values.replicaCount) 1) }}
+# Read replicas only (docs/kubernetes.md, "Read replicas"): node drains keep minAvailable pods serving.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "bicraft.fullname" . }}
+  labels:
+    {{- include "bicraft.labels" . | nindent 4 }}
+spec:
+  minAvailable: {{ int .Values.podDisruptionBudget.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "bicraft.selectorLabels" . | nindent 6 }}
+{{- end }}

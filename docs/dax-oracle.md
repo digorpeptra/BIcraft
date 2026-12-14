@@ -615,13 +615,14 @@ twice, a `none` role) are checked by `rls_several_roles_keep_a_blank_row_only_fo
 with the engine's values. What the recording changed is in
 [view-snapshot.md](view-snapshot.md) ("View as").
 
-## Visual calculations: `tests/visual_calculations` (G71, 2026-12-02 and 2026-12-10)
+## Visual calculations: `tests/visual_calculations` (G71, 2026-12-02, 2026-12-10 and 2026-12-13)
 
 | File | What it is |
 |---|---|
 | `crates/engine/tests/visual_calculations/shop.bim` | Synthetic model, ours: `Sales` (product, region, amount) and `Product` (category) |
 | `crates/engine/tests/visual_calculations/trend.bim` | Synthetic model, ours: `Sales` (year, region, category, amount; 13 rows, sparse) |
-| `crates/engine/tests/visual_calculations/expected.json` | Each visual as the engine's visual-calculation query (`TABLE … WITH VISUAL SHAPE`, its axes, totals and densified cells) and the rows it returned, or `error` when the engine refused it. On `shop.bim`: a table (18 calculations) and a matrix (14), Power BI Desktop 2.160.1151.0. On `trend.bim` (`engine_version` 2.160.1233.0, recorded 2026-12-10): a two-column table, two matrices, a column chart, a line chart with a legend, a column chart with small multiples and one with a legend and small multiples (94 calculations), and 16 calculations the engine refuses, one query each |
+| `crates/engine/tests/visual_calculations/resets.bim` | Synthetic model, ours: `Sales` (category, product, region, amount; 16 rows, one product with no sale in one region) |
+| `crates/engine/tests/visual_calculations/expected.json` | Each visual as the engine's visual-calculation query (`TABLE … WITH VISUAL SHAPE`, its axes, totals and densified cells) and the rows it returned, or `error` when the engine refused it. On `shop.bim`: a table (18 calculations) and a matrix (14), Power BI Desktop 2.160.1151.0. On `trend.bim` (`engine_version` 2.160.1233.0, recorded 2026-12-10): a two-column table, two matrices, a column chart, a line chart with a legend, a column chart with small multiples and one with a legend and small multiples (94 calculations), and 16 calculations the engine refuses, one query each. On `resets.bim` (2.160.1233.0, recorded 2026-12-13): a matrix with two row levels and one column level (64 calculations: ranks and row numbers under every reset, running sums and moving averages with relative resets over `ROWS COLUMNS` and `COLUMNS ROWS`, `COLLAPSE` and `EXPAND` over both axes) and a column chart with small multiples (10, over `ROWS ROWPAGES`), and 18 calculations the engine refuses |
 | `calculations_match_the_engine` in `crates/engine/src/preview_viscalc_tests.rs` | Builds the same visuals with `visual.calculation.add` (and the hidden flags a query lists), evaluates them and compares every data, subtotal and total cell with the engine's row of the same keys; engine rows the visual does not show (densified cells, collapsed levels, a chart's totals) are counted, not compared; a refused calculation must have a `reason` |
 
 The query form follows SQLBI's public description of the queries Desktop sends for visual
@@ -641,6 +642,15 @@ two-column table), relative resets on the deepest level, and 16 calculations the
 (`MATCHBY` on any axis, `PARTITIONBY` of a field off the walked axis or of a value, a lookup or a
 field reference with several cells, `MOD` by zero) that BIcraft evaluated, leaving a blank in the
 failing cells.
+
+The 2026-12-13 recording (`resets.bim`, its report from `cargo xtask oracle-gen viscalc`, each
+query run on the engine of Power BI Desktop 2.160.1233.0 with `replay.ps1 -Queries`): **3,888
+cells agree** with the earlier recordings, none differ, the 18 refused calculations have a reason.
+Before it changed BIcraft, 670 cells differed: resets over several axes counted on the first axis
+named instead of the axes' one hierarchy (the last axis outermost), relative resets counting a
+total level, and `COLLAPSE` / `EXPAND` over several axes taking the levels off one axis instead
+of moving each axis ([formats/visual-calculations.md](formats/visual-calculations.md),
+"Resets and hidden fields").
 
 ## Signature corpus (M11.40, 2026-11-23)
 
@@ -882,6 +892,53 @@ Measured on the recording:
   "Added in G108"); other connectors' tables, a table a step changed and a native query's table
   stay refused with their reason. No count changes (the function was already in the catalogue);
   tried on each connector's fake server only.
+- 2026-12-12 (G108, ninth lot): `Pdf.Tables` from `library_only` ([formats/pdf.md](formats/pdf.md),
+  [formats/data-sources.md](formats/data-sources.md) "Added in G108"): each page of an unencrypted
+  PDF file as a navigation row, the page's text in rows and columns; tables found inside pages are
+  not detected yet. Its counts are the ones `#shared` gave; the signature test finds 186 later
+  functions with those counts and still 416 of 416 recorded functions in agreement. Measured with
+  the sixth lot's two counts (the same script gives 347 and 16 on the commit before this lot): 346
+  missing by name, 15 outside connectors (the eighth lot's list less `Pdf.Tables`); outside that
+  rule `Python.Execute` and `R.Execute` are left.
+- 2026-12-12 (G108, `Pdf.Tables` second lot): rows `Table001`…, `Kind` "Table", after the pages:
+  ruled grids and aligned text, joined across pages by `MultiPageTables`
+  ([formats/pdf.md](formats/pdf.md) "Tables in pages"). No count changes.
+- 2026-12-13 (G108, tenth lot): `Access.Database` from `library_only` ([formats/access.md](formats/access.md),
+  [formats/data-sources.md](formats/data-sources.md) "Added in G108"): the user tables of a Jet 4 or ACE
+  file as a navigation table, saved queries listed and refused when opened. Its counts are the ones
+  `#shared` gave; the signature test finds 187 later functions with those counts (186 before) and
+  still 416 of 416 recorded functions in agreement. Measured with the sixth lot's two counts (the
+  same script gives 346 and 15 on the commit before this lot): 345 missing by name, 14 outside
+  connectors (the ninth lot's list less `Access.Database`); outside that rule `Python.Execute` and
+  `R.Execute` are left.
+- 2026-12-13 (G108, `Access.Database` second lot): each table is read when its `Data` is first
+  used (a lazy table value of the evaluator), so a table that does not read fails only there; Get
+  data's *Access database* entry and `source.navigate {kind: access}` list the tables and saved
+  queries with their queries, which load and refresh ([formats/access.md](formats/access.md) "Get
+  data"). Left: rebuilding saved queries' SQL from `MSysQueries` and running the simple ones (what
+  Jackcess documents is in access.md "Left"), navigation properties. No count changes.
+- 2026-12-13 (G108, `Access.Database` third lot): saved queries' SQL rebuilt from `MSysQueries`
+  and the simple select queries run (one table or one join on equal columns, columns, `WHERE`,
+  `LIKE`, `ORDER BY`, `DISTINCT`, `TOP`), their rows compared with the Access engine's on the
+  fixtures; other queries are errors with why and their SQL ([formats/access.md](formats/access.md)
+  "Saved queries"). Left: grouping, expressions, parameters, unions, action queries, several
+  joins, navigation properties. No count changes.
+- 2026-12-13 (G108, eleventh lot): `RData.FromBinary` from `library_only`
+  ([formats/rdata.md](formats/rdata.md), [formats/data-sources.md](formats/data-sources.md) "Added
+  in G108"): the data frames of an R workspace or `.rds` file (XDR, versions 2 and 3, plain or
+  gzip) as a record of typed tables. Its counts are the ones `#shared` gave (1 and 1); the
+  signature test finds 188 later functions with those counts (187 before) and still 416 of 416
+  recorded functions in agreement. Not
+  re-measured with the sixth lot's script: 344 missing by name and 13 outside connectors are the
+  tenth lot's 345 and 14 less this function; outside that rule `Python.Execute` and `R.Execute`
+  are left.
+- 2026-12-13 (G108, scripts): `Python.Execute` and `R.Execute` run with the user's own Python
+  (pandas) or R when the caller names `python` or `r` in `allow_connectors`, never in server mode
+  ([formats/scripts.md](formats/scripts.md)): tables in as data frames named by their field, a
+  `Name`/`Value` navigation table of the data frames left out, typed. They run as connectors
+  (`bicraft-scripts`), outside the library table, so the counts above do not change; they are
+  no longer left outside the connector rule. Python tested with pandas 3.0.6 on Python 3.12; R not run; nothing
+  compared with Desktop.
 
 The probe query also showed that BIcraft's M parser refused `type type` (the primitive type of
 types); fixed, with the regression test `type_type_is_the_primitive_type_of_types`.

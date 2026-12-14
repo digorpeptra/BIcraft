@@ -394,6 +394,7 @@ fn file_columns(content: RemoteType) -> Vec<RemoteColumn> {
         ty,
         comparable: false,
         padded_text: false,
+        binary_collation: None,
     };
     vec![
         col("Content", content),
@@ -704,6 +705,7 @@ impl LazyRows for ListItems {
                     ty: RemoteType::Any,
                     comparable: false,
                     padded_text: false,
+                    binary_collation: None,
                 })
                 .collect(),
             rows,
@@ -737,6 +739,7 @@ fn lists(site: &Arc<Site>, default_view: bool) -> Result<RemoteRows, ConnectErro
         ty,
         comparable: false,
         padded_text: false,
+        binary_collation: None,
     };
     Ok(RemoteRows {
         columns: vec![

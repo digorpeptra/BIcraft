@@ -4,6 +4,7 @@
 //! hostile answers. No real Db2 server is involved.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use bicraft_data::connect::{Arg, ConnectErrorKind, Connector, RemoteQuery, RemoteType, RemoteValue, Source};
 use bicraft_data::m::load_m_with;
@@ -441,6 +442,68 @@ fn rows_spread_over_query_blocks_and_explicit_closes() {
     assert_eq!(e.kind, ConnectErrorKind::Limit);
 }
 
+/// A server that never ends a query, answering each continuation with an empty query block:
+/// the client stops at the first empty block instead of asking again forever.
+#[test]
+fn a_query_that_never_ends_is_refused() {
+    let srv = fake::start(Script {
+        endless: true,
+        ..script()
+    })
+    .unwrap();
+    let c = connector_with(
+        USER,
+        PASSWORD,
+        Settings {
+            command_timeout: Duration::from_secs(2),
+            ..trusted()
+        },
+    );
+    let args = [
+        Arg::Text(srv.server()),
+        Arg::Text(DATABASE.into()),
+        Arg::Record(vec![("Query".into(), Arg::Text(NATIVE.into()))]),
+    ];
+    let e = c
+        .open("DB2.Database", &args)
+        .unwrap()
+        .fetch(&RemoteQuery::default(), 10)
+        .unwrap_err();
+    assert!(e.message.contains("without data or end"), "{e:?}");
+}
+
+/// A server that sends its answer one byte at a time, each well within the read timeout, is
+/// stopped by the statement's command timeout instead of holding the query.
+#[test]
+fn a_slow_drip_answer_stops_at_the_command_timeout() {
+    let srv = fake::start(Script {
+        answer: Arc::new(|q| answer(q.split(" /*").next().unwrap_or(q))),
+        ..script()
+    })
+    .unwrap();
+    let port = bicraft_data::wire::fake::drip_proxy(srv.port, 16 << 10, Duration::from_millis(20)).unwrap();
+    let c = connector_with(
+        USER,
+        PASSWORD,
+        Settings {
+            command_timeout: Duration::from_secs(1),
+            ..trusted()
+        },
+    );
+    let padded = format!("{NATIVE} /* {} */", "x".repeat(32 << 10));
+    let args = [
+        Arg::Text(format!("127.0.0.1:{port}")),
+        Arg::Text(DATABASE.into()),
+        Arg::Record(vec![("Query".into(), Arg::Text(padded))]),
+    ];
+    let e = c
+        .open("DB2.Database", &args)
+        .unwrap()
+        .fetch(&RemoteQuery::default(), 10)
+        .unwrap_err();
+    assert!(e.message.contains("the statement did not finish within"), "{e:?}");
+}
+
 #[test]
 fn refused_sign_ins_and_connections() {
     let q = |srv: &FakeServer| {
@@ -644,4 +707,145 @@ fn hostile_answers_are_errors() {
             .len(),
         1
     );
+}
+
+const IFX_DATABASE: &str = "stores";
+const IFX_FOLDED: &str = "SELECT FIRST 2 id, qty FROM shop.orders WHERE qty >= 2 AND sold >= MDY(1, 1, 2026) \
+     AND (id <> 5 OR id IS NULL) ORDER BY qty DESC, id ASC";
+
+fn ifx_columns() -> Vec<Col> {
+    vec![
+        Col::new("id", sqltype::INTEGER).not_null(),
+        Col::new("sold", sqltype::DATE),
+        Col::new("qty", sqltype::SMALL),
+        Col::decimal("amount", 9, 2),
+        Col::new("City Name", sqltype::VARCHAR),
+    ]
+}
+
+/// The answers of the fake Informix `stores` database: `systables`, then `shop.orders`.
+fn ifx_answer(q: &str) -> Reply {
+    let c = |n: &str| Col::new(n, sqltype::CHAR).length(32).not_null();
+    let all = "SELECT id, sold, qty, amount, \"City Name\" FROM shop.orders";
+    match q {
+        s if s == sql::OBJECTS_INFORMIX => Reply::rows(
+            &[
+                c("owner"),
+                c("tabname"),
+                Col::new("tabtype", sqltype::CHAR).length(1),
+            ],
+            &[
+                &[Some("shop"), Some("orders"), Some("T")],
+                &[Some("shop"), Some("recent"), Some("V")],
+            ],
+        ),
+        "SELECT * FROM shop.orders" => Reply::rows(&ifx_columns(), &[]),
+        s if s == all => Reply::rows(
+            &ifx_columns(),
+            &[
+                &[
+                    Some("1"),
+                    Some("2026-01-05"),
+                    Some("3"),
+                    Some("12.50"),
+                    Some("Lyon"),
+                ],
+                &[Some("2"), None, Some("1"), Some("-3.25"), None],
+            ],
+        ),
+        IFX_FOLDED => Reply::rows(
+            &[
+                Col::new("id", sqltype::INTEGER).not_null(),
+                Col::new("qty", sqltype::SMALL),
+            ],
+            &[&[Some("1"), Some("3")]],
+        ),
+        _ => Reply::error(-206, "42S02", "nothere"),
+    }
+}
+
+fn ifx_connector() -> Arc<Db2Connector> {
+    Arc::new(Db2Connector::informix(
+        Arc::new(|_| {
+            Ok(Credential {
+                user: USER.into(),
+                password: Password::new(PASSWORD),
+            })
+        }),
+        trusted(),
+    ))
+}
+
+#[test]
+fn informix_navigation_loads_and_folds_in_its_sql() {
+    let srv = fake::start(Script::informix(
+        USER,
+        PASSWORD,
+        IFX_DATABASE,
+        Arc::new(ifx_answer),
+    ))
+    .unwrap();
+    let c = ifx_connector();
+    // the navigation table, read from systables
+    let m = format!(
+        "Table.RemoveColumns(Informix.Database(\"{}\", \"stores\"), {{\"Data\"}})",
+        srv.server()
+    );
+    let t = load_m_with(&m, &options(&c)).unwrap();
+    assert_eq!(
+        col(&t, "Name"),
+        [
+            CellValue::Text("shop.orders".into()),
+            CellValue::Text("shop.recent".into())
+        ]
+    );
+    assert_eq!(
+        col(&t, "Kind"),
+        [CellValue::Text("Table".into()), CellValue::Text("View".into())]
+    );
+    assert_eq!(srv.seen().queries, [sql::OBJECTS_INFORMIX]);
+    // the navigation step: lower-case names unquoted, others quoted
+    let nav = format!(
+        "let\n    Source = Informix.Database(\"{}\", \"stores\"),\n    orders = Source{{[Schema=\"shop\",Item=\"orders\"]}}[Data]",
+        srv.server()
+    );
+    let t = load_m_with(&format!("{nav}\nin\n    orders"), &options(&c)).unwrap();
+    assert_eq!(col(&t, "id"), [CellValue::Int(1), CellValue::Int(2)]);
+    assert_eq!(col(&t, "sold")[1], CellValue::Null);
+    assert_eq!(col(&t, "City Name")[0], CellValue::Text("Lyon".into()));
+    assert_eq!(
+        srv.seen().queries.last().unwrap(),
+        "SELECT id, sold, qty, amount, \"City Name\" FROM shop.orders"
+    );
+    // the common steps fold into Informix's SELECT (the fake refuses Db2's constructs)
+    let t = load_m_with(
+        &format!(
+            "{nav},\n    Rows = Table.SelectRows(orders, each [qty] >= 2 and [sold] >= #date(2026, 1, 1) and [id] <> 5),\n    \
+             Cols = Table.SelectColumns(Rows, {{\"id\", \"qty\"}}),\n    \
+             Sorted = Table.Sort(Cols, {{{{\"qty\", Order.Descending}}, {{\"id\", Order.Ascending}}}}),\n    \
+             Top = Table.FirstN(Sorted, 2)\nin\n    Top"
+        ),
+        &options(&c),
+    )
+    .unwrap();
+    assert_eq!(col(&t, "id"), [CellValue::Int(1)]);
+    assert_eq!(srv.seen().queries.last().unwrap(), IFX_FOLDED);
+    let seen = srv.seen();
+    // the database keeps its case; Informix's errors name Informix
+    assert!(seen.logins.iter().all(|(u, d)| u == USER && d == IFX_DATABASE));
+    let e = c
+        .open(
+            "Informix.Database",
+            &[
+                Arg::Text(srv.server()),
+                Arg::Text(IFX_DATABASE.into()),
+                Arg::Record(vec![("Query".into(), Arg::Text("SELECT nothing".into()))]),
+            ],
+        )
+        .unwrap()
+        .fetch(&RemoteQuery::default(), 10)
+        .unwrap_err();
+    assert!(e.message.starts_with("Informix: SQLCODE -206"), "{}", e.message);
+    // Db2's SQL is refused by the Informix fake
+    assert!(fake::not_informix(FOLDED) && !fake::not_informix(IFX_FOLDED));
 }

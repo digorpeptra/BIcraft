@@ -1,0 +1,14 @@
+Test keys of the fake Exasol server (src/fake.rs, feature `fake-server`). They secure nothing:
+every private key here is public on purpose.
+
+- ca.pem, server.pem, server.key: byte-for-byte copies of
+  crates/sqlserver/testdata/{ca.pem,server.pem,server.key}, generated for BIcraft with OpenSSL on
+  2026-11-18 (the commands are in crates/sqlserver/testdata/SOURCE.txt): a self-signed test CA
+  ("bicraft test CA", EC P-256, 100 years) and a certificate for localhost and 127.0.0.1 signed by
+  it, with its PKCS#8 key.
+- login-key.txt: the fake's sign-in key, a 1024-bit RSA key generated for BIcraft with OpenSSL
+  3.5.7 on 2026-12-13 (`openssl genrsa 1024`), written as hexadecimal e=, n= and d= lines
+  (`openssl rsa -text -noout`, colons and line breaks removed). The fake sends n and e to the
+  client and decrypts the password with d.
+- login-pub.pem: the public half of that key (`openssl rsa -pubout`), the PEM the fake sends as
+  publicKeyPem.

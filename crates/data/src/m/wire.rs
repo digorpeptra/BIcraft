@@ -474,6 +474,7 @@ mod tests {
             ty: RemoteType::Int32,
             comparable: true,
             padded_text: false,
+            binary_collation: None,
         };
         for round in 0..64usize {
             // a row of nulls and edges: from round 32 on, one number past 15 digits

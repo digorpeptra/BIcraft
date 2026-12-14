@@ -39,9 +39,12 @@ fn temp(name: &str) -> TempDir {
 }
 
 /// A blank report with a card, saved state (not dirty).
+/// A report without a theme: `report.new` names Desktop's base theme for a new report, which
+/// these tests take off so that they start from no theme at all.
 fn session() -> Session {
     let mut s = Session::new();
     run(&mut s, "report.new", json!({}));
+    s.report.as_mut().unwrap().theme_collection = Some(json!({}));
     let page = s.report.as_ref().unwrap().pages[0].name.clone();
     run(
         &mut s,

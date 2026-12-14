@@ -27,7 +27,9 @@ reference on Microsoft Learn (`sys.objects`, `sys.schemas`, `sys.databases`, `HA
 | Batch | one `SQLBatch` per statement, with the transaction descriptor header; the answer is read token by token, every value bounded (256 MiB per value, 4096 columns) |
 
 Timeouts: connection 15 s (`ConnectionTimeout` option), each statement 10 minutes
-(`CommandTimeout` option, 1 s to 24 h).
+(`CommandTimeout` option, 1 s to 24 h). The statement's timeout bounds its whole answer, not only
+each read: a server that sends one byte within each read timeout is still stopped there, and the
+login within the connect and command timeouts ([fuzzing.md](../fuzzing.md#servers-that-never-stop-database-clients)).
 
 **Connections.** BIcraft's own design (2026-12-08, `bicraft_data::pool`, the shape of
 PostgreSQL's in [data-sources.md](data-sources.md)): the connectors of one session share up to 4
@@ -64,6 +66,32 @@ once each, about ten times; they now log in once. Tested against the scripted se
   comes after a stored login and before the environment variables. Both:
   [sign-in.md](../sign-in.md).
 - A refused login (errors 18452, 18456, 18470, 18486 to 18488) is a credentials error, which `try` cannot catch.
+
+## Azure SQL, Synapse and SQL Managed Instance (2026-12-12, G21)
+
+**Sources.** Microsoft Learn's Power Query connector pages "Azure SQL database"
+(`power-query/connectors/azure-sql-database`) and "Azure Synapse Analytics (SQL DW)"
+(`power-query/connectors/azure-sql-data-warehouse`) give `Sql.Database` and `Sql.Databases` as the
+functions both connectors use; Learn has no Power Query page for SQL Managed Instance, which is a
+SQL Server reached through the same connector. Server name forms come from Azure's public
+documentation: `<server>.database.windows.net`, `<workspace>.sql.azuresynapse.net` and
+`<workspace>-ondemand.sql.azuresynapse.net` (serverless endpoint),
+`<instance>.public.<zone>.database.windows.net,3342` (a managed instance's public endpoint).
+
+Get data has three entries of BIcraft's own wording, *Azure SQL database*, *Azure Synapse
+Analytics SQL* and *Azure SQL Managed Instance*, each running `source.credentials {kind:
+sqlserver}` and `source.navigate {kind: sqlserver}`: the same M as the SQL Server entry. What
+these services need is already the connector's behaviour:
+
+| Need | In BIcraft |
+|---|---|
+| Encryption (Azure SQL requires it) | always: an `ENCRYPT_OFF`/`ENCRYPT_NOT_SUP` answer is refused before `LOGIN7` (`refused_logins_and_connections` in `tests/fake_tds.rs`); there is no setting that turns TLS off, so an Azure name gets the same refusal |
+| `login@server` | the login goes as typed in `LOGIN7` |
+| Gateway redirect | `ENVCHANGE` routing followed once (*Connection*); parsed, never exercised against a fake or a real gateway |
+| Microsoft Entra ID | `FEDAUTH` with an access token (*Credentials*), tested only against the scripted server (`entra_access_token_login_through_fedauth`) |
+
+**No real Azure service was tried**: the three entries are tested against the scripted server
+(`the_azure_sql_entries_write_sql_database_and_read_rows` in `crates/ui`).
 
 ## Navigation
 
@@ -113,7 +141,16 @@ Comparisons fold on whole numbers, decimals, `float`, `bit` and `date` columns. 
 folds (comparison or sort): SQL Server compares text by the column's collation, usually case- and
 accent-insensitive and ignoring trailing spaces, while M compares code units exactly. `real`,
 `datetimeoffset` and `time` columns do not fold. Everything else runs locally after the fetch,
-as for Databricks.
+as for Databricks. For DirectQuery's stored texts (2026-12-13), a character column whose
+collation is not binary groups under its binary twin, `COLLATE Latin1_General_100_BIN2` on the
+group key and on a text list of the grouped query: Microsoft Learn ("Collation and Unicode
+support", *Binary collations*) gives `_BIN2` a comparison by code point for Unicode data and by
+bytes for code-page data, so `nchar` / `nvarchar` values compare exactly up to trailing spaces
+whatever their own collation, as do `char` / `varchar` values in Windows-1252 (that collation's
+code page, so `COLLATE` converts no character); UTF-8 `char` / `varchar` take
+`Latin1_General_100_BIN2_UTF8`, and other code pages keep the rows (`TypeInfo::binary_twin`).
+A filter's `=`, `<>` or `IN` on such a column folds under the same collation in `WHERE`
+(`[c] COLLATE Latin1_General_100_BIN2 IN (N'…')`). Tried against the fake server only.
 
 `varchar`, `char` and `text` columns are read through `CAST(… AS nvarchar(n))` so that their
 text arrives as UTF-16 whatever the code page; a value of a code page other than 1252 or UTF-8

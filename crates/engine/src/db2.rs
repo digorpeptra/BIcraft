@@ -1,10 +1,13 @@
 //! The IBM Db2 connector of the session (G21): its credentials, held in memory for the session
 //! by `source.credentials {kind: db2}` (never written to a file, a journal, a log or an
 //! answer), and the connector `allow_connectors: ["db2"]` registers (`refresh::connectors`).
+//! IBM Informix runs over the same DRDA client ([`Drda::Informix`]: `source.credentials {kind:
+//! informix}`, `allow_connectors: ["informix"]`), with credentials of its own.
 //!
 //! A server's credentials are looked up by its normalized name (`host:port`), then in the
-//! environment variables `BICRAFT_DB2_USER` / `BICRAFT_DB2_PASSWORD`. They are read when a
-//! connection opens. See docs/formats/db2.md.
+//! environment variables `BICRAFT_DB2_USER` / `BICRAFT_DB2_PASSWORD` (Informix:
+//! `BICRAFT_INFORMIX_USER` / `_PASSWORD`). They are read when a connection opens. See
+//! docs/formats/db2.md.
 //!
 //! Role: connect connector
 
@@ -54,55 +57,110 @@ pub(crate) fn key(server: &str) -> String {
     bicraft_db2::server::key(server)
 }
 
+/// The connectors of the DRDA client: IBM Db2's and IBM Informix's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Drda {
+    Db2,
+    Informix,
+}
+
+impl Drda {
+    /// The connector's name, credential kind and family.
+    fn kind(self) -> &'static str {
+        match self {
+            Drda::Db2 => "db2",
+            Drda::Informix => "informix",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Drda::Db2 => "Db2",
+            Drda::Informix => "Informix",
+        }
+    }
+
+    /// The variables of the user and the password.
+    fn env(self) -> (&'static str, &'static str) {
+        match self {
+            Drda::Db2 => (bicraft_db2::USER_ENV, bicraft_db2::PASSWORD_ENV),
+            Drda::Informix => (bicraft_db2::INFORMIX_USER_ENV, bicraft_db2::INFORMIX_PASSWORD_ENV),
+        }
+    }
+
+    fn store(self, s: &Session) -> &Db2Credentials {
+        match self {
+            Drda::Db2 => &s.db2_credentials,
+            Drda::Informix => &s.informix_credentials,
+        }
+    }
+
+    fn parse(self, server: &str) -> Result<(), String> {
+        match self {
+            Drda::Db2 => bicraft_db2::server::parse(server).map(|_| ()),
+            Drda::Informix => bicraft_db2::server::parse_informix(server).map(|_| ()),
+        }
+    }
+}
+
 /// The credentials of `server`: the session's, else the environment's.
-fn credential(store: &Db2Credentials, server: &str) -> Result<Credential, String> {
+fn credential(drda: Drda, store: &Db2Credentials, server: &str) -> Result<Credential, String> {
     if let Some(c) = store.get(server) {
         return Ok(c);
     }
-    let user = bicraft_env::var(bicraft_db2::USER_ENV)
-        .ok()
-        .filter(|u| !u.trim().is_empty());
-    let password = bicraft_env::var(bicraft_db2::PASSWORD_ENV).ok();
+    let (user_env, password_env) = drda.env();
+    let user = bicraft_env::var(user_env).ok().filter(|u| !u.trim().is_empty());
+    let password = bicraft_env::var(password_env).ok();
     match (user, password) {
         (Some(user), Some(password)) => Ok(Credential {
             user,
             password: Password::new(&password),
         }),
         _ => Err(format!(
-            "no Db2 credentials for `{server}`: enter them in Get data › IBM Db2 database \
-             (source.credentials), or set {} and {} in the shell that runs bicraft; they are kept in \
-             memory only, never stored",
-            bicraft_db2::USER_ENV,
-            bicraft_db2::PASSWORD_ENV
+            "no {label} credentials for `{server}`: enter them in Get data › IBM {label} database \
+             (source.credentials), or set {user_env} and {password_env} in the shell that runs bicraft; \
+             they are kept in memory only, never stored",
+            label = drda.label()
         )),
     }
 }
 
-/// The connector of the session.
+/// The Db2 connector of the session.
 pub(crate) fn connector(s: &Session) -> Result<Arc<Db2Connector>, String> {
-    crate::sandbox::require_network(s, "the Db2 connector")?;
+    connector_of(s, Drda::Db2)
+}
+
+/// The Informix connector of the session (the DRDA client's TLS settings, Informix's credentials).
+pub(crate) fn informix_connector(s: &Session) -> Result<Arc<Db2Connector>, String> {
+    connector_of(s, Drda::Informix)
+}
+
+fn connector_of(s: &Session, drda: Drda) -> Result<Arc<Db2Connector>, String> {
+    crate::sandbox::require_network(s, &format!("the {} connector", drda.label()))?;
     let settings = match &s.db2_settings {
         Some(st) => st.clone(),
         None => Settings::from_env()?,
     };
-    let store = s.db2_credentials.clone();
-    Ok(Arc::new(Db2Connector::new(
-        Arc::new(move |server: &str| credential(&store, server)),
-        settings,
-    )))
+    let store = drda.store(s).clone();
+    let credentials = Arc::new(move |server: &str| credential(drda, &store, server));
+    Ok(Arc::new(match drda {
+        Drda::Db2 => Db2Connector::new(credentials, settings),
+        Drda::Informix => Db2Connector::informix(credentials, settings),
+    }))
 }
 
-/// `source.credentials {kind: db2, server, user, password?, clear?}`.
-pub(crate) fn source_credentials(s: &mut Session, p: &Value) -> Result<Value, String> {
+/// `source.credentials {kind: db2 | informix, server, user, password?, clear?}`.
+pub(crate) fn source_credentials(s: &mut Session, p: &Value, drda: Drda) -> Result<Value, String> {
     allow(
         p,
         &["kind", "server", "authentication", "user", "password", "clear"],
     )?;
+    let (kind, label) = (drda.kind(), drda.label());
     let server = str_param(p, "server")?;
-    bicraft_db2::server::parse(server)?;
+    drda.parse(server)?;
     if opt_bool(p, "clear")?.unwrap_or(false) {
-        let cleared = s.db2_credentials.clear(server);
-        return Ok(json!({"kind": "db2", "server": key(server), "stored": false, "cleared": cleared}));
+        let cleared = drda.store(s).clear(server);
+        return Ok(json!({"kind": kind, "server": key(server), "stored": false, "cleared": cleared}));
     }
     match opt_str(p, "authentication")?
         .map(str::to_ascii_lowercase)
@@ -111,13 +169,13 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value) -> Result<Value, St
         None | Some("database") => {}
         Some(other) => {
             return Err(format!(
-                "unknown `authentication` `{other}` for Db2 (expected database: a user name and password)"
+                "unknown `authentication` `{other}` for {label} (expected database: a user name and password)"
             ));
         }
     }
     let user = str_param(p, "user")?;
     if user.trim().is_empty() || user.chars().count() > 255 || user.contains('\0') {
-        return Err("`user` must be a Db2 user id of 1 to 255 characters".into());
+        return Err(format!("`user` must be a {label} user id of 1 to 255 characters"));
     }
     let password = match p.get("password") {
         None | Some(Value::Null) => "",
@@ -125,19 +183,21 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value) -> Result<Value, St
         Some(_) => return Err("`password` must be text".into()),
     };
     if password.is_empty() {
-        return Err("`password` is required: Db2 signs in with a user id and its password".into());
+        return Err(format!(
+            "`password` is required: {label} signs in with a user id and its password"
+        ));
     }
     if password.chars().count() > 1024 || password.contains('\0') {
         return Err("`password` is longer than 1024 characters or holds a NUL character".into());
     }
-    s.db2_credentials.set(
+    drda.store(s).set(
         server,
         Credential {
             user: user.to_string(),
             password: Password::new(password),
         },
     );
-    Ok(json!({"kind": "db2", "server": key(server), "authentication": "database", "stored": true}))
+    Ok(json!({"kind": kind, "server": key(server), "authentication": "database", "stored": true}))
 }
 
 #[cfg(test)]

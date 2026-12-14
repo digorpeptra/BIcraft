@@ -1,0 +1,23 @@
+Synthetic Access databases for bicraft-access (G108), created on 2026-12-13 by
+tools/access-fixtures/make-fixtures.ps1 with the Access database engine of Microsoft Access
+16.0.20625.20206 (Microsoft 365), through DAO 12.0 and the ACE OLE DB provider. Every row is
+computed by the script from its number; nothing comes from real data or from Microsoft samples.
+
+- items.accdb: ACE (Access 2007 format, version byte 2). Tables Items (299 rows, ID 11 deleted;
+  every column type the reader reads, memos of 9 000 and 3 000 characters), Empty (no row),
+  Blobs (an OLE object of 40 bytes), Files (an attachment column, no file), Codes (five codes and
+  titles); saved queries BigItems, ByCode, CodesAndItems, CodeTitles, Flags, LikeItems and
+  TopPrices (select queries BIcraft runs), CountByFlag (GROUP BY) and DropNothing (DELETE).
+- items.mdb: the same as Jet 4 (Access 2000 format), without Files.
+- encrypted.mdb: the first page (4096 bytes) of the same database written with the engine's
+  encryption (dbEncrypt); the reader refuses it from that header.
+- password.accdb: the first page of the same database written with a database password.
+- items.tsv: the rows the script inserted into Items (deleted row left out), one line per row,
+  tab-separated, \N for null, as the script's Format-Cell writes them.
+- queries.tsv: the rows the engine gave, through DAO, for each saved query BIcraft runs (opened in
+  items.accdb, in the engine's order), each query's rows after a line "# Name<tab>columns".
+  Regenerated on 2026-12-13 with the same Access release.
+
+Regenerate with:
+  powershell -NoProfile -File tools/access-fixtures/make-fixtures.ps1 -Out crates/access/tests/data
+(the databases' bytes change at each run: they hold their creation time).

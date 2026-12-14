@@ -360,6 +360,10 @@ pub fn run(server: &Server, link: &Link) {
                             result: client.command(&id, &params),
                         }),
                         Request::ListFiles => ran.push(Update::Files(client.files())),
+                        Request::Export { tag, .. } => ran.push(Update::Ran {
+                            tag,
+                            result: Err(bicraft_ui::source::NO_VIEW_EXPORT.into()),
+                        }),
                         Request::Reload => {}
                     }
                 }
@@ -379,6 +383,10 @@ pub fn run(server: &Server, link: &Link) {
                 link.send(Update::Ran { tag, result });
             }
             Ok(Request::ListFiles) => link.send(Update::Files(client.files())),
+            Ok(Request::Export { tag, .. }) => link.send(Update::Ran {
+                tag,
+                result: Err(bicraft_ui::source::NO_VIEW_EXPORT.into()),
+            }),
             Ok(Request::Reload) => {
                 refresh(&mut client, &mut assets, &mut connected);
             }

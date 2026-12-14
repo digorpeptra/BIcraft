@@ -1097,6 +1097,38 @@ fn server_mode_uses_relative_urls_a_private_view_and_a_download_link() {
     );
 }
 
+/// G65: a reader under the server's model roles sees a banner saying how many apply, in a polite
+/// live region that exists before it is filled (so it is announced) and is refilled only when the
+/// count changes (once), focusable when shown, with an icon and words, and nothing that lifts
+/// the roles.
+#[test]
+fn the_servers_model_roles_show_in_a_live_banner() {
+    assert_eq!(
+        PAGE.matches(r#"<div class="roles" id="roles" role="status" aria-live="polite"></div>"#)
+            .count(),
+        1
+    );
+    let js = script();
+    assert!(
+        js.contains("  renderHeader();\n  renderRoles();"),
+        "not drawn each frame"
+    );
+    let f = function(js, "renderRoles");
+    for want in [
+        "obj(S.snap && S.snap.view).model_roles",
+        "if (text === ROLES_SHOWN) return;",
+        "box.tabIndex = text ? 0 : -1;",
+        "'aria-hidden': 'true'",
+        "Model roles applied by the server: ",
+        "Rôles du modèle appliqués par le serveur : ",
+        "they cannot be turned off",
+    ] {
+        assert!(f.contains(want), "{want} not in renderRoles");
+    }
+    assert!(!f.contains("view_as"), "the banner must not lift the roles");
+    assert!(PAGE.contains(".roles:empty { padding: 0; border: 0; }"));
+}
+
 #[test]
 fn exports_go_through_the_interaction_route_and_the_download_route() {
     let js = script();
@@ -1146,4 +1178,137 @@ fn panels_scatter_waterfall_and_matrix_points_follow_the_renderer() {
     assert!(function(js, "waterfallChart").contains("ixMark(bar, v, cdPoint(cd, i, null)"));
     assert!(function(js, "matrixBody").contains("lay.cellHits = cellHits"));
     assert!(function(js, "gridTable").contains("for (const [i, pt, tip] of lay.cellHits[kk] || [])"));
+}
+
+/// The declarations of the first rule whose selector line is `selector` (up to its `}`), by name.
+fn rule(selector: &str) -> std::collections::BTreeMap<String, String> {
+    let at = PAGE
+        .find(&format!("{selector} {{"))
+        .unwrap_or_else(|| panic!("no rule {selector}"));
+    let body = &PAGE[at + selector.len() + 2..];
+    let body = &body[..body.find('}').expect("rule end")];
+    body.split(';')
+        .filter_map(|d| d.split_once(':'))
+        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        .collect()
+}
+
+/// The text of the `@media` block that starts with `query`.
+fn media(query: &str) -> &'static str {
+    let at = PAGE
+        .find(&format!("@media ({query}) {{"))
+        .unwrap_or_else(|| panic!("no @media ({query})"));
+    let mut depth = 0usize;
+    for (i, c) in PAGE[at..].char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &PAGE[at..at + i];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("@media ({query}) is not closed")
+}
+
+/// G73: the viewer's chrome follows the system's contrast setting: `prefers-contrast: more`
+/// (unless the reader turned the High contrast button off) and the button itself apply the egui
+/// app's high-contrast tokens, whose accent, focus and status colours are the renderer's
+/// high-contrast report palette; under `forced-colors: active` the system colours win, focus
+/// rings included.
+#[test]
+fn high_contrast_follows_the_system_with_the_apps_palette() {
+    let more = media("prefers-contrast: more");
+    assert!(more.contains(r#":root:not([data-contrast="off"]) {"#));
+    let system = rule(r#":root:not([data-contrast="off"])"#);
+    let button = rule(r#":root[data-contrast="on"]"#);
+    assert_eq!(system, button, "both blocks hold the same tokens");
+    let palette = bicraft_render::high_contrast_palette();
+    for token in ["--accent", "--focus", "--err", "--warn", "--ok"] {
+        let v = system.get(token).unwrap_or_else(|| panic!("no {token}"));
+        assert!(palette.contains(v), "{token} {v} is not in {palette:?}");
+    }
+    let forced = media("forced-colors: active");
+    for word in ["Canvas;", "CanvasText", "Highlight", ":focus-visible"] {
+        assert!(forced.contains(word), "forced colours without {word}");
+    }
+}
+
+fn luminance(rgb: [f64; 3]) -> f64 {
+    let lin = |c: f64| {
+        let c = c / 255.0;
+        if c <= 0.03928 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) + 0.0722 * lin(rgb[2])
+}
+
+/// A token's colour (`#rrggbb`, or `rgba(…)` laid over `under`).
+fn colour(v: &str, under: [f64; 3]) -> [f64; 3] {
+    if let Some(hex) = v.strip_prefix('#') {
+        let n = u32::from_str_radix(hex, 16).unwrap();
+        return [(n >> 16) & 255, (n >> 8) & 255, n & 255].map(f64::from);
+    }
+    let inner = v
+        .strip_prefix("rgba(")
+        .and_then(|r| r.strip_suffix(')'))
+        .unwrap_or_else(|| panic!("colour {v}"));
+    let p: Vec<f64> = inner.split(',').map(|x| x.trim().parse().unwrap()).collect();
+    let a = p[3];
+    [0, 1, 2].map(|i| p[i] * a + under[i] * (1.0 - a))
+}
+
+/// G73: in the high-contrast tokens every text colour reads at 4.5:1 or more on every surface
+/// it is drawn on, and borders and focus rings at 3:1 (AGENTS.md rule 21).
+#[test]
+fn high_contrast_tokens_meet_the_contrast_ratios() {
+    let t = rule(r#":root[data-contrast="on"]"#);
+    let bg = colour(&t["--bg"], [0.0; 3]);
+    let c = |name: &str| colour(t.get(name).unwrap_or_else(|| panic!("no {name}")), bg);
+    let ratio = |a: [f64; 3], b: [f64; 3]| {
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    };
+    let surfaces = [
+        "--bg",
+        "--surface",
+        "--surface2",
+        "--sheet",
+        "--vis",
+        "--accent-soft",
+    ];
+    for text in [
+        "--text", "--muted", "--faint", "--accent", "--focus", "--err", "--warn", "--ok",
+    ] {
+        for surface in surfaces {
+            let r = ratio(c(text), c(surface));
+            assert!(r >= 4.5, "{text} on {surface}: {r:.2}");
+        }
+    }
+    for (text, surface) in [
+        ("--err", "--err-soft"),
+        ("--warn", "--warn-soft"),
+        ("--ok", "--ok-soft"),
+    ] {
+        let r = ratio(c(text), c(surface));
+        assert!(r >= 4.5, "{text} on {surface}: {r:.2}");
+    }
+    for line in [
+        "--border",
+        "--sheet-border",
+        "--vis-border",
+        "--focus",
+        "--accent",
+    ] {
+        for surface in surfaces {
+            let r = ratio(c(line), c(surface));
+            assert!(r >= 3.0, "{line} on {surface}: {r:.2}");
+        }
+    }
 }

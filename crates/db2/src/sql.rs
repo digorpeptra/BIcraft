@@ -8,6 +8,14 @@
 //! `FETCH FIRST n ROWS ONLY`, which every Db2 platform reads. Db2 sorts nulls last ascending:
 //! sorts write `NULLS FIRST` ascending and `NULLS LAST` descending, M's order.
 //!
+//! IBM Informix ([`Flavor::Informix`], reached over the same DRDA client) gets its own dialect,
+//! limited to what IBM's Informix SQL documentation describes: identifiers that are regular
+//! lower-case names stay unquoted (Informix reads double quotes as identifiers only while
+//! `DELIMIDENT` is set; other names are double-quoted and need it), a row limit is `SELECT FIRST
+//! n`, sorts are plain `ASC`/`DESC` (Informix sorts nulls first ascending and last descending, M's
+//! order), dates are `MDY(month, day, year)` (independent of `DBDATE`), logical constants `'t'` and
+//! `'f'`, doubles `FLOAT`, and the listing reads `systables` (user objects from `tabid` 100).
+//!
 //! Role: write sql
 
 use bicraft_data::connect::{
@@ -17,14 +25,48 @@ use bicraft_data::connect::{
 use bicraft_data::connect::{CmpOp, Pred};
 use bicraft_data::sql_text::{self, Dialect, find_column};
 
+/// The server family a statement is written for: both speak DRDA, with different SQL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Flavor {
+    Db2,
+    Informix,
+}
+
 /// `"name"`.
 pub fn ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
+/// Whether Informix reads `name` unquoted as itself: a lower-case letter or `_`, then lower-case
+/// letters, digits, `_` or `$`, at most 128 bytes (Informix folds undelimited names to lower
+/// case, so only lower-case names keep their spelling).
+fn informix_plain(name: &str) -> bool {
+    let mut chars = name.chars();
+    name.len() <= 128
+        && chars.next().is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '$'))
+}
+
+/// An identifier as `flavor` reads it: Db2's always quoted, Informix's unquoted when it can be.
+pub fn ident_for(flavor: Flavor, name: &str) -> String {
+    match flavor {
+        Flavor::Informix if informix_plain(name) => name.to_string(),
+        _ => ident(name),
+    }
+}
+
 /// `"a"."b"`.
 pub fn path(names: &[&str]) -> String {
-    names.iter().map(|n| ident(n)).collect::<Vec<_>>().join(".")
+    path_for(Flavor::Db2, names)
+}
+
+/// A table's path as `flavor` reads it.
+pub fn path_for(flavor: Flavor, names: &[&str]) -> String {
+    names
+        .iter()
+        .map(|n| ident_for(flavor, n))
+        .collect::<Vec<_>>()
+        .join(".")
 }
 
 /// `'text'`.
@@ -35,30 +77,34 @@ pub fn text_literal(t: &str) -> Result<String, String> {
     Ok(format!("'{}'", t.replace('\'', "''")))
 }
 
-fn literal(v: &Literal) -> Result<String, String> {
-    Ok(match v {
-        Literal::Logical(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
-        Literal::Int(n) => n.to_string(),
-        Literal::Text(t) => text_literal(t)?,
-        Literal::Date { year, month, day } => {
+fn literal(flavor: Flavor, v: &Literal) -> Result<String, String> {
+    Ok(match (flavor, v) {
+        (Flavor::Db2, Literal::Logical(b)) => if *b { "TRUE" } else { "FALSE" }.to_string(),
+        (Flavor::Informix, Literal::Logical(b)) => if *b { "'t'" } else { "'f'" }.to_string(),
+        (_, Literal::Int(n)) => n.to_string(),
+        (_, Literal::Text(t)) => text_literal(t)?,
+        (_, Literal::Date { year, month, day }) => {
             if !(1..=9999).contains(year) {
-                return Err(format!("the year {year} is outside Db2's dates"));
+                return Err(format!("the year {year} is outside the database's dates"));
             }
-            format!("DATE('{year:04}-{month:02}-{day:02}')")
+            match flavor {
+                Flavor::Db2 => format!("DATE('{year:04}-{month:02}-{day:02}')"),
+                Flavor::Informix => format!("MDY({month}, {day}, {year})"),
+            }
         }
     })
 }
 
 /// The dialect of [`sql_text`].
-struct Db2;
+struct Db2(Flavor);
 
 impl Dialect for Db2 {
     fn ident(&self, name: &str) -> String {
-        ident(name)
+        ident_for(self.0, name)
     }
 
     fn literal(&mut self, v: &Literal) -> Result<String, String> {
-        literal(v)
+        literal(self.0, v)
     }
 
     fn never(&self) -> &'static str {
@@ -76,19 +122,44 @@ pub fn select(
     columns: &[RemoteColumn],
     joined: &[(String, Vec<RemoteColumn>)],
 ) -> Result<String, String> {
+    select_for(Flavor::Db2, q, table, columns, joined)
+}
+
+/// [`select`] in `flavor`'s SQL: Informix limits with `SELECT FIRST n …` and sorts with plain
+/// `ASC`/`DESC`; a limit of no rows drops the sort inside its table expression.
+pub fn select_for(
+    flavor: Flavor,
+    q: &RemoteQuery,
+    table: &str,
+    columns: &[RemoteColumn],
+    joined: &[(String, Vec<RemoteColumn>)],
+) -> Result<String, String> {
     let mut unlimited = q.clone();
     unlimited.limit = None;
+    let informix = flavor == Flavor::Informix;
+    if informix && q.limit == Some(0) {
+        unlimited.sort.clear();
+    }
     let sql = sql_text::select_limit(
-        &mut Db2,
+        &mut Db2(flavor),
         &unlimited,
         table,
         columns,
         joined,
-        ("ASC NULLS FIRST", "DESC NULLS LAST"),
-        |_, g, from, all| grouped(q, g, from, all),
+        if informix {
+            ("ASC", "DESC")
+        } else {
+            ("ASC NULLS FIRST", "DESC NULLS LAST")
+        },
+        |_, g, from, all| grouped(flavor, q, g, from, all),
     )?;
+    let none = ident_for(flavor, "bicraft_none");
     Ok(match q.limit {
-        Some(0) if q.group.is_none() => format!("SELECT * FROM ({sql}) AS \"bicraft_none\" WHERE 1 = 0"),
+        Some(0) if q.group.is_none() => format!("SELECT * FROM ({sql}) AS {none} WHERE 1 = 0"),
+        Some(n) if q.group.is_none() && informix => match sql.strip_prefix("SELECT ") {
+            Some(rest) => format!("SELECT FIRST {n} {rest}"),
+            None => return Err("a folded Informix query that does not start with SELECT".into()),
+        },
         Some(n) if q.group.is_none() => format!("{sql} FETCH FIRST {n} ROWS ONLY"),
         _ => sql,
     })
@@ -98,8 +169,19 @@ pub fn select(
 /// columns are taken as `BIGINT` (Db2 sums them as `INTEGER`, which overflows at 2^31; M's does
 /// not); without keys, `HAVING COUNT(*) > 0` (no row for no rows, as M). A row expression never
 /// computes in `INTEGER`: whole columns and constants are cast to `BIGINT`, or every column to
-/// `DOUBLE` when a double is among its parts; decimals stay exact.
-fn grouped(q: &RemoteQuery, g: &Grouping, table: &str, columns: &[RemoteColumn]) -> Result<String, String> {
+/// `DOUBLE` when a double is among its parts (Informix's `FLOAT`); decimals stay exact.
+fn grouped(
+    flavor: Flavor,
+    q: &RemoteQuery,
+    g: &Grouping,
+    table: &str,
+    columns: &[RemoteColumn],
+) -> Result<String, String> {
+    let ident = |n: &str| ident_for(flavor, n);
+    let double = match flavor {
+        Flavor::Db2 => "DOUBLE",
+        Flavor::Informix => "FLOAT",
+    };
     let mut items: Vec<String> = Vec::new();
     for k in &g.keys {
         items.push(ident(&find_column(columns, k)?.name));
@@ -123,14 +205,14 @@ fn grouped(q: &RemoteQuery, g: &Grouping, table: &str, columns: &[RemoteColumn])
                     .kind(&|c| columns.iter().find(|x| x.name == c).map(|x| x.ty))
                     .ok_or("a row expression the source would not compute as the model does")?;
                 let value = |c: &str, ty: RemoteType, kind: RowKind| match (kind, ty) {
-                    (RowKind::Double, _) => format!("CAST({} AS DOUBLE)", ident(c)),
+                    (RowKind::Double, _) => format!("CAST({} AS {double})", ident(c)),
                     (_, RemoteType::Decimal) => ident(c),
                     _ => format!("CAST({} AS BIGINT)", ident(c)),
                 };
-                let real = |x: f64| format!("CAST({x:e} AS DOUBLE)");
+                let real = |x: f64| format!("CAST({x:e} AS {double})");
                 let int = |n: i64| format!("CAST({n} AS BIGINT)");
                 let units = |e: &str| {
-                    format!("CAST(CAST(CAST(({e}) AS DECIMAL(31, 4)) * 10000 AS BIGINT) AS DOUBLE)")
+                    format!("CAST(CAST(CAST(({e}) AS DECIMAL(31, 4)) * 10000 AS BIGINT) AS {double})")
                 };
                 let whole = |e: &str| format!("CAST({e} AS BIGINT)");
                 let w = RowSql {
@@ -140,6 +222,10 @@ fn grouped(q: &RemoteQuery, g: &Grouping, table: &str, columns: &[RemoteColumn])
                     double_product: "",
                     units: &units,
                     whole: &whole,
+                    ten_thousandth: "0.0001",
+                    function: &|f| f,
+                    text: &text_literal,
+                    text_column: &|c: &RemoteColumn| ident(&c.name),
                 };
                 let e = format!("{}({})", f.sql(), e.sql_typed(kind, columns, &w, &int)?);
                 if kind == RowKind::Whole && *f == ListFn::Sum {
@@ -151,7 +237,7 @@ fn grouped(q: &RemoteQuery, g: &Grouping, table: &str, columns: &[RemoteColumn])
         };
         items.push(format!("{e} AS {}", ident(&a.name)));
     }
-    sql_text::grouped(&mut Db2, q, &g.keys, table, items, "COUNT(*)")
+    sql_text::grouped(&mut Db2(flavor), q, &g.keys, columns, table, items, "COUNT(*)")
 }
 
 /// The statement whose description gives a table's columns (prepared, never run).
@@ -183,6 +269,11 @@ pub fn objects(product: &str) -> &'static str {
     }
 }
 
+/// IBM Informix: the tables and views of `systables` past the system catalog (whose `tabid`s
+/// stop at 99), by owner (the schema) and name.
+pub const OBJECTS_INFORMIX: &str = "SELECT owner, tabname, tabtype FROM systables \
+     WHERE tabid >= 100 AND tabtype IN ('T', 'V') ORDER BY 1, 2";
+
 /// Whether a listed object's type is a view (`V`, or a logical file `L` of Db2 for i).
 pub fn is_view(kind: &str) -> bool {
     matches!(kind.trim(), "V" | "L")
@@ -199,6 +290,7 @@ mod tests {
             ty,
             comparable: true,
             padded_text: false,
+            binary_collation: None,
         }
     }
 
@@ -287,6 +379,96 @@ mod tests {
         assert_eq!(objects("DSN12015"), OBJECTS_ZOS);
         assert_eq!(objects("SQL11055"), OBJECTS_LUW);
         assert!(is_view("V ") && !is_view("T"));
+    }
+
+    #[test]
+    fn informix_writes_its_own_sql() {
+        let ifx = Flavor::Informix;
+        let c = vec![
+            col("id", RemoteType::Int32),
+            col("Mixed", RemoteType::Text),
+            col("sold", RemoteType::Date),
+            col("ok", RemoteType::Logical),
+            col("ratio", RemoteType::Double),
+        ];
+        let q = RemoteQuery {
+            columns: Some(vec!["sold".into(), "id".into(), "Mixed".into()]),
+            filter: vec![
+                Pred::Compare {
+                    column: "sold".into(),
+                    op: CmpOp::Ge,
+                    value: Literal::Date {
+                        year: 2026,
+                        month: 1,
+                        day: 2,
+                    },
+                },
+                Pred::Compare {
+                    column: "ok".into(),
+                    op: CmpOp::Eq,
+                    value: Literal::Logical(true),
+                },
+            ],
+            sort: vec![
+                SortKey {
+                    column: "sold".into(),
+                    descending: true,
+                },
+                SortKey {
+                    column: "id".into(),
+                    descending: false,
+                },
+            ],
+            limit: Some(10),
+            ..Default::default()
+        };
+        let table = path_for(ifx, &["shop", "Orders"]);
+        assert_eq!(table, "shop.\"Orders\"");
+        let text = select_for(ifx, &q, &table, &c, &[]).unwrap();
+        assert_eq!(
+            text,
+            "SELECT FIRST 10 sold, id, \"Mixed\" FROM shop.\"Orders\" WHERE sold >= MDY(1, 2, 2026) AND ok = 't' \
+             ORDER BY sold DESC, id ASC"
+        );
+        // none of Db2's constructs Informix does not document; Db2's own text has them
+        let db2 = select(&q, &path(&["shop", "Orders"]), &c, &[]).unwrap();
+        for db2_only in ["FETCH FIRST", "NULLS", "DATE('", "TRUE"] {
+            assert!(
+                !text.contains(db2_only) && db2.contains(db2_only),
+                "{db2_only}: {db2}"
+            );
+        }
+        // no rows: the sort is dropped inside the table expression
+        let none = RemoteQuery {
+            limit: Some(0),
+            sort: q.sort.clone(),
+            ..Default::default()
+        };
+        assert_eq!(
+            select_for(ifx, &none, "t", &c, &[]).unwrap(),
+            "SELECT * FROM (SELECT id, \"Mixed\", sold, ok, ratio FROM t) AS bicraft_none WHERE 1 = 0"
+        );
+        let grouped = RemoteQuery {
+            group: Some(Grouping {
+                keys: vec!["Mixed".into()],
+                aggregates: vec![
+                    Aggregate {
+                        name: "n".into(),
+                        function: AggFn::Sum("id".into()),
+                    },
+                    Aggregate {
+                        name: "r".into(),
+                        function: AggFn::Max("ratio".into()),
+                    },
+                ],
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            select_for(ifx, &grouped, "t", &c, &[]).unwrap(),
+            "SELECT \"Mixed\", SUM(CAST(id AS BIGINT)) AS n, MAX(ratio) AS r FROM t GROUP BY \"Mixed\""
+        );
+        assert!(OBJECTS_INFORMIX.contains("FROM systables WHERE tabid >= 100"));
     }
 
     #[test]

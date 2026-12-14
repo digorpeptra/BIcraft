@@ -81,6 +81,19 @@ thread-distribution header) was implemented from this description, which is cite
 The files are vendored unmodified under `crates/pbir/schemas/`, next to the upstream license
 (`crates/pbir/schemas/LICENSE`) and a `SOURCE.txt`; see `docs/formats/pbir.md`.
 
+## Microsoft semantic model editor settings JSON schema (MIT)
+
+| | |
+|---|---|
+| Component | `editorSettings` 1.0.0 (the JSON schema of a PBIP's `.pbi/editorSettings.json`) |
+| Upstream | <https://github.com/microsoft/json-schemas>, folder `fabric/item/semanticModel/editorSettings` |
+| Commit | `6aca7817a78ea45c90b78f70b59e13ae495274c9` |
+| License | MIT. Copyright (c) Microsoft Corporation. |
+| Used in | `crates/pbip/src/editor_settings.rs`: its tests check the property names BIcraft writes (tests only; not embedded in the binary) |
+
+The file is vendored unmodified under `crates/pbip/schemas/`, next to the upstream license
+(`crates/pbip/schemas/LICENSE`) and a `SOURCE.txt`; see `docs/formats/pbip.md`.
+
 ## Microsoft powerbi-visuals-api capabilities schema (MIT)
 
 | | |
@@ -271,6 +284,51 @@ translated to safe Rust and adapted (guards against non-finite input, bounded lo
 | License | MIT. Copyright (c) Microsoft Corporation. |
 | Used in | `crates/layout-bb/src/codes.rs`: the numeric `dataType` of report-level measures in the legacy layout. Only the codes are used; no code is copied. |
 
+## node-hdb, SAP's SAP HANA client for Node.js (Apache-2.0, facts only)
+
+| | |
+|---|---|
+| Component | The SCRAM sign-in of `lib/protocol/auth/SCRAMSHA256.js` and the field lists of `lib/protocol/data/Fields.js`, at commit `5a54d9086ddc7cf04bd744257a71a7289102fcf4` |
+| Upstream | <https://github.com/SAP/node-hdb> |
+| License | Apache-2.0. Copyright SAP SE. |
+| Used in | `crates/hana/src/auth.rs` and `crates/hana/src/proto.rs` (docs/formats/hana.md): the server's proof and its check, the byte order of the client proof's field count, the field length indicators. Only these facts are used; no code is copied. |
+
+## Jackcess, a Java library for Access databases (Apache-2.0, facts only)
+
+| | |
+|---|---|
+| Component | The Jet 4 and ACE file layout of `impl/JetFormat.java`, `impl/PageChannel.java`, `impl/DefaultCodecProvider.java`, `impl/DatabaseImpl.java`, `impl/TableImpl.java`, `impl/UsageMap.java`, `impl/ColumnImpl.java`, `impl/LongValueColumnImpl.java`, `impl/NullMask.java` and `DataType.java`, at commit `be0a2139b087a227d14cafd4ea231306a5a3a862` |
+| Upstream | <https://github.com/jahlborn/jackcess> |
+| License | Apache-2.0. Copyright Health Market Science, Inc. and the Jackcess contributors. |
+| Used in | `crates/access` (`bicraft-access`, docs/formats/access.md): page, row, usage-map, table-definition and catalog layouts, type codes, flags, and the header's 128-byte mask (`header.rs`). Only these facts and constants are used; no code is copied. |
+
+## rdata, a Python reader and writer of R data files (MIT, facts only)
+
+| | |
+|---|---|
+| Component | The file magics, item types, flag bits, encoding marks, item layouts, alternative representations and NA values of `rdata/parser/_parser.py`, `rdata/parser/_xdr.py`, `rdata/missing.py` and `rdata/conversion/_conversion.py`, at commit `0edddf4b692cf5c011976bd7b369ccea08aa5db5` |
+| Upstream | <https://github.com/vnmabus/rdata> |
+| License | MIT. Copyright (c) 2018 Rdata developers. |
+| Used in | `crates/rdata` (`bicraft-rdata`, docs/formats/rdata.md): the serialization header, item types and layouts, string encodings, R's NA values, compact row names and sequences. Only these facts and constants are used; no code is copied. The fixtures of `crates/rdata/tests/data` were written with its writer (release 1.1.0, run in a throwaway environment; it is not part of BIcraft). |
+
+## librdata, a C library for R data files (MIT, facts only)
+
+| | |
+|---|---|
+| Component | The type codes, flag layout and encoding marks of `src/rdata_internal.h`, and the header, reference table, environment, byte code, compact sequence, `Date` and `POSIXct` handling of `src/rdata_read.c` and `src/rdata_write.c`, at commit `321fd180f2b01e843a56e260cb68bdf19abaa4e2` |
+| Upstream | <https://github.com/WizardMac/librdata> |
+| License | MIT. Copyright (c) 2013-2020 Evan Miller. |
+| Used in | `crates/rdata` (`bicraft-rdata`, docs/formats/rdata.md): how environments, external pointers, weak references, namespaces and packages enter the reference table, how byte code and its constants are laid out, the units of `Date` and `POSIXct`. Only these facts and constants are used; no code is copied. |
+
+## vertica-python, Vertica's Python client (Apache-2.0, facts only)
+
+| | |
+|---|---|
+| Component | The startup message, authentication codes and SHA-512 answer, row description layout, type ids and text formats of `vertica_python/vertica/messages/`, `vertica_python/datatypes.py`, `vertica_python/vertica/deserializer.py` and `vertica_python/vertica/connection.py`, at commit `1395e62dc714538401f5dce00cb2525b25c5495a` |
+| Upstream | <https://github.com/vertica/vertica-python> |
+| License | Apache-2.0. Copyright the vertica-python authors. |
+| Used in | `crates/postgres/src/proto.rs`, `auth.rs`, `conn.rs` and `types.rs` (docs/formats/vertica.md): the Vertica startup and its parameters, the authentication codes and the SHA-512 answer, the row description, the type ids, the binary escape format. Only these facts are used; no code is copied. |
+
 ## Rust crates used by the renderer
 
 `bicraft-render` uses tiny-skia (BSD-3-Clause), skrifa and read-fonts (MIT OR Apache-2.0),
@@ -336,18 +394,29 @@ deflated, into the binary. An inserted icon's SVG gets the chosen colour, stroke
 and a comment naming the icon and its licence. The French search words in
 `crates/lucide/src/fr.txt` are BIcraft's own. See `docs/formats/icons.md`.
 
+## Exasol's WebSocket API documentation (MIT, facts only)
+
+| | |
+|---|---|
+| Component | The protocol documentation `docs/WebsocketAPIV1.md`, `docs/WebsocketAPIV3.md` and the command pages `docs/commands/loginV3.md`, `executeV1.md`, `fetchV1.md`, `closeResultSetV1.md` and `disconnectV1.md`, read on 2026-12-13 (documentation only; the repository holds no driver code) |
+| Upstream | <https://github.com/exasol/websocket-api> |
+| License | MIT. Copyright Exasol AG. |
+| Used in | `crates/exasol/src/proto.rs`, `rsa.rs`, `conn.rs` and `types.rs` (docs/formats/exasol.md): the command and field names, the sign-in sequence and its RSA password encryption, the result-set and error shapes, the session attributes and the fetch size cap. Only these facts are used; no text or code is copied. |
+
 ## HTTPS client of the Databricks, Web and OData connectors, TLS of the SQL Server, PostgreSQL and MySQL connectors
 
 `crates/databricks`, `crates/webdata`, `crates/sqlserver`, `crates/postgres` and `crates/mysql` (which use
 `rustls`, `ring` and `webpki-roots` directly for TDS, PostgreSQL and MySQL encryption; `crates/postgres`
 also uses `ring` for SCRAM-SHA-256, `base64` and `md5` (MIT OR Apache-2.0) for its sign-in exchanges,
-`crates/mysql` `ring` for the SHA-1 and SHA-256 of its sign-in exchanges), and so the `bicraft-cli` binary, link these crates from
+`crates/mysql` `ring` for the SHA-1 and SHA-256 of its sign-in exchanges; `crates/exasol` `rustls`, `ring` and
+`webpki-roots` for its TLS and WebSocket key, `base64` and `num-bigint` (MIT OR Apache-2.0) for its RSA password
+encryption), and so the `bicraft-cli` binary, link these crates from
 crates.io, under their own permissive licences (no source was copied); `crates/webdata` also
 reads OData `$metadata` with `roxmltree` (MIT OR Apache-2.0), already linked for SVG:
 
 | Crate | Licence |
 |---|---|
-| `ureq`, `ureq-proto`, `rustls-pki-types`, `utf8-zero`, `percent-encoding`, `base64` | MIT OR Apache-2.0 |
+| `ureq`, `ureq-proto`, `rustls-pki-types`, `utf8-zero`, `percent-encoding`, `base64`, `num-bigint`, `num-integer`, `num-traits` | MIT OR Apache-2.0 |
 | `rustls` | Apache-2.0 OR ISC OR MIT |
 | `ring` | Apache-2.0 AND ISC |
 | `rustls-webpki`, `untrusted` | ISC |

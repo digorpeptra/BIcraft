@@ -1,7 +1,9 @@
 //! L0: the hardened `std` HTTP/1.1 plumbing shared by the live viewer (`bicraft-view`) and the
 //! MCP Streamable HTTP endpoint (`bicraft-mcp`).
 //!
-//! No async runtime and no dependency: one accept thread blocking on the [`TcpListener`], woken
+//! No async runtime, and no dependency but rustls (and its ring) for the optional TLS
+//! ([`TlsAcceptor`], with OCSP for client certificates, whose answers' dates jiff reads): one
+//! accept thread blocking on the [`TcpListener`], woken
 //! to stop by a connection of its own ([`accept_loop`]), one short-lived thread per connection
 //! under a global and a per-IP cap ([`Connections`]), and bounded parsing:
 //!
@@ -347,7 +349,7 @@ pub enum ReadError {
 /// Reads the request head within `limits`, and returns it with the bytes read past it (the start
 /// of a body). Headers named in `unique` may appear at most once.
 pub fn read_request(
-    stream: &mut TcpStream,
+    stream: &mut impl Transport,
     limits: &Limits,
     unique: &[&str],
 ) -> Result<(Head, Vec<u8>), ReadError> {
@@ -498,7 +500,7 @@ pub fn parse_head(head: &[u8], limits: &Limits, unique: &[&str]) -> Result<Head,
 /// The request body: the bytes read with the head, then the rest up to `length`, within
 /// `deadline`. More bytes than `length` already read is a 400 (pipelining is not supported).
 pub fn read_body(
-    stream: &mut TcpStream,
+    stream: &mut impl Transport,
     mut body: Vec<u8>,
     length: usize,
     deadline: Duration,
@@ -550,7 +552,7 @@ pub enum CopyError {
 /// read waits at most `limits.idle`, the whole body at most `limits.deadline`; `stop` is checked
 /// between chunks. Returns the number of bytes copied (`length`).
 pub fn copy_body(
-    stream: &mut TcpStream,
+    stream: &mut impl Transport,
     rest: &[u8],
     length: u64,
     limits: StreamLimits,
@@ -603,7 +605,7 @@ const DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// Half-closes, then discards a bounded amount of leftover input so the close does not turn into
 /// a reset that would destroy the response in flight.
-pub fn finish(mut stream: TcpStream) {
+pub fn finish(mut stream: impl Transport) {
     let _ = stream.flush();
     let _ = stream.shutdown(Shutdown::Write);
     if stream.set_read_timeout(Some(DRAIN_TIMEOUT)).is_err() {
@@ -639,6 +641,135 @@ pub fn peer_closed(stream: &TcpStream, wait: Duration) -> bool {
             e.kind(),
             io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
         ),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Connections
+
+/// What the request readers ([`read_request`], [`read_body`], [`copy_body`]) and [`finish`] need
+/// from a connection: a byte stream with timeouts and a half-close. A [`TcpStream`] is one, and so
+/// is a served [`Conn`].
+pub trait Transport: Read + Write {
+    /// Like [`TcpStream::set_read_timeout`].
+    fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()>;
+    /// Like [`TcpStream::set_write_timeout`].
+    fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()>;
+    /// Like [`TcpStream::shutdown`].
+    fn shutdown(&self, how: Shutdown) -> io::Result<()>;
+    /// Whether the peer has closed its side ([`peer_closed`]).
+    fn peer_closed(&self, wait: Duration) -> bool;
+}
+
+impl Transport for TcpStream {
+    fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        TcpStream::set_read_timeout(self, dur)
+    }
+
+    fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        TcpStream::set_write_timeout(self, dur)
+    }
+
+    fn shutdown(&self, how: Shutdown) -> io::Result<()> {
+        TcpStream::shutdown(self, how)
+    }
+
+    fn peer_closed(&self, wait: Duration) -> bool {
+        peer_closed(self, wait)
+    }
+}
+
+/// A connection accepted by a server: the one type its handlers read, write, time out, watch and
+/// close, whether it is plain TCP or TLS over TCP ([`TlsAcceptor::accept`]).
+pub struct Conn {
+    tcp: TcpStream,
+    /// The TLS session over `tcp`, shared with the handles [`Conn::try_clone`] gives.
+    tls: Option<tls::Session>,
+}
+
+impl std::fmt::Debug for Conn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Conn")
+            .field("tcp", &self.tcp)
+            .field("tls", &self.tls.is_some())
+            .finish()
+    }
+}
+
+impl Conn {
+    /// A plain-text connection.
+    pub fn plain(tcp: TcpStream) -> Conn {
+        Conn { tcp, tls: None }
+    }
+
+    /// Whether the connection is TLS.
+    pub fn is_tls(&self) -> bool {
+        self.tls.is_some()
+    }
+
+    /// The client certificate the TLS handshake verified (the leaf's DER bytes): `None` on a
+    /// plain connection, or when the client presented none.
+    pub fn client_certificate(&self) -> Option<Vec<u8>> {
+        self.tls.as_ref().and_then(tls::client_certificate)
+    }
+
+    /// A second handle on the same connection, for a thread that watches it ([`Transport::peer_closed`])
+    /// and writes to it while another thread owns the first.
+    pub fn try_clone(&self) -> io::Result<Conn> {
+        Ok(Conn {
+            tcp: self.tcp.try_clone()?,
+            tls: self.tls.clone(),
+        })
+    }
+}
+
+impl Read for Conn {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match &self.tls {
+            None => self.tcp.read(buf),
+            Some(s) => tls::read(&mut tls::lock(s), &mut self.tcp, buf),
+        }
+    }
+}
+
+impl Write for Conn {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match &self.tls {
+            None => self.tcp.write(buf),
+            Some(s) => tls::write(&mut tls::lock(s), &mut self.tcp, buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match &self.tls {
+            None => self.tcp.flush(),
+            Some(s) => tls::flush(&mut tls::lock(s), &mut self.tcp),
+        }
+    }
+}
+
+impl Transport for Conn {
+    fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        self.tcp.set_read_timeout(dur)
+    }
+
+    fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        self.tcp.set_write_timeout(dur)
+    }
+
+    /// On TLS, closing the write side first sends `close_notify`.
+    fn shutdown(&self, how: Shutdown) -> io::Result<()> {
+        if let (Some(s), Shutdown::Write) = (&self.tls, how) {
+            let _ = tls::close_notify(&mut tls::lock(s), &self.tcp);
+        }
+        self.tcp.shutdown(how)
+    }
+
+    fn peer_closed(&self, wait: Duration) -> bool {
+        match &self.tls {
+            None => peer_closed(&self.tcp, wait),
+            Some(s) => tls::peer_closed(s, &self.tcp, wait),
+        }
     }
 }
 
@@ -1199,5 +1330,16 @@ fn reject_busy(mut stream: TcpStream) {
     let _ = stream.shutdown(Shutdown::Both);
 }
 
+mod ocsp;
+mod tls;
+mod x509;
+#[doc(hidden)]
+pub use ocsp::check_answer;
+pub use ocsp::{CertStatus, MAX_CACHED, OCSP_TIMEOUT, OcspMode};
+pub use tls::{HANDSHAKE_TIMEOUT, PemError, TlsAcceptor};
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod ocsp_tests;

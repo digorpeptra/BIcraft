@@ -10,7 +10,7 @@ code: this lot is what the HTTP transport (`bicraft-cli serve`) relies on before
 |---|---|---|
 | How | `Session::new()` | `Session::server(ServerConfig::new(root)?)`, or `Session::from_env()` with `BICRAFT_SERVER_ROOT` set |
 | Paths | as given, relative to the process' current directory | relative to the workspace root, checked (below) |
-| Commands | all | `file.open_in_desktop` refused; the Databricks connector needs the network setting |
+| Commands | all | `file.open_in_desktop` refused; the Databricks connector needs the network setting; Python and R scripts (`allow_connectors: ["python"]`, `["r"]`) refused |
 | Who uses it | the CLI, `bicraft-cli mcp` (stdio), `bicraft-cli view` | `bicraft-cli serve` (one session per workspace, rooted at the workspace folder) |
 
 The CLI and the stdio MCP server still call `Session::new()`: their behaviour is unchanged. The
@@ -112,6 +112,7 @@ modules (`setup/doctor.rs`, `view_cmd.rs`) touch processes or sockets.
 | `file.open_in_desktop` | launches the OS handler (`explorer.exe`, `open`, `xdg-open`) | no | **denied** |
 | `model.refresh` | no | Databricks (HTTPS to the workspace host, presigned links with `external_links`) when `allow_connectors` names it | **network**: refused unless `BICRAFT_SERVER_NETWORK` / `allow_network` |
 | `model.refresh_schema` | no | the connectors `allow_connectors` names, for the queries' columns | **network**: refused unless `BICRAFT_SERVER_NETWORK` / `allow_network` |
+| any command taking `allow_connectors` | the user's Python or R when it names `python` or `r` (2026-12-13, G108) | no | those two families always refused (`scripting.rs`), whatever the network setting |
 | the 131 others | no | no | allowed (paths sandboxed where they take one) |
 
 The viewer's `POST /api/open-in-desktop` launches through `Session::desktop_target`; in server
@@ -260,11 +261,64 @@ Code: `crates/mcp/src/http/viewer.rs` ("Exports"), `crates/engine/src/export_dat
 `readers_export_data_and_pdf_from_their_own_view_within_the_policy`
 (`crates/mcp/tests/http_viewer.rs`).
 
-Not there: the server has no row-level security of its own (a reader's View as is the reader's
-choice, as in Desktop's View as, not an enforced role); the browser app (`…/view/app/`) still
-exports by writing into the workspace (`out`), so its exports are an editor's; Desktop's
-per-visual switch that turns Export data off is not documented in the public PBIR schemas or
-`docs/formats/`, so it is neither read nor written (the report-level `exportDataMode` is).
+A reader whose grant names model roles (`docs/auth.md`, "Model roles", since 2026-12-12) exports
+only the rows those roles keep, whatever View as it chooses (View as can only narrow them), and
+the file routes refuse it (403), so the saved file is never its download. Its browser app and
+viewer page show a banner saying how many model roles the server applies (2026-12-13; docs/auth.md
+"Model roles"), and `/metrics` counts the secured states those roles keep, summed over the
+server's sessions: `bicraft_secured_states` and `bicraft_secured_state_bytes` (gauges),
+`bicraft_secured_state_builds_total` and `bicraft_secured_state_evictions_total` (counters), in
+the metrics table of docs/kubernetes.md ("Observability"); with `--metrics-workspace-label` the
+states and their bytes also have a `workspace` series (`bicraft_workspace_secured_states`,
+`bicraft_workspace_secured_state_bytes`, 2026-12-13, 1024 workspaces at most), which add up to
+the process' totals.
+
+The browser app (`…/view/app/`, since 2026-12-12) exports through the same route, for readers
+and editors alike: its Export data dialog and File › Export › Export to PDF post the export to
+`api/interact` of the tab's view (the app page's view, or a workspace tab's document view), then
+fetch the offered file with the view's token and save it as a browser download
+(`Request::Export` in `apps/bicraft-web/src/web.rs`); no file name is asked and nothing is
+written into the workspace. Besides the page's `pages` (`"current"`, `"all"`), the app sends a
+1-based range (`"1-3, 5"`) or a list of page names, and `hidden`, `pdf_a` and `high_contrast`
+(booleans), as its Export to PDF offers them. A refusal (the report's export setting, a reader's
+access, a viewer started read-only) is said in the dialog in the window's language. Test
+`the_browser_apps_exports_reach_readers_as_downloads` and, for model roles,
+`a_readers_export_keeps_to_its_model_roles` (`crates/mcp/tests/http_viewer.rs`).
+
+The app's other File › Export tasks take the same route (since 2026-12-12), each a download for
+readers and editors alike, with nothing written into the workspace:
+
+| Action posted | Runs | File | A reader under model roles |
+|---|---|---|---|
+| `{action: "export_png", page, high_contrast?}` | `report.render` of that page under the view's state | `<page>.png` | allowed: drawn through its roles |
+| `{action: "print", pages?, page?, hidden?}` | `report.export_pdf`, as `export_pdf` | `.pdf`, which the app prints from a hidden frame (downloaded when it cannot) | allowed: drawn through its roles |
+| `{action: "document", format?: markdown\|html\|xlsx, include_usage?, include_hidden?, m_source?}` | `model.document` as one file | `model-documentation.md`, `.html`, `.xlsx` | refused |
+| `{action: "convert", format?: pbix\|pbit\|pbip-tmdl\|pbip-tmsl}` | the view's saved file opened in a private session and saved in that format under the server's temporary folder, read back and removed | `<file>.pbix`, `.pbit`, or `<file>.zip` (a project's folder) | refused |
+| `{action: "redact", data?}` | `file.redact` of the view's saved file in a session of its own, the copy written under the server's temporary folder, read back and removed | `<file>-redacted.pbix`, `.pbit`, or `<file>-redacted.zip` (a project's folder) | refused |
+
+The model documentation lists every object, role and row filter, and a converted or redacted
+copy holds the whole model and every row (a redaction replaces connection details and, with
+`data`, stored text values, not the objects or rows), so none can be reduced to what a reader's
+model roles show: a reader under model roles is refused all three, with the reason "model roles
+apply to you: …" (translated in the app), and only the PNG and the PDF, evaluated through its
+roles, are offered. A reader without model roles may already download the saved file, so a
+converted or redacted copy gives it nothing more; `Session::view_export_check` therefore lets
+readers run a view's Convert and Redact a copy (which take no path) and applies
+`Session::reader_check` to the rest. Their answers carry no path (Redact's is `file.redact`'s
+without `from` and `out`: what was replaced and the check of the copy's bytes), and their errors
+hide the temporary folder and the saved file's path. Save a copy as stays an editor's action in
+the workspace: it does not make a file to take away but writes the session's model and report,
+unsaved edits included, to a new workspace file that becomes the open one, so it has nothing to
+download. Tests `the_browser_apps_other_exports_reach_readers_as_downloads`,
+`the_browser_apps_redacted_copy_reaches_readers_as_a_download` and
+`a_reader_under_model_roles_gets_no_export_holding_what_its_roles_hide`, which reads the PDF's
+text through BIcraft's PDF reader (`bicraft_render::pdf_read`: content streams inflated, glyphs
+mapped through the fonts' `ToUnicode` tables, outline and structure titles decoded), since the
+raw bytes show none of the drawn text (`crates/mcp/tests/http_viewer.rs`).
+
+Not there: Desktop's per-visual switch that turns Export data off is not documented in the
+public PBIR schemas or `docs/formats/`, so it is neither read nor written (the report-level
+`exportDataMode` is).
 
 ## Caps (2026-12-11)
 
@@ -285,6 +339,42 @@ sets its cap, 120 s unless `--max-dax-timeout` says otherwise. Tests:
 `server_caps_on_dax_timeouts_and_batches` (`crates/mcp/tests/http_viewer.rs`, over real sockets) and
 `server_caps_and_limits` (`apps/bicraft-cli/src/serve_cmd.rs`: flags, the memory limit's sources and
 refusals).
+
+## Read-only servers (2026-12-12)
+
+`bicraft-cli serve --read-only` (`HttpConfig::read_only`) serves every workspace read-only, so
+several processes can serve the same folder at once (read replicas, docs/web-deployment.md,
+"Autoscaling"):
+
+- every caller is served as a reader (`State::served_access`): editors and owners too, and every
+  caller of a server without authentication. Their calls take the readers' path ([auth.md](auth.md),
+  "Roles"): a private `file.open`, reads from the in-memory read view of the saved file, never a
+  session holding edits. The startup log has a line saying so, and the viewer's snapshot says it
+  too (`view.role` `reader`, `view.read_only` with the reason, `view.limits.read_only: true`);
+  `POST …/view/api/session` answers `"access": "reader"`;
+- a model edit, a save or any other command a reader may not run is refused before anything runs,
+  with a message that starts `this server is read-only (bicraft-cli serve --read-only)`; the file
+  routes answer 403 to `PUT`, `POST` and `DELETE` with the same reason;
+- nothing is written under the root: no save, upload, deletion or extraction, no removal of an
+  earlier run's upload temp folders (`.bicraft-tmp`) at start or at the drain (another process may
+  be serving the folder), no recovery journal and no autosave (`--read-only` refuses
+  `--recovery-dir`, `BICRAFT_RECOVERY_DIR`, `--allow-autosave` and `--viewer-control`, which needs
+  editor access). Viewer logins stay in memory unless `--viewer-logins-dir` names a folder (outside
+  the root, as always);
+- the server takes no lock on the workspace's files. Reading them from several processes is safe:
+  a read view opens the saved file into memory. What sessions write besides goes outside the root,
+  per process: spill files and export temporaries under the process' temporary folder
+  (`TMPDIR`, `BICRAFT_SPILL_DIR`), the kept aggregations in the user's cache folder (each written
+  to a file named after the process id, then renamed into place).
+
+A file changed on disk by someone else (a writable server, a copy) is read again on the next
+acquisition: each read view compares the file's fingerprint (paths, sizes, modification times)
+with the one it was loaded from ([auth.md](auth.md), "Roles"). Test:
+`read_only_servers_share_a_folder_and_write_nothing` (`crates/mcp/tests/http_roles.rs`: two
+read-only servers, one with authentication and one without, on one folder answer the same summary,
+refuse edits, saves and uploads, and leave every file's size and modification time unchanged, an
+upload temp folder included). The Helm chart's `server.readOnly` and `replicaCount`
+([kubernetes.md](kubernetes.md), "Read replicas") run such servers as replicas.
 
 ## Left for later lots
 

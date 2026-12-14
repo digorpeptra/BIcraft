@@ -14,11 +14,19 @@ use serde_json::Value;
 pub(crate) fn column(name: &str, type_name: &str, type_text: &str) -> RemoteColumn {
     let upper = type_name.trim().to_ascii_uppercase();
     let text = type_text.trim().to_ascii_lowercase();
+    // the collation's name, without a qualifier (`system.builtin.utf8_binary`)
+    let collation = text
+        .split_once("collate")
+        .map(|(_, c)| c.trim().rsplit('.').next().unwrap_or_default().trim_matches('`'));
+    let string = matches!(upper.as_str(), "STRING" | "CHAR" | "VARCHAR");
+    // `UTF8_BINARY_RTRIM` compares bytes after dropping trailing spaces (`'a' = 'a '`), as SQL
+    // Server's `BIN2` does (Databricks, "Collation", *RTRIM*)
+    let padded_text = string && collation == Some("utf8_binary_rtrim");
     let (ty, comparable) = match upper.as_str() {
         "STRING" | "CHAR" | "VARCHAR" => {
-            // A collation other than the binary default (UTF8_LCASE, unicode_ci, …) changes
-            // what `=` means.
-            let binary = !text.contains("collate") || text.contains("utf8_binary");
+            // A collation other than the binary default (UTF8_LCASE, unicode_ci, a trimming
+            // one, …) changes what `=` means.
+            let binary = matches!(collation, None | Some("utf8_binary"));
             (RemoteType::Text, binary)
         }
         "BOOLEAN" => (RemoteType::Logical, true),
@@ -37,11 +45,15 @@ pub(crate) fn column(name: &str, type_name: &str, type_text: &str) -> RemoteColu
         // INTERVAL, ARRAY, MAP, STRUCT, VARIANT, …: their text (JSON for the complex types).
         _ => (RemoteType::Text, false),
     };
+    // a string under another collation compares exactly as itself under `UTF8_BINARY`, which an
+    // explicit `COLLATE` puts before the column's (Databricks, "Collation", *Collation precedence*)
+    let collated = string && !comparable && !padded_text;
     RemoteColumn {
         name: name.to_string(),
         ty,
         comparable,
-        padded_text: false,
+        padded_text,
+        binary_collation: collated.then_some("UTF8_BINARY"),
     }
 }
 
@@ -254,6 +266,30 @@ mod tests {
         assert_eq!(c("TIMESTAMP", "timestamp"), (RemoteType::DateTime, false));
         assert_eq!(c("ARRAY", "array<int>"), (RemoteType::Text, false));
         assert_eq!(c("NULL", "void"), (RemoteType::Any, false));
+        // a collated string groups under `UTF8_BINARY`; complex types' text has no collation
+        let binary = |n: &str, t: &str| column("c", n, t).binary_collation;
+        assert_eq!(binary("STRING", "string collate UTF8_LCASE"), Some("UTF8_BINARY"));
+        assert_eq!(binary("STRING", "string"), None);
+        assert_eq!(binary("ARRAY", "array<string collate UTF8_LCASE>"), None);
+        // only `UTF8_BINARY` itself is exact; its trimming variant ignores trailing spaces
+        // (padded, as the model stores text), the others group under `UTF8_BINARY`
+        let how = |t: &str| {
+            let c = column("c", "STRING", t);
+            (c.comparable, c.padded_text, c.binary_collation)
+        };
+        assert_eq!(
+            how("string collate SYSTEM.BUILTIN.UTF8_BINARY"),
+            (true, false, None)
+        );
+        assert_eq!(how("string collate UTF8_BINARY_RTRIM"), (false, true, None));
+        assert_eq!(
+            how("string collate UTF8_LCASE_RTRIM"),
+            (false, false, Some("UTF8_BINARY"))
+        );
+        assert_eq!(
+            how("string collate UNICODE_CI_AI"),
+            (false, false, Some("UTF8_BINARY"))
+        );
     }
 
     #[test]

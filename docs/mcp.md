@@ -201,7 +201,7 @@ Other editing commands, through `run_command` or `batch`:
 | `column.rename` | `{table, name, new_name, update_dax?}`: `column.set` with only a new name |
 | `column.set` / `column.add` properties | `sort_by_column?: "Column"\|null`, `is_available_in_mdx?`, `is_key?`, `data_category?` (see *Model properties*) |
 | `measure.add` / `measure.set` | `format_string_definition?: string\|null`: the dynamic format string; `data_category?: string\|null`: the measure's data category, as a column's (see *Model properties*) |
-| `model.set` | `{culture?, discourage_implicit_measures?: bool, source_query_culture?: string\|null, auto_date_time?: bool, force?}` |
+| `model.set` | `{culture?, discourage_implicit_measures?: bool, source_query_culture?: string\|null, auto_date_time?: bool, relationship_import?: bool, relationship_refresh?: bool, autodetect_relationships?: bool, parallel_loading?: integer, force?}` |
 | `model.set_annotation` | `{name, value: string\|null}`; also `table.set_annotation {table, name, value}`, `column.set_annotation {table, column, name, value}`, `measure.set_annotation {measure, table?, name, value}`. `null` removes; returns `previous` |
 | `column.remove_variation` | `{table, name, variation?, force?}`: removes a column's date variations (all by default), their relationships and the auto date tables (`LocalDateTable_…`) no other variation uses |
 | `column.remove` | `{table, name, force?}`: also removes the relationships that use it; on a calculated table the expression is rewritten to select the other columns (`expression_rewritten`) |
@@ -255,7 +255,7 @@ Other editing commands, through `run_command` or `batch`:
 | `report.render` | `{page?, out?, scale?, format?: "png", font_dirs?, system_fonts?, badges?, ui_language?, culture?, format_culture?, as_of?, text_dump?, lcd_text?, high_contrast?, fail_on_empty?, key_influencers?}`: read-only; pages to PNG without Power BI Desktop (every page without `page`; `out` a `.png` for one page, a folder or `name.png` → `name-<n>.png` for several; without `out` the PNGs come back as base64, which the MCP tools turn into image blocks). Fonts: the system's (Segoe UI…), `font_dirs`, `BICRAFT_FONT_DIRS`, then the bundled Selawik. `ui_language` (e.g. `fr-FR`) sets the language of the generated text for this call only (see `view.set_language`); `format_culture` the culture of numbers and dates (default the model's); `culture` only the model translation whose captions name fields (a culture without translations, or the model's own, draws the stored names and adds `warnings`; only a malformed name is refused); `as_of` the date `TODAY()`/`NOW()` return. `text_dump: true` also lists every drawn text run (string, font, px size, weight, colour, box in report pixels; with `out`, a `.json` beside each PNG) for the render oracle's text check. `lcd_text: true` draws upright text with subpixel (ClearType-like) antialiasing, as the app draws its pages on screens under 175 % (default grayscale; [render.md](render.md) "Subpixel text"). `high_contrast: true` draws the pages with the app's high-contrast palette (View › High-contrast colours: black page, white text, bright series colours; [render.md](render.md) "High contrast"); the file does not change. Result: `pages[]` with `visuals[]` = `{name, type, status, note, data, rows?, value_cells?, blank_cells?}` (`status` = what was drawn; `data` = what the evaluated dataset holds: `ok`, `no_rows`, `blank_values`, `partial_blank`, `not_bound`, `not_evaluated`; counts only with a dataset) and `visuals_without_data` (visuals whose `data` is `no_rows`, `blank_values` or `not_evaluated`); `fail_on_empty: true` returns an error naming them instead (see [render.md](render.md) "Data states"). `key_influencers: "estimate"` draws key influencers visuals from BIcraft's own estimate, badged, instead of the placeholder ([key-influencers.md](key-influencers.md)). Also `bicraft-cli render FILE [--page P] [--out F] [--lang TAG] [--culture NAME] [--format-culture NAME] [--as-of DATE] [--text-json] [--lcd-text] [--high-contrast] [--fail-on-empty] [--key-influencers estimate]` (exit 1 when a visual has no data, after writing). See [render.md](render.md) |
 | `report.export_pdf` | `{out, pages?: "all"\|"current"\|"2-4"\|name\|index\|[…], hidden?, title?, scale?, font_dirs?, system_fonts?, ui_language?, format_culture?, as_of?, pdf_ua?, pdf_a?, high_contrast?}`: report pages to one PDF file, as Desktop's Export to PDF: one PDF page per report page at its size (0.75 pt per report pixel), drawn as `report.render` draws it, shapes as vector paths, text as real text with embedded font subsets and a ToUnicode map (selectable, searchable), a bookmark per page and a tagged structure (a section per page and visual in reading order, paragraphs, a figure with the visual's alt text or a chart's title, table visuals as tables of header and data cells); `pdf_ua` (default true) identifies the file as PDF/UA-1 in its XMP metadata, `pdf_a` (default false) as PDF/A-2b with an sRGB output intent; a CFF face (`.otf`) is embedded whole; a face whose licence (`fsType`) forbids embedding is drawn as outlines with invisible searchable text. Every page not hidden by default; `hidden: true` adds hidden ones to `"all"` and ranges; pages named one by one are exported even when hidden. `out` is required and never empty (server mode: a workspace path). Result: `{path, bytes, title, pages: [{index, page, display_name, width_pt, height_pt, visuals, raster_parts}], fonts: [{name, embedded, glyphs}], conformance: {pdf_ua, pdf_a: "2b"\|null}, skipped_hidden, warnings?}`. Writes a file only: no revision, no undo step. Also `bicraft-cli export-pdf FILE [--out F.pdf] [--pages P] [--hidden]`, and the viewer page's Export to PDF ([view-snapshot.md](view-snapshot.md) "Exports"). A matrix is tagged as a table with spanning column headers and row headers per level. See [render.md](render.md) "PDF" `high_contrast: true` draws the pages with the high-contrast palette, as `report.render {high_contrast}` (black page, white text, bright series colours; the file does not change; `bicraft-cli export-pdf --high-contrast`). |
 | `report.print` | `{pages?, hidden?, title?, out?, dry_run?, ui_language?}`: the pages as `report.export_pdf` writes them, to `out` (default `bicraft-print/<title>.pdf` in the temporary folder; required in server mode), then handed to the OS's default application for `.pdf` files to print (`explorer.exe`, `open` or `xdg-open`, no shell); nothing is opened in server mode or with `dry_run: true`. Result: `report.export_pdf`'s and `{opened}`. See [render.md](render.md) "Print" |
-| `visual.export_data` | `{visual, page?, out, format?: "csv"\|"xlsx", kind?: "summarized"\|"underlying"\|"current_layout"}`: a visual's data to a file, as its More options › Export data. Summarized (default): the visual's fields in their order, aggregated as the visual aggregates them, every hierarchy level, under its filters, slicers and cross-filters. Underlying: aggregated columns grouped instead, then flattened as Microsoft Learn describes the underlying export (BIcraft's reading): the other visible columns of each table that holds an aggregated column or a measure of the visual, and the visible measures of each table that holds one of its measures, a row per distinct combination, measures on each row; only when the report allows it. Current layout (XLSX only): the summarized data in the visual's shape, a matrix with column fields as a cross table (a header row per column field, each label merged over its values, then the row fields' and values' names, a row per row key), other visuals as the summarized table; at most 150,000 cells of values, no subtotals. At most 30,000 rows to CSV and 150,000 to XLSX (Power BI's limits; past them the first rows, `truncated: true` and a warning). A visual of columns only (no measure or aggregation, no measure filter, visual calculation or "Show value as") is read for its first rows in its order while the rows stream by, without grouping the others, at any table size; `total_rows` is then null past 2,000,000 distinct rows, which are not counted further. A visual with measures or aggregations that the row-by-row evaluator computes, all over one table (sums, counts, averages and the like of columns, iterators over the table such as `SUMX(Ventes, Ventes[Quantite] * Ventes[Montant])` or `SUMX(FILTER(Ventes, a predicate on its columns), …)`, `COUNTROWS` of that table or of a `FILTER`ed one, `CALCULATE` with filter arguments on the table's own columns — a constant comparison, an `IN` list, `KEEPFILTERS` — `RELATED` of a many-to-one related table's column in an iterator's expression, `IF`, `SWITCH`, `COALESCE`, `ISBLANK` and comparisons of numbers over a group's aggregated values, and arithmetic on those), past the 20,000 combinations the general evaluator takes, is read the same way when its order is that of its columns: its groups in that order, aggregated only until the first rows are made, at any table size, `total_rows` null when rows are left out; such values over several tables (a fact and its dimension, grouped by columns all of them reach) are read that way too, each table's rows streamed in turn. In an order of a measure, every group of values over one table is aggregated keeping only its key and accumulators (up to 8,000,000 groups) and the first rows are kept, `total_rows` counted. A value that is not blank where its aggregations are (`COALESCE(SUM(…), 0)`) is read this way only when its table holds every grouping column and no relationship ends on it; otherwise the general evaluator answers. Other measures (time intelligence, a `CALCULATE` filter on a grouping column, `IF` inside an iterator, text results…), past the 20,000 combinations, when the order is that of the grouping columns: each table's groups are found in that order while its rows stream by, a batch at a time, crossed table by table, and only those are evaluated by the general evaluator until the first rows are made (`total_rows` null when rows are left out); values that sort as equal (a sort-by column with repeated keys) keep the order the visual shows. An order that comes back to a table after another table's column (`Ventes[Date]`, `Produit[Produit]`, then `Ventes[ClientKey]`) walks that table's later columns within the values its earlier ones picked, when no grouping column's values tie. Sorted by a value the row-by-row evaluator computes, then by the grouping columns, that evaluator gives every group's value and only the first groups are evaluated in full, the groups whose value is blank first (ascending) or last (descending); ascending, with up to 2,000,000 groups that have a value, only the groups whose value is blank are evaluated to find them, and `total_rows` is counted. The groups evaluated are known before they are, so the storage engine's grouped scans keep only theirs (30,000 customers of 1,000,000 rather than every one). The export stops evaluating at its time budget (120 s) and writes the rows made, `truncated: true` and a warning. Past the 20,000 combinations, such measures in an order that interleaves several tables' columns whose values tie, or sorted by a value the row-by-row evaluator cannot compute or by a second value, are refused (an order of a value needs every group's value). CSV: UTF-8 with a BOM, CRLF, RFC 4180 quoting, a `'` before text starting with `=`, `+`, `-`, `@`. XLSX: one sheet `Data`, numbers as numbers, dates as dates, and a first row `Applied filters: …` naming the filters, slicers and selection that apply to the visual, in BIcraft's words (none when nothing applies; CSV files have no such row). Refused when the report's `exportDataMode` forbids it. Result: `{path, bytes, format, kind, page, visual, columns, rows, total_rows, limit, truncated, export_data_mode, applied_filters, warnings?}`. The viewer page of `bicraft-cli view` runs it from a visual's More options (⋯) ([view-snapshot.md](view-snapshot.md) "Exports") |
+| `visual.export_data` | `{visual, page?, out, format?: "csv"\|"xlsx", kind?: "summarized"\|"underlying"\|"current_layout", format_culture?}`: a visual's data to a file, as its More options › Export data. Summarized (default): the visual's fields in their order, aggregated as the visual aggregates them, every hierarchy level, under its filters, slicers and cross-filters. Underlying: aggregated columns grouped instead, then flattened as Microsoft Learn describes the underlying export (BIcraft's reading): the other visible columns of each table that holds an aggregated column or a measure of the visual, and the visible measures of each table that holds one of its measures, a row per distinct combination, measures on each row; only when the report allows it. Current layout (XLSX only): the summarized data in the visual's shape, a matrix with column fields as a cross table (a header row per column field, each label merged over its values, then the row fields' and values' names, a row per row key), other visuals as the summarized table; at most 150,000 cells of values, no subtotals. At most 30,000 rows to CSV and 150,000 to XLSX (Power BI's limits; past them the first rows, `truncated: true` and a warning). A visual of columns only (no measure or aggregation, no measure filter, visual calculation or "Show value as") is read for its first rows in its order while the rows stream by, without grouping the others, at any table size; `total_rows` is then null past 2,000,000 distinct rows, which are not counted further. A visual with measures or aggregations that the row-by-row evaluator computes, all over one table (sums, counts, averages and the like of columns, iterators over the table such as `SUMX(Ventes, Ventes[Quantite] * Ventes[Montant])` or `SUMX(FILTER(Ventes, a predicate on its columns), …)`, `COUNTROWS` of that table or of a `FILTER`ed one, `CALCULATE` with filter arguments on the table's own columns — a constant comparison, an `IN` list, `KEEPFILTERS` — `RELATED` of a many-to-one related table's column in an iterator's expression, `IF`, `SWITCH`, `COALESCE`, `ISBLANK` and comparisons of numbers over a group's aggregated values, and arithmetic on those), past the 20,000 combinations the general evaluator takes, is read the same way when its order is that of its columns: its groups in that order, aggregated only until the first rows are made, at any table size, `total_rows` null when rows are left out; such values over several tables (a fact and its dimension, grouped by columns all of them reach) are read that way too, each table's rows streamed in turn. In an order of a measure, every group of values over one table is aggregated keeping only its key and accumulators (up to 8,000,000 groups) and the first rows are kept, `total_rows` counted. A value that is not blank where its aggregations are (`COALESCE(SUM(…), 0)`) is read this way only when its table holds every grouping column and no relationship ends on it; otherwise the general evaluator answers. Other measures (time intelligence, a `CALCULATE` filter on a grouping column, `IF` inside an iterator, text results…), past the 20,000 combinations, when the order is that of the grouping columns: each table's groups are found in that order while its rows stream by, a batch at a time, crossed table by table, and only those are evaluated by the general evaluator until the first rows are made (`total_rows` null when rows are left out); values that sort as equal (a sort-by column with repeated keys) keep the order the visual shows. An order that comes back to a table after another table's column (`Ventes[Date]`, `Produit[Produit]`, then `Ventes[ClientKey]`) walks that table's later columns within the values its earlier ones picked, when no grouping column's values tie. Sorted by a value the row-by-row evaluator computes, then by the grouping columns, that evaluator gives every group's value and only the first groups are evaluated in full, the groups whose value is blank first (ascending) or last (descending); ascending, with up to 2,000,000 groups that have a value, only the groups whose value is blank are evaluated to find them, and `total_rows` is counted. The groups evaluated are known before they are, so the storage engine's grouped scans keep only theirs (30,000 customers of 1,000,000 rather than every one). The export stops evaluating at its time budget (120 s) and writes the rows made, `truncated: true` and a warning. Past the 20,000 combinations, such measures in an order that interleaves several tables' columns whose values tie, or sorted by a value the row-by-row evaluator cannot compute or by a second value, are refused (an order of a value needs every group's value). CSV, as Power BI Desktop 2.160 writes it ([formats/export-data.md](formats/export-data.md)): UTF-8 with a BOM, CRLF, RFC 4180 quoting, a `'` before text starting with `=`, `+`, `-`, `@`, `true`/`false`, dates and date-times as `yyyy-mm-dd hh:mm:ss` whatever their format string, a number with a format string formatted by it without group separators in `format_culture` (default the model's culture; Desktop uses its display culture), one without as its exact text with a `.`. XLSX: one sheet `Data`, numbers as numbers, dates as dates, and a first row `Applied filters: …` naming the filters, slicers and selection that apply to the visual, in BIcraft's words (none when nothing applies; CSV files have no such row). Refused when the report's `exportDataMode` forbids it. Result: `{path, bytes, format, kind, page, visual, columns, rows, total_rows, limit, truncated, export_data_mode, applied_filters, warnings?}`. The viewer page of `bicraft-cli view` runs it from a visual's More options (⋯) ([view-snapshot.md](view-snapshot.md) "Exports") |
 | `report.custom_visuals` | `{}`: read-only; embedded custom visuals (`CustomVisuals/<guid>/` files with their `report.json` package: name, version, API version, data roles, files, issues), AppSource (`publicCustomVisuals`) and organization visuals, each with the visuals that use it; `bicraft`: BIcraft's own visuals (name, guid, version, `embedded`, `embedded_version`, `current`, roles, `used_by`), which `visual.add` and `visual.set_type` take by name and embed on first use, and whose unused packages a save drops (docs/community-visuals.md "Built in by default") |
 | `visual.import_custom` | `{path \| data}`: imports a `.pbiviz` (at most 32 MB, read as hostile input: capped sizes and entries, ZIP-bomb guard, plain names only) into `CustomVisuals/<guid>/` with its `CustomVisual` resource package; the same guid replaces it; PBIR reports only. Its JavaScript is never run: the visual is drawn as a placeholder with its icon and name (docs/formats/pbiviz.md) |
 | `visual.remove_custom` | `{name, force?}`: removes a custom visual's package, files and AppSource reference; refused while visuals use it unless `force` (they stay as placeholders) |
@@ -425,6 +425,12 @@ way for both; where the rows go differs (*On a PBIX* below):
   the process (the MCP server's, the CLI's); the CLI asks for it, masked, when the variable is
   unset on an interactive console. No command-line option takes a token. It is read when the
   first request is made and never written, logged or returned.
+- **Scripts.** `allow_connectors: ["python"]` or `["r"]` lets the evaluation run `Python.Execute`
+  or `R.Execute` with the user's own interpreter (`BICRAFT_PYTHON_HOME`, `BICRAFT_R_HOME`, else
+  the PATH; [formats/scripts.md](formats/scripts.md)), for `model.refresh` and every command that
+  takes `allow_connectors`. It is never inferred from the query (`query.folding`'s and
+  `query.steps`' `connectors` never list it, so the editor never allows it unasked) and always
+  refused in server mode.
 - **Snowflake.** `allow_connectors: ["snowflake"]` runs `Snowflake.Databases(server, warehouse
   [, [Role = …]])` through Snowflake's SQL API on `https://<account>.snowflakecomputing.com` only,
   with a programmatic access token `source.credentials {kind: "snowflake", server, token}` keeps
@@ -442,6 +448,20 @@ way for both; where the rows go differs (*On a PBIX* below):
   `BICRAFT_MYSQL_USER` and `BICRAFT_MYSQL_PASSWORD`; `source.navigate {kind: "mysql"}` lists its
   tables and views; the password is never written, logged or returned
   ([formats/mysql.md](formats/mysql.md)).
+- **Azure Database for PostgreSQL and for MySQL.** The same connectors run
+  `AzurePostgreSQL.Database(server, database)` and `AzureDatabaseForMySQL.Database(server,
+  database)` (with `allow_connectors: ["postgresql"]` and `["mysql"]`, the same credentials),
+  over TLS only: an Azure server is refused before connecting when `BICRAFT_POSTGRESQL_ENCRYPT=0`
+  or `BICRAFT_MYSQL_ENCRYPT=0` turned TLS off; `source.navigate {kind: "azure_postgresql" |
+  "azure_mysql"}` lists their tables and views over those functions. Azure SQL, Synapse and SQL
+  Managed Instance are `Sql.Database` (kind `sqlserver`). Tested against fake servers only
+  ([formats/data-sources.md](formats/data-sources.md), *Azure Database for PostgreSQL*).
+- **Amazon Redshift.** The PostgreSQL connector also runs `AmazonRedshift.Database(server,
+  database [, [Implementation = "2.0", BatchSize = …]])` (`allow_connectors: ["postgresql"]`, the
+  same credentials), over TLS only, port 5439 by default, navigated by schema then table
+  (`Name`), its folded queries in Redshift's SQL; `source.navigate {kind: "amazon_redshift"}`
+  lists its tables and views. Tested against the fake PostgreSQL server only
+  ([formats/data-sources.md](formats/data-sources.md), *Amazon Redshift*).
 - **IBM Db2.** `allow_connectors: ["db2"]` runs `DB2.Database(server, database [, [Query = …,
   PackageCollection = …]])` over DRDA, always inside TLS (the server's TLS port, 50000 by
   default), with the user id and password `source.credentials {kind: "db2"}` holds for the
@@ -449,6 +469,77 @@ way for both; where the rows go differs (*On a PBIX* below):
   `source.navigate {kind: "db2"}` lists its tables and views; the password is never written,
   logged or returned. Tested against a fake DRDA server only, never a real Db2 server
   ([formats/db2.md](formats/db2.md)).
+- **MariaDB.** `allow_connectors: ["mariadb"]` runs `MariaDB.Contents(server[;database] [,
+  database [, CreateNavigationProperties]])` over the MySQL connector's client (its TLS settings),
+  with the user and password `source.credentials {kind: "mariadb"}` holds or, without one,
+  `BICRAFT_MARIADB_USER` and `BICRAFT_MARIADB_PASSWORD`; `source.navigate {kind: "mariadb",
+  server, database?}` lists every database's tables and views (`Name`/`Kind` steps) or one
+  database's; folded queries and DirectQuery's grouped query are MySQL's. Tested against the fake
+  MySQL server's MariaDB mode only, never a real MariaDB server
+  ([formats/mysql.md](formats/mysql.md) *MariaDB*).
+- **Vertica.** `allow_connectors: ["vertica"]` runs `Vertica.Database(server, database [,
+  [ConnectionTimeout, CommandTimeout]])` over the PostgreSQL connector's client in its Vertica mode
+  (its TLS settings; default port 5433), with the user and password `source.credentials {kind:
+  "vertica"}` holds or, without one, `BICRAFT_VERTICA_USER` and `BICRAFT_VERTICA_PASSWORD`;
+  `source.navigate {kind: "vertica", server, database}` lists each schema's tables and views
+  (`Name`/`Kind` steps); folded queries and DirectQuery's grouped query are written in Vertica's
+  SQL (sorts not folded); `Value.NativeQuery` is refused. Tested against the fake PostgreSQL
+  server's Vertica mode only, never a real Vertica server ([formats/vertica.md](formats/vertica.md)).
+- **ClickHouse.** `allow_connectors: ["clickhouse"]` runs `ClickHouse.Database(server, port [,
+  database [, options]])` over ClickHouse's HTTP interface (HTTPS unless `SSLMode=disable` or
+  `BICRAFT_CLICKHOUSE_ENCRYPT=0`; default port 8443), with the user and password
+  `source.credentials {kind: "clickhouse"}` holds or, without one, `BICRAFT_CLICKHOUSE_USER` and
+  `BICRAFT_CLICKHOUSE_PASSWORD`; `source.navigate {kind: "clickhouse", server, port?, database?}`
+  lists every database's tables and views (`Name`/`Kind` steps) or one database's; folded queries
+  and DirectQuery's grouped query are written in ClickHouse's SQL (a rounded product is refused);
+  `Value.NativeQuery` is refused. Tested against a fake HTTP server only, never a real ClickHouse
+  server ([formats/clickhouse.md](formats/clickhouse.md)).
+- **IBM Informix.** `allow_connectors: ["informix"]` runs `Informix.Database(server, database [,
+  [Query = …]])` over the Db2 connector's DRDA client, inside TLS on the server's DRDA port (the
+  server text must name it), with the user id and password `source.credentials {kind:
+  "informix"}` holds or, without one, `BICRAFT_INFORMIX_USER` and `BICRAFT_INFORMIX_PASSWORD`;
+  `source.navigate {kind: "informix"}` lists the tables and views of `systables`; folded queries
+  and DirectQuery's grouped query are written in Informix's SQL. Tested against the fake DRDA
+  server's Informix mode only, never a real Informix server
+  ([formats/db2.md](formats/db2.md) *IBM Informix*).
+- **SAP HANA.** `allow_connectors: ["saphana"]` runs `SapHana.Database(server [, [Query = …,
+  CommandTimeout = …, ConnectionTimeout = …]])` over SAP HANA's SQL Command Network Protocol,
+  inside TLS (port 30015 by default; never without TLS for a `*.hanacloud.ondemand.com` host),
+  signing in with SCRAM and the user and password `source.credentials {kind: "saphana"}` holds
+  for the session or, without one, `BICRAFT_SAPHANA_USER` and `BICRAFT_SAPHANA_PASSWORD`;
+  `source.navigate {kind: "saphana"}` (a server, no database) lists its tables and views by
+  schema; the password is never written, logged or returned. Tested against a fake server only,
+  never a real SAP HANA server ([formats/hana.md](formats/hana.md)).
+- **Exasol.** `allow_connectors: ["exasol"]` runs `Exasol.Database(server, encrypted)` over
+  Exasol's JSON API on a WebSocket (port 8563 by default; TLS when `encrypted` is `"Yes"`, a
+  `host/FINGERPRINT` pinning the certificate), signing in with the user and password
+  `source.credentials {kind: "exasol"}` holds for the session or, without one,
+  `BICRAFT_EXASOL_USER` and `BICRAFT_EXASOL_PASSWORD` (the password encrypted with the server's
+  RSA key); `source.navigate {kind: "exasol", server, encrypted?: bool}` (default `true`) lists
+  the schemas, then each schema's tables and views; the password is never written, logged or
+  returned. Tested against a fake server only, never a real Exasol server
+  ([formats/exasol.md](formats/exasol.md)).
+- **Spark and Impala.** `allow_connectors: ["spark"]` runs `ApacheSpark.Tables(server, protocol
+  [, options])` and `["impala"]` runs `Impala.Database(server [, options])` over HiveServer2's
+  Thrift protocol: on TCP inside TLS with SASL `PLAIN` (Spark port 10000, Impala 21050), or for
+  `SparkProtocol.HTTP` (2; `SparkProtocol.Standard` is 0) over HTTPS with basic authentication;
+  the user and password come from `source.credentials {kind: "spark" | "impala"}` for the
+  session (Impala also `authentication: "anonymous"`) or, without one, `BICRAFT_SPARK_USER` /
+  `_PASSWORD` and `BICRAFT_IMPALA_USER` / `_PASSWORD`. `source.navigate {kind: "spark", server,
+  protocol?: "standard" | "http"}` lists every table as `schema.table`, `{kind: "impala",
+  server}` each database's tables as `database.table`; the password is never written, logged or
+  returned. Tested against a fake HiveServer2 server only, never a real cluster
+  ([formats/hiveserver2.md](formats/hiveserver2.md)).
+- **Hive LLAP.** `allow_connectors: ["hivellap"]` runs `ApacheHiveLLAP.Database(server, database,
+  thriftTransport [, options])` (`HiveProtocol.Standard`, 1: TCP with SASL `PLAIN` inside TLS, port
+  10500; `HiveProtocol.HTTP`, 2: HTTPS with
+  basic authentication, port 10501) and `["azurehivellap"]` runs `AzureHiveLLAP.Database(server,
+  database [, options])` (an HDInsight cluster over HTTPS, port 443, path `/hive2`), with the
+  user and password of `source.credentials {kind: "hivellap" | "azurehivellap"}` or, without
+  one, `BICRAFT_HIVELLAP_USER` / `_PASSWORD` and `BICRAFT_AZUREHIVELLAP_USER` / `_PASSWORD`.
+  `source.navigate {kind: "hivellap", server, database, protocol?: "standard" | "http"}` and
+  `{kind: "azurehivellap", server, database}` list the database's tables and views. Tested
+  against a fake HiveServer2 server only ([formats/hiveserver2.md](formats/hiveserver2.md)).
 - Calculated tables and columns are then evaluated by BIcraft's DAX evaluator (PBIP:
   `not_computed` lists the ones it cannot evaluate; PBIX: nothing is written then).
 - **A failing query.** Nothing is refreshed, and the error names every import table that failed,
@@ -500,22 +591,44 @@ so Desktop (and every other reader) opens the file with the new data:
   `backup: true` (`--backup`) keeps the previous file as `<name>.bak`.
 - **Unsaved edits.** Refused while the model has unsaved edits; `force: true` refreshes the file's
   saved model and keeps the edits unsaved (a later `file.save` writes them over the refreshed
-  file). A PBIT holds no data and a thin report has no `DataModel`: both are refused.
+  file). Data load options changed by `model.set` (relationship options, `parallel_loading`) and
+  nothing else are not refused: the refresh applies them, as Desktop applies them at the next
+  refresh, says so in `warnings`, and leaves them unsaved until `file.save` writes them. A PBIT
+  holds no data and a thin report has no `DataModel`: both are refused.
 - **Who may.** An editor (a read-only role is refused, as for any edit); in server mode the file
   is the workspace's and the per-file check of `file.save` applies: a refresh over a file another
   session saved or refreshed since this one read it is refused with `file_conflict`, and a
   refresh is a new revision of the file for the other sessions ("Document views").
+- **Parallel loading.** The import tables load up to the model's `maxParallelismPerRefresh` at
+  once (`model.set {parallel_loading}`, as for a project; one at a time while a connector logs its
+  statements), `parallel_loads` in the result; their results and errors keep the model's order,
+  so the file written is the one a serial refresh writes, byte for byte, and a panic while a table
+  loads is that table's error.
+- **Relationships on load.** `relationship_import` and `relationship_refresh` (the file's `Settings`
+  part, as opened or changed by `model.set`) apply as on a project. A PBIX lists no earlier
+  loads, so the tables loaded for the first time (`new_tables`) are those the file held no rows
+  for (written without rows with `empty_tables`, or never loaded). The relationships imported, moved or deleted are
+  written into the file with the rows (a table written again stores its key column as a
+  relationship needs), so they leave nothing to save; one whose two tables are not both refreshed is
+  passed over with why. They are recorded in the model's `BIcraft_SourceRelationships`
+  annotation, so a later refresh updates or deletes only them (`source_relationships`).
+  `autodetect_relationships` is not applied to a PBIX (a warning says so): Autodetect needs the
+  loaded rows, and a relationship added after the refresh may be refused by `file.save` when its
+  "one" column is not stored for it.
 - **Memory.** The `DataModel` part, its decompressed backup and each refreshed table's rows (as
   they load) are reserved against the process' memory limit (`BICRAFT_MEMORY_LIMIT`,
-  [beyond-ram.md](beyond-ram.md)): what does not fit is refused before anything is written. The
+  [beyond-ram.md](beyond-ram.md)): what does not fit is refused before anything is written. Tables
+  loading at once reserve in one shared budget, under a lock, so the total stays within the
+  limit; a table that would exceed it fails alone with its reason while the others still load. The
   other tables' data is never decoded. A CSV source is read region by region and each column
   kept coded (its distinct values and a 4-byte code a row) until it is encoded, not as one value
   per cell; at most 1,999,999,997 rows per table (the format's limit, one distinct row number a
   row).
 - **Result.** `{path, format: "pbix", refreshed_at, tables: [{table, origin: "m"|"dax"|"stored",
-  rows, columns, partitions, ms}], kept, skipped: [{table, reason}], stale: [{table, column,
-  reason}], connectors, statements, bytes, previous_bytes, backup, verified, phases_ms: {load,
-  encode, write_verify}, elapsed_ms, warnings}`. The app shows it in the answer window: a line
+  rows, columns, partitions, ms}], kept, new_tables, parallel_loads, skipped: [{table, reason}],
+  stale: [{table, column, reason}], connectors, statements, bytes, previous_bytes, backup,
+  verified, phases_ms: {load, encode, write_verify}, elapsed_ms, warnings,
+  source_relationships?}`. The app shows it in the answer window: a line
   (tables refreshed, kept, time) and the per-table grid, with a spinner while it runs.
 
 ```bash
@@ -1516,6 +1629,20 @@ all-or-nothing (a `measure.add` whose format string is refused adds no measure).
   removes every auto date table, its relationships and the variations pointing to it
   (`removed`), refused while DAX uses one unless `force`
   ([formats/dax-functions.md](formats/dax-functions.md#auto-datetime-applied-g106)).
+  `relationship_import`, `relationship_refresh` and `autodetect_relationships` (Data load's
+  relationship options) set the editor settings a PBIP keeps in `.pbi/editorSettings.json` (a
+  PBIX in its `Settings` part), applied by `model.refresh` on a project or a PBIX (Autodetect on
+  a project only; on a PBIX, changed and not yet saved, they are applied by the next refresh
+  without refusing it for unsaved edits, and stay unsaved until `file.save`):
+  `relationship_import` makes the sources' foreign keys among the tables it loads for the first
+  time relationships, `relationship_refresh` makes later refreshes update or delete the ones
+  imported so (`source_relationships`), `autodetect_relationships` adds the relationships
+  Autodetect finds for the tables it loads for the first time (`new_tables`, `autodetected`).
+  `parallel_loading` (0 for BIcraft's default, 1 for one table at a time, up to 64) is how many
+  import tables a refresh loads at once, kept in the model's `maxParallelismPerRefresh`;
+  1 also turns `parallelQueryLoading` off in the editor settings (a PBIX's
+  `ReportSettings.IsParallelQueryLoadingEnabled`), as Desktop writes "One"
+  ([formats/pbip.md](formats/pbip.md#editor-settings-pbieditorsettingsjson-g106)).
 - **Date variations.** Desktop's auto date/time gives each date column a variation that points
   through a relationship to a hidden `LocalDateTable_<guid>`. `column.remove_variation` removes a
   column's variations, their relationships and the auto date tables no other variation uses,
@@ -1560,8 +1687,10 @@ are refused with the reason, except the Databricks and SQL Server ones where a c
 What Home › Get data and Home › Enter data do in the app, as commands (`run_command`):
 
 - **`source.navigate {path, kind?, delimiter?, data_root?, detect_types?}`** (read): lists the
-  items of a local Excel workbook, text/CSV file, JSON file or folder (`kind`: `excel`, `csv`,
-  `json`, `folder`, else from the extension) with the M query of each:
+  items of a local Excel workbook, text/CSV file, JSON file, XML file, Parquet file, Access
+  database or folder (`kind`: `excel`, `csv`, `json`, `xml`, `parquet`, `access`, `folder`, else
+  from the extension; `access` lists the tables and saved queries of a `.accdb` or `.mdb` file,
+  [formats/access.md](formats/access.md) "Get data") with the M query of each:
   `{kind, path, data_root, items: [{name, kind, m, hidden, error?}], truncated}`. The query
   reads files only under `data_root`: the one given, else the session's root when the path is
   under it, else the file's folder (the folder itself for `folder`). In server mode the paths
@@ -1853,7 +1982,7 @@ the model, as the editor's steps stay in the editor until Close & Apply.
   frequent `values` come back too. Error values are counted per column by BIcraft's evaluator
   (they load as blanks elsewhere); which statistics Desktop shows for each type was not compared.
   With `full: true`, a CSV or Parquet query the fast paths read, or a connector's folded query
-  (PostgreSQL, MySQL, Db2, Databricks, Snowflake, SQL Server), is streamed: its rows are counted
+  (PostgreSQL, MySQL, Db2, SAP HANA, Databricks, Snowflake, SQL Server), is streamed: its rows are counted
   chunk by chunk as the source sends them and never held, whatever their number (what is kept
   is each column's distinct values and their counts); another query is evaluated whole under the
   evaluator's caps ([data-sources.md](formats/data-sources.md), *Fast CSV loading* and
@@ -2646,6 +2775,10 @@ imported one:
 
 Rules:
 
+- **A new report** (`report.new`, `project.new`) references the base theme Desktop 2.160.1233.0
+  gives a new blank report, `Fluent2-CY26SU11`, by name only: its file is Desktop's and is not
+  embedded, and Desktop draws the report with that theme all the same
+  ([formats/pbip.md](formats/pbip.md#base-theme-of-a-new-report-2026-12-13)).
 - **Targeted edits** (`set_colors`, `set_text_classes`, `set_visual_style`) change the custom theme,
   creating it when the report has none. A new custom theme is named `Custom theme` and starts from
   the embedded base theme's `dataColors`, `background`, `foreground`, `tableAccent` and sentiment

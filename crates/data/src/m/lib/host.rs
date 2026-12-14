@@ -64,7 +64,7 @@ fn get_relationships(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let mut names = Vec::new();
     for row in &t.rows {
         match row.get(i).cloned().unwrap_or(Value::Null).check()? {
-            Value::Null | Value::Table(_) => {}
+            Value::Null | Value::Table(_) | Value::Lazy(_) => {}
             Value::Remote(r) => {
                 let name = match name_at.and_then(|n| row.get(n)) {
                     Some(Value::Text(n)) => n.to_string(),

@@ -361,8 +361,11 @@ pub fn call_cycle(model: &SemanticModel, name: &str, expression: &str) -> Option
 // ---------------------------------------------------------------------------------------------
 
 /// Checks a call of the model function `name`: the argument count, and the argument kinds the
-/// type hints rule out (a table for a scalar, a literal for a table or a reference, a measure
-/// for a column reference…). Arguments of untyped (`AnyVal`) parameters are not checked.
+/// type hints rule out (a table for a scalar, a scalar for a table). A reference parameter
+/// (`ColumnRef`, `MeasureRef`, `TableRef`, `CalendarRef`, `AnyRef`) takes a reference of its kind
+/// written as such, never an expression: its argument is inlined into the body as written.
+/// Arguments of untyped (`AnyVal`) parameters, variables and names that do not resolve (reported
+/// by the binder) are not checked.
 pub(crate) fn check_call(
     names: Names<'_>,
     name: &str,
@@ -420,9 +423,30 @@ enum Arg {
     Scalar,
     Table,
     TableName,
+    Calendar,
     Column,
     Measure,
+    /// An expression (a call, `VAR … RETURN`, a row) whose shape the syntax does not tell: never
+    /// a reference.
+    Expression,
+    /// A variable or a name that does not resolve.
     Unknown,
+}
+
+impl Arg {
+    fn what(self) -> &'static str {
+        match self {
+            Arg::Literal => "a value",
+            Arg::Scalar => "a scalar expression",
+            Arg::Table => "a table expression",
+            Arg::TableName => "a table",
+            Arg::Calendar => "a calendar",
+            Arg::Column => "a column",
+            Arg::Measure => "a measure",
+            Arg::Expression => "an expression",
+            Arg::Unknown => "an unresolved name",
+        }
+    }
 }
 
 fn classify(names: Names<'_>, a: &Expr, is_var: &dyn Fn(&str) -> bool) -> Arg {
@@ -435,6 +459,8 @@ fn classify(names: Names<'_>, a: &Expr, is_var: &dyn Fn(&str) -> bool) -> Arg {
                 Arg::Unknown
             } else if names.table(name).is_some() {
                 Arg::TableName
+            } else if crate::binder::model_calendar(names.model(), name) {
+                Arg::Calendar
             } else {
                 Arg::Unknown
             }
@@ -466,9 +492,9 @@ fn classify(names: Names<'_>, a: &Expr, is_var: &dyn Fn(&str) -> bool) -> Arg {
         Expr::Call { name, .. } => match crate::signature(name).map(|s| &s.returns) {
             Some(crate::types::Returns::Fixed(crate::types::ValueType::Table)) => Arg::Table,
             Some(crate::types::Returns::Fixed(crate::types::ValueType::Scalar(_))) => Arg::Scalar,
-            _ => Arg::Unknown,
+            _ => Arg::Expression,
         },
-        Expr::Var { .. } | Expr::Tuple { .. } => Arg::Unknown,
+        Expr::Var { .. } | Expr::Tuple { .. } => Arg::Expression,
     }
 }
 
@@ -477,20 +503,34 @@ fn argument_problem(
     p: &UdfParam,
     a: &Expr,
     is_var: &dyn Fn(&str) -> bool,
-) -> Option<&'static str> {
+) -> Option<String> {
     let arg = classify(names, a, is_var);
-    match p.kind.as_str() {
-        "SCALAR" => matches!(arg, Arg::Table | Arg::TableName).then_some("takes a scalar, not a table"),
-        "TABLE" => matches!(arg, Arg::Literal | Arg::Scalar | Arg::Column | Arg::Measure)
-            .then_some("takes a table, not a scalar"),
-        "COLUMNREF" => (!matches!(arg, Arg::Column | Arg::Unknown)).then_some("takes a column reference"),
-        "MEASUREREF" => (!matches!(arg, Arg::Measure | Arg::Unknown)).then_some("takes a measure reference"),
-        "TABLEREF" => (!matches!(arg, Arg::TableName | Arg::Unknown)).then_some("takes a table reference"),
-        "ANYREF" | "CALENDARREF" => {
-            matches!(arg, Arg::Literal | Arg::Scalar).then_some("takes a reference, not a value")
+    let (accepted, takes): (&[Arg], &str) = match p.kind.as_str() {
+        "SCALAR" => {
+            return matches!(arg, Arg::Table | Arg::TableName)
+                .then(|| "takes a scalar, not a table".to_string());
         }
-        _ => None,
-    }
+        "TABLE" => {
+            return matches!(arg, Arg::Literal | Arg::Scalar | Arg::Column | Arg::Measure)
+                .then(|| "takes a table, not a scalar".to_string());
+        }
+        "COLUMNREF" => (&[Arg::Column], "a column reference such as 'Table'[Column]"),
+        "MEASUREREF" => (&[Arg::Measure], "a measure reference such as [Measure]"),
+        "TABLEREF" => (
+            &[Arg::TableName],
+            "a table reference: a table's name such as 'Table'",
+        ),
+        "CALENDARREF" => (
+            &[Arg::Calendar],
+            "a calendar reference: the name of a calendar of the model",
+        ),
+        "ANYREF" => (
+            &[Arg::Column, Arg::Measure, Arg::TableName, Arg::Calendar],
+            "a reference to a column, a measure, a table or a calendar",
+        ),
+        _ => return None,
+    };
+    (arg != Arg::Unknown && !accepted.contains(&arg)).then(|| format!("takes {takes}, not {}", arg.what()))
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -576,7 +576,12 @@ impl Session {
     /// session is not changed (nor its revision or last command): a server keeps one state per
     /// viewer over a shared session ([`Session::snapshot_view`]). On error `view` is unchanged.
     pub fn interact_view(&self, view: &mut Interactions, p: &Value) -> Result<Value, String> {
-        interact_on(self, view, p)
+        let mut out = interact_on(self, view, p)?;
+        // under a server's model roles, nothing naming what they hide (role_metadata.rs)
+        if let Some(state) = out.get_mut("state") {
+            self.conceal_state(view, state);
+        }
+        Ok(out)
     }
 }
 
@@ -1165,6 +1170,20 @@ fn view_as_action(s: &Session, current: &mut Interactions, p: &Value) -> Result<
         }
         Some(_) => return Err("`user` must be a text, or null".into()),
     };
+    // under a server's model roles View as only narrows them, with the signed-in user
+    if let Some(served) = crate::call_scope::served_now() {
+        if let Some(r) = roles
+            .iter()
+            .find(|r| !served.roles.iter().any(|x| x.eq_ignore_ascii_case(r)))
+        {
+            return Err(format!(
+                "View as: role `{r}` is not one of the model roles the server gives you"
+            ));
+        }
+        if user.is_some() {
+            return Err("View as: under the server's model roles the user is the signed-in identity".into());
+        }
+    }
     let next = (!roles.is_empty() || user.is_some()).then_some(ViewAs { roles, user });
     let changed = next != current.view_as;
     if changed {

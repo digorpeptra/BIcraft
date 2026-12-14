@@ -4,7 +4,9 @@
 //! matching grant, a workspace is closed (and answered as missing, so its existence is not
 //! revealed). Readers, editors and owners are told apart by [`Access`]: the highest level among
 //! the matching grants wins (there are no deny rules). What a reader may run is declared by each engine
-//! command (`bicraft_engine::Effect`, docs/auth.md "Roles").
+//! command (`bicraft_engine::Effect`, docs/auth.md "Roles"). A reader grant may also name model
+//! roles (`model_roles`): a reader matched by such a grant sees the data through those roles' row
+//! filters and object security ([`Acl::model_roles`], docs/auth.md "Model roles").
 
 use serde_json::Value;
 
@@ -100,6 +102,40 @@ pub struct Grant {
     pub subject: Subject,
     pub workspaces: Workspaces,
     pub access: Access,
+    /// The semantic model's roles this grant gives a reader (`model_roles`; empty: none). Only
+    /// on reader grants: an editor can change the model's roles, so roles would not hold for one.
+    pub model_roles: Vec<String>,
+}
+
+/// Most model roles one grant names, and the longest role name.
+const MAX_MODEL_ROLES: usize = 64;
+const MAX_ROLE_NAME: usize = 256;
+
+fn parse_model_roles(v: &Value) -> Result<Vec<String>, String> {
+    let list = v
+        .as_array()
+        .ok_or("ACL entry: `model_roles` is a list of the model's role names")?;
+    if list.is_empty() || list.len() > MAX_MODEL_ROLES {
+        return Err(format!(
+            "ACL entry: `model_roles` names 1 to {MAX_MODEL_ROLES} roles"
+        ));
+    }
+    let mut out: Vec<String> = Vec::with_capacity(list.len());
+    for r in list {
+        let name = r
+            .as_str()
+            .map(str::trim)
+            .ok_or("ACL entry: `model_roles` is a list of the model's role names")?;
+        if name.is_empty() || name.chars().count() > MAX_ROLE_NAME {
+            return Err(format!(
+                "ACL entry: a model role name has 1 to {MAX_ROLE_NAME} characters"
+            ));
+        }
+        if !out.iter().any(|x| x.eq_ignore_ascii_case(name)) {
+            out.push(name.to_string());
+        }
+    }
+    Ok(out)
 }
 
 fn parse_access(s: &str) -> Result<Access, String> {
@@ -150,14 +186,19 @@ impl Grant {
             subject: Subject::parse(subject)?,
             workspaces: parse_workspaces(&list)?,
             access,
+            model_roles: Vec::new(),
         })
     }
 
-    /// `{"subject": "group:bi-team", "workspaces": "*" | ["sales"], "access": "editor"}`.
+    /// `{"subject": "group:bi-team", "workspaces": "*" | ["sales"], "access": "editor",
+    /// "model_roles": ["West"]}` (`model_roles` on a reader grant only).
     pub fn parse_json(v: &Value) -> Result<Grant, String> {
         let o = v.as_object().ok_or("an ACL entry is an object")?;
         for k in o.keys() {
-            if !matches!(k.as_str(), "subject" | "workspaces" | "access" | "comment") {
+            if !matches!(
+                k.as_str(),
+                "subject" | "workspaces" | "access" | "model_roles" | "comment"
+            ) {
                 return Err(format!("ACL entry: unknown field `{k}`"));
             }
         }
@@ -179,10 +220,22 @@ impl Grant {
             Some(Value::String(a)) => parse_access(a)?,
             Some(_) => return Err("ACL entry: `access` is a string".into()),
         };
+        let model_roles = match o.get("model_roles") {
+            None => Vec::new(),
+            Some(r) => parse_model_roles(r)?,
+        };
+        if !model_roles.is_empty() && access != Access::Reader {
+            return Err(
+                "ACL entry: `model_roles` is for reader grants (an editor or an owner can change \
+                 the model's roles, so they would not hold)"
+                    .into(),
+            );
+        }
         Ok(Grant {
             subject: Subject::parse(subject)?,
             workspaces: parse_workspaces(&list)?,
             access,
+            model_roles,
         })
     }
 }
@@ -201,5 +254,27 @@ impl Acl {
             .filter(|g| g.workspaces.contains(workspace) && g.subject.matches(id))
             .map(|g| g.access)
             .max()
+    }
+
+    /// The model roles `id` reads `workspace` through: those every matching grant names, united
+    /// (as a viewer in several roles of a published model). Empty when no matching grant names
+    /// any, or when `id` is an editor or an owner there (roles hold for readers only).
+    pub fn model_roles(&self, id: &Identity, workspace: &str) -> Vec<String> {
+        if self.access(id, workspace) != Some(Access::Reader) {
+            return Vec::new();
+        }
+        let mut out: Vec<String> = Vec::new();
+        for g in self
+            .grants
+            .iter()
+            .filter(|g| g.workspaces.contains(workspace) && g.subject.matches(id))
+        {
+            for r in &g.model_roles {
+                if !out.iter().any(|x| x.eq_ignore_ascii_case(r)) {
+                    out.push(r.clone());
+                }
+            }
+        }
+        out
     }
 }

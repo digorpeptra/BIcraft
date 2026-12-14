@@ -7,7 +7,12 @@
 //! floats big-endian, `date` as days and `timestamp`/`timestamptz`/`time` as microseconds from
 //! 2000-01-01 (`timestamptz` in UTC), `numeric` as base-10000 digits, `uuid` as 16 bytes, `jsonb`
 //! as a version byte then its text. Text values follow `DateStyle = ISO` and `bytea_output = hex`,
-//! which the connection sets at startup.
+//! which the connection sets at startup; a `bytea` in the escape format (a backslash doubled,
+//! other bytes as themselves or `\ooo` octal) is read too.
+//!
+//! Vertica numbers its types apart ([`vertica`], vertica-python's `VerticaType`, Apache-2.0); a
+//! Vertica row description is read as the PostgreSQL types whose text values read the same, so
+//! the rest of the module serves both.
 
 use bicraft_data::connect::{RemoteColumn, RemoteType, RemoteValue, ValueWriter};
 use bicraft_locale::calendar::civil_from_days;
@@ -37,6 +42,28 @@ pub mod oid {
     pub const NUMERIC: u32 = 1700;
     pub const UUID: u32 = 2950;
     pub const JSONB: u32 = 3802;
+}
+
+/// Vertica's type id (vertica-python, `datatypes.py`, `VerticaType`) → the PostgreSQL type whose
+/// text values read the same: `INTEGER` is 64 bits, `LONG VARCHAR` a `varchar`, the binary types
+/// a `bytea` (their text is the escape format). Intervals, `TIMETZ`, arrays, sets, rows and maps
+/// (JSON text) are read as their text (`0`).
+pub fn vertica(type_id: u32) -> u32 {
+    match type_id {
+        5 => oid::BOOL,
+        6 => oid::INT8,
+        7 => oid::FLOAT8,
+        8 => oid::BPCHAR,
+        9 | 115 => oid::VARCHAR,
+        10 => oid::DATE,
+        11 => oid::TIME,
+        12 => oid::TIMESTAMP,
+        13 => oid::TIMESTAMPTZ,
+        16 => oid::NUMERIC,
+        17 | 116 | 117 => oid::BYTEA,
+        20 => oid::UUID,
+        _ => 0,
+    }
 }
 
 /// Unix day of 2000-01-01, PostgreSQL's epoch.
@@ -77,6 +104,7 @@ pub fn column(name: &str, type_oid: u32) -> RemoteColumn {
         ty,
         comparable,
         padded_text,
+        binary_collation: None,
     }
 }
 
@@ -126,6 +154,11 @@ pub fn decode_into(
 ) -> Result<(), String> {
     if format == 1 {
         decode_binary(type_oid, bytes, out, scratch)
+    } else if type_oid == oid::BYTEA && !bytes.starts_with(b"\\x") {
+        // the escape format, whose bytes need not be UTF-8
+        let v = escaped_bytes(bytes).ok_or_else(|| "a binary value in an unknown text format".to_string())?;
+        out.value(RemoteValue::Binary(v));
+        Ok(())
     } else {
         let text = std::str::from_utf8(bytes).map_err(|_| "a text value is not UTF-8".to_string())?;
         decode_text(type_oid, text, out)
@@ -470,6 +503,32 @@ fn hex_bytes(t: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
+/// A binary value in the escape format: `\\` is a backslash, `\ooo` the byte of three octal
+/// digits, any other byte itself.
+fn escaped_bytes(t: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(t.len());
+    let mut rest = t;
+    while let Some((&b, tail)) = rest.split_first() {
+        if b != b'\\' {
+            out.push(b);
+            rest = tail;
+            continue;
+        }
+        match tail {
+            [b'\\', more @ ..] => {
+                out.push(b'\\');
+                rest = more;
+            }
+            [d0 @ b'0'..=b'3', d1 @ b'0'..=b'7', d2 @ b'0'..=b'7', more @ ..] => {
+                out.push(((d0 - b'0') << 6) | ((d1 - b'0') << 3) | (d2 - b'0'));
+                rest = more;
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
 fn decode_text(type_oid: u32, t: &str, out: &mut dyn ValueWriter) -> Result<(), String> {
     use oid::*;
     let bad = || format!("unexpected value `{}` for the type {type_oid}", short(t));
@@ -646,6 +705,18 @@ mod tests {
             RemoteValue::Binary(vec![0, 255])
         );
         assert!(t(oid::BYTEA, "\\x0").is_err());
+        // the escape format (Vertica's binary types, PostgreSQL's `bytea_output = escape`): a
+        // doubled backslash, octal bytes, other bytes as they are, even outside UTF-8
+        assert_eq!(
+            decode(oid::BYTEA, 0, b"a\\\\\\000\\377\xC3").unwrap(),
+            RemoteValue::Binary(vec![b'a', b'\\', 0, 255, 0xC3])
+        );
+        for bad in [&b"\\"[..], b"\\8", b"\\400", b"\\01"] {
+            assert!(decode(oid::BYTEA, 0, bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(vertica(6), oid::INT8);
+        assert_eq!(vertica(117), oid::BYTEA);
+        assert_eq!(vertica(14), 0);
         assert!(t(oid::DATE, "2026-13-01").is_err());
         assert!(t(oid::TIMESTAMP, "2026-12-02").is_err());
         assert!(decode(oid::TEXT, 0, &[0xFF]).is_err());

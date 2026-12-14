@@ -19,6 +19,10 @@ pub trait Dialect {
         let _ = value;
         self.ident(column)
     }
+    /// `operand` under the explicit collation `collation` (`operand COLLATE collation`).
+    fn collate(&self, operand: &str, collation: &str) -> String {
+        format!("{operand} COLLATE {collation}")
+    }
     /// The condition of an empty `IN` list.
     fn never(&self) -> &'static str {
         "FALSE"
@@ -39,12 +43,21 @@ pub fn predicate<D: Dialect + ?Sized>(d: &mut D, p: &Pred) -> Result<String, Str
             let parts: Vec<String> = v.iter().map(|p| predicate(d, p)).collect::<Result<_, _>>()?;
             format!("({})", parts.join(" AND "))
         }
+        Pred::Or(v) => {
+            let parts: Vec<String> = v.iter().map(|p| predicate(d, p)).collect::<Result<_, _>>()?;
+            format!("({})", parts.join(" OR "))
+        }
         Pred::In { column, values } => {
             let vs: Vec<String> = values.iter().map(|v| d.literal(v)).collect::<Result<_, _>>()?;
             match values.first() {
                 None => d.never().to_string(),
                 Some(first) => format!("{} IN ({})", d.operand(column, first), vs.join(", ")),
             }
+        }
+        Pred::Collated { collation, pred } => {
+            // through `dyn`, so a nested one does not instantiate this function again
+            let c: &mut dyn Dialect = &mut Collating { d, collation };
+            predicate(c, pred)?
         }
         Pred::Compare { column, op, value } => {
             let c = d.operand(column, value);
@@ -59,6 +72,34 @@ pub fn predicate<D: Dialect + ?Sized>(d: &mut D, p: &Pred) -> Result<String, Str
             }
         }
     })
+}
+
+/// A dialect whose comparisons read their column under the explicit collation `collation`
+/// ([`Pred::Collated`]).
+struct Collating<'d, D: ?Sized> {
+    d: &'d mut D,
+    collation: &'static str,
+}
+
+impl<D: Dialect + ?Sized> Dialect for Collating<'_, D> {
+    fn ident(&self, name: &str) -> String {
+        self.d.ident(name)
+    }
+    fn literal(&mut self, v: &Literal) -> Result<String, String> {
+        self.d.literal(v)
+    }
+    fn operand(&self, column: &str, _value: &Literal) -> String {
+        self.d.collate(&self.d.ident(column), self.collation)
+    }
+    fn collate(&self, operand: &str, collation: &str) -> String {
+        self.d.collate(operand, collation)
+    }
+    fn never(&self) -> &'static str {
+        self.d.never()
+    }
+    fn path(&self, names: &[String]) -> String {
+        self.d.path(names)
+    }
 }
 
 /// ` WHERE a AND b …`, or nothing for no filter; `flatten` writes the top-level conjunctions'
@@ -137,23 +178,53 @@ pub fn order_by<D: Dialect + ?Sized>(d: &D, sort: &[SortKey], asc: &str, desc: &
     format!(" ORDER BY {}", keys.join(", "))
 }
 
-/// ` GROUP BY` the keys; without keys, ` HAVING <count> > 0`, so no rows give no row (as M's
+/// The column `c` as a group key or a text list compares it: under its
+/// [`RemoteColumn::binary_collation`] when it has one, else its identifier.
+pub fn key<D: Dialect + ?Sized>(d: &D, c: &RemoteColumn) -> String {
+    match c.binary_collation {
+        Some(collation) => d.collate(&d.ident(&c.name), collation),
+        None => d.ident(&c.name),
+    }
+}
+
+/// The select-list item of the group key `c`: [`key`], named after the column.
+pub fn key_item<D: Dialect + ?Sized>(d: &D, c: &RemoteColumn) -> String {
+    match c.binary_collation {
+        Some(_) => format!("{} AS {}", key(d, c), d.ident(&c.name)),
+        None => d.ident(&c.name),
+    }
+}
+
+/// ` GROUP BY` the keys, each as [`key`] writes it (`columns` holds them; one it does not is
+/// its identifier); without keys, ` HAVING <count> > 0`, so no rows give no row (as M's
 /// `Table.Group`).
-pub fn group_by<D: Dialect + ?Sized>(d: &D, keys: &[String], count: &str) -> String {
+pub fn group_by<D: Dialect + ?Sized>(
+    d: &D,
+    keys: &[String],
+    columns: &[RemoteColumn],
+    count: &str,
+) -> String {
     if keys.is_empty() {
         format!(" HAVING {count} > 0")
     } else {
-        let keys: Vec<String> = keys.iter().map(|k| d.ident(k)).collect();
+        let keys: Vec<String> = keys
+            .iter()
+            .map(|k| match columns.iter().find(|c| c.name == *k) {
+                Some(c) => key(d, c),
+                None => d.ident(k),
+            })
+            .collect();
         format!(" GROUP BY {}", keys.join(", "))
     }
 }
 
 /// `SELECT items FROM table [WHERE …] GROUP BY …` of a grouping (`count` alone when there are
-/// no items).
+/// no items), its keys among `columns`.
 pub fn grouped<D: Dialect + ?Sized>(
     d: &mut D,
     q: &RemoteQuery,
     keys: &[String],
+    columns: &[RemoteColumn],
     table: &str,
     mut items: Vec<String>,
     count: &str,
@@ -163,7 +234,7 @@ pub fn grouped<D: Dialect + ?Sized>(
     }
     let mut sql = format!("SELECT {} FROM {table}", items.join(", "));
     sql.push_str(&where_clause(d, &q.filter, true)?);
-    sql.push_str(&group_by(d, keys, count));
+    sql.push_str(&group_by(d, keys, columns, count));
     Ok(sql)
 }
 
@@ -238,12 +309,14 @@ pub fn select_limit<D: Dialect + ?Sized>(
 
 /// `SELECT … FROM path [LEFT JOIN …] [WHERE …] [GROUP BY … | LIMIT n]` of a statement API, whose
 /// tables are named by their path ([`Dialect::path`]) and whose constants the dialect binds, in
-/// the order of the text: the joins' first, then the filter's. A grouping's select list is
-/// written by `group_list`; a join's filter is not flattened.
+/// the order of the text: the select list's first (a grouping's, written by `group_list`, which
+/// may bind the texts of its row expressions), then the joins', then the filter's. A join's
+/// filter is not flattened. A grouping's keys are among `columns` ([`group_by`]).
 pub fn select_bound<D: Dialect + ?Sized>(
     d: &mut D,
     q: &RemoteQuery,
-    group_list: impl FnOnce(&Grouping) -> Result<String, String>,
+    columns: &[RemoteColumn],
+    group_list: impl FnOnce(&mut D, &Grouping) -> Result<String, String>,
 ) -> Result<String, String> {
     // with joins and no column list, the table's own columns under an alias: a bare `*` would
     // also list the joins' keys and columns, which are written once after it
@@ -251,7 +324,7 @@ pub fn select_bound<D: Dialect + ?Sized>(
         .then(|| d.ident("bicraft_table"));
     let star = own.as_ref().map_or("*".to_string(), |a| format!("{a}.*"));
     let cols = match (&q.group, &q.columns) {
-        (Some(g), _) => group_list(g)?,
+        (Some(g), _) => group_list(d, g)?,
         (None, None) => star,
         (None, Some(c)) if c.is_empty() => star,
         (None, Some(c)) => c.iter().map(|n| d.ident(n)).collect::<Vec<_>>().join(", "),
@@ -277,7 +350,7 @@ pub fn select_bound<D: Dialect + ?Sized>(
     }
     sql.push_str(&where_clause(d, &q.filter, true)?);
     if let Some(g) = &q.group {
-        sql.push_str(&group_by(d, &g.keys, "COUNT(*)"));
+        sql.push_str(&group_by(d, &g.keys, columns, "COUNT(*)"));
     } else if let Some(n) = q.limit {
         sql.push_str(&format!(" LIMIT {n}"));
     }

@@ -24,8 +24,9 @@
 //!   dates too for the last two), `List.NonNullCount([c])` or `Table.RowCount(_)`, the library
 //!   functions themselves; with [`Source::folds_products`], also one of the four list functions
 //!   of `Table.TransformRows(_, each e)`, `e` made of fields, numbers, `-`, `*`, `??`,
-//!   `List.Sum({…})`, `if … then … else …` (conditions of comparisons, lists, `and`, `or`,
-//!   `not`) and divisions by a value that is null for 0 ([`crate::connect::AggFn::Row`]).
+//!   `List.Sum({…})`, `if … then … else …` (conditions of comparisons, lists of whole numbers,
+//!   lists of texts of a text column the source compares as M does, `and`, `or`, `not`) and
+//!   divisions by a value that is null for 0 ([`crate::connect::AggFn::Row`]).
 //!   Nothing folds after it. The aggregates' types are the source's (the
 //!   local evaluator gives them none). A sum of fractional numbers is the source's, whose last
 //!   digits may differ from the evaluator's own order of additions.
@@ -40,6 +41,11 @@
 //! compares exactly but for trailing spaces ([`crate::connect::RemoteColumn::padded_text`]: SQL
 //! Server `BIN`/`BIN2` collations) also folds as a group key and in `=` and lists: the model
 //! drops trailing spaces of the values it stores, so the difference does not reach the answer.
+//! A text column the source compares exactly under an explicit binary collation
+//! ([`crate::connect::RemoteColumn::binary_collation`]: a case-insensitive SQL Server, MySQL,
+//! Snowflake or Databricks collation) folds as a group key, in a row expression's text list and
+//! in `=`, `<>` and lists the same way, the connector writing the collation there
+//! ([`crate::connect::Pred::Collated`]); a sort or a join key does not fold on it.
 //!
 //! A connector call that is a table itself (a native query, [`Source::root_is_table`]) folds
 //! nothing. Any other use fetches the rows once (the result is kept) and continues in the local
@@ -241,6 +247,9 @@ pub(crate) fn open(interp: &mut Interp, name: &str, args: &[Value]) -> Res<Value
         )));
     };
     interp.tick(1)?;
+    if connector.runs_script(name) {
+        return super::lib::script::execute(interp, connector.as_ref(), name, args);
+    }
     let mut checked = Vec::with_capacity(args.len());
     for a in args {
         checked.push(to_arg(&a.clone().check()?)?);
@@ -379,24 +388,31 @@ fn native_query(interp: &mut Interp, r: &Remote, args: &[Value]) -> Res<Value> {
     })))
 }
 
-/// Whether a call's arguments hold a connector value (directly or as a list item).
+/// Whether a value is read on first use: a connector value or a lazy table.
+fn deferred(v: &Value) -> bool {
+    matches!(v, Value::Remote(_) | Value::Lazy(_))
+}
+
+/// Whether a call's arguments hold a connector value or a lazy table (directly or as a list
+/// item).
 pub(crate) fn has_remote(args: &[Value]) -> bool {
     args.iter().any(|a| match a {
-        Value::Remote(_) => true,
-        Value::List(l) => l.iter().any(|v| matches!(v, Value::Remote(_))),
-        _ => false,
+        Value::List(l) => l.iter().any(deferred),
+        other => deferred(other),
     })
 }
 
-/// A connector value fetched into a table; any other value unchanged.
+/// A connector value fetched into a table, a lazy table read; any other value unchanged.
 pub(crate) fn force_value(interp: &mut Interp, v: Value) -> Res<Value> {
     match v {
         Value::Remote(r) => Ok(Value::Table(force(interp, &r)?)),
+        Value::Lazy(l) => Ok(Value::Table(l.force(interp)?)),
         other => Ok(other),
     }
 }
 
-/// Fetches the connector values among a call's arguments (and their list items).
+/// Fetches the connector values and reads the lazy tables among a call's arguments (and their
+/// list items).
 pub(crate) fn force_args(interp: &mut Interp, args: &mut [Value]) -> Res<()> {
     for a in args.iter_mut() {
         match a {
@@ -404,7 +420,11 @@ pub(crate) fn force_args(interp: &mut Interp, args: &mut [Value]) -> Res<()> {
                 let t = force(interp, r)?;
                 *a = Value::Table(t);
             }
-            Value::List(l) if l.iter().any(|v| matches!(v, Value::Remote(_))) => {
+            Value::Lazy(l) => {
+                let t = l.force(interp)?;
+                *a = Value::Table(t);
+            }
+            Value::List(l) if l.iter().any(deferred) => {
                 let mut items = Vec::with_capacity(l.len());
                 for v in l.iter() {
                     items.push(force_value(interp, v.clone())?);
@@ -540,20 +560,7 @@ pub(crate) fn foreign_keys(interp: &mut Interp, tables: &[Rc<Remote>]) -> Res<Ve
         let mut carried = 0;
         for &i in &group {
             let Some(t) = tables.get(i) else { continue };
-            let as_navigated = match &t.node {
-                Node::Table(p) => {
-                    p.columns.is_none()
-                        && p.filter.is_empty()
-                        && p.sort.is_empty()
-                        && p.limit.is_none()
-                        && p.group.is_none()
-                        && p.joins.is_empty()
-                        && p.pending.is_none()
-                        && !p.fixed
-                }
-                Node::Nav => false,
-            };
-            if !as_navigated || t.path.is_empty() {
+            if !as_navigated(t) {
                 return fatal(Error::UnsupportedSource(
                     "`Tables.GetRelationships`: BIcraft reads the foreign keys of a connector's tables as \
                      navigated, not of a table a step changed or of a native query"
@@ -601,6 +608,106 @@ pub(crate) fn foreign_keys(interp: &mut Interp, tables: &[Rc<Remote>]) -> Res<Ve
         }
     }
     Ok(out)
+}
+
+/// Whether `t` is a connector's table as navigated: no step changed it and it is not a native
+/// query's table (the tables whose keys a catalog gives).
+fn as_navigated(t: &Remote) -> bool {
+    let plain = match &t.node {
+        Node::Table(p) => {
+            p.columns.is_none()
+                && p.filter.is_empty()
+                && p.sort.is_empty()
+                && p.limit.is_none()
+                && p.group.is_none()
+                && p.joins.is_empty()
+                && p.pending.is_none()
+                && !p.fixed
+        }
+        Node::Nav => false,
+    };
+    plain && !t.path.is_empty()
+}
+
+/// [`foreign_keys`] that refuses nothing: the keys among the connector tables of `tables` (a
+/// `None` is not one), tables of equal connector calls taken as one connection. A table that is
+/// not as navigated, or whose connector reads no foreign keys or fails to, carries none and is
+/// listed with why, by index.
+pub(crate) fn keys_among(
+    interp: &mut Interp,
+    tables: &[Option<Rc<Remote>>],
+) -> Res<(Vec<KeyAmong>, super::Passed)> {
+    let mut out = Vec::new();
+    let mut passed = Vec::new();
+    let mut done = vec![false; tables.len()];
+    for (first, r) in tables.iter().enumerate() {
+        let Some(r) = r else { continue };
+        if done.get(first).copied().unwrap_or(true) {
+            continue;
+        }
+        if !as_navigated(r) {
+            if let Some(d) = done.get_mut(first) {
+                *d = true;
+            }
+            passed.push((
+                first,
+                "a step changes the connector's table, or it is a native query's".to_string(),
+            ));
+            continue;
+        }
+        let group: Vec<usize> = (first..tables.len())
+            .filter(|&i| {
+                !done.get(i).copied().unwrap_or(true)
+                    && tables
+                        .get(i)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|t| as_navigated(t) && t.same_connection(r))
+            })
+            .collect();
+        let mut paths = Vec::with_capacity(group.len());
+        let mut carried = 0;
+        for &i in &group {
+            if let Some(d) = done.get_mut(i) {
+                *d = true;
+            }
+            if let Some(Some(t)) = tables.get(i) {
+                carried |= t.carried;
+                paths.push(t.path.clone());
+            }
+        }
+        interp.tick(1)?;
+        interp.fw_request(r.target.as_ref(), carried)?;
+        let keys = match r.source.borrow_mut().foreign_keys(&paths) {
+            Ok(Some(k)) => k,
+            Ok(None) => {
+                let why = format!("the {} connector reads no foreign keys", r.connector);
+                passed.extend(group.iter().map(|&i| (i, why.clone())));
+                continue;
+            }
+            Err(e) => {
+                let why = format!("its source's foreign keys could not be read: {}", e.message);
+                passed.extend(group.iter().map(|&i| (i, why.clone())));
+                continue;
+            }
+        };
+        interp.check_rows(keys.len())?;
+        interp.tick(keys.len() as u64)?;
+        let index = |path: &[String]| {
+            paths
+                .iter()
+                .position(|p| p.as_slice() == path)
+                .and_then(|at| group.get(at).copied())
+        };
+        for k in keys {
+            if k.columns.is_empty() || k.columns.len() != k.to_columns.len() {
+                continue;
+            }
+            if let (Some(from), Some(to)) = (index(&k.table), index(&k.to_table)) {
+                out.push((from, k.columns, to, k.to_columns));
+            }
+        }
+    }
+    Ok((out, passed))
 }
 
 /// The name of a connector table: the last name of its navigation path.
@@ -1429,9 +1536,10 @@ fn fold_sort(r: &Remote, plan: &Plan, args: &[Value]) -> Res<Option<Plan>> {
 
 /// Whether the source groups and compares the values of `c` as M does (a grouping key); with
 /// `stored_text`, also text compared exactly up to trailing spaces
-/// ([`crate::SourceOptions::stored_text`]).
+/// ([`crate::SourceOptions::stored_text`]), under its own collation or an explicit binary one
+/// ([`RemoteColumn::binary_collation`]).
 fn groupable(c: &RemoteColumn, stored_text: bool) -> bool {
-    if stored_text && c.padded_text && c.ty == RemoteType::Text {
+    if stored_text && (c.padded_text || c.binary_collation.is_some()) && c.ty == RemoteType::Text {
         return true;
     }
     c.comparable
@@ -1502,7 +1610,10 @@ fn fold_group(interp: &mut Interp, r: &Remote, plan: &Plan, args: &[Value]) -> R
         if keys.contains(&name) || aggregates.iter().any(|a| a.name == name) {
             return Ok(None);
         }
-        let Some(function) = aggregate_of(interp, f, &columns, r.source.borrow().folds_products()) else {
+        let saved = std::mem::replace(&mut interp.text_order, r.source.borrow().folds_text_order());
+        let function = aggregate_of(interp, f, &columns, r.source.borrow().folds_products());
+        interp.text_order = saved;
+        let Some(function) = function else {
             return Ok(None);
         };
         aggregates.push(Aggregate { name, function });
@@ -1634,8 +1745,9 @@ fn row_of(
     })
 }
 
-/// The condition `e` stands for: `and`, `or`, `not`, comparisons, `x <> null` and
-/// `List.Contains({whole numbers}, x)` ([`RowCond`]).
+/// The condition `e` stands for: `and`, `or`, `not`, comparisons, `x <> null`,
+/// `List.Contains({whole numbers}, x)` and `List.Contains({texts}, [c])` of a text column the
+/// source compares as M does ([`RowCond`]).
 fn cond_of(
     interp: &mut Interp,
     e: &Expr,
@@ -1668,11 +1780,16 @@ fn cond_of(
         Expr::Binary(BinOp::Ne, x, null) if matches!(&**null, Expr::Const(Value::Null)) => {
             Some(RowCond::NotNull(row_of(interp, x, param, env, columns)?))
         }
-        Expr::Binary(op, a, b) => Some(RowCond::Compare(
-            row_of(interp, a, param, env, columns)?,
-            cmp_op(*op)?,
-            row_of(interp, b, param, env, columns)?,
-        )),
+        Expr::Binary(op, a, b) => {
+            if let Some(c) = text_cmp(interp, *op, a, b, param, env, columns) {
+                return Some(c);
+            }
+            Some(RowCond::Compare(
+                row_of(interp, a, param, env, columns)?,
+                cmp_op(*op)?,
+                row_of(interp, b, param, env, columns)?,
+            ))
+        }
         Expr::Call(callee, args) if builtin(interp, callee, param, env) == Some("List.Contains") => {
             let [list, x] = args.as_slice() else {
                 return None;
@@ -1686,6 +1803,23 @@ fn cond_of(
             if items.is_empty() || items.len() > MAX_IN_VALUES {
                 return None;
             }
+            // texts: of a text column the source groups and compares as M does (a filter's rule)
+            if let Some(c) = field_of(x, param) {
+                let col = columns.iter().find(|x| x.name == c)?;
+                if col.ty == RemoteType::Text {
+                    if !groupable(col, interp.stored_text) {
+                        return None;
+                    }
+                    let mut texts = Vec::with_capacity(items.len());
+                    for v in items.iter() {
+                        let Ok(Value::Text(t)) = v.clone().check() else {
+                            return None;
+                        };
+                        texts.push(t.to_string());
+                    }
+                    return Some(RowCond::Texts(c.to_string(), texts));
+                }
+            }
             let mut values = Vec::with_capacity(items.len());
             for v in items.iter() {
                 let Ok(Value::Number(n)) = v.clone().check() else {
@@ -1697,6 +1831,40 @@ fn cond_of(
         }
         _ => None,
     }
+}
+
+/// `[c] op "t"` (or `"t" op [c]`; `=`, `<`, `<=`, `>`, `>=`) of a text column the source
+/// compares exactly and orders ([`crate::connect::Source::folds_text_order`]), for a caller that
+/// stores text as a model does: a [`RowCond::TextCmp`].
+fn text_cmp(
+    interp: &mut Interp,
+    op: BinOp,
+    a: &Expr,
+    b: &Expr,
+    param: &str,
+    env: &Env,
+    columns: &[RemoteColumn],
+) -> Option<RowCond> {
+    if !(interp.stored_text && interp.text_order) {
+        return None;
+    }
+    let op = cmp_op(op).filter(|o| *o != CmpOp::Ne)?;
+    let (c, other, op) = match (field_of(a, param), field_of(b, param)) {
+        (Some(c), None) => (c, b, op),
+        (None, Some(c)) => (c, a, flip(op)),
+        _ => return None,
+    };
+    if mentions(other, param) {
+        return None;
+    }
+    let col = columns.iter().find(|x| x.name == c)?;
+    if col.ty != RemoteType::Text || !groupable(col, true) {
+        return None;
+    }
+    let Ok(Value::Text(t)) = interp.eval(other, env).and_then(Value::check) else {
+        return None;
+    };
+    Some(RowCond::TextCmp(c.to_string(), op, t.to_string()))
 }
 
 /// The name of the library function `callee` evaluates to, when it does not depend on the row.
@@ -1809,7 +1977,10 @@ fn fold_rows(interp: &mut Interp, r: &Remote, plan: &Plan, args: &[Value]) -> Re
         return Ok(None);
     };
     let columns = visible(r, plan)?;
-    let Some(pred) = predicate(interp, body, &param.name, env, &columns) else {
+    let saved = std::mem::replace(&mut interp.text_order, r.source.borrow().folds_text_order());
+    let pred = predicate(interp, body, &param.name, env, &columns);
+    interp.text_order = saved;
+    let Some(pred) = pred else {
         return Ok(None);
     };
     let mut filter = plan.filter.clone();
@@ -1835,6 +2006,17 @@ fn predicate(
             let b = predicate(interp, b, param, env, columns)?;
             Some(Pred::And(vec![a, b]))
         }
+        // `a or b`, for a caller that stores text as a model does (its runs of texts)
+        Expr::Binary(BinOp::Or, a, b) if interp.stored_text => {
+            let mut parts = Vec::new();
+            for x in [a, b] {
+                match predicate(interp, x, param, env, columns)? {
+                    Pred::Or(v) => parts.extend(v),
+                    p => parts.push(p),
+                }
+            }
+            Some(Pred::Or(parts))
+        }
         Expr::Binary(op, a, b) => {
             let op = cmp_op(*op)?;
             let (column, other, op) = match (field_of(a, param), field_of(b, param)) {
@@ -1847,7 +2029,7 @@ fn predicate(
             }
             let col = columns.iter().find(|c| c.name == column)?;
             let value = interp.eval(other, env).ok()?;
-            atom(col, op, &value, interp.stored_text)
+            atom(col, op, &value, interp.stored_text, interp.text_order)
         }
         // `List.Contains({…}, [column])`, the library function itself
         Expr::Call(callee, call_args) => {
@@ -1872,16 +2054,32 @@ fn predicate(
                 return None;
             }
             let mut values = Vec::with_capacity(items.len());
+            let mut collated = None;
             for v in items.iter() {
                 let v = v.clone().check().ok()?;
-                let Pred::Compare { value, .. } = atom(col, CmpOp::Eq, &v, interp.stored_text)? else {
-                    return None;
+                let value = match atom(col, CmpOp::Eq, &v, interp.stored_text, false)? {
+                    Pred::Compare { value, .. } => value,
+                    Pred::Collated { collation, pred } => match *pred {
+                        Pred::Compare { value, .. } => {
+                            collated = Some(collation);
+                            value
+                        }
+                        _ => return None,
+                    },
+                    _ => return None,
                 };
                 values.push(value);
             }
-            Some(Pred::In {
+            let pred = Pred::In {
                 column: column.to_string(),
                 values,
+            };
+            Some(match collated {
+                Some(collation) => Pred::Collated {
+                    collation,
+                    pred: Box::new(pred),
+                },
+                None => pred,
             })
         }
         _ => None,
@@ -1922,8 +2120,10 @@ fn field_of<'e>(e: &'e Expr, param: &str) -> Option<&'e str> {
 }
 
 /// One comparison, when the source evaluates it as M does (with `stored_text`, also an equality
-/// of text compared exactly up to trailing spaces).
-fn atom(col: &RemoteColumn, op: CmpOp, value: &Value, stored_text: bool) -> Option<Pred> {
+/// of text compared exactly up to trailing spaces, under its own collation or an explicit binary
+/// one: [`Pred::Collated`]; with `text_order` too, an order comparison of such a text, in the
+/// source's binary order: [`crate::connect::Source::folds_text_order`]).
+fn atom(col: &RemoteColumn, op: CmpOp, value: &Value, stored_text: bool, text_order: bool) -> Option<Pred> {
     let column = col.name.clone();
     let equality = matches!(op, CmpOp::Eq | CmpOp::Ne);
     if value.is_null() {
@@ -1933,12 +2133,15 @@ fn atom(col: &RemoteColumn, op: CmpOp, value: &Value, stored_text: bool) -> Opti
             _ => None,
         };
     }
-    let padded = stored_text && col.padded_text && col.ty == RemoteType::Text;
-    if !col.comparable && !padded {
+    let text = stored_text && col.ty == RemoteType::Text;
+    let collation = col.binary_collation.filter(|_| text && !col.comparable);
+    if !col.comparable && !(text && col.padded_text) && collation.is_none() {
         return None;
     }
     let literal = match (col.ty, value) {
-        (RemoteType::Text, Value::Text(t)) if equality => Literal::Text(t.to_string()),
+        (RemoteType::Text, Value::Text(t)) if equality || (text && text_order) => {
+            Literal::Text(t.to_string())
+        }
         (RemoteType::Logical, Value::Logical(b)) if equality => Literal::Logical(*b),
         (
             RemoteType::Int8
@@ -1965,10 +2168,17 @@ fn atom(col: &RemoteColumn, op: CmpOp, value: &Value, stored_text: bool) -> Opti
         }
         _ => return None,
     };
-    Some(Pred::Compare {
+    let pred = Pred::Compare {
         column,
         op,
         value: literal,
+    };
+    Some(match collation {
+        Some(collation) => Pred::Collated {
+            collation,
+            pred: Box::new(pred),
+        },
+        None => pred,
     })
 }
 

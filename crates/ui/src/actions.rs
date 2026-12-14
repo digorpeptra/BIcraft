@@ -147,6 +147,77 @@ pub fn visual_export_data(page: &str, visual: &str, kind: &str, out: &str) -> Ca
     )
 }
 
+/// A viewer's Export data of a visual (the browser on a server, [`crate::App::export_view`]):
+/// `visual.export_data` of `kind` as `format` (`csv`, `xlsx`) under the view's own state, the
+/// file downloaded.
+pub fn view_export_data(page: &str, visual: &str, kind: &str, format: &str) -> Value {
+    json!({"action": "export_data", "page": page, "visual": visual, "kind": kind, "format": format})
+}
+
+/// A viewer's Export to PDF (the browser on a server, [`crate::App::export_view`]): `pages` as
+/// [`report_export_pdf`] takes them from the page choice ("all", a range, or the name of the
+/// current page), the file downloaded.
+pub fn view_export_pdf(pages: Value, hidden: bool, archive: bool, high_contrast: bool) -> Value {
+    let mut a = json!({"action": "export_pdf", "hidden": hidden});
+    match pages.as_str() {
+        // every page, or a range as the page choice gives it
+        Some(s)
+            if s == "all"
+                || (s.contains('-')
+                    && s.chars()
+                        .all(|c| c.is_ascii_digit() || matches!(c, '-' | ',' | ' '))) =>
+        {
+            a["pages"] = json!(s);
+        }
+        // the current page, by name
+        Some(name) => {
+            a["pages"] = json!("current");
+            a["page"] = json!(name);
+        }
+        None => a["pages"] = pages,
+    }
+    if archive {
+        a["pdf_a"] = json!(true);
+    }
+    if high_contrast {
+        a["high_contrast"] = json!(true);
+    }
+    a
+}
+
+/// A viewer's Print (the browser on a server, [`crate::App::export_view`]): the PDF of
+/// [`view_export_pdf`], which the browser prints (or downloads when it cannot).
+pub fn view_print(pages: Value, hidden: bool) -> Value {
+    let mut a = view_export_pdf(pages, hidden, false, false);
+    a["action"] = json!("print");
+    a
+}
+
+/// A viewer's Render to PNG of page `page` (the browser on a server, [`crate::App::export_view`]):
+/// `report.render` under the view's own state, the PNG downloaded.
+pub fn view_export_png(page: &str) -> Value {
+    json!({"action": "export_png", "page": page})
+}
+
+/// A viewer's Document the model (the browser on a server, [`crate::App::export_view`]):
+/// `model.document` as one file (`format` markdown, html or xlsx), downloaded.
+pub fn view_export_document(format: &str, usage: bool, hidden: bool, m_source: &str) -> Value {
+    json!({"action": "document", "format": format, "include_usage": usage,
+           "include_hidden": hidden, "m_source": m_source})
+}
+
+/// A viewer's Convert (the browser on a server, [`crate::App::export_view`]): the saved file as
+/// `format` (an id of [`CONVERT_FORMATS`]; a project comes as a ZIP), downloaded.
+pub fn view_export_convert(format: &str) -> Value {
+    json!({"action": "convert", "format": format})
+}
+
+/// A viewer's Redact a copy (the browser on a server, [`crate::App::export_view`]): the saved
+/// file redacted (`data`: its stored text values too; a project comes as a ZIP), downloaded.
+pub fn view_export_redact(data: bool) -> Value {
+    json!({"action": "redact", "data": data})
+}
+
 /// `report.settings {export_data}`: the report's Export data setting.
 pub fn report_export_setting(mode: &str) -> Call {
     call("report.settings", json!({"export_data": mode}))

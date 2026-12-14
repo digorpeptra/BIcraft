@@ -1,0 +1,55 @@
+{
+ "name": "BicraftVisualCalculationResets",
+ "compatibilityLevel": 1567,
+ "model": {
+  "culture": "en-US",
+  "tables": [
+   {
+    "name": "Sales",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "Category",
+      "dataType": "string",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Category]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Product",
+      "dataType": "string",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Product]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Region",
+      "dataType": "string",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Region]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Amount",
+      "dataType": "double",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Amount]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Sales",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"Category\", STRING, \"Product\", STRING, \"Region\", STRING, \"Amount\", DOUBLE, {{\"A\", \"a1\", \"East\", 10}, {\"A\", \"a1\", \"North\", 40}, {\"A\", \"a1\", \"West\", 25}, {\"A\", \"a2\", \"East\", 30}, {\"A\", \"a2\", \"North\", 40}, {\"A\", \"a2\", \"West\", 5}, {\"A\", \"a3\", \"North\", 15}, {\"A\", \"a3\", \"West\", 25}, {\"B\", \"b1\", \"East\", 50}, {\"B\", \"b1\", \"North\", 20}, {\"B\", \"b1\", \"West\", 35}, {\"B\", \"b2\", \"East\", 50}, {\"B\", \"b2\", \"West\", 10}, {\"C\", \"c1\", \"East\", 5}, {\"C\", \"c1\", \"North\", 60}, {\"C\", \"c1\", \"West\", 45}})"
+      }
+     }
+    ]
+   }
+  ]
+ }
+}

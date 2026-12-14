@@ -1,6 +1,7 @@
 //! Home › Get data (G58; Power BI Desktop's Get data and Navigator): a dialog that first shows
 //! the sources BIcraft's Power Query evaluator reads (an Excel workbook, a text or CSV file, a
-//! JSON file, an XML file, a Parquet file, a folder, a SQL Server, PostgreSQL, MySQL or IBM Db2 database; Enter
+//! JSON file, an XML file, a Parquet file, an Access database, a folder, a SQL Server, PostgreSQL, MySQL, MariaDB, IBM Db2, IBM Informix, SAP HANA or Vertica
+//! database, a ClickHouse, Spark or Impala server, an Exasol cluster, a Hive LLAP or Azure HDInsight Interactive Query database; Enter
 //! data; a
 //! blank query through `table.import`'s form), then, once a file is picked (or a server and
 //! database typed) and Connect runs `source.navigate`, the Navigator: the source's items with a
@@ -20,8 +21,24 @@
 //! runs `source.credentials {kind: snowflake | databricks, server, token}` when a token is typed
 //! (the field is emptied once sent), then `source.navigate`.
 //!
-//! A SQL Server database (lot 11), a PostgreSQL, MySQL or IBM Db2 database (G21) takes a server, a database, an
-//! optional SQL statement and a login: Connect first runs `source.credentials` with the login
+//! A SQL Server database (lot 11), a PostgreSQL, MySQL, IBM Db2 or IBM Informix database (G21) takes a server, a database, an
+//! optional SQL statement and a login; an SAP HANA database (G21) the same without the database; Spark and
+//! Impala (G21) a server and a login (Spark also its protocol, Impala anonymous access instead of a
+//! login) without a database or a statement; Hive LLAP and Azure HDInsight Interactive Query (G21) a
+//! server, a database and a login (Hive LLAP also its Thrift transport), without a statement;
+//! MariaDB (G21) a server, an optional database (none:
+//! every database) and a login, without a statement. Azure's databases have entries of their own (G21): Azure SQL
+//! database, Azure Synapse Analytics SQL and Azure SQL Managed Instance run `source.navigate {kind:
+//! sqlserver}` (Desktop writes `Sql.Database` for them), Azure Database for PostgreSQL and for
+//! MySQL `{kind: azure_postgresql | azure_mysql}` (their Azure functions), with no SQL statement;
+//! Amazon Redshift `{kind: amazon_redshift}` (`AmazonRedshift.Database`, the PostgreSQL
+//! connector), with none either; Vertica (G21) `{kind: vertica}` a server, a database and a login,
+//! without a statement (`Vertica.Database`, the PostgreSQL connector's client in its Vertica mode).
+//! ClickHouse (G21) `{kind: clickhouse}` a server (`host[:port]`, 8443 by default), an optional
+//! database (none: every database) and a login, without a statement (`ClickHouse.Database`).
+//! Exasol (G21) `{kind: exasol}` a server, whether the connection is encrypted and a login,
+//! without a database or a statement (`Exasol.Database`).
+//! Each database entry: Connect first runs `source.credentials` with the login
 //! (held by the session in memory only; the password field is emptied once sent and never kept
 //! in [`App::sent`]), then `source.navigate`; previews and Load pass the answer's
 //! `allow_connectors`.
@@ -72,11 +89,28 @@ pub enum Source {
     Json,
     Xml,
     Parquet,
+    Access,
     Folder,
     Sql,
     Postgres,
     MySql,
+    MariaDb,
     Db2,
+    Informix,
+    Hana,
+    Exasol,
+    Spark,
+    Impala,
+    HiveLlap,
+    AzureHiveLlap,
+    AzureSql,
+    AzureSynapse,
+    AzureSqlMi,
+    AzurePostgres,
+    AzureMySql,
+    Redshift,
+    Vertica,
+    ClickHouse,
     Snowflake,
     Databricks,
     Web,
@@ -86,17 +120,34 @@ pub enum Source {
 }
 
 impl Source {
-    pub const ALL: [Source; 16] = [
+    pub const ALL: [Source; 33] = [
         Source::Excel,
         Source::Csv,
         Source::Json,
         Source::Xml,
         Source::Parquet,
+        Source::Access,
         Source::Folder,
         Source::Sql,
         Source::Postgres,
         Source::MySql,
+        Source::MariaDb,
         Source::Db2,
+        Source::Informix,
+        Source::Hana,
+        Source::Exasol,
+        Source::Spark,
+        Source::Impala,
+        Source::HiveLlap,
+        Source::AzureHiveLlap,
+        Source::AzureSql,
+        Source::AzureSynapse,
+        Source::AzureSqlMi,
+        Source::AzurePostgres,
+        Source::AzureMySql,
+        Source::Redshift,
+        Source::Vertica,
+        Source::ClickHouse,
         Source::Snowflake,
         Source::Databricks,
         Source::Web,
@@ -107,7 +158,75 @@ impl Source {
 
     /// Whether the source is a database server (a server, a database, a login).
     fn is_database(self) -> bool {
-        matches!(self, Source::Sql | Source::Postgres | Source::MySql | Source::Db2)
+        matches!(
+            self,
+            Source::Sql
+                | Source::Postgres
+                | Source::MySql
+                | Source::MariaDb
+                | Source::Db2
+                | Source::Informix
+                | Source::Hana
+                | Source::Exasol
+                | Source::Spark
+                | Source::Impala
+                | Source::HiveLlap
+                | Source::AzureHiveLlap
+                | Source::AzureSql
+                | Source::AzureSynapse
+                | Source::AzureSqlMi
+                | Source::AzurePostgres
+                | Source::AzureMySql
+                | Source::Redshift
+                | Source::Vertica
+                | Source::ClickHouse
+        )
+    }
+
+    /// Whether the source names a database besides the server (SAP HANA's, Exasol's, Spark's and
+    /// Impala's functions take the server alone: its schemas or databases come first in the
+    /// Navigator).
+    fn takes_database(self) -> bool {
+        !matches!(
+            self,
+            Source::Hana | Source::Exasol | Source::Spark | Source::Impala
+        )
+    }
+
+    /// Whether the database may be left empty (MariaDB's and ClickHouse's Navigators then list
+    /// every database).
+    fn database_optional(self) -> bool {
+        matches!(self, Source::MariaDb | Source::ClickHouse)
+    }
+
+    /// Whether the database runs a SQL statement typed in the gallery (the Azure PostgreSQL and
+    /// MySQL, MariaDB, Amazon Redshift, Vertica, ClickHouse, Exasol, Spark, Impala and Hive LLAP
+    /// functions take none).
+    fn takes_statement(self) -> bool {
+        !matches!(
+            self,
+            Source::AzurePostgres
+                | Source::AzureMySql
+                | Source::MariaDb
+                | Source::Redshift
+                | Source::Vertica
+                | Source::ClickHouse
+                | Source::Exasol
+                | Source::Spark
+                | Source::Impala
+                | Source::HiveLlap
+                | Source::AzureHiveLlap
+        )
+    }
+
+    /// The `kind` of `source.credentials` (the connector's).
+    fn credential_kind(self) -> &'static str {
+        match self {
+            Source::AzureSql | Source::AzureSynapse | Source::AzureSqlMi => "sqlserver",
+            Source::AzurePostgres | Source::Redshift => "postgresql",
+            Source::AzureMySql => "mysql",
+            other => other.kind(),
+        }
     }
 
     /// Whether the source is a cloud warehouse (a host, a warehouse, a token).
@@ -131,11 +250,26 @@ impl Source {
             Source::Json => "json",
             Source::Xml => "xml",
             Source::Parquet => "parquet",
+            Source::Access => "access",
             Source::Folder => "folder",
             Source::Sql => "sqlserver",
             Source::Postgres => "postgresql",
             Source::MySql => "mysql",
+            Source::MariaDb => "mariadb",
             Source::Db2 => "db2",
+            Source::Informix => "informix",
+            Source::Hana => "saphana",
+            Source::Exasol => "exasol",
+            Source::Spark => "spark",
+            Source::Impala => "impala",
+            Source::HiveLlap => "hivellap",
+            Source::AzureHiveLlap => "azurehivellap",
+            Source::AzureSql | Source::AzureSynapse | Source::AzureSqlMi => "sqlserver",
+            Source::AzurePostgres => "azure_postgresql",
+            Source::AzureMySql => "azure_mysql",
+            Source::Redshift => "amazon_redshift",
+            Source::Vertica => "vertica",
+            Source::ClickHouse => "clickhouse",
             Source::Snowflake => "snowflake",
             Source::Databricks => "databricks",
             Source::Web => "web",
@@ -152,11 +286,28 @@ impl Source {
             Source::Json => "JSON",
             Source::Xml => "XML",
             Source::Parquet => "Parquet",
+            Source::Access => l.t("Access database", "Base de données Access"),
             Source::Folder => l.t("Folder", "Dossier"),
             Source::Sql => l.t("SQL Server database", "Base de données SQL Server"),
             Source::Postgres => l.t("PostgreSQL database", "Base de données PostgreSQL"),
             Source::MySql => l.t("MySQL database", "Base de données MySQL"),
+            Source::MariaDb => "MariaDB",
             Source::Db2 => l.t("IBM Db2 database", "Base de données IBM Db2"),
+            Source::Informix => l.t("IBM Informix database", "Base de données IBM Informix"),
+            Source::Hana => l.t("SAP HANA database", "Base de données SAP HANA"),
+            Source::Exasol => "Exasol",
+            Source::Spark => "Spark",
+            Source::Impala => "Impala",
+            Source::HiveLlap => "Hive LLAP",
+            Source::AzureHiveLlap => "Azure HDInsight Interactive Query",
+            Source::AzureSql => l.t("Azure SQL database", "Base de données Azure SQL"),
+            Source::AzureSynapse => l.t("Azure Synapse Analytics SQL", "Azure Synapse Analytics SQL"),
+            Source::AzureSqlMi => l.t("Azure SQL Managed Instance", "Azure SQL Managed Instance"),
+            Source::AzurePostgres => l.t("Azure Database for PostgreSQL", "Azure Database pour PostgreSQL"),
+            Source::AzureMySql => l.t("Azure Database for MySQL", "Azure Database pour MySQL"),
+            Source::Redshift => "Amazon Redshift",
+            Source::Vertica => "Vertica",
+            Source::ClickHouse => "ClickHouse",
             Source::Snowflake => "Snowflake",
             Source::Databricks => "Databricks",
             Source::Web => "Web",
@@ -188,6 +339,10 @@ impl Source {
                 "A Parquet file: its columns, typed by the file. Nested and repeated columns are not read.",
                 "Un fichier Parquet : ses colonnes, typées par le fichier. Les colonnes imbriquées ou répétées ne sont pas lues.",
             ),
+            Source::Access => l.t(
+                "The tables and saved queries of an Access database (.accdb, .mdb), its columns typed by the file. Simple saved queries run (one table or a join, conditions, sorting, DISTINCT, TOP); the others are listed with the reason and their SQL; encrypted or password-protected databases are not read.",
+                "Les tables et requêtes enregistrées d'une base de données Access (.accdb, .mdb), ses colonnes typées par le fichier. Les requêtes enregistrées simples sont exécutées (une table ou une jointure, conditions, tri, DISTINCT, TOP) ; les autres sont listées avec la raison et leur SQL ; les bases chiffrées ou protégées par un mot de passe ne sont pas lues.",
+            ),
             Source::Folder => l.t(
                 "The list of a folder's files, and its CSV files appended into one table.",
                 "La liste des fichiers d'un dossier, et ses fichiers CSV ajoutés en une table.",
@@ -204,9 +359,73 @@ impl Source {
                 "The tables and views of a MySQL server's databases, or the result of a SQL statement. The connection is encrypted; the user name and password are kept in memory for this session only, never in the file.",
                 "Les tables et vues des bases d'un serveur MySQL, ou le résultat d'une instruction SQL. La connexion est chiffrée ; le nom d'utilisateur et le mot de passe ne sont gardés qu'en mémoire, pour cette session, jamais dans le fichier.",
             ),
+            Source::MariaDb => l.t(
+                "The tables and views of a MariaDB server's databases (all of them, or the one typed), through the MySQL connector's client. The connection is encrypted; the user name and password are kept in memory for this session only, never in the file.",
+                "Les tables et vues des bases d'un serveur MariaDB (toutes, ou celle saisie), par le client du connecteur MySQL. La connexion est chiffrée ; le nom d'utilisateur et le mot de passe ne sont gardés qu'en mémoire, pour cette session, jamais dans le fichier.",
+            ),
             Source::Db2 => l.t(
                 "The tables and views of an IBM Db2 database, or the result of a SQL statement. The connection is encrypted (the server's TLS port); the user id and password are kept in memory for this session only, never in the file.",
                 "Les tables et vues d'une base IBM Db2, ou le résultat d'une instruction SQL. La connexion est chiffrée (le port TLS du serveur) ; l'identifiant et le mot de passe ne sont gardés qu'en mémoire, pour cette session, jamais dans le fichier.",
+            ),
+            Source::Informix => l.t(
+                "The tables and views of an IBM Informix database, or the result of a SQL statement, read over the server's DRDA port (the Db2 connector's protocol). The connection is encrypted; the user id and password are kept in memory for this session only, never in the file.",
+                "Les tables et vues d'une base IBM Informix, ou le résultat d'une instruction SQL, lues par le port DRDA du serveur (le protocole du connecteur Db2). La connexion est chiffrée ; l'identifiant et le mot de passe ne sont gardés qu'en mémoire, pour cette session, jamais dans le fichier.",
+            ),
+            Source::Hana => l.t(
+                "The tables and views of an SAP HANA database's schemas, or the result of a SQL statement. The connection is encrypted; the user and password are kept in memory for this session only, never in the file.",
+                "Les tables et vues des schémas d'une base SAP HANA, ou le résultat d'une instruction SQL. La connexion est chiffrée ; l'utilisateur et le mot de passe ne sont gardés qu'en mémoire, pour cette session, jamais dans le fichier.",
+            ),
+            Source::Exasol => l.t(
+                "The tables and views of each schema of an Exasol cluster, over its WebSocket interface. The connection is encrypted unless Encrypted is off; the user and password are kept in memory for this session only, never in the file; the port is 8563 unless given.",
+                "Les tables et vues de chaque schéma d'un cluster Exasol, par son interface WebSocket. La connexion est chiffrée sauf si Chiffré est désactivé ; l'utilisateur et le mot de passe ne sont gardés qu'en mémoire, pour cette session, jamais dans le fichier ; le port est 8563 sauf s'il est indiqué.",
+            ),
+            Source::Spark => l.t(
+                "The tables and views of a Spark cluster's HiveServer2 (Thrift) service, over TCP or HTTP. The connection is encrypted; the user and password are kept in memory for this session only, never in the file.",
+                "Les tables et vues du service HiveServer2 (Thrift) d'un cluster Spark, par TCP ou HTTP. La connexion est chiffrée ; l'utilisateur et le mot de passe ne sont gardés qu'en mémoire, pour cette session, jamais dans le fichier.",
+            ),
+            Source::Impala => l.t(
+                "The tables and views of each database of an Impala server. The connection is encrypted; the user and password are kept in memory for this session only, never in the file.",
+                "Les tables et vues de chaque base d'un serveur Impala. La connexion est chiffrée ; l'utilisateur et le mot de passe ne sont gardés qu'en mémoire, pour cette session, jamais dans le fichier.",
+            ),
+            Source::HiveLlap => l.t(
+                "The tables and views of one database of an Apache Hive LLAP server (HiveServer2 over Thrift), over TCP or HTTP. The connection is encrypted; the user and password are kept in memory for this session only, never in the file.",
+                "Les tables et vues d'une base d'un serveur Apache Hive LLAP (HiveServer2 par Thrift), par TCP ou HTTP. La connexion est chiffrée ; l'utilisateur et le mot de passe ne sont gardés qu'en mémoire, pour cette session, jamais dans le fichier.",
+            ),
+            Source::AzureHiveLlap => l.t(
+                "The tables and views of one database of an Azure HDInsight Interactive Query (Hive LLAP) cluster, over HTTPS. The user and password are kept in memory for this session only, never in the file.",
+                "Les tables et vues d'une base d'un cluster Azure HDInsight Interactive Query (Hive LLAP), par HTTPS. L'utilisateur et le mot de passe ne sont gardés qu'en mémoire, pour cette session, jamais dans le fichier.",
+            ),
+            Source::AzureSql => l.t(
+                "The tables and views of a database in Azure SQL, or the result of a SQL statement, through the SQL Server connector. The connection is always encrypted; Azure's gateway may hand it to another host, which is followed once.",
+                "Les tables et vues d'une base Azure SQL, ou le résultat d'une instruction SQL, par le connecteur SQL Server. La connexion est toujours chiffrée ; la passerelle d'Azure peut la confier à un autre hôte, qui est suivi une fois.",
+            ),
+            Source::AzureSynapse => l.t(
+                "The tables and views of an Azure Synapse Analytics SQL pool (dedicated, or the serverless endpoint), or the result of a SQL statement, through the SQL Server connector over an encrypted connection.",
+                "Les tables et vues d'un pool SQL Azure Synapse Analytics (dédié, ou le point de terminaison serverless), ou le résultat d'une instruction SQL, par le connecteur SQL Server sur une connexion chiffrée.",
+            ),
+            Source::AzureSqlMi => l.t(
+                "The tables and views of a database on an Azure SQL managed instance, or the result of a SQL statement, through the SQL Server connector over an encrypted connection. The public endpoint listens on port 3342.",
+                "Les tables et vues d'une base d'une instance managée Azure SQL, ou le résultat d'une instruction SQL, par le connecteur SQL Server sur une connexion chiffrée. Le point de terminaison public écoute sur le port 3342.",
+            ),
+            Source::AzurePostgres => l.t(
+                "The tables and views of a database on an Azure Database for PostgreSQL server, through the PostgreSQL connector. The connection is always encrypted, whatever BICRAFT_POSTGRESQL_ENCRYPT says.",
+                "Les tables et vues d'une base d'un serveur Azure Database pour PostgreSQL, par le connecteur PostgreSQL. La connexion est toujours chiffrée, quoi que dise BICRAFT_POSTGRESQL_ENCRYPT.",
+            ),
+            Source::AzureMySql => l.t(
+                "The tables and views of an Azure Database for MySQL server's databases, through the MySQL connector. The connection is always encrypted, whatever BICRAFT_MYSQL_ENCRYPT says.",
+                "Les tables et vues des bases d'un serveur Azure Database pour MySQL, par le connecteur MySQL. La connexion est toujours chiffrée, quoi que dise BICRAFT_MYSQL_ENCRYPT.",
+            ),
+            Source::Redshift => l.t(
+                "The tables and views of an Amazon Redshift cluster's or serverless workgroup's database, by schema, through the PostgreSQL connector. The connection is always encrypted, whatever BICRAFT_POSTGRESQL_ENCRYPT says; the port is 5439 unless given.",
+                "Les tables et vues d'une base d'un cluster ou d'un groupe de travail sans serveur Amazon Redshift, par schéma, par le connecteur PostgreSQL. La connexion est toujours chiffrée, quoi que dise BICRAFT_POSTGRESQL_ENCRYPT ; le port est 5439 sauf s'il est indiqué.",
+            ),
+            Source::ClickHouse => l.t(
+                "The tables and views of each database of a ClickHouse server, read through its HTTP interface. The connection is HTTPS unless BICRAFT_CLICKHOUSE_ENCRYPT says otherwise; the user name and password are kept in memory for this session only, never in the file; the port is 8443 unless given.",
+                "Les tables et vues de chaque base d'un serveur ClickHouse, lues par son interface HTTP. La connexion passe par HTTPS sauf si BICRAFT_CLICKHOUSE_ENCRYPT dit autre chose ; le nom d'utilisateur et le mot de passe ne sont gardés qu'en mémoire, pour cette session, jamais dans le fichier ; le port est 8443 sauf s'il est indiqué.",
+            ),
+            Source::Vertica => l.t(
+                "The tables and views of each schema of a Vertica database, through the PostgreSQL connector's client in its Vertica mode. The connection is encrypted unless BICRAFT_POSTGRESQL_ENCRYPT says otherwise; the user name and password are kept in memory for this session only, never in the file; the port is 5433 unless given.",
+                "Les tables et vues de chaque schéma d'une base Vertica, par le client du connecteur PostgreSQL dans son mode Vertica. La connexion est chiffrée sauf si BICRAFT_POSTGRESQL_ENCRYPT dit autre chose ; le nom d'utilisateur et le mot de passe ne sont gardés qu'en mémoire, pour cette session, jamais dans le fichier ; le port est 5433 sauf s'il est indiqué.",
             ),
             Source::Snowflake => l.t(
                 "The tables and views of a Snowflake account's databases, read through Snowflake's SQL API with a programmatic access token. The token is kept in memory for this session only, never in the file.",
@@ -239,12 +458,30 @@ impl Source {
         match self {
             Source::Folder => Icon::Folder,
             Source::Sql => Icon::Server,
-            Source::Postgres | Source::MySql | Source::Db2 => Icon::Server,
+            Source::Postgres
+            | Source::MySql
+            | Source::MariaDb
+            | Source::Db2
+            | Source::Informix
+            | Source::Hana
+            | Source::Exasol
+            | Source::Spark
+            | Source::Impala
+            | Source::HiveLlap
+            | Source::AzureHiveLlap => Icon::Server,
+            Source::AzureSql
+            | Source::AzureSynapse
+            | Source::AzureSqlMi
+            | Source::AzurePostgres
+            | Source::AzureMySql
+            | Source::Redshift
+            | Source::Vertica
+            | Source::ClickHouse => Icon::Server,
             Source::Snowflake | Source::Databricks => Icon::Server,
             Source::Web => Icon::Language,
             Source::OData => Icon::Link,
             Source::SharePointFolder => Icon::Folder,
-            Source::Json | Source::Xml | Source::Parquet => Icon::File,
+            Source::Json | Source::Xml | Source::Parquet | Source::Access => Icon::File,
             _ => Icon::Table,
         }
     }
@@ -256,11 +493,28 @@ impl Source {
             Source::Json => Some(&["json"]),
             Source::Xml => Some(&["xml"]),
             Source::Parquet => Some(&["parquet"]),
+            Source::Access => Some(&["accdb", "mdb"]),
             Source::Folder
             | Source::Sql
             | Source::Postgres
             | Source::MySql
+            | Source::MariaDb
             | Source::Db2
+            | Source::Informix
+            | Source::Hana
+            | Source::Exasol
+            | Source::Spark
+            | Source::Impala
+            | Source::HiveLlap
+            | Source::AzureHiveLlap
+            | Source::AzureSql
+            | Source::AzureSynapse
+            | Source::AzureSqlMi
+            | Source::AzurePostgres
+            | Source::AzureMySql
+            | Source::Redshift
+            | Source::Vertica
+            | Source::ClickHouse
             | Source::Snowflake
             | Source::Databricks
             | Source::Web
@@ -334,6 +588,13 @@ pub struct SqlForm {
     /// environment's.
     pub user: String,
     pub password: Secret,
+    /// Spark's protocol, Hive LLAP's Thrift transport: Thrift over HTTP (`SparkProtocol.HTTP`)
+    /// rather than TCP.
+    pub http: bool,
+    /// Impala's anonymous access instead of a login.
+    pub anonymous: bool,
+    /// Exasol without encryption (`Exasol.Database(server, "No")`); off: encrypted, `"Yes"`.
+    pub plain: bool,
 }
 
 /// A Snowflake account's or a Databricks warehouse's connection, typed in the gallery.
@@ -782,7 +1043,7 @@ fn connect_url(app: &mut App) {
     );
 }
 
-/// Connect on a SQL Server, PostgreSQL, MySQL or Db2 database: `source.credentials` when a login is typed
+/// Connect on a SQL Server, PostgreSQL, MySQL, Db2, Informix or SAP HANA database: `source.credentials` when a login is typed
 /// (the password field is emptied at once), then `source.navigate`.
 fn connect_sql(app: &mut App) {
     let l = app.lang;
@@ -790,7 +1051,11 @@ fn connect_sql(app: &mut App) {
         return;
     };
     let server = d.sql.server.trim().to_string();
-    if server.is_empty() || d.sql.database.trim().is_empty() {
+    if server.is_empty() {
+        d.problem = Some(l.t("Type the server.", "Saisissez le serveur.").into());
+        return;
+    }
+    if d.source.takes_database() && !d.source.database_optional() && d.sql.database.trim().is_empty() {
         d.problem = Some(
             l.t(
                 "Type the server and the database.",
@@ -800,8 +1065,9 @@ fn connect_sql(app: &mut App) {
         );
         return;
     }
+    let anonymous = d.source == Source::Impala && d.sql.anonymous;
     let user = d.sql.user.trim().to_string();
-    if user.is_empty() {
+    if user.is_empty() && !anonymous {
         navigate(app);
         return;
     }
@@ -810,11 +1076,16 @@ fn connect_sql(app: &mut App) {
     d.busy = true;
     d.problem = None;
     let g = d.generation;
-    let kind = d.source.kind();
+    let kind = d.source.credential_kind();
+    let params = if anonymous {
+        json!({"kind": kind, "server": server, "authentication": "anonymous"})
+    } else {
+        json!({"kind": kind, "server": server, "user": user, "password": password})
+    };
     app.run(
         Call {
             id: CREDENTIALS,
-            params: json!({"kind": kind, "server": server, "user": user, "password": password}),
+            params,
         },
         Then::GetData(Step::Credentials(g)),
     );
@@ -896,13 +1167,18 @@ fn navigate(app: &mut App) {
         }
         p
     } else {
-        let mut p = json!({
-            "kind": d.source.kind(),
-            "server": d.sql.server.trim(),
-            "database": d.sql.database.trim(),
-        });
-        if !d.sql.query.trim().is_empty() {
+        let mut p = json!({"kind": d.source.kind(), "server": d.sql.server.trim()});
+        if d.source.takes_database() && !(d.source.database_optional() && d.sql.database.trim().is_empty()) {
+            p["database"] = json!(d.sql.database.trim());
+        }
+        if d.source.takes_statement() && !d.sql.query.trim().is_empty() {
             p["query"] = json!(d.sql.query.trim());
+        }
+        if matches!(d.source, Source::Spark | Source::HiveLlap) {
+            p["protocol"] = json!(if d.sql.http { "http" } else { "standard" });
+        }
+        if d.source == Source::Exasol {
+            p["encrypted"] = json!(!d.sql.plain);
         }
         p
     };
@@ -1162,18 +1438,27 @@ fn gallery(
         ui.vertical(|ui| {
             ui.set_width(220.0);
             ui.label(RichText::new(l.t("Sources", "Sources")).font(theme::bold(13.0)));
-            for src in Source::ALL {
-                let on = d.source == src;
-                let r = ui.horizontal(|ui| {
-                    let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
-                    icons::paint(ui.painter(), rect, src.icon(), t.text, false);
-                    ui.selectable_label(on, src.text(l))
+            // the list scrolls, so the dialog (centred, not resizable) stays within the window
+            egui::ScrollArea::vertical()
+                .id_salt("get-data-sources")
+                .animated(false)
+                .auto_shrink([false, false])
+                .max_height(560.0)
+                .show(ui, |ui| {
+                    for src in Source::ALL {
+                        let on = d.source == src;
+                        let r = ui.horizontal(|ui| {
+                            let (rect, _) =
+                                ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+                            icons::paint(ui.painter(), rect, src.icon(), t.text, false);
+                            ui.selectable_label(on, src.text(l))
+                        });
+                        if r.inner.clicked() && !on {
+                            d.source = src;
+                            d.problem = None;
+                        }
+                    }
                 });
-                if r.inner.clicked() && !on {
-                    d.source = src;
-                    d.problem = None;
-                }
-            }
             ui.separator();
             ui.label(RichText::new(l.t("Other", "Autres")).font(theme::bold(13.0)));
             if ui
@@ -1219,8 +1504,11 @@ fn gallery(
                     ui.spinner();
                 }
                 let ready = match d.source {
-                    Source::Sql | Source::Postgres | Source::MySql | Source::Db2 => {
-                        !d.sql.server.trim().is_empty() && !d.sql.database.trim().is_empty()
+                    s if s.is_database() => {
+                        !d.sql.server.trim().is_empty()
+                            && (!s.takes_database()
+                                || s.database_optional()
+                                || !d.sql.database.trim().is_empty())
                     }
                     Source::Snowflake | Source::Databricks => {
                         !d.cloud.server.trim().is_empty() && !d.cloud.warehouse.trim().is_empty()
@@ -1242,47 +1530,147 @@ fn gallery(
     });
 }
 
-/// A SQL Server, PostgreSQL, MySQL or Db2 database: server, database, an optional SQL statement, a login.
+/// A SQL Server, PostgreSQL, MySQL, Db2, Informix, SAP HANA or Hive LLAP database, a Spark or Impala server, one of
+/// Azure's or Amazon Redshift: server, database (none for SAP HANA, Exasol, Spark and Impala), an
+/// optional SQL statement (not for the Azure PostgreSQL and MySQL, Amazon Redshift, Exasol, Spark,
+/// Impala and Hive LLAP functions), Spark's protocol, Hive LLAP's transport or Exasol's encryption,
+/// a login (or Impala's anonymous access).
 fn sql_fields(ui: &mut Ui, f: &mut SqlForm, source: Source, l: Lang, t: &Tokens, acts: &mut Vec<Act>) {
     let enter = |ui: &Ui, r: &egui::Response| r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-    let hint = if matches!(source, Source::Postgres | Source::MySql | Source::Db2) {
-        l.t("host or host:port", "hôte ou hôte:port")
-    } else {
-        l.t(
+    let hint = match source {
+        Source::Postgres | Source::MySql | Source::Db2 => l.t("host or host:port", "hôte ou hôte:port"),
+        Source::MariaDb => l.t(
+            "host, host:port or host:port;database (default port 3306)",
+            "hôte, hôte:port ou hôte:port;base (port 3306 par défaut)",
+        ),
+        Source::Informix => l.t(
+            "host:port, the port of the server's DRDA listener",
+            "hôte:port, le port de l'écouteur DRDA du serveur",
+        ),
+        Source::Hana => l.t(
+            "host or host:port (default 30015), or <instance>.hanacloud.ondemand.com:443",
+            "hôte ou hôte:port (30015 par défaut), ou <instance>.hanacloud.ondemand.com:443",
+        ),
+        Source::Spark if f.http => l.t(
+            "http[s]://host[:port][/path] (default port 10001, path /cliservice)",
+            "http[s]://hôte[:port][/chemin] (port 10001 et chemin /cliservice par défaut)",
+        ),
+        Source::Spark => l.t("host or host:port (default 10000)", "hôte ou hôte:port (10000 par défaut)"),
+        Source::Impala => l.t("host or host:port (default 21050)", "hôte ou hôte:port (21050 par défaut)"),
+        Source::HiveLlap if f.http => l.t(
+            "http[s]://host[:port][/path] (default port 10501, path /cliservice)",
+            "http[s]://hôte[:port][/chemin] (port 10501 et chemin /cliservice par défaut)",
+        ),
+        Source::HiveLlap => l.t("host or host:port (default 10500)", "hôte ou hôte:port (10500 par défaut)"),
+        Source::AzureHiveLlap => l.t(
+            "<cluster>.azurehdinsight.net (HTTPS, port 443 and path /hive2 by default)",
+            "<cluster>.azurehdinsight.net (HTTPS, port 443 et chemin /hive2 par défaut)",
+        ),
+        Source::AzureSql => l.t("<server>.database.windows.net", "<serveur>.database.windows.net"),
+        Source::AzureSynapse => l.t(
+            "<workspace>.sql.azuresynapse.net, or <workspace>-ondemand.sql.azuresynapse.net for the serverless endpoint",
+            "<espace>.sql.azuresynapse.net, ou <espace>-ondemand.sql.azuresynapse.net pour le point de terminaison serverless",
+        ),
+        Source::AzureSqlMi => l.t(
+            "<instance>.public.<zone>.database.windows.net,3342 (public endpoint) or <instance>.<zone>.database.windows.net",
+            "<instance>.public.<zone>.database.windows.net,3342 (point de terminaison public) ou <instance>.<zone>.database.windows.net",
+        ),
+        Source::AzurePostgres => l.t(
+            "<server>.postgres.database.azure.com",
+            "<serveur>.postgres.database.azure.com",
+        ),
+        Source::AzureMySql => l.t("<server>.mysql.database.azure.com", "<serveur>.mysql.database.azure.com"),
+        Source::Redshift => l.t(
+            "<cluster>.<id>.<region>.redshift.amazonaws.com or <workgroup>.<account>.<region>.redshift-serverless.amazonaws.com, optionally :port (default 5439)",
+            "<cluster>.<id>.<région>.redshift.amazonaws.com ou <groupe>.<compte>.<région>.redshift-serverless.amazonaws.com, avec :port en option (5439 par défaut)",
+        ),
+        Source::Vertica => l.t("host or host:port (default 5433)", "hôte ou hôte:port (5433 par défaut)"),
+        Source::ClickHouse => l.t("host or host:port (default 8443)", "hôte ou hôte:port (8443 par défaut)"),
+        Source::Exasol => l.t(
+            "host, host1..3 range or host,host list, optionally :port (default 8563); host/FINGERPRINT pins the certificate",
+            "hôte, plage hôte1..3 ou liste hôte,hôte, avec :port en option (8563 par défaut) ; hôte/EMPREINTE épingle le certificat",
+        ),
+        _ => l.t(
             "host, host,port or host\\instance",
             "hôte, hôte,port ou hôte\\instance",
-        )
+        ),
     };
     let r = labelled_text(ui, l.t("Server", "Serveur"), &mut f.server, 330.0).on_hover_text(hint);
     if enter(ui, &r) {
         acts.push(Act::Connect);
     }
-    let r = labelled_text(ui, l.t("Database", "Base de données"), &mut f.database, 330.0);
-    if enter(ui, &r) {
-        acts.push(Act::Connect);
+    if source.takes_database() {
+        let mut r = labelled_text(ui, l.t("Database", "Base de données"), &mut f.database, 330.0);
+        if source.database_optional() {
+            r = r.on_hover_text(l.t(
+                "Optional: empty lists every database",
+                "Facultatif : vide, toutes les bases sont listées",
+            ));
+        }
+        if enter(ui, &r) {
+            acts.push(Act::Connect);
+        }
     }
-    ui.horizontal_top(|ui| {
-        let r = ui.add_sized(
-            [110.0, 20.0],
-            egui::Label::new(l.t("SQL statement", "Instruction SQL")),
-        );
-        ui.add(
-            egui::TextEdit::multiline(&mut f.query)
-                .char_limit(256 * 1024)
-                .desired_rows(3)
-                .desired_width(330.0)
-                .hint_text(l.t("Optional", "Facultatif")),
-        )
-        .labelled_by(r.id);
-    });
+    if matches!(source, Source::Spark | Source::HiveLlap) {
+        let label = if source == Source::Spark {
+            l.t("Protocol", "Protocole")
+        } else {
+            l.t("Thrift transport", "Transport Thrift")
+        };
+        ui.horizontal(|ui| {
+            ui.add_sized([110.0, 20.0], egui::Label::new(label));
+            ui.radio_value(&mut f.http, false, l.t("Standard (TCP)", "Standard (TCP)"));
+            ui.radio_value(&mut f.http, true, "HTTP");
+        });
+    }
+    if source == Source::Exasol {
+        let mut encrypted = !f.plain;
+        ui.checkbox(&mut encrypted, l.t("Encrypted (TLS)", "Chiffré (TLS)"));
+        f.plain = !encrypted;
+    }
+    if source.takes_statement() {
+        ui.horizontal_top(|ui| {
+            let r = ui.add_sized(
+                [110.0, 20.0],
+                egui::Label::new(l.t("SQL statement", "Instruction SQL")),
+            );
+            ui.add(
+                egui::TextEdit::multiline(&mut f.query)
+                    .char_limit(256 * 1024)
+                    .desired_rows(3)
+                    .desired_width(330.0)
+                    .hint_text(l.t("Optional", "Facultatif")),
+            )
+            .labelled_by(r.id);
+        });
+    }
     ui.add_space(6.0);
     let heading = match source {
-        Source::Postgres => l.t("PostgreSQL user", "Utilisateur PostgreSQL"),
-        Source::MySql => l.t("MySQL user", "Utilisateur MySQL"),
+        Source::Postgres | Source::AzurePostgres => l.t("PostgreSQL user", "Utilisateur PostgreSQL"),
+        Source::MySql | Source::AzureMySql => l.t("MySQL user", "Utilisateur MySQL"),
+        Source::MariaDb => l.t("MariaDB user", "Utilisateur MariaDB"),
         Source::Db2 => l.t("Db2 user", "Utilisateur Db2"),
+        Source::Informix => l.t("Informix user", "Utilisateur Informix"),
+        Source::Hana => l.t("SAP HANA user", "Utilisateur SAP HANA"),
+        Source::Spark => l.t("Spark user", "Utilisateur Spark"),
+        Source::Impala => l.t("Impala user", "Utilisateur Impala"),
+        Source::HiveLlap | Source::AzureHiveLlap => l.t("Hive LLAP user", "Utilisateur Hive LLAP"),
+        Source::Redshift => l.t("Amazon Redshift user", "Utilisateur Amazon Redshift"),
+        Source::Vertica => l.t("Vertica user", "Utilisateur Vertica"),
+        Source::ClickHouse => l.t("ClickHouse user", "Utilisateur ClickHouse"),
+        Source::Exasol => l.t("Exasol user", "Utilisateur Exasol"),
         _ => l.t("SQL Server login", "Identifiant SQL Server"),
     };
     ui.label(RichText::new(heading).font(theme::bold(13.0)));
+    if source == Source::Impala {
+        ui.checkbox(
+            &mut f.anonymous,
+            l.t(
+                "Anonymous access (no user name)",
+                "Accès anonyme (sans nom d'utilisateur)",
+            ),
+        );
+    }
     labelled_text(ui, l.t("User name", "Nom d'utilisateur"), &mut f.user, 200.0);
     let r = ui
         .horizontal(|ui| {
@@ -1290,7 +1678,13 @@ fn sql_fields(ui: &mut Ui, f: &mut SqlForm, source: Source, l: Lang, t: &Tokens,
             ui.add(
                 egui::TextEdit::singleline(&mut f.password.0)
                     .password(true)
-                    .char_limit(128)
+                    // an Azure PostgreSQL or MySQL server takes a Microsoft Entra access token
+                    // as the password
+                    .char_limit(if matches!(source, Source::AzurePostgres | Source::AzureMySql) {
+                        16 * 1024
+                    } else {
+                        128
+                    })
                     .desired_width(200.0),
             )
             .labelled_by(r.id)
@@ -1308,9 +1702,65 @@ fn sql_fields(ui: &mut Ui, f: &mut SqlForm, source: Source, l: Lang, t: &Tokens,
             "Kept in memory for this session only, never in the file. Empty: the user entered before for this server, else BICRAFT_MYSQL_USER and BICRAFT_MYSQL_PASSWORD. Without TLS, a server that asks for the password itself (caching_sha2_password's full authentication) is refused.",
             "Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : l'utilisateur déjà saisi pour ce serveur, sinon BICRAFT_MYSQL_USER et BICRAFT_MYSQL_PASSWORD. Sans TLS, un serveur qui demande le mot de passe lui-même (authentification complète de caching_sha2_password) est refusé.",
         ),
+        Source::MariaDb => l.t(
+            "Kept in memory for this session only, never in the file. Empty: the user entered before for this server, else BICRAFT_MARIADB_USER and BICRAFT_MARIADB_PASSWORD. mysql_native_password, or the password itself inside TLS; MariaDB's ed25519 and PARSEC sign-in are not supported.",
+            "Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : l'utilisateur déjà saisi pour ce serveur, sinon BICRAFT_MARIADB_USER et BICRAFT_MARIADB_PASSWORD. mysql_native_password, ou le mot de passe lui-même dans TLS ; les connexions ed25519 et PARSEC de MariaDB ne sont pas prises en charge.",
+        ),
+        Source::AzurePostgres => l.t(
+            "Kept in memory for this session only, never in the file. Empty: the user entered before for this server, else BICRAFT_POSTGRESQL_USER and BICRAFT_POSTGRESQL_PASSWORD. The user name goes as typed (user@server for servers that ask for it). For a Microsoft Entra sign-in, type the Entra user or group and an access token as the password.",
+            "Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : l'utilisateur déjà saisi pour ce serveur, sinon BICRAFT_POSTGRESQL_USER et BICRAFT_POSTGRESQL_PASSWORD. Le nom d'utilisateur part tel que saisi (utilisateur@serveur pour les serveurs qui le demandent). Pour une connexion Microsoft Entra, saisissez l'utilisateur ou le groupe Entra et un jeton d'accès comme mot de passe.",
+        ),
+        Source::AzureMySql => l.t(
+            "Kept in memory for this session only, never in the file. Empty: the user entered before for this server, else BICRAFT_MYSQL_USER and BICRAFT_MYSQL_PASSWORD. The user name goes as typed (user@server for servers that ask for it). For a Microsoft Entra sign-in, type the Entra user or group and an access token as the password.",
+            "Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : l'utilisateur déjà saisi pour ce serveur, sinon BICRAFT_MYSQL_USER et BICRAFT_MYSQL_PASSWORD. Le nom d'utilisateur part tel que saisi (utilisateur@serveur pour les serveurs qui le demandent). Pour une connexion Microsoft Entra, saisissez l'utilisateur ou le groupe Entra et un jeton d'accès comme mot de passe.",
+        ),
+        Source::Redshift => l.t(
+            "Kept in memory for this session only, never in the file. Empty: the user entered before for this server, else BICRAFT_POSTGRESQL_USER and BICRAFT_POSTGRESQL_PASSWORD. A database user and its password only: IAM and Microsoft Entra sign-in are not supported.",
+            "Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : l'utilisateur déjà saisi pour ce serveur, sinon BICRAFT_POSTGRESQL_USER et BICRAFT_POSTGRESQL_PASSWORD. Un utilisateur de base de données et son mot de passe seulement : les connexions IAM et Microsoft Entra ne sont pas prises en charge.",
+        ),
+        Source::ClickHouse => l.t(
+            "Kept in memory for this session only, never in the file. Empty: the user entered before for this server, else BICRAFT_CLICKHOUSE_USER and BICRAFT_CLICKHOUSE_PASSWORD. A user name and its password only, sent in the request's headers over HTTPS; other sign-in methods are not supported.",
+            "Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : l'utilisateur déjà saisi pour ce serveur, sinon BICRAFT_CLICKHOUSE_USER et BICRAFT_CLICKHOUSE_PASSWORD. Un nom d'utilisateur et son mot de passe seulement, envoyés dans les en-têtes de la requête par HTTPS ; les autres méthodes de connexion ne sont pas prises en charge.",
+        ),
+        Source::Vertica => l.t(
+            "Kept in memory for this session only, never in the file. Empty: the user entered before for this server, else BICRAFT_VERTICA_USER and BICRAFT_VERTICA_PASSWORD. A database user and its password only (SHA-512, MD5 or the password itself inside TLS); Kerberos and OAuth sign-in are not supported.",
+            "Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : l'utilisateur déjà saisi pour ce serveur, sinon BICRAFT_VERTICA_USER et BICRAFT_VERTICA_PASSWORD. Un utilisateur de base de données et son mot de passe seulement (SHA-512, MD5 ou le mot de passe lui-même dans TLS) ; les connexions Kerberos et OAuth ne sont pas prises en charge.",
+        ),
+        Source::AzureSql | Source::AzureSynapse | Source::AzureSqlMi => l.t(
+            "Kept in memory for this session only, never in the file. Empty: the login entered before for this server, else BICRAFT_SQLSERVER_USER and BICRAFT_SQLSERVER_PASSWORD. The login goes as typed (login@server is accepted). For a Microsoft Entra sign-in, leave it empty and use Data source settings › Sign in….",
+            "Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : l'identifiant déjà saisi pour ce serveur, sinon BICRAFT_SQLSERVER_USER et BICRAFT_SQLSERVER_PASSWORD. L'identifiant part tel que saisi (identifiant@serveur est accepté). Pour une connexion Microsoft Entra, laissez-le vide et utilisez Paramètres de source de données › Se connecter….",
+        ),
         Source::Db2 => l.t(
             "Kept in memory for this session only, never in the file. Empty: the user entered before for this server, else BICRAFT_DB2_USER and BICRAFT_DB2_PASSWORD. The server must accept TLS on its port (default 50000); Kerberos and encrypted user id and password sign-in are not supported.",
             "Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : l'utilisateur déjà saisi pour ce serveur, sinon BICRAFT_DB2_USER et BICRAFT_DB2_PASSWORD. Le serveur doit accepter TLS sur son port (50000 par défaut) ; les connexions Kerberos et à identifiant et mot de passe chiffrés ne sont pas prises en charge.",
+        ),
+        Source::Informix => l.t(
+            "Kept in memory for this session only, never in the file. Empty: the user entered before for this server, else BICRAFT_INFORMIX_USER and BICRAFT_INFORMIX_PASSWORD. The server's DRDA listener must accept TLS; Kerberos and encrypted user id and password sign-in are not supported.",
+            "Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : l'utilisateur déjà saisi pour ce serveur, sinon BICRAFT_INFORMIX_USER et BICRAFT_INFORMIX_PASSWORD. L'écouteur DRDA du serveur doit accepter TLS ; les connexions Kerberos et à identifiant et mot de passe chiffrés ne sont pas prises en charge.",
+        ),
+        Source::Hana => l.t(
+            "Kept in memory for this session only, never in the file. Empty: the user entered before for this server, else BICRAFT_SAPHANA_USER and BICRAFT_SAPHANA_PASSWORD. A database user and its password only (SCRAM); Kerberos, SAML, JWT and X.509 sign-in are not supported.",
+            "Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : l'utilisateur déjà saisi pour ce serveur, sinon BICRAFT_SAPHANA_USER et BICRAFT_SAPHANA_PASSWORD. Un utilisateur de base de données et son mot de passe seulement (SCRAM) ; les connexions Kerberos, SAML, JWT et X.509 ne sont pas prises en charge.",
+        ),
+        Source::Exasol => l.t(
+            "Kept in memory for this session only, never in the file. Empty: the user entered before for this server, else BICRAFT_EXASOL_USER and BICRAFT_EXASOL_PASSWORD. A database user and its password only (sent encrypted with the server's RSA key); sign-in with an access token or an OpenID refresh token is not supported.",
+            "Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : l'utilisateur déjà saisi pour ce serveur, sinon BICRAFT_EXASOL_USER et BICRAFT_EXASOL_PASSWORD. Un utilisateur de base de données et son mot de passe seulement (envoyé chiffré par la clé RSA du serveur) ; la connexion par jeton d'accès ou jeton d'actualisation OpenID n'est pas prise en charge.",
+        ),
+        Source::Spark => l.t(
+            "Kept in memory for this session only, never in the file. Empty: the user entered before for this server, else BICRAFT_SPARK_USER and BICRAFT_SPARK_PASSWORD. A user name and password only (SASL PLAIN, or HTTP basic authentication); Windows (Kerberos) sign-in is not supported.",
+            "Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : l'utilisateur déjà saisi pour ce serveur, sinon BICRAFT_SPARK_USER et BICRAFT_SPARK_PASSWORD. Un nom d'utilisateur et un mot de passe seulement (SASL PLAIN, ou authentification HTTP de base) ; la connexion Windows (Kerberos) n'est pas prise en charge.",
+        ),
+        Source::Impala => l.t(
+            "Kept in memory for this session only, never in the file. Empty: the user entered before for this server, else BICRAFT_IMPALA_USER and BICRAFT_IMPALA_PASSWORD. A user name and password (SASL PLAIN) or anonymous access; Windows (Kerberos) sign-in is not supported.",
+            "Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : l'utilisateur déjà saisi pour ce serveur, sinon BICRAFT_IMPALA_USER et BICRAFT_IMPALA_PASSWORD. Un nom d'utilisateur et un mot de passe (SASL PLAIN) ou l'accès anonyme ; la connexion Windows (Kerberos) n'est pas prise en charge.",
+        ),
+        Source::HiveLlap => l.t(
+            "Kept in memory for this session only, never in the file. Empty: the user entered before for this server, else BICRAFT_HIVELLAP_USER and BICRAFT_HIVELLAP_PASSWORD. A user name and password only (SASL PLAIN, or HTTP basic authentication); Windows (Kerberos) sign-in is not supported.",
+            "Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : l'utilisateur déjà saisi pour ce serveur, sinon BICRAFT_HIVELLAP_USER et BICRAFT_HIVELLAP_PASSWORD. Un nom d'utilisateur et un mot de passe seulement (SASL PLAIN, ou authentification HTTP de base) ; la connexion Windows (Kerberos) n'est pas prise en charge.",
+        ),
+        Source::AzureHiveLlap => l.t(
+            "Kept in memory for this session only, never in the file. Empty: the user entered before for this server, else BICRAFT_AZUREHIVELLAP_USER and BICRAFT_AZUREHIVELLAP_PASSWORD. The cluster's login and password (HTTP basic authentication over TLS).",
+            "Gardé en mémoire pour cette session seulement, jamais dans le fichier. Vide : l'utilisateur déjà saisi pour ce serveur, sinon BICRAFT_AZUREHIVELLAP_USER et BICRAFT_AZUREHIVELLAP_PASSWORD. L'identifiant et le mot de passe du cluster (authentification HTTP de base dans TLS).",
         ),
         _ =>         l.t(
             "Kept in memory for this session only, never in the file. Empty: the login entered before for this server, else BICRAFT_SQLSERVER_USER and BICRAFT_SQLSERVER_PASSWORD. Windows authentication is not supported.",

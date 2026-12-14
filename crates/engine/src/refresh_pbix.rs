@@ -25,6 +25,7 @@
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
 use bicraft_data::connect::Connectors;
@@ -320,7 +321,10 @@ pub(crate) fn refresh(s: &mut Session, req: Request) -> Result<Value, String> {
         "this package has no DataModel (a report connected to a published semantic model): its data is \
          refreshed where the model lives",
     )?;
-    if s.dirty && !req.force {
+    // unsaved Data load options alone are applied, as Desktop applies them at the next refresh;
+    // they stay unsaved (the refresh writes the file's own settings and model property)
+    let options_only = crate::model_props::unsaved_options_only(s);
+    if s.dirty && !options_only && !req.force {
         return Err(
             "the model has unsaved edits: save them first (file.save), or pass force: true to refresh the \
              file's saved model and keep the edits unsaved"
@@ -393,11 +397,24 @@ pub(crate) fn refresh(s: &mut Session, req: Request) -> Result<Value, String> {
         ));
     }
 
-    // 1. Load and evaluate (nothing is written unless every table loads).
-    let held = RefCell::new(held);
+    // 1. Load and evaluate (nothing is written unless every table loads). The import tables load
+    //    up to the model's `maxParallelismPerRefresh` at once (refresh_parallel.rs), one at a
+    //    time while a connector logs its statements; each reserves its rows in the one budget
+    //    shared by the loads, under a lock, so the total stays within the memory limit.
+    let width = if req.logs.tracks() {
+        1
+    } else {
+        // the session's model holds the unsaved parallel loading option
+        crate::refresh_parallel::width(match &s.model {
+            Some(m) if options_only => m,
+            _ => &base,
+        })
+    };
+    let held = Mutex::new(held);
     let admit = |table: &str, rows: usize, cols: &Cols| -> Result<(), String> {
         let bytes = table_bytes(rows, cols);
-        held.borrow_mut().try_grow(bytes).map_err(|e| {
+        let mut held = held.lock().unwrap_or_else(PoisonError::into_inner);
+        held.try_grow(bytes).map_err(|e| {
             format!(
                 "nothing was refreshed, the file is unchanged: table '{table}' ({rows} rows) needs about {} \
                  of memory, {e}",
@@ -405,7 +422,7 @@ pub(crate) fn refresh(s: &mut Session, req: Request) -> Result<Value, String> {
             )
         })
     };
-    let traces = RefCell::new(Vec::new());
+    let traces = Mutex::new(Vec::new());
     let ld = Load {
         root: req.root.as_deref(),
         connectors: req.connectors.clone(),
@@ -415,6 +432,7 @@ pub(crate) fn refresh(s: &mut Session, req: Request) -> Result<Value, String> {
         stored: plan.stored.clone(),
         admit: Some(&admit),
         traces: Some(&traces),
+        parallel: width,
     };
     // the import tables whose query, options and sources did not change since this session's
     // last refresh of the file keep their storage (refresh_cache.rs)
@@ -456,7 +474,10 @@ pub(crate) fn refresh(s: &mut Session, req: Request) -> Result<Value, String> {
             .cloned(),
     );
     if all.is_empty() {
-        // every table kept its storage: the file is not written
+        // every table kept its storage: the file is not written (unsaved options stay so)
+        if options_only {
+            crate::model_props::mark_options_only(s);
+        }
         return Ok(json!({
             "path": path.display().to_string(),
             "format": "pbix",
@@ -464,6 +485,8 @@ pub(crate) fn refresh(s: &mut Session, req: Request) -> Result<Value, String> {
             "tables": [],
             "kept": base.tables.len(),
             "reused": reused,
+            "new_tables": [],
+            "parallel_loads": width,
             "written": false,
             "skipped": plan.skipped,
             "stale": plan.stale,
@@ -479,6 +502,22 @@ pub(crate) fn refresh(s: &mut Session, req: Request) -> Result<Value, String> {
             "warnings": [],
         }));
     }
+    // The import tables loaded for the first time: a PBIX lists no earlier loads, so those the
+    // file stored no rows for (written without rows, `empty_tables`, or never loaded).
+    let new_tables: Vec<String> =
+        if crate::editor_settings::get(s, crate::editor_settings::IMPORT) == Some(true) {
+            all.iter()
+                .filter(|n| !listed(&plan.stored, n))
+                .filter(|n| find(&base, n).is_some_and(|t| kind_of(t) == Ok(Kind::Import)))
+                .filter(|n| matches!(editor.row_count(n), Ok(None | Some(0))))
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+    // The relationships from the sources go into the model the refresh writes, so the tables
+    // written again store their ends as a relationship needs.
+    let source_rels = source_relationships(s, &req, &mut base, &new_tables, &all);
     let changes = editor.changes_refreshing(&base, &all);
     let t_load = Instant::now();
     let gathered = crate::pbix_struct::gather(&changes, &base, &editor, &part_bytes, &ld).map_err(|e| {
@@ -496,7 +535,7 @@ pub(crate) fn refresh(s: &mut Session, req: Request) -> Result<Value, String> {
     let load_ms = crate::pbix_struct::millis_since(t_load);
     drop(part_bytes);
     // what each loaded import table read, for the next refresh
-    for (name, trace) in traces.borrow().iter() {
+    for (name, trace) in traces.lock().unwrap_or_else(PoisonError::into_inner).iter() {
         let Some(t) = find(&gathered.model, name).filter(|t| kind_of(t) == Ok(Kind::Import)) else {
             continue;
         };
@@ -565,14 +604,23 @@ pub(crate) fn refresh(s: &mut Session, req: Request) -> Result<Value, String> {
         package: out_pkg,
     });
     let mut warnings: Vec<String> = Vec::new();
-    if s.dirty {
+    if s.dirty && !options_only {
         warnings.push(
             "the model has unsaved edits: the file's saved model was refreshed, the edits are still unsaved"
                 .into(),
         );
-    } else if let Some(m) = read_back {
+    } else if let Some(mut m) = read_back {
+        if options_only {
+            keep_parallel_option(s.model.as_ref(), &mut m);
+        }
         s.model = Some(m);
         s.model_error = None;
+    }
+    if options_only {
+        warnings.push(
+            "the Data load options changed are applied and still unsaved: file.save writes them".into(),
+        );
+        crate::model_props::mark_options_only(s);
     }
     s.refresh = Default::default();
     s.refresh_reuse = bicraft_data::stamp::stamp(bicraft_data::stamp::SourceKind::File, &path).map(|file| {
@@ -604,6 +652,8 @@ pub(crate) fn refresh(s: &mut Session, req: Request) -> Result<Value, String> {
         "tables": tables,
         "kept": kept,
         "reused": reused,
+        "new_tables": new_tables,
+        "parallel_loads": width,
         "written": true,
         "skipped": plan.skipped,
         "stale": plan.stale,
@@ -621,7 +671,78 @@ pub(crate) fn refresh(s: &mut Session, req: Request) -> Result<Value, String> {
     if req.schema {
         out["schema"] = schema_out;
     }
+    if let Some(p) = source_rels {
+        out["source_relationships"] = p.json();
+    }
     Ok(out)
+}
+
+/// The relationships from the data sources of a PBIX refresh (File › Options › Data load,
+/// `relationship_source.rs`), as a project's refresh applies them, applied to `base`, the model
+/// the refresh writes: with the import option on, the sources' keys with a table of `new_tables`
+/// at one end become relationships; with the update option on, the relationships imported so
+/// follow their keys. A PBIX has no data snapshot to note them in, so the relationships imported
+/// so are recorded in the model's annotation [`crate::relationship_source::ANNOTATION`]. A
+/// relationship is added or moved only between tables this refresh writes again (`refreshed`),
+/// whose columns are then stored as a relationship needs; any other is passed over with why.
+/// `None` when neither option has anything to do.
+fn source_relationships(
+    s: &Session,
+    req: &Request,
+    base: &mut SemanticModel,
+    new_tables: &[String],
+    refreshed: &[String],
+) -> Option<crate::relationship_source::Plan> {
+    use crate::editor_settings::{IMPORT, REFRESH, get};
+    use crate::relationship_source as rs;
+    let import_keys = get(s, IMPORT) == Some(true);
+    let follow_keys = get(s, REFRESH) == Some(true);
+    let recorded = rs::annotated(base);
+    if !((import_keys && !new_tables.is_empty()) || (follow_keys && !recorded.is_empty())) {
+        return None;
+    }
+    let (keys, passed) = rs::read(
+        base,
+        &rs::Reader {
+            connectors: &req.connectors,
+            privacy: &req.privacy,
+            root: req.root.as_deref(),
+            clock: req.clock,
+            offset_minutes: req
+                .offset_minutes
+                .unwrap_or_else(|| crate::clock::offset_at_serial_ms(req.clock)),
+        },
+    );
+    let mut p = rs::plan(
+        base,
+        keys,
+        passed,
+        import_keys,
+        follow_keys,
+        new_tables,
+        &recorded,
+    );
+    p.keep_between(refreshed);
+    if !p.is_empty() {
+        let after = p.recorded_after(&recorded, base);
+        rs::apply(base, &p);
+        rs::annotate(base, &after);
+    }
+    Some(p)
+}
+
+/// Gives the model read back after a refresh the session's unsaved parallel loading option
+/// (`maxParallelismPerRefresh`), which the refresh does not write.
+fn keep_parallel_option(session: Option<&SemanticModel>, m: &mut SemanticModel) {
+    let p = crate::refresh_parallel::PROPERTY;
+    match session.and_then(|o| o.extra.get(p)) {
+        Some(v) => {
+            m.extra.insert(p.into(), v.clone());
+        }
+        None => {
+            m.extra.shift_remove(p);
+        }
+    }
 }
 
 #[cfg(test)]

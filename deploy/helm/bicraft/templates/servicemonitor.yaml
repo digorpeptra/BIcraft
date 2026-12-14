@@ -37,7 +37,11 @@ spec:
   endpoints:
     - port: metrics
       path: /metrics
-      scheme: http
+      scheme: {{ if and .Values.metrics.tls .Values.tls.secretName }}https{{ else }}http{{ end }}
+      {{- with .Values.metrics.serviceMonitor.tlsConfig }}
+      tlsConfig:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       interval: {{ .Values.metrics.serviceMonitor.interval }}
       scrapeTimeout: {{ .Values.metrics.serviceMonitor.scrapeTimeout }}
 {{- end }}

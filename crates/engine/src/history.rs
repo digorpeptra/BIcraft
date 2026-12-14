@@ -2,7 +2,7 @@
 //!
 //! **Snapshots, shared.** A history step keeps the session as it was before the step: the model,
 //! the report, their read errors (`model_error`, `report_error`), the edited model diagram
-//! (`diagram_layout`, shared text). Each part is an
+//! (`diagram_layout`, shared text), the editor settings (`editor_settings`, likewise). Each part is an
 //! `Arc` snapshot with an id; consecutive steps that leave a part alone share the same `Arc`, so
 //! a report-only edit costs no model copy and vice versa. Around every mutating command the live
 //! part is compared with the last snapshot (`PartialEq`, no allocation) and cloned only when it
@@ -101,6 +101,8 @@ struct State {
     report_error: Option<String>,
     /// The edited model diagram (`Session::diagram_layout`), shared between steps.
     diagram: Option<Arc<str>>,
+    /// The editor settings (`Session::editor_settings`), shared between steps.
+    editor: Option<Arc<str>>,
 }
 
 impl State {
@@ -110,6 +112,7 @@ impl State {
             && self.model_error == other.model_error
             && self.report_error == other.report_error
             && self.diagram == other.diagram
+            && self.editor == other.editor
     }
 }
 
@@ -171,6 +174,8 @@ pub(crate) struct History {
     saved_report: Option<u64>,
     /// The edited diagram of the saved state (meaningful while `saved_model` is known).
     saved_diagram: Option<Arc<str>>,
+    /// The editor settings of the saved state (likewise).
+    saved_editor: Option<Arc<str>>,
     tx: Option<Box<Tx>>,
 }
 
@@ -198,6 +203,7 @@ impl Default for History {
             saved_model: None,
             saved_report: None,
             saved_diagram: None,
+            saved_editor: None,
             tx: None,
         }
     }
@@ -359,17 +365,29 @@ fn sync(s: &mut Session) -> State {
         (Some(a), Some(b)) if &*a == b => Some(a),
         (_, live) => live.map(Arc::from),
     };
+    let editor = match (
+        old.as_ref().and_then(|o| o.editor.clone()),
+        s.editor_settings.as_deref(),
+    ) {
+        (Some(a), Some(b)) if &*a == b => Some(a),
+        (_, live) => live.map(Arc::from),
+    };
     let state = State {
         model,
         report,
         model_error: s.model_error.clone(),
         report_error: s.report_error.clone(),
         diagram,
+        editor,
     };
     if !s.dirty {
         h.saved_model = Some(state.model.id);
         h.saved_diagram = state.diagram.clone();
-    } else if h.saved_model == Some(state.model.id) && h.saved_diagram == state.diagram {
+        h.saved_editor = state.editor.clone();
+    } else if h.saved_model == Some(state.model.id)
+        && h.saved_diagram == state.diagram
+        && h.saved_editor == state.editor
+    {
         h.saved_model = None;
     }
     if !s.report_dirty {
@@ -388,13 +406,16 @@ fn restore(s: &mut Session, st: &State) {
     s.model_error = st.model_error.clone();
     s.report_error = st.report_error.clone();
     s.diagram_layout = st.diagram.as_deref().map(str::to_string);
+    s.editor_settings = st.editor.as_deref().map(str::to_string);
     s.history.current = Some(st.clone());
 }
 
 /// Dirty flags of `st` against the saved ids.
 fn recompute_flags(s: &mut Session, st: &State) {
     // a diagram edit (`diagram.move`) makes the model dirty without changing it
-    s.dirty = s.history.saved_model != Some(st.model.id) || s.history.saved_diagram != st.diagram;
+    s.dirty = s.history.saved_model != Some(st.model.id)
+        || s.history.saved_diagram != st.diagram
+        || s.history.saved_editor != st.editor;
     s.report_dirty = s.history.saved_report != Some(st.report.id);
 }
 

@@ -7,7 +7,7 @@
 //!
 //! Role: connect connector
 
-use std::net::TcpStream;
+use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -98,12 +98,12 @@ impl Product {
 
     /// The TLS handshake on the bare stream `tcp` (the protocol's request for encryption already
     /// answered), for the server `host`; at most 64 rounds.
-    pub fn handshake(
+    pub fn handshake<S: Read + Write>(
         &self,
-        tcp: TcpStream,
+        tcp: S,
         config: Arc<ClientConfig>,
         host: &str,
-    ) -> Result<StreamOwned<ClientConnection, TcpStream>, ConnectError> {
+    ) -> Result<StreamOwned<ClientConnection, S>, ConnectError> {
         let name = ServerName::try_from(host.to_string()).map_err(|_| {
             ConnectError::new(
                 ConnectErrorKind::Unsupported,

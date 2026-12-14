@@ -496,8 +496,11 @@ pub(crate) fn external(name: &str) -> Option<&'static str> {
         | "DatabricksMultiCloud"
         | "Impala"
         | "Vertica"
+        | "ClickHouse"
         | "Spark"
         | "Hive"
+        | "ApacheHiveLLAP"
+        | "AzureHiveLLAP"
         | "Exasol"
         | "Denodo"
         | "Netezza"
@@ -550,6 +553,18 @@ pub(crate) fn external(name: &str) -> Option<&'static str> {
 
 /// The error for an external connector: never evaluated.
 pub(crate) fn external_error(name: &str, what: &str) -> crate::Error {
+    if what == "a script runtime" {
+        let family = if name.starts_with("Python.") {
+            "python"
+        } else {
+            "r"
+        };
+        return crate::Error::ExternalSource(format!(
+            "`{name}` runs a script in a script runtime; bicraft runs it in your own interpreter \
+             only when you allow script execution for this query (allow_connectors: \
+             [\"{family}\"]), never on a server (the query is kept as written)"
+        ));
+    }
     crate::Error::ExternalSource(format!(
         "`{name}` reads {what}; bicraft never connects to external sources (the query is kept as \
          written)"

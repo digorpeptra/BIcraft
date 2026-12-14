@@ -556,6 +556,152 @@ fn refused_sign_ins_and_connections() {
     assert!(load_m_with(&q3, &options(&connector(USER, PASSWORD))).is_err());
 }
 
+/// Azure Database for PostgreSQL (G21): `AzurePostgreSQL.Database` runs as `PostgreSQL.Database`
+/// over TLS, a `user@server` login goes as typed, and an Azure server (by its function or its
+/// `*.postgres.database.azure.com` name) is never reached without TLS: no password, hash or
+/// login goes out in clear.
+#[test]
+fn azure_servers_run_over_tls_only() {
+    let srv = fake::start(Script {
+        method: Method::Cleartext,
+        ..Script::new("reader@pg-shop", PASSWORD, Arc::new(answer))
+    })
+    .unwrap();
+    let q = format!(
+        "Table.RemoveColumns(AzurePostgreSQL.Database(\"{}\", \"sales\"){{[Schema=\"public\",Item=\"orders\"]}}[Data], {{\"raw\"}})",
+        srv.server()
+    );
+    let t = load_m_with(&q, &options(&connector("reader@pg-shop", PASSWORD))).unwrap();
+    assert_eq!(t.row_count(), 2);
+    assert_eq!(
+        srv.seen().logins,
+        [("reader@pg-shop".to_string(), "sales".to_string(), true)]
+    );
+    // TLS turned off on the server and in bicraft: refused before any connection
+    let plain_srv = start(Method::Md5, false);
+    let plain = Settings {
+        encrypt: false,
+        ..Settings::default()
+    };
+    let port = plain_srv.port;
+    for q in [
+        format!(
+            "PostgreSQL.Database(\"pg-shop.postgres.database.azure.com:{port}\", \"sales\", [Query=\"SELECT 1\"])"
+        ),
+        format!(
+            "AzurePostgreSQL.Database(\"{}\", \"sales\", [Query=\"SELECT 1\"])",
+            plain_srv.server()
+        ),
+    ] {
+        let e = load_m_with(&q, &options(&connector_with(USER, PASSWORD, plain.clone()))).unwrap_err();
+        assert!(e.to_string().contains("encrypted connections only"), "{q}: {e}");
+    }
+    assert!(plain_srv.seen().logins.is_empty() && plain_srv.seen().auth.is_empty());
+}
+
+/// The fake `dev` database of an Amazon Redshift server: Redshift's listing (`SVV_TABLES`), the
+/// orders table's columns and, for any statement folded over it, its id and city.
+fn redshift_answer(q: &str) -> Reply {
+    match q {
+        s if s == sql::REDSHIFT_OBJECTS => Reply::rows(
+            &[
+                ("table_schema", oid::TEXT),
+                ("table_name", oid::TEXT),
+                ("table_type", oid::TEXT),
+            ],
+            &[
+                &[Some("public"), Some("orders"), Some("BASE TABLE")],
+                &[Some("public"), Some("recent"), Some("VIEW")],
+                &[Some("spectrum"), Some("events"), Some("EXTERNAL TABLE")],
+            ],
+        ),
+        s if s == sql::columns(ORDERS) => orders(),
+        s if s.starts_with("SELECT \"id\", \"city\" FROM \"public\".\"orders\"") => Reply::rows(
+            &[("id", oid::INT4), ("city", oid::TEXT)],
+            &[&[Some("1"), Some("a\\b")]],
+        ),
+        _ => Reply::Error("42P01".into(), format!("relation in `{q}` does not exist")),
+    }
+}
+
+/// Amazon Redshift (G21): `AmazonRedshift.Database` navigates by schema then table (`Name`), as
+/// Power Query's connector writes, over TLS; a folded filter is sent in Redshift's dialect (a
+/// date cast from text, a backslash as `CHR(92)`, text through the `COLLATE` function: never
+/// `make_date`, `COLLATE "C"` or `E'…'`), every value asked for in text format; and a Redshift
+/// server is never reached without TLS.
+#[test]
+fn amazon_redshift_runs_over_tls_in_its_dialect() {
+    let srv = fake::start(Script::new(USER, PASSWORD, Arc::new(redshift_answer))).unwrap();
+    let c = connector(USER, PASSWORD);
+    let source = format!(
+        "AmazonRedshift.Database(\"{}\", \"dev\", [Implementation=\"2.0\"])",
+        srv.server()
+    );
+    let schemas = load_m_with(
+        &format!("Table.RemoveColumns({source}, {{\"Data\"}})"),
+        &options(&c),
+    )
+    .unwrap();
+    assert_eq!(
+        col(&schemas, "Name"),
+        [
+            CellValue::Text("public".into()),
+            CellValue::Text("spectrum".into())
+        ]
+    );
+    let m = format!(
+        "let\n    Source = {source},\n    public = Source{{[Name=\"public\"]}}[Data],\n    \
+         orders1 = public{{[Name=\"orders\"]}}[Data],\n    \
+         Rows = Table.SelectRows(orders1, each [day] >= #date(2026, 1, 1) and [city] = \"a\\b\"),\n    \
+         Cols = Table.SelectColumns(Rows, {{\"id\", \"city\"}})\nin\n    Cols"
+    );
+    let t = load_m_with(&m, &options(&c)).unwrap();
+    assert_eq!(col(&t, "city"), [CellValue::Text("a\\b".into())]);
+    let seen = srv.seen();
+    assert!(
+        seen.logins.iter().all(|(_, d, tls)| d == "dev" && *tls),
+        "{:?}",
+        seen.logins
+    );
+    let sent = seen.prepared.last().cloned().unwrap_or_default();
+    assert!(
+        sent.contains("CAST('2026-01-01' AS DATE)")
+            && sent.contains("COLLATE(\"city\", 'case_sensitive') = ('a' || CHR(92) || 'b')"),
+        "{sent}"
+    );
+    for gated in ["make_date", "COLLATE \"C\"", "E'"] {
+        assert!(
+            seen.prepared.iter().all(|q| !q.contains(gated)),
+            "{gated}: {sent}"
+        );
+    }
+    assert!(
+        seen.formats.iter().flatten().all(|f| *f == 0),
+        "{:?}",
+        seen.formats
+    );
+    // TLS off in bicraft: refused before any connection, by function or by host name
+    let plain_srv = start(Method::Md5, false);
+    let plain = Settings {
+        encrypt: false,
+        ..Settings::default()
+    };
+    let port = plain_srv.port;
+    for q in [
+        format!("AmazonRedshift.Database(\"{}\", \"dev\")", plain_srv.server()),
+        format!(
+            "PostgreSQL.Database(\"shop.ab12.eu-west-1.redshift.amazonaws.com:{port}\", \"dev\", [Query=\"SELECT 1\"])"
+        ),
+        format!(
+            "AmazonRedshift.Database(\"wg.1234.us-east-1.redshift-serverless.amazonaws.com:{port}\", \"dev\")"
+        ),
+    ] {
+        let e = load_m_with(&q, &options(&connector_with(USER, PASSWORD, plain.clone()))).unwrap_err();
+        assert!(e.to_string().contains("encrypted connections only"), "{q}: {e}");
+    }
+    assert!(plain_srv.seen().logins.is_empty() && plain_srv.seen().auth.is_empty());
+}
+
 #[test]
 fn server_errors_are_catchable_m_errors() {
     let srv = start(Method::Scram, true);
@@ -581,6 +727,42 @@ fn source(srv: &FakeServer, query: Option<&str>) -> Box<dyn bicraft_data::connec
     connector(USER, PASSWORD)
         .open("PostgreSQL.Database", &args)
         .unwrap()
+}
+
+/// A server that sends its answer one byte at a time, each well within the read timeout, is
+/// stopped by the statement's command timeout instead of holding the query.
+#[test]
+fn a_slow_drip_answer_stops_at_the_command_timeout() {
+    let srv = fake::start(Script::new(
+        USER,
+        PASSWORD,
+        Arc::new(|q| answer(q.split(" /*").next().unwrap_or(q))),
+    ))
+    .unwrap();
+    let port = bicraft_data::wire::fake::drip_proxy(srv.port, 16 << 10, Duration::from_millis(20)).unwrap();
+    let c = connector_with(
+        USER,
+        PASSWORD,
+        Settings {
+            command_timeout: Duration::from_secs(1),
+            ..trusted()
+        },
+    );
+    let padded = format!(
+        "SELECT 42 AS n, 'é' AS t, now() AS ts /* {} */",
+        "x".repeat(32 << 10)
+    );
+    let args = [
+        Arg::Text(format!("127.0.0.1:{port}")),
+        Arg::Text("sales".into()),
+        Arg::Record(vec![("Query".into(), Arg::Text(padded))]),
+    ];
+    let e = c
+        .open("PostgreSQL.Database", &args)
+        .unwrap()
+        .fetch(&RemoteQuery::default(), 10)
+        .unwrap_err();
+    assert!(e.message.contains("the statement did not finish within"), "{e:?}");
 }
 
 #[test]
@@ -1063,4 +1245,415 @@ fn real_server_opt_in() {
     open(Some("DROP TABLE public.bicraft_live_types; SELECT 1 AS ok"))
         .fetch(&RemoteQuery::default(), 1)
         .unwrap();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Vertica (G21): `Vertica.Database` over Vertica's derivative of the protocol, against the fake's
+// Vertica mode.
+
+/// The columns of `public.orders` on the fake Vertica server (PostgreSQL types, written as
+/// Vertica's type ids by the fake).
+fn vertica_orders_columns() -> Vec<(&'static str, u32)> {
+    vec![
+        ("id", oid::INT8),
+        ("day", oid::DATE),
+        ("amount", oid::NUMERIC),
+        ("city", oid::VARCHAR),
+        ("stamp", oid::TIMESTAMPTZ),
+        ("raw", oid::BYTEA),
+        ("flag", oid::BOOL),
+        ("ratio", oid::FLOAT8),
+    ]
+}
+
+fn vertica_orders() -> Reply {
+    Reply::rows(
+        &vertica_orders_columns(),
+        &[
+            &[
+                Some("1"),
+                Some("2026-01-05"),
+                Some("12.50"),
+                Some("Paris"),
+                Some("2026-12-02 13:45:30.25+00"),
+                Some("a\\\\\\000\\377"),
+                Some("t"),
+                Some("0.5"),
+            ],
+            &[
+                Some("2"),
+                Some("1999-12-31"),
+                Some("-3.25"),
+                None,
+                None,
+                None,
+                Some("f"),
+                None,
+            ],
+        ],
+    )
+}
+
+/// The fake `vdb` database of a Vertica server: Vertica's catalogue listing, the orders table's
+/// columns (no rows: `LIMIT 0`) and rows, a statement folded over it (its id and city), a table
+/// whose description answers endless rows, and an error for anything else.
+fn vertica_answer(q: &str) -> Reply {
+    match q {
+        s if s == sql::VERTICA_OBJECTS => Reply::rows(
+            &[
+                ("table_schema", oid::VARCHAR),
+                ("table_name", oid::VARCHAR),
+                ("?column?", oid::VARCHAR),
+            ],
+            &[
+                &[Some("public"), Some("orders"), Some("TABLE")],
+                &[Some("public"), Some("recent"), Some("VIEW")],
+                &[Some("public"), Some("endless"), Some("TABLE")],
+                &[Some("store"), Some("items"), Some("TABLE")],
+            ],
+        ),
+        s if s == sql::columns(ORDERS) => match vertica_orders() {
+            Reply::Rows { columns, .. } => Reply::Rows {
+                columns,
+                rows: Vec::new(),
+            },
+            other => other,
+        },
+        // every column, or some of them, in the order the statement names them
+        s if s.starts_with("SELECT \"") && s.ends_with(&format!(" FROM {ORDERS}")) => {
+            let list = s
+                .trim_start_matches("SELECT ")
+                .trim_end_matches(&format!(" FROM {ORDERS}"));
+            let Reply::Rows { columns, rows } = vertica_orders() else {
+                unreachable!()
+            };
+            let picked: Vec<usize> = list
+                .split(", ")
+                .filter_map(|c| columns.iter().position(|(n, _)| format!("\"{n}\"") == c))
+                .collect();
+            Reply::Rows {
+                columns: picked.iter().map(|i| columns[*i].clone()).collect(),
+                rows: rows
+                    .iter()
+                    .map(|r| picked.iter().map(|i| r[*i].clone()).collect())
+                    .collect(),
+            }
+        }
+        s if s.starts_with("SELECT \"id\", \"city\" FROM \"public\".\"orders\"") => Reply::rows(
+            &[("id", oid::INT8), ("city", oid::VARCHAR)],
+            &[&[Some("1"), Some("a\\b")]],
+        ),
+        // a server that answers a description with rows, without end
+        s if s == sql::columns("\"public\".\"endless\"") => {
+            let mut out = fake::vertica_row_description(&[("n".into(), oid::INT8)]);
+            for _ in 0..200_000 {
+                out.extend(fake::data_row(&[Some(b"1".to_vec())]));
+            }
+            Reply::Raw(out)
+        }
+        _ => Reply::Error("42V01".into(), format!("Relation in `{q}` does not exist")),
+    }
+}
+
+fn vertica_server(method: Method, tls: bool) -> FakeServer {
+    fake::start(Script {
+        method,
+        tls,
+        vertica: true,
+        ..Script::new(USER, PASSWORD, Arc::new(vertica_answer))
+    })
+    .unwrap()
+}
+
+fn vertica_connector(password: &str, settings: Settings) -> Arc<PostgresConnector> {
+    let p = password.to_string();
+    Arc::new(PostgresConnector::vertica(
+        Arc::new(move |_| {
+            Ok(Credential {
+                user: USER.into(),
+                password: Password::new(&p),
+            })
+        }),
+        settings,
+    ))
+}
+
+/// `Vertica.Database` navigated by schema then table (`Name`, `Kind`), as an ODBC-based
+/// connector's Navigator writes it.
+fn vertica_m(srv: &FakeServer, body: &str) -> String {
+    format!(
+        "let\n    Source = Vertica.Database(\"{}\", \"vdb\"),\n    \
+         public_Schema = Source{{[Name=\"public\",Kind=\"Schema\"]}}[Data],\n    \
+         orders_Table = public_Schema{{[Name=\"orders\",Kind=\"Table\"]}}[Data]{body}",
+        srv.server()
+    )
+}
+
+/// Vertica (G21): Vertica's startup message (the fixed version 3.5, the version asked for, each
+/// statement committing, no complex types), its SHA-512 sign-in over TLS, the schemas then the
+/// tables of its catalogue, a table read from Vertica's row descriptions and text values, a filter
+/// folded in Vertica's dialect (a date cast from text, a backslash as `CHR(92)`, the column as it
+/// is), a sort left to the evaluator, simple queries only.
+#[test]
+fn vertica_navigates_signs_in_and_reads_text_values() {
+    let srv = vertica_server(Method::Sha512, true);
+    let c = vertica_connector(PASSWORD, trusted());
+    let schemas = load_m_with(
+        &format!(
+            "Table.RemoveColumns(Vertica.Database(\"{}\", \"vdb\"), {{\"Data\"}})",
+            srv.server()
+        ),
+        &options(&c),
+    )
+    .unwrap();
+    assert_eq!(
+        col(&schemas, "Name"),
+        [CellValue::Text("public".into()), CellValue::Text("store".into())]
+    );
+    assert_eq!(col(&schemas, "Kind")[0], CellValue::Text("Schema".into()));
+
+    let t = load_m_with(
+        &vertica_m(
+            &srv,
+            ",\n    NoRaw = Table.RemoveColumns(orders_Table, {\"raw\"}),\n    \
+             Sorted = Table.Sort(NoRaw, {{\"city\", Order.Ascending}})\nin\n    Sorted",
+        ),
+        &options(&c),
+    )
+    .unwrap();
+    // the sort ran in the evaluator: nulls first
+    assert_eq!(col(&t, "id"), [CellValue::Int(2), CellValue::Int(1)]);
+    assert_eq!(col(&t, "amount"), [CellValue::Real(-3.25), CellValue::Real(12.5)]);
+    assert_eq!(
+        col(&t, "day"),
+        [CellValue::DateTime(36_525.0), CellValue::DateTime(46_027.0)]
+    );
+    assert_eq!(col(&t, "flag"), [CellValue::Bool(false), CellValue::Bool(true)]);
+    assert_eq!(col(&t, "ratio")[1], CellValue::Real(0.5));
+    assert_eq!(col(&t, "city")[0], CellValue::Null);
+
+    let mut s = c
+        .open(
+            "Vertica.Database",
+            &[Arg::Text(srv.server()), Arg::Text("vdb".into())],
+        )
+        .unwrap();
+    let q = RemoteQuery {
+        table: vec!["public".into(), "orders".into()],
+        ..RemoteQuery::default()
+    };
+    let r = s.fetch(&q, 10).unwrap();
+    // the escape format: a doubled backslash, octal bytes
+    assert_eq!(r.rows[0][5], RemoteValue::Binary(vec![b'a', b'\\', 0, 255]));
+    assert_eq!(
+        r.rows[0][4],
+        RemoteValue::DateTimeZone {
+            year: 2026,
+            month: 12,
+            day: 2,
+            millis: 49_530_250,
+            offset_minutes: 0
+        }
+    );
+    assert!(
+        !s.folds_sort()
+            && s.native_query(
+                &[],
+                &bicraft_data::connect::NativeQuery {
+                    query: "select 1".into(),
+                    parameters: Arg::Null,
+                    fold: false,
+                }
+            )
+            .is_err()
+    );
+
+    let m = vertica_m(
+        &srv,
+        ",\n    Rows = Table.SelectRows(orders_Table, each [day] >= #date(2026, 1, 1) and [city] = \"a\\b\"),\n    \
+         Cols = Table.SelectColumns(Rows, {\"id\", \"city\"})\nin\n    Cols",
+    );
+    let t = load_m_with(&m, &options(&c)).unwrap();
+    assert_eq!(col(&t, "city"), [CellValue::Text("a\\b".into())]);
+
+    let seen = srv.seen();
+    assert!(seen.prepared.is_empty(), "{:?}", seen.prepared);
+    let sent = seen.queries.last().cloned().unwrap_or_default();
+    assert!(
+        sent.contains("\"day\" >= CAST('2026-01-01' AS DATE)")
+            && sent.contains("\"city\" = ('a' || CHR(92) || 'b')"),
+        "{sent}"
+    );
+    for q in &seen.queries {
+        assert!(!q.contains("ORDER BY \"city\""), "{q}");
+        assert!(!q.contains("make_date") && !q.contains("COLLATE"), "{q}");
+    }
+    assert!(
+        seen.logins
+            .iter()
+            .all(|(u, d, tls)| u == USER && d == "vdb" && *tls),
+        "{:?}",
+        seen.logins
+    );
+    assert!(seen.auth.iter().all(|a| a == "ok Sha512"), "{:?}", seen.auth);
+    let start = &seen.vertica_startups[0];
+    let params = &start.params;
+    assert_eq!(
+        (start.fixed, start.asked),
+        (3 << 16 | 5, bicraft_postgres::proto::VERTICA_PROTOCOL)
+    );
+    let param = |k: &str| params.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+    assert_eq!(param("user"), Some(USER));
+    assert_eq!(param("database"), Some("vdb"));
+    assert_eq!(param("autocommit"), Some("on"));
+    assert_eq!(
+        param("protocol_features"),
+        Some("{\"request_complex_types\":false}")
+    );
+    // nothing of the machine is sent
+    assert!(param("client_os_hostname").is_none() && param("client_pid").is_none());
+}
+
+/// Vertica's sign-ins: its MD5 hash, the password in clear text inside TLS only; a wrong
+/// password a credentials error; a server error a catchable `DataSource.Error` named after
+/// Vertica; options other than the two Learn documents refused.
+#[test]
+fn vertica_sign_ins_errors_and_options() {
+    for (method, tls) in [
+        (Method::HashMd5, false),
+        (Method::Cleartext, true),
+        (Method::Md5, true),
+    ] {
+        let srv = vertica_server(method, tls);
+        let settings = if tls {
+            trusted()
+        } else {
+            Settings {
+                encrypt: false,
+                ..Settings::default()
+            }
+        };
+        let t = load_m_with(
+            &vertica_m(
+                &srv,
+                "\nin\n    #table({\"n\"}, {{Table.RowCount(orders_Table)}})",
+            ),
+            &options(&vertica_connector(PASSWORD, settings)),
+        );
+        assert!(t.is_ok(), "{method:?}: {t:?}");
+        assert_eq!(srv.seen().auth, [format!("ok {method:?}")]);
+    }
+    // the password in clear text over plain TCP is never sent
+    let srv = vertica_server(Method::Cleartext, false);
+    let plain = Settings {
+        encrypt: false,
+        ..Settings::default()
+    };
+    let e = load_m_with(
+        &vertica_m(&srv, "\nin\n    orders_Table"),
+        &options(&vertica_connector(PASSWORD, plain)),
+    )
+    .unwrap_err();
+    assert!(e.to_string().contains("clear text"), "{e}");
+    assert!(srv.seen().cleartext.is_empty());
+    // a wrong password
+    let srv = vertica_server(Method::Sha512, true);
+    let mut s = vertica_connector("wrong", trusted())
+        .open(
+            "Vertica.Database",
+            &[Arg::Text(srv.server()), Arg::Text("vdb".into())],
+        )
+        .unwrap();
+    assert_eq!(s.list(&[]).unwrap_err().kind, ConnectErrorKind::Credentials);
+    assert_eq!(srv.seen().auth, ["refused"]);
+    // a server error, a catchable M error named after Vertica
+    let m = format!(
+        "let r = try Table.RowCount(Vertica.Database(\"{}\", \"vdb\"){{[Name=\"store\",Kind=\"Schema\"]}}[Data]{{[Name=\"items\",Kind=\"Table\"]}}[Data]) in #table({{\"reason\", \"message\"}}, {{{{r[Error][Reason], r[Error][Message]}}}})",
+        srv.server()
+    );
+    let t = load_m_with(&m, &options(&vertica_connector(PASSWORD, trusted()))).unwrap();
+    assert_eq!(col(&t, "reason"), [CellValue::Text("DataSource.Error".into())]);
+    let message = format!("{:?}", col(&t, "message"));
+    assert!(message.contains("Vertica: 42V01: Relation in"), "{message}");
+    let mut s = vertica_connector(PASSWORD, trusted())
+        .open(
+            "Vertica.Database",
+            &[Arg::Text(srv.server()), Arg::Text("vdb".into())],
+        )
+        .unwrap();
+    let e = s.columns(&["public".into(), "nope".into()]).unwrap_err();
+    assert!(
+        e.message.starts_with("Vertica: no table or view"),
+        "{}",
+        e.message
+    );
+
+    // options
+    let c = vertica_connector(PASSWORD, trusted());
+    let open = |o: Arg| {
+        c.open(
+            "Vertica.Database",
+            &[Arg::Text("vdb.example.com".into()), Arg::Text("vdb".into()), o],
+        )
+        .map(|_| ())
+    };
+    let rec = |n: &str, v: Arg| Arg::Record(vec![(n.into(), v)]);
+    assert!(open(rec("CommandTimeout", Arg::Duration(60_000))).is_ok());
+    assert!(open(rec("ConnectionTimeout", Arg::Duration(30_000))).is_ok());
+    assert!(open(rec("CommandTimeout", Arg::Duration(5))).is_err());
+    assert!(open(rec("Query", Arg::Text("select 1".into()))).is_err());
+    assert!(open(Arg::Text("x".into())).is_err());
+    assert!(
+        c.open(
+            "Vertica.Database",
+            &[Arg::Text("vdb".into()), Arg::Text(String::new())]
+        )
+        .is_err()
+    );
+    assert!(c.handles("Vertica.Database") && !c.handles("PostgreSQL.Database"));
+    assert_eq!(c.name(), "vertica");
+    assert!(!connector(USER, PASSWORD).handles("Vertica.Database"));
+}
+
+/// A Vertica server answering a table's description with endless rows is stopped at the first
+/// row (a description has none), fast; one dripping its answer is stopped by the command
+/// timeout.
+#[test]
+fn vertica_hostile_answers_are_bounded() {
+    let srv = vertica_server(Method::Sha512, true);
+    let mut s = vertica_connector(PASSWORD, trusted())
+        .open(
+            "Vertica.Database",
+            &[Arg::Text(srv.server()), Arg::Text("vdb".into())],
+        )
+        .unwrap();
+    let start = Instant::now();
+    let e = s.columns(&["public".into(), "endless".into()]).unwrap_err();
+    assert_eq!(e.kind, ConnectErrorKind::Limit, "{e:?}");
+    assert!(start.elapsed() < Duration::from_secs(5));
+
+    let port = bicraft_data::wire::fake::drip_proxy(srv.port, 16 << 10, Duration::from_millis(20)).unwrap();
+    let c = vertica_connector(
+        PASSWORD,
+        Settings {
+            command_timeout: Duration::from_secs(1),
+            ..trusted()
+        },
+    );
+    // a filter long enough to start the drip
+    let long = "x".repeat(32 << 10);
+    let m = format!(
+        "let\n    Source = Vertica.Database(\"127.0.0.1:{port}\", \"vdb\"),\n    \
+         public_Schema = Source{{[Name=\"public\",Kind=\"Schema\"]}}[Data],\n    \
+         orders_Table = public_Schema{{[Name=\"orders\",Kind=\"Table\"]}}[Data],\n    \
+         Rows = Table.SelectRows(orders_Table, each [city] = \"{long}\"),\n    \
+         Cols = Table.SelectColumns(Rows, {{\"id\", \"city\"}})\nin\n    Cols"
+    );
+    let start = Instant::now();
+    let e = load_m_with(&m, &options(&c)).unwrap_err();
+    assert!(
+        e.to_string().contains("the statement did not finish within"),
+        "{e}"
+    );
+    assert!(start.elapsed() < Duration::from_secs(30));
 }

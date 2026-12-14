@@ -16,6 +16,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -83,6 +84,8 @@ pub struct Warehouse {
     pub filtered: HashMap<String, Vec<usize>>,
     /// Statements that never finish (always `RUNNING`).
     pub never_finish: bool,
+    /// How long each chunk after the first takes to be answered (a slow server).
+    pub chunk_delay: Duration,
     /// Report `truncated: true` in manifests.
     pub truncated: bool,
     /// Answers every `SELECT` (but the `information_schema` listing) in place of the tables.
@@ -358,6 +361,7 @@ fn respond(req: &Req, state: &Mutex<State>, base: &str) -> (u16, Vec<(String, St
             },
             ("GET", [id, "result", "chunks", n]) => {
                 let n: usize = n.parse().unwrap_or(0);
+                std::thread::sleep(wh.chunk_delay);
                 let Some(s) = st.stmts.get(*id) else {
                     return api_error(404, "RESOURCE_DOES_NOT_EXIST", "no statement");
                 };

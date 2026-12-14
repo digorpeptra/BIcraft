@@ -26,7 +26,11 @@
 //!   rows' values, which the source computes (`List.Sum(Table.TransformRows(_, each …))`); a
 //!   row expression with a guard (a division by a column, Currency arithmetic) also gets a hidden
 //!   count of the rows the source would not compute as DAX does, and a visual whose groups count
-//!   any takes the row path.
+//!   any takes the row path; one whose rows' values may be DAX's +∞, -∞ or NaN (a value divided
+//!   by a blank or 0) gets hidden counts of each instead, and the measure gives DAX's aggregate
+//!   from them ([`infinite`]); one whose rows mix a Currency with another kind (`IF` branches)
+//!   gets the sums and counts of every row's double and of the Currency rows alone, and the
+//!   measure takes the Currency aggregate where every value of the group is a Currency.
 //!
 //! A column of another table (a dimension) is read through a join: the dimension must be a
 //! DirectQuery or Dual table of the same connection, on the one side of an active,
@@ -37,7 +41,11 @@
 //! for the fact the groups with its relationship column holding the dimension's key (blank when
 //! no dimension row matched, so those rows go to the blank member, as with the rows). A
 //! dimension only an iterator's `RELATED` reads is joined the same way for its values, but is not
-//! a group key: the copy holds no row of it.
+//! a group key: the copy holds no row of it. Such a dimension may also be reached through middle
+//! tables (fact → m1 → … → dimension, up to five such relationships, the only path between the
+//! fact and the dimension through relationships active or not): each table is joined after the
+//! one before it, on that table's joined column, so a missing row at any step gives a blank, as
+//! `RELATED` does.
 //!
 //! The visual runs on a state of its own over a copy of the model whose tables have those
 //! columns (`State::dq_model`), so nothing of the session sees the groups as the tables' rows.
@@ -226,12 +234,17 @@ fn numeric(t: DataType) -> bool {
     matches!(t, DataType::Int64 | DataType::Double | DataType::Decimal)
 }
 
-/// A table the fact reaches through a many-to-one relationship, joined at the source.
+/// A table the fact reaches through a many-to-one relationship, joined at the source, or
+/// through a chain of them (`via`).
 struct Dim<'m> {
     table: &'m Table,
-    /// The fact's column of the relationship (many side) and the dimension's key (one side).
+    /// The relationship's column (many side: the fact's, or the table's before it in a chain)
+    /// and the dimension's key (one side).
     fk: &'m Column,
     key: &'m Column,
+    /// For a dimension reached through a table joined before it: the grouped query's
+    /// column holding that table's `fk`, the join's left key (else the fact's `fk`).
+    via: Option<String>,
     /// Whether the visual reads the dimension: its key and `cols` are group keys, and the copy
     /// holds its rows. Otherwise only iterators' `RELATED` read it (`vals`).
     keyed: bool,
@@ -246,6 +259,25 @@ impl<'m> Dim<'m> {
         if !std::ptr::eq(c, self.key) && !self.cols.iter().any(|x| std::ptr::eq(*x, c)) {
             self.cols.push(c);
         }
+    }
+
+    /// The grouped query's column of `c`, the `j`-th dimension's: one the join reads already
+    /// (each is joined once), else a `RELATED` column added to it.
+    fn joined(&mut self, j: usize, c: &'m Column) -> String {
+        if self.keyed && std::ptr::eq(c, self.key) {
+            return dim_key(j);
+        }
+        if let Some(k) = self.cols.iter().position(|x| std::ptr::eq(*x, c)) {
+            return dim_col(j, k);
+        }
+        let k = match self.vals.iter().position(|x| std::ptr::eq(*x, c)) {
+            Some(k) => k,
+            None => {
+                self.vals.push(c);
+                self.vals.len() - 1
+            }
+        };
+        dim_val(j, k)
     }
 }
 
@@ -381,6 +413,32 @@ impl<'m> Grouped<'m> {
     }
 }
 
+/// The DAX of an iterator `func` (`SUM`, `AVERAGE`, `COUNT`, `MIN`, `MAX`) whose groups' aggregate
+/// of the finite values is `expr`, given the counts of the rows whose value is +∞ (`pos`), -∞
+/// (`neg`) and NaN (`nan`), as the evaluator gives it over the rows: a sum or an average is NaN
+/// with a NaN or both infinities, else the infinity there is, else `expr`; a count counts them;
+/// a minimum is -∞ with a -∞, else `expr`, else +∞ with a +∞ (a maximum the other way round;
+/// with a NaN the visual takes the rows).
+fn infinite(func: &str, expr: &str, pos: &str, neg: &str, nan: &str) -> Option<String> {
+    Some(match func {
+        "SUM" | "AVERAGE" => format!(
+            "VAR bicraft_p = {pos} VAR bicraft_n = {neg} VAR bicraft_q = {nan} RETURN \
+             IF(bicraft_q > 0 || (bicraft_p > 0 && bicraft_n > 0), 0 / 0, IF(bicraft_p > 0, 1 / 0, \
+             IF(bicraft_n > 0, (-1) / 0, {expr})))"
+        ),
+        "COUNT" => {
+            format!("VAR bicraft_c = {expr} + {pos} + {neg} + {nan} RETURN IF(bicraft_c > 0, bicraft_c)")
+        }
+        "MIN" => format!(
+            "IF({neg} > 0, (-1) / 0, VAR bicraft_f = {expr} RETURN IF(ISBLANK(bicraft_f) && {pos} > 0, 1 / 0, bicraft_f))"
+        ),
+        "MAX" => format!(
+            "IF({pos} > 0, 1 / 0, VAR bicraft_f = {expr} RETURN IF(ISBLANK(bicraft_f) && {neg} > 0, (-1) / 0, bicraft_f))"
+        ),
+        _ => return None,
+    })
+}
+
 /// A data column of `t` by name (case-insensitive).
 fn data_column<'m>(t: &'m Table, name: &str) -> Option<&'m Column> {
     t.columns
@@ -430,6 +488,15 @@ fn relation<'m>(
     found
 }
 
+/// Whether `d` can be read with the fact: a DirectQuery or Dual table the session runs, not
+/// computed over another table.
+fn readable(s: &Session, model: &SemanticModel, d: &Table) -> bool {
+    let mode = crate::storage_mode::table_mode(model, d);
+    (mode == "directQuery" || mode == "dual")
+        && crate::direct_query::runnable(s, d).is_ok()
+        && !computed_over(model, d)
+}
+
 /// Dimension `d` of fact `t`, when it can be joined at the source: a DirectQuery table, or a
 /// Dual one (read from the source with the fact), on the one side of [`relation`]. `keyed`: the
 /// visual reads it.
@@ -440,11 +507,7 @@ fn joinable<'m>(
     d: &'m Table,
     keyed: bool,
 ) -> Option<Dim<'m>> {
-    let mode = crate::storage_mode::table_mode(model, d);
-    if !(mode == "directQuery" || mode == "dual")
-        || crate::direct_query::runnable(s, d).is_err()
-        || computed_over(model, d)
-    {
+    if !readable(s, model, d) {
         return None;
     }
     let (fk, key) = relation(model, t, d)?;
@@ -452,10 +515,107 @@ fn joinable<'m>(
         table: d,
         fk,
         key,
+        via: None,
         keyed,
         cols: Vec::new(),
         vals: Vec::new(),
     })
+}
+
+/// The most relationships a `RELATED` column is followed through at the source (fact → d1 → … →
+/// dN); a longer chain reads the rows.
+const MAX_HOPS: usize = 5;
+
+/// The tables through which fact `t` reaches `d` in [`relation`]s (`t` → m1 → … → `d`, `d` last),
+/// at most [`MAX_HOPS`] of them, when that chain is the only path between `t` and `d` through
+/// relationships, active or not, in either direction; `None` for no such chain or another path
+/// (an ambiguous one). The path is the only one when no relationship but its own links each step's
+/// two tables through the rest of the model.
+fn chain<'m>(model: &'m SemanticModel, t: &'m Table, d: &'m Table) -> Option<Vec<&'m Table>> {
+    // the pairs of tables a relationship links, active or not
+    let links: Vec<(&Table, &Table)> = model
+        .relationships
+        .iter()
+        .filter_map(|r| {
+            Some((
+                model_table(model, &r.from_table)?,
+                model_table(model, &r.to_table)?,
+            ))
+        })
+        .collect();
+    // breadth-first over the relationships `relation` follows: (table, the one before, steps)
+    let mut seen: Vec<(&Table, usize, usize)> = vec![(t, 0, 0)];
+    let mut i = 0;
+    let mut end = None;
+    while let Some(&(at, _, steps)) = seen.get(i) {
+        if steps >= MAX_HOPS {
+            break;
+        }
+        for &(a, b) in &links {
+            if !std::ptr::eq(a, at) || seen.iter().any(|(x, _, _)| std::ptr::eq(*x, b)) {
+                continue;
+            }
+            if relation(model, at, b).is_some() {
+                seen.push((b, i, steps + 1));
+                if std::ptr::eq(b, d) {
+                    end = Some(seen.len() - 1);
+                    break;
+                }
+            }
+        }
+        if end.is_some() {
+            break;
+        }
+        i += 1;
+    }
+    let mut path = Vec::new();
+    let mut k = end?;
+    while k != 0 {
+        let &(x, before, _) = seen.get(k)?;
+        path.push(x);
+        k = before;
+    }
+    path.reverse();
+    // each step's tables linked only by their own relationships
+    let mut from = t;
+    for &to in &path {
+        if linked_around(&links, from, to) {
+            return None;
+        }
+        from = to;
+    }
+    Some(path)
+}
+
+/// Whether `a` reaches `b` through `links` without a link between the two.
+fn linked_around(links: &[(&Table, &Table)], a: &Table, b: &Table) -> bool {
+    let pair = |x: &Table, y: &Table| {
+        (std::ptr::eq(x, a) && std::ptr::eq(y, b)) || (std::ptr::eq(x, b) && std::ptr::eq(y, a))
+    };
+    let mut reached = vec![a];
+    let mut i = 0;
+    while let Some(&at) = reached.get(i) {
+        for &(x, y) in links {
+            if pair(x, y) {
+                continue;
+            }
+            let next = if std::ptr::eq(x, at) {
+                y
+            } else if std::ptr::eq(y, at) {
+                x
+            } else {
+                continue;
+            };
+            if std::ptr::eq(next, b) {
+                return true;
+            }
+            if !reached.iter().any(|r| std::ptr::eq(*r, next)) {
+                reached.push(next);
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 /// The grouping `v` needs, when it can be answered from groups of one DirectQuery table and the
@@ -656,47 +816,126 @@ fn grouped<'m>(
         };
         if let Some(it) = &m.row {
             let (value, filter) = &**it;
-            // a `RELATED` column: a joined column of its dimension, which may only be joined
+            // a `RELATED` column: a joined column of its dimension, which may only be joined; one
+            // reached through middle tables is joined after the last of them, each on the column
+            // of the one before it
             let mut related = |d: &'m Table, c: &'m Column| -> Option<String> {
                 let j = match g.dims.iter().position(|x| std::ptr::eq(x.table, d)) {
                     Some(j) => j,
-                    None => {
-                        g.dims.push(joinable(s, model, t, d, false)?);
-                        g.dims.len() - 1
-                    }
+                    None => match joinable(s, model, t, d, false) {
+                        Some(dim) => {
+                            g.dims.push(dim);
+                            g.dims.len() - 1
+                        }
+                        None => {
+                            let mut before: Option<usize> = None;
+                            let mut from = t;
+                            for x in chain(model, t, d)? {
+                                let at = match g.dims.iter().position(|y| std::ptr::eq(y.table, x)) {
+                                    Some(at) => at,
+                                    None => {
+                                        let dim = match before {
+                                            None => joinable(s, model, t, x, false)?,
+                                            Some(p) => {
+                                                if !readable(s, model, x) {
+                                                    return None;
+                                                }
+                                                let (fk, key) = relation(model, from, x)?;
+                                                let via = g.dims.get_mut(p)?.joined(p, fk);
+                                                Dim {
+                                                    table: x,
+                                                    fk,
+                                                    key,
+                                                    via: Some(via),
+                                                    keyed: false,
+                                                    cols: Vec::new(),
+                                                    vals: Vec::new(),
+                                                }
+                                            }
+                                        };
+                                        g.dims.push(dim);
+                                        g.dims.len() - 1
+                                    }
+                                };
+                                before = Some(at);
+                                from = x;
+                            }
+                            before?
+                        }
+                    },
                 };
                 let dim = g.dims.get_mut(j)?;
-                // a column the join already reads (each is joined once)
-                if dim.keyed && std::ptr::eq(c, dim.key) {
-                    return Some(dim_key(j));
-                }
-                if let Some(k) = dim.cols.iter().position(|x| std::ptr::eq(*x, c)) {
-                    return Some(dim_col(j, k));
-                }
-                let k = match dim.vals.iter().position(|x| std::ptr::eq(*x, c)) {
-                    Some(k) => k,
-                    None => {
-                        dim.vals.push(c);
-                        dim.vals.len() - 1
-                    }
-                };
-                Some(dim_val(j, k))
+                Some(dim.joined(j, c))
             };
-            let b = row::bind(model, t, value, filter.as_ref(), &mut related)?;
-            let mut of = |func: Func| dax_ref(&t.name, &g.hidden_row(func, &b.m, b.kind));
-            let expr = match m.func.as_str() {
-                "SUM" => format!("SUM({})", of(Func::Sum)),
-                "MIN" => format!("MIN({})", of(Func::Min)),
-                "MAX" => format!("MAX({})", of(Func::Max)),
-                "COUNT" => format!("SUM({})", of(Func::Count)),
-                "AVERAGE" => {
-                    let sum = of(Func::Sum);
-                    let count = of(Func::Count);
+            // a text condition's values, read from the source of the column's table (the fact,
+            // or a dimension `RELATED` reads) when it compares them exactly
+            let mut texts = |x: &'m Table, c: &'m Column| -> Option<Arc<Vec<String>>> {
+                let source = c.source_column.clone().unwrap_or_else(|| c.name.clone());
+                super::texts(s, model, x, &source)
+            };
+            let b = row::bind(model, t, value, filter.as_ref(), &mut related, &mut texts)?;
+            let mut of =
+                |func: Func, m: &str, kind: row::Kind| dax_ref(&t.name, &g.hidden_row(func, m, kind));
+            let expr = match (m.func.as_str(), &b.cur) {
+                ("SUM", None) => format!("SUM({})", of(Func::Sum, &b.m, b.kind)),
+                ("MIN", None) => format!("MIN({})", of(Func::Min, &b.m, b.kind)),
+                ("MAX", None) => format!("MAX({})", of(Func::Max, &b.m, b.kind)),
+                ("COUNT", _) => format!("SUM({})", of(Func::Count, &b.m, b.kind)),
+                ("AVERAGE", None) => {
+                    let sum = of(Func::Sum, &b.m, b.kind);
+                    let count = of(Func::Count, &b.m, b.kind);
                     format!("DIVIDE(SUM({sum}), SUM({count}))")
+                }
+                // rows mixing a Currency with another kind: the Currency aggregate of the
+                // Currency values where every value of the group is one, else the double one of
+                // every value (`iterate_agg`); a minimum or maximum keeps the winning row's type
+                // in the evaluator, which no column of the groups follows: the rows
+                ("SUM" | "AVERAGE", Some(cur)) => {
+                    let all = of(Func::Count, &b.m, b.kind);
+                    let curs = of(Func::Count, cur, row::Kind::Currency);
+                    let double = of(Func::Sum, &b.m, b.kind);
+                    let currency = of(Func::Sum, cur, row::Kind::Currency);
+                    if m.func == "SUM" {
+                        format!("IF(SUM({all}) > SUM({curs}), SUM({double}), SUM({currency}))")
+                    } else {
+                        format!(
+                            "IF(SUM({all}) > SUM({curs}), DIVIDE(SUM({double}), SUM({all})), \
+                             DIVIDE(SUM({currency}), SUM({all})))"
+                        )
+                    }
                 }
                 _ => return None,
             };
-            for guard in &b.guards {
+            let mut fatal: Vec<&String> = b.guards.iter().collect();
+            let expr = if b.resolved.is_empty() {
+                expr
+            } else {
+                // MINX / MAXX of a NaN: the rows (the evaluator's order of NaN is its own)
+                if matches!(m.func.as_str(), "MIN" | "MAX") {
+                    fatal.extend(b.resolved.iter().map(|r| &r.nan));
+                }
+                let mut total = |pick: fn(&row::Resolved) -> &String| -> String {
+                    let parts: Vec<String> = b
+                        .resolved
+                        .iter()
+                        .map(|r| {
+                            format!(
+                                "SUM({})",
+                                dax_ref(&t.name, &g.hidden_row(Func::Count, pick(r), row::Kind::Whole))
+                            )
+                        })
+                        .collect();
+                    format!("({})", parts.join(" + "))
+                };
+                infinite(
+                    &m.func,
+                    &expr,
+                    &total(|r| &r.pos),
+                    &total(|r| &r.neg),
+                    &total(|r| &r.nan),
+                )?
+            };
+            for guard in fatal {
                 let alias = g.hidden_row(Func::Count, guard, row::Kind::Whole);
                 if !g.guards.contains(&alias) {
                     g.guards.push(alias);
@@ -821,7 +1060,7 @@ fn joined_query(
              bicraft_dq_nested{j} = Table.NestedJoin({last}, {{{}}}, bicraft_dq_dim{j}, {{{}}}, \"bicraft_dq_n{j}\", JoinKind.LeftOuter),\n    \
              bicraft_dq_joined{j} = Table.ExpandTableColumn(bicraft_dq_nested{j}, \"bicraft_dq_n{j}\", {{{}}}, {{{}}}),\n",
             dconds.join(" and "),
-            m_text(&source(d.fk)),
+            m_text(&d.via.clone().unwrap_or_else(|| source(d.fk))),
             m_text(&key),
             list(&cols),
             list(&names),
@@ -1048,7 +1287,7 @@ pub(super) fn compute(
         .keys
         .iter()
         .map(|c| source(c))
-        .chain(g.dims.iter().map(|d| source(d.fk)))
+        .chain(g.dims.iter().filter(|d| d.via.is_none()).map(|d| source(d.fk)))
         .chain(g.aggs.iter().filter_map(|a| a.source.clone()))
         .chain(g.reads.iter().cloned())
     {
@@ -1194,6 +1433,60 @@ pub(super) fn compute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The evaluator's iterators over rows `a / b` (0 divisors: +∞, -∞, NaN for 0 / 0, both
+    /// infinities) are what [`infinite`] gives from the finite rows' aggregate and the counts by
+    /// sign, each written as text (`inf`, `-inf`, `NaN`, a number, blank), which keeps them apart.
+    #[test]
+    fn iterators_of_infinities_are_computed_from_their_counts() {
+        let sets: &[&[(i64, i64)]] = &[
+            &[(3, 2), (1, 4)],
+            &[(3, 0), (1, 4)],
+            &[(-3, 0), (1, 4), (5, 2)],
+            &[(3, 0), (-3, 0), (1, 4)],
+            &[(0, 0), (1, 4)],
+            &[(3, 0)],
+            &[(-3, 0), (-1, 0)],
+            &[(0, 0), (3, 0)],
+        ];
+        let mut s = crate::Session::new();
+        s.execute("model.new", &json!({"name": "Inf"})).unwrap();
+        let text = |s: &mut crate::Session, e: &str| {
+            let q = format!("EVALUATE ROW(\"x\", ({e}) & \"\")");
+            s.execute("dax.evaluate", &json!({ "query": q })).unwrap()["results"].to_string()
+        };
+        let mut seen = String::new();
+        for rows in sets {
+            let cells: Vec<String> = rows.iter().map(|(a, b)| format!("{{{a}, {b}}}")).collect();
+            let t = format!(
+                "DATATABLE(\"a\", INTEGER, \"b\", INTEGER, {{{}}})",
+                cells.join(", ")
+            );
+            let count = |keep: fn(i64) -> bool| {
+                let n = rows.iter().filter(|(a, b)| *b == 0 && keep(*a)).count();
+                if n == 0 {
+                    "BLANK()".to_string()
+                } else {
+                    n.to_string()
+                }
+            };
+            let (pos, neg, nan) = (count(|a| a > 0), count(|a| a < 0), count(|a| a == 0));
+            for func in ["SUM", "AVERAGE", "COUNT", "MIN", "MAX"] {
+                // a NaN in a minimum or a maximum takes the visual to the rows
+                if matches!(func, "MIN" | "MAX") && nan != "BLANK()" {
+                    continue;
+                }
+                let want = text(&mut s, &format!("{func}X({t}, [a] / [b])"));
+                let finite = format!("{func}X(FILTER({t}, [b] <> 0), [a] / [b])");
+                let got = text(&mut s, &infinite(func, &finite, &pos, &neg, &nan).unwrap());
+                assert_eq!(got, want, "{func} {rows:?}");
+                seen.push_str(&want);
+            }
+        }
+        for v in ["\"inf\"", "\"-inf\"", "\"NaN\""] {
+            assert!(seen.contains(v), "{v}: {seen}");
+        }
+    }
 
     #[test]
     fn simple_measures_are_read_and_anything_else_is_not() {

@@ -16,7 +16,7 @@ use bicraft_data::connect::{
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
 
 use crate::auth;
-use bicraft_data::wire::{self, network};
+use bicraft_data::wire::{self, Timed, network};
 
 use crate::proto::{self, Column, PRODUCT, Param, ServerError, cap, io_error, protocol};
 use crate::types::{self, Kind, ReadOptions};
@@ -37,8 +37,8 @@ pub struct Target<'a> {
 }
 
 enum Inner {
-    Plain(TcpStream),
-    Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
+    Plain(Timed<TcpStream>),
+    Tls(Box<StreamOwned<ClientConnection, Timed<TcpStream>>>),
 }
 
 impl Read for Inner {
@@ -54,8 +54,16 @@ impl Inner {
     /// The socket under the connection.
     fn tcp(&self) -> &TcpStream {
         match self {
+            Inner::Plain(s) => s.get_ref(),
+            Inner::Tls(s) => s.sock.get_ref(),
+        }
+    }
+
+    /// The socket's statement clock.
+    fn timed(&mut self) -> &mut Timed<TcpStream> {
+        match self {
             Inner::Plain(s) => s,
-            Inner::Tls(s) => &s.sock,
+            Inner::Tls(s) => &mut s.sock,
         }
     }
 }
@@ -138,7 +146,7 @@ pub fn server_error(e: &ServerError) -> ConnectError {
 }
 
 /// The TLS handshake on the bare stream, after `SSLRequest` was sent.
-fn start_tls(tcp: TcpStream, config: Arc<ClientConfig>, host: &str) -> Result<Inner, ConnectError> {
+fn start_tls(tcp: Timed<TcpStream>, config: Arc<ClientConfig>, host: &str) -> Result<Inner, ConnectError> {
     let stream = crate::tls::TLS.handshake(tcp, config, host)?;
     Ok(Inner::Tls(Box::new(stream)))
 }
@@ -164,7 +172,8 @@ pub fn open(t: &Target<'_>) -> Result<Conn, ConnectError> {
         .and_then(|()| tcp.set_write_timeout(Some(t.connect_timeout)))
         .map_err(|e| io_error(&e))?;
     let timeouts = tcp.try_clone().map_err(|e| io_error(&e))?;
-    let mut tcp = tcp;
+    let mut tcp = Timed::new(tcp);
+    tcp.start(t.connect_timeout.saturating_add(t.command_timeout));
     let mut seq = 0u8;
     // read unbuffered: nothing after the handshake may be taken from the stream before TLS
     let hello = proto::read_packet(&mut tcp, &mut seq, t.max_packet.min(1 << 16))?;
@@ -183,6 +192,10 @@ pub fn open(t: &Target<'_>) -> Result<Conn, ConnectError> {
         ));
     }
     let mut caps = WANTED & hs.capabilities;
+    if t.database.is_empty() {
+        // no database to select (`MariaDB.Contents` browsing its databases)
+        caps &= !cap::CONNECT_WITH_DB;
+    }
     let encrypted = t.tls.is_some();
     let inner = match &t.tls {
         Some(config) => {
@@ -231,6 +244,8 @@ pub fn open(t: &Target<'_>) -> Result<Conn, ConnectError> {
 
 impl Drop for Conn {
     fn drop(&mut self) {
+        // a fresh clock: a connection idle in the pool still says goodbye
+        self.begin();
         let mut seq = 0;
         let _ = self
             .io
@@ -326,6 +341,11 @@ impl Conn {
         Ok(ResultSet { columns, rows })
     }
 
+    /// Starts a statement's clock: its answer must be read within the command timeout.
+    fn begin(&mut self) {
+        self.io.get_mut().timed().start(self.command_timeout);
+    }
+
     /// Whether the connection waits for a statement outside a transaction, its last answer
     /// read to the end without an error.
     pub fn is_idle(&self) -> bool {
@@ -345,6 +365,7 @@ impl Conn {
     /// outside a transaction. Anything else (a closed connection, the rest of an earlier answer)
     /// is an error, and the connection is not used.
     pub fn ping(&mut self) -> Result<(), ConnectError> {
+        self.begin();
         self.seq = 0;
         self.send(&[proto::COM_PING])?;
         let p = self.read()?;
@@ -389,6 +410,7 @@ impl Conn {
         o: ReadOptions,
         mut rows: Rows<'_, '_>,
     ) -> Result<Vec<RemoteColumn>, ConnectError> {
+        self.begin();
         if params.is_empty() {
             self.seq = 0;
             self.send(&proto::query(sql))?;

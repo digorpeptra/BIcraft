@@ -132,13 +132,38 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value) -> Result<Value, St
         return crate::source_settings::web_credentials(s, p);
     }
     if opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case("postgresql")) {
-        return crate::postgres::source_credentials(s, p);
+        return crate::postgres::source_credentials(s, p, crate::postgres::Flavor::Postgres);
+    }
+    if opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case("vertica")) {
+        return crate::postgres::source_credentials(s, p, crate::postgres::Flavor::Vertica);
     }
     if opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case("mysql")) {
-        return crate::mysql::source_credentials(s, p);
+        return crate::mysql::source_credentials(s, p, crate::mysql::Flavor::MySql);
+    }
+    if opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case("mariadb")) {
+        return crate::mysql::source_credentials(s, p, crate::mysql::Flavor::MariaDb);
     }
     if opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case("db2")) {
-        return crate::db2::source_credentials(s, p);
+        return crate::db2::source_credentials(s, p, crate::db2::Drda::Db2);
+    }
+    if opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case("informix")) {
+        return crate::db2::source_credentials(s, p, crate::db2::Drda::Informix);
+    }
+    if opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case("clickhouse")) {
+        return crate::clickhouse::source_credentials(s, p);
+    }
+    if opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case("saphana")) {
+        return crate::hana::source_credentials(s, p);
+    }
+    if opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case("exasol")) {
+        return crate::exasol::source_credentials(s, p);
+    }
+    if let Some(flavor) = opt_str(p, "kind")?
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+        .and_then(crate::hive::flavor)
+    {
+        return crate::hive::source_credentials(s, p, flavor);
     }
     for kind in ["snowflake", "databricks"] {
         if opt_str(p, "kind")?.is_some_and(|k| k.eq_ignore_ascii_case(kind)) {
@@ -153,7 +178,7 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value) -> Result<Value, St
         k if k.eq_ignore_ascii_case("sqlserver") => {}
         k => {
             return Err(format!(
-                "unknown `kind` `{k}` (expected sqlserver, postgresql, mysql, db2, snowflake, databricks, web, odata or sharepoint)"
+                "unknown `kind` `{k}` (expected sqlserver, postgresql, mysql, mariadb, vertica, db2, informix, saphana, clickhouse, exasol, spark, impala, hivellap, azurehivellap, snowflake, databricks, web, odata or sharepoint)"
             ));
         }
     }

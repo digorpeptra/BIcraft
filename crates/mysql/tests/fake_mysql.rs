@@ -474,12 +474,13 @@ fn desktop_navigation_query_loads_every_type() {
     // never LOAD DATA LOCAL
     assert_eq!(caps & bicraft_mysql::proto::cap::LOCAL_FILES, 0);
     assert_eq!(seen.auth, ["ok CachingFast"]);
-    // one connection: the listing, the columns (no rows), the rows
+    // one connection: the listing, the columns (no rows), their collations, the rows
     assert_eq!(
         seen.queries,
         [
             sql::OBJECTS.to_string(),
             sql::columns(ORDERS),
+            sql::collations("shop", "orders"),
             all_orders().replace(", `raw`", "")
         ]
     );
@@ -637,7 +638,7 @@ fn native_query_parameters_are_bound_to_a_prepared_statement() {
         assert_eq!(seen.bound.last().unwrap(), &want);
     }
     // each statement is closed after its answer
-    let seen = srv.seen();
+    let seen = wait_closed(&srv, srv.seen().bound.len());
     assert_eq!(seen.closed, seen.bound.len());
     // a value of each kind, a null among them
     let m = format!("Value.NativeQuery({db}, \"SELECT ?, ?, ?, ?\", {{null, true, 0.5, #binary({{1, 2}})}})");
@@ -671,7 +672,7 @@ fn native_query_parameters_are_bound_to_a_prepared_statement() {
     );
     let t = load_m_with(&m, &options(&c)).unwrap();
     assert_eq!(col(&t, "n"), [CellValue::Int(42)]);
-    let seen = srv.seen();
+    let seen = wait_closed(&srv, srv.seen().bound.len());
     assert_eq!(
         seen.queries.last().unwrap(),
         &format!("SELECT `n` FROM {}", sql::derived(BOUND))
@@ -694,7 +695,20 @@ fn native_query_parameters_are_bound_to_a_prepared_statement() {
     let m = format!("Value.NativeQuery({db}, \"SELECT '?', ?\", {{1}})");
     let e = load_m_with(&m, &options(&c)).unwrap_err();
     assert!(e.to_string().contains("counts 2 parameters"), "{e}");
-    assert_eq!(srv.seen().closed, closed + 1);
+    assert_eq!(wait_closed(&srv, closed + 1).closed, closed + 1);
+}
+
+/// What the server saw once it has taken `closed` statement closes (or after 5 s): a
+/// `COM_STMT_CLOSE` has no answer, so the client goes on before the server has read it.
+fn wait_closed(srv: &FakeServer, closed: usize) -> fake::Seen {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let seen = srv.seen();
+        if seen.closed >= closed || Instant::now() > deadline {
+            return seen;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// The binary rows of a prepared statement decode to the same columns and values as the text
@@ -925,6 +939,153 @@ fn refused_sign_ins_and_connections() {
     assert!(load_m_with(&q3, &options(&connector(USER, PASSWORD))).is_err());
 }
 
+/// Azure Database for MySQL (G21): `AzureDatabaseForMySQL.Database` runs as `MySQL.Database`
+/// over TLS, a `user@server` login goes as typed, and an Azure server (by its function or its
+/// `*.mysql.database.azure.com` name) is never reached without TLS: no password or scramble goes
+/// out in clear.
+#[test]
+fn azure_servers_run_over_tls_only() {
+    let srv = fake::start(Script {
+        method: Method::Clear,
+        switch: true,
+        ..Script::new("reader@my-shop", PASSWORD, Arc::new(answer))
+    })
+    .unwrap();
+    let q = format!(
+        "Table.RemoveColumns(AzureDatabaseForMySQL.Database(\"{}\", \"shop\"){{[Schema=\"shop\",Item=\"orders\"]}}[Data], {{\"raw\"}})",
+        srv.server()
+    );
+    let t = load_m_with(&q, &options(&connector("reader@my-shop", PASSWORD))).unwrap();
+    assert_eq!(t.row_count(), 2);
+    let seen = srv.seen();
+    assert_eq!(
+        (seen.logins[0].0.as_str(), seen.logins[0].2),
+        ("reader@my-shop", true)
+    );
+    // TLS turned off on the server and in bicraft: refused before any connection
+    let plain_srv = start(Method::Native, false);
+    let plain = Settings {
+        encrypt: false,
+        ..Settings::default()
+    };
+    let port = plain_srv.port;
+    for q in [
+        format!(
+            "MySQL.Database(\"my-shop.mysql.database.azure.com:{port}\", \"shop\", [Query=\"SELECT 1\"])"
+        ),
+        format!(
+            "AzureDatabaseForMySQL.Database(\"{}\", \"shop\", [Query=\"SELECT 1\"])",
+            plain_srv.server()
+        ),
+    ] {
+        let e = load_m_with(&q, &options(&connector_with(USER, PASSWORD, plain.clone()))).unwrap_err();
+        assert!(e.to_string().contains("encrypted connections only"), "{q}: {e}");
+    }
+    assert!(plain_srv.seen().logins.is_empty() && plain_srv.seen().auth.is_empty());
+}
+
+/// MariaDB (G21): `MariaDB.Contents` runs over the MySQL client against the fake's MariaDB mode
+/// (a `5.5.5-…-MariaDB` greeting, `CLIENT_MYSQL` cleared and MariaDB's own capabilities offered,
+/// a client asking for any of them refused). Without a database it signs in without one and
+/// lists the databases, then a database's tables and views, by `Name` and `Kind`; with one (the
+/// argument, or `server;database`) that database's; a table's steps fold into one `SELECT`.
+#[test]
+fn mariadb_contents_runs_over_the_mysql_client() {
+    let shop_only = |q: &str| {
+        if q != sql::OBJECTS_ONE {
+            return answer(q);
+        }
+        let c = |n: &str| Col::new(n, field::VAR_STRING);
+        Reply::rows(
+            &[c("TABLE_SCHEMA"), c("TABLE_NAME"), c("TABLE_TYPE")],
+            &[
+                &[Some("shop"), Some("orders"), Some("BASE TABLE")],
+                &[Some("shop"), Some("recent"), Some("VIEW")],
+            ],
+        )
+    };
+    let srv = fake::start(Script {
+        method: Method::Native,
+        mariadb: true,
+        ..Script::new(USER, PASSWORD, Arc::new(shop_only))
+    })
+    .unwrap();
+    let (u, p) = (USER.to_string(), PASSWORD.to_string());
+    let c = Arc::new(MySqlConnector::mariadb(
+        Arc::new(move |server: &str| {
+            assert!(!server.contains(';'), "{server}");
+            Ok(Credential {
+                user: u.clone(),
+                password: Password::new(&p),
+            })
+        }),
+        trusted(),
+    ));
+    assert!(c.handles("MariaDB.Contents") && !c.handles("MySQL.Database"));
+    assert!(!connector(USER, PASSWORD).handles("MariaDB.Contents"));
+    let o = options(&c);
+    let server = srv.server();
+    let text = |s: &str| CellValue::Text(s.into());
+    // no database: the databases, then one database's tables and views
+    let t = load_m_with(
+        &format!("Table.RemoveColumns(MariaDB.Contents(\"{server}\"), {{\"Data\"}})"),
+        &o,
+    )
+    .unwrap();
+    assert_eq!(col(&t, "Name"), [text("shop"), text("stock")]);
+    assert_eq!(col(&t, "Kind"), [text("Database"), text("Database")]);
+    let shop = format!("MariaDB.Contents(\"{server}\"){{[Name=\"shop\",Kind=\"Database\"]}}[Data]");
+    let t = load_m_with(&format!("Table.RemoveColumns({shop}, {{\"Data\"}})"), &o).unwrap();
+    assert_eq!(col(&t, "Name"), [text("orders"), text("recent")]);
+    assert_eq!(col(&t, "Kind"), [text("Table"), text("View")]);
+    // a table's steps fold into one SELECT, whichever way the database is named
+    for source in [
+        shop,
+        format!("MariaDB.Contents(\"{server}\", \"shop\")"),
+        format!("MariaDB.Contents(\"{server};shop\", null, false)"),
+    ] {
+        let m = format!(
+            "let\n    Source = {source},\n    orders = Source{{[Name=\"orders\",Kind=\"Table\"]}}[Data],\n    \
+             Rows = Table.SelectRows(orders, each [qty] >= 2 and [day] >= #date(2026, 1, 1) and [id] <> 5),\n    \
+             Cols = Table.SelectColumns(Rows, {{\"id\", \"qty\"}}),\n    \
+             Sorted = Table.Sort(Cols, {{{{\"qty\", Order.Descending}}, {{\"id\", Order.Ascending}}}}),\n    \
+             Top = Table.FirstN(Sorted, 2)\nin\n    Top"
+        );
+        let t = load_m_with(&m, &o).unwrap_or_else(|e| panic!("{source}: {e}"));
+        assert_eq!(col(&t, "id"), [CellValue::Int(1)], "{source}");
+        assert_eq!(srv.seen().queries.last().unwrap(), FOLDED, "{source}");
+    }
+    // two different databases, a database that is not text
+    for bad in [
+        format!("MariaDB.Contents(\"{server};shop\", \"stock\")"),
+        format!("MariaDB.Contents(\"{server}\", 1)"),
+        format!("MariaDB.Contents(\"{server}\", \"shop\", \"yes\")"),
+    ] {
+        assert!(load_m_with(&bad, &o).is_err(), "{bad}");
+    }
+    let seen = srv.seen();
+    // browsing signs in without a database (no CLIENT_CONNECT_WITH_DB), the others with theirs;
+    // every sign-in succeeded, so none asked for a MariaDB capability
+    let with_db = bicraft_mysql::proto::cap::CONNECT_WITH_DB;
+    assert!(
+        seen.logins
+            .iter()
+            .any(|(_, d, tls, caps)| d.is_empty() && *tls && caps & with_db == 0),
+        "{:?}",
+        seen.logins
+    );
+    assert!(
+        seen.logins
+            .iter()
+            .any(|(_, d, _, caps)| d == "shop" && caps & with_db != 0)
+    );
+    assert!(
+        !seen.auth.is_empty() && seen.auth.iter().all(|a| a == "ok Native"),
+        "{:?}",
+        seen.auth
+    );
+}
+
 #[test]
 fn server_errors_are_catchable_m_errors() {
     let srv = start(Method::CachingFast, true);
@@ -944,6 +1105,39 @@ fn server_errors_are_catchable_m_errors() {
 }
 
 /// A source of the fake database, outside the evaluator.
+/// A server that sends its answer one byte at a time, each well within the read timeout, is
+/// stopped by the statement's command timeout instead of holding the query.
+#[test]
+fn a_slow_drip_answer_stops_at_the_command_timeout() {
+    let srv = fake::start(Script::new(
+        USER,
+        PASSWORD,
+        Arc::new(|q| answer(q.split(" /*").next().unwrap_or(q))),
+    ))
+    .unwrap();
+    let port = bicraft_data::wire::fake::drip_proxy(srv.port, 16 << 10, Duration::from_millis(20)).unwrap();
+    let c = connector_with(
+        USER,
+        PASSWORD,
+        Settings {
+            command_timeout: Duration::from_secs(1),
+            ..trusted()
+        },
+    );
+    let padded = format!("{NATIVE} /* {} */", "x".repeat(32 << 10));
+    let args = [
+        Arg::Text(format!("127.0.0.1:{port}")),
+        Arg::Text("shop".into()),
+        Arg::Record(vec![("Query".into(), Arg::Text(padded))]),
+    ];
+    let e = c
+        .open("MySQL.Database", &args)
+        .unwrap()
+        .fetch(&RemoteQuery::default(), 10)
+        .unwrap_err();
+    assert!(e.message.contains("the statement did not finish within"), "{e:?}");
+}
+
 fn source(srv: &FakeServer, query: Option<&str>) -> Box<dyn bicraft_data::connect::Source> {
     let mut args = vec![Arg::Text(srv.server()), Arg::Text("shop".into())];
     if let Some(q) = query {
@@ -1059,11 +1253,11 @@ fn sources_sharing_a_pool_sign_in_once() {
     assert_eq!(srv.seen().logins.len(), 5);
     assert_eq!(pool.idle_count(), 1);
 
-    // a server that closes a connection after the three statements of a query (the listing,
-    // the columns, the rows): the pooled one fails its ping (unanswered) and a new connection
-    // answers
+    // a server that closes a connection after the four statements of a query (the listing,
+    // the columns, their collations, the rows): the pooled one fails its ping (unanswered) and
+    // a new connection answers
     let closing = fake::start(Script {
-        close_after: Some(3),
+        close_after: Some(4),
         ..Script::new(USER, PASSWORD, Arc::new(answer))
     })
     .unwrap();

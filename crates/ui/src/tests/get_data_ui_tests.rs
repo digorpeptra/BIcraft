@@ -69,6 +69,17 @@ pub(super) fn app(lang: &str) -> Harness<'static, App> {
 }
 
 pub(super) fn click(h: &mut Harness<'_, App>, label: &str) {
+    // Get data's sources scroll: an entry below the list's edge is brought into view first (only
+    // those, as a scroll request outside a scroll area would move the list)
+    let source = crate::get_data::Source::ALL.iter().any(|s| {
+        [crate::i18n::Lang::En, crate::i18n::Lang::Fr]
+            .iter()
+            .any(|l| s.text(*l) == label)
+    });
+    if source {
+        h.get_by_label(label).scroll_to_me();
+        steps(h, 3);
+    }
     h.get_by_label(label).click();
     steps(h, 3);
 }
@@ -281,6 +292,57 @@ fn the_gallery_reads_an_xml_file_and_lists_its_nested_tables() {
 }
 
 #[test]
+fn the_gallery_reads_an_access_database_and_loads_a_table() {
+    let dir = sources("access");
+    let db = dir.join("items.accdb");
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../access/tests/data/items.accdb"),
+        &db,
+    )
+    .unwrap();
+    let mut h = app("en-US");
+    click(&mut h, "Get data");
+    click(&mut h, "Access database");
+    type_into(&mut h, "File path", &db.display().to_string());
+    click(&mut h, "Connect");
+    until(&mut h, "the items", |a| listed(a, 14));
+    let sent = last_sent(&h, "source.navigate").unwrap();
+    assert_eq!(sent["kind"], "access", "{sent}");
+    let n = h
+        .state()
+        .cmd
+        .get_data
+        .as_ref()
+        .and_then(|d| d.nav.clone())
+        .unwrap();
+    let names: Vec<&str> = n.items.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "Blobs",
+            "Codes",
+            "Empty",
+            "Files",
+            "Items",
+            "BigItems",
+            "ByCode",
+            "CodesAndItems",
+            "CodeTitles",
+            "CountByFlag",
+            "DropNothing",
+            "Flags",
+            "LikeItems",
+            "TopPrices"
+        ]
+    );
+    click(&mut h, "Load Items");
+    click(&mut h, "Load");
+    let p = last_sent(&h, "source.load").expect("Load runs source.load");
+    assert_eq!(p["tables"][0]["name"], "Items", "{p}");
+    until(&mut h, "the table is in the model", |a| has_table(a, "Items"));
+}
+
+#[test]
 fn enter_data_takes_a_paste_and_a_type_and_loads_one_table() {
     let mut h = app("en-US");
     click(&mut h, "Enter data");
@@ -414,6 +476,7 @@ fn the_dialogs_speak_french() {
     let mut h = app("fr-FR");
     click(&mut h, "Obtenir des données");
     h.get_by_label("Texte/CSV");
+    h.get_by_label("Base de données Access");
     h.get_by_label("Se connecter");
     // the gallery's entry (the ribbon has a button of the same name)
     h.query_all_by_label("Entrer des données").last().unwrap().click();
@@ -566,7 +629,8 @@ fn a_refused_login_stays_in_the_gallery_and_the_palette_opens_it() {
         "source.credentials",
         &json!({})
     ));
-    steps(&mut h, 3);
+    // the dialog, centred, settles in a few frames (its source list scrolls)
+    steps(&mut h, 6);
     assert_eq!(
         h.state().cmd.get_data.as_ref().map(|d| d.source),
         Some(crate::get_data::Source::Sql)
@@ -605,7 +669,8 @@ fn the_sql_server_entry_speaks_french() {
 fn pg_answer(q: &str) -> bicraft_postgres::fake::Reply {
     use bicraft_postgres::fake::Reply;
     use bicraft_postgres::types::oid;
-    if q == bicraft_postgres::sql::OBJECTS {
+    // Amazon Redshift's listing gives the same rows (its `table_type` read as the kind)
+    if q == bicraft_postgres::sql::OBJECTS || q == bicraft_postgres::sql::REDSHIFT_OBJECTS {
         return Reply::rows(
             &[
                 ("nspname", oid::NAME),
@@ -769,6 +834,472 @@ fn get_data_mysql_signs_in_lists_and_previews() {
     );
 }
 
+/// Rows the Navigator's preview shows.
+fn preview_rows(a: &App) -> usize {
+    a.cmd
+        .get_data
+        .as_ref()
+        .and_then(|d| d.nav.as_ref())
+        .and_then(|n| n.preview.as_ref())
+        .and_then(|p| p.as_ref().ok())
+        .map_or(0, |p| p.rows.len())
+}
+
+/// The `m` of the Navigator's item `name`.
+fn item_m(a: &App, name: &str) -> String {
+    a.cmd
+        .get_data
+        .as_ref()
+        .and_then(|d| d.nav.as_ref())
+        .and_then(|n| n.items.iter().find(|i| i.name == name))
+        .map(|i| i.m.clone())
+        .unwrap_or_default()
+}
+
+/// Azure SQL database, Azure Synapse Analytics SQL and Azure SQL Managed Instance (G21): each
+/// entry runs the SQL Server connector and writes Desktop's `Sql.Database(server, database)`
+/// navigation query, whose preview reads the fake server's rows.
+#[test]
+fn the_azure_sql_entries_write_sql_database_and_read_rows() {
+    for entry in [
+        "Azure SQL database",
+        "Azure Synapse Analytics SQL",
+        "Azure SQL Managed Instance",
+    ] {
+        let (srv, mut h) = sql_app("en-US");
+        click(&mut h, "Get data");
+        click(&mut h, entry);
+        h.get_by_label("SQL Server login");
+        type_into(&mut h, "Server", &srv.server());
+        type_into(&mut h, "Database", "Sales");
+        type_into(&mut h, "User name", "reader");
+        type_into(&mut h, "Password", "s3cret!");
+        click(&mut h, "Connect");
+        let c = last_sent(&h, "source.credentials").expect("Connect stores the login");
+        assert_eq!(c["kind"], "sqlserver", "{entry}: {c}");
+        until(&mut h, "the items", |a| listed(a, 2));
+        let p = last_sent(&h, "source.navigate").unwrap();
+        assert_eq!(p["kind"], "sqlserver", "{entry}: {p}");
+        let m = item_m(h.state(), "dbo.Orders");
+        assert!(
+            m.contains(&format!("Sql.Database(\"{}\", \"Sales\")", srv.server())),
+            "{entry}: {m}"
+        );
+        h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("dbo.Orders  (table)"))
+            .click();
+        steps(&mut h, 3);
+        until(&mut h, "the preview", previewed);
+        assert_eq!(preview_rows(h.state()), 2, "{entry}");
+        assert!(srv.seen().logins.iter().all(|(u, _)| u == "reader"));
+    }
+}
+
+/// An app on `make`'s session, on the Home tab.
+fn app_on(make: fn() -> Session) -> Harness<'static, App> {
+    let mut app = App::new("en-US", engine_shell(Caps::DESKTOP, make)).with_sync_render();
+    app.open_path(Path::new("shop.pbip"));
+    let mut h = harness(app, (1400.0, 900.0));
+    for _ in 0..200 {
+        h.step();
+        if h.state().shown.is_some() && h.state().loaded.is_some() {
+            break;
+        }
+    }
+    steps(&mut h, 2);
+    h.state_mut().ribbon_tab = RTab::Home;
+    steps(&mut h, 3);
+    h
+}
+
+/// A stand-in for a Microsoft Entra access token: longer than any password field held before.
+fn entra_token() -> String {
+    format!("eyJ0eXAiOiJKV1Qi.{}.sig", "a".repeat(2000))
+}
+
+/// Azure Database for PostgreSQL (G21): the entry signs in with a `user@server` name and an Entra
+/// token as the password (sent inside TLS only), writes `AzurePostgreSQL.Database`, and loads
+/// the fake server's rows into the model; it offers no SQL statement.
+#[test]
+fn the_azure_postgresql_entry_writes_its_function_and_loads_rows() {
+    use bicraft_postgres::fake;
+    let token = entra_token();
+    let srv = fake::start(fake::Script {
+        method: fake::Method::Cleartext,
+        ..fake::Script::new("reader@pg-shop", &token, std::sync::Arc::new(pg_answer))
+    })
+    .unwrap();
+    let mut h = app_on(|| {
+        let mut s = session();
+        s.pg_settings = Some(bicraft_engine::PgSettings {
+            extra_roots: bicraft_postgres::tls::pem_certificates(bicraft_postgres::fake::CA_PEM).unwrap(),
+            ..bicraft_engine::PgSettings::default()
+        });
+        s
+    });
+    click(&mut h, "Get data");
+    click(&mut h, "Azure Database for PostgreSQL");
+    h.get_by_label("PostgreSQL user");
+    assert!(h.query_by_label("SQL statement").is_none());
+    type_into(&mut h, "Server", &srv.server());
+    type_into(&mut h, "Database", "shop");
+    type_into(&mut h, "User name", "reader@pg-shop");
+    type_into(&mut h, "Password", &token);
+    click(&mut h, "Connect");
+    let c = last_sent(&h, "source.credentials").expect("Connect stores the user");
+    assert_eq!(
+        (c["kind"].as_str(), c["user"].as_str()),
+        (Some("postgresql"), Some("reader@pg-shop")),
+        "{c}"
+    );
+    until(&mut h, "the items", |a| listed(a, 2));
+    let p = last_sent(&h, "source.navigate").unwrap();
+    assert_eq!(p["kind"], "azure_postgresql", "{p}");
+    let m = item_m(h.state(), "public.orders");
+    assert!(
+        m.contains(&format!(
+            "AzurePostgreSQL.Database(\"{}\", \"shop\")",
+            srv.server()
+        )),
+        "{m}"
+    );
+    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("public.orders  (table)"))
+        .click();
+    steps(&mut h, 3);
+    until(&mut h, "the preview", previewed);
+    assert_eq!(preview_rows(h.state()), 2);
+    h.get_by_label("Load public.orders").click();
+    steps(&mut h, 3);
+    click(&mut h, "Load");
+    until(&mut h, "the table is in the model", |a| {
+        has_table(a, "public.orders")
+    });
+    let seen = srv.seen();
+    assert!(
+        seen.logins
+            .iter()
+            .all(|(u, d, tls)| u == "reader@pg-shop" && d == "shop" && *tls)
+    );
+    assert!(!seen.cleartext.is_empty() && seen.cleartext.iter().all(|p| *p == token));
+}
+
+/// Amazon Redshift (G21): the entry signs in through the PostgreSQL connector (TLS only),
+/// writes `AmazonRedshift.Database(server, database, [Implementation="2.0"])` then the schema and
+/// table steps of Power Query's connector, and loads the fake server's rows into the model; it
+/// offers no SQL statement.
+#[test]
+fn the_amazon_redshift_entry_writes_its_function_and_loads_rows() {
+    use bicraft_postgres::fake;
+    let srv = fake::start(fake::Script::new(
+        "reader",
+        "s3cret!",
+        std::sync::Arc::new(pg_answer),
+    ))
+    .unwrap();
+    let mut h = app_on(|| {
+        let mut s = session();
+        s.pg_settings = Some(bicraft_engine::PgSettings {
+            extra_roots: bicraft_postgres::tls::pem_certificates(bicraft_postgres::fake::CA_PEM).unwrap(),
+            ..bicraft_engine::PgSettings::default()
+        });
+        s
+    });
+    click(&mut h, "Get data");
+    click(&mut h, "Amazon Redshift");
+    h.get_by_label("Amazon Redshift user");
+    assert!(h.query_by_label("SQL statement").is_none());
+    type_into(&mut h, "Server", &srv.server());
+    type_into(&mut h, "Database", "dev");
+    type_into(&mut h, "User name", "reader");
+    type_into(&mut h, "Password", "s3cret!");
+    click(&mut h, "Connect");
+    let c = last_sent(&h, "source.credentials").expect("Connect stores the user");
+    assert_eq!(c["kind"], "postgresql", "{c}");
+    until(&mut h, "the items", |a| listed(a, 2));
+    let p = last_sent(&h, "source.navigate").unwrap();
+    assert_eq!(p["kind"], "amazon_redshift", "{p}");
+    let m = item_m(h.state(), "public.orders");
+    assert!(
+        m.contains(&format!(
+            "Source = AmazonRedshift.Database(\"{}\", \"dev\", [Implementation=\"2.0\"])",
+            srv.server()
+        )) && m.contains("public = Source{[Name=\"public\"]}[Data]")
+            && m.contains("orders1 = public{[Name=\"orders\"]}[Data]"),
+        "{m}"
+    );
+    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("public.orders  (table)"))
+        .click();
+    steps(&mut h, 3);
+    until(&mut h, "the preview", previewed);
+    assert_eq!(preview_rows(h.state()), 2);
+    h.get_by_label("Load public.orders").click();
+    steps(&mut h, 3);
+    click(&mut h, "Load");
+    until(&mut h, "the table is in the model", |a| {
+        has_table(a, "public.orders")
+    });
+    let seen = srv.seen();
+    assert!(
+        !seen.logins.is_empty()
+            && seen
+                .logins
+                .iter()
+                .all(|(u, d, tls)| u == "reader" && d == "dev" && *tls)
+    );
+    // every value asked for in text format
+    assert!(
+        seen.formats.iter().flatten().all(|f| *f == 0),
+        "{:?}",
+        seen.formats
+    );
+}
+
+/// Azure Database for MySQL (G21): as PostgreSQL's, over `AzureDatabaseForMySQL.Database` and
+/// `mysql_clear_password` inside TLS.
+#[test]
+fn the_azure_mysql_entry_writes_its_function_and_loads_rows() {
+    use bicraft_mysql::fake;
+    let token = entra_token();
+    let srv = fake::start(fake::Script {
+        method: fake::Method::Clear,
+        ..fake::Script::new("reader@my-shop", &token, std::sync::Arc::new(mysql_answer))
+    })
+    .unwrap();
+    let mut h = app_on(|| {
+        let mut s = session();
+        s.mysql_settings = Some(bicraft_engine::MySqlSettings {
+            extra_roots: bicraft_mysql::tls::pem_certificates(bicraft_mysql::fake::CA_PEM).unwrap(),
+            ..bicraft_engine::MySqlSettings::default()
+        });
+        s
+    });
+    click(&mut h, "Get data");
+    click(&mut h, "Azure Database for MySQL");
+    h.get_by_label("MySQL user");
+    assert!(h.query_by_label("SQL statement").is_none());
+    type_into(&mut h, "Server", &srv.server());
+    type_into(&mut h, "Database", "shop");
+    type_into(&mut h, "User name", "reader@my-shop");
+    type_into(&mut h, "Password", &token);
+    click(&mut h, "Connect");
+    let c = last_sent(&h, "source.credentials").expect("Connect stores the user");
+    assert_eq!(c["kind"], "mysql", "{c}");
+    until(&mut h, "the items", |a| listed(a, 2));
+    let p = last_sent(&h, "source.navigate").unwrap();
+    assert_eq!(p["kind"], "azure_mysql", "{p}");
+    let m = item_m(h.state(), "shop.orders");
+    assert!(
+        m.contains(&format!(
+            "AzureDatabaseForMySQL.Database(\"{}\", \"shop\")",
+            srv.server()
+        )),
+        "{m}"
+    );
+    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("shop.orders  (table)"))
+        .click();
+    steps(&mut h, 3);
+    until(&mut h, "the preview", previewed);
+    assert_eq!(preview_rows(h.state()), 2);
+    h.get_by_label("Load shop.orders").click();
+    steps(&mut h, 3);
+    click(&mut h, "Load");
+    until(&mut h, "the table is in the model", |a| {
+        has_table(a, "shop.orders")
+    });
+    let seen = srv.seen();
+    assert!(
+        seen.logins
+            .iter()
+            .all(|(u, d, tls, _)| u == "reader@my-shop" && d == "shop" && *tls)
+    );
+    assert!(!seen.cleartext.is_empty() && seen.cleartext.iter().all(|p| *p == token));
+}
+
+/// MariaDB (G21): the entry takes a server, an optional database and a login, no SQL statement;
+/// with the database left empty it signs in through the MySQL client (the fake's MariaDB mode),
+/// lists every database's tables with `MariaDB.Contents(server)` and its `Name`/`Kind` steps,
+/// previews and loads a table.
+#[test]
+fn the_mariadb_entry_lists_every_database_and_loads_rows() {
+    use bicraft_mysql::fake;
+    let srv = fake::start(fake::Script {
+        method: fake::Method::Native,
+        mariadb: true,
+        ..fake::Script::new("reader", "s3cret!", std::sync::Arc::new(mysql_answer))
+    })
+    .unwrap();
+    let mut h = app_on(|| {
+        let mut s = session();
+        s.mysql_settings = Some(bicraft_engine::MySqlSettings {
+            extra_roots: bicraft_mysql::tls::pem_certificates(bicraft_mysql::fake::CA_PEM).unwrap(),
+            ..bicraft_engine::MySqlSettings::default()
+        });
+        s
+    });
+    click(&mut h, "Get data");
+    click(&mut h, "MariaDB");
+    h.get_by_label("MariaDB user");
+    assert!(h.query_by_label("SQL statement").is_none());
+    type_into(&mut h, "Server", &srv.server());
+    type_into(&mut h, "User name", "reader");
+    type_into(&mut h, "Password", "s3cret!");
+    click(&mut h, "Connect");
+    let c = last_sent(&h, "source.credentials").expect("Connect stores the user");
+    assert_eq!(c["kind"], "mariadb", "{c}");
+    until(&mut h, "the items", |a| listed(a, 2));
+    let p = last_sent(&h, "source.navigate").unwrap();
+    assert_eq!(p["kind"], "mariadb", "{p}");
+    assert!(p.get("database").is_none(), "{p}");
+    let m = item_m(h.state(), "shop.orders");
+    assert!(
+        m.contains(&format!("Source = MariaDB.Contents(\"{}\")", srv.server()))
+            && m.contains("shop_Database = Source{[Name=\"shop\",Kind=\"Database\"]}[Data]")
+            && m.contains("orders_Table = shop_Database{[Name=\"orders\",Kind=\"Table\"]}[Data]"),
+        "{m}"
+    );
+    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("shop.orders  (table)"))
+        .click();
+    steps(&mut h, 3);
+    until(&mut h, "the preview", previewed);
+    assert_eq!(preview_rows(h.state()), 2);
+    h.get_by_label("Load shop.orders").click();
+    steps(&mut h, 3);
+    click(&mut h, "Load");
+    until(&mut h, "the table is in the model", |a| {
+        has_table(a, "shop.orders")
+    });
+    let seen = srv.seen();
+    assert!(
+        !seen.logins.is_empty()
+            && seen
+                .logins
+                .iter()
+                .all(|(u, d, tls, _)| u == "reader" && d.is_empty() && *tls),
+        "{:?}",
+        seen.logins
+    );
+}
+
+/// The answers of the fake `shop` database in the fake server's Vertica mode: Vertica's catalog
+/// listing, then the PostgreSQL test's rows.
+fn vertica_answer(q: &str) -> bicraft_postgres::fake::Reply {
+    use bicraft_postgres::fake::Reply;
+    use bicraft_postgres::types::oid;
+    if q == bicraft_postgres::sql::VERTICA_OBJECTS {
+        return Reply::rows(
+            &[
+                ("table_schema", oid::VARCHAR),
+                ("table_name", oid::VARCHAR),
+                ("?column?", oid::VARCHAR),
+            ],
+            &[
+                &[Some("public"), Some("orders"), Some("TABLE")],
+                &[Some("public"), Some("recent"), Some("VIEW")],
+            ],
+        );
+    }
+    // a description reads no rows, as a server answers `LIMIT 0`
+    match (q.strip_suffix(" LIMIT 0"), pg_answer(q)) {
+        (Some(_), Reply::Rows { columns, .. }) => Reply::Rows {
+            columns,
+            rows: Vec::new(),
+        },
+        (_, other) => other,
+    }
+}
+
+/// Vertica (G21): the entry takes a server, a database and a login, no SQL statement; it signs
+/// in through the PostgreSQL connector's client in its Vertica mode (the fake's SHA-512 sign-in),
+/// writes `Vertica.Database(server, database)` then the schema and table steps by `Name` and
+/// `Kind`, previews and loads a table.
+#[test]
+fn the_vertica_entry_writes_its_function_and_loads_rows() {
+    use bicraft_postgres::fake;
+    let srv = fake::start(fake::Script {
+        method: fake::Method::Sha512,
+        vertica: true,
+        ..fake::Script::new("reader", "s3cret!", std::sync::Arc::new(vertica_answer))
+    })
+    .unwrap();
+    let mut h = app_on(|| {
+        let mut s = session();
+        s.pg_settings = Some(bicraft_engine::PgSettings {
+            extra_roots: bicraft_postgres::tls::pem_certificates(bicraft_postgres::fake::CA_PEM).unwrap(),
+            ..bicraft_engine::PgSettings::default()
+        });
+        s
+    });
+    click(&mut h, "Get data");
+    click(&mut h, "Vertica");
+    h.get_by_label("Vertica user");
+    assert!(h.query_by_label("SQL statement").is_none());
+    type_into(&mut h, "Server", &srv.server());
+    type_into(&mut h, "Database", "shop");
+    type_into(&mut h, "User name", "reader");
+    type_into(&mut h, "Password", "s3cret!");
+    click(&mut h, "Connect");
+    let c = last_sent(&h, "source.credentials").expect("Connect stores the user");
+    assert_eq!(c["kind"], "vertica", "{c}");
+    until(&mut h, "the items", |a| listed(a, 2));
+    let p = last_sent(&h, "source.navigate").unwrap();
+    assert_eq!(p["kind"], "vertica", "{p}");
+    let m = item_m(h.state(), "public.orders");
+    assert!(
+        m.contains(&format!(
+            "Source = Vertica.Database(\"{}\", \"shop\")",
+            srv.server()
+        )) && m.contains("public_Schema = Source{[Name=\"public\",Kind=\"Schema\"]}[Data]")
+            && m.contains("orders_Table = public_Schema{[Name=\"orders\",Kind=\"Table\"]}[Data]"),
+        "{m}"
+    );
+    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("public.orders  (table)"))
+        .click();
+    steps(&mut h, 3);
+    until(&mut h, "the preview", previewed);
+    assert_eq!(preview_rows(h.state()), 2);
+    h.get_by_label("Load public.orders").click();
+    steps(&mut h, 3);
+    click(&mut h, "Load");
+    until(&mut h, "the table is in the model", |a| {
+        has_table(a, "public.orders")
+    });
+    let seen = srv.seen();
+    assert!(!seen.vertica_startups.is_empty());
+    assert!(
+        !seen.logins.is_empty()
+            && seen
+                .logins
+                .iter()
+                .all(|(u, d, tls)| u == "reader" && d == "shop" && *tls)
+    );
+}
+
+/// The Vertica entry's names in French.
+#[test]
+fn the_vertica_entry_speaks_french() {
+    let (_srv, mut h) = sql_app("fr-FR");
+    click(&mut h, "Obtenir des données");
+    click(&mut h, "Vertica");
+    h.get_by_label("Utilisateur Vertica");
+    h.get_by(|n| n.role() == Role::TextInput && n.label().as_deref() == Some("Base de données"));
+}
+
+/// The Azure entries' names in French.
+#[test]
+fn the_azure_entries_speak_french() {
+    let (_srv, mut h) = sql_app("fr-FR");
+    click(&mut h, "Obtenir des données");
+    for entry in [
+        "Base de données Azure SQL",
+        "Azure Synapse Analytics SQL",
+        "Azure SQL Managed Instance",
+        "Azure Database pour PostgreSQL",
+        "Azure Database pour MySQL",
+    ] {
+        click(&mut h, entry);
+        h.get_by(|n| n.role() == Role::TextInput && n.label().as_deref() == Some("Serveur"));
+    }
+}
+
 /// The answers of the fake `SAMPLE` database of the Db2 test.
 fn db2_answer(q: &str) -> bicraft_db2::fake::Reply {
     use bicraft_db2::fake::{Col, Reply};
@@ -848,6 +1379,429 @@ fn get_data_db2_signs_in_lists_and_previews() {
             .iter()
             .all(|(u, d)| u == "db2inst1" && d == "SAMPLE")
     );
+}
+
+/// The answers of the fake Informix `stores` database of the Informix test: `systables`, then
+/// `shop.orders` in Informix's SQL (its names unquoted).
+fn informix_answer(q: &str) -> bicraft_db2::fake::Reply {
+    use bicraft_db2::fake::{Col, Reply};
+    use bicraft_db2::types::sqltype;
+    if q == bicraft_db2::sql::OBJECTS_INFORMIX {
+        let c = |n: &str| Col::new(n, sqltype::CHAR).length(32);
+        return Reply::rows(
+            &[
+                c("owner"),
+                c("tabname"),
+                Col::new("tabtype", sqltype::CHAR).length(1),
+            ],
+            &[
+                &[Some("shop"), Some("orders"), Some("T")],
+                &[Some("shop"), Some("recent"), Some("V")],
+            ],
+        );
+    }
+    let cols = [Col::new("id", sqltype::INTEGER), Col::new("qty", sqltype::BIGINT)];
+    if q.contains(" FROM shop.orders") {
+        return Reply::rows(&cols, &[&[Some("1"), Some("3")], &[Some("2"), Some("5")]]);
+    }
+    Reply::error(-206, "42S02", "nothere")
+}
+
+/// IBM Informix (G21): the entry signs in, writes `Informix.Database(server, database)` and
+/// Desktop's Schema/Item step, and loads the fake Informix server's rows (DRDA, the Db2
+/// connector's client) into the model.
+#[test]
+fn the_informix_entry_writes_its_function_and_loads_rows() {
+    use bicraft_db2::fake;
+    let srv = fake::start(fake::Script::informix(
+        "ifxuser",
+        "s3cret!",
+        "stores",
+        std::sync::Arc::new(informix_answer),
+    ))
+    .unwrap();
+    let mut h = app_on(|| {
+        let mut s = session();
+        s.db2_settings = Some(bicraft_engine::Db2Settings {
+            extra_roots: bicraft_db2::tls::pem_certificates(fake::CA_PEM).unwrap(),
+            ..bicraft_engine::Db2Settings::default()
+        });
+        s
+    });
+    click(&mut h, "Get data");
+    click(&mut h, "IBM Informix database");
+    h.get_by_label("Informix user");
+    type_into(&mut h, "Server", &srv.server());
+    type_into(&mut h, "Database", "stores");
+    type_into(&mut h, "User name", "ifxuser");
+    type_into(&mut h, "Password", "s3cret!");
+    click(&mut h, "Connect");
+    let c = last_sent(&h, "source.credentials").expect("Connect stores the user");
+    assert_eq!(c["kind"], "informix", "{c}");
+    assert_eq!(c["password"], Value::Null, "the history keeps no password: {c}");
+    until(&mut h, "the items", |a| listed(a, 2));
+    let p = last_sent(&h, "source.navigate").unwrap();
+    assert_eq!(p["kind"], "informix", "{p}");
+    let m = item_m(h.state(), "shop.orders");
+    assert!(
+        m.contains(&format!(
+            "Source = Informix.Database(\"{}\", \"stores\")",
+            srv.server()
+        )) && m.contains("Source{[Schema=\"shop\",Item=\"orders\"]}[Data]"),
+        "{m}"
+    );
+    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("shop.recent  (view)"));
+    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("shop.orders  (table)"))
+        .click();
+    steps(&mut h, 3);
+    let p = last_sent(&h, "query.preview").unwrap();
+    assert_eq!(p["allow_connectors"], json!(["informix"]), "{p}");
+    until(&mut h, "the preview", previewed);
+    assert_eq!(preview_rows(h.state()), 2);
+    h.get_by_label("Load shop.orders").click();
+    steps(&mut h, 3);
+    click(&mut h, "Load");
+    until(&mut h, "the table is in the model", |a| {
+        has_table(a, "shop.orders")
+    });
+    let seen = srv.seen();
+    assert!(!seen.logins.is_empty() && seen.logins.iter().all(|(u, d)| u == "ifxuser" && d == "stores"));
+    assert!(
+        seen.queries
+            .contains(&bicraft_db2::sql::OBJECTS_INFORMIX.to_string())
+    );
+    // the preview's row limit in Informix's SQL
+    assert!(
+        seen.queries
+            .iter()
+            .any(|q| q.starts_with("SELECT FIRST 51 id, qty FROM shop.orders"))
+    );
+    assert!(
+        !seen.queries.iter().any(|q| fake::not_informix(q)),
+        "{:?}",
+        seen.queries
+    );
+}
+
+/// The answers of the fake SAP HANA server of the SAP HANA test.
+fn hana_answer(q: &str) -> bicraft_hana::fake::Reply {
+    use bicraft_hana::fake::{Col, Reply};
+    use bicraft_hana::types::code;
+    if q == bicraft_hana::sql::OBJECTS {
+        let c = |n: &str| Col::new(n, code::NVARCHAR);
+        return Reply::rows(
+            &[c("SCHEMA_NAME"), c("TABLE_NAME"), c("KIND")],
+            &[
+                &[Some("SHOP"), Some("ORDERS"), Some("TABLE")],
+                &[Some("SHOP"), Some("RECENT"), Some("VIEW")],
+            ],
+        );
+    }
+    let cols = [Col::new("ID", code::INT), Col::new("QTY", code::BIGINT)];
+    // the columns alone: the client refuses rows to a description
+    if q == bicraft_hana::sql::columns("\"SHOP\".\"ORDERS\"")
+        || (q.ends_with(" WHERE 1 = 0") && q.contains("FROM \"SHOP\".\"ORDERS\""))
+    {
+        return Reply::rows(&cols, &[]);
+    }
+    if q.contains("FROM \"SHOP\".\"ORDERS\"") {
+        return Reply::rows(&cols, &[&[Some("1"), Some("3")], &[Some("2"), Some("5")]]);
+    }
+    Reply::error(259, "HY000", "invalid table name")
+}
+
+#[test]
+fn get_data_sap_hana_signs_in_lists_and_previews() {
+    use bicraft_hana::fake;
+    let srv = fake::start(fake::Script::new(
+        "READER",
+        "s3cret!",
+        std::sync::Arc::new(hana_answer),
+    ))
+    .unwrap();
+    let make = || {
+        let mut s = session();
+        s.hana_settings = Some(bicraft_engine::HanaSettings {
+            extra_roots: bicraft_hana::tls::pem_certificates(fake::CA_PEM).unwrap(),
+            ..bicraft_engine::HanaSettings::default()
+        });
+        s
+    };
+    let mut app = App::new("en-US", engine_shell(Caps::DESKTOP, make)).with_sync_render();
+    app.open_path(Path::new("shop.pbip"));
+    let mut h = harness(app, (1400.0, 900.0));
+    for _ in 0..200 {
+        h.step();
+        if h.state().shown.is_some() && h.state().loaded.is_some() {
+            break;
+        }
+    }
+    steps(&mut h, 2);
+    h.state_mut().ribbon_tab = RTab::Home;
+    steps(&mut h, 3);
+    click(&mut h, "Get data");
+    click(&mut h, "SAP HANA database");
+    h.get_by_label("SAP HANA user");
+    // the function takes the server alone: no database to type
+    assert!(h.query_by_label("Database").is_none());
+    type_into(&mut h, "Server", &srv.server());
+    type_into(&mut h, "User name", "READER");
+    type_into(&mut h, "Password", "s3cret!");
+    click(&mut h, "Connect");
+    let c = last_sent(&h, "source.credentials").expect("Connect stores the user");
+    assert_eq!(c["kind"], "saphana", "{c}");
+    assert_eq!(c["password"], Value::Null, "the history keeps no password: {c}");
+    until(&mut h, "the items", |a| listed(a, 2));
+    let p = last_sent(&h, "source.navigate").unwrap();
+    assert_eq!(p["kind"], "saphana", "{p}");
+    assert_eq!(p.get("database"), None, "{p}");
+    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("SHOP.RECENT  (view)"));
+    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("SHOP.ORDERS  (table)"))
+        .click();
+    steps(&mut h, 3);
+    let p = last_sent(&h, "query.preview").unwrap();
+    assert_eq!(p["allow_connectors"], json!(["saphana"]), "{p}");
+    until(&mut h, "the preview", previewed);
+    h.get_by_label("QTY");
+    assert!(srv.seen().logins.iter().all(|u| u == "READER"));
+}
+
+/// The answers of the fake Exasol server of the Exasol test.
+fn exasol_answer(q: &str) -> bicraft_exasol::fake::Reply {
+    use bicraft_exasol::fake::{Col, Reply};
+    if q == bicraft_exasol::sql::OBJECTS {
+        let c = Col::varchar;
+        return Reply::rows(
+            &[c("TABLE_SCHEMA"), c("TABLE_NAME"), c("KIND")],
+            &[
+                &["\"SHOP\"", "\"ORDERS\"", "\"TABLE\""],
+                &["\"SHOP\"", "\"RECENT\"", "\"VIEW\""],
+            ],
+        );
+    }
+    let cols = [Col::decimal("ID", 18, 0), Col::decimal("QTY", 18, 0)];
+    if q.ends_with(" WHERE 1 = 0") && q.contains("FROM \"SHOP\".\"ORDERS\"") {
+        return Reply::rows(&cols, &[]);
+    }
+    if q.contains("FROM \"SHOP\".\"ORDERS\"") {
+        return Reply::rows(&cols, &[&["1", "3"], &["2", "5"]]);
+    }
+    Reply::error("42000", "object not found")
+}
+
+#[test]
+fn get_data_exasol_signs_in_lists_and_previews() {
+    use bicraft_exasol::fake;
+    let srv = fake::start(fake::Script::new(
+        "reader",
+        "s3cret!",
+        std::sync::Arc::new(exasol_answer),
+    ))
+    .unwrap();
+    let make = || {
+        let mut s = session();
+        s.exasol_settings = Some(bicraft_engine::ExasolSettings {
+            extra_roots: bicraft_exasol::tls::pem_certificates(fake::CA_PEM).unwrap(),
+            ..bicraft_engine::ExasolSettings::default()
+        });
+        s
+    };
+    let mut app = App::new("en-US", engine_shell(Caps::DESKTOP, make)).with_sync_render();
+    app.open_path(Path::new("shop.pbip"));
+    let mut h = harness(app, (1400.0, 900.0));
+    for _ in 0..200 {
+        h.step();
+        if h.state().shown.is_some() && h.state().loaded.is_some() {
+            break;
+        }
+    }
+    steps(&mut h, 2);
+    h.state_mut().ribbon_tab = RTab::Home;
+    steps(&mut h, 3);
+    click(&mut h, "Get data");
+    click(&mut h, "Exasol");
+    h.get_by_label("Exasol user");
+    // the function takes the server and the encryption: no database, no statement
+    assert!(h.query_by_label("Database").is_none());
+    assert!(h.query_by_label("SQL statement").is_none());
+    h.get_by_label("Encrypted (TLS)");
+    type_into(&mut h, "Server", &srv.server());
+    type_into(&mut h, "User name", "reader");
+    type_into(&mut h, "Password", "s3cret!");
+    click(&mut h, "Connect");
+    let c = last_sent(&h, "source.credentials").expect("Connect stores the user");
+    assert_eq!(c["kind"], "exasol", "{c}");
+    assert_eq!(c["password"], Value::Null, "the history keeps no password: {c}");
+    until(&mut h, "the items", |a| listed(a, 2));
+    let p = last_sent(&h, "source.navigate").unwrap();
+    assert_eq!(p["kind"], "exasol", "{p}");
+    assert_eq!(p["encrypted"], true, "{p}");
+    assert_eq!(p.get("database"), None, "{p}");
+    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("SHOP.RECENT  (view)"));
+    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("SHOP.ORDERS  (table)"))
+        .click();
+    steps(&mut h, 3);
+    let p = last_sent(&h, "query.preview").unwrap();
+    assert_eq!(p["allow_connectors"], json!(["exasol"]), "{p}");
+    until(&mut h, "the preview", previewed);
+    h.get_by_label("QTY");
+    assert!(srv.seen().logins.iter().all(|u| u == "reader"));
+}
+
+/// The answers of the fake HiveServer2 server of the Spark, Impala and Hive LLAP tests.
+fn hive_answer(q: &str) -> bicraft_hive::fake::Reply {
+    use bicraft_hive::fake::{Col, Reply};
+    use bicraft_hive::types::id;
+    let cols = [Col::new("id", id::INT), Col::new("qty", id::BIGINT)];
+    if q.contains("FROM `shop`.`orders`") {
+        if q.ends_with(" LIMIT 0") {
+            return Reply::rows(&cols, &[]);
+        }
+        return Reply::rows(&cols, &[&[Some("1"), Some("3")], &[Some("2"), Some("5")]]);
+    }
+    Reply::error(10001, "42S02", "Table not found")
+}
+
+/// Get data › `entry` against a fake HiveServer2 server in `mode`, signed in by `sign_in` (which
+/// fills the login fields), up to the preview of `shop.orders` (with `database`, Hive LLAP's, the
+/// database typed and its tables listed by name alone); returns the server and what was sent to
+/// source.credentials and source.navigate.
+fn hive_get_data(
+    entry: &str,
+    mode: bicraft_hive::fake::Mode,
+    database: Option<&str>,
+    sign_in: &dyn Fn(&mut Harness<'static, App>),
+) -> (bicraft_hive::fake::FakeServer, Value, Value, Value) {
+    use bicraft_hive::fake::{self, Script};
+    let srv = fake::start(
+        Script::new(mode, "analyst", "s3cret!", std::sync::Arc::new(hive_answer))
+            .tables(&[("shop", "orders", "TABLE"), ("shop", "recent", "VIEW")]),
+    )
+    .unwrap();
+    let make = || {
+        let mut s = session();
+        s.hive_settings = Some(bicraft_engine::HiveSettings {
+            extra_roots: bicraft_hive::pem_certificates(fake::CA_PEM).unwrap(),
+            ..bicraft_engine::HiveSettings::default()
+        });
+        s
+    };
+    let mut app = App::new("en-US", engine_shell(Caps::DESKTOP, make)).with_sync_render();
+    app.open_path(Path::new("shop.pbip"));
+    let mut h = harness(app, (1400.0, 900.0));
+    for _ in 0..200 {
+        h.step();
+        if h.state().shown.is_some() && h.state().loaded.is_some() {
+            break;
+        }
+    }
+    steps(&mut h, 2);
+    h.state_mut().ribbon_tab = RTab::Home;
+    steps(&mut h, 3);
+    click(&mut h, "Get data");
+    click(&mut h, entry);
+    // no statement to type; Spark and Impala take the server alone, Hive LLAP its database too
+    assert!(h.query_by_label("SQL statement").is_none());
+    match database {
+        Some(db) => type_into(&mut h, "Database", db),
+        None => assert!(h.query_by_label("Database").is_none()),
+    }
+    type_into(&mut h, "Server", &srv.server());
+    sign_in(&mut h);
+    click(&mut h, "Connect");
+    let c = last_sent(&h, "source.credentials").expect("Connect stores the credential");
+    assert_eq!(c["password"], Value::Null, "the history keeps no password: {c}");
+    until(&mut h, "the items", |a| listed(a, 2));
+    let nav = last_sent(&h, "source.navigate").unwrap();
+    assert_eq!(nav.get("database").and_then(Value::as_str), database, "{nav}");
+    let prefix = if database.is_some() { "" } else { "shop." };
+    let recent = format!("{prefix}recent  (view)");
+    let orders = format!("{prefix}orders  (table)");
+    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some(recent.as_str()));
+    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some(orders.as_str()))
+        .click();
+    steps(&mut h, 3);
+    let preview = last_sent(&h, "query.preview").unwrap();
+    until(&mut h, "the preview", previewed);
+    h.get_by_label("qty");
+    (srv, c, nav, preview)
+}
+
+#[test]
+fn get_data_spark_over_http_signs_in_lists_and_previews() {
+    let (srv, c, nav, preview) = hive_get_data("Spark", bicraft_hive::fake::Mode::Http, None, &|h| {
+        h.get_by_label("Spark user");
+        h.get_by_label("HTTP").click();
+        steps(h, 2);
+        type_into(h, "User name", "analyst");
+        type_into(h, "Password", "s3cret!");
+    });
+    assert_eq!(c["kind"], "spark", "{c}");
+    assert_eq!(nav["kind"], "spark", "{nav}");
+    assert_eq!(nav["protocol"], "http", "{nav}");
+    assert_eq!(preview["allow_connectors"], json!(["spark"]), "{preview}");
+    let seen = srv.seen();
+    assert!(!seen.logins.is_empty() && seen.logins.iter().all(|u| u == "analyst"));
+}
+
+#[test]
+fn get_data_impala_anonymous_lists_and_previews() {
+    let (srv, c, nav, preview) = hive_get_data("Impala", bicraft_hive::fake::Mode::NoSasl, None, &|h| {
+        h.get_by_label("Impala user");
+        assert!(h.query_by_label("HTTP").is_none());
+        h.get_by_label("Anonymous access (no user name)").click();
+        steps(h, 2);
+    });
+    assert_eq!(c["kind"], "impala", "{c}");
+    assert_eq!(c["authentication"], "anonymous", "{c}");
+    assert_eq!(nav["kind"], "impala", "{nav}");
+    assert_eq!(nav.get("protocol"), None, "{nav}");
+    assert_eq!(preview["allow_connectors"], json!(["impala"]), "{preview}");
+    assert!(srv.seen().logins.is_empty());
+}
+
+#[test]
+fn get_data_hive_llap_standard_signs_in_lists_its_database_and_previews() {
+    let (srv, c, nav, preview) =
+        hive_get_data("Hive LLAP", bicraft_hive::fake::Mode::Sasl, Some("shop"), &|h| {
+            h.get_by_label("Hive LLAP user");
+            assert!(h.query_by_label("Anonymous access (no user name)").is_none());
+            h.get_by_label("Thrift transport");
+            type_into(h, "User name", "analyst");
+            type_into(h, "Password", "s3cret!");
+        });
+    assert_eq!(c["kind"], "hivellap", "{c}");
+    assert_eq!(nav["kind"], "hivellap", "{nav}");
+    assert_eq!(nav["protocol"], "standard", "{nav}");
+    assert_eq!(preview["allow_connectors"], json!(["hivellap"]), "{preview}");
+    let seen = srv.seen();
+    assert!(!seen.logins.is_empty() && seen.logins.iter().all(|u| u == "analyst"));
+    // the Navigator and the preview each list the call's database only
+    assert!(
+        seen.table_patterns.iter().all(|p| p == "shop"),
+        "{:?}",
+        seen.table_patterns
+    );
+}
+
+#[test]
+fn get_data_azure_hive_llap_signs_in_over_https_lists_and_previews() {
+    let (srv, c, nav, preview) = hive_get_data(
+        "Azure HDInsight Interactive Query",
+        bicraft_hive::fake::Mode::Http,
+        Some("shop"),
+        &|h| {
+            h.get_by_label("Hive LLAP user");
+            assert!(h.query_by_label("Thrift transport").is_none());
+            type_into(h, "User name", "analyst");
+            type_into(h, "Password", "s3cret!");
+        },
+    );
+    assert_eq!(c["kind"], "azurehivellap", "{c}");
+    assert_eq!(nav["kind"], "azurehivellap", "{nav}");
+    assert_eq!(nav.get("protocol"), None, "{nav}");
+    assert_eq!(preview["allow_connectors"], json!(["azurehivellap"]), "{preview}");
+    assert!(srv.seen().logins.iter().all(|u| u == "analyst"));
 }
 
 /// Whether the Navigator lists `n` items.
@@ -960,4 +1914,98 @@ fn the_web_entries_speak_french() {
     click(&mut h, "Web");
     h.get_by(|n| n.role() == Role::TextInput && n.label().as_deref() == Some("URL"));
     h.get_by_label("Se connecter");
+}
+
+/// The answers of the fake ClickHouse server of the ClickHouse test: database `shop`, its table
+/// `orders` and view `recent`.
+fn clickhouse_answer(q: &str) -> bicraft_clickhouse::fake::Reply {
+    use bicraft_clickhouse::fake::Reply;
+    use serde_json::json;
+    if q == bicraft_clickhouse::sql::DATABASES {
+        return Reply::rows(&[("name", "String")], &[vec![json!("shop")]]);
+    }
+    if q.starts_with("SELECT name, engine FROM system.tables WHERE database = 'shop'") {
+        return Reply::rows(
+            &[("name", "String"), ("engine", "String")],
+            &[
+                vec![json!("orders"), json!("MergeTree")],
+                vec![json!("recent"), json!("View")],
+            ],
+        );
+    }
+    let cols = [("id", "UInt32"), ("qty", "Nullable(Int64)")];
+    if q == "SELECT * FROM `shop`.`orders` LIMIT 0" || q.ends_with(" WHERE 1 = 0") {
+        return Reply::rows(&cols, &[]);
+    }
+    if q.starts_with("SELECT `id`, `qty` FROM `shop`.`orders`") {
+        return Reply::rows(&cols, &[vec![json!(1), json!("3")], vec![json!(2), json!("5")]]);
+    }
+    Reply::error(60, "UNKNOWN_TABLE", &format!("the fake cannot run `{q}`"))
+}
+
+/// Get data › ClickHouse: a server with its port, no database (every database is listed) and a
+/// login; the Navigator writes `ClickHouse.Database(server, port)` then the database and table
+/// steps by `Name` and `Kind`, previews and loads a table.
+#[test]
+fn the_clickhouse_entry_writes_its_function_and_loads_rows() {
+    use bicraft_clickhouse::fake;
+    let srv = fake::start(fake::Script::new(
+        "reader",
+        "s3cret!",
+        std::sync::Arc::new(clickhouse_answer),
+    ))
+    .unwrap();
+    let port = srv.port();
+    let mut h = app_on(|| {
+        let mut s = session();
+        s.clickhouse_settings = Some(bicraft_engine::ClickHouseSettings {
+            encrypt: false,
+            ..bicraft_engine::ClickHouseSettings::default()
+        });
+        s
+    });
+    click(&mut h, "Get data");
+    click(&mut h, "ClickHouse");
+    h.get_by_label("ClickHouse user");
+    assert!(h.query_by_label("SQL statement").is_none());
+    type_into(&mut h, "Server", &format!("127.0.0.1:{port}"));
+    type_into(&mut h, "User name", "reader");
+    type_into(&mut h, "Password", "s3cret!");
+    click(&mut h, "Connect");
+    let c = last_sent(&h, "source.credentials").expect("Connect stores the user");
+    assert_eq!(c["kind"], "clickhouse", "{c}");
+    until(&mut h, "the items", |a| listed(a, 2));
+    let p = last_sent(&h, "source.navigate").unwrap();
+    assert_eq!(p["kind"], "clickhouse", "{p}");
+    assert!(p.get("database").is_none(), "{p}");
+    let m = item_m(h.state(), "shop.orders");
+    assert!(
+        m.contains(&format!("Source = ClickHouse.Database(\"127.0.0.1\", {port})"))
+            && m.contains("shop_Database = Source{[Name=\"shop\",Kind=\"Database\"]}[Data]")
+            && m.contains("orders_Table = shop_Database{[Name=\"orders\",Kind=\"Table\"]}[Data]"),
+        "{m}"
+    );
+    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("shop.orders  (table)"))
+        .click();
+    steps(&mut h, 3);
+    until(&mut h, "the preview", previewed);
+    assert_eq!(preview_rows(h.state()), 2);
+    h.get_by_label("Load shop.orders").click();
+    steps(&mut h, 3);
+    click(&mut h, "Load");
+    until(&mut h, "the table is in the model", |a| {
+        has_table(a, "shop.orders")
+    });
+    let seen = srv.seen();
+    assert!(!seen.sign_ins.is_empty() && seen.sign_ins.iter().all(|(u, ok)| u == "reader" && *ok));
+}
+
+/// The ClickHouse entry's names in French.
+#[test]
+fn the_clickhouse_entry_speaks_french() {
+    let (_srv, mut h) = sql_app("fr-FR");
+    click(&mut h, "Obtenir des données");
+    click(&mut h, "ClickHouse");
+    h.get_by_label("Utilisateur ClickHouse");
+    h.get_by(|n| n.role() == Role::TextInput && n.label().as_deref() == Some("Base de données"));
 }

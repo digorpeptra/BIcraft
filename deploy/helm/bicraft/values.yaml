@@ -5,6 +5,10 @@
 # and agents reach it at <public URL>/w/<workspace.id>/mcp (files at /w/<workspace.id>/files/).
 # Authentication is mandatory (the pod listens on every interface): set at least one mode under
 # `auth` and at least one grant.
+#
+# Read replicas (docs/kubernetes.md, "Read replicas"): with server.readOnly, the pods serve the saved files
+# read-only (`--read-only`: every caller a reader, nothing written, the volume mounted read-only), so
+# replicaCount may be above 1 and the strategy is RollingUpdate.
 
 image:
   repository: bicraft
@@ -17,6 +21,17 @@ imagePullSecrets: []
 
 nameOverride: ""
 fullnameOverride: ""
+
+# Pods serving the workspace. Above 1 only with server.readOnly (a writable workspace is one pod with the
+# Recreate strategy: never two sessions saving the same files). Several pods on one claim need an access
+# mode their nodes can share (ReadOnlyMany or ReadWriteMany), or pods kept on one node.
+replicaCount: 1
+
+# A PodDisruptionBudget for read replicas (server.readOnly and replicaCount above 1 only): voluntary
+# evictions (node drains) keep minAvailable pods serving.
+podDisruptionBudget:
+  enabled: false
+  minAvailable: 1
 
 workspace:
   # The workspace id: the URL segment /w/<id>/ and the folder name. 1 to 64 of [A-Za-z0-9._-], not
@@ -67,6 +82,10 @@ spill:
 
 server:
   port: 7878
+  # --read-only: every workspace served read-only (docs/server-mode.md, "Read-only servers"): every caller,
+  # editors and owners too, is a reader of the saved files; saves, uploads and deletions are refused, the
+  # workspace volume is mounted read-only and the recovery journal is off. Allows replicaCount above 1.
+  readOnly: false
   # --shutdown-grace: seconds running requests get after SIGTERM. The pod's
   # terminationGracePeriodSeconds is this plus terminationGraceMarginSeconds.
   shutdownGraceSeconds: 30
@@ -186,6 +205,9 @@ metrics:
   host: "$(POD_IP)"
   # --metrics-workspace-label: per-workspace series (one release serves one workspace: rarely useful).
   workspaceLabel: false
+  # --metrics-tls: the metrics port speaks the server's own TLS (needs tls.secretName; the same certificate,
+  # renewed with it). Off: plain HTTP on the metrics port, which is cluster-internal.
+  tls: false
   # prometheus.io/scrape, /port and /path pod annotations, for annotation-based scrape configs.
   podAnnotations: true
   # Who may scrape (NetworkPolicyPeer objects), e.g. the monitoring namespace. Empty: any pod in the cluster.
@@ -197,11 +219,51 @@ metrics:
     scrapeTimeout: 10s
     # Labels your Prometheus selects ServiceMonitors by (e.g. release: kube-prometheus-stack).
     labels: {}
+    # The endpoint's TLS settings with metrics.tls (e.g. ca: {secret: {name: ..., key: ca.crt}}, serverName).
+    tlsConfig: {}
 
 logging:
   # BICRAFT_LOG_FORMAT: "json" (one line per request: route, workspace, caller kind, command id, status,
   # outcome, duration, sizes; never DAX, values, file names or user ids) or "text" (human server events only).
   format: json
+
+# TLS on the server's own port (`--tls-cert`, `--tls-key`; docs/auth.md "Certificate-bound tokens").
+# Off by default: TLS ends at the ingress. With it, the server speaks TLS 1.2 and 1.3 only (plain HTTP is
+# refused on the port), the probes switch to HTTPS, and the ingress or route must reach the pod over
+# HTTPS (ingress-nginx: the annotation nginx.ingress.kubernetes.io/backend-protocol: "HTTPS"). The files
+# are checked every 5 s: a renewed certificate (a Secret update, cert-manager) serves new connections
+# without a pod restart.
+tls:
+  # A kubernetes.io/tls Secret (tls.crt: the chain, leaf first; tls.key: its key), mounted read-only
+  # at /etc/bicraft/tls. Empty: plain HTTP.
+  secretName: ""
+  # `--tls-client-ca`: a PEM bundle of CA certificates; clients are asked for a certificate, one they
+  # present must chain to these CAs, and its SHA-256 feeds the certificate-bound token check. A client
+  # certificate stays optional. From a Secret or a ConfigMap (one of them), under `key`; needs
+  # tls.secretName.
+  clientCa:
+    secretName: ""
+    configMapName: ""
+    key: ca.crt
+  # `--tls-client-crl`: the client CA's certificate revocation list (PEM, one list or several, or
+  # DER); a client certificate it revokes fails the handshake, and so does one no list covers. Read
+  # again every 5 s with the certificate files: a CA's new list applies without a pod restart. From
+  # a Secret or a ConfigMap (one of them), under `key`; needs tls.clientCa. See tls.clientOcsp too.
+  clientCrl:
+    secretName: ""
+    configMapName: ""
+    key: ca.crl
+  # `--tls-require-client-cert`: a client presenting no certificate (or one the CA did not sign or
+  # a revocation list revokes) fails the handshake on the server's port. Kubelets present none, so
+  # both probes then go to the metrics port (plain HTTP, or HTTPS with metrics.tls, where a client
+  # certificate stays optional); needs tls.clientCa and metrics.enabled. Off by default.
+  requireClientCert: false
+  # `--tls-client-ocsp`: client certificates also checked by OCSP, asking the responder each one
+  # names in its Authority Information Access (plain http, from the pod) during the handshake.
+  # `prefer`: the responder's answer decides when it gives one that counts, else the revocation
+  # lists; `require`: a certificate whose status OCSP does not give fails the handshake. Answers
+  # are cached until their nextUpdate, at most an hour. Needs tls.clientCa. Empty (or off): no OCSP.
+  clientOcsp: ""
 
 auth:
   # --public-url equivalent (BICRAFT_PUBLIC_URL): scheme://host[:port] as clients see it. Needed for
@@ -240,6 +302,13 @@ auth:
     userHeader: ""
     emailHeader: ""
     groupsHeader: ""
+    # --proxy-cert-header: the header in which the proxy names the verified client certificate's
+    # SHA-256 (docs/auth.md "Certificate-bound tokens"), read from the cidrs above only and ignored on
+    # the server's own TLS. Empty: X-Client-Cert-S256.
+    certHeader: ""
+  # --require-bound-tokens: refuse OIDC access tokens without a certificate binding (`cnf`). Needs an
+  # OIDC issuer and a certificate source: tls.clientCa or trustedProxy.cidrs.
+  requireBoundTokens: false
   # The full JSON configuration (BICRAFT_AUTH_CONFIG, docs/auth.md "Configuration").
   config:
     existingSecret: ""

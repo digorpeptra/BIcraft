@@ -320,6 +320,148 @@ pub(crate) fn file_convert(s: &mut Session, p: &Value) -> Result<Value, String> 
     Ok(out)
 }
 
+/// The formats a view's Convert takes ([`convert_on`]).
+pub(crate) const VIEW_CONVERT_FORMATS: [&str; 4] = ["pbix", "pbit", "pbip-tmdl", "pbip-tmsl"];
+
+/// A viewer's Convert (`{action: "convert", format}`, [`Session::export_view`]): the saved file
+/// of `s` converted to `format` (`pbix`, `pbit`, `pbip-tmdl` or `pbip-tmsl`) by `file.save_as`
+/// in a private session that writes under the temporary folder; the file is read back (a project
+/// as a ZIP of its folder) and the folder removed, so nothing is written in the workspace. The
+/// answer says the format and the conversion's warnings, without any path.
+pub(crate) fn convert_on(s: &Session, p: &Value) -> Result<crate::export_data::ViewExport, String> {
+    allow(p, &["format"])?;
+    let from = match &s.source {
+        Some(Source::Package { path, .. } | Source::Project { path, .. } | Source::Bim { path }) => {
+            path.clone()
+        }
+        None => return Err("the file is not saved yet: save it, then convert it".into()),
+    };
+    let format = opt_str(p, "format")?.unwrap_or("pbix");
+    let ext = match format {
+        "pbix" | "pbit" => format,
+        "pbip-tmdl" | "pbip-tmsl" => "pbip",
+        _ => {
+            return Err(format!(
+                "`format` must be one of {}",
+                VIEW_CONVERT_FORMATS.join(", ")
+            ));
+        }
+    };
+    let stem = from
+        .file_stem()
+        .and_then(|x| x.to_str())
+        .filter(|n| bicraft_pbip::validate_project_name(n).is_ok())
+        .unwrap_or("report")
+        .to_string();
+    let dir = scratch_dir()?;
+    let shown = dir.display().to_string();
+    let hide = |e: String| e.replace(&shown, "(a temporary folder)");
+    let run = || -> Result<crate::export_data::ViewExport, String> {
+        let to = dir.join(format!("{stem}.{ext}"));
+        let mut private = Session::default();
+        private
+            .execute("file.open", &json!({"path": from.display().to_string()}))
+            .map_err(|e| format!("cannot open the saved file: {e}"))?;
+        let done = private.execute(
+            "file.save_as",
+            &json!({"path": to.display().to_string(), "format": format}),
+        )?;
+        let (name, bytes) = if ext == "pbip" {
+            (format!("{stem}.zip"), zip_folder(&dir)?)
+        } else {
+            (format!("{stem}.{ext}"), read_capped(&to, "converted")?)
+        };
+        let mut result = json!({"format": format, "bytes": bytes.len()});
+        if let Some(w) = done.get("warnings").and_then(Value::as_array) {
+            let w: Vec<Value> = w
+                .iter()
+                .map(|x| json!(hide(x.as_str().map_or_else(|| x.to_string(), str::to_string))))
+                .collect();
+            result["warnings"] = json!(w);
+        }
+        Ok(crate::export_data::ViewExport { result, name, bytes })
+    };
+    let r = run().map_err(hide);
+    let _ = std::fs::remove_dir_all(&dir);
+    r
+}
+
+/// The bytes of the file `to` a view's export wrote under the temporary folder, at most
+/// [`crate::MAX_EXPORT_RETURN_BYTES`] (`what` names it in errors: `converted`, `redacted`).
+pub(crate) fn read_capped(to: &Path, what: &str) -> Result<Vec<u8>, String> {
+    let len = std::fs::metadata(to)
+        .map_err(|e| format!("cannot read the {what} file: {e}"))?
+        .len();
+    if usize::try_from(len).map_or(true, |n| n > crate::MAX_EXPORT_RETURN_BYTES) {
+        return Err(format!(
+            "the {what} file is {len} bytes, more than a download carries ({})",
+            crate::MAX_EXPORT_RETURN_BYTES
+        ));
+    }
+    std::fs::read(to).map_err(|e| format!("cannot read the {what} file: {e}"))
+}
+
+/// A new empty folder of its own under the temporary folder ([`convert_on`],
+/// `crate::redact::redact_on`).
+pub(crate) fn scratch_dir() -> Result<PathBuf, String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir()
+        .join("bicraft-view-convert")
+        .join(format!("{}-{n}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create a temporary folder: {e}"))?;
+    Ok(dir)
+}
+
+/// The files under `dir` as a ZIP archive, by `/`-separated relative names in order; at most
+/// [`crate::MAX_EXPORT_RETURN_BYTES`] of files, 16 folders deep.
+pub(crate) fn zip_folder(dir: &Path) -> Result<Vec<u8>, String> {
+    fn walk(root: &Path, at: &Path, depth: usize, out: &mut Vec<(String, PathBuf)>) -> Result<(), String> {
+        if depth > 16 {
+            return Err("the converted project is nested too deep".into());
+        }
+        let entries = std::fs::read_dir(at).map_err(|e| format!("cannot read the converted project: {e}"))?;
+        for e in entries.flatten() {
+            let p = e.path();
+            let kind = e
+                .file_type()
+                .map_err(|e| format!("cannot read the converted project: {e}"))?;
+            if kind.is_dir() {
+                walk(root, &p, depth.saturating_add(1), out)?;
+            } else if kind.is_file() {
+                let rel = p
+                    .strip_prefix(root)
+                    .map_err(|_| "a converted file is outside its folder")?;
+                let name: Vec<&str> = rel.iter().filter_map(|c| c.to_str()).collect();
+                out.push((name.join("/"), p));
+            }
+        }
+        Ok(())
+    }
+    let mut files = Vec::new();
+    walk(dir, dir, 0, &mut files)?;
+    files.sort();
+    let mut pkg = bicraft_opc::Package::default();
+    let mut total = 0usize;
+    for (name, path) in files {
+        let bytes = std::fs::read(&path).map_err(|e| format!("cannot read the converted project: {e}"))?;
+        total = total.saturating_add(bytes.len());
+        if total > crate::MAX_EXPORT_RETURN_BYTES {
+            return Err(format!(
+                "the converted project is more than a download carries ({} bytes)",
+                crate::MAX_EXPORT_RETURN_BYTES
+            ));
+        }
+        pkg.put(&name, bytes, false);
+    }
+    pkg.to_bytes()
+        .map_err(|e| format!("cannot zip the converted project: {e}"))
+}
+
 struct Plan {
     path: PathBuf,
     target: Target,
@@ -358,6 +500,17 @@ fn convert(s: &mut Session, plan: &Plan) -> Result<Value, String> {
     let mut warnings = Vec::new();
     let report = report_out(s, plan.mode, &mut warnings)?;
     let diagram = diagram_layout(s, &mut warnings);
+    // the editor settings in a project's form (a PBIX's `Settings` turned into it), for a project
+    let editor = match (plan.target, s.editor_settings.as_deref()) {
+        (Target::Pbip(_), Some(text)) => match crate::editor_settings::for_project(text) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                warnings.push(format!("the editor settings were not carried over: {e}"));
+                None
+            }
+        },
+        _ => None,
+    };
     let copilot = crate::copilot::source_files(s, &mut warnings);
     let mut cache_written = false;
     let mut built_from_scratch = None;
@@ -481,6 +634,7 @@ fn convert(s: &mut Session, plan: &Plan) -> Result<Value, String> {
                 &ProjectExtras {
                     cache: data.as_ref().map(|d| d.bytes.as_slice()),
                     diagram: diagram.as_deref(),
+                    editor: editor.as_deref(),
                     copilot: &copilot,
                 },
             )?
@@ -528,6 +682,9 @@ fn convert(s: &mut Session, plan: &Plan) -> Result<Value, String> {
         if let Some(details) = long_paths {
             o.insert("long_paths".into(), details);
         }
+    }
+    if editor.is_some() {
+        s.editor_settings = editor;
     }
     s.source = Some(written.source);
     s.model = Some(written.model);
@@ -1122,6 +1279,8 @@ struct ProjectExtras<'a> {
     cache: Option<&'a [u8]>,
     /// `diagramLayout.json`.
     diagram: Option<&'a str>,
+    /// `.pbi/editorSettings.json`.
+    editor: Option<&'a str>,
     /// The Copilot container files (`crate::copilot`).
     copilot: &'a [(String, Vec<u8>)],
 }
@@ -1138,6 +1297,7 @@ fn write_project(
     let ProjectExtras {
         cache,
         diagram,
+        editor,
         copilot,
     } = *extras;
     let project = bicraft_pbip::create_project(dir, name, model, format).map_err(|e| e.to_string())?;
@@ -1154,6 +1314,9 @@ fn write_project(
         }
         if let Some(text) = diagram {
             bicraft_pbip::write_diagram_layout(&project, text).map_err(|e| e.to_string())?;
+        }
+        if let Some(text) = editor {
+            bicraft_pbip::write_editor_settings(&project, text).map_err(|e| e.to_string())?;
         }
         if let Some(bytes) = cache {
             bicraft_pbip::write_cache_abf(&project, bytes).map_err(|e| e.to_string())?;

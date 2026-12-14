@@ -123,6 +123,12 @@ impl Dialect for Tsql {
 
 /// The select-list item of a column: code-page text cast to `nvarchar`.
 fn item(c: &Column) -> String {
+    item_of(c, &ident(&c.name))
+}
+
+/// The select-list item of a column read as `value` (its identifier, or the column under a
+/// collation): code-page text cast to `nvarchar`, named after the column.
+fn item_of(c: &Column, value: &str) -> String {
     let id = ident(&c.name);
     if c.ty.is_ansi_text() {
         let n = if c.ty.plp || c.ty.len > 4000 || c.ty.len == 0 {
@@ -130,7 +136,9 @@ fn item(c: &Column) -> String {
         } else {
             c.ty.len.to_string()
         };
-        format!("CAST({id} AS nvarchar({n})) AS {id}")
+        format!("CAST({value} AS nvarchar({n})) AS {id}")
+    } else if value != id {
+        format!("{value} AS {id}")
     } else {
         id
     }
@@ -226,10 +234,29 @@ fn grouped(q: &RemoteQuery, g: &Grouping, table: &str, columns: &[Column]) -> Re
             .find(|c| c.name == n)
             .ok_or_else(|| format!("The column '{n}' of the table wasn't found."))
     };
+    let remote: Vec<RemoteColumn> = columns
+        .iter()
+        .filter_map(|c| {
+            let (ty, comparable) = c.ty.remote().ok()?;
+            Some(RemoteColumn {
+                name: c.name.clone(),
+                ty,
+                comparable,
+                padded_text: false,
+                binary_collation: c.ty.binary_twin(),
+            })
+        })
+        .collect();
     let mut items: Vec<String> = Vec::new();
     for k in &g.keys {
-        // code-page text arrives as Unicode, as in the rows
-        items.push(item(col(k)?));
+        // code-page text arrives as Unicode, as in the rows; under its binary twin when grouped
+        // under one ([`RemoteColumn::binary_collation`])
+        let c = col(k)?;
+        let value = match remote.iter().find(|r| r.name == *k) {
+            Some(r) => sql_text::key(&Tsql, r),
+            None => ident(k),
+        };
+        items.push(item_of(c, &value));
     }
     for a in &g.aggregates {
         let e = match &a.function {
@@ -250,18 +277,6 @@ fn grouped(q: &RemoteQuery, g: &Grouping, table: &str, columns: &[Column]) -> Re
             AggFn::Count(c) => format!("COUNT_BIG({})", ident(&col(c)?.name)),
             AggFn::Rows => "COUNT_BIG(*)".to_string(),
             AggFn::Row(f, e) => {
-                let remote: Vec<RemoteColumn> = columns
-                    .iter()
-                    .filter_map(|c| {
-                        let (ty, comparable) = c.ty.remote().ok()?;
-                        Some(RemoteColumn {
-                            name: c.name.clone(),
-                            ty,
-                            comparable,
-                            padded_text: false,
-                        })
-                    })
-                    .collect();
                 let kind = e
                     .kind(&|c| remote.iter().find(|x| x.name == c).map(|x| x.ty))
                     .ok_or("a row expression the source would not compute as the model does")?;
@@ -276,6 +291,7 @@ fn grouped(q: &RemoteQuery, g: &Grouping, table: &str, columns: &[Column]) -> Re
                 let units =
                     |e: &str| format!("CAST(CAST(CAST(({e}) AS decimal(38,4)) * 10000 AS bigint) AS float)");
                 let whole = |e: &str| format!("CAST({e} AS bigint)");
+                let text = |t: &str| Ok(text_literal(t));
                 let w = RowSql {
                     ident: &ident,
                     value: &value,
@@ -283,6 +299,10 @@ fn grouped(q: &RemoteQuery, g: &Grouping, table: &str, columns: &[Column]) -> Re
                     double_product: "",
                     units: &units,
                     whole: &whole,
+                    ten_thousandth: "0.0001",
+                    function: &|f| f,
+                    text: &text,
+                    text_column: &|c: &RemoteColumn| sql_text::key(&Tsql, c),
                 };
                 let f = match f {
                     ListFn::Count => "COUNT_BIG",
@@ -293,7 +313,7 @@ fn grouped(q: &RemoteQuery, g: &Grouping, table: &str, columns: &[Column]) -> Re
         };
         items.push(format!("{e} AS {}", ident(&a.name)));
     }
-    sql_text::grouped(&mut Tsql, q, &g.keys, table, items, "COUNT_BIG(*)")
+    sql_text::grouped(&mut Tsql, q, &g.keys, &remote, table, items, "COUNT_BIG(*)")
 }
 
 /// The columns of a table, without rows.
@@ -497,6 +517,44 @@ mod join_tests {
         assert!(!col("a", NV_CI).ty.padded_text());
         assert!(!col("a", NV_SQL).ty.padded_text());
         assert!(!col("a", &[0x38]).ty.padded_text());
+    }
+
+    /// Character data under a collation that is not binary groups under its binary twin, in the
+    /// code page it is stored in; other code pages, binary collations and numbers have none.
+    #[test]
+    fn non_binary_collations_group_under_their_binary_twin() {
+        // `varchar(50)` under Japanese_CI_AS (code page 932) and under a UTF-8 collation
+        const V_JA: &[u8] = &[0xA7, 50, 0, 0x11, 0x04, 0xD0, 0x00, 0x00];
+        const V_UTF8: &[u8] = &[0xA7, 50, 0, 0x09, 0x04, 0xD0, 0x04, 0x00];
+        const V_SQL: &[u8] = &[0xA7, 50, 0, 0x09, 0x04, 0xD0, 0x00, 0x34];
+        let twin = |ty: &[u8]| col("a", ty).ty.binary_twin();
+        assert_eq!(twin(NV_CI), Some("Latin1_General_100_BIN2"));
+        assert_eq!(twin(NV_SQL), Some("Latin1_General_100_BIN2"));
+        assert_eq!(twin(V_SQL), Some("Latin1_General_100_BIN2"));
+        assert_eq!(twin(V_UTF8), Some("Latin1_General_100_BIN2_UTF8"));
+        for none in [NV_BIN2, V_BIN, V_JA, &[0x38][..]] {
+            assert_eq!(twin(none), None, "{none:?}");
+        }
+        let cols = vec![col("n", NV_CI), col("v", V_SQL), col("q", &[0x38])];
+        let q = RemoteQuery {
+            table: vec![],
+            group: Some(Grouping {
+                keys: vec!["n".into(), "v".into()],
+                aggregates: vec![bicraft_data::connect::Aggregate {
+                    name: "s".into(),
+                    function: AggFn::Sum("q".into()),
+                }],
+            }),
+            ..Default::default()
+        };
+        let sql = select(&q, "[t]", &cols).unwrap();
+        for want in [
+            "SELECT [n] COLLATE Latin1_General_100_BIN2 AS [n], \
+             CAST([v] COLLATE Latin1_General_100_BIN2 AS nvarchar(50)) AS [v], ",
+            " GROUP BY [n] COLLATE Latin1_General_100_BIN2, [v] COLLATE Latin1_General_100_BIN2",
+        ] {
+            assert!(sql.contains(want), "{want}\n{sql}");
+        }
     }
 
     #[test]

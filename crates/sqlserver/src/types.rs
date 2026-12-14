@@ -192,6 +192,31 @@ impl TypeInfo {
             && info & (0b11 << 24) != 0
     }
 
+    /// The binary collation under which the server compares this column's values exactly (up
+    /// to trailing spaces), for character data under a collation that does not (`_CI_AS`, a SQL
+    /// collation, …): `Latin1_General_100_BIN2`, whose comparison is by code point for Unicode
+    /// data and by bytes for code-page data (Microsoft Learn, "Collation and Unicode support",
+    /// *Binary collations*), for `nchar` and `nvarchar` (a collation does not change Unicode
+    /// values) and for `char` and `varchar` in Windows-1252, the code page of that collation, so
+    /// `COLLATE` converts no character; `Latin1_General_100_BIN2_UTF8` for `char` and `varchar`
+    /// under a UTF-8 collation. `None` for other code pages (the conversion could merge values)
+    /// and for a binary collation ([`Self::padded_text`]).
+    pub fn binary_twin(&self) -> Option<&'static str> {
+        if self.padded_text() {
+            return None;
+        }
+        self.collation?;
+        match self.code {
+            NVARCHAR | NCHAR => Some("Latin1_General_100_BIN2"),
+            BIGVARCHR | BIGCHAR => match code_page(self.collation)? {
+                65001 => Some("Latin1_General_100_BIN2_UTF8"),
+                1252 => Some("Latin1_General_100_BIN2"),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// A character type read in a code page (`char`, `varchar`, `text`).
     pub fn is_ansi_text(&self) -> bool {
         matches!(self.code, BIGVARCHR | BIGCHAR | TEXT)

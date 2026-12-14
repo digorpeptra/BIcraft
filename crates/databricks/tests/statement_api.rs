@@ -470,6 +470,30 @@ fn a_statement_that_never_finishes_is_cancelled() {
     );
 }
 
+/// A server that answers each result chunk slowly cannot stretch the reading of a result past
+/// the statement's longest wait.
+#[test]
+fn slow_chunks_stop_at_the_statement_deadline() {
+    let server = FakeServer::start(Warehouse {
+        chunk_rows: 1,
+        chunk_delay: Duration::from_millis(400),
+        ..warehouse()
+    });
+    let c = connector(
+        &server,
+        Some(TOKEN),
+        Settings {
+            max_wait: Duration::from_millis(300),
+            ..settings()
+        },
+    );
+    let r = load_m_with(&transactions_query(""), &options(&c));
+    assert!(
+        matches!(&r, Err(Error::Connector(m)) if m.contains("was not read within")),
+        "{r:?}"
+    );
+}
+
 #[test]
 fn truncated_inline_results_are_refused() {
     let server = FakeServer::start(Warehouse {

@@ -24,14 +24,12 @@
 //! printed. The page token only lets the page answer requests it was given.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::Write;
-use std::net::TcpStream;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use bicraft_http::{COMMON_HEADERS, Slot, Status, same_token, write_response};
+use bicraft_http::{COMMON_HEADERS, Slot, Status, Transport, same_token, write_response};
 use serde_json::{Value, json};
 
 /// The agent's route.
@@ -136,7 +134,7 @@ pub struct Ask<'a> {
     pub content_length: Option<usize>,
 }
 
-fn reply(stream: &mut TcpStream, status: Status, body: &Value) {
+fn reply(stream: &mut impl Transport, status: Status, body: &Value) {
     let _ = write_response(
         stream,
         status,
@@ -146,12 +144,12 @@ fn reply(stream: &mut TcpStream, status: Status, body: &Value) {
     );
 }
 
-fn refuse(stream: &mut TcpStream, status: Status, id: &Value, error: &str) {
+fn refuse(stream: &mut impl Transport, status: Status, id: &Value, error: &str) {
     reply(stream, status, &json!({"id": id, "ok": false, "error": error}));
 }
 
 /// [`refuse`], for the agent's route: the request failed.
-fn refused(stream: &mut TcpStream, status: Status, id: &Value, error: &str) -> bool {
+fn refused(stream: &mut impl Transport, status: Status, id: &Value, error: &str) -> bool {
     refuse(stream, status, id, error);
     false
 }
@@ -223,7 +221,7 @@ impl Relay {
     /// `"ok": false`), for the server's metrics.
     pub fn agent(
         &self,
-        stream: &mut TcpStream,
+        stream: &mut impl Transport,
         ask: &Ask<'_>,
         rest: Vec<u8>,
         deadline: Duration,
@@ -368,7 +366,7 @@ impl Relay {
     /// The page's stream of requests until it goes or `stopped`: the requests addressed to
     /// `key` (`None`: the ones addressed to no page in particular). The caller made the request's
     /// checks; this writes the stream's head.
-    pub fn events(&self, stream: &mut TcpStream, key: Option<&str>, stopped: &dyn Fn() -> bool) {
+    pub fn events(&self, stream: &mut impl Transport, key: Option<&str>, stopped: &dyn Fn() -> bool) {
         let Some(_page) = Slot::acquire(&self.pages, self.limits.max_pages.max(1)) else {
             return bicraft_http::respond_status(stream, Status::Unavailable, &[("Retry-After", "5")]);
         };
@@ -409,7 +407,7 @@ impl Relay {
             };
             // a page that went without a word (a closed tab) leaves the request to another one
             if let Some(item) = &next
-                && bicraft_http::peer_closed(stream, Duration::from_millis(1))
+                && stream.peer_closed(Duration::from_millis(1))
             {
                 self.put_back(item.clone());
                 return;
@@ -447,7 +445,7 @@ impl Relay {
     /// checked the page token and the origin.
     pub fn page_reply(
         &self,
-        stream: &mut TcpStream,
+        stream: &mut impl Transport,
         ask: &Ask<'_>,
         rest: Vec<u8>,
         deadline: Duration,

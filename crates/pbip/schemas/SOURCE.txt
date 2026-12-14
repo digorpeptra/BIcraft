@@ -1,0 +1,5 @@
+Vendored from https://github.com/microsoft/json-schemas (fabric/item/semanticModel/editorSettings),
+commit 6aca7817a78ea45c90b78f70b59e13ae495274c9 (2025-05-13; unchanged on main at
+ff6f4de9bac79146c5d1e2e5bdf8b6203efb82e2, 2026-12-12), under the MIT License in LICENSE. The file
+is unmodified. Used by the crate's tests only (not embedded in the binary): the editor settings
+BIcraft writes are checked against it (src/editor_settings.rs). See docs/formats/pbip.md.

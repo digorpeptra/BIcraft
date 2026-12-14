@@ -49,7 +49,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: bicraft
-          image: bicraft:0.6.0
+          image: bicraft:0.7.0
           imagePullPolicy: IfNotPresent
           args:
             - --root
@@ -66,9 +66,30 @@ spec:
             # outside the workspace's files (docs/recovery.md).
             - --recovery-dir
             - /var/lib/bicraft/recovery
-            # Prometheus metrics on their own port: /metrics only, no authentication, no model data.
+            # Prometheus metrics on their own port (and the probes): no authentication, no model data.
             - --metrics-listen
             - $(POD_IP):9090
+            # TLS on the server's own port (docs/auth.md "Certificate-bound tokens"; off here, TLS ends
+            # at the ingress): mount a kubernetes.io/tls Secret read-only at /etc/bicraft/tls, add
+            # `scheme: HTTPS` under both probes' httpGet, and have the ingress reach the pod over HTTPS.
+            # - --tls-cert
+            # - /etc/bicraft/tls/tls.crt
+            # - --tls-key
+            # - /etc/bicraft/tls/tls.key
+            # Client certificates for certificate-bound tokens (a CA bundle from a Secret or ConfigMap):
+            # - --tls-client-ca
+            # - /etc/bicraft/tls-client-ca/ca.crt
+            # That CA's revocation list (PEM or DER, reloaded when it changes; docs/auth.md "Revoked
+            # client certificates"):
+            # - --tls-client-crl
+            # - /etc/bicraft/tls-client-crl/ca.crl
+            # Client certificates checked by OCSP too, asking the responder each names (prefer: the
+            # lists decide when it gives no answer; require: no answer fails the handshake):
+            # - --tls-client-ocsp
+            # - prefer
+            # A client certificate on every connection (docs/auth.md "Required client certificates"):
+            # kubelets present none, so both probes then use `port: metrics` (plain HTTP here).
+            # - --tls-require-client-cert
           env:
             # Declared first: --metrics-listen refers to it (the listener binds the pod IP only).
             - name: POD_IP

@@ -50,6 +50,40 @@ pub trait Connector: Send + Sync {
             format!("`{function}` does not return a binary value"),
         ))
     }
+    /// Whether the M function `function` runs a script (`Python.Execute`, `R.Execute`): the
+    /// evaluator then reads its table arguments whole and calls [`Connector::run_script`].
+    fn runs_script(&self, function: &str) -> bool {
+        let _ = function;
+        false
+    }
+    /// One run of `script` (the M function `function`'s text argument) with `inputs`, the tables
+    /// of its arguments record by field name: the data frames the script leaves, by name, in the
+    /// order the runtime lists them ([`ScriptRun`] gives the caps).
+    fn run_script(
+        &self,
+        function: &str,
+        script: &str,
+        inputs: &[(String, RemoteRows)],
+        run: &ScriptRun,
+    ) -> Result<Vec<(String, RemoteRows)>, ConnectError> {
+        let _ = (script, inputs, run);
+        Err(ConnectError::new(
+            ConnectErrorKind::Unsupported,
+            format!("`{function}` does not run a script"),
+        ))
+    }
+}
+
+/// The caps of one script run ([`Connector::run_script`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScriptRun {
+    /// Most rows of one returned data frame.
+    pub max_rows: usize,
+    /// Most bytes the script's data frames may take on disk, together.
+    pub max_bytes: usize,
+    /// How long the script may run (the rest of the evaluation's time); `None`: the runtime's
+    /// own limit.
+    pub timeout: Option<std::time::Duration>,
 }
 
 /// The navigation tree and queries behind one connector call. Used from one evaluation thread.
@@ -104,6 +138,17 @@ pub trait Source {
     /// Whether a [`Grouping`] may hold [`AggFn::Row`] (only when [`Source::folds_group`]): first
     /// products of columns, now any [`RowExpr`].
     fn folds_products(&self) -> bool {
+        false
+    }
+    /// Whether a text column a [`RowCond::Texts`] list or a text filter compares exactly is also
+    /// ordered by that comparison (its binary collation, or the explicit one it is written
+    /// under), so [`RowCond::TextCmp`] and the order comparisons of a text [`Pred::Compare`] may
+    /// be built for a caller that stores text as a model does
+    /// ([`crate::SourceOptions::stored_text`]). The order is the source's binary one (code
+    /// points, UTF-16 code units or code-page bytes, with or without trailing-space padding),
+    /// which may differ from M's; that caller writes such comparisons only around runs of the
+    /// values the column holds that every such order keeps together.
+    fn folds_text_order(&self) -> bool {
         false
     }
     /// Whether [`RemoteQuery::joins`] may be set: the evaluator folds a left outer join of two
@@ -356,6 +401,15 @@ pub struct RemoteColumn {
     /// column groups and filters only for a caller that stores text as a model does
     /// ([`crate::SourceOptions::stored_text`]).
     pub padded_text: bool,
+    /// A binary collation under which the source compares this text column exactly, up to
+    /// trailing spaces at most, when its own collation does not (a case- or accent-insensitive
+    /// one): SQL Server's `Latin1_General_100_BIN2`, MySQL's `utf8mb4_bin`, Snowflake's `utf8`,
+    /// Databricks' `UTF8_BINARY`. For a caller that stores text as a model does
+    /// ([`crate::SourceOptions::stored_text`]), such a column groups and filters as a
+    /// [`Self::padded_text`] one does, the connector writing the collation on the group key, on
+    /// a [`RowCond::Texts`] list ([`crate::sql_text::key`]) and on an `=`, `<>` or `IN` of
+    /// `WHERE` ([`Pred::Collated`]); joins and sorts do not fold on it.
+    pub binary_collation: Option<&'static str>,
 }
 
 /// A value of a remote row.
@@ -535,11 +589,23 @@ pub enum Pred {
     NotNull(String),
     /// Every predicate holds.
     And(Vec<Pred>),
+    /// At least one predicate holds (SQL's three-valued `OR`, as M's `or` of nulls; built only
+    /// for a caller that stores text as a model does, [`crate::SourceOptions::stored_text`]).
+    Or(Vec<Pred>),
     /// `List.Contains({values}, [column])`: the cell equals one of `values` (none is null, so a
     /// null cell never matches; at least one value).
     In {
         column: String,
         values: Vec<Literal>,
+    },
+    /// `pred`, a text [`Pred::Compare`] (`=`, `<>`, or an order where the source orders text,
+    /// [`Source::folds_text_order`]) or [`Pred::In`], with its column compared
+    /// under the explicit binary collation `collation` ([`RemoteColumn::binary_collation`]),
+    /// under which the source compares the text exactly up to trailing spaces at most; built
+    /// only for a caller that stores text as a model does ([`crate::SourceOptions::stored_text`]).
+    Collated {
+        collation: &'static str,
+        pred: Box<Pred>,
     },
 }
 
@@ -576,15 +642,11 @@ pub struct RemoteQuery {
 }
 
 impl RemoteQuery {
-    /// The columns the row expressions of [`RemoteQuery::group`] may read: none when it has no
-    /// [`AggFn::Row`]; else the columns of `table`, then each join's added columns under their
-    /// new names, as `source` gives them ([`Source::columns`]).
+    /// The columns the keys and row expressions of [`RemoteQuery::group`] may read: none
+    /// without a grouping; else the columns of `table`, then each join's added columns under
+    /// their new names, as `source` gives them ([`Source::columns`]).
     pub fn row_columns(&self, source: &mut dyn Source) -> Result<Vec<RemoteColumn>, ConnectError> {
-        let rows = self
-            .group
-            .as_ref()
-            .is_some_and(|g| g.aggregates.iter().any(|a| matches!(a.function, AggFn::Row(..))));
-        if !rows {
+        if self.group.is_none() {
             return Ok(Vec::new());
         }
         let mut out = source.columns(&self.table)?;
@@ -715,8 +777,19 @@ pub enum RowCond {
     Compare(RowExpr, CmpOp, RowExpr),
     /// `List.Contains({n1, n2, …}, e)` of whole-number constants: false for a null `e`.
     In(RowExpr, Vec<i64>),
-    /// `e <> null`.
+    /// `List.Contains({"a", "b", …}, [c])` of texts, `c` a text column the source compares
+    /// exactly (as a filter would be folded on it): false for a null cell.
+    Texts(String, Vec<String>),
+    /// `e <> null`; `e` a number, or a text column ([`RowExpr::Column`]), whose test needs no
+    /// comparison of its texts.
     NotNull(RowExpr),
+    /// `[c] op "t"` (`=`, `<`, `<=`, `>`, `>=`), `c` a text column as a [`RowCond::Texts`] list
+    /// compares it, of a source that orders it by its binary collation
+    /// ([`Source::folds_text_order`]); valid only within an `and` that holds `[c] <> null`
+    /// ([`RowCond::NotNull`]), so the comparison never meets a null. The caller writes it only
+    /// where the source's order and M's agree on the values the column holds (the bounds of a
+    /// run of them).
+    TextCmp(String, CmpOp, String),
 }
 
 /// The numbers a [`RowExpr`] computes with.
@@ -792,6 +865,18 @@ pub struct RowSql<'a> {
     pub units: &'a dyn Fn(&str) -> String,
     /// A double holding a whole number cast to the 64-bit integer ([`RowExpr::Round`]).
     pub whole: &'a dyn Fn(&str) -> String,
+    /// The exact decimal 0.0001 by which a [`RowExpr::Round`]'s whole number of ten-thousandths
+    /// is multiplied: `0.0001` where the source reads that literal as an exact decimal.
+    pub ten_thousandth: &'a str,
+    /// The name of a SQL function the value uses (`COALESCE`, `NULLIF`, `SIGN`, `FLOOR`, `ABS`)
+    /// as the source spells it: itself where function names are case-insensitive.
+    pub function: &'a dyn Fn(&'static str) -> &'static str,
+    /// A text constant of a [`RowCond::Texts`] list: a literal, or a bound parameter's
+    /// placeholder (bound in the order of the text, the select list being first).
+    pub text: &'a dyn Fn(&str) -> Result<String, String>,
+    /// A text column as compared with the constants of a [`RowCond::Texts`] list (PostgreSQL's
+    /// `"c" COLLATE "C"`, a column's [`RemoteColumn::binary_collation`], else its identifier).
+    pub text_column: &'a dyn Fn(&RemoteColumn) -> String,
 }
 
 impl RowExpr {
@@ -852,11 +937,11 @@ impl RowExpr {
                 (!v.is_empty()).then_some(k)
             }
             RowExpr::Where(c, e) => {
-                c.valid(ty)?;
+                c.valid(ty, &[])?;
                 e.kind_of(ty)
             }
             RowExpr::If(c, a, b) => {
-                c.valid(ty)?;
+                c.valid(ty, &[])?;
                 RowKind::either(a.kind_of(ty)?, b.kind_of(ty)?)
             }
             RowExpr::Div(a, b) => {
@@ -905,9 +990,9 @@ impl RowExpr {
     /// whole numbers or decimals) and the `NULLIF` left out for a constant divisor, a
     /// [`RowExpr::Units`] `w.units` of its decimal and a [`RowExpr::Round`] of `q`
     /// `(w.whole(SIGN(q) * (FLOOR(ABS(q)) + CASE WHEN ABS(q) - FLOOR(ABS(q)) >= 0.5 THEN 1 ELSE 0
-    /// END)) * 0.0001)`, half away from zero in exact steps (the fraction of a double is exact; no source's `ROUND`
-    /// of a double rounds half away from zero on every platform). Whole constants are written as
-    /// they are and a condition's columns without casts.
+    /// END)) * w.ten_thousandth)`, half away from zero in exact steps (the fraction of a double
+    /// is exact; no source's `ROUND` of a double rounds half away from zero on every platform).
+    /// Whole constants are written as they are and a condition's columns without casts.
     pub fn sql(&self, kind: RowKind, columns: &[RemoteColumn], w: &RowSql<'_>) -> Result<String, String> {
         self.write(kind, columns, w, None)
     }
@@ -976,7 +1061,8 @@ impl RowExpr {
                     .map(|e| e.write(kind, columns, w, int))
                     .collect::<Result<_, _>>()?;
                 let nulls: Vec<String> = terms.iter().map(|t| format!("{t} IS NULL")).collect();
-                let values: Vec<String> = terms.iter().map(|t| format!("COALESCE({t}, 0)")).collect();
+                let coalesce = (w.function)("COALESCE");
+                let values: Vec<String> = terms.iter().map(|t| format!("{coalesce}({t}, 0)")).collect();
                 format!(
                     "CASE WHEN {} THEN NULL ELSE {} END",
                     nulls.join(" AND "),
@@ -984,7 +1070,8 @@ impl RowExpr {
                 )
             }
             RowExpr::Coalesce(a, b) => format!(
-                "COALESCE({}, {})",
+                "{}({}, {})",
+                (w.function)("COALESCE"),
                 a.write(kind, columns, w, int)?,
                 b.write(kind, columns, w, int)?
             ),
@@ -1004,7 +1091,7 @@ impl RowExpr {
                 let divisor = if b.nonzero_constant() {
                     divisor
                 } else {
-                    format!("NULLIF({divisor}, 0)")
+                    format!("{}({divisor}, 0)", (w.function)("NULLIF"))
                 };
                 format!(
                     "({} * ({}) / {divisor})",
@@ -1015,12 +1102,13 @@ impl RowExpr {
             RowExpr::Units(e) => (w.units)(&e.write(RowKind::Decimal, columns, w, int)?),
             RowExpr::Round(e) => {
                 let q = e.write(RowKind::Double, columns, w, int)?;
+                let (sign, floor, abs) = ((w.function)("SIGN"), (w.function)("FLOOR"), (w.function)("ABS"));
                 let rounded = format!(
-                    "SIGN({q}) * (FLOOR(ABS({q})) + CASE WHEN ABS({q}) - FLOOR(ABS({q})) >= {} THEN 1 ELSE 0 \
-                     END)",
+                    "{sign}({q}) * ({floor}({abs}({q})) + CASE WHEN {abs}({q}) - {floor}({abs}({q})) >= {} THEN \
+                     1 ELSE 0 END)",
                     (w.real)(0.5)
                 );
-                format!("({} * 0.0001)", (w.whole)(&rounded))
+                format!("({} * {})", (w.whole)(&rounded), w.ten_thousandth)
             }
         })
     }
@@ -1033,7 +1121,9 @@ impl RowCond {
             RowCond::Not(c) => 1 + c.nodes(),
             RowCond::Compare(a, _, b) => 1 + a.nodes() + b.nodes(),
             RowCond::In(e, v) => 1 + e.nodes() + v.len(),
+            RowCond::Texts(_, v) => 2 + v.len(),
             RowCond::NotNull(e) => 1 + e.nodes(),
+            RowCond::TextCmp(..) => 2,
         }
     }
 
@@ -1043,19 +1133,39 @@ impl RowCond {
             RowCond::Not(c) => c.rounds(),
             RowCond::Compare(a, _, b) => a.rounds() || b.rounds(),
             RowCond::In(e, _) | RowCond::NotNull(e) => e.rounds(),
+            RowCond::Texts(..) | RowCond::TextCmp(..) => false,
         }
     }
 
-    /// `Some` when every comparison is of numbers never null and every list is of whole numbers.
-    fn valid(&self, ty: &dyn Fn(&str) -> Option<RemoteType>) -> Option<()> {
+    /// `Some` when every comparison is of numbers never null or of a text column `guarded` (an
+    /// enclosing `and` holds its `<> null`), and every list is of whole numbers or of texts of a
+    /// text column.
+    fn valid(&self, ty: &dyn Fn(&str) -> Option<RemoteType>, guarded: &[&str]) -> Option<()> {
         match self {
-            RowCond::And(v) | RowCond::Or(v) => {
+            RowCond::And(v) => {
+                let mut inner = guarded.to_vec();
+                inner.extend(v.iter().filter_map(|c| match c {
+                    RowCond::NotNull(RowExpr::Column(c)) if ty(c) == Some(RemoteType::Text) => {
+                        Some(c.as_str())
+                    }
+                    _ => None,
+                }));
                 for c in v {
-                    c.valid(ty)?;
+                    c.valid(ty, &inner)?;
                 }
                 (!v.is_empty()).then_some(())
             }
-            RowCond::Not(c) => c.valid(ty),
+            RowCond::Or(v) => {
+                for c in v {
+                    c.valid(ty, guarded)?;
+                }
+                (!v.is_empty()).then_some(())
+            }
+            RowCond::Not(c) => c.valid(ty, guarded),
+            RowCond::TextCmp(c, op, _) => {
+                (ty(c)? == RemoteType::Text && *op != CmpOp::Ne && guarded.contains(&c.as_str()))
+                    .then_some(())
+            }
             RowCond::Compare(a, _, b) => {
                 a.kind_of(ty)?;
                 b.kind_of(ty)?;
@@ -1065,6 +1175,8 @@ impl RowCond {
                 e.kind_of(ty)?;
                 (!v.is_empty()).then_some(())
             }
+            RowCond::Texts(c, v) => (ty(c)? == RemoteType::Text && !v.is_empty()).then_some(()),
+            RowCond::NotNull(RowExpr::Column(c)) if ty(c) == Some(RemoteType::Text) => Some(()),
             RowCond::NotNull(e) => e.kind_of(ty).map(|_| ()),
         }
     }
@@ -1124,7 +1236,44 @@ impl RowCond {
                     format!("{x} IN ({})", list.join(", "))
                 }
             }
+            RowCond::Texts(c, v) => {
+                let c = columns
+                    .iter()
+                    .find(|x| x.name == *c)
+                    .ok_or_else(|| format!("The column '{c}' of the table wasn't found."))?;
+                let list: Vec<String> = v.iter().map(|t| (w.text)(t)).collect::<Result<_, _>>()?;
+                let x = (w.text_column)(c);
+                if negated {
+                    format!(
+                        "({} IS NOT NULL AND {x} IN ({}))",
+                        (w.ident)(&c.name),
+                        list.join(", ")
+                    )
+                } else {
+                    format!("{x} IN ({})", list.join(", "))
+                }
+            }
+            RowCond::NotNull(RowExpr::Column(c))
+                if columns.iter().any(|x| x.name == *c && x.ty == RemoteType::Text) =>
+            {
+                format!("{} IS NOT NULL", (w.ident)(c))
+            }
             RowCond::NotNull(e) => format!("{} IS NOT NULL", side(e)?),
+            RowCond::TextCmp(c, op, t) => {
+                let c = columns
+                    .iter()
+                    .find(|x| x.name == *c)
+                    .ok_or_else(|| format!("The column '{c}' of the table wasn't found."))?;
+                let op = match op {
+                    CmpOp::Eq => "=",
+                    CmpOp::Lt => "<",
+                    CmpOp::Le => "<=",
+                    CmpOp::Gt => ">",
+                    CmpOp::Ge => ">=",
+                    CmpOp::Ne => return Err("a text comparison `<>` of the row".into()),
+                };
+                format!("{} {op} {}", (w.text_column)(c), (w.text)(t)?)
+            }
         })
     }
 }
@@ -1204,6 +1353,7 @@ mod row_tests {
             "q" => Some(RemoteType::Int64),
             "p" => Some(RemoteType::Double),
             "a" => Some(RemoteType::Decimal),
+            "s" => Some(RemoteType::Text),
             _ => None,
         }
     }
@@ -1258,7 +1408,7 @@ mod row_tests {
 
     #[test]
     fn lists_under_not_are_never_null_and_divisions_by_values_are_null_for_0() {
-        let columns: Vec<RemoteColumn> = ["q", "p", "a"]
+        let columns: Vec<RemoteColumn> = ["q", "p", "a", "s"]
             .iter()
             .filter_map(|n| {
                 Some(RemoteColumn {
@@ -1266,6 +1416,7 @@ mod row_tests {
                     ty: ty(n)?,
                     comparable: true,
                     padded_text: false,
+                    binary_collation: None,
                 })
             })
             .collect();
@@ -1274,6 +1425,8 @@ mod row_tests {
         let real = |x: f64| format!("{x:e}");
         let units = |e: &str| format!("UNITS({e})");
         let whole = |e: &str| format!("WHOLE({e})");
+        let text = |t: &str| Ok(format!("'{t}'"));
+        let text_column = |c: &RemoteColumn| format!("\"{}\" COLLATE \"C\"", c.name);
         let w = RowSql {
             ident: &ident,
             value: &value,
@@ -1281,6 +1434,10 @@ mod row_tests {
             double_product: "",
             units: &units,
             whole: &whole,
+            ten_thousandth: "0.0001",
+            function: &|f| f,
+            text: &text,
+            text_column: &text_column,
         };
         let not_listed = RowCond::Not(Box::new(RowCond::In(c("q"), vec![1, 2])));
         let e = RowExpr::Where(
@@ -1320,5 +1477,48 @@ mod row_tests {
             guard.sql(RowKind::Whole, &columns, &w).unwrap(),
             "CASE WHEN \"p\" IS NOT NULL THEN (1) END"
         );
+        // a list of texts: under a `NOT` never NULL either, so a NULL cell is kept as in M
+        let texts = |c: &str| RowCond::Texts(c.into(), vec!["East".into(), "é".into()]);
+        let e = RowExpr::Where(Box::new(RowCond::Not(Box::new(texts("s")))), Box::new(c("q")));
+        assert_eq!(e.kind(&ty), Some(RowKind::Whole));
+        assert_eq!(
+            e.sql(RowKind::Whole, &columns, &w).unwrap(),
+            "CASE WHEN (NOT (\"s\" IS NOT NULL AND \"s\" COLLATE \"C\" IN ('East', 'é'))) THEN \"q\" END"
+        );
+        // only of a text column
+        let e = RowExpr::Where(Box::new(texts("q")), Box::new(c("q")));
+        assert_eq!(e.kind(&ty), None);
+        // a text column tested for null, its texts not compared
+        let e = RowExpr::Where(Box::new(RowCond::NotNull(c("s"))), Box::new(c("q")));
+        assert_eq!(e.kind(&ty), Some(RowKind::Whole));
+        assert_eq!(
+            e.sql(RowKind::Whole, &columns, &w).unwrap(),
+            "CASE WHEN \"s\" IS NOT NULL THEN \"q\" END"
+        );
+        // a range of texts only behind its column's `<> null`, which it may sit under a `NOT` of
+        let range = RowCond::And(vec![
+            RowCond::TextCmp("s".into(), CmpOp::Ge, "A".into()),
+            RowCond::TextCmp("s".into(), CmpOp::Le, "M".into()),
+        ]);
+        let guarded = RowCond::And(vec![
+            RowCond::NotNull(c("s")),
+            RowCond::Not(Box::new(range.clone())),
+        ]);
+        let e = RowExpr::Where(Box::new(RowCond::Not(Box::new(guarded))), Box::new(c("q")));
+        assert_eq!(e.kind(&ty), Some(RowKind::Whole));
+        assert_eq!(
+            e.sql(RowKind::Whole, &columns, &w).unwrap(),
+            "CASE WHEN (NOT (\"s\" IS NOT NULL AND (NOT (\"s\" COLLATE \"C\" >= 'A' AND \"s\" COLLATE \"C\" \
+             <= 'M')))) THEN \"q\" END"
+        );
+        for bare in [
+            range,
+            RowCond::Or(vec![
+                RowCond::NotNull(c("s")),
+                RowCond::TextCmp("s".into(), CmpOp::Eq, "A".into()),
+            ]),
+        ] {
+            assert_eq!(RowExpr::Where(Box::new(bare), Box::new(c("q"))).kind(&ty), None);
+        }
     }
 }

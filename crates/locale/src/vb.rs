@@ -101,6 +101,20 @@ pub fn format(v: Value, f: &str, loc: &Locale) -> Option<String> {
     }
 }
 
+/// Stands for the group separator in [`format_ungrouped`], then removed (a noncharacter, so
+/// no culture or format string uses it).
+const NO_GROUP: char = '\u{FFFF}';
+
+/// [`format`] without digit-group separators: what Power BI Desktop writes for a formatted
+/// number in a visual's exported CSV (`$#,0.00` of 1234.567 in fr-FR: `$1234,57`;
+/// docs/formats/export-data.md).
+pub fn format_ungrouped(v: Value, f: &str, loc: &Locale) -> Option<String> {
+    let mut plain = loc.clone();
+    plain.group = NO_GROUP;
+    plain.currency.group = NO_GROUP;
+    format(v, f, &plain).map(|s| s.replace(NO_GROUP, ""))
+}
+
 /// The culture's currency format.
 fn currency(x: f64, loc: &Locale) -> Option<String> {
     let c = &loc.currency;

@@ -24,6 +24,14 @@ pub(crate) const MIN_CATEGORY: f32 = 20.0;
 pub(crate) const MAX_MARGIN: f32 = 0.25;
 /// Thickness of the scroll bar of a chart with more categories than room.
 pub(crate) const SCROLL: f32 = 9.0;
+/// A column chart with both axes hidden (Power BI Desktop 2.160.1233.0, 2026-12-13, docs/render.md
+/// "Categories"): its scroll bar is 10 px thick, at the bottom of the visual's box; the plot's
+/// top is 9 px into the box (14 px below the visual's top with its 5 px padding) and its bottom
+/// 1 px above the box's bottom, or 6 px above the scroll bar.
+pub(crate) const SCROLL_BARE: f32 = 10.0;
+pub(crate) const BARE_TOP: f32 = 9.0;
+pub(crate) const BARE_BOTTOM: f32 = 1.0;
+pub(crate) const BARE_SCROLL_GAP: f32 = 6.0;
 
 /// Text line height for a font size (Segoe UI: 14 px at 8 pt).
 pub(crate) fn line_h(px: f32) -> f32 {
@@ -324,16 +332,31 @@ pub(crate) fn min_cat(f: &Fmt) -> f32 {
     f.x.category_width.unwrap_or(MIN_CATEGORY)
 }
 
-/// The scroll bar: a light track along the plot and a darker thumb for the categories shown.
-pub(crate) fn scroll_bar(cv: &mut Canvas, horiz: bool, a0: f32, a1: f32, at: f32, b: &Bands) {
+/// The scroll bar: a light track along the plot and a darker thumb for the categories shown;
+/// `bare` (a column chart with both axes hidden) takes the darker thumb Desktop draws there.
+pub(crate) fn scroll_bar(
+    cv: &mut Canvas,
+    ctx: &Ctx<'_>,
+    horiz: bool,
+    bare: bool,
+    (a0, a1): (f32, f32),
+    at: f32,
+    b: &Bands,
+) {
     let frac = b.n as f32 / b.total.max(1) as f32;
     let len = (a1 - a0).max(0.0);
-    if horiz {
-        cv.rect(at, a0, SCROLL, len, Rgb(0xf4, 0xf4, 0xf4), 1.0);
-        cv.rect(at, a0, SCROLL, len * frac, Rgb(0xc4, 0xc4, 0xc4), 1.0);
+    let thumb = if bare {
+        ctx.scroll_thumb_bare
     } else {
-        cv.rect(a0, at, len, SCROLL, Rgb(0xf4, 0xf4, 0xf4), 1.0);
-        cv.rect(a0, at, len * frac, SCROLL, Rgb(0xc4, 0xc4, 0xc4), 1.0);
+        ctx.scroll_thumb
+    };
+    let t = if bare { SCROLL_BARE } else { SCROLL };
+    if horiz {
+        cv.rect(at, a0, t, len, ctx.scroll_track, 1.0);
+        cv.rect(at, a0, t, len * frac, thumb, 1.0);
+    } else {
+        cv.rect(a0, at, len, t, ctx.scroll_track, 1.0);
+        cv.rect(a0, at, len * frac, t, thumb, 1.0);
     }
 }
 
@@ -507,14 +530,17 @@ pub(crate) fn draw_cat_labels(
 }
 
 /// How far left of its category centre the first turned label reaches (35° labels hang to the
-/// left; Desktop moves the plot right so that it stays inside the visual).
-pub(crate) fn first_label_reach(ctx: &Ctx<'_>, cl: &CatLabels, first: &str) -> f32 {
+/// left; Desktop moves the plot right so that it stays inside the visual). `margin` is the room
+/// kept beyond the label's end: 8 px beside a value axis, none when the value axis is hidden
+/// (Power BI Desktop 2.160.1151.0, 2026-12-04: the first column 23 px from the edge of a 200 px
+/// visual whose value axis is hidden, where the 8 px put it at 32 px; docs/render.md).
+pub(crate) fn first_label_reach(ctx: &Ctx<'_>, cl: &CatLabels, first: &str, margin: f32) -> f32 {
     match cl.mode {
         CatMode::Turn(deg) if deg < 90.0 => {
             let lh = line_h(cl.px);
             let (s, c) = deg.to_radians().sin_cos();
             let w = tw(ctx, first, cl.px).min(cl.len);
-            w * c + lh * 0.5 * s + 8.0
+            w * c + lh * 0.5 * s + margin
         }
         _ => 0.0,
     }

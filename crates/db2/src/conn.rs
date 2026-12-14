@@ -13,7 +13,9 @@
 //! (`PRPSQLSTT`, which returns its column descriptions, `SQLDARD`), opened as a query
 //! (`OPNQRY`: the answer's descriptor `QRYDSC` and its first query blocks `QRYDTA`), continued
 //! (`CNTQRY`) until the end of its rows, closed (`CLSQRY`, unless the server closed it with
-//! `ENDQRYRM`) and committed (`RDBCMM`), so it holds no lock.
+//! `ENDQRYRM`) and committed (`RDBCMM`), so it holds no lock. Each statement must finish within
+//! the command timeout, and the sign-in within the connect and command timeouts, however slowly
+//! the server sends ([`Timed`]); a continuation must bring rows or the end.
 //!
 //! Role: connect connector
 
@@ -23,7 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bicraft_data::connect::{ConnectError, ConnectErrorKind, RemoteColumn, RemoteValue};
-use bicraft_data::wire;
+use bicraft_data::wire::{self, Timed};
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
 
 use crate::ccsid;
@@ -46,7 +48,7 @@ pub struct Target<'a> {
     pub max_value: usize,
 }
 
-type Stream = StreamOwned<ClientConnection, TcpStream>;
+type Stream = StreamOwned<ClientConnection, Timed<TcpStream>>;
 
 /// bicraft's product id (`PRDID`: three letters, version, release, modification).
 pub const PRDID: &str = "BIC00500";
@@ -71,6 +73,7 @@ pub struct Conn {
     pub product: String,
     max_reply: usize,
     max_value: usize,
+    command_timeout: Duration,
 }
 
 /// The rows of a statement, held whole.
@@ -152,6 +155,8 @@ pub fn open(t: &Target<'_>) -> Result<Conn, ConnectError> {
     tcp.set_read_timeout(Some(t.connect_timeout))
         .and_then(|()| tcp.set_write_timeout(Some(t.connect_timeout)))
         .map_err(|e| io_error(&e))?;
+    let mut tcp = Timed::new(tcp);
+    tcp.start(t.connect_timeout.saturating_add(t.command_timeout));
     let stream = crate::tls::TLS.handshake(tcp, Arc::clone(&t.tls), t.host)?;
     let mut c = Conn {
         io: BufReader::with_capacity(64 << 10, Box::new(stream)),
@@ -162,6 +167,7 @@ pub fn open(t: &Target<'_>) -> Result<Conn, ConnectError> {
         product: String::new(),
         max_reply: t.max_reply,
         max_value: t.max_value,
+        command_timeout: t.command_timeout,
     };
     c.exchange_attributes()?;
     let rdb = c.rdbnam(t.database)?;
@@ -174,7 +180,7 @@ pub fn open(t: &Target<'_>) -> Result<Conn, ConnectError> {
     package.extend_from_slice(CONSISTENCY_TOKEN);
     package.extend_from_slice(&1u16.to_be_bytes());
     c.package = package;
-    let tcp = &c.io.get_ref().sock;
+    let tcp = c.io.get_ref().sock.get_ref();
     tcp.set_read_timeout(Some(t.command_timeout))
         .and_then(|()| tcp.set_write_timeout(Some(t.command_timeout)))
         .map_err(|e| io_error(&e))?;
@@ -445,6 +451,12 @@ impl Conn {
 
     /// Prepares `sql`: its columns (none for a statement without rows).
     pub fn describe(&mut self, sql: &str) -> Result<Vec<Described>, ConnectError> {
+        self.io.get_mut().sock.start(self.command_timeout);
+        self.described(sql)
+    }
+
+    /// [`Conn::describe`] on the statement's running clock.
+    fn described(&mut self, sql: &str) -> Result<Vec<Described>, ConnectError> {
         let prepare = Ddm::new(cp::PRPSQLSTT)
             .bytes(cp::PKGNAMCSN, &self.package)
             .u8(cp::RTNSQLDA, ddm::TRUE)
@@ -494,7 +506,8 @@ impl Conn {
         max_rows: usize,
         sink: RowSink<'_>,
     ) -> Result<Vec<RemoteColumn>, ConnectError> {
-        let described = self.describe(sql)?;
+        self.io.get_mut().sock.start(self.command_timeout);
+        let described = self.described(sql)?;
         if described.is_empty() {
             return Err(ConnectError::new(
                 ConnectErrorKind::DataSource,
@@ -600,7 +613,11 @@ impl Conn {
             more = more.u16(cp::MAXBLKEXT, 0xFFFF);
             self.send(&more, None)?;
             reply = self.checked_reply()?;
-            if !reply.iter().any(|(c, _)| matches!(*c, cp::QRYDTA | cp::ENDQRYRM)) {
+            // an empty block would have the client ask again forever
+            if !reply
+                .iter()
+                .any(|(c, d)| *c == cp::ENDQRYRM || (*c == cp::QRYDTA && !d.is_empty()))
+            {
                 return Err(protocol("a continued query without data or end"));
             }
         }

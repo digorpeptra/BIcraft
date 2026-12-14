@@ -10,6 +10,85 @@ files.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-14
+
+Seventh public release: fourteen more database connectors, Access databases, PDF tables, R data
+files and Python and R scripts in Power Query; TLS, client certificates and model roles on the
+server; more DirectQuery visuals computed by the source; visual calculations, Data load options
+and new reports checked against Power BI Desktop on synthetic files. Archives for Windows x64
+(installed and portable), Linux x64 and macOS (Apple silicon and Intel, unsigned and not
+notarized), with `SHA256SUMS` and a CycloneDX bill of materials. Figures are BIcraft's own, on
+its own test machines, indicative.
+
+### Added
+
+- **Database connectors** (G21): Azure SQL Database, Azure Synapse Analytics SQL and Azure SQL
+  Managed Instance through the SQL Server connector; Azure Database for PostgreSQL and for
+  MySQL, and Amazon Redshift, through the PostgreSQL and MySQL connectors; SAP HANA; IBM Informix over the Db2 client; Spark, Impala and Hive LLAP (with Azure
+  HDInsight Interactive Query) over a HiveServer2 client; MariaDB; Vertica; ClickHouse over its
+  HTTP interface; Exasol over its WebSocket API. Each comes with Get data's entry, the Navigator,
+  credentials, privacy levels, query folding and DirectQuery's grouped query. All are tested
+  against fake servers of BIcraft's own only. 31 of about 211 connectors in Desktop's Get data
+  run (17 in 0.6.0).
+- **Access databases** (G108): `Access.Database` reads `.mdb` (Jet 4) and `.accdb` (ACE) files in
+  pure Rust, from Get data and `.pbids` files, with tables read only when used. Simple saved
+  select queries run and agree with the Access engine's own answers on the test files; other
+  queries are refused with their SQL.
+- **PDF tables** (G108): `Pdf.Tables` gives each page of a PDF file and the tables BIcraft finds
+  in it (ruled grids and aligned text, by BIcraft's own rules, not compared with Desktop).
+- **R data files** (G108): `RData.FromBinary` reads R workspaces (`.RData`) and `.rds` files, the
+  data frames as typed tables.
+- **Python and R scripts** (G108): `Python.Execute` and `R.Execute` run a script in the user's own
+  Python (pandas) or R, only when the caller allows `python` or `r`, never on a server
+  ([docs/formats/scripts.md](docs/formats/scripts.md)). R was not run in BIcraft's tests.
+- **TLS on the server**: `bicraft-cli serve --tls-cert --tls-key` serves TLS 1.2 and 1.3 and
+  reloads the files when they change; client certificates with `--tls-client-ca`,
+  `--tls-require-client-cert`, revocation lists (`--tls-client-crl`) and OCSP
+  (`--tls-client-ocsp`); certificate-bound access tokens (RFC 8705) behind a TLS-terminating
+  proxy; the Helm chart's `tls.secretName` and `tls.clientCa` ([docs/server-mode.md](docs/server-mode.md)).
+- **Model roles for readers** (G65): a reader grant may name model roles; the reader's model,
+  viewer and DAX `INFO` functions leave out what the roles hide, a banner says the roles apply,
+  and metrics count the secured states per workspace.
+- **A read-only server** (`--read-only`): every caller is a reader.
+- **Exports from the browser app on a server** (G53): Export data, PDF, PNG, print, model
+  documentation, conversion and redaction without asking for a file name.
+- **DAX user-defined functions** take `ColumnRef`, `MeasureRef`, `TableRef` and `CalendarRef`
+  parameters (G97).
+
+### Changed
+
+- **DirectQuery** (G141): text conditions in `FILTER`, `IF` and `SWITCH` (constants, `IN` lists,
+  two text columns, `RELATED` text columns through up to five relationships, case- and
+  accent-insensitive columns), lists of more than 1,000 values, and iterators mixing a Currency
+  with a number are computed by the source in the visual's grouped query.
+- **Visual calculations** (G71): window functions walk the axis in linear time, up to a million
+  rows; resets over several axes, `COLLAPSE`/`EXPAND` over several axes and hidden matrix grouping
+  fields, a visual sorted by a grouping field and `ORDERBY` of a field with a sort-by column now
+  follow the engine and what Power BI Desktop 2.160 shows (3,888 cells recorded on the engine
+  and the cells read from Desktop's page agree); calculations see the rows past the visual's row
+  limit.
+- **Data load options** (G106): a project's or a PBIX's refresh applies the relationship options
+  (import from SQL Server, PostgreSQL and MySQL foreign keys, update on refresh; autodetect on
+  projects only) and loads its tables in parallel up to `maxParallelismPerRefresh`, within one
+  memory budget; options changed and not yet saved apply at the next refresh, as in Desktop; a PBIX keeps the options in its `Settings`
+  part and a PBIP in `editorSettings.json`, as Desktop writes them; auto date/time adds Desktop's
+  template table.
+- **New reports** name Desktop's current base theme, `Fluent2-CY26SU11` (G146).
+- **Exported visual data** is written as Desktop writes its CSV: byte order mark, CRLF, `true` and
+  `false`, dates as `yyyy-mm-dd hh:mm:ss` (G53).
+- **Charts**: a chart with hidden axes keeps Desktop's plot margins and scroll bar; sparklines
+  sample their points as Desktop does (G146).
+- **Get data**'s source list scrolls, so every source stays reachable in a small window.
+
+### Fixed
+
+- **A database server that never stops answering** can no longer hold a client: every TCP client
+  reads and writes under the command timeout and caps what it reads.
+- **SAP HANA** sign-in checks the server's proof before any statement.
+- **A project settings file** BIcraft created held only the option changed, so Desktop turned type
+  detection and parallel loading off; a new file now starts from Desktop's defaults.
+- **Parallel loading** set to one could not be saved into a PBIX.
+
 ## [0.6.0] - 2026-12-12
 
 Sixth public release: viewer, editor and owner access on the server with browser sign-in, a
@@ -517,7 +596,8 @@ Archives for Windows x64 and Linux x64 (glibc 2.35 or newer) with `SHA256SUMS`.
 - Many details still to be compared with Power BI Desktop ([docs/gaps.md](docs/gaps.md)).
 - The binaries are not code-signed.
 
-[Unreleased]: https://github.com/digorpeptra/BIcraft/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/digorpeptra/BIcraft/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.7.0
 [0.6.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.6.0
 [0.5.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.5.0
 [0.4.0]: https://github.com/digorpeptra/BIcraft/releases/tag/v0.4.0

@@ -113,6 +113,11 @@ the dictionaries of the 10 M customers, and (8) the formula engine's tables of Q
   An unreadable value is ignored (no budget) rather than refusing to start.
 - `dax.memory {budget?}`: sets the budget for the session (a number of bytes, a string with a
   suffix, or `null` for the process default) and reports what the session holds (below).
+- The secured states of View as and of a server's model roles (one per set of roles and user,
+  up to 8, `crates/engine/src/preview_rls.rs`) keep their filtered copies of the secured columns
+  apart from the counted columns; together they hold at most a quarter of the budget, the least
+  recently used dropped first. `dax.memory` reports them under `secured {states, bytes, builds,
+  evictions}`.
 - `BICRAFT_SPILL_DIR`: where the backup's temporary file goes (default: the system's temporary
   folder). On Linux, a `/tmp` mounted as `tmpfs` lives in memory: point this at a disk folder.
 

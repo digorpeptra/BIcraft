@@ -358,7 +358,7 @@ fn placeholder(
 }
 
 /// Greedy word wrap, at most 8 lines.
-fn wrap(ctx: &Ctx<'_>, f: &Font, text: &str, w: f32) -> Vec<String> {
+pub(crate) fn wrap(ctx: &Ctx<'_>, f: &Font, text: &str, w: f32) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut cur = String::new();
     for word in text.split_whitespace().take(200) {

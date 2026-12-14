@@ -170,8 +170,9 @@ fn append_cols(all: &mut Cols, more: Cols) -> Result<(), String> {
     Ok(())
 }
 
-/// A check of each table's loaded data (rows, columns) before the next one loads.
-pub(crate) type Admit<'a> = &'a dyn Fn(&str, usize, &Cols) -> Result<(), String>;
+/// A check of each table's loaded data (rows, columns) before the next one loads; called on the
+/// loading threads when tables load in parallel ([`Load::parallel`]).
+pub(crate) type Admit<'a> = &'a (dyn Fn(&str, usize, &Cols) -> Result<(), String> + Sync);
 
 /// How a structural save (or a PBIX refresh, `refresh_pbix.rs`) runs the tables' sources.
 #[derive(Default)]
@@ -197,7 +198,10 @@ pub(crate) struct Load<'a> {
     pub admit: Option<Admit<'a>>,
     /// Where a refresh records what each table's query read (`refresh_cache.rs`); `None`: not
     /// recorded.
-    pub traces: Option<&'a std::cell::RefCell<Vec<(String, bicraft_data::stamp::Trace)>>>,
+    pub traces: Option<&'a std::sync::Mutex<Vec<(String, bicraft_data::stamp::Trace)>>>,
+    /// Most import tables whose rows come from their queries loaded at once
+    /// (`refresh_parallel.rs`); 0 or 1: one at a time.
+    pub parallel: usize,
 }
 
 impl<'a> Load<'a> {
@@ -226,7 +230,7 @@ impl<'a> Load<'a> {
             );
         }
         if let Some(traces) = self.traces {
-            let mut traces = traces.borrow_mut();
+            let mut traces = traces.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let trace = match traces.iter().find(|(n, _)| n == table) {
                 Some((_, t)) => t.clone(),
                 None => {
@@ -262,6 +266,7 @@ impl<'a> Load<'a> {
             stored: Vec::new(),
             admit: None,
             traces: None,
+            parallel: 0,
         }
     }
 
@@ -363,15 +368,22 @@ pub(crate) fn gather(
     let mut problems = Vec::new();
 
     // 1. Literal data of new and replaced tables; other calculated tables are evaluated below.
-    for name in changes.tables_needing_data() {
+    //    The import tables whose rows come from their queries load first, several at once when
+    //    `ld.parallel` allows it; every table's result is then taken in order, so the data and
+    //    the failures are those of a load one table at a time.
+    let names: Vec<String> = changes.tables_needing_data().cloned().collect();
+    let mut loaded_early = load_in_parallel(&names, &m, editor, ld);
+    for (i, name) in names.iter().enumerate() {
         let replaced = changes.replaced_tables.contains(name);
         let Some(t) = find_table(&m, name).cloned() else {
             continue;
         };
-        let t0 = std::time::Instant::now();
-        match load_table(&t, &mut m, editor, ld) {
-            Ok(Some((rows, cols, partitions, origin))) => {
-                ld.admit(&t.name, rows, &cols)?;
+        let result = match loaded_early.get_mut(i).and_then(Option::take) {
+            Some(r) => r,
+            None => load_admitted(&t, &mut m, editor, ld),
+        };
+        match result {
+            Ok((Some((rows, cols, partitions, origin)), millis)) => {
                 if let Some(t) = find_table(&m, name) {
                     work.extend(column_work(t));
                 }
@@ -382,10 +394,10 @@ pub(crate) fn gather(
                     replaced,
                     partitions,
                     origin,
-                    millis: millis_since(t0),
+                    millis,
                 });
             }
-            Ok(None) => work.push(Work::Table {
+            Ok((None, _)) => work.push(Work::Table {
                 name: t.name.clone(),
                 expression: t
                     .partitions
@@ -394,7 +406,8 @@ pub(crate) fn gather(
                     .unwrap_or_default(),
                 replaced,
             }),
-            Err(e) => problems.push(format!("table '{}': {e}", t.name)),
+            Err(Failed::Table(e)) => problems.push(format!("table '{}': {e}", t.name)),
+            Err(Failed::Refused(e)) => return Err(e),
         }
     }
     // 2. Columns added to existing tables: calculated ones are evaluated, data columns read
@@ -762,6 +775,73 @@ fn stored_cols(m: &SemanticModel, imported: bool, cols: Cols) -> Result<Cols, St
 
 /// A table's loaded data: rows, data columns, rows per partition, origin.
 type Loaded = (usize, Cols, Vec<u64>, &'static str);
+
+/// Why a table of step 1 of [`gather`] has no data.
+enum Failed {
+    /// Its source or its rows: listed with the other tables' problems.
+    Table(String),
+    /// Its rows were refused by [`Load::admit`]: the gather stops with this reason.
+    Refused(String),
+}
+
+/// A table of step 1 of [`gather`]: its data (`None`: a calculated table left to the DAX
+/// evaluator) and the milliseconds its load took, or why it has none.
+type Step1 = Result<(Option<Loaded>, u64), Failed>;
+
+/// [`load_table`], then its rows admitted ([`Load::admit`]).
+fn load_admitted(t: &Table, m: &mut SemanticModel, editor: &DataModelEditor, ld: &Load<'_>) -> Step1 {
+    let t0 = std::time::Instant::now();
+    let loaded = load_table(t, m, editor, ld).map_err(Failed::Table)?;
+    if let Some((rows, cols, _, _)) = &loaded {
+        ld.admit(&t.name, *rows, cols).map_err(Failed::Refused)?;
+    }
+    Ok((loaded, millis_since(t0)))
+}
+
+/// Step 1 of [`gather`] for the import tables of `names` whose rows come from their queries
+/// (every partition `m`, not read back from storage), when [`Load::parallel`] lets two or more
+/// load at once: they load on the bounded pool of `refresh_parallel.rs`, each over its own copy
+/// of the model (a table of declared columns only reads it), and each is admitted as soon as it
+/// has loaded, so the rows held stay within the refresh's memory budget whatever the timing and
+/// a table that would exceed it fails alone. A panic while loading a table is that table's
+/// error. One entry per name: `None` for a table left to the loop of [`gather`].
+fn load_in_parallel(
+    names: &[String],
+    m: &SemanticModel,
+    editor: &DataModelEditor,
+    ld: &Load<'_>,
+) -> Vec<Option<Step1>> {
+    let mut out: Vec<Option<Step1>> = names.iter().map(|_| None).collect();
+    if ld.parallel < 2 {
+        return out;
+    }
+    let queries: Vec<(usize, &Table)> = names
+        .iter()
+        .enumerate()
+        .filter_map(|(i, n)| Some((i, find_table(m, n)?)))
+        .filter(|(_, t)| {
+            !ld.is_stored(&t.name)
+                && !t.partitions.is_empty()
+                && t.partitions
+                    .iter()
+                    .all(|p| p.source_type.eq_ignore_ascii_case("m"))
+        })
+        .collect();
+    if queries.len() < 2 {
+        return out;
+    }
+    let jobs: Vec<&Table> = queries.iter().map(|(_, t)| *t).collect();
+    let results = crate::refresh_parallel::run(ld.parallel, jobs, |t| {
+        let mut own = m.clone();
+        Ok(load_admitted(t, &mut own, editor, ld))
+    });
+    for ((i, _), r) in queries.iter().zip(results) {
+        if let Some(slot) = out.get_mut(*i) {
+            *slot = Some(r.unwrap_or_else(|e| Err(Failed::Table(e))));
+        }
+    }
+    out
+}
 
 /// [`literal_data`] with where the rows came from; a table [`Load::stored`] names reads its
 /// data columns back from the stored `DataModel` (each partition keeps its rows).

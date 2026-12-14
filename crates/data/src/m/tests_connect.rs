@@ -90,7 +90,10 @@ fn holds(p: &Pred, cols: &[RemoteColumn], row: &[RemoteValue]) -> bool {
     };
     match p {
         Pred::And(v) => v.iter().all(|p| holds(p, cols, row)),
+        Pred::Or(v) => v.iter().any(|p| holds(p, cols, row)),
         Pred::IsNull(c) => cell(c) == RemoteValue::Null,
+        // the fake compares text exactly, as the source does under the binary collation
+        Pred::Collated { pred, .. } => holds(pred, cols, row),
         Pred::In { column, values } => values.iter().any(|v| {
             holds(
                 &Pred::Compare {
@@ -555,6 +558,7 @@ fn col(name: &str, ty: RemoteType) -> RemoteColumn {
         ty,
         comparable: true,
         padded_text: false,
+        binary_collation: None,
     }
 }
 
@@ -670,6 +674,7 @@ fn fake(fail_with: Option<ConnectErrorKind>) -> (SourceOptions, Arc<Mutex<Log>>)
             },
             customers(),
             codes(),
+            labels(),
         ],
         log: Arc::clone(&log),
         fail_with,
@@ -917,7 +922,8 @@ fn navigation_tables_behave_like_tables() {
             Text("orders".into()),
             Text("v_orders".into()),
             Text("customers".into()),
-            Text("codes".into())
+            Text("codes".into()),
+            Text("labels".into())
         ]
     );
     assert_eq!(
@@ -925,6 +931,7 @@ fn navigation_tables_behave_like_tables() {
         vec![
             Text("Table".into()),
             Text("View".into()),
+            Text("Table".into()),
             Text("Table".into()),
             Text("Table".into())
         ]
@@ -1266,11 +1273,28 @@ fn list_contains_folds_into_in() {
     }
 }
 
+/// Text a source compares exactly only under an explicit binary collation (`binary_collation`).
+fn labels() -> FakeTable {
+    let mut code = col("code", RemoteType::Text);
+    code.comparable = false;
+    code.binary_collation = Some("BIN");
+    FakeTable {
+        name: "labels",
+        columns: vec![code, col("n", RemoteType::Int64)],
+        ..codes()
+    }
+}
+
 /// `steps` over the codes table, with and without `stored_text`: the queries sent.
 fn codes_queries(steps: &str, stored_text: bool) -> Vec<RemoteQuery> {
+    table_queries("codes", steps, stored_text)
+}
+
+/// `steps` over `table`, with and without `stored_text`: the queries sent.
+fn table_queries(table: &str, steps: &str, stored_text: bool) -> Vec<RemoteQuery> {
     let (mut opts, log) = fake(None);
     opts.stored_text = stored_text;
-    load_m_with(&template("codes", steps), &opts).unwrap();
+    load_m_with(&template(table, steps), &opts).unwrap();
     log.lock().unwrap().queries.clone()
 }
 
@@ -1282,6 +1306,75 @@ fn padded_text_groups_and_filters_only_for_stored_text() {
     assert!(codes_queries(group, true).iter().any(|q| q.group.is_some()));
     assert!(codes_queries(filter, false).iter().all(|q| q.filter.is_empty()));
     assert!(codes_queries(filter, true).iter().any(|q| !q.filter.is_empty()));
+}
+
+/// A column compared exactly only under an explicit collation groups and filters (`=`, `<>`,
+/// lists) for stored text, the filter carrying the collation the connector writes on the
+/// column ([`Pred::Collated`]), and with the rows a local filter keeps; a sort on it never folds.
+#[test]
+fn collated_text_groups_and_filters_only_for_stored_text() {
+    let group = "Result = Table.Group(TableSource, {\"code\"}, {{\"s\", each List.Sum([n])}})";
+    assert!(
+        table_queries("labels", group, false)
+            .iter()
+            .all(|q| q.group.is_none())
+    );
+    assert!(
+        table_queries("labels", group, true)
+            .iter()
+            .any(|q| q.group.is_some())
+    );
+    for (f, want) in [
+        (
+            "List.Contains({\"x\", \"y\"}, [code])",
+            Pred::In {
+                column: "code".into(),
+                values: vec![Literal::Text("x".into()), Literal::Text("y".into())],
+            },
+        ),
+        (
+            "[code] = \"x\"",
+            Pred::Compare {
+                column: "code".into(),
+                op: CmpOp::Eq,
+                value: Literal::Text("x".into()),
+            },
+        ),
+        (
+            "\"x\" <> [code]",
+            Pred::Compare {
+                column: "code".into(),
+                op: CmpOp::Ne,
+                value: Literal::Text("x".into()),
+            },
+        ),
+    ] {
+        let steps = format!("Result = Table.SelectRows(TableSource, each {f})");
+        assert!(
+            table_queries("labels", &steps, false)
+                .iter()
+                .all(|q| q.filter.is_empty()),
+            "{f}"
+        );
+        let (mut opts, log) = fake(None);
+        opts.stored_text = true;
+        let folded = load_m_with(&template("labels", &steps), &opts).unwrap();
+        let queries = log.lock().unwrap().queries.clone();
+        let want = Pred::Collated {
+            collation: "BIN",
+            pred: Box::new(want),
+        };
+        assert_eq!(queries.first().map(|q| q.filter.clone()), Some(vec![want]), "{f}");
+        let local = format!("Result = Table.SelectRows(Table.Buffer(TableSource), each {f})");
+        let local = load_m_with(&template("labels", &local), &opts).unwrap();
+        assert_eq!(rows_by_value(&folded), rows_by_value(&local), "{f}");
+    }
+    let sort = "Result = Table.Sort(TableSource, {\"code\"})";
+    assert!(
+        table_queries("labels", sort, true)
+            .iter()
+            .all(|q| q.sort.is_empty())
+    );
 }
 
 /// Orders joined to their customers' names and regions (a second call of the connector with

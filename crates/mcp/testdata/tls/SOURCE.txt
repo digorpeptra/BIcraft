@@ -1,0 +1,37 @@
+Test certificates of the TLS tests of `bicraft-cli serve` (tests/http_tls.rs), generated for
+BIcraft with OpenSSL 3.5 on 2026-12-12. They secure nothing: the keys are public on purpose.
+
+- ca.pem: a self-signed test CA ("bicraft serve test CA", EC P-256, 100 years).
+- server.pem / server.key: a certificate for localhost and 127.0.0.1 signed by that CA
+  (serverAuth, 100 years), and its PKCS#8 key.
+- client-a.pem / client-a.key, client-b.pem / client-b.key: two client certificates signed by
+  that CA (clientAuth, 100 years), and their PKCS#8 keys.
+
+Commands:
+  openssl ecparam -name prime256v1 -genkey -noout -out ca.key
+  openssl req -x509 -new -key ca.key -sha256 -days 36500 -subj "/CN=bicraft serve test CA" \
+    -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" -out ca.pem
+  for each NAME in server, client-a, client-b:
+    openssl ecparam -name prime256v1 -genkey -noout | openssl pkcs8 -topk8 -nocrypt -out NAME.key
+    openssl req -new -key NAME.key -subj "/CN=NAME" -out NAME.csr
+    openssl x509 -req -in NAME.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 36500 -sha256 \
+      -extfile EXT -out NAME.pem
+  (EXT for server: CA:FALSE, digitalSignature, serverAuth, subjectAltName localhost and
+  127.0.0.1; for the clients: CA:FALSE, digitalSignature, clientAuth)
+The CA key was deleted.
+
+crl/: the certificates and revocation lists of the client-CRL tests (`--tls-client-crl`),
+generated the same way with OpenSSL 3.5 on 2026-12-12, under a second test CA whose key was
+deleted too.
+- crl/ca.pem: a self-signed test CA ("bicraft serve test CRL CA", EC P-256, 100 years), made
+  with the ca.pem commands above.
+- crl/client-a.pem / .key, crl/client-b.pem / .key: two client certificates signed by that CA,
+  made with the client commands above.
+- crl/revokes-none.der: a CRL of that CA revoking nothing (DER), crl/revokes-a.pem: one
+  revoking client-a (PEM); both next updated in 100 years.
+Commands, with a `ca` section naming an empty index.txt, a crlnumber file, sha256 and
+default_crl_days 36500, and a CRL extension authorityKeyIdentifier=keyid:always:
+  openssl ca -config ca.cnf -gencrl -keyfile ca.key -cert ca.pem -out revokes-none.pem
+  openssl crl -in revokes-none.pem -outform DER -out revokes-none.der
+  openssl ca -config ca.cnf -revoke client-a.pem -keyfile ca.key -cert ca.pem
+  openssl ca -config ca.cnf -gencrl -keyfile ca.key -cert ca.pem -out revokes-a.pem

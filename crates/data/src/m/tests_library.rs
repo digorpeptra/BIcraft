@@ -628,3 +628,22 @@ fn table_sort_with_a_two_argument_comparer() {
     // A comparer that does not return a number is an error.
     fails(&format!("Table.Sort({t}, (x, y) => \"no\")"));
 }
+
+/// The connector constants of Desktop's shared environment, as Power BI Desktop 2.160.1233.0
+/// evaluated them (`tests/desktop/shared_constants.json`): each evaluates to Desktop's number,
+/// and their types are number types.
+#[test]
+fn connector_constants_are_desktops() {
+    let doc: serde_json::Value =
+        serde_json::from_str(include_str!("../../tests/desktop/shared_constants.json")).unwrap();
+    let constants = doc["constants"].as_object().unwrap();
+    assert!(constants.len() >= 5);
+    for (name, value) in constants {
+        eq(name, &value.to_string());
+        assert_eq!(library_name(name), LibraryName::Documented, "{name}");
+    }
+    for name in doc["types"].as_array().unwrap() {
+        let name = name.as_str().unwrap();
+        eq(&format!("Type.Is({name}, Number.Type)"), "true");
+    }
+}

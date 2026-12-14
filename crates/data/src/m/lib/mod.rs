@@ -9,6 +9,7 @@ use std::rc::Rc;
 use super::eval::{Interp, title, whole};
 use super::value::{Facet, Func, Kind, MType, Native, Num, Record, Res, Table, Value, expr_err};
 
+pub(crate) mod access;
 pub(crate) mod arrow;
 pub(crate) mod binfmt;
 pub(crate) mod clock;
@@ -29,8 +30,11 @@ pub(crate) mod number;
 pub(crate) mod parquet;
 pub(crate) mod parquet_meta;
 pub(crate) mod partition;
+pub(crate) mod pdf_tables;
 pub(crate) mod profile;
 pub(crate) mod random;
+pub(crate) mod rdata;
+pub(crate) mod script;
 pub(crate) mod source;
 pub(crate) mod spatial;
 pub(crate) mod table;
@@ -104,6 +108,9 @@ pub(crate) fn table() -> HashMap<&'static str, &'static Builtin> {
         parquet_meta::FUNCS,
         native_query::FUNCS,
         arrow::FUNCS,
+        pdf_tables::FUNCS,
+        access::FUNCS,
+        rdata::FUNCS,
     ] {
         for f in group {
             m.insert(f.name, f);
@@ -248,6 +255,13 @@ pub(crate) fn constant(name: &str, interp: &Interp) -> Option<Value> {
         "PercentileMode.SqlDisc" => Some(num(3.0)),
         "PercentileMode.SqlCont" => Some(num(4.0)),
         "RankKind.Type" | "PercentileMode.Type" => ty(Kind::Number),
+        // the protocols of ApacheSpark.Tables and Spark.Tables, and ApacheHiveLLAP.Database's
+        // Thrift transports, as Power BI Desktop 2.160.1233.0's shared environment gives them
+        // (docs/formats/hiveserver2.md)
+        "SparkProtocol.Standard" => Some(num(0.0)),
+        "SparkProtocol.Azure" | "HiveProtocol.Standard" => Some(num(1.0)),
+        "SparkProtocol.HTTP" | "HiveProtocol.HTTP" => Some(num(2.0)),
+        "SparkProtocol.Type" | "HiveProtocol.Type" => ty(Kind::Number),
         "Number.PI" => Some(num(std::f64::consts::PI)),
         "Number.E" => Some(num(std::f64::consts::E)),
         "Number.Epsilon" => Some(num(f64::from_bits(1))),

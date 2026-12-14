@@ -87,6 +87,9 @@ pub(super) struct Views {
     pub(super) kept: Mutex<super::viewer::KeptSnapshots>,
     /// The files viewers' exports made, offered to the view that asked ([`super::viewer`]).
     pub(super) downloads: Mutex<Vec<super::viewer::Offered>>,
+    /// The pages viewers asked for in high contrast lately, served to the view that asked
+    /// ([`super::viewer`]).
+    pub(super) drawn: Mutex<Vec<super::viewer::Drawing>>,
     /// The revision of each workspace file, by workspace-relative path: bumped by every save
     /// through a session of this server, so a session that read an older revision cannot save
     /// over it (`file_conflict`, docs/mcp.md, "Document views").
@@ -109,6 +112,7 @@ impl Views {
             assets: Mutex::new(HashMap::new()),
             kept: Mutex::new(super::viewer::KeptSnapshots::default()),
             downloads: Mutex::new(Vec::new()),
+            drawn: Mutex::new(Vec::new()),
             files: Mutex::new(HashMap::new()),
         }
     }
@@ -484,6 +488,7 @@ impl State {
         // 2. nothing saved to read: an empty session (a model.new never saved, nothing open)
         let Some(spec) = wanted else {
             let mut empty = self.config.session(dir).map_err(ViewError::Failed)?;
+            empty.set_secured_gauge(self.metrics.secured_gauge(id));
             let served = Served::Empty;
             let r = f(ViewSession::Alone(&mut empty), &served);
             return Ok((r, served));
@@ -630,6 +635,7 @@ impl State {
         let opened = self
             .config
             .session(dir)
+            .inspect(|s| s.set_secured_gauge(self.metrics.secured_gauge(id)))
             .and_then(|mut s| copy.spec.clone().apply_result(&mut s).map(|_| s));
         let took = started.elapsed();
         match opened {

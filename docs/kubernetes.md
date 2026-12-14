@@ -114,6 +114,9 @@ server. Through `kubectl port-forward`, send one of those names as `Host`, or ad
 | `model.aggThreads` | `0` | `BICRAFT_AGG_THREADS`; 0 = `model.cpu / 4`, at least 1 |
 | `model.aggregations` | `true` | `BICRAFT_AGGREGATIONS` (report-derived aggregations) |
 | `spill.sizeLimit` | `20Gi` | the `/tmp` emptyDir (`TMPDIR`, `BICRAFT_SPILL_DIR`) |
+| `replicaCount` | `1` | pods of the release; above 1 only with `server.readOnly` (the chart refuses otherwise; see "Read replicas") |
+| `podDisruptionBudget.enabled`, `.minAvailable` | `false`, `1` | a PodDisruptionBudget for read replicas (needs `server.readOnly` and `replicaCount` above 1) |
+| `server.readOnly` | `false` | `--read-only`: every caller a reader, nothing written; the workspace volume mounted read-only, no recovery journal, a RollingUpdate (see "Read replicas") |
 | `server.port` | `7878` | container port (`--listen 0.0.0.0:<port>`) |
 | `server.shutdownGraceSeconds` | `30` | `--shutdown-grace` |
 | `server.terminationGraceMarginSeconds` | `5` | `terminationGracePeriodSeconds` = grace + margin |
@@ -135,9 +138,10 @@ server. Through `kubectl port-forward`, send one of those names as `Host`, or ad
 | `metrics.enabled` | `true` | `--metrics-listen <host>:<port>`: Prometheus `/metrics` on a port of its own (see "Observability") |
 | `metrics.port`, `metrics.host` | `9090`, `$(POD_IP)` | the metrics port and bind address (the pod IP from the downward API; `[$(POD_IP)]` on IPv6, `0.0.0.0` for `kubectl port-forward`) |
 | `metrics.workspaceLabel` | `false` | `--metrics-workspace-label` (per-workspace series) |
+| `metrics.tls` | `false` | `--metrics-tls` when `tls.secretName` is set: the metrics port speaks the server's TLS (the pod annotation `prometheus.io/scheme: https`, the ServiceMonitor's `scheme: https`) |
 | `metrics.podAnnotations` | `true` | `prometheus.io/scrape`, `/port`, `/path` on the pod |
 | `metrics.scrapeFrom` | `[]` | NetworkPolicy peers allowed on the metrics port; empty = any pod |
-| `metrics.serviceMonitor.enabled`, `.interval`, `.scrapeTimeout`, `.labels` | off, `30s`, `10s`, `{}` | a headless `<release>-metrics` Service and a Prometheus Operator `ServiceMonitor` |
+| `metrics.serviceMonitor.enabled`, `.interval`, `.scrapeTimeout`, `.labels`, `.tlsConfig` | off, `30s`, `10s`, `{}`, `{}` | a headless `<release>-metrics` Service and a Prometheus Operator `ServiceMonitor` (`tlsConfig`: its endpoint's TLS settings, with `metrics.tls`) |
 | `logging.format` | `json` | `BICRAFT_LOG_FORMAT`: `json` (one line per request) or `text` |
 | `auth.publicUrl` | `""` | `BICRAFT_PUBLIC_URL` |
 | `auth.allowedHosts` | `[]` | added to `BICRAFT_ALLOWED_HOSTS` |
@@ -148,7 +152,14 @@ server. Through `kubectl port-forward`, send one of those names as `Host`, or ad
 | `auth.oidc.issuers`, `.audiences`, `.scopes` | `[]` | `BICRAFT_OIDC_ISSUERS`, `_AUDIENCES`, `_SCOPES` |
 | `auth.trustedProxy.cidrs` | `[]` | `BICRAFT_TRUSTED_PROXIES` |
 | `auth.trustedProxy.userHeader`, `.emailHeader`, `.groupsHeader` | `""` | `--proxy-user-header`, `--proxy-email-header`, `--proxy-groups-header` |
+| `auth.trustedProxy.certHeader` | `""` (the server's `X-Client-Cert-S256`) | `--proxy-cert-header`: the proxy's header naming the verified client certificate's SHA-256 (docs/auth.md, "Certificate-bound tokens") |
+| `auth.requireBoundTokens` | `false` | `--require-bound-tokens`: OIDC access tokens need a certificate binding; the chart refuses it without `auth.oidc.issuers` and `tls.clientCa` or `auth.trustedProxy.cidrs` (unless `auth.config`) |
 | `auth.config.existingSecret` / `.key` / `.json` | | the JSON configuration (`BICRAFT_AUTH_CONFIG`) |
+| `tls.secretName` | `""` (plain HTTP, TLS at the ingress) | a `kubernetes.io/tls` Secret mounted read-only at `/etc/bicraft/tls`: `--tls-cert`, `--tls-key`; both probes switch to HTTPS, and the ingress or route must reach the pod over HTTPS (ingress-nginx: `nginx.ingress.kubernetes.io/backend-protocol: "HTTPS"`); a renewed certificate applies to new connections without a pod restart (checked every 5 s) |
+| `tls.clientCa.secretName` or `.configMapName`, `.key` | `""`, `""`, `ca.crt` | `--tls-client-ca` from that Secret's or ConfigMap's key (a PEM bundle of CAs; needs `tls.secretName`): client certificates asked for, optional, verified |
+| `tls.clientCrl.secretName` or `.configMapName`, `.key` | `""`, `""`, `ca.crl` | `--tls-client-crl` from that Secret's or ConfigMap's key (the CA's revocation list, PEM or DER; needs `tls.clientCa`): revoked client certificates fail the handshake; a new list applies within 5 s without a restart ([auth.md](auth.md), "Revoked client certificates") |
+| `tls.clientOcsp` | `""` | `--tls-client-ocsp` with `prefer` or `require` (needs `tls.clientCa`; the chart refuses it otherwise, and any other value but `off`): client certificates also checked by the OCSP responder each names (plain HTTP, so the pod needs egress to it); `prefer` falls back to `tls.clientCrl` when the responder gives no answer that counts, `require` refuses the certificate ([auth.md](auth.md), "Client certificates checked by OCSP") |
+| `tls.requireClientCert` | `false` | `--tls-require-client-cert` (needs `tls.clientCa` and `metrics.enabled`; the chart refuses it otherwise): a client without a certificate the CA signed fails the handshake on the server's port. Kubelets present no client certificate, so both probes then go to the metrics port, which answers `/healthz` and `/readyz` too (HTTPS with `metrics.tls`, the client certificate optional there) ([auth.md](auth.md), "Required client certificates") |
 | `databricks.enabled`, `.existingSecret`, `.key` | `false` | `BICRAFT_SERVER_NETWORK=1` and `BICRAFT_DATABRICKS_TOKEN` from the Secret |
 | `service.type`, `.port`, `.annotations` | `ClusterIP`, `7878` | |
 | `ingress.enabled`, `.className`, `.annotations`, `.hosts`, `.tls` | off; ingress-nginx annotations (4g bodies, no buffering, 660 s timeouts) | |
@@ -163,7 +174,8 @@ server. Through `kubectl port-forward`, send one of those names as `Host`, or ad
 | `probes.liveness.*`, `probes.readiness.*` | 6 failures × 10 s, 2 × 5 s | |
 | `podAnnotations`, `podLabels`, `nodeSelector`, `tolerations`, `affinity`, `priorityClassName` | | |
 
-Not configurable, on purpose: one replica, Recreate, `runAsNonRoot`, `readOnlyRootFilesystem`,
+Not configurable, on purpose: one replica and Recreate for a writable workspace (read replicas
+need `server.readOnly`), `runAsNonRoot`, `readOnlyRootFilesystem`,
 `allowPrivilegeEscalation: false`, all capabilities dropped, seccomp `RuntimeDefault`,
 `automountServiceAccountToken: false`, `enableServiceLinks: false` (a Service called `bicraft`
 would inject `<SERVICE>_PORT`-style variables named `BICRAFT_…`), a disk-backed `/tmp`. The pods meet the `restricted`
@@ -277,6 +289,33 @@ middle of the drain. With Recreate, an upgrade stops the old pod before the new 
 volume: agents see 503 then a short refusal, and must reopen the file (`file.open`) and save their
 work before upgrades. The workspace's files on the volume are untouched.
 
+## Read replicas
+
+A report many people read can be served by several pods at once when nobody edits it there:
+
+```sh
+helm upgrade --install sales-read deploy/helm/bicraft -f my-values.yaml \
+  --set server.readOnly=true --set replicaCount=3 --set podDisruptionBudget.enabled=true \
+  --set persistence.existingClaim=sales-workspace
+```
+
+With `server.readOnly`, each pod runs `bicraft-cli serve --read-only` (docs/server-mode.md,
+"Read-only servers"): every caller, editors and owners too, is a reader of the saved files; saves,
+uploads and deletions are refused; nothing is written under the root and no lock is taken. The
+chart then mounts the workspace volume read-only, leaves the recovery journal out, allows
+`replicaCount` above 1, rolls upgrades (RollingUpdate: readers keep being served) and can add a
+PodDisruptionBudget (`podDisruptionBudget.minAvailable`). It refuses `replicaCount` above 1 or a
+PodDisruptionBudget without `server.readOnly`, and `server.readOnly` with `recovery.allowAutosave`
+or `viewer.control.enabled`.
+
+The claim holds the files the replicas serve: put them there with a writable release (or any
+copy), then point the read-only release at it with `persistence.existingClaim`. Pods on several
+nodes need an access mode those nodes can share (`ReadOnlyMany` or `ReadWriteMany`); a
+`ReadWriteOnce` claim serves pods on one node only (pin them with `nodeSelector` or `affinity`). A
+file replaced on the volume is read again by each pod on its next read. The Service spreads requests
+over the pods; a reader's private `file.open` is kept per pod, so an agent that opens a file other
+than the workspace's default may want a sticky ingress, or to name the file again.
+
 ## Observability
 
 Two outputs, neither carrying model data (`docs/web-deployment.md`, "Logs never carry model data").
@@ -311,10 +350,16 @@ carry a distinctive literal, file names carrying it, and a `run_command` naming 
 
 **Metrics.** `--metrics-listen ADDR:PORT` (off by default in the binary, on in the chart at
 `$(POD_IP):9090`) starts a second listener that serves `GET /metrics` (Prometheus text format
-0.0.4) and nothing else (404; 405 for other methods). It has **no authentication and no `Host`
+0.0.4) and the probes `/healthz` and `/readyz`, nothing else (404; 405 for other methods): the
+probes are there for kubelets that cannot reach the MCP port, which `--tls-require-client-cert`
+closes to clients without a certificate (chart: `tls.requireClientCert` moves both probes there). It has **no authentication and no `Host`
 check** (Prometheus scrapes the pod address), so bind it to the pod IP or loopback and restrict it
 with the NetworkPolicy (`metrics.scrapeFrom`); the MCP listener never serves `/metrics` (404). It
-stays up during the drain (so `bicraft_draining` is seen) and closes when the process exits.
+stays up during the drain (so `bicraft_draining` is seen) and closes when the process exits. It is
+plain HTTP unless `--metrics-tls` (chart: `metrics.tls` with `tls.secretName`) puts the server's
+own TLS on it: the same certificate, renewed with it, plain HTTP then refused on that port
+([auth.md](auth.md), "Certificate-bound tokens"); the scraper then needs `scheme: https` and the
+CA (`metrics.serviceMonitor.tlsConfig`).
 
 | Family | Type | Labels |
 |---|---|---|
@@ -339,6 +384,8 @@ stays up during the drain (so `bicraft_draining` is seen) and closes when the pr
 | `bicraft_spill_files`, `bicraft_spill_bytes` | gauge | backups moved to `BICRAFT_SPILL_DIR` under the budget |
 | `bicraft_aggregation_builds_running` | gauge | |
 | `bicraft_aggregation_builds_total` | counter | `result` (`built`, `stopped`) |
+| `bicraft_secured_states`, `bicraft_secured_state_bytes` | gauge | secured states kept for model roles and View as (one per set of roles and user, up to 8 per session) and the bytes they hold alone, summed over every session of the process (editors', read-only copies, document views; docs/auth.md "Model roles"); per workspace in `bicraft_workspace_secured_states` and `bicraft_workspace_secured_state_bytes` below |
+| `bicraft_secured_state_builds_total`, `bicraft_secured_state_evictions_total` | counter | secured states built (first use, or after a model or data change), and dropped to make room (past 8 per session or their quarter of the memory budget) |
 | `bicraft_draining`, `bicraft_build_info` (`version`), `bicraft_start_time_seconds` | gauge | |
 | `bicraft_workspace_tool_calls_total`, `bicraft_workspace_tool_call_seconds_total` | counter | `workspace`, only with `--metrics-workspace-label` (and only for workspaces an authorized tool call opened; 1024 at most) |
 | `bicraft_document_views_open` | gauge | `mode` (`edit`: an editor's session of its own; `read`: a reader's): browser tabs on their own file (docs/mcp.md, "Document views") |
@@ -346,6 +393,7 @@ stays up during the drain (so `bicraft_draining` is seen) and closes when the pr
 | `bicraft_workspace_document_views_open` | gauge | `workspace`, only with `--metrics-workspace-label` |
 | `bicraft_recovery_journals`, `bicraft_recovery_journal_bytes` | gauge | journals of unsaved edits kept in `--recovery-dir`, and their bytes with the recovery copies (docs/recovery.md); read when scraped |
 | `bicraft_workspace_recovery_journals` | gauge | `workspace`, only with `--metrics-workspace-label` |
+| `bicraft_workspace_secured_states`, `bicraft_workspace_secured_state_bytes` | gauge | `workspace`, only with `--metrics-workspace-label` (1024 workspaces at most): the secured states kept by the workspace's sessions (its editors' session, read-only copies and document views; each session counts in its workspace's gauge when the server opens it, read without locking a session) and their bytes; below the cap the workspaces add up to those totals |
 | `bicraft_control_requests_total`, `bicraft_control_request_errors_total` | counter | agents' requests to the UI control channel's relay (`--viewer-control`), and those that failed |
 
 The memory series come from the process-wide accounting of `BICRAFT_MEMORY_LIMIT`
@@ -513,7 +561,7 @@ with the first and set `crd.install=false` on the others, all with the same `crd
 | `controller.admins` | `[]` | subjects allowed to create and delete workspaces (`--admin`, also `BICRAFT_CONTROLLER_ADMINS`) |
 | `controller.port`, `intervalSeconds`, `shutdownGraceSeconds` | 7878, 5, 30 | the gateway port, the reconciliation period, the drain |
 | `controller.resources`, `extraArgs`, `extraEnv` | 100m/64Mi requests, 1 CPU/256Mi limits | |
-| `auth.*` | | as in the `bicraft` chart: tokens, OIDC, trusted proxy, configuration file, public URL, allowed hosts, controller-wide grants (`grants`, `readerGrants`) |
+| `auth.*` | | as in the `bicraft` chart: tokens, OIDC, trusted proxy (with `certHeader`), `requireBoundTokens` (needs `oidc.issuers` and `trustedProxy.cidrs`: the gateway has no TLS of its own), configuration file, public URL, allowed hosts, controller-wide grants (`grants`, `readerGrants`) |
 | `workspaces.classes`, `defaultClass` | small (448 MiB, 1 CPU), medium (1984 MiB, 2), large (8128 MiB, 8) | the size classes: `memoryLimitMiB`, `memoryBudgetMiB`, `memoryRequestMiB`, `cpu`, `cpuRequest`, `aggregations`, `spillSize`, `volumeSize`, `maxVolumeSize` |
 | `workspaces.defaultIdleTimeoutSeconds` | 900 | 0 = never stop |
 | `workspaces.defaultReclaimPolicy`, `storageClass` | `Retain`, cluster default | |
@@ -690,6 +738,8 @@ workspace inside the image build: take a build slot on shared machines.
 
 ## Not done yet
 
+- Read replicas under the controller: a `readReplicas` field of the workspace resource that runs
+  that many read-only pods behind the workspace's Service (the Helm chart has them: "Read replicas").
 - Controller (done, section "The controller"): leader election and stateless gateway replicas, watches
   instead of polling, the controller's own `/metrics` (stage 3).
 - Tracing (OpenTelemetry spans per tool call); alerting rules shipped with the chart.

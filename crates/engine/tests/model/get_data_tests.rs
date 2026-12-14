@@ -189,6 +189,102 @@ fn navigate_lists_an_xml_documents_nested_tables_and_load_makes_one() {
     );
 }
 
+/// An Access database (G108): its tables and saved queries listed, a simple query previewed, a
+/// table previewed, loaded, then refreshed from the file.
+#[test]
+fn navigate_lists_an_access_database_and_load_and_refresh_read_its_table() {
+    let dir = TempDir::new("engine-get-data-access");
+    let db = dir.join("items.accdb");
+    std::fs::copy(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../access/tests/data/items.accdb"),
+        &db,
+    )
+    .unwrap();
+    let mut s = model(None);
+    let nav = run(
+        &mut s,
+        "source.navigate",
+        json!({"path": db.display().to_string()}),
+    );
+    assert_eq!(nav["kind"], "access");
+    let items = nav["items"].as_array().unwrap();
+    let listed: Vec<(&str, &str)> = items
+        .iter()
+        .map(|i| (i["name"].as_str().unwrap(), i["kind"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("Blobs", "Table"),
+            ("Codes", "Table"),
+            ("Empty", "Table"),
+            ("Files", "Table"),
+            ("Items", "Table"),
+            ("BigItems", "View"),
+            ("ByCode", "View"),
+            ("CodesAndItems", "View"),
+            ("CodeTitles", "View"),
+            ("CountByFlag", "View"),
+            ("DropNothing", "View"),
+            ("Flags", "View"),
+            ("LikeItems", "View"),
+            ("TopPrices", "View")
+        ]
+    );
+    let item = |name: &str| items.iter().find(|i| i["name"] == name).unwrap();
+    // a simple saved query runs; another is listed with the reason it does not load
+    assert!(item("BigItems").get("error").is_none(), "{}", item("BigItems"));
+    assert!(
+        item("CountByFlag")["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("CountByFlag") && e.contains("GROUP BY")),
+        "{}",
+        item("CountByFlag")
+    );
+    let p = run(
+        &mut s,
+        "query.preview",
+        json!({"expression": item("BigItems")["m"], "data_root": nav["data_root"]}),
+    );
+    assert_eq!(p["row_count"], 289);
+    let m = item("Items")["m"].as_str().unwrap().to_string();
+    assert!(m.contains("Access.Database(File.Contents("), "{m}");
+    assert!(m.contains(r#"Source{[Schema="",Item="Items"]}[Data]"#), "{m}");
+    assert!(item("Items").get("error").is_none(), "{}", item("Items"));
+    let p = run(
+        &mut s,
+        "query.preview",
+        json!({"expression": m, "data_root": nav["data_root"]}),
+    );
+    assert_eq!(p["row_count"], 299);
+    let loaded = run(
+        &mut s,
+        "source.load",
+        json!({"tables": [{"name": "Items", "m": m}], "data_root": nav["data_root"]}),
+    );
+    assert_eq!(loaded["tables"][0]["rows"], 299);
+    assert_eq!(
+        loaded["tables"][0]["columns"][0],
+        json!({"name": "ID", "data_type": "int64"})
+    );
+    // the project's refresh reads the database again
+    run(&mut s, "file.save_as", json!({"path": dir.join("shop.pbip")}));
+    let refreshed = run(
+        &mut s,
+        "model.refresh",
+        json!({"tables": ["Items"], "data_root": nav["data_root"]}),
+    );
+    assert!(refreshed.to_string().contains("Items"), "{refreshed}");
+    let read = run(&mut s, "table.rows", json!({"table": "Items", "limit": 1000}));
+    assert_eq!(read["rows"].as_array().map(Vec::len), Some(299));
+    std::fs::remove_file(&db).unwrap();
+    fails(
+        &mut s,
+        "model.refresh",
+        json!({"tables": ["Items"], "data_root": nav["data_root"], "full": true}),
+    );
+}
+
 #[test]
 fn load_is_all_or_nothing() {
     let dir = samples();

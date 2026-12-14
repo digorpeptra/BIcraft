@@ -20,6 +20,8 @@ bicraft-opc = { path = "../crates/opc" }
 bicraft-xpress9 = { path = "../crates/xpress9" }
 bicraft-xpress8 = { path = "../crates/xpress8" }
 bicraft-parquet = { path = "../crates/parquet" }
+bicraft-access = { path = "../crates/access" }
+bicraft-rdata = { path = "../crates/rdata" }
 bicraft-powerpivot = { path = "../crates/powerpivot" }
 bicraft-sqlite = { path = "../crates/sqlite" }
 bicraft-abf = { path = "../crates/abf" }
@@ -37,11 +39,15 @@ bicraft-sqlserver = { path = "../crates/sqlserver" }
 bicraft-postgres = { path = "../crates/postgres" }
 bicraft-mysql = { path = "../crates/mysql" }
 bicraft-db2 = { path = "../crates/db2" }
+bicraft-hana = { path = "../crates/hana" }
+bicraft-exasol = { path = "../crates/exasol" }
 bicraft-webdata = { path = "../crates/webdata" }
 bicraft-data = { path = "../crates/data" }
 bicraft-engine = { path = "../crates/engine" }
 bicraft-snowflake = { path = "../crates/snowflake" }
 bicraft-databricks = { path = "../crates/databricks" }
+bicraft-clickhouse = { path = "../crates/clickhouse" }
+bicraft-http = { path = "../crates/http" }
 
 [profile.release]
 debug = 1
@@ -236,6 +242,20 @@ doc = false
 bench = false
 
 [[bin]]
+name = "hana_replies"
+path = "fuzz_targets/hana_replies.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "exasol_replies"
+path = "fuzz_targets/exasol_replies.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "odata_payloads"
 path = "fuzz_targets/odata_payloads.rs"
 test = false
@@ -252,6 +272,20 @@ bench = false
 [[bin]]
 name = "parquet_read"
 path = "fuzz_targets/parquet_read.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "access_read"
+path = "fuzz_targets/access_read.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rdata_read"
+path = "fuzz_targets/rdata_read.rs"
 test = false
 doc = false
 bench = false
@@ -292,6 +326,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "clickhouse_answers"
+path = "fuzz_targets/clickhouse_answers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "http_request"
 path = "fuzz_targets/http_request.rs"
 test = false
@@ -301,6 +342,13 @@ bench = false
 [[bin]]
 name = "zip_extract"
 path = "fuzz_targets/zip_extract.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ocsp_answer"
+path = "fuzz_targets/ocsp_answer.rs"
 test = false
 doc = false
 bench = false

@@ -80,6 +80,13 @@ spec:
             - --proxy-groups-header
             - {{ . | quote }}
             {{- end }}
+            {{- with .Values.auth.trustedProxy.certHeader }}
+            - --proxy-cert-header
+            - {{ . | quote }}
+            {{- end }}
+            {{- if .Values.auth.requireBoundTokens }}
+            - --require-bound-tokens
+            {{- end }}
             {{- range .Values.controller.extraArgs }}
             - {{ . | quote }}
             {{- end }}

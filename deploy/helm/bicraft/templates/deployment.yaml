@@ -7,10 +7,18 @@ metadata:
   labels:
     {{- include "bicraft.labels" . | nindent 4 }}
 spec:
+  {{- if .Values.server.readOnly }}
+  # Read replicas (--read-only): every pod serves the saved files and none writes, so several pods
+  # share the volume and an upgrade rolls (docs/kubernetes.md, "Read replicas").
+  replicas: {{ int .Values.replicaCount }}
+  strategy:
+    type: RollingUpdate
+  {{- else }}
   # One session per workspace: never two pods on one volume (ReadWriteOnce, docs/server-mode.md).
   replicas: 1
   strategy:
     type: Recreate
+  {{- end }}
   selector:
     matchLabels:
       {{- include "bicraft.selectorLabels" . | nindent 6 }}
@@ -31,6 +39,9 @@ spec:
         prometheus.io/scrape: "true"
         prometheus.io/port: {{ int .Values.metrics.port | quote }}
         prometheus.io/path: /metrics
+        {{- if and .Values.metrics.tls .Values.tls.secretName }}
+        prometheus.io/scheme: https
+        {{- end }}
         {{- end }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
@@ -120,7 +131,11 @@ spec:
             - --local-offset
             - {{ . | toString | quote }}
             {{- end }}
-            {{- if .Values.recovery.enabled }}
+            {{- if .Values.server.readOnly }}
+            # every caller a reader, nothing written under the root (docs/server-mode.md)
+            - --read-only
+            {{- end }}
+            {{- if include "bicraft.recovery" . }}
             # journals of unsaved edits, one subfolder per workspace (docs/recovery.md)
             - --recovery-dir
             - {{ .Values.recovery.mountPath | quote }}
@@ -179,6 +194,41 @@ spec:
             {{- with .Values.auth.trustedProxy.groupsHeader }}
             - --proxy-groups-header
             - {{ . | quote }}
+            {{- end }}
+            {{- with .Values.auth.trustedProxy.certHeader }}
+            - --proxy-cert-header
+            - {{ . | quote }}
+            {{- end }}
+            {{- if .Values.auth.requireBoundTokens }}
+            - --require-bound-tokens
+            {{- end }}
+            {{- if .Values.tls.secretName }}
+            # TLS on the server's own port, from the kubernetes.io/tls Secret mounted below
+            - --tls-cert
+            - /etc/bicraft/tls/tls.crt
+            - --tls-key
+            - /etc/bicraft/tls/tls.key
+            {{- if or .Values.tls.clientCa.secretName .Values.tls.clientCa.configMapName }}
+            - --tls-client-ca
+            - /etc/bicraft/tls-client-ca/ca.crt
+            {{- end }}
+            {{- if or .Values.tls.clientCrl.secretName .Values.tls.clientCrl.configMapName }}
+            - --tls-client-crl
+            - /etc/bicraft/tls-client-crl/ca.crl
+            {{- end }}
+            {{- if has (toString .Values.tls.clientOcsp) (list "prefer" "require") }}
+            # client certificates checked by OCSP too (docs/auth.md "Revoked client certificates")
+            - --tls-client-ocsp
+            - {{ toString .Values.tls.clientOcsp }}
+            {{- end }}
+            {{- if .Values.tls.requireClientCert }}
+            # every client presents a certificate the CA signed; the probes use the metrics port
+            - --tls-require-client-cert
+            {{- end }}
+            {{- if and .Values.metrics.enabled .Values.metrics.tls }}
+            # the metrics port speaks the same TLS (docs/auth.md "Certificate-bound tokens")
+            - --metrics-tls
+            {{- end }}
             {{- end }}
             {{- range .Values.server.extraArgs }}
             - {{ . | quote }}
@@ -282,11 +332,22 @@ spec:
               protocol: TCP
             {{- end }}
           # Both probes are answered before the Host check and without authentication, and never
-          # carry model data.
+          # carry model data. With tls.requireClientCert they go to the metrics port, which answers
+          # them too: kubelets present no client certificate.
           livenessProbe:
             httpGet:
               path: /healthz
+              {{- if .Values.tls.requireClientCert }}
+              port: metrics
+              {{- if .Values.metrics.tls }}
+              scheme: HTTPS
+              {{- end }}
+              {{- else }}
               port: http
+              {{- if .Values.tls.secretName }}
+              scheme: HTTPS
+              {{- end }}
+              {{- end }}
             initialDelaySeconds: {{ .Values.probes.liveness.initialDelaySeconds }}
             periodSeconds: {{ .Values.probes.liveness.periodSeconds }}
             timeoutSeconds: {{ .Values.probes.liveness.timeoutSeconds }}
@@ -294,7 +355,17 @@ spec:
           readinessProbe:
             httpGet:
               path: /readyz
+              {{- if .Values.tls.requireClientCert }}
+              port: metrics
+              {{- if .Values.metrics.tls }}
+              scheme: HTTPS
+              {{- end }}
+              {{- else }}
               port: http
+              {{- if .Values.tls.secretName }}
+              scheme: HTTPS
+              {{- end }}
+              {{- end }}
             periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
             timeoutSeconds: {{ .Values.probes.readiness.timeoutSeconds }}
             failureThreshold: {{ .Values.probes.readiness.failureThreshold }}
@@ -322,9 +393,12 @@ spec:
           volumeMounts:
             - name: workspace
               mountPath: {{ printf "%s/%s" (trimSuffix "/" .Values.workspace.root) .Values.workspace.id | quote }}
+              {{- if .Values.server.readOnly }}
+              readOnly: true
+              {{- end }}
             - name: tmp
               mountPath: /tmp
-            {{- if .Values.recovery.enabled }}
+            {{- if include "bicraft.recovery" . }}
             - name: recovery
               mountPath: {{ .Values.recovery.mountPath | quote }}
             {{- end }}
@@ -338,6 +412,21 @@ spec:
               mountPath: /etc/bicraft/auth
               readOnly: true
             {{- end }}
+            {{- if .Values.tls.secretName }}
+            - name: tls
+              mountPath: /etc/bicraft/tls
+              readOnly: true
+            {{- if or .Values.tls.clientCa.secretName .Values.tls.clientCa.configMapName }}
+            - name: tls-client-ca
+              mountPath: /etc/bicraft/tls-client-ca
+              readOnly: true
+            {{- end }}
+            {{- if or .Values.tls.clientCrl.secretName .Values.tls.clientCrl.configMapName }}
+            - name: tls-client-crl
+              mountPath: /etc/bicraft/tls-client-crl
+              readOnly: true
+            {{- end }}
+            {{- end }}
       volumes:
         - name: workspace
           persistentVolumeClaim:
@@ -346,7 +435,7 @@ spec:
         - name: tmp
           emptyDir:
             sizeLimit: {{ .Values.spill.sizeLimit }}
-        {{- if .Values.recovery.enabled }}
+        {{- if include "bicraft.recovery" . }}
         - name: recovery
           persistentVolumeClaim:
             claimName: {{ include "bicraft.recoveryClaimName" . }}
@@ -366,6 +455,48 @@ spec:
             items:
               - key: {{ ternary .Values.auth.config.key "auth.json" (ne .Values.auth.config.existingSecret "") }}
                 path: auth.json
+        {{- end }}
+        {{- if .Values.tls.secretName }}
+        - name: tls
+          secret:
+            secretName: {{ .Values.tls.secretName }}
+            items:
+              - key: tls.crt
+                path: tls.crt
+              - key: tls.key
+                path: tls.key
+        {{- with .Values.tls.clientCa.secretName }}
+        - name: tls-client-ca
+          secret:
+            secretName: {{ . }}
+            items:
+              - key: {{ $.Values.tls.clientCa.key }}
+                path: ca.crt
+        {{- end }}
+        {{- with .Values.tls.clientCa.configMapName }}
+        - name: tls-client-ca
+          configMap:
+            name: {{ . }}
+            items:
+              - key: {{ $.Values.tls.clientCa.key }}
+                path: ca.crt
+        {{- end }}
+        {{- with .Values.tls.clientCrl.secretName }}
+        - name: tls-client-crl
+          secret:
+            secretName: {{ . }}
+            items:
+              - key: {{ $.Values.tls.clientCrl.key }}
+                path: ca.crl
+        {{- end }}
+        {{- with .Values.tls.clientCrl.configMapName }}
+        - name: tls-client-crl
+          configMap:
+            name: {{ . }}
+            items:
+              - key: {{ $.Values.tls.clientCrl.key }}
+                path: ca.crl
+        {{- end }}
         {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
