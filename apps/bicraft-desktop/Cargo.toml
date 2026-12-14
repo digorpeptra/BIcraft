@@ -42,7 +42,7 @@ arboard = { version = "3.6", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 # `--register` / `--unregister`: per-user (HKCU) entries (MIT OR Apache-2.0, safe API).
-windows-registry = "0.100"
+windows-registry = "0.101"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # The desktop portal's contrast preference over the session bus (src/contrast.rs; MIT): already in
